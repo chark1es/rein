@@ -1236,7 +1236,8 @@ impl ConnectClient {
     /// Signs out and removes the local credentials.
     pub async fn logout(&self) -> Result<()> {
         let Some(credentials) = self.credentials() else {
-            return Ok(());
+            // One that another version could still sign in with.
+            return Credentials::forget_kept(&self.data_dir);
         };
         let logout = rein_protocol::LogoutRequest {
             refresh_token: Some(credentials.refresh_token.clone()),

@@ -3720,6 +3720,96 @@ fn a_rejected_commit_keeps_what_the_hook_staged() {
     assert!(porcelain(&repo).contains("A  generated.txt"));
 }
 
+/// The branch moved while a hook ran, so the index is left alone, and the
+/// error says what that leaves behind.
+#[cfg(unix)]
+#[test]
+fn a_rejected_commit_on_a_moved_branch_says_what_is_still_staged() {
+    let moves = [
+        "git symbolic-ref HEAD refs/heads/other",
+        "git update-ref HEAD $(git commit-tree HEAD^{tree} -p HEAD -m moved)",
+    ];
+    for moved in moves {
+        for paths in [None, Some(vec!["new.txt".to_owned()])] {
+            let repo = Repo::new();
+            repo.git(&["branch", "other"]);
+            repo.write("new.txt", "staged by rein\n");
+            install_hook(&repo, "pre-commit", &format!("{moved}; exit 1"));
+            let error = commit_blocking(repo.path(), "Rejected", true, paths.as_deref())
+                .expect_err("rejected");
+            assert!(error.to_string().contains("are still staged"), "{error}");
+            assert_eq!(porcelain(&repo), "A  new.txt\n", "{moved}");
+        }
+    }
+    // Nothing of rein's is left where the hook committed it itself. What the
+    // person staged on the side is not rein's to report.
+    let repo = Repo::new();
+    repo.write("b.txt", "staged by the person\n");
+    repo.git(&["add", "b.txt"]);
+    let mut backup = git::IndexBackup::take(repo.path(), Duration::from_secs(30)).expect("backup");
+    backup.before_add();
+    repo.write("new.txt", "staged by rein\n");
+    repo.git(&["add", "new.txt"]);
+    backup.staged();
+    let staged = || backup.still_staged(repo.path(), Duration::from_secs(30));
+    assert_eq!(staged(), Some(true));
+    repo.git(&["commit", "-m", "Landed", "--only", "new.txt"]);
+    assert_eq!(porcelain(&repo), "M  b.txt\n");
+    assert_eq!(staged(), Some(false));
+}
+
+/// A git wrapper that runs `git` and then fails every `word` command.
+#[cfg(unix)]
+fn failing_after(dir: &Path, word: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = dir.join("git-wrapper");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\ngit \"$@\"\nrc=$?\n\
+             case \" $* \" in *' --dry-run '*) ;; *' {word} '*) echo cut short >&2; exit 1;; esac\n\
+             exit $rc\n"
+        ),
+    )
+    .expect("wrapper");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    fake
+}
+
+/// A commit that landed and still reported a failure left nothing staged.
+#[cfg(unix)]
+#[test]
+fn a_commit_that_landed_all_the_same_reports_no_staging() {
+    use crate::worktrees::git::network_unix_tests::with_git;
+    let repo = Repo::new();
+    let head = repo.head();
+    repo.write("new.txt", "staged by rein\n");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let error = with_git(failing_after(scratch.path(), "commit"), || {
+        commit_blocking(repo.path(), "Landed", true, None)
+    })
+    .expect_err("git reported a failure");
+    assert_ne!(repo.head(), head);
+    assert_eq!(porcelain(&repo), "");
+    assert!(!error.to_string().contains("staged"), "{error}");
+}
+
+/// `git add` can fail and keep what it staged so far (`add.ignoreErrors`).
+#[cfg(unix)]
+#[test]
+fn a_failed_add_that_staged_files_says_so() {
+    use crate::worktrees::git::network_unix_tests::with_git;
+    let repo = Repo::new();
+    repo.write("new.txt", "staged by rein\n");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let error = with_git(failing_after(scratch.path(), "add"), || {
+        commit_blocking(repo.path(), "Rejected", true, None)
+    })
+    .expect_err("the add failed");
+    assert_eq!(porcelain(&repo), "A  new.txt\n");
+    assert!(error.to_string().contains("may still be staged"), "{error}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_rejected_first_commit_leaves_no_index() {
@@ -4328,6 +4418,109 @@ fn a_due_fetch_counts_what_the_remote_has_and_then_rests() {
     repo.git(&["update-ref", "-d", "refs/rein/remote/seen/origin%2Fmain"]);
     fetch_when_due(repo.path());
     assert_eq!(behind(), 0, "fetched less than a minute ago");
+}
+
+/// A branch the remote no longer has never keeps the other one from being
+/// fetched, whichever of the two it is, and is no failing remote.
+#[test]
+fn a_status_fetch_goes_on_without_a_branch_the_remote_lost() {
+    let failures = |repo: &Repo, branch: &str| {
+        let common = git::common_dir(repo.path(), STATUS_TIMEOUT).expect("common dir");
+        let slot = Arc::clone(
+            FETCHES
+                .lock()
+                .expect("slots")
+                .get(&(common, "origin".to_owned(), branch.to_owned()))
+                .expect("a slot"),
+        );
+        slot.lock().expect("slot").failures
+    };
+    let seen = |repo: &Repo, name: &str| {
+        repo.git(&[
+            "rev-parse",
+            &format!("refs/rein/remote/seen/origin%2F{name}"),
+        ])
+    };
+
+    // The default branch was renamed; `origin/HEAD` still names the old one.
+    let (repo, bare) = repo_with_remote();
+    repo.git(&["push", "origin", "main", "main:feature"]);
+    repo.git(&["remote", "set-head", "origin", "main"]);
+    repo.git(&[
+        "checkout",
+        "-q",
+        "-b",
+        "feature",
+        "--track",
+        "origin/feature",
+    ]);
+    let ahead = advance_remote(&bare);
+    let bare_git = |args: &[&str]| {
+        let done = Command::new("git")
+            .arg("--git-dir")
+            .arg(bare.path())
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(done.success(), "{args:?}");
+    };
+    bare_git(&["update-ref", "refs/heads/feature", &ahead]);
+    bare_git(&["branch", "-m", "main", "trunk"]);
+    fetch_when_due(repo.path());
+    assert_eq!(seen(&repo, "feature"), ahead);
+    assert_eq!(
+        status_blocking(repo.path())
+            .expect("status")
+            .push_target
+            .expect("target")
+            .behind,
+        1
+    );
+    assert_eq!(failures(&repo, "feature"), 0);
+
+    // The checked-out branch was merged and deleted there.
+    let (repo, bare) = repo_with_remote();
+    repo.git(&["push", "origin", "main", "main:feature"]);
+    repo.git(&[
+        "checkout",
+        "-q",
+        "-b",
+        "feature",
+        "--track",
+        "origin/feature",
+    ]);
+    let ahead = advance_remote(&bare);
+    let deleted = Command::new("git")
+        .arg("--git-dir")
+        .arg(bare.path())
+        .args(["branch", "-D", "feature"])
+        .status()
+        .expect("git");
+    assert!(deleted.success());
+    fetch_when_due(repo.path());
+    assert_eq!(seen(&repo, "main"), ahead);
+    assert_eq!(failures(&repo, "feature"), 0);
+
+    // A remote that has neither, or is not there, counts as failing.
+    std::fs::rename(bare.path(), bare.path().with_extension("gone")).expect("move the remote");
+    let error = look_at_existing_branches(
+        repo.path(),
+        "origin",
+        &["feature".to_owned(), "main".to_owned()],
+    )
+    .expect_err("no remote");
+    std::fs::rename(bare.path().with_extension("gone"), bare.path()).expect("move it back");
+    assert!(!lacks_branch(&error, "feature"), "{error}");
+    look_at_existing_branches(repo.path(), "origin", &["feature".to_owned()])
+        .expect_err("the only branch is gone");
+}
+
+#[test]
+fn a_missing_branch_is_told_from_one_that_starts_like_it() {
+    let error = "fatal: couldn't find remote ref refs/heads/topic/two\n";
+    assert!(lacks_branch(error, "topic/two"));
+    assert!(!lacks_branch(error, "topic"));
+    assert!(!lacks_branch(error, "two"));
 }
 
 /// `push --force-with-lease` trusts the remote-tracking ref to be what its

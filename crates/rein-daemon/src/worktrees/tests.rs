@@ -10,7 +10,8 @@ use rein_harness::{FakeHarness, Harness, HarnessEvent};
 use rein_protocol::{
     AgentState, HarnessKind, HostId, RuntimeMode, ScheduleRun, ScheduleRunOutcome, SubagentBudget,
     SubagentContext, SubagentCredential, SubagentId, SubagentIsolation, SubagentState,
-    SubagentView, ThreadId, TrackedWorktree, WorktreeAccess, WorktreeOrigin, WorktreeStatus,
+    SubagentView, ThreadId, TrackedWorktree, WorktreeAccess, WorktreeOrigin, WorktreeRequest,
+    WorktreeStatus,
 };
 use serde_json::json;
 
@@ -227,6 +228,15 @@ async fn managers(
 }
 
 async fn start_thread(threads: &ThreadManager, workspace: &Path, prompt: &str) -> ThreadId {
+    start_thread_in(threads, workspace, prompt, None).await
+}
+
+async fn start_thread_in(
+    threads: &ThreadManager,
+    workspace: &Path,
+    prompt: &str,
+    worktree: Option<WorktreeRequest>,
+) -> ThreadId {
     threads
         .create_thread(NewThread {
             thread_id: None,
@@ -242,7 +252,7 @@ async fn start_thread(threads: &ThreadManager, workspace: &Path, prompt: &str) -
             runtime_mode: RuntimeMode::ApprovalRequired,
             reasoning_effort: None,
             fast: false,
-            worktree: None,
+            worktree,
             start_from_origin: false,
             chat: false,
             start_id: None,
@@ -250,6 +260,64 @@ async fn start_thread(threads: &ThreadManager, workspace: &Path, prompt: &str) -
         .await
         .expect("create thread")
         .thread_id
+}
+
+/// The next event `wanted` picks.
+#[cfg(unix)]
+async fn next_event(
+    events: &mut tokio::sync::broadcast::Receiver<crate::journal::WireEvent>,
+    wanted: fn(&rein_protocol::Event) -> bool,
+) -> crate::journal::WireEvent {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let wire = events.recv().await.expect("event");
+            if wanted(&wire.event) {
+                return wire;
+            }
+        }
+    })
+    .await
+    .expect("the event comes")
+}
+
+/// Makes git in a repository wait for its config, as for a file on a drive
+/// that stopped answering. Dropping it lets every git go on.
+#[cfg(unix)]
+struct Stalled {
+    config: PathBuf,
+    kept: PathBuf,
+}
+
+#[cfg(unix)]
+impl Stalled {
+    /// `None` where FIFOs cannot exist (e.g. WSL drvfs).
+    fn new(repo: &Path) -> Option<Self> {
+        let stalled = Self {
+            config: repo.join(".git/config"),
+            kept: repo.join(".git/config.kept"),
+        };
+        std::fs::rename(&stalled.config, &stalled.kept).expect("keep the config");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&stalled.config)
+            .status()
+            .expect("run mkfifo");
+        made.success().then_some(stalled)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Stalled {
+    fn drop(&mut self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let fifo = self.config.with_extension("fifo");
+        let _ = std::fs::rename(&self.config, &fifo);
+        let _ = std::fs::rename(&self.kept, &self.config);
+        // A writer that comes and goes ends every wait for one.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+    }
 }
 
 /// Waits until the thread reports busy and returns its title.
@@ -1443,6 +1511,74 @@ fn overlapping_turns_do_not_attribute_each_other_s_worktrees() {
     snapshots.remove("th_c");
     assert!(!open_snapshot(&mut snapshots, "th_d", repo, Vec::new()));
     assert!(super::diff_attributable(&snapshots["th_d"]));
+}
+
+/// The events of all threads are handled one after another, so a repository
+/// that does not answer may hold up none but its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_repository_that_does_not_answer_holds_up_no_other_event() {
+    use rein_protocol::Event;
+    let fixture = Fixture::new();
+    let (tracker, threads, _subagents) =
+        managers(&fixture, vec![Arc::new(FakeHarness::new())]).await;
+    threads.set_worktree_creator(Arc::new(super::create::WorktreeCreator::new(
+        fixture.data_dir(),
+        Arc::new(super::settings::WorktreeSettingsStore::in_memory()),
+    )));
+    let mut events = threads.subscribe();
+    let request = Some(WorktreeRequest::Named("feat/x".into()));
+    let thread = start_thread_in(&threads, &fixture.repo, "start", request).await;
+    let started = next_event(&mut events, |event| {
+        matches!(event, Event::TurnStarted { .. })
+    })
+    .await;
+    let completed = next_event(&mut events, |event| {
+        matches!(event, Event::TurnCompleted { .. })
+    })
+    .await;
+    let workspace = threads
+        .thread_meta(&thread)
+        .await
+        .expect("thread")
+        .workspace_path;
+    let checkout = Path::new(&workspace);
+    run(checkout, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    let head = git::run(checkout, ["rev-parse", "HEAD"]).expect("head");
+
+    let Some(stalled) = Stalled::new(&fixture.repo) else {
+        return;
+    };
+    let inner = &tracker.inner;
+    let begun = std::time::Instant::now();
+    // The note after a turn runs beside the loop, one at a time.
+    inner.handle_wire(completed.clone()).await;
+    inner.handle_wire(completed).await;
+    let noting: Vec<bool> = super::lock(&inner.noting).values().copied().collect();
+    assert_eq!(noting, [true], "the second turn is noted after the first");
+    // What does run on the loop is given up as a whole.
+    inner
+        .observe(started.clone(), Duration::from_millis(300))
+        .await;
+    assert!(super::lock(&inner.snapshots).is_empty());
+    assert!(begun.elapsed() < Duration::from_secs(8));
+
+    drop(stalled);
+    inner.observe(started, Duration::from_secs(60)).await;
+    assert!(super::lock(&inner.snapshots).contains_key(thread.as_str()));
+    for _ in 0..1_500 {
+        if super::lock(&inner.noting).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let noted = threads
+        .thread_meta(&thread)
+        .await
+        .and_then(|meta| meta.checkout)
+        .expect("a checkout");
+    assert_eq!(noted.branch.as_deref(), Some("feat/x"));
+    assert_eq!(noted.head.as_deref(), Some(head.trim()));
 }
 
 #[test]

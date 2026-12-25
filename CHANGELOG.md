@@ -166,8 +166,9 @@ All notable changes to rein are recorded here. The format follows
 - **A power cut or a typo no longer locks you out of a computer.** When a settings file was damaged
   (forge hosts, forge or Linear accounts, the Connect sign-in), rein's daemon never started again, and a
   damaged project list was emptied for good by the next project you added. rein now starts without the
-  damaged file and keeps it beside the original, and saves can no longer be cut in half. A list from a
-  newer rein comes back when you update again.
+  damaged file and keeps it beside the original, and saves can no longer be cut in half. If you go back
+  a version, a list it can't read (projects, paired devices, the Connect sign-in, SSH and WSL computers,
+  and others) comes back when you update again.
 - **On Windows, a phone on your Wi-Fi can connect while a VPN or proxy is on.** Network access found one
   address at most, and turning it on dropped the Tailscale one.
 - **Tailscale works when it starts after rein, and with the macOS app.** rein listened on the tailnet only
@@ -212,8 +213,8 @@ All notable changes to rein are recorded here. The format follows
 - **Files with conflict markers are no longer committed.** After a stash, squash or cherry-pick
   conflict, rein names the files still to resolve instead of committing `<<<<<<<` and pushing it.
 - **A commit that a hook rejects leaves your staging as it was.** Hunks chosen with `git add -p`
-  stay chosen and new files stay untracked. If the hook staged something itself, rein leaves the staging
-  alone and says so.
+  stay chosen and new files stay untracked. If the hook staged something itself or moved the branch, rein
+  leaves the staging alone and says so.
 - **A rejected commit keeps the message you wrote.** Edit message on the notice opens the panel
   again, and closing the panel no longer clears it.
 - **A commit or push that went through is no longer reported as failed** when reading the status

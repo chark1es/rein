@@ -123,20 +123,16 @@ impl std::fmt::Debug for ProjectConfigStore {
 
 impl ProjectConfigStore {
     /// Opens `<data_dir>/project-config.json`. An unreadable file starts
-    /// empty with a warning: nothing is approved, which is the safe side.
+    /// empty with a warning: nothing is approved, which is the safe side. What
+    /// it held is kept beside it (ADR-262).
     pub fn open(data_dir: &Path) -> Self {
         let path = data_dir.join(FILE);
-        let mut state: StoreFile = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(%error, path = %path.display(), "ignoring unreadable project config approvals");
-                StoreFile::default()
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => StoreFile::default(),
-            Err(error) => {
+        let mut state: StoreFile = crate::atomic_file::read_json(&path)
+            .unwrap_or_else(|error| {
                 tracing::warn!(%error, path = %path.display(), "could not read project config approvals");
-                StoreFile::default()
-            }
-        };
+                None
+            })
+            .unwrap_or_default();
         state.projects.values_mut().for_each(Entry::migrate);
         Self {
             path: Some(path),
@@ -495,6 +491,21 @@ mod tests {
 
     fn write(folder: &Path, value: serde_json::Value) {
         std::fs::write(folder.join(PROJECT_CONFIG_FILE), value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_newer_versions_approvals_outlive_the_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let newer = br#"{"projects":["/repo"]}"#;
+        std::fs::write(&path, newer).unwrap();
+        let store = ProjectConfigStore::open(dir.path());
+        store
+            .set_defaults(ProjectConfigDefaults::default())
+            .unwrap();
+        assert!(path.exists());
+        let kept = crate::atomic_file::kept_path(&path);
+        assert_eq!(std::fs::read(kept).unwrap(), newer);
     }
 
     #[test]

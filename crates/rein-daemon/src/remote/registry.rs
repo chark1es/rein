@@ -360,7 +360,9 @@ impl DeviceRegistry {
     /// Opens (or creates) the registry stored at `path`.
     ///
     /// A missing file is an empty registry. A corrupt file is *also* an empty
-    /// registry, never an open one: every device must pair again.
+    /// registry, never an open one: every device must pair again. So is a list
+    /// a newer rein wrote, which waits beside it until a version that can read
+    /// it starts and finds no other list (ADR-262).
     ///
     /// A file that cannot be read (its permissions, a failing disk) may hold
     /// every pairing still. It is left as it is, and until a start that can
@@ -375,35 +377,22 @@ impl DeviceRegistry {
         let path = path.into();
         let mut entries = HashMap::new();
         let mut unread = false;
-        match read_secret_file(&path) {
-            Ok(Some(bytes)) => match serde_json::from_slice::<Vec<Entry>>(&bytes) {
-                Ok(list) => {
-                    for mut entry in list {
-                        entry.verified = entry.provenance == Provenance::Direct;
-                        if let Some(key) = entry.key_bytes() {
-                            entries.insert(key, entry);
-                        }
+        match crate::atomic_file::read_secret_json::<Vec<Entry>>(&path) {
+            Ok(list) => {
+                for mut entry in list.into_iter().flatten() {
+                    entry.verified = entry.provenance == Provenance::Direct;
+                    if let Some(key) = entry.key_bytes() {
+                        entries.insert(key, entry);
                     }
                 }
-                Err(_) => {
-                    crate::atomic_file::set_aside_secret(&path);
-                    tracing::warn!("the device registry is unreadable; devices must pair again")
-                }
-            },
-            Ok(None) => {}
+            }
             Err(error) => {
-                // The next change is saved over this file; keep a damaged one.
-                if crate::atomic_file::secret_is_damaged(&error) {
-                    crate::atomic_file::set_aside_secret(&path);
-                    tracing::warn!(%error, "the device registry is damaged; devices must pair again")
-                } else {
-                    unread = true;
-                    tracing::warn!(
-                        %error,
-                        path = %path.display(),
-                        "could not read the device registry; it is left as it is, and no device can pair until reind starts with it readable"
-                    )
-                }
+                unread = true;
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "could not read the device registry; it is left as it is, and no device can pair until reind starts with it readable"
+                )
             }
         }
         let registry = Self {
@@ -546,6 +535,16 @@ impl DeviceRegistry {
             .entries
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The keys may be in a list that waits for another version: an empty
+        // one saved now would take its place, and the note would be gone.
+        if guard.is_empty()
+            && self
+                .path
+                .as_ref()
+                .is_some_and(|path| crate::atomic_file::kept_path(path).exists())
+        {
+            return;
+        }
         guard.retain(|key, _| !revoked.contains(key));
         match self.persist(&guard) {
             Ok(()) => {
@@ -1381,6 +1380,46 @@ mod tests {
                 .expect("persist");
             assert_eq!(open_registry(&path).keys(), [[7u8; KEY_LEN]]);
         }
+    }
+
+    /// Going back a version and forward again keeps the pairings, but not one
+    /// that was revoked.
+    #[test]
+    fn a_newer_versions_list_waits_for_it_without_its_revoked_devices() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("devices.json");
+        let waiting = crate::atomic_file::kept_path(&path);
+        let (kept, revoked) = ([7u8; KEY_LEN], [8u8; KEY_LEN]);
+        let devices = open_registry(&path);
+        for key in [kept, revoked] {
+            devices
+                .insert_direct(key, vec![PairScope::View])
+                .expect("persist");
+        }
+        devices.remember_revocations(&[revoked]);
+        drop(devices);
+        let list = read_secret_file(&path).expect("read").expect("a list");
+
+        // This version is the older one for a list with a role it lacks.
+        let newer = String::from_utf8(list.clone())
+            .expect("text")
+            .replace("\"client\"", "\"watch\"");
+        write_secret_file(&path, newer.as_bytes()).expect("newer");
+        for _ in 0..2 {
+            assert!(open_registry(&path).keys().is_empty());
+            assert!(!path.exists());
+            assert_eq!(
+                read_secret_file(&waiting).expect("read").as_deref(),
+                Some(newer.as_bytes())
+            );
+        }
+        assert!(crate::atomic_file::set_aside_in(dir.path()).is_empty());
+
+        // And the newer one for a list it can read.
+        write_secret_file(&waiting, &list).expect("readable");
+        assert_eq!(open_registry(&path).keys(), [kept]);
+        assert_eq!(open_registry(&path).keys(), [kept]);
+        assert!(!waiting.exists());
     }
 
     /// A list that only could not be read still holds every pairing: neither a

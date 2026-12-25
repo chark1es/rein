@@ -516,14 +516,8 @@ impl TextGenerationService {
         let generators_path = dir.join(GENERATORS_FILE);
         let settings_path = dir.join(SETTINGS_FILE);
         let dictation_path = dir.join(DICTATION_FILE);
-        let generators: GeneratorsFile = match std::fs::read(&generators_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(%error, path = %generators_path.display(), "ignoring an unreadable text generator list");
-                GeneratorsFile::default()
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => GeneratorsFile::default(),
-            Err(error) => return Err(error.into()),
-        };
+        let generators: GeneratorsFile =
+            crate::atomic_file::read_json(&generators_path)?.unwrap_or_default();
         let settings: TextGenerationSettings = match std::fs::read(&settings_path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
                 tracing::warn!(%error, path = %settings_path.display(), "ignoring unreadable text generation settings");
@@ -2419,6 +2413,25 @@ mod tests {
         let names: std::collections::BTreeSet<_> =
             file.generators.iter().map(|row| row.name.clone()).collect();
         assert_eq!(names.len(), 8, "every add reached the file");
+    }
+
+    #[tokio::test]
+    async fn a_newer_versions_generators_outlive_the_next_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(GENERATORS_FILE);
+        let newer = br#"{"generators":{"a":1}}"#;
+        std::fs::write(&path, newer).expect("newer");
+        let service = TextGenerationService::open_in(dir.path(), false).expect("open");
+        assert!(service.generators().await.is_empty());
+        let draft = draft(
+            TextGeneratorKind::OpenAiCompatible,
+            "https://example.com/v1",
+            None,
+        );
+        service.add_generator(draft).await.expect("add");
+        assert!(path.exists());
+        let kept = crate::atomic_file::kept_path(&path);
+        assert_eq!(std::fs::read(kept).expect("kept"), newer);
     }
 
     #[test]

@@ -19368,7 +19368,9 @@ staging.
 - **Fetching follows a person looking.** The app asks (`GitFetch`) on window focus and when the menu
   opens, after it has shown the status it has. The daemon fetches the push branch and the remote's
   default branch, at most once a minute per repository and branch, and backs off to 32 minutes while the
-  remote fails. There is no timer: an idle window opens no connection and asks no ssh key. Failures are
+  remote fails. Git fetches nothing when one of the two is gone there (a branch deleted after its merge, a
+  renamed default branch that `origin/HEAD` still names), so the other is then asked for alone, and that
+  is no failure. There is no timer: an idle window opens no connection and asks no ssh key. Failures are
   silent, as the status is then what it always was.
 - **Such a fetch never moves a remote-tracking ref.** `push --force-with-lease` takes that ref for what
   its caller has seen, so moving it on window focus would let an agent overwrite commits nobody looked
@@ -19383,8 +19385,9 @@ staging.
   before and after its `git add`. When the commit fails, HEAD has not moved and the index still stages
   exactly what rein's `add` left, the old one is renamed back under `index.lock` (the swap of ADR-207).
   The index is compared with the kept one right before each `add`, so what another git staged meanwhile
-  is kept too. When the staging stays (a hook staged something itself, another git holds the lock), the
-  error says so.
+  is kept too. When the staging stays (a hook staged something itself or moved the branch, another git
+  holds the lock, an `add` failed after it staged some files), the error says so, and says "may" when rein
+  cannot tell. A commit that landed although git reported a failure left nothing staged, so nothing is said.
   Committing through a private index was rejected: hooks such as lint-staged read and write the
   repository's index, so they must see the real one. `git reset` was rejected: it cannot restore
   partly staged files.
@@ -19412,9 +19415,10 @@ text did nothing.
 - **One list per workspace, walked once.** It holds every regular file the repository does not ignore
   (the search's walk, less what the watcher never reports: `.git`, `node_modules`, a Rust `target`,
   the worktree trash), up to 200,000 paths, for the last three workspaces. Links are left out, so
-  nothing outside the root is listed. The list is used for 60 s, or for 2 s after the walk once the
-  watcher reported a file that came or went: an agent that writes files all day costs a walk every
-  2 s at most, and only while somebody types. Concurrent callers share a walk.
+  nothing outside the root is listed. The list is used for 60 s, or for 2 s once the watcher reported a
+  file that came or went, both counted from the end of the walk: an agent that writes files all day
+  costs a walk every 2 s at most, and only while somebody types. A change during the walk counts too.
+  Concurrent callers share a walk, however long it takes.
 - **The daemon shortlists, the client ranks.** The score is a port of the client's `fuzzyScore`, on
   text folded to lowercase without accents. The client ranks what it holds for the text on screen, so
   a late answer adds files and never a row for older text (docs/composer.md). A whole answer also
@@ -19715,8 +19719,8 @@ without a word.
    install and no running terminal (ADR-258), which `/healthz` counts as `open_terminals`; a daemon that
    does not say is judged by the other two.
 7. **Downloads.** `reind update`: no answer is brief while bytes are held, else tried once more. The app
-   resumes with `Range`/`If-Range`, keeps a verified file across launches, and leaves a bundle that
-   arrived but could not be used alone for 24 h in the background. A broken connection does not count.
+   resumes with `Range`/`If-Range`, keeps a verified file across launches until a newer one is ready, and
+   leaves a bundle that arrived but could not be used alone for 24 h in the background. A broken connection does not count.
 8. **A person's quit asks while the shell's own sidecar runs turns.** Only ⌘Q, Ctrl+Q, the tray and
    Settings ask, never a logout, a restart or the updater. No answer from the daemon in 300 ms, or a
    page that does not show the question in 3 s, quits. A second request quits; key repeat is not one.
@@ -19752,6 +19756,14 @@ default route's address was found, and the tailnet listener was bound once, at s
 - **Whole JSON of another shape is not damage.** A newer rein wrote it and the person went back a
   version. `read_json` moves it to `<name>.unread.json`, and a start that finds no `<name>.json` tries it
   again and takes it back. A list saved in between wins, being the person's latest, and the other stays.
+  - This holds for every list a person built up: also the encrypted ones (paired devices, the Connect
+    sign-in), whose key file moves along, the grants of outside agents, project approvals, text generators,
+    and the desktop's WSL and SSH computers, which its own `settings::read_json` reads by the same rule.
+  - What ended meanwhile stays ended. Signing out also deletes a sign-in that waits, and a revocation
+    noted in `devices.revoked` is kept until the list it is for is back.
+  - Not for files that hold only preferences, a cache or a measurement: they start with the defaults and
+    the next save replaces them. Nor for records of unfinished work, such as a clone that was cut
+    short: taken back later, one could name a folder that is somebody's by then.
 - **A paired-device list that cannot be read is never saved over.** Until a start that can read it,
   changes to it fail: a new pairing is refused, and a revocation goes to `devices.revoked`.
 - **Three exceptions.** The transport identity still fails loudly: a new one would break every pairing.
@@ -19857,7 +19869,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
 
 - **The thread records its checkout.** `ThreadMeta::checkout` holds the repository's common git dir,
   the branch, the commit and where the path led with its links followed. It is written when the
-  worktree is made, after every turn, and once more just before a clear removes the folder. It is one
+  worktree is made, after every turn (beside the watcher that sees all threads' events, so a slow drive
+  holds up no other thread), and once more just before a clear removes the folder. It is one
   nullable column added by `ensure_columns`, which an older daemon ignores (no sqlx migration,
   ADR-220). A fork or side chat copies it, since it shares the folder. When git fails or runs out of
   time, the record stays as it was.

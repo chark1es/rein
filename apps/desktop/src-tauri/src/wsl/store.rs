@@ -65,21 +65,10 @@ pub enum WslFallbackNotice {
 
 /// Reads `<path>`, falling back to defaults when missing or unreadable.
 ///
-/// A damaged file is kept beside it as `wsl.corrupt.json`, so the next save
-/// cannot overwrite what is left of the distributions' ports.
+/// A file this version cannot use is kept beside it, so the next save cannot
+/// overwrite the distributions' ports ([`crate::settings::read_json`]).
 pub fn load_from(path: &Path) -> WslConfig {
-    let Ok(raw) = fs::read(path) else {
-        return WslConfig::default();
-    };
-    serde_json::from_slice::<WslConfig>(&raw).unwrap_or_else(|error| {
-        let aside = path.with_extension("corrupt.json");
-        crate::diagnostics::warn(&format!(
-            "the WSL settings are damaged ({error}); moving them to {}",
-            aside.display()
-        ));
-        let _ = fs::rename(path, &aside);
-        WslConfig::default()
-    })
+    crate::settings::read_json(path).unwrap_or_default()
 }
 
 /// Persists `config` atomically to `<path>`.
@@ -335,10 +324,33 @@ mod tests {
             assert_eq!(load_from(&path), WslConfig::default());
             save_to(&path, &WslConfig::default()).unwrap();
             assert_eq!(
-                fs::read(dir.path().join("wsl.corrupt.json")).unwrap(),
-                damaged
+                crate::settings::set_aside_in(dir.path()),
+                [damaged.to_vec()]
             );
             assert_eq!(load_from(&path), WslConfig::default());
         }
+    }
+
+    /// Going back a version and forward again keeps the ports.
+    #[test]
+    fn a_newer_versions_config_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let kept = dir.path().join("wsl.unread.json");
+        let newer = br#"{"wslOnly":"Debian"}"#;
+        fs::write(&path, newer).unwrap();
+        for _ in 0..2 {
+            assert_eq!(load_from(&path), WslConfig::default());
+            assert_eq!(fs::read(&kept).unwrap(), newer);
+        }
+        fs::write(&kept, br#"{"wslOnly":true}"#).unwrap();
+        assert!(load_from(&path).wsl_only);
+        assert!(path.exists() && !kept.exists());
+
+        // Saved in between: that one is used, the other stays.
+        fs::write(&kept, newer).unwrap();
+        assert!(load_from(&path).wsl_only);
+        assert_eq!(fs::read(&kept).unwrap(), newer);
+        assert!(crate::settings::set_aside_in(dir.path()).is_empty());
     }
 }

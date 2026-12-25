@@ -6,7 +6,8 @@
 //! it back (t3code keeps its installer on disk the same way). A verified file
 //! outlives the app, so a relaunch without installing does not download it
 //! again (it is verified again first); anything else from an earlier run is
-//! removed at startup, and a newer download replaces the older one's file.
+//! removed at startup, and a finished download removes every other one, also
+//! those an earlier run left.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Seek, Write};
@@ -72,6 +73,20 @@ pub fn prune(dir: &Path, wanted: impl Fn(&str) -> bool) {
             continue;
         }
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Removes the finished downloads in `dir` that are not in `keep`, and no
+/// other file. A missing folder is fine.
+pub fn prune_finished(dir: &Path, keep: &[PathBuf]) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if ready_version(&path).is_some() && path.is_file() && !keep.contains(&path) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -439,6 +454,29 @@ mod tests {
         prune(dir.path(), |_| false);
         assert!(!newer.exists());
         prune(&dir.path().join("missing"), |_| true);
+    }
+
+    #[test]
+    fn a_finished_download_leaves_no_other_one_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1.4.0 runs; 1.5.0 was downloaded and never installed.
+        let skipped = ready_path(dir.path(), "1.5.0");
+        let ready = ready_path(dir.path(), "1.6.0");
+        let offered = ready_path(dir.path(), "1.7.0");
+        let part = part_path(dir.path(), "1.7.0");
+        let stray = dir.path().join("notes.update");
+        for path in [&skipped, &ready, &offered, &part, &stray] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let folder = ready_path(dir.path(), "1.3.0");
+        std::fs::create_dir(&folder).unwrap();
+        // Both are newer than what runs, so a launch keeps them.
+        prune_finished(dir.path(), &[ready.clone(), offered.clone()]);
+        assert!(!skipped.exists());
+        for kept in [&ready, &offered, &part, &stray, &folder] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        prune_finished(&dir.path().join("missing"), &[]);
     }
 
     #[test]
