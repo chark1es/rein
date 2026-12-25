@@ -319,12 +319,20 @@ async fn a_start_that_is_not_recorded_gives_the_settings_back() {
     let mut run = scheduled_run("sch_a", "task-model");
     run.reasoning_effort = Some("high".into());
     run.fast = Some(true);
-    record.take_run_settings(&run);
+    let window = record.context_window;
+    let harness = record.meta.harness;
+    manager
+        .inner
+        .learn_context_window(harness, "task-model", 400_000);
+    let learned = manager.inner.run_window(&record, Some(&run));
+    record.take_run_settings(&run, learned);
     assert_eq!(record.meta.model, "task-model");
+    assert_eq!(record.context_window, Some(400_000), "the meter has a size");
     assert_eq!(record.meta.reasoning_effort.as_deref(), Some("high"));
     assert!(record.meta.fast);
     record.restore_start(snapshot);
     assert_eq!(ThreadSettings::of(&record.meta), before);
+    assert_eq!(record.context_window, window);
     drop(record);
     manager.shutdown().await;
 }

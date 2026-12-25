@@ -5719,17 +5719,19 @@ impl ThreadRecord {
     }
 
     /// Starts the turn a queued row becomes, replacing the peer binding first
-    /// when the row is a run the owning computer started.
+    /// when the row is a run the owning computer started. `window` is what
+    /// [`Inner::run_window`] knows for a scheduled run's model.
     fn begin_queued_turn(
         &mut self,
         at: DateTime<Utc>,
         row: &StoredQueuedMessage,
+        window: Option<u64>,
     ) -> Arc<TurnDispatch> {
         if row.replaces_binding {
             self.replace_peer_binding(row.grant.as_ref());
         }
         if let Some(run) = &row.scheduled {
-            self.take_run_settings(run);
+            self.take_run_settings(run, window);
         }
         let dispatch = self.begin_turn_for_work(
             at,
@@ -5749,14 +5751,15 @@ impl ThreadRecord {
     ///
     /// Only the record changes. The caller's append stores it, and the turn's
     /// delivery replaces a session that runs something else, as after any
-    /// change a live session did not take.
-    fn take_run_settings(&mut self, run: &ScheduledRun) {
+    /// change a live session did not take. `window` is the context window known
+    /// for the run's model.
+    fn take_run_settings(&mut self, run: &ScheduledRun, window: Option<u64>) {
         if self.meta.model != run.model {
             self.meta.model.clone_from(&run.model);
             self.meta.reported_model = None;
             self.level_reconcile = None;
-            // The next session reports the new model's own.
-            self.context_window = None;
+            // As for a model the person picks; the next session reports it.
+            self.context_window = window;
             if self.meta.harness == HarnessKind::Acp {
                 // Only a session names an ACP model's levels: the saved one
                 // and the live session's list describe the old model.
@@ -5875,7 +5878,7 @@ impl ThreadRecord {
         let control = self.meta.goal_controls.remove(0);
         // A command keeps the peer binding exactly as any queued row does
         // (ADR-157): it never carries a binding of its own.
-        let dispatch = self.begin_queued_turn(now, &control);
+        let dispatch = self.begin_queued_turn(now, &control, None);
         // Rein's own next step, as a promotion is: a detached write turns
         // its claim back into the command rather than writing it twice.
         if let Some(active) = self.active.as_mut() {
@@ -13581,7 +13584,8 @@ impl ThreadManager {
                     // stopped in that window would lose the message with no
                     // queue row and no delivery record.
                     let claimed_message = front.clone();
-                    let dispatch = record.begin_queued_turn(now, &front);
+                    let window = self.inner.run_window(&record, front.scheduled.as_ref());
+                    let dispatch = record.begin_queued_turn(now, &front, window);
                     // The queue's own message becomes this turn, exactly as a
                     // settlement's promotion does: it is the daemon moving
                     // work it already held, not the new send that happened to
@@ -13690,7 +13694,8 @@ impl ThreadManager {
             record.replace_peer_binding(grant.as_ref());
         }
         if let Some(run) = &scheduled {
-            record.take_run_settings(run);
+            let window = self.inner.run_window(&record, Some(run));
+            record.take_run_settings(run, window);
         }
         let dispatch = record.begin_turn_for_work(
             now,
@@ -14601,7 +14606,8 @@ impl ThreadManager {
                 let promoted = record.meta.queued.remove(0);
                 record.note_queue_change();
                 let claimed_message = promoted.clone();
-                let dispatch = record.begin_queued_turn(now, &promoted);
+                let window = self.inner.run_window(&record, promoted.scheduled.as_ref());
+                let dispatch = record.begin_queued_turn(now, &promoted, window);
                 // Send now promotes a message that already waited in the
                 // queue, so the turn is the daemon's own next step like any
                 // other promotion: a detached write must turn its claim into
@@ -21119,6 +21125,11 @@ impl Inner {
             .copied()
     }
 
+    /// The window known for the model a scheduled run brings to the thread.
+    fn run_window(&self, record: &ThreadRecord, run: Option<&ScheduledRun>) -> Option<u64> {
+        self.learned_context_window(record.meta.harness, &run?.model)
+    }
+
     async fn restore(self: &Arc<Self>) -> Result<(), ManagerError> {
         let metas = self
             .journal
@@ -22003,7 +22014,8 @@ impl Inner {
             let promoted = record.meta.queued.remove(position);
             record.note_queue_change();
             let claimed_message = promoted.clone();
-            let next = record.begin_queued_turn(now, &promoted);
+            let window = self.run_window(record, promoted.scheduled.as_ref());
+            let next = record.begin_queued_turn(now, &promoted, window);
 
             // This turn is the daemon's next step, not a person's Send: if the
             // transport it inherits dies before it runs, it goes back to the
