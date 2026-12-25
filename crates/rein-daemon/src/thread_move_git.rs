@@ -437,11 +437,11 @@ impl Snapshot {
         Ok(())
     }
 
-    /// Puts `dir` back to its commit, if it holds what [`Self::restore`] wrote
-    /// there and nothing else. What it holds is still on the computer the
-    /// thread did not leave.
-    pub fn take_back(&self, dir: &Path) {
+    /// Whether `dir` is as [`Self::restore`] left it and holds nothing else. All
+    /// of that is still on the computer the thread did not leave.
+    pub(crate) fn is_all_of(&self, dir: &Path) -> bool {
         let as_written = || {
+            let head = run(dir, &["rev-parse", "HEAD"]).ok()?;
             run(
                 dir,
                 &["diff-index", "--cached", "--quiet", &self.staged, "--"],
@@ -457,12 +457,9 @@ impl Snapshot {
             );
             let deadline = std::time::Instant::now() + LIMIT;
             let now = git::checkpoint_commit_within(dir, deadline).ok()??;
-            (now.ignored.is_empty() && written.ok()? == now.tree).then_some(())
+            (head == self.head && now.ignored.is_empty() && written.ok()? == now.tree).then_some(())
         };
-        if as_written().is_some() {
-            let _ = run(dir, &["read-tree", "--reset", &self.working])
-                .and_then(|_| run(dir, &["read-tree", "--reset", "-u", &self.head]));
-        }
+        as_written().is_some()
     }
 }
 

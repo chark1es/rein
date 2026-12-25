@@ -385,7 +385,7 @@ pub struct CreatedWorktree {
     /// and waits, instead of losing the rollback with the process.
     pending: Option<Arc<PendingWorktrees>>,
     /// The files a move from another computer writes into it (ADR-176), which
-    /// a rollback takes back first.
+    /// may go with it.
     written: Option<crate::thread_move_git::Snapshot>,
 }
 
@@ -691,7 +691,10 @@ impl CreatedWorktree {
     /// the checkout was left and why, if it was.
     fn rollback_and_say(&self) -> String {
         match self.rollback_with(true).left {
-            Some(why) => format!(". What is at {} was left there: {why}", self.path.display()),
+            Some(why) => format!(
+                ". What is at {at} was left there: {why}. To give it up, run `git worktree remove --force {at}` in the repository",
+                at = self.path.display()
+            ),
             None => String::new(),
         }
     }
@@ -738,9 +741,6 @@ impl CreatedWorktree {
             );
             return Cleanup::NONE;
         };
-        if let Some(snapshot) = &self.written {
-            snapshot.take_back(&self.path);
-        }
         // The token this create wrote into the claim before `git worktree add`
         // covers a kill before the one in the registration.
         let claimed = claim.names(owner);
@@ -750,11 +750,14 @@ impl CreatedWorktree {
             common_dir: &self.repo,
             token: owner,
             claimed,
-            content: Content::Unfinished {
-                ignored: self
-                    .record
-                    .as_ref()
-                    .is_some_and(|record| record.data.restoring),
+            content: match &self.written {
+                Some(written) => Content::Moved(written),
+                None => Content::Unfinished {
+                    ignored: self
+                        .record
+                        .as_ref()
+                        .is_some_and(|record| record.data.restoring),
+                },
             },
             running: &|| ownership::in_use(&self.path),
             before: &|admin| {
@@ -1006,17 +1009,21 @@ fn worktree_gitdir(checkout: &Path) -> Option<PathBuf> {
 /// folder's lock, and a folder that exists cannot be claimed again, so it
 /// always names the last create there.
 pub(super) fn claim_names_owner(dest: &Path, owner: &str) -> bool {
-    let Some(project_dir) = dest.parent() else {
-        return false;
-    };
-    let Some(location) = project_dir.parent() else {
-        return false;
-    };
-    let Some(project) = project_dir.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    std::fs::read_to_string(claim_path(location, project, dest))
-        .is_ok_and(|token| token.trim() == owner)
+    claim_of(dest).is_some_and(|claim| {
+        std::fs::read_to_string(claim).is_ok_and(|token| token.trim() == owner)
+    })
+}
+
+/// Whether rein ever made a worktree at `dest`: a folder's claim file stays.
+pub(crate) fn was_made_by_rein(dest: &Path) -> bool {
+    claim_of(dest).is_some_and(|claim| claim.symlink_metadata().is_ok())
+}
+
+/// The claim file of the checkout folder `dest`.
+fn claim_of(dest: &Path) -> Option<PathBuf> {
+    let project_dir = dest.parent()?;
+    let project = project_dir.file_name()?.to_str()?;
+    Some(claim_path(project_dir.parent()?, project, dest))
 }
 
 /// The folder, under the daemon's data, that one file per unadopted create is
@@ -1989,7 +1996,7 @@ fn add_claimed(
         && dest.join(".gitmodules").is_file()
         && let Err(error) = {
             tracing::info!(path = %dest.display(), "checking out the new worktree's submodules");
-            init_submodules(&dest, submodules, &[], cancel)
+            init_submodules(&dest, submodules, &[], false, cancel)
         }
     {
         let created = CreatedWorktree {
@@ -2088,20 +2095,30 @@ fn clean_failed_add(
 /// included) take as long as they take. The network part is bounded by the
 /// stall limit, the rest only by the leak guard and `cancel`.
 ///
-/// With `only`, just those, as if nothing had ever been checked out in them.
+/// With `only`, just those, and with `force` as if nothing had ever been checked
+/// out in them: for ones that hold no file.
 fn init_submodules(
     dest: &Path,
     mode: rein_protocol::WorktreeSubmodules,
     only: &[PathBuf],
+    force: bool,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<String, String> {
-    let mut args: Vec<&std::ffi::OsStr> = submodule_args(dest, mode)
+    let mut args: Vec<std::ffi::OsString> = submodule_args(dest, mode)
         .into_iter()
-        .map(std::ffi::OsStr::new)
+        .map(Into::into)
         .collect();
+    if force {
+        args.push("--force".into());
+    }
     if !only.is_empty() {
-        args.extend(["--force", "--"].map(std::ffi::OsStr::new));
-        args.extend(only.iter().map(|path| path.as_os_str()));
+        args.push("--".into());
+        // By its name alone: in a pattern, `lib[1]` is `lib1` as well.
+        args.extend(only.iter().map(|path| {
+            let mut literal = std::ffi::OsString::from(":(literal)");
+            literal.push(path);
+            literal
+        }));
     }
     let default_ssh = git::uses_default_ssh(dest);
     git::run_long_write_command(
@@ -3490,7 +3507,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_failed_submodule_checkout_rolls_back_without_retrying_the_index_lock() {
+    fn a_failed_submodule_checkout_is_not_retried_and_stays_with_its_repository() {
         use std::os::unix::fs::PermissionsExt;
 
         let (repo, _sub) = repo_with_submodule();
@@ -3545,14 +3562,32 @@ exec git "$@"
         assert_eq!(git::network_unix_tests::calls(data.path()), ["update"]);
         let error = result.expect_err("the submodule checkout failed");
         assert!(error.contains("index.lock"), "{error}");
-        assert!(!branch_exists(repo.path(), branch));
+        // A submodule's repository is not judged: the checkout stays, and the
+        // error says why, where, and how to give it up.
+        let dest = checkout_path(
+            &data.path().join("worktrees"),
+            &project_name(repo.path()),
+            branch,
+        );
+        assert!(error.contains("contains submodules"), "{error}");
+        let command = format!("git worktree remove --force {}", dest.display());
+        assert!(error.contains(&command), "{error}");
+        assert!(sweep_pending(data.path(), &[]).is_empty());
+        assert!(dest.is_dir() && branch_exists(repo.path(), branch));
+
+        run(
+            repo.path(),
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                dest.to_str().expect("path"),
+            ],
+        );
+        sweep_pending(data.path(), &[]);
         assert!(
-            !checkout_path(
-                &data.path().join("worktrees"),
-                &project_name(repo.path()),
-                branch
-            )
-            .exists()
+            !branch_exists(repo.path(), branch),
+            "the rest goes at a start"
         );
     }
 

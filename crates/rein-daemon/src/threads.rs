@@ -10931,7 +10931,8 @@ impl ThreadManager {
             parked: None,
             pending_rewind: None,
             worktree_identity: None,
-            checkout: meta.checkout.clone(),
+            checkout: crate::worktrees::create::restore::Target::of(&meta)
+                .map(|target| target.record()),
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),

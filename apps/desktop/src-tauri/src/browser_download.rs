@@ -94,6 +94,16 @@ fn unique(dir: &Path, name: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
     path
 }
 
+/// `path` as a disk may see it that ignores case, or which of two ways an
+/// accent is written in, as macOS's and Windows' do. Two that only a stricter
+/// disk tells apart count as one: the second gets a number it did not need.
+fn as_a_disk_sees_it(path: &Path) -> String {
+    let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
+    let path = path.to_string_lossy();
+    let folded = nfd.normalize(&path).to_uppercase().to_lowercase();
+    nfd.normalize(&folded).into_owned()
+}
+
 /// The name a saved path is shown by.
 pub fn shown(path: &Path) -> String {
     path.file_name()
@@ -194,8 +204,13 @@ impl Downloads {
         self.refused
             .retain(|refused| refused.tab != tab || refused.url != url || !refused.is_late(now));
         // One that runs may not have made its file yet.
+        let reserved: Vec<String> = self
+            .running
+            .iter()
+            .map(|running| as_a_disk_sees_it(&running.path))
+            .collect();
         let path = unique(dir, &safe_name(suggested), |path| {
-            path.symlink_metadata().is_ok() || self.running.iter().any(|other| other.path == path)
+            path.symlink_metadata().is_ok() || reserved.contains(&as_a_disk_sees_it(path))
         });
         self.running.push(Running {
             tab: tab.to_owned(),
@@ -417,6 +432,32 @@ mod tests {
         assert_eq!(start("data.csv"), "data (2).csv");
         assert_eq!(start("LICENSE"), "LICENSE");
         assert_eq!(start("LICENSE"), "LICENSE (1)");
+    }
+
+    /// Two tabs' downloads whose names are one file on some disks, before either
+    /// file is there.
+    #[test]
+    fn names_a_disk_may_not_tell_apart_are_not_given_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        for (first, second, expected) in [
+            ("Report.pdf", "report.PDF", "report (1).PDF"),
+            ("caf\u{e9}.txt", "cafe\u{301}.txt", "cafe\u{301} (1).txt"),
+            (
+                "\u{c9}t\u{e9}.txt",
+                "e\u{301}te\u{301}.txt",
+                "e\u{301}te\u{301} (1).txt",
+            ),
+            ("a.txt", "b.txt", "b.txt"),
+        ] {
+            let mut downloads = Downloads::default();
+            let mut start = |tab: &str, name: &str| {
+                let url = format!("http://localhost/{tab}");
+                shown(&downloads.start(tab, &url, dir.path(), name, now).unwrap())
+            };
+            assert_eq!(start("t1", first), first);
+            assert_eq!(start("t2", second), expected);
+        }
     }
 
     #[test]

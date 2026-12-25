@@ -101,7 +101,16 @@ fn entry(path: &Path, repo: &Path, branch: Option<&str>, owned: bool) -> Tracked
         accessed_by: Vec::new(),
         first_seen: Utc::now(),
         last_seen: Utc::now(),
+        identity: git::registrations(repo)
+            .ok()
+            .and_then(|snapshot| super::row_identity(&snapshot, path)),
     }
+}
+
+/// What a client that showed `row` says of it.
+fn shown(row: &TrackedWorktree) -> std::collections::BTreeMap<String, String> {
+    let identity = row.identity.clone().expect("an identity");
+    [(row.path.clone(), identity)].into()
 }
 
 /// The two blocking phases of a clear, for the unit tests below.
@@ -295,19 +304,7 @@ async fn a_thread_goes_on_in_its_worktree_after_an_update() {
         }
 
         let threads = open().await;
-        let subagents = Arc::new(
-            SubagentManager::in_memory(
-                Arc::clone(&threads),
-                Arc::clone(&catalog) as Arc<dyn crate::harnesses::HarnessCatalog>,
-                data.clone(),
-                SubagentOptions::default(),
-            )
-            .await
-            .expect("subagent manager"),
-        );
-        let _tracker = WorktreeTracker::open(Arc::clone(&threads), subagents, data)
-            .await
-            .expect("tracker");
+        super::tell_older_threads(&threads, &data).await;
         assert_eq!(threads.missing_worktree(&id).await, None, "moved {moved}");
         threads.restore_worktree(&id, None).await.expect("goes on");
         let meta = threads.thread_meta(&id).await.expect("meta");
@@ -1750,7 +1747,12 @@ async fn clear_through_the_tracker_skips_a_busy_thread_and_keeps_the_checkout() 
     assert_eq!(entry.status, WorktreeStatus::Active);
 
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, format!("in use by {title}"));
@@ -1819,7 +1821,12 @@ async fn clear_through_the_tracker_sees_a_thread_the_listing_missed() {
     );
 
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, format!("in use by {title}"));
@@ -1853,7 +1860,12 @@ async fn a_busy_thread_whose_workspace_goes_through_a_symlink_keeps_the_checkout
 
     let target = entry(&linked, &fixture.repo, Some("link-busy-branch"), false);
     let outcome = tracker
-        .clear(Some(vec![target.path.clone()]), false, false)
+        .clear(
+            Some(vec![target.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, format!("in use by {title}"));
@@ -1878,7 +1890,11 @@ async fn an_empty_clear_waits_for_a_running_clear_and_removes_nothing() {
     let running = tracker.inner.clear_lock.lock().await;
     let reconcile = {
         let tracker = tracker.clone();
-        tokio::spawn(async move { tracker.clear(Some(Vec::new()), false, false).await })
+        tokio::spawn(async move {
+            tracker
+                .clear(Some(Vec::new()), false, false, &Default::default())
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!reconcile.is_finished(), "it waits for the running clear");
@@ -1922,7 +1938,12 @@ async fn a_busy_accessor_found_only_in_the_store_keeps_the_checkout() {
 
     let target = entry(&linked, &fixture.repo, Some("store-branch"), false);
     let outcome = tracker
-        .clear(Some(vec![target.path.clone()]), false, false)
+        .clear(
+            Some(vec![target.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, format!("in use by {title}"));
@@ -1966,7 +1987,12 @@ async fn a_moved_harness_worktree_stays_listed_and_is_cleared_by_registration() 
 
     // A clear by path drops the registration rather than reporting "not tracked".
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(
         outcome.removed,
@@ -2030,7 +2056,12 @@ async fn an_error_during_a_turn_keeps_the_worktree_busy() {
     );
 
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, format!("in use by {title}"));
@@ -2099,7 +2130,12 @@ async fn a_thread_held_by_a_pull_request_watch_keeps_its_worktree() {
         "background work keeps the entry active after the run ended"
     );
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, format!("in use by {title}"));
@@ -2414,13 +2450,15 @@ fn a_program_working_in_the_checkout_refuses_the_clear() {
 /// the look at it and the removal, is not removed for it, forced or not.
 #[test]
 fn a_worktree_that_took_the_picked_ones_place_is_not_cleared() {
-    for force in [false, true] {
+    for (force, marked) in [(false, false), (false, true), (true, false), (true, true)] {
         for in_place in [false, true] {
-            let case = format!("force {force}, in place {in_place}");
+            let case = format!("force {force}, marked {marked}, in place {in_place}");
             let fixture = Fixture::new();
             let linked = fixture.add_worktree("wt-picked", "picked");
-            let admin = git::checkout_at(&linked).expect("a checkout").admin;
-            assert!(super::ownership::mark(&admin, "picked"));
+            if marked {
+                let admin = git::checkout_at(&linked).expect("a checkout").admin;
+                assert!(super::ownership::mark(&admin, "picked"));
+            }
             let target = entry(&linked, &fixture.repo, Some("picked"), false);
             let commons = git::CommonDirs::default();
             let plan = preflight(&target, force, &commons).expect("preflight");
@@ -2446,6 +2484,77 @@ fn a_worktree_that_took_the_picked_ones_place_is_not_cleared() {
             assert!(reason.contains("could not confirm"), "{case}: {reason}");
             assert!(linked.join("README.md").is_file(), "{case}");
             assert!(registered(&fixture.repo, &linked), "{case}");
+        }
+    }
+}
+
+/// **Remove anyway** gives up the checkout a person was shown. When another one
+/// took its place, while the dialog was open or while the clear already ran, its
+/// work stays, also when neither has a mark. A client that does not say what it
+/// showed is asked to look again.
+#[tokio::test]
+async fn remove_anyway_takes_only_the_checkout_that_was_shown() {
+    for marked in [false, true] {
+        for in_dialog in [false, true] {
+            let case = format!("marked {marked}, in dialog {in_dialog}");
+            let fixture = Fixture::new();
+            let shown_one = fixture.add_worktree("wt-shown", "shown");
+            let at = shown_one.to_string_lossy().into_owned();
+            let away = git::norm(&fixture.root.path().join("wt-away"));
+            let repo = fixture.repo.clone();
+            let mark = |token: &str| {
+                let admin = git::checkout_at(&shown_one).expect("a checkout").admin;
+                assert!(!marked || super::ownership::mark(&admin, token));
+            };
+            mark("one");
+            std::fs::write(shown_one.join("given-up.txt"), "x").expect("edit");
+            let (tracker, _threads, _subagents) = managers(&fixture, Vec::new()).await;
+            let store = &tracker.inner.store;
+            let repo_text = repo.to_string_lossy();
+            let origin = WorktreeOrigin::Harness;
+            store
+                .record(&at, &repo_text, None, origin, "th_gone", None, Utc::now())
+                .await
+                .expect("record the observation");
+
+            let paths = Some(vec![at.clone()]);
+            let nothing = Default::default();
+            let refused = tracker.clear(paths.clone(), false, false, &nothing);
+            let refused = refused.await.skipped.remove(0);
+            assert_eq!(refused.reason, "has uncommitted changes", "{case}");
+            let seen = [(at.clone(), refused.identity.expect("identity"))].into();
+            let swap = || {
+                run(&repo, &["worktree", "move", &at, &away.to_string_lossy()]);
+                run(&repo, &["worktree", "add", "-q", "-b", "other", &at]);
+                mark("two");
+                std::fs::write(shown_one.join("mine.txt"), "mine").expect("edit");
+            };
+            if in_dialog {
+                swap();
+            }
+            let outcome = tracker
+                .clear_with(paths.clone(), true, false, &seen, |_| {
+                    if !in_dialog {
+                        swap();
+                    }
+                    std::future::ready(())
+                })
+                .await;
+            assert!(outcome.removed.is_empty(), "{case}: {outcome:?}");
+            assert_eq!(outcome.skipped[0].reason, super::NOT_AS_SHOWN, "{case}");
+            let older = tracker.clear(paths.clone(), true, false, &nothing);
+            let older = older.await.skipped.remove(0);
+            assert_eq!(older.reason, super::NOT_AS_SHOWN, "{case}");
+            assert_eq!(older.identity, None, "{case}");
+            assert!(shown_one.join("mine.txt").is_file(), "{case}");
+            assert!(away.join("given-up.txt").is_file(), "{case}");
+
+            // Looked at again, it is the person's to give up.
+            let rows = tracker.list().await;
+            let row = rows.iter().find(|row| row.path == at).expect("listed");
+            let outcome = tracker.clear(paths, true, false, &shown(row)).await;
+            assert_eq!(outcome.removed, vec![at], "{case}: {outcome:?}");
+            assert!(away.join("given-up.txt").is_file(), "{case}");
         }
     }
 }
@@ -3528,7 +3637,12 @@ async fn an_owned_row_stays_listed_while_its_registration_remains() {
     );
 
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(
         outcome.removed,
@@ -3986,18 +4100,18 @@ fn the_nested_scan_deadline_is_checked_per_entry() {
         std::fs::write(many.join(format!("file-{index}")), "x").expect("file");
     }
     assert_eq!(
-        nested_checkout(&many, &common, Duration::ZERO),
+        nested_checkout(&many, Some(&common), Duration::ZERO),
         Err(NESTED_SCAN_UNKNOWN.to_owned())
     );
     // Even with nothing to enumerate, "clean" is only answered in time.
     let empty = fixture.root.path().join("empty");
     std::fs::create_dir_all(&empty).expect("dir");
     assert_eq!(
-        nested_checkout(&empty, &common, Duration::ZERO),
+        nested_checkout(&empty, Some(&common), Duration::ZERO),
         Err(NESTED_SCAN_UNKNOWN.to_owned())
     );
     assert_eq!(
-        nested_checkout(&many, &common, Duration::from_secs(30)),
+        nested_checkout(&many, Some(&common), Duration::from_secs(30)),
         Ok(None)
     );
 
@@ -4781,13 +4895,14 @@ async fn a_symlink_that_replaced_a_tracked_checkout_is_never_followed() {
                 Some(vec![tracked.to_string_lossy().into_owned()]),
                 force,
                 false,
+                &shown(row),
             )
             .await;
         assert!(outcome.removed.is_empty(), "force={force}: {outcome:?}");
         assert_eq!(outcome.skipped.len(), 1, "force={force}");
         assert_eq!(outcome.skipped[0].reason, "not a registered worktree");
     }
-    let outcome = tracker.clear(None, true, false).await;
+    let outcome = tracker.clear(None, true, false, &shown(row)).await;
     assert!(outcome.removed.is_empty(), "{outcome:?}");
 
     assert!(
@@ -5025,7 +5140,7 @@ async fn an_owned_row_whose_recorded_path_became_a_symlink_is_never_followed() {
 
     for (force, bulk) in [(false, false), (true, false), (false, true), (true, true)] {
         let outcome = tracker
-            .clear(Some(vec![row.path.clone()]), force, bulk)
+            .clear(Some(vec![row.path.clone()]), force, bulk, &shown(&row))
             .await;
         assert!(
             outcome.removed.is_empty(),
@@ -5034,7 +5149,7 @@ async fn an_owned_row_whose_recorded_path_became_a_symlink_is_never_followed() {
         assert_eq!(outcome.skipped.len(), 1, "force={force} bulk={bulk}");
         assert_eq!(outcome.skipped[0].reason, "not a registered worktree");
     }
-    let outcome = tracker.clear(None, true, false).await;
+    let outcome = tracker.clear(None, true, false, &shown(&row)).await;
     assert!(outcome.removed.is_empty(), "{outcome:?}");
 
     assert!(
@@ -5184,7 +5299,12 @@ async fn a_bulk_clear_skips_a_row_that_became_a_thread_workspace() {
     );
 
     let outcome = tracker
-        .clear(Some(vec![row.path.clone()]), false, true)
+        .clear(
+            Some(vec![row.path.clone()]),
+            false,
+            true,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{outcome:?}");
     assert_eq!(
@@ -5198,7 +5318,12 @@ async fn a_bulk_clear_skips_a_row_that_became_a_thread_workspace() {
 
     // Naming it on its own still removes it.
     let outcome = tracker
-        .clear(Some(vec![row.path.clone()]), false, false)
+        .clear(
+            Some(vec![row.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.removed, vec![row.path.clone()], "{outcome:?}");
     assert!(!linked.exists());
@@ -5452,7 +5577,9 @@ async fn a_bulk_clear_skips_a_checkout_holding_a_vanished_thread_workspace() {
 
     // Clear all, with and without the paths it showed, skips it and says why.
     for paths in [None, Some(vec![row.path.clone()])] {
-        let outcome = tracker.clear(paths.clone(), false, true).await;
+        let outcome = tracker
+            .clear(paths.clone(), false, true, &Default::default())
+            .await;
         assert!(outcome.removed.is_empty(), "{paths:?}: {outcome:?}");
         assert_eq!(outcome.skipped.len(), 1, "{paths:?}: {outcome:?}");
         assert_eq!(outcome.skipped[0].path, row.path);
@@ -5462,7 +5589,12 @@ async fn a_bulk_clear_skips_a_checkout_holding_a_vanished_thread_workspace() {
 
     // Naming it on its own still removes the settled thread's checkout.
     let outcome = tracker
-        .clear(Some(vec![row.path.clone()]), false, false)
+        .clear(
+            Some(vec![row.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.removed, vec![row.path.clone()], "{outcome:?}");
     assert!(!linked.exists());
@@ -5522,6 +5654,7 @@ async fn a_thread_that_starts_inside_a_later_entry_during_a_bulk_clear_keeps_it(
             Some(vec![first_path.clone(), second_path.clone()]),
             false,
             true,
+            &Default::default(),
             hook,
         )
         .await;
@@ -6011,6 +6144,7 @@ async fn a_bulk_clear_compares_live_workspaces_like_the_selection() {
             Some(vec![first_path.clone(), later_path.clone()]),
             false,
             true,
+            &Default::default(),
             hook,
         )
         .await;
@@ -7215,7 +7349,12 @@ async fn a_clear_keeps_a_thread_with_an_enabled_scheduled_task() {
         .unwrap_or_else(|| panic!("the scheduled thread workspace is listed: {listed:?}"))
         .clone();
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, "has an enabled scheduled task");
@@ -7228,7 +7367,12 @@ async fn a_clear_keeps_a_thread_with_an_enabled_scheduled_task() {
         .expect("pause the task");
     assert!(paused.next_run_at.is_none());
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.removed, vec![entry.path.clone()], "{outcome:?}");
     assert!(
@@ -7250,7 +7394,12 @@ async fn a_clear_keeps_a_thread_with_an_enabled_scheduled_task() {
         .unwrap_or_else(|| panic!("the second workspace is listed: {listed:?}"))
         .clone();
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, "has an enabled scheduled task");
@@ -7260,7 +7409,12 @@ async fn a_clear_keeps_a_thread_with_an_enabled_scheduled_task() {
         .await
         .expect("delete the task");
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.removed, vec![entry.path.clone()], "{outcome:?}");
     assert!(
@@ -7303,7 +7457,12 @@ async fn a_disarmed_scheduled_task_releases_its_checkout() {
         .unwrap_or_else(|| panic!("the scheduled thread workspace is listed: {listed:?}"))
         .clone();
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.skipped[0].reason, "has an enabled scheduled task");
 
@@ -7327,7 +7486,12 @@ async fn a_disarmed_scheduled_task_releases_its_checkout() {
     assert!(!disarmed.enabled, "the disarmed task is paused");
     assert!(disarmed.next_run_at.is_none());
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.removed, vec![entry.path.clone()], "{outcome:?}");
     assert!(
@@ -7370,7 +7534,12 @@ async fn a_task_disarmed_on_upgrade_releases_its_checkout() {
         .unwrap_or_else(|| panic!("the scheduled thread workspace is listed: {listed:?}"))
         .clone();
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.skipped[0].reason, "has an enabled scheduled task");
 
@@ -7410,7 +7579,12 @@ async fn a_task_disarmed_on_upgrade_releases_its_checkout() {
     assert!(!paused.enabled, "the upgrade pauses a disarmed task");
     assert!(paused.next_run_at.is_none());
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.removed, vec![entry.path.clone()], "{outcome:?}");
     assert!(
@@ -7467,6 +7641,7 @@ async fn a_cleared_thread_worktree_is_recorded_on_its_thread() {
             Some(vec![path.to_string_lossy().into_owned()]),
             false,
             false,
+            &Default::default(),
         )
         .await;
     assert_eq!(outcome.removed.len(), 1, "{outcome:?}");

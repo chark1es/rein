@@ -2625,6 +2625,12 @@ pub enum ClientRequest {
         /// thread workspace — to the given paths.
         #[serde(default)]
         bulk: bool,
+        /// The [`crate::TrackedWorktree::identity`] each path was shown with.
+        /// A path that another checkout has by now is skipped. With `force`, so
+        /// is one that is not named here.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        #[ts(optional, as = "Option<std::collections::BTreeMap<String, String>>")]
+        seen: std::collections::BTreeMap<String, String>,
     },
     /// This machine's settings for new thread worktrees.
     ///
@@ -4353,6 +4359,7 @@ mod tests {
                     paths: None,
                     force: false,
                     bulk: false,
+                    seen: Default::default(),
                 },
                 Admin,
             ),
