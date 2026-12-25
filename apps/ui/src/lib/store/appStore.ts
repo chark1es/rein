@@ -66,7 +66,7 @@ import type {
   EventEnvelope,
   ReadyInfo,
 } from "@/lib/client/types";
-import { drafts, moveLocalThreadDraft } from "@/lib/drafts";
+import { belowDraft, drafts, moveLocalThreadDraft } from "@/lib/drafts";
 import { type HostSwitches, onHostSwitchNews, withConnectSwitches } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -75,6 +75,7 @@ import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
+import { composerShown } from "@/lib/shownComposers";
 import { tellComputerNamed } from "@/lib/store/computerNamed";
 import { applyTerminalTheme } from "@/lib/terminalTheme";
 import { applyAppearance, themeColorFor } from "@/lib/theme/appearance";
@@ -243,19 +244,23 @@ export type UiState = {
    */
   panelMaximized: boolean;
   /**
-   * A prompt a rewind returned, waiting for its composer to adopt it.
+   * Prompts a rewind returned and words added to a thread, waiting for that
+   * thread's composer to adopt them, oldest first.
    *
-   * The draft that was already in the box stays above it; the token lets the
-   * composer consume exactly one restore and lets a newer one win.
+   * The draft that was already in the box stays above them; the token lets the
+   * composer consume each one exactly once.
    */
-  composerRestore: {
-    threadId: ThreadId;
-    token: number;
-    prompt: string;
-    attachments: Attachment[];
-  } | null;
+  composerRestores: ComposerRestore[];
   pendingRouteFocus: boolean;
   layout: LayoutState;
+};
+
+/** Words and files handed to one thread's composer. */
+export type ComposerRestore = {
+  threadId: ThreadId;
+  token: number;
+  prompt: string;
+  attachments: Attachment[];
 };
 
 const LAYOUT_KEY = "rein.layout";
@@ -664,7 +669,7 @@ function createInitialState(): AppState {
       preview: null,
       previewExpanded: false,
       panelMaximized: false,
-      composerRestore: null,
+      composerRestores: [],
       pendingRouteFocus: true,
       layout: {
         ...readLayout(),
@@ -6319,12 +6324,13 @@ export function pendingApprovalKind(
   return null;
 }
 
+/** Sends an answer; true once the daemon has taken it, false when it failed or may not have arrived. */
 export async function respondApproval(
   threadId: ThreadId,
   approvalId: string,
   decision: ApprovalDecision,
   optionId?: string | null,
-): Promise<void> {
+): Promise<boolean> {
   // The answer goes to the thread's own computer and its card is marked
   // there (ADR-115), whichever computer is in front when the answer lands.
   const { key, threadId: own, client: app } = threadTarget(threadId);
@@ -6341,7 +6347,7 @@ export async function respondApproval(
         },
       };
     });
-  if (!app || !sliceFor(key)?.logs[own]) return;
+  if (!app || !sliceFor(key)?.logs[own]) return false;
   markApproval("sending");
 
   try {
@@ -6354,25 +6360,26 @@ export async function respondApproval(
       decision,
       option_id: optionId ?? null,
     });
+    return true;
   } catch (error) {
     // Written, but no reply came back: the answer may have arrived. The card
     // says so and stays answerable, and the replayed `approval_resolved`
     // settles it if it did, so no failure is reported (ADR-210).
     if (outcomeUnknown(error) && !neverDispatched(error)) {
       markApproval("unclear");
-      return;
+      return false;
     }
     const proto = toProtoError(error);
     // The daemon sent it to the agent and no confirmation came back (an
     // OpenCode reply whose response timed out): the same unknown outcome.
     if (proto.code === "delivery_unclear") {
       markApproval("unclear");
-      return;
+      return false;
     }
     // The replayed `approval_resolved` already settled the card (an answer
     // that landed before a daemon restart forgot it): nothing failed that the
     // person can still act on, so nothing is said.
-    if (sliceFor(key)?.logs[own]?.approvals[approvalId]?.status === "resolved") return;
+    if (sliceFor(key)?.logs[own]?.approvals[approvalId]?.status === "resolved") return false;
     markApproval("error");
     pushToast({
       variant: "error",
@@ -6390,6 +6397,7 @@ export async function respondApproval(
         ),
       ]),
     });
+    return false;
   }
 }
 
@@ -6429,7 +6437,7 @@ function rewindFailedTitle(title: string | undefined): string {
 /**
  * Edits an earlier prompt: the daemon removes it and everything after it.
  *
- * On success the prompt and its attachments wait in `ui.composerRestore`, and
+ * On success the prompt and its attachments wait in `ui.composerRestores`, and
  * the composer keeps whatever draft was already there above them.
  */
 export async function rewindThread(
@@ -6449,21 +6457,10 @@ export async function rewindThread(
     });
     if (response.type !== "rewound") return null;
     const prompt = response.prompt;
-    composerRestoreToken += 1;
+    // Another computer may be in front by now: the thread is still this one.
+    handToComposer(key === null ? own : idOn(key, own), prompt.prompt, prompt.attachments);
     const current = getState();
-    setState({
-      ...current,
-      ui: {
-        ...current.ui,
-        composerRestore: {
-          threadId,
-          token: composerRestoreToken,
-          prompt: prompt.prompt,
-          attachments: prompt.attachments,
-        },
-        focusComposerNonce: current.ui.focusComposerNonce + 1,
-      },
-    });
+    setUi({ focusComposerNonce: current.ui.focusComposerNonce + 1 });
     // Say what the harness really did, not what the thread row advertises: the
     // answer names the method the daemon recorded for this cut.
     const harness = current.threads[threadId]?.harness;
@@ -6492,22 +6489,54 @@ export async function rewindThread(
 }
 
 /**
+ * Hands words and files to a thread's composer, which adopts them once. With
+ * no composer on screen for it, the words go to the stored draft at once, so
+ * a reload or a second hand-over loses none; only files wait for the composer.
+ * True when its composer takes them now.
+ */
+function handToComposer(threadId: ThreadId, prompt: string, attachments: Attachment[]): boolean {
+  const thread = summaryOf(threadId);
+  const own = splitThreadId(threadId).threadId;
+  const shown = thread === undefined || composerShown(thread.host, own);
+  if (!shown && prompt) {
+    drafts.writeThreadDraft(
+      thread.host,
+      own,
+      belowDraft(drafts.readThreadDraft(thread.host, own), prompt),
+    );
+    prompt = "";
+  }
+  if (prompt || attachments.length > 0) {
+    composerRestoreToken += 1;
+    const waiting = { threadId: own, token: composerRestoreToken, prompt, attachments };
+    setUi({ composerRestores: [...getState().ui.composerRestores, waiting] });
+  }
+  return shown;
+}
+
+/**
  * Adds `text` below a thread's draft, through the same hand-off a rewind uses:
- * its composer adopts it once, focused with the caret after it. "Quote in
- * composer" puts a quoted selection there this way (ADR-110).
+ * its composer adopts it, focused with the caret after it. "Quote in composer"
+ * puts a quoted selection there this way (ADR-110). Where no composer shows
+ * the thread (the IDE), a toast says where the words went.
  */
 export function appendToComposer(threadId: ThreadId, text: string): void {
-  composerRestoreToken += 1;
-  setUi({
-    composerRestore: { threadId, token: composerRestoreToken, prompt: text, attachments: [] },
+  if (!handToComposer(threadId, text, [])) toastAddedToDraft();
+}
+
+/** Says that words went to a draft that is not on screen. */
+export function toastAddedToDraft(): void {
+  pushToast({
+    title: i18n.t("shell:composerToasts.addedToDraft.title"),
+    description: i18n.t("shell:composerToasts.addedToDraft.description"),
   });
 }
 
-/** Marks one restored prompt as adopted by its composer. */
+/** Marks one hand-over as adopted by its composer. */
 export function consumeComposerRestore(token: number): void {
-  const state = getState();
-  if (state.ui.composerRestore?.token !== token) return;
-  setState({ ...state, ui: { ...state.ui, composerRestore: null } });
+  const waiting = getState().ui.composerRestores;
+  const left = waiting.filter((restore) => restore.token !== token);
+  if (left.length !== waiting.length) setUi({ composerRestores: left });
 }
 
 /** The prompt and everything after it leave the active thread. */

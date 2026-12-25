@@ -19646,10 +19646,17 @@ screen went too: an answer typed for a question, an edit of a queued message, a 
    resumes by itself. Staying out of reach longer ends the wait, whichever page is open: a message leaving
    minutes later, unseen, would surprise. Whatever ends the wait but the person's own Cancel raises a notice
    that names the thread, opens it, and stays until it is closed or the thread sends again. The new-thread draft keeps its rule, since a saved start has its own.
-4. **Unsent words that are not a draft have one store** (`lib/sideDrafts.ts`): queued-message edits and
-   approval answers, by host and thread, with the drafts' age limit and flush rules. An `approval_resolved`
-   with neither an option nor a device means nobody answered, so its typed words join the draft. A local
-   Skip looks the same on the wire, so the device that skipped marks its entry. Secret cards never use it.
+4. **Unsent words that are not a draft have one store** (`lib/sideDrafts.ts`): queued-message edits,
+   approval answers, and what is typed in a form about a thread or repository (`useFormDraft`: a pull
+   request, a new branch's name, a rename, a link's address, a side question or reply), by host and thread,
+   with the drafts' age limit and flush rules. An `approval_resolved` with neither an option nor a device
+   means nobody answered, so its typed words join the draft (a side chat's go to its reply field). A local
+   Skip looks the same on the wire, so the device that skipped marks its entry, until its answer fails or
+   may not have arrived. Secret cards never use it. Review comments being written live with the saved ones,
+   in memory. Text goes only when it was sent, or when the person gives it up in its own box: a send that
+   lands clears what it sent and no more, a generated text fills only fields nobody wrote in since, and an
+   edit displaced by another is stashed. Words added to a thread go straight to its stored draft while no
+   composer shows it (the IDE), or while a queued message is open in the box.
 5. **A recording needs the host only at Stop.** Going offline no longer discards it; stopped while still
    offline, it is kept for Try again. Switching threads still discards. The limit is 20 minutes at about
    32 kbit/s, or just under the host's 25 MiB: the provider call still has one 120 s deadline.
@@ -19668,6 +19675,10 @@ screen went too: an answer typed for a question, an edit of a queued message, a 
   OTA fingerprint: they need a store build. The rest is interface code, but it can reach phones on the current
   store build only if it is published before the native files change.
 - A new full-screen layer outside the shared popups must call `useBackLayer`, or Back skips it.
+- What a dialog, menu or pending state is about is fixed when it opens. The thread pane keys whatever holds
+  such state by host and thread, so the next thread starts with none of it; a git action on its way is kept
+  by thread outside the button (`git-actions/store.ts`), sends every step to the computer it began on, and
+  asks what it still needs on its own thread, not on the one shown by then.
 - Find still counts matches in the Markdown source, so a count can differ from the marks by what markup hides.
 
 ## ADR-261: The desktop proves whose daemon it talks to, and stops making people wait or lose work

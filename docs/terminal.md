@@ -63,7 +63,8 @@ applies to the next character you type or arrow you tap, so `Ctrl` then `c` inte
   at that line, when the file is in the thread's workspace. Paths are read against the workspace, not
   the folder you have changed to, and files Git ignores are not linked. The phone has no IDE, so it
   links no files.
-- Select output and choose **Add to chat** to put it in the thread's draft as a code block.
+- Select output and choose **Add to chat** to put it in the thread's draft as a code block. In the IDE,
+  where the composer is not on screen, a short notice says so.
 
 **Settings → Appearance → Terminal text for screen readers** keeps the output where a screen reader
 can read it. It is off by default because it slows long output.

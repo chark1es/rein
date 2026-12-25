@@ -171,6 +171,12 @@ function filterSupported(groups: Group[], filter: ForgeIssueFilter): boolean {
  * not offered.
  */
 export function IssuesPage() {
+  // Accounts, projects and issues are one computer's: another in front starts afresh.
+  const machine = useApp((state) => state.focus);
+  return <ComputerIssues key={machine ?? ""} />;
+}
+
+function ComputerIssues() {
   const { t } = useTranslation(["issues", "common"]);
   const isPhone = useIsPhone();
   const projects = useProjects((state) => state.projects);
@@ -305,6 +311,7 @@ export function IssuesPage() {
     void (async () => {
       const found: Record<string, ForgeRepoRef> = {};
       for (const project of projects) {
+        if (cancelled) return;
         try {
           const repo = await api().detectRepo(project.path);
           if (repo) found[project.id] = repo;

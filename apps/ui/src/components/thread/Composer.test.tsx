@@ -61,12 +61,12 @@ const mock = vi.hoisted(() => {
       newThreadOpen: boolean;
       phone: boolean;
       layout: { terminalOpen: boolean; view: "thread" | "ide" };
-      composerRestore: {
+      composerRestores: {
         threadId: string;
         token: number;
         prompt: string;
         attachments: unknown[];
-      } | null;
+      }[];
     };
   } = {
     connection: { status: "online" },
@@ -79,7 +79,7 @@ const mock = vi.hoisted(() => {
       newThreadOpen: false,
       phone: false,
       layout: { terminalOpen: false, view: "thread" },
-      composerRestore: null,
+      composerRestores: [],
     },
   };
   return {
@@ -107,6 +107,7 @@ const mock = vi.hoisted(() => {
     setPanelTab: vi.fn(),
     openNewThread: vi.fn(),
     consumeComposerRestore: vi.fn(),
+    toastAddedToDraft: vi.fn(),
     pushToast: vi.fn(),
     openThread: vi.fn(),
     restoreAttachments,
@@ -196,6 +197,7 @@ vi.mock("@/lib/store/appStore", () => ({
   setPanelTab: mock.setPanelTab,
   openNewThread: mock.openNewThread,
   consumeComposerRestore: mock.consumeComposerRestore,
+  toastAddedToDraft: mock.toastAddedToDraft,
   pushToast: mock.pushToast,
   openThread: mock.openThread,
   getClient: () => ({ request: mock.request }),
@@ -547,6 +549,7 @@ beforeEach(() => {
   for (const thread of [THREAD, "thread_other"]) queuedEdits.write([HOST, thread], null);
   mock.addFiles.mockReset();
   mock.pushToast.mockReset();
+  mock.toastAddedToDraft.mockReset();
   flow.advance.mockReset();
   flow.planSendAndNext.mockReset();
   flow.planSendAndNext.mockImplementation(() => flow.advance);
@@ -2451,7 +2454,7 @@ describe("Composer rewind restore", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mock.restoredAttachments.length = 0;
-    mock.state.ui.composerRestore = null;
+    mock.state.ui.composerRestores = [];
   });
 
   it("renders a restored attachment and sends it with the prompt", async () => {
@@ -2462,12 +2465,14 @@ describe("Composer rewind restore", () => {
       size: 12,
       local_path: "/tmp/notes.txt",
     };
-    mock.state.ui.composerRestore = {
-      threadId: THREAD,
-      token: 11,
-      prompt: "the edited prompt",
-      attachments: [attachment],
-    };
+    mock.state.ui.composerRestores = [
+      {
+        threadId: THREAD,
+        token: 11,
+        prompt: "the edited prompt",
+        attachments: [attachment],
+      },
+    ];
     mock.sendMessage.mockResolvedValue("sent");
     renderComposer();
     runAnimationFrames();
@@ -2488,12 +2493,14 @@ describe("Composer rewind restore", () => {
 
   it("puts the restored prompt below the unsent draft and adopts its attachments", () => {
     writeThreadDraft(HOST, THREAD, "my unsent draft");
-    mock.state.ui.composerRestore = {
-      threadId: THREAD,
-      token: 9,
-      prompt: "the edited prompt",
-      attachments: [],
-    };
+    mock.state.ui.composerRestores = [
+      {
+        threadId: THREAD,
+        token: 9,
+        prompt: "the edited prompt",
+        attachments: [],
+      },
+    ];
     renderComposer();
     runAnimationFrames();
     expect(textarea().value).toBe("my unsent draft\n\nthe edited prompt");
@@ -2501,12 +2508,14 @@ describe("Composer rewind restore", () => {
   });
 
   it("adopts the restored prompt once under StrictMode", () => {
-    mock.state.ui.composerRestore = {
-      threadId: THREAD,
-      token: 12,
-      prompt: "the edited prompt",
-      attachments: [],
-    };
+    mock.state.ui.composerRestores = [
+      {
+        threadId: THREAD,
+        token: 12,
+        prompt: "the edited prompt",
+        attachments: [],
+      },
+    ];
     render(
       <StrictMode>
         <WorkspaceFilesContext.Provider value={fileLister}>
@@ -2517,22 +2526,24 @@ describe("Composer rewind restore", () => {
     runAnimationFrames();
     expect(textarea().value).toBe("the edited prompt");
     expect(mock.restoreAttachments).toHaveBeenCalledTimes(1);
-    mock.state.ui.composerRestore = null;
+    mock.state.ui.composerRestores = [];
   });
 
   it("keeps the draft alone when the restore belongs to another thread", () => {
     writeThreadDraft(HOST, THREAD, "my unsent draft");
-    mock.state.ui.composerRestore = {
-      threadId: "other_thread",
-      token: 10,
-      prompt: "elsewhere",
-      attachments: [],
-    };
+    mock.state.ui.composerRestores = [
+      {
+        threadId: "other_thread",
+        token: 10,
+        prompt: "elsewhere",
+        attachments: [],
+      },
+    ];
     renderComposer();
     runAnimationFrames();
     expect(textarea().value).toBe("my unsent draft");
     expect(mock.consumeComposerRestore).not.toHaveBeenCalled();
-    mock.state.ui.composerRestore = null;
+    mock.state.ui.composerRestores = [];
   });
 });
 
@@ -3111,6 +3122,149 @@ describe("follow-up behaviour and queued messages", () => {
     expect(queuedEdits.read([HOST, THREAD])).toBeNull();
   });
 
+  /** Hands the thread words, as Add to chat, Quote and a rewind do. */
+  const handOver = (...prompts: string[]) => {
+    mock.state.ui.composerRestores = prompts.map((prompt, index) => ({
+      threadId: THREAD,
+      token: 900 + index,
+      prompt,
+      attachments: [],
+    }));
+  };
+
+  it("keeps an open edit when words are added to the thread, which go to the draft", () => {
+    const rows = [queuedMessage("qm_one", "queued words")];
+    writeThreadDraft(HOST, THREAD, "a draft");
+    const view = render(showQueued({}, rows));
+    const input = editNewest("half an edit");
+
+    handOver("terminal output", "more output");
+    view.rerender(showQueued({}, rows));
+    mock.state.ui.composerRestores = [];
+
+    expect(input.value).toBe("half an edit");
+    expect(queuedEdits.read([HOST, THREAD])?.text).toBe("half an edit");
+    expect(readThreadDraft(HOST, THREAD)).toBe("a draft\n\nterminal output\n\nmore output");
+    // Nothing on screen changed, so it is said.
+    expect(mock.toastAddedToDraft).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(input.value).toBe("a draft\n\nterminal output\n\nmore output");
+  });
+
+  it("adds words to the next thread, not to the edit left open on the last one", () => {
+    const rows = [queuedMessage("qm_one", "queued words")];
+    writeThreadDraft(HOST, "thread_other", "");
+    const view = render(showQueued({ queued_count: 1 }, rows));
+    editNewest("half an edit");
+    mock.state.ui.composerRestores = [
+      { threadId: "thread_other", token: 950, prompt: "a quote", attachments: [] },
+    ];
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary, thread_id: "thread_other" }} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    mock.state.ui.composerRestores = [];
+    expect(textarea().value).toBe("a quote");
+    expect(readThreadDraft(HOST, "thread_other")).toBe("a quote");
+    expect(queuedEdits.read([HOST, "thread_other"])).toBeNull();
+    expect(queuedEdits.read([HOST, THREAD])?.text).toBe("half an edit");
+    writeThreadDraft(HOST, "thread_other", "");
+  });
+
+  const edit = (messageId: string, text: string) =>
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("rein:edit-queued", {
+          detail: { threadId: THREAD, message: queuedMessage(messageId, text) },
+        }),
+      );
+    });
+  const stashed = () => readStashes(stashKey("thread", HOST, THREAD)).map((stash) => stash.text);
+  const two = () => [
+    queuedMessage("qm_one", "first queued"),
+    queuedMessage("qm_two", "second queued"),
+  ];
+
+  it("stashes a changed edit when another queued message is opened", () => {
+    render(showQueued({}, two()));
+    const input = editNewest("changed second");
+    edit("qm_one", "first queued");
+    expect(input.value).toBe("first queued");
+    expect(stashed()).toEqual(["changed second"]);
+    expect(mock.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: expect.stringContaining("stashed") }),
+    );
+    // An unchanged one leaves nothing behind.
+    edit("qm_two", "second queued");
+    expect(stashed()).toEqual(["changed second"]);
+  });
+
+  it("keeps the changed text when Edit is pressed again on the same message", () => {
+    render(showQueued({}, two()));
+    const input = editNewest("changed second");
+    edit("qm_two", "second queued");
+    expect(input.value).toBe("changed second");
+    expect(stashed()).toEqual([]);
+  });
+
+  it.each([
+    [true, []],
+    [false, ["changed second"]],
+  ])(
+    "opened over a Save on its way (saved: %s), stashes only what was not saved",
+    async (ok, left) => {
+      let answer: (ok: boolean) => void = () => undefined;
+      mock.editQueuedMessage.mockReturnValueOnce(
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+      );
+      render(showQueued({}, two()));
+      const input = editNewest("changed second");
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      edit("qm_one", "first queued");
+      expect(stashed()).toEqual([]);
+      await act(async () => answer(ok));
+      expect(stashed()).toEqual(left);
+      expect(input.value).toBe("first queued");
+    },
+  );
+
+  it("keeps an edit that reopened while the draft's send was on its way", async () => {
+    writeThreadDraft(HOST, THREAD, "the draft");
+    queuedEdits.write([HOST, THREAD], {
+      messageId: "qm_one",
+      originalText: "queued words",
+      text: "half an edit",
+    });
+    let land: (outcome: "sent") => void = () => undefined;
+    mock.sendMessage.mockReturnValueOnce(
+      new Promise<"sent">((resolve) => {
+        land = resolve;
+      }),
+    );
+    // The queue is not loaded yet, so the box holds the draft.
+    mock.state.queues = {};
+    const view = render(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary, ...running, queued_count: 1 }} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+
+    view.rerender(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    expect(textarea().value).toBe("half an edit");
+    await act(async () => land("sent"));
+
+    expect(textarea().value).toBe("half an edit");
+    expect(readThreadDraft(HOST, THREAD)).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(textarea().value).toBe("");
+  });
+
   it("closes a recall when the message starts and its changed text becomes the draft", async () => {
     writeThreadDraft(HOST, THREAD, "");
     flushDrafts();
@@ -3585,7 +3739,7 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
  */
 describe("recall closes on every change that is not a recall step", () => {
   beforeEach(() => {
-    mock.state.ui.composerRestore = null;
+    mock.state.ui.composerRestores = [];
   });
 
   /** Types a draft, then recalls the thread's earlier prompt over it. */
@@ -3604,14 +3758,14 @@ describe("recall closes on every change that is not a recall step", () => {
 
   /** Hands the box a prompt the way a rewind or a quote does. */
   const handBack = (view: ReturnType<typeof renderComposer>, prompt: string, token: number) => {
-    mock.state.ui.composerRestore = { threadId: THREAD, token, prompt, attachments: [] };
+    mock.state.ui.composerRestores = [{ threadId: THREAD, token, prompt, attachments: [] }];
     view.rerender(
       <WorkspaceFilesContext.Provider value={fileLister}>
         <Composer summary={summary} />
       </WorkspaceFilesContext.Provider>,
     );
     runAnimationFrames();
-    mock.state.ui.composerRestore = null;
+    mock.state.ui.composerRestores = [];
   };
 
   /** Sends what is on screen and checks nothing is left to send again. */

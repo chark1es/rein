@@ -228,6 +228,13 @@ Off the happy path, three things hand over to a dialog instead of guessing:
   pull request can be opened from here, the question also offers **Create
   branch & open PR** (see *A new branch from the default branch*).
 
+Each belongs to the thread it is about. Opening another thread closes the push question, and nothing has
+run. A chain already running goes on in its own thread, on the computer it began on: the button shows its
+step again when you come back, and no second git action starts beside it. If it then needs a message or a
+title, a notice names the thread, and the dialog waits there. What you typed in the pull request dialog or
+as a new branch's name is kept for the thread until it is used; Cancel on the push question forgets the
+name.
+
 ### A new branch from the default branch
 
 Threads on the project's own checkout usually start on `main`, where a pull

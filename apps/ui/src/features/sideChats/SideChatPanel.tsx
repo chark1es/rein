@@ -18,6 +18,7 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import { Markdown } from "@/components/thread/Markdown";
+import { useTypedAnswersBack } from "@/components/thread/questionDraft";
 import { ToolGroup } from "@/components/thread/ToolCard";
 import { LimitItemView } from "@/components/thread/TurnBlock";
 import { VisitWhileViewed } from "@/components/thread/VisitWhileViewed";
@@ -26,10 +27,13 @@ import { Tip } from "@/components/ui/tooltip";
 import { citeIntoComposer } from "@/features/composer/cite";
 import { startSideChat, useThreadExtras } from "@/features/threads/extras";
 import type { ThreadSummary } from "@/gen";
+import { useFormDraft } from "@/hooks/use-form-draft";
 import { glyphForThread, isTurnRunning } from "@/lib/agent";
+import { belowDraft } from "@/lib/drafts";
 import { isUnread } from "@/lib/inbox";
 import { isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
-import { ensureThread, openThread, sendMessage, useApp } from "@/lib/store/appStore";
+import { ensureThread, getState, openThread, sendMessage, useApp } from "@/lib/store/appStore";
+import { stableThreadId } from "@/lib/store/machines";
 import type { StreamTurn, ToolItem } from "@/lib/store/projection";
 import { pushToast } from "@/lib/toast";
 import { type ToolCallMode, useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
@@ -41,6 +45,7 @@ import {
   sideChatStart,
   sideChatsOf,
   sideChatTurns,
+  sideQuestion,
 } from "./sideChats";
 
 const NO_TURNS: StreamTurn[] = [];
@@ -108,7 +113,7 @@ export function SideChatPanel({ thread }: { thread: ThreadSummary }) {
         ) : null}
       </div>
       {selected ? (
-        <SideChatView parent={thread} side={selected} />
+        <SideChatView key={selected.thread_id} parent={thread} side={selected} />
       ) : (
         <AskForm parent={thread} supported={supported} />
       )}
@@ -122,7 +127,8 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
   const turns = useApp((state) => state.logs[parent.thread_id]?.turns);
   // Before the transcript loads, the daemon picks the latest finished turn.
   const start = sideChatStart(turns);
-  const [question, setQuestion] = useState("");
+  const written = useFormDraft(sideQuestion(parent));
+  const question = written.typed.text ?? "";
   const [busy, setBusy] = useState(false);
   const reason = !supported
     ? t("sideChat.unsupported")
@@ -133,12 +139,15 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
     if (reason !== null || start === "none" || busy || !question.trim()) return;
+    const sent = written.read();
+    // The thread as every computer knows it: another may be in front by then.
+    const own = stableThreadId(parent.thread_id, getState().focus);
     setBusy(true);
     const id = await startSideChat(parent.thread_id, start, question);
     setBusy(false);
     if (id) {
-      setQuestion("");
-      selectSideChat(parent.thread_id, id);
+      written.clear(sent);
+      selectSideChat(own, id);
     }
   };
 
@@ -150,7 +159,7 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
         placeholder={t("sideChat.placeholder")}
         value={question}
         disabled={reason !== null || busy}
-        onChange={(event) => setQuestion(event.currentTarget.value)}
+        onChange={(event) => written.type({ text: event.currentTarget.value })}
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
           // An IME's confirming Enter (Safari: keyCode 229) never submits.
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -183,7 +192,14 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
   // The side chat's own tool-call mode on this device (its header's choice
   // when opened as a thread), else the device setting, like any thread.
   const toolCallMode = useThreadToolCallMode(side.thread_id);
-  const [reply, setReply] = useState("");
+  const written = useFormDraft(["side-reply", side.host, side.thread_id]);
+  const reply = written.typed.text ?? "";
+  // What was typed for a question that ended unanswered comes back here, where
+  // it was typed (ADR-260).
+  useTypedAnswersBack(side.host, side.thread_id, (words) => {
+    const now = written.read().text ?? "";
+    if (!now.includes(words)) written.type({ text: belowDraft(now, words, "\n") });
+  });
   const endRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -212,9 +228,13 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
       pushToast({ variant: "error", title: t("sideChat.notInSideChat") });
       return;
     }
-    setReply("");
+    written.clear();
     const result = await sendMessage(side.thread_id, text);
-    if (result === "failed") setReply(text);
+    // Not sent, or maybe not: it comes back before what was typed since.
+    if (result === "failed" || result === "unclear") {
+      const now = written.read().text ?? "";
+      written.type({ text: now.trim() ? belowDraft(text, now) : text });
+    }
   };
 
   return (
@@ -264,7 +284,7 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
           placeholder={t("sideChat.followUp")}
           value={reply}
           className="min-h-10"
-          onChange={(event) => setReply(event.currentTarget.value)}
+          onChange={(event) => written.type({ text: event.currentTarget.value })}
           onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
             // The composer's Enter rules: an IME's confirming Enter (Safari
             // sends it as keyCode 229) and an on-screen keyboard's plain

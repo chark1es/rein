@@ -80,7 +80,9 @@
     "submit": "创建拉取请求",
     "submitting": "正在创建…",
     "opened": "已创建 {{repo}}#{{number}}。",
-    "failed": "未能创建拉取请求。"
+    "failed": "未能创建拉取请求。",
+    "moved": "此线程已不在 {{branch}} 上。请选择要从哪个线程创建；你填写的内容已保留。",
+    "movedNoThread": "此线程已不在 {{branch}} 上，也没有其他线程可以在这里创建拉取请求。你填写的内容已保留。"
   },
   "detail": {
     "label": "拉取请求",
@@ -187,7 +189,8 @@
     "openThreadFirstBody": "智能体需要工作区、harness 和模型才能接收 PR。",
     "handed": "已将 #{{number}} 交给 {{title}}。",
     "handedBody": "智能体会带着 PR 上下文开始工作，未经审批不会推送。",
-    "handFailed": "未能将 PR 交给智能体。"
+    "handFailed": "未能将 PR 交给智能体。",
+    "openThread": "打开线程"
   },
   "linked": {
     "items": "关联项",

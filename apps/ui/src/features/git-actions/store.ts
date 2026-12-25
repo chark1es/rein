@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import type {
   ClientRequest,
@@ -7,8 +7,15 @@ import type {
   GitTarget,
   GitThreadStatus,
   ResponseBody,
+  ThreadSummary,
 } from "@/gen";
-import { getClient } from "@/lib/store/appStore";
+import { useLatest } from "@/hooks/use-latest";
+import { i18n } from "@/lib/i18n";
+import { clientFor, getClient } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
+
+import type { ChainPhase } from "./chain";
+import type { ForgeContext, GitChainAction } from "./logic";
 
 /**
  * Typed git-action requests for the thread surface.
@@ -284,7 +291,114 @@ export function useCommitDraft(threadId: string): CommitDraft {
   return useSyncExternalStore(subscribeDrafts, read, read);
 }
 
-/** The live client. */
-export function gitActionsApi(): GitActionsApi {
-  return new GitActionsApi((request, options) => getClient().request(request, options));
+/**
+ * Requests to one computer, the one that was in front when a thread was shown
+ * (`null` while none is). A chain of requests goes on there, whichever
+ * computer comes to the front between two of them.
+ */
+export function requestTo(machine: MachineKey | null): GitActionsRequest {
+  return async (request, options) => {
+    const client = machine === null ? getClient() : clientFor(machine);
+    if (!client) throw new Error(i18n.t("shell:errors.notConnected.message"));
+    return client.request(request, options);
+  };
+}
+
+/** The live client of the computer `machine`. */
+export function gitActionsApi(machine: MachineKey | null): GitActionsApi {
+  return new GitActionsApi(requestTo(machine));
+}
+
+/** A thread across every computer, for what is kept about its git actions. */
+export function gitThreadKey(summary: Pick<ThreadSummary, "host" | "thread_id">): string {
+  return `${summary.host}/${summary.thread_id}`;
+}
+
+/** What a thread's git action is doing: a chain's step, or one of its own. */
+export type GitStep = ChainPhase | "pulling" | "creating_branch";
+
+/**
+ * The git action each thread has running (`null` before its first step). It
+ * outlives the button and the panel: opening another thread does not stop it,
+ * and coming back neither forgets it nor allows a second one beside it.
+ */
+const running = new Map<string, GitStep | null>();
+const runningListeners = new Set<() => void>();
+
+function runningChanged(): void {
+  for (const listener of [...runningListeners]) listener();
+}
+
+/** Claims a thread for one git action; false while it has another. */
+export function startGitAction(thread: string, step: GitStep | null = null): boolean {
+  if (running.has(thread)) return false;
+  running.set(thread, step);
+  runningChanged();
+  return true;
+}
+
+export function setGitStep(thread: string, step: GitStep): void {
+  if (!running.has(thread)) return;
+  running.set(thread, step);
+  runningChanged();
+}
+
+export function endGitAction(thread: string): void {
+  if (running.delete(thread)) runningChanged();
+}
+
+/** The step a thread's git action is at; `undefined` while none runs. */
+export function useGitStep(thread: string): GitStep | null | undefined {
+  const read = () => running.get(thread);
+  return useSyncExternalStore(
+    (listener) => {
+      runningListeners.add(listener);
+      return () => runningListeners.delete(listener);
+    },
+    read,
+    read,
+  );
+}
+
+/** What a chain needs from the person to go on, with what it was decided from. */
+export type GitQuestion =
+  | {
+      kind: "message";
+      action: GitChainAction;
+      status: GitThreadStatus;
+      forge: ForgeContext;
+      error?: string;
+    }
+  | { kind: "details"; status: GitThreadStatus; forge: ForgeContext };
+
+const questions = new Map<string, GitQuestion>();
+const askers = new Map<string, () => void>();
+
+/**
+ * Asks on the thread the chain ran for: now when its button is on screen
+ * (true), else when the thread is opened again. Never on another thread.
+ */
+export function askGitQuestion(thread: string, question: GitQuestion): boolean {
+  questions.set(thread, question);
+  const ask = askers.get(thread);
+  ask?.();
+  return ask !== undefined;
+}
+
+/** Hands `onQuestion` what waits for `thread`, and what is asked while it is shown. */
+export function useGitQuestions(thread: string, onQuestion: (question: GitQuestion) => void): void {
+  const latest = useLatest(onQuestion);
+  useEffect(() => {
+    const ask = () => {
+      const question = questions.get(thread);
+      if (!question) return;
+      questions.delete(thread);
+      latest.current(question);
+    };
+    askers.set(thread, ask);
+    ask();
+    return () => {
+      if (askers.get(thread) === ask) askers.delete(thread);
+    };
+  }, [thread]);
 }

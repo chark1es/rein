@@ -81,7 +81,9 @@
     "submit": "Open pull request",
     "submitting": "Opening…",
     "opened": "Opened {{repo}}#{{number}}.",
-    "failed": "The pull request was not opened."
+    "failed": "The pull request was not opened.",
+    "moved": "This thread is no longer on {{branch}}. Choose the thread to open from; your text is kept.",
+    "movedNoThread": "This thread is no longer on {{branch}}, and no other thread can open a pull request here. Your text is kept."
   },
   "detail": {
     "label": "Pull request",
@@ -190,7 +192,8 @@
     "openThreadFirstBody": "The agent needs a workspace, harness and model to receive the PR.",
     "handed": "Handed #{{number}} to {{title}}.",
     "handedBody": "The agent starts with the PR context and won't push without approval.",
-    "handFailed": "The PR was not handed to an agent."
+    "handFailed": "The PR was not handed to an agent.",
+    "openThread": "Open thread"
   },
   "linked": {
     "items": "Linked items",

@@ -44,7 +44,8 @@
   "edit": {
     "title": "Editing a queued message",
     "titleNoSteer": "Editing a queued message · this agent cannot take it mid-turn",
-    "stashed": "The message left the queue before you saved it. Your edit is stashed."
+    "stashed": "The message left the queue before you saved it. Your edit is stashed.",
+    "stashedOther": "Your unsaved edit of the other message is stashed."
   },
   "attach": {
     "label": "Attach files",

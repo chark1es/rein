@@ -75,12 +75,15 @@ import type {
   PrLinkedThread,
   ThreadSummary,
 } from "@/gen";
+import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
+import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { glyphForThread } from "@/lib/agent";
 import { userSeed } from "@/lib/entities";
 import { formatAge, formatList, formatNumber, formatRelativeTime } from "@/lib/i18n";
+import { formDrafts } from "@/lib/sideDrafts";
 import { getClient, navigate, openThread, pushToast, useApp } from "@/lib/store/appStore";
-import { frontThreadId } from "@/lib/store/machines";
+import { frontThreadId, stableThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 
 const api = () => new ForgeApi((request) => getClient().request(request));
@@ -403,7 +406,13 @@ function NoRepo({ onSettings }: { onSettings: () => void }) {
   );
 }
 
+/** Accounts, repositories and pull requests are one computer's: another in front starts afresh. */
 export function PullRequestsPage() {
+  const machine = useApp((state) => state.focus);
+  return <ComputerPullRequests key={machine ?? ""} />;
+}
+
+function ComputerPullRequests() {
   const { t } = useTranslation(["pullRequests", "common"]);
   const isPhone = useIsPhone();
   const threads = useApp((state) => state.threads);
@@ -420,6 +429,10 @@ export function PullRequestsPage() {
   const [workspaceRepos, setWorkspaceRepos] = useState<ReadonlyMap<string, ForgeRemote[]>>(
     () => new Map(),
   );
+  /** The remotes last read, for a workspace that cannot be read now. */
+  const knownRepos = useLatest(workspaceRepos);
+  /** The repository on screen, for an answer about the one before. */
+  const shownRepo = useLatest(repo);
   const [defaultBranch, setDefaultBranch] = useState<string | null>(null);
   const [detecting, setDetecting] = useState(true);
   const [filter, setFilter] = useState<FilterKey>("open");
@@ -510,10 +523,14 @@ export function PullRequestsPage() {
     void (async () => {
       const found = new Map<string, ForgeRemote[]>();
       for (const workspace of JSON.parse(workspaceKey) as string[]) {
+        if (cancelled) return;
         try {
           found.set(workspace, await api().detectRepo(workspace));
         } catch {
-          // A workspace without a forge remote is not an error.
+          // A workspace without a forge remote is not an error, and one that
+          // cannot be read during a dropped connection keeps its remotes.
+          const known = knownRepos.current.get(workspace);
+          if (known) found.set(workspace, known);
         }
       }
       if (cancelled) return;
@@ -595,8 +612,10 @@ export function PullRequestsPage() {
     setReloadNonce((value) => value + 1);
   };
 
-  if (loadingAccounts) return <PrSkeleton />;
-  if (accountsError) {
+  // Read again after a dropped connection, the accounts already here stay, and
+  // with them the page and what is being written on it.
+  if (loadingAccounts && accounts.length === 0) return <PrSkeleton />;
+  if (accountsError && accounts.length === 0) {
     return (
       <main className="q-main" aria-label={t("title")}>
         <div className="q-page">
@@ -623,6 +642,7 @@ export function PullRequestsPage() {
   if (selected !== null && repo) {
     return (
       <PrDetail
+        key={`${repoKey(repo)}#${selected}`}
         repo={repo}
         number={selected}
         accounts={accounts}
@@ -677,18 +697,14 @@ export function PullRequestsPage() {
         {repos.length > 1 ? (
           <ChipSelect
             label={t("repository")}
-            value={`${repo.forge}:${repo.base_url}:${repo.owner}/${repo.repo}`}
+            value={repoKey(repo)}
             options={repos.map((item) => ({
-              value: `${item.repo.forge}:${item.repo.base_url}:${item.repo.owner}/${item.repo.repo}`,
+              value: repoKey(item.repo),
               label: `${item.repo.owner}/${item.repo.repo}`,
               hint: item.remote,
             }))}
             onChange={(value) => {
-              const next = repos.find(
-                (item) =>
-                  `${item.repo.forge}:${item.repo.base_url}:${item.repo.owner}/${item.repo.repo}` ===
-                  value,
-              );
+              const next = repos.find((item) => repoKey(item.repo) === value);
               if (next) {
                 setRepo(next.repo);
                 setPage(1);
@@ -716,13 +732,17 @@ export function PullRequestsPage() {
           ))}
         </SegmentedControl>
         <OpenPrButton
+          key={repoKey(repo)}
           repo={repo}
           threads={branchThreads}
           defaultBranch={defaultBranch}
           account={account}
-          onOpened={(pr) => {
+          onOpened={(pr, shown) => {
+            // The list may be another repository's by now, and the person may
+            // be reading something else.
+            if (!shownRepo.current || !sameRepo(shownRepo.current, repo)) return;
             setPrs((current) => [pr.summary, ...current]);
-            setSelected(pr.summary.number);
+            if (shown) setSelected(pr.summary.number);
           }}
         />
         {isPhone ? null : (
@@ -859,6 +879,26 @@ export function PullRequestsPage() {
   );
 }
 
+/** What a pull request is opened from: a thread, the branch it was on then, and its title. */
+type PrHead = { host: string; threadId: string; branch: string; title: string };
+
+/** `thread` as it is now, or null without a branch. */
+function headOf(thread: ThreadSummary): PrHead | null {
+  const { host, thread_id: threadId, branch, title } = thread;
+  return branch ? { host, threadId, branch, title } : null;
+}
+
+/** Names a repository across every forge. */
+function repoKey(repo: ForgeRepoRef): string {
+  return `${repo.forge}:${repo.base_url}:${repo.owner}/${repo.repo}`;
+}
+
+/** Where the text of a pull request to `repo` is kept until it is open. */
+function openPrDraft(repo: ForgeRepoRef, head: PrHead | null): string[] {
+  return ["open-pr", repoKey(repo), head?.host ?? "", head?.threadId ?? ""];
+}
+
+/** The page keys it by repository: another one never shows its dialog or its text. */
 function OpenPrButton({
   repo,
   threads,
@@ -871,63 +911,80 @@ function OpenPrButton({
   threads: ThreadSummary[];
   defaultBranch: string | null;
   account: ForgeAccount | undefined;
-  onOpened: (pr: ForgePullRequest) => void;
+  /** `shown`: the dialog it was opened from is still there. */
+  onOpened: (pr: ForgePullRequest, shown: boolean) => void;
 }) {
   const { t } = useTranslation(["pullRequests", "common"]);
   const [open, setOpen] = useState(false);
-  const [threadId, setThreadId] = useState<string | null>(null);
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
-  const [base, setBase] = useState("");
+  /**
+   * What the dialog opens from. It stays with this thread and branch: it never
+   * stands for another one because the thread changed branch or went.
+   */
+  const [head, setHead] = useState<PrHead | null>(null);
   const [busy, setBusy] = useState(false);
-  const thread = threads.find((item) => item.thread_id === threadId) ?? threads[0];
+  /** The dialog on screen, for an answer that outlives it. */
+  const shown = useRef<object | null>(null);
+  useEffect(
+    () => () => {
+      shown.current = null;
+    },
+    [],
+  );
+  const ready =
+    head !== null &&
+    threads.some((item) => item.thread_id === head.threadId && item.branch === head.branch);
+  const written = useFormDraft(openPrDraft(repo, head));
+  const title = written.typed.title ?? head?.title ?? "";
+  const body = written.typed.body ?? "";
+  const base = written.typed.base ?? defaultBranch ?? "main";
 
-  if (!thread?.branch) {
-    return (
-      <button type="button" className="q-btn secondary" disabled title={t("open.needsThread")}>
-        <GitPullRequestIcon className="q-icon s14" aria-hidden /> {t("open.button")}
-      </button>
-    );
-  }
-  if (!account) {
-    return (
-      <button
-        type="button"
-        className="q-btn secondary"
-        disabled
-        title={t("open.noAccount", { forge: forgeLabel(repo.forge) })}
-      >
-        <GitPullRequestIcon className="q-icon s14" aria-hidden /> {t("open.button")}
-      </button>
-    );
-  }
+  const close = () => {
+    shown.current = null;
+    setOpen(false);
+  };
 
   const start = () => {
-    // The dialog stays with this thread while others become more active.
-    setThreadId(thread.thread_id);
-    setTitle(thread.title);
-    setBase(defaultBranch ?? "main");
+    const next = threads[0] ? headOf(threads[0]) : null;
+    if (!next) return;
+    dropEmptyFields(openPrDraft(repo, next), ["title", "base"]);
+    shown.current = {};
+    setHead(next);
     setOpen(true);
   };
 
-  const choose = (next: string) => {
-    const chosen = threads.find((item) => item.thread_id === next);
-    if (!chosen) return;
-    setThreadId(next);
-    // A title the person wrote stays.
-    setTitle((current) => (current === thread.title ? chosen.title : current));
+  const choose = (threadId: string) => {
+    const thread = threads.find((item) => item.thread_id === threadId);
+    const next = thread ? headOf(thread) : null;
+    if (!next) return;
+    // The text goes along to a thread that has none of its own.
+    const text = written.read();
+    const to = openPrDraft(repo, next);
+    if (
+      threadId !== head?.threadId &&
+      Object.keys(text).length > 0 &&
+      formDrafts.read(to) === null
+    ) {
+      formDrafts.write(to, text);
+      written.clear();
+    }
+    setHead(next);
   };
 
   const submit = async () => {
+    if (!head || !ready) return;
+    const dialog = shown.current;
+    const sent = written.read();
     setBusy(true);
     try {
-      const pr = await api().openPr(thread.thread_id, repo, title, body, base);
+      const pr = await api().openPr(head.threadId, repo, title, body, base);
       pushToast({
         title: t("open.opened", { repo: `${repo.owner}/${repo.repo}`, number: pr.summary.number }),
         variant: "success",
       });
-      setOpen(false);
-      onOpened(pr);
+      written.clear(sent);
+      const here = dialog !== null && shown.current === dialog;
+      if (here) close();
+      onOpened(pr, here);
     } catch (cause) {
       pushToast({
         title: t("open.failed"),
@@ -939,37 +996,64 @@ function OpenPrButton({
     }
   };
 
+  const first = threads[0];
+  const refused = !first
+    ? t("open.needsThread")
+    : !account
+      ? t("open.noAccount", { forge: forgeLabel(repo.forge) })
+      : null;
+  // Why an open dialog cannot go on; its text stays.
+  const blocked = !head
+    ? null
+    : !ready
+      ? t(first ? "open.moved" : "open.movedNoThread", { branch: head.branch })
+      : account
+        ? null
+        : refused;
+
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <button type="button" className="q-btn secondary" onClick={start}>
+    <Dialog open={open} onOpenChange={(next) => (next ? undefined : close())}>
+      <button
+        type="button"
+        className="q-btn secondary"
+        disabled={refused !== null}
+        title={refused ?? undefined}
+        onClick={start}
+      >
         <GitPullRequestIcon className="q-icon s14" aria-hidden /> {t("open.button")}
       </button>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{t("open.title", { branch: thread.branch })}</DialogTitle>
+          <DialogTitle>{t("open.title", { branch: head?.branch ?? "" })}</DialogTitle>
           <DialogDescription>
             {t("open.description", { forge: forgeLabel(repo.forge) })}
           </DialogDescription>
         </DialogHeader>
         <DialogBody>
-          {threads.length > 1 ? (
+          {threads.length > 1 || (!ready && first) ? (
             <div className="q-field" style={{ display: "block" }}>
               <span className="t">{t("open.thread")}</span>
               <ChipSelect
                 block
                 label={t("open.thread")}
-                value={thread.thread_id}
+                placeholder={t("open.thread")}
+                value={ready ? (head?.threadId ?? "") : ""}
                 options={threadOptions(threads)}
                 onChange={choose}
               />
             </div>
+          ) : null}
+          {blocked ? (
+            <p className="q-field-error" role="alert">
+              {blocked}
+            </p>
           ) : null}
           <label className="q-field" style={{ display: "block" }}>
             <span className="t">{t("open.titleField")}</span>
             <input
               className="q-input"
               value={title}
-              onChange={(event) => setTitle(event.target.value)}
+              onChange={(event) => written.type({ title: event.target.value })}
               aria-label={t("open.titleLabel")}
             />
           </label>
@@ -978,7 +1062,7 @@ function OpenPrButton({
             <input
               className="q-input"
               value={base}
-              onChange={(event) => setBase(event.target.value)}
+              onChange={(event) => written.type({ base: event.target.value })}
               aria-label={t("open.base")}
             />
           </label>
@@ -988,17 +1072,17 @@ function OpenPrButton({
               className="q-input"
               rows={4}
               value={body}
-              onChange={(event) => setBody(event.target.value)}
+              onChange={(event) => written.type({ body: event.target.value })}
               aria-label={t("open.descriptionLabel")}
             />
           </label>
         </DialogBody>
         <DialogFooter>
-          <Button variant="ghost" onClick={() => setOpen(false)}>
+          <Button variant="ghost" onClick={close}>
             {t("common:cancel")}
           </Button>
           <Button
-            disabled={busy || title.trim() === "" || base.trim() === ""}
+            disabled={busy || blocked !== null || title.trim() === "" || base.trim() === ""}
             onClick={() => void submit()}
           >
             {busy ? t("open.submitting") : t("open.submit")}
@@ -1097,6 +1181,15 @@ function PrDetail({
   const [commentBusy, setCommentBusy] = useState(false);
   const [handoff, setHandoff] = useState<string | null>(null);
   const [handBusy, setHandBusy] = useState(false);
+  const machine = useApp((state) => state.focus);
+  /** This pull request is on screen: a late answer opens nothing over another page. */
+  const onScreen = useRef(false);
+  useEffect(() => {
+    onScreen.current = true;
+    return () => {
+      onScreen.current = false;
+    };
+  }, []);
   const [linkedThreads, setLinkedThreads] = useState<PrLinkedThread[]>([]);
   const [chosenThreadId, setChosenThreadId] = useState<string | null>(null);
 
@@ -1496,12 +1589,15 @@ function PrDetail({
         },
         thread?.thread_id ?? null,
       );
+      const here = onScreen.current;
+      const open = () => openThread(stableThreadId(result.thread_id, machine));
       pushToast({
         title: t("toast.handed", { number, title: agentThread.title }),
         description: t("toast.handedBody"),
         variant: "success",
+        ...(here ? {} : { action: { label: t("toast.openThread"), onClick: open } }),
       });
-      openThread(result.thread_id);
+      if (here) open();
     } catch (cause) {
       pushToast({
         title: t("toast.handFailed"),

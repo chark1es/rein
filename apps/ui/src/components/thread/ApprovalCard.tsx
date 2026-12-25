@@ -89,8 +89,8 @@ function ApprovalCardBody({
 
   const respond = (kind: ApprovalDecision, optionId?: string) => {
     if (waiting) return;
-    if (optionId === undefined) draft.leave();
-    void respondApproval(threadId, first.approvalId, kind, optionId);
+    const answer = respondApproval(threadId, first.approvalId, kind, optionId);
+    if (optionId === undefined) draft.leave(answer);
   };
   const isQuestion = first.approvalKind === "question";
   const isPlan = first.approvalKind === "plan";

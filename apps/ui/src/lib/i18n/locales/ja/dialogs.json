@@ -297,7 +297,13 @@
     },
     "pulled": "{{upstream}} から {{branch}} をプルしました。",
     "editMessage": "メッセージを編集",
-    "alreadyOpen": "{{ref}} はすでに開いています。"
+    "alreadyOpen": "{{ref}} はすでに開いています。",
+    "unfinished": {
+      "message": "「{{thread}}」を続けるにはコミットメッセージが必要です。",
+      "details": "「{{thread}}」を続けるにはプルリクエストのタイトルが必要です。",
+      "untitled": "新しいスレッド",
+      "open": "スレッドを開く"
+    }
   },
   "guest": {
     "title": "ゲストと共有",

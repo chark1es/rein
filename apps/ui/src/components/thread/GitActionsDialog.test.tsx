@@ -10,10 +10,12 @@ const pushToast = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request }),
+  useApp: (select: (state: unknown) => unknown) => select({ focus: null }),
   pushToast,
 }));
 
 import { clearCommitDraft } from "@/features/git-actions/store";
+import { formDrafts } from "@/lib/sideDrafts";
 
 import { CreatePullRequestDialog, GitActionsDialog } from "./GitActionsDialog";
 
@@ -33,6 +35,7 @@ const STATUS: GitThreadStatus = {
 
 const THREAD = {
   thread_id: "th_1",
+  host: "host_a",
   title: "Add the widget",
   workspace_path: "/work/widget",
   branch: "feature/widget",
@@ -552,9 +555,12 @@ describe("GitActionsDialog", () => {
 });
 
 describe("CreatePullRequestDialog", () => {
+  const written = ["pull-request", "host_a", "th_1"];
+
   beforeEach(() => {
     request.mockReset();
     pushToast.mockReset();
+    formDrafts.write(written, null);
   });
 
   afterEach(cleanup);
@@ -635,7 +641,7 @@ describe("CreatePullRequestDialog", () => {
       "Typed by me",
     );
 
-    // A fresh open does seed the new title.
+    // The typed title is there again; an emptied one is seeded with the new title.
     rerender(
       <CreatePullRequestDialog
         summary={{ ...THREAD, title: "A generated title arrived" }}
@@ -652,11 +658,63 @@ describe("CreatePullRequestDialog", () => {
         onOpenChange={onOpenChange}
       />,
     );
+    const title = async () =>
+      ((await screen.findByLabelText("Pull request title")) as HTMLInputElement).value;
+    expect(await title()).toBe("Typed by me");
+    fireEvent.change(screen.getByLabelText("Pull request title"), { target: { value: "" } });
+    cleanup();
+    render(
+      <CreatePullRequestDialog
+        summary={{ ...THREAD, title: "A generated title arrived" }}
+        status={STATUS}
+        open
+        onOpenChange={onOpenChange}
+      />,
+    );
+    expect(await title()).toBe("A generated title arrived");
+  });
+
+  it("keeps what is typed while Generate works, and after a request that failed", async () => {
+    let generated: (text: unknown) => void = () => undefined;
+    respond((body) => {
+      if (body.type === "forge_detect_repo") {
+        return { type: "forge_repos", repos: [{ remote: "origin", repo: REPO }] };
+      }
+      if (body.type === "generate_pull_request_text") {
+        return new Promise((resolve) => {
+          generated = resolve;
+        });
+      }
+      throw new Error("the forge refused it");
+    });
+    const dialog = (
+      <CreatePullRequestDialog summary={THREAD} status={STATUS} open onOpenChange={() => {}} />
+    );
+    const view = render(dialog);
+    await screen.findByText(/acme\/widget/);
+    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    fireEvent.change(screen.getByLabelText("Pull request description"), {
+      target: { value: "My own words" },
+    });
+    await act(async () =>
+      generated({ type: "generated_pull_request_text", title: "A title", body: "Generated" }),
+    );
+    const value = (label: string) => (screen.getByLabelText(label) as HTMLInputElement).value;
+    expect(value("Pull request title")).toBe("A title");
+    expect(value("Pull request description")).toBe("My own words");
+
+    // Another thread came on screen before the forge answered: the error is
+    // said, and the words are there on the way back.
+    fireEvent.click(screen.getByRole("button", { name: "Open pull request" }));
+    view.unmount();
     await waitFor(() =>
-      expect((screen.getByLabelText("Pull request title") as HTMLInputElement).value).toBe(
-        "A generated title arrived",
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ variant: "error", description: "the forge refused it" }),
       ),
     );
+    render(dialog);
+    expect(value("Pull request description")).toBe("My own words");
   });
 
   it("leaves a missing default branch empty and says what to do", async () => {

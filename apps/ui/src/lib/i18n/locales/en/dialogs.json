@@ -303,7 +303,13 @@
     },
     "pulled": "Pulled {{branch}} from {{upstream}}.",
     "editMessage": "Edit message",
-    "alreadyOpen": "{{ref}} is already open."
+    "alreadyOpen": "{{ref}} is already open.",
+    "unfinished": {
+      "message": "“{{thread}}” needs a commit message to go on.",
+      "details": "“{{thread}}” needs a pull request title to go on.",
+      "untitled": "New thread",
+      "open": "Open thread"
+    }
   },
   "guest": {
     "title": "Share with guest",

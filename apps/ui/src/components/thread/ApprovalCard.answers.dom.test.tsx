@@ -12,7 +12,7 @@ import { installPopupStubs } from "@/test/popups";
 import { ApprovalCard } from "./ApprovalCard";
 import { PhoneApprovalSheet } from "./PhoneApproval";
 
-const respondApproval = vi.hoisted(() => vi.fn(async () => {}));
+const respondApproval = vi.hoisted(() => vi.fn(async () => true));
 vi.mock("@/lib/store/appStore", async (original) => ({
   ...(await original<typeof import("@/lib/store/appStore")>()),
   respondApproval,
@@ -190,6 +190,25 @@ describe("an answer not sent yet (ADR-260)", () => {
     fireEvent.change(field(), { target: { value: "dark green" } });
     fireEvent.click(screen.getByRole("button", { name: "Skip" }));
     expect(approvalDrafts.read([thread.host, thread.thread_id, "d1"])?.left).toBe(true);
+  });
+
+  it("is handed back after a Skip that did not go, also with the card gone", async () => {
+    seed(question);
+    let answer: (taken: boolean) => void = () => undefined;
+    respondApproval.mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const view = render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    fireEvent.change(field(), { target: { value: "dark green" } });
+    fireEvent.click(screen.getByRole("button", { name: "Skip" }));
+    view.unmount();
+    answer(false);
+    await Promise.resolve();
+    const kept = approvalDrafts.read([thread.host, thread.thread_id, "d1"]);
+    expect(kept?.answers[0]?.text).toBe("dark green");
+    expect(kept?.left).toBeUndefined();
   });
 });
 

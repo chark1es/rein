@@ -44,6 +44,7 @@ import {
   addReviewComment,
   commentRange,
   deleteReviewComment,
+  editReviewComment,
   followQuote,
   lineIndex,
   moveReviewComments,
@@ -51,6 +52,8 @@ import {
   type ReviewQuote,
   updateReviewComment,
   useReviewComments,
+  useReviewDraft,
+  useReviewEdits,
 } from "./reviewComments";
 import { type DiffSource, describeSource, diffScopeKey, resolvedAgainst } from "./sources";
 import { setHideWhitespace, useHideWhitespace } from "./whitespace";
@@ -129,12 +132,6 @@ function fileTitle(file: FsDiffFile): string {
 }
 
 type LineSelection = { anchor: number; focus: number };
-
-/**
- * The comment being written. It holds the lines it quotes, not their place in
- * the pane, so a diff that is read again underneath moves it with its lines.
- */
-type CommentDraft = { quote: ReviewQuote; text: string; opened: number };
 
 /** Diff lines mounted per page; "Show more" adds another page. */
 export const LINE_PAGE = 2_000;
@@ -420,8 +417,12 @@ export function DiffView({
   // picking that branch by name is the same comparison.
   const scopeKey = diffScopeKey(resolvedAgainst(diff?.against ?? null, files?.base ?? null));
   const [selection, setSelection] = useState<LineSelection | null>(null);
-  const [draft, setDraft] = useState<CommentDraft | null>(null);
-  const [edits, setEdits] = useState<Record<string, string>>({});
+  // The comment being written stays with the file and scope it is about: it is
+  // there again when the person comes back to them.
+  const [draft, setDraft] = useReviewDraft({ threadId, path, scope: scopeKey });
+  /** Counts the times a comment box was opened here, each of which takes the focus. */
+  const [draftOpened, setDraftOpened] = useState(0);
+  const edits = useReviewEdits();
   // A large new file (a lockfile, a generated bundle) is tens of thousands of
   // rows; mounting them all at once holds the page for seconds, so they arrive
   // a page at a time. These are the line ranges "Show more" clicks mounted,
@@ -465,8 +466,8 @@ export function DiffView({
   const follow = <T extends ReviewQuote>(quote: T): T | null =>
     sides ? followQuote(quote, sides[quote.side]) : quote;
 
-  // A new file or scope is a new set of lines: nothing selected or written on
-  // the old one belongs to it. The same file read again keeps both.
+  // A new file or scope is a new set of lines: nothing selected on the old one
+  // belongs to it. The same file read again keeps the selection.
   const diffKey = `${path ?? ""}\u0000${source}\u0000${scopeKey}`;
   const shown = useRef({ key: diffKey, visible });
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new key or new lines are the triggers.
@@ -475,7 +476,6 @@ export function DiffView({
     shown.current = { key: diffKey, visible };
     if (before.key !== diffKey) {
       setSelection(null);
-      setDraft(null);
       setExpanded([]);
       return;
     }
@@ -530,11 +530,10 @@ export function DiffView({
         current && current.quote !== draftQuote ? { ...current, quote: draftQuote } : current,
       );
     }
-  }, [draftQuote]);
+  }, [draftQuote, setDraft]);
   const draftField = useRef<HTMLTextAreaElement | null>(null);
-  const draftOpened = draft?.opened;
   useEffect(() => {
-    if (draftOpened !== undefined) draftField.current?.focus();
+    if (draftOpened > 0) draftField.current?.focus();
   }, [draftOpened]);
   // Lines that vanish under the draft move it to the list below, and with it
   // the focus its box had.
@@ -555,7 +554,7 @@ export function DiffView({
       source,
       sourceLabel: scopeLabel,
     });
-    setDraft(null);
+    setDraft(() => null);
   };
 
   // Which lines are in the DOM: the first pages, plus a window around every
@@ -616,11 +615,8 @@ export function DiffView({
     const quote = commentRange(visible, range.anchor, range.focus);
     if (!quote) return;
     setSelection(range);
-    setDraft((current) => ({
-      quote,
-      text: current?.text ?? "",
-      opened: (current?.opened ?? 0) + 1,
-    }));
+    setDraft((current) => ({ quote, text: current?.text ?? "" }));
+    setDraftOpened((count) => count + 1);
   };
 
   if (loading) {
@@ -755,11 +751,7 @@ export function DiffView({
       <CommentNote
         comment={comment}
         edit={edits[comment.id]}
-        onEdit={(text) =>
-          setEdits(({ [comment.id]: _old, ...rest }) =>
-            text === null ? rest : { ...rest, [comment.id]: text },
-          )
-        }
+        onEdit={(text) => editReviewComment(comment.id, text)}
         onUpdate={(text) => updateReviewComment(comment.id, text)}
         onDelete={() => deleteReviewComment(comment.id)}
       />
@@ -773,7 +765,7 @@ export function DiffView({
         field={draftField}
         onText={(text) => setDraft((current) => (current ? { ...current, text } : current))}
         onSubmit={addComment}
-        onCancel={() => setDraft(null)}
+        onCancel={() => setDraft(() => null)}
       />
     </div>
   ) : null;
@@ -1115,7 +1107,8 @@ export function DiffView({
                         return;
                       }
                       if (event.key === "Escape") {
-                        setDraft(null);
+                        // Text is given up in its own box, never from a line.
+                        setDraft((current) => (current?.text.trim() ? current : null));
                         setSelection(null);
                       }
                     }}

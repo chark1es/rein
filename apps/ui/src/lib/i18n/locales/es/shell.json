@@ -723,6 +723,10 @@
       "move": "No se pudo mover el mensaje en cola.",
       "send": "No se pudo enviar el mensaje en cola.",
       "steer": "No se pudo dirigir el mensaje en cola."
+    },
+    "addedToDraft": {
+      "title": "Añadido al borrador del hilo",
+      "description": "Se envía cuando pulses Enviar en el compositor."
     }
   },
   "glance": {
