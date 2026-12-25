@@ -193,3 +193,123 @@ async fn the_journal_is_rebuilt_only_while_no_agent_works() {
     assert!(!space.worth_reclaiming, "a small file is never offered");
     idle.shutdown().await;
 }
+
+/// While the file is rebuilt a write waits before any lock (D4 of the PR 1
+/// read): the lists, the health check's counts, one thread and a client that
+/// connects all answer, and what waited is written in the order it came.
+#[tokio::test]
+async fn a_write_that_waits_for_the_rebuild_holds_nobody_else_up() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_upkeep");
+    let sqlite = Arc::new(
+        SqliteJournal::connect(dir.path().join("events.db"))
+            .await
+            .expect("journal"),
+    );
+    let manager = open_test_manager_with_journal(
+        FakeHarness::new(),
+        host.clone(),
+        Arc::clone(&sqlite) as Arc<dyn Journal>,
+    )
+    .await;
+    let created = manager
+        .create_thread(new_thread(host, dir.path(), "first"))
+        .await
+        .expect("create");
+    let thread_id = created.thread_id.clone();
+    wait_for_idle(&manager, &thread_id).await;
+
+    // The rebuild takes as long as the test keeps the writer.
+    let writer = sqlite.hold_writer().await;
+    assert!(
+        manager
+            .reclaim_journal_space()
+            .await
+            .expect("started")
+            .reclaiming
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let send = |text: &'static str| {
+        let (manager, thread_id) = (manager.clone(), thread_id.clone());
+        tokio::spawn(async move {
+            manager
+                .send_message(&thread_id, text.into(), Vec::new())
+                .await
+                .expect("send")
+        })
+    };
+    let mut second = send("second");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let third = send("third");
+    // The tick writes on its own, and so does a row outside any record lock.
+    let ticking = {
+        let inner = Arc::clone(&manager.inner);
+        let thread_id = thread_id.clone();
+        tokio::spawn(async move {
+            inner.publish_rewind_fallback(&thread_id).await;
+            inner.tick().await;
+        })
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut second)
+            .await
+            .is_err(),
+        "a message is accepted once the rebuild is done"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(
+            manager.list_threads(&ThreadFilter::default()).await.len(),
+            1
+        );
+        assert_eq!(manager.active_turn_count().await, 0);
+        assert!(manager.thread_summary(&thread_id).await.is_some());
+        manager.get_thread(&thread_id, 0).await.expect("the thread");
+        // What `Subscribe` holds to fix where a client's replay ends.
+        let _lane = manager.lock_append().await;
+        manager.journal_head().await.expect("head");
+    })
+    .await
+    .expect("a reader waited for the rebuild");
+
+    drop(writer);
+    let second = second.await.expect("second");
+    let third = third.await.expect("third");
+    assert!(
+        second.seq < third.seq,
+        "written in the order they were sent"
+    );
+    ticking.await.expect("tick");
+    manager.shutdown().await;
+}
+
+/// A daemon that stops during a rebuild does not wait for it.
+#[tokio::test]
+async fn a_shutdown_does_not_wait_for_a_rebuild() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_upkeep");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .expect("create");
+    wait_for_idle(&manager, &created.thread_id).await;
+    let _rebuild = manager.hold_writes().await;
+    let waiting = {
+        let (manager, thread_id) = (manager.clone(), created.thread_id.clone());
+        tokio::spawn(async move {
+            manager
+                .send_message(&thread_id, "late".into(), Vec::new())
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(10), manager.shutdown())
+        .await
+        .expect("the shutdown waited for the rebuild");
+    let late = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the message hears of it")
+        .expect("send task");
+    assert!(late.is_err(), "nothing starts on a stopped daemon");
+}

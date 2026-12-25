@@ -110,6 +110,13 @@ or asked for you while snoozed) gets that turn's `completed` as well, because
 nothing else would take the entry off its screen. Answering the question or
 approval does not put a snoozed thread back to `working`.
 
+The daemon keeps this across a restart: it remembers which threads your phones
+show, so the end of a turn it goes on with still reaches them. A turn a restart cut
+short that rein does not continue by itself (the thread is snoozed, or its agent
+cannot resume) is sent as `failed`, because it waits for you to press
+**Continue**; a finish held back until a background task ended is sent as
+`completed`.
+
 Connect stores the last transition delivered per (user, thread), keyed by the
 transition id. A replay of one frame never alerts twice, while a later
 completion or approval that repeats the same state does. Connect also drops a

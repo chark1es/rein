@@ -2664,6 +2664,18 @@ for a turn that ends without an alert stays until the app is next opened and
 connected to that thread's machine; the docs state that limit rather than
 promising a removal no frame can request.
 
+The daemon remembers which threads the phones show as working or waiting, in
+`agent-alerts-shown.json` beside the switch, under a hash of the sign-in they
+were told under (2026-12-25). A finish it would otherwise keep quiet, a snoozed
+thread's, is sent when the phones show the thread, and that has to hold after a
+restart too. An entry goes once an end was written to the relay, or on the
+person's own Stop; a turn rein interrupts itself (a restart, a message sent in the
+middle of it) keeps it. After a start the daemon ends what nothing else will: a
+finish held back for a wait that is over (ADR-078) is sent as `completed`, and a
+turn the restart cut short that rein does not continue (ADR-117) as `failed`,
+since it waits for the person's **Continue**. Both are new transitions with the
+time they are noticed, so ADR-219's order and expiry apply to them unchanged.
+
 The whole feature is a separate opt-in, off by default: **Settings →
 Notifications → Phone alerts → Show running agents as live notifications**. It
 needs the existing alert switch and a signed-in phone as well, and Settings
@@ -19064,7 +19076,7 @@ computer failed at every slot for good.
    older daemon reading the record ends it `failed`, as it does any running child it does not continue.
 6. **A finished checkout is removed only when nothing in it can be lost.** The worktree goes only when
    `git status` answers and is empty, no git operation is unfinished, its commit is on a branch, and
-   nothing the child started still runs. `git worktree remove` then runs without `--force`, and its refusal
+   nothing started there may still run. `git worktree remove` then runs without `--force`, and its refusal
    keeps the checkout too. Otherwise it stays with its branch, and the result says where and why, and
    which branch it is on now (the child may have left the one rein made): in the
    error for `failed` and `budget_exceeded`, in the text for the others, so it reaches older parents and
@@ -19073,7 +19085,16 @@ computer failed at every slot for good.
    - **A folder rein cannot confirm as the child's checkout is reported too**, without a branch and with
      the reason: git ran out of time, or something else is there. Its files are not read, so no changed
      files are listed, and saying nothing would read as "nothing was written".
-   - **Only a child none of whose turns completed is discarded.** `cancelled` and `budget_exceeded` then
+   - **"May still run" is asked of what runs, not of what is waited for.** A Stop or a cancel ends the
+     wait, and the harness goes on with the work, so a release keeps the facts and drops only the hold
+     (`ThreadWaits::still_runs`): every task the live session reports, marked or not, its wake-up and
+     scheduled jobs, and a mark only the agent's word tells of until its deadline. Every thread in the
+     folder is asked, a helper that shares it included. Then the process table (ADR-203's owners, for
+     harnesses that report nothing and commands that left the tree): any process of those threads but the
+     harness, its own process group and its MCP servers, or one of their terminals; with no session
+     left, any program working in the folder. A table that cannot be read counts as running. A run that
+     was stopped gives its work 2 s to end first.
+   - **Only a child none of whose turns completed is discarded**, and only when nothing may still run. `cancelled` and `budget_exceeded` then
      delete the worktree and the branch. Once a turn completed, in this run or an earlier one, its work was
      handed over, and any end takes the path above. The record says so (`answered`, `#[serde(default)]`),
      and the end of a run also reads the journal, which can be ahead of the supervisor.
@@ -19101,6 +19122,8 @@ computer failed at every slot for good.
 - Kept checkouts take disk space until someone clears them in Settings → Worktrees.
 - Cancelling a waiting child stops its harness's own subagents. The rein subagents it started go on, as
   for any cancelled child.
+- An MCP server that runs in a process group of its own and does not name itself one reads as a command,
+  so a child whose harness starts one that way keeps its checkout.
 - A workflow agent step still ends with its own first turn, so a step that delegates hands on an interim
   answer. Following rein's wake turns there is left for later.
 
@@ -19825,6 +19848,16 @@ none of this may lose anything a reader uses.
   folder and the write-ahead log). It is one SQLite transaction. New journals use incremental
   auto-vacuum, and the background pass gives back up to 200 MB of free pages at a time, keeping 16 MB;
   a rebuilt older journal does the same. `hello.journal_space` gates the two requests.
+- **A write waits for the rebuild before it takes a lock.** Changes are journaled under their thread's
+  record lock, so one message sent during a rebuild held that lock until the end, and everything that
+  walks the threads stopped with it: the thread list of every client, the tick and `/healthz`. Taking a
+  record or the append lane to write now passes one gate first (`threads/record_lock.rs`), and the
+  rebuild closes it at a moment when nobody is past it, as does the building of an index. A
+  thread's writers queue in front of the gate in the order they came. Whoever only reads takes the
+  record without the gate, through a guard that cannot change it. Rejected: answering lists from the last
+  published summaries, which leaves the locks held for every other reader; and a read-write lock,
+  whose waiting writer would deadlock a task that locks a second thread. A daemon that stops does not
+  wait at the gate.
 - **A damaged journal is a typed, permanent failure.** `SQLITE_CORRUPT` and `SQLITE_NOTADB` end `reind`
   with code 65 and a message naming the file. The desktop app says so and stops restarting it; the
   systemd unit lists 65 and 78 in `RestartPreventExitStatus`. rein never repairs, moves or replaces the
@@ -19840,7 +19873,8 @@ none of this may lose anything a reader uses.
 
 - The lifecycle log still grows by two small rows per tool call; only the time to start is bounded.
 - The first start after an update that changes the fold replays everything once.
-- While the file is rebuilt, a message is accepted only once it is done.
+- While the file is rebuilt, a message is accepted only once it is done. Lists, threads, the health check
+  and new connections answer meanwhile.
 - A systemd service installed before this keeps restarting on 65 and 78 until it is installed again;
   launchd cannot tell exit codes apart.
 

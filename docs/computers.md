@@ -159,7 +159,8 @@ and a history file made by this version gives that space back to the disk a litt
 older file only reuses it. When at least 512 MB and a quarter of the file are unused, Settings →
 Threads shows **Storage** with **Reclaim space** for that computer. It rebuilds the file without the
 unused part and deletes nothing. New messages wait until it is done, so rein refuses while an agent
-works, and it needs free disk space for about two copies of what the file holds.
+works; your threads stay readable on every device meanwhile. It needs free disk space for about two
+copies of what the file holds.
 
 **Awake while agents work.** A computer does not go to sleep on its own while an agent works on it:
 a turn runs, or an agent it started in the background does. It may sleep again a minute after the

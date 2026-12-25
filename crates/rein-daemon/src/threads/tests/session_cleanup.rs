@@ -789,7 +789,7 @@ async fn every_publish_holds_the_publish_lane() {
         .expect("create");
     assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
     // Hold the lane the way an append waiting on its commit does.
-    let lane = manager.inner.emit_lock.clone().lock_owned().await;
+    let lane = manager.inner.emit_lock.hold_for_read().await;
     let inner = Arc::clone(&manager.inner);
     let thread_id = created.thread_id.clone();
     let mut notice = tokio::spawn(async move {
