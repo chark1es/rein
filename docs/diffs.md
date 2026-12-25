@@ -228,7 +228,10 @@ The IDE's editor saves only when you save, and only what you typed in that file.
   moves the cursor to that line.
 - A file an agent changes is read again in its tab without bringing that tab to the front. Text you
   typed meanwhile is never replaced: the bar above the editor says the file changed on disk, with
-  **Reload** and **Keep mine**.
+  **Reload** and **Keep mine**. **Reload** drops the text you had when you chose it. What you type while
+  the file loads stays, and rein says so. When the file cannot be read, your text stays too.
+- **Take theirs** and **Keep mine** in a save conflict go by what the question shows. When the file
+  changed again in between, rein asks again with the newer text.
 - Saving twice quickly saves twice: the second save waits for the first and is based on it, so it is
   never a conflict with yourself.
 - A file counts as unsaved until the computer confirms the save. **Save and close** closes the tab only
@@ -239,7 +242,9 @@ The IDE's editor saves only when you save, and only what you typed in that file.
   rein knows what the disk holds.
 - **Revert file** in an agent's diff puts the file back to the earlier side, whether or not it is open. It
   reverts only what is on screen: a file that changed since the diff was read is left alone, and the diff
-  is read again. A tab with unsaved edits is left alone too, until you save or discard them.
+  is read again. A tab with unsaved edits is left alone too, until you save or discard them. That also
+  holds for a save or an edit you make while the revert is under way: your newer save stays on disk, and
+  text typed meanwhile stays in the tab, marked as changed on disk.
 - `⌘F` (`Ctrl+F`) finds in the file, and replaces: `↵` or `F3` goes to the next match, `⇧↵` or `⇧F3`
   to the previous one, `Esc` closes. The panel and its text stay when you switch tabs or an agent
   changes the file. `⌘⇧F` searches the whole workspace.

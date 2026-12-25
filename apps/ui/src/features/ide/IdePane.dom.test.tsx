@@ -51,6 +51,8 @@ const mock = vi.hoisted(() => {
     phone: false,
     /** Titles of the notices shown. */
     toasts: [] as string[],
+    /** Daemon events the pane listens to. */
+    events: new Set<(envelope: { event: unknown }) => void>(),
     /** A file's text on disk, when it is not what {@link after} says. */
     disk: {} as Record<string, string>,
     /** What the editor surface was last drawn with. */
@@ -180,7 +182,10 @@ vi.mock("@/lib/store/appStore", async () => {
             throw new Error(`unexpected request ${request.type}`);
         }
       },
-      onEvent: () => () => undefined,
+      onEvent: (listener: (envelope: { event: unknown }) => void) => {
+        mock.events.add(listener);
+        return () => mock.events.delete(listener);
+      },
     }),
     ensureThread: () => undefined,
     navigate: () => undefined,
@@ -666,6 +671,32 @@ describe("a file reference opened before the workspace is ready (ADR-128)", () =
     expect(mock.state.ui.ideActivePath).toBe("b.ts");
     expect(screen.queryByRole("tab", { name: "a.ts" })).toBeNull();
     expect(mock.state.ui.pendingIdePath).toBeNull();
+  });
+});
+
+describe("a file that changed on disk under unsaved edits", () => {
+  it("says that Reload kept what was typed after it", async () => {
+    await mount();
+    await waitFor(() => expect(mock.editor?.path).toBe("a.ts"));
+    act(() => mock.editor?.type?.("mine\n"));
+    mock.disk["a.ts"] = "agent\n";
+    const event = {
+      type: "fs_changed",
+      workspace: workspacePath,
+      path: "a.ts",
+      change: "modified",
+    };
+    act(() => {
+      for (const listener of [...mock.events]) listener({ event });
+    });
+    const release = holdNext("fs_read");
+    fireEvent.click(await screen.findByRole("button", { name: "Reload" }));
+    act(() => mock.editor?.type?.("mine, and more\n"));
+    await releaseHold(release);
+    await waitFor(() => expect(mock.toasts).toEqual(["Your newer text in a.ts was kept"]));
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Reload" })).toBeNull());
+    expect(mock.toasts).toHaveLength(1);
   });
 });
 

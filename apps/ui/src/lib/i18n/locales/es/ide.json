@@ -22,7 +22,10 @@
     "deletedOnDisk": "Este archivo se eliminó en el disco.",
     "changedOnDisk": "Este archivo cambió en el disco mientras lo editabas.",
     "reload": "Recargar",
-    "keepMine": "Mantener mi versión"
+    "keepMine": "Mantener mi versión",
+    "reloadKept": "Se conservó tu texto más reciente en {{path}}",
+    "reloadKeptBody": "Escribiste después de elegir Recargar. Elígelo otra vez para descartar también ese texto.",
+    "reloadFailed": "{{path}} no se volvió a leer"
   },
   "header": {
     "backToThread": "Volver al hilo",

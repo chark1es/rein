@@ -22,7 +22,10 @@
     "deletedOnDisk": "このファイルはディスク上で削除されました。",
     "changedOnDisk": "編集中に、このファイルがディスク上で変更されました。",
     "reload": "再読み込み",
-    "keepMine": "自分のバージョンを残す"
+    "keepMine": "自分のバージョンを残す",
+    "reloadKept": "{{path}} に新しく入力した内容は残しました",
+    "reloadKeptBody": "再読み込みを選んだ後に入力がありました。その内容も破棄するには、もう一度選んでください。",
+    "reloadFailed": "{{path}} を読み直せませんでした"
   },
   "header": {
     "backToThread": "スレッドに戻る",
