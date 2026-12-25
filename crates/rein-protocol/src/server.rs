@@ -573,6 +573,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         journal_space: bool,
+        /// Whether a webhook task keeps `webhook_filters` (ADR-268). An older
+        /// daemon omits it and would run the task for every delivery, so a
+        /// client offers no filters there.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        schedule_filters: bool,
         /// The daemon answers [`crate::ClientRequest::Ping`] ahead of
         /// running requests (ADR-204). An older daemon omits it, and a
         /// client keeps probing with `list_hosts`.
@@ -2778,6 +2784,7 @@ mod tests {
                 fs_find_files,
                 fs_download,
                 journal_space,
+                schedule_filters,
                 daemon_now,
                 mcp_edits,
                 idempotent_actions,
@@ -2798,6 +2805,8 @@ mod tests {
                 assert!(!fs_download);
                 // ... or `GetJournalSpace` (ADR-263).
                 assert!(!journal_space);
+                // ... and drops a webhook task's filters (ADR-268).
+                assert!(!schedule_filters);
                 // ... and ignores a delete's `base_etag` (ADR-222).
                 assert!(!guarded_delete);
                 assert!(!guarded_revert);

@@ -765,16 +765,6 @@ pub(crate) async fn serve_webhook_request(
             )
                 .into_response();
         }
-        crate::schedules::WebhookStart::Skipped => {
-            return (
-                StatusCode::ACCEPTED,
-                Json(json!({
-                    "status": "skipped",
-                    "reason": "another delivery for this task was already starting",
-                })),
-            )
-                .into_response();
-        }
         crate::schedules::WebhookStart::Rejected(reason) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))).into_response();
         }
@@ -832,9 +822,23 @@ pub(crate) async fn serve_webhook_request(
         crate::schedules::WebhookOutcome::Accepted => {
             (StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))).into_response()
         }
-        crate::schedules::WebhookOutcome::Skipped => {
-            (StatusCode::ACCEPTED, Json(json!({ "status": "skipped" }))).into_response()
-        }
+        // Accepted, so the sender does not send it again.
+        crate::schedules::WebhookOutcome::Filtered => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "ignored",
+                "reason": "the delivery does not match the task's filters",
+            })),
+        )
+            .into_response(),
+        crate::schedules::WebhookOutcome::Skipped => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "skipped",
+                "reason": "another run of this task is starting or still working",
+            })),
+        )
+            .into_response(),
         crate::schedules::WebhookOutcome::NotFound => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no webhook task owns this path" })),
@@ -2700,6 +2704,7 @@ impl Connection {
                             fs_find_files: true,
                             fs_download: true,
                             journal_space: true,
+                            schedule_filters: true,
                             ping: true,
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,

@@ -9,7 +9,8 @@
 //! Missed slots collapse into one run: a task that was due while the daemon
 //! was down runs once at startup, then moves to its next real occurrence. A
 //! run that is still working makes the next slot skip, and the skip is kept in
-//! the bounded history.
+//! the bounded history. A task that continues a thread waits behind somebody
+//! else's turn there instead, with at most one run waiting (ADR-268).
 //!
 //! # One run per slot
 //!
@@ -51,14 +52,14 @@ use chrono::{DateTime, Utc};
 use rein_protocol::{
     HarnessKind, ProtoError, ProtoErrorCode, ScheduleDestination, ScheduleDraft, ScheduleEvent,
     ScheduleRun, ScheduleRunOutcome, ScheduleSpec, ScheduleTask, ScheduleTaskId,
-    WEBHOOK_RATE_LIMIT_PER_MINUTE,
+    WEBHOOK_RATE_LIMIT_PER_MINUTE, WebhookFiltered,
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::journal::{Journal, JournalError};
-use crate::threads::{Clock, NewThread, ThreadManager};
+use crate::journal::{Journal, JournalError, ScheduledRun};
+use crate::threads::{Clock, CreatedThread, NewThread, ScheduledRunPlace, ThreadManager};
 
 /// How many runs one task keeps.
 pub const HISTORY_LIMIT: usize = 100;
@@ -122,6 +123,23 @@ const DISARM_DETAIL_PREFIX: &str = "Its schedule has no next run:";
 const THREAD_DEPARTED: &str = "This task's thread continues on another computer, so the task \
      cannot run here. Create the task on that computer, or edit this one to start a new thread.";
 
+/// Why a trigger was skipped while another one was being started.
+const ALREADY_STARTING: &str = "Another run of this task was already starting.";
+
+/// Why a slot was skipped whose task still works on its last run.
+const STILL_WORKING: &str = "The previous run is still working.";
+
+/// What the history adds to a run that waited for its turn (ADR-268). It is
+/// kept, so it says what happened rather than what is.
+const RUN_WAITS: &str = "Queued behind the thread's other work.";
+
+/// Deliveries a task with filters may read in a rolling minute.
+///
+/// Only a delivery that matches counts against
+/// [`WEBHOOK_RATE_LIMIT_PER_MINUTE`], so that a sender's other events cannot
+/// use that limit up. This bounds the reading instead.
+const WEBHOOK_READS_PER_MINUTE: usize = 300;
+
 /// Why a schedule request failed.
 #[derive(Debug)]
 pub enum ScheduleServiceError {
@@ -176,6 +194,8 @@ impl From<crate::journal::JournalError> for ScheduleServiceError {
 pub enum WebhookOutcome {
     /// The run was accepted and starts asynchronously.
     Accepted,
+    /// The delivery does not match the task's filters, so nothing starts.
+    Filtered,
     /// Another delivery for this task is starting; this one was recorded as a
     /// skip.
     Skipped,
@@ -187,8 +207,12 @@ pub enum WebhookOutcome {
     Rejected(String),
 }
 
-/// The first half of a webhook delivery: the path was accepted, a rate slot
-/// and the task were reserved, and the caller may now read the body.
+/// The first half of a webhook delivery: the path was accepted and a rate slot
+/// taken, and the caller may now read the body.
+///
+/// The task itself is reserved only once the body has been read and matches
+/// its filters (ADR-268): a delivery it ignores, or one that arrives slowly,
+/// must not turn another one away.
 ///
 /// Keeping this separate from [`ScheduleService::deliver_webhook`] is what lets
 /// the HTTP handler reject a wrong path before it reads a single body byte.
@@ -199,16 +223,12 @@ pub enum WebhookStart {
     NotFound,
     /// The task is over its per-minute limit.
     RateLimited,
-    /// A delivery for this task is already starting; this one was skipped.
-    Skipped,
     /// The task or its template cannot accept a delivery.
     Rejected(String),
 }
 
-/// A reserved webhook delivery, holding the task's in-flight slot until it is
-/// rendered and handed to the run path (or dropped).
+/// A webhook delivery whose path was accepted, for the task as it was then.
 pub struct WebhookAdmission {
-    reservation: Reservation,
     task: ScheduleTask,
 }
 
@@ -258,7 +278,8 @@ struct Inner {
     starting: Mutex<HashMap<ScheduleTaskId, DateTime<Utc>>>,
     /// Places for runs that are starting their thread right now.
     start_places: Arc<Semaphore>,
-    /// Rolling delivery times per task, for the webhook rate limit.
+    /// Rolling delivery times per task, for the webhook rate limit, and per
+    /// [`reads_key`] for a task with filters.
     deliveries: AsyncMutex<HashMap<String, VecDeque<Instant>>>,
     #[cfg(test)]
     test: TestControl,
@@ -517,7 +538,11 @@ impl ScheduleService {
         // The rate window and the per-task lock go with the task (ADR-123).
         // A caller already waiting on this lock holds its own handle and then
         // finds the task gone, as it would have anyway.
-        self.inner.deliveries.lock().await.remove(task_id.as_str());
+        {
+            let mut deliveries = self.inner.deliveries.lock().await;
+            deliveries.remove(task_id.as_str());
+            deliveries.remove(&reads_key(task_id));
+        }
         lock(&self.inner.task_locks).remove(task_id);
         self.inner.announce(ScheduleEvent::Removed {
             task_id: task_id.clone(),
@@ -635,7 +660,7 @@ impl ScheduleService {
         // A run that continues its thread queues behind a turn that is still
         // running there, so asking for one now never collides with it (an
         // agent asking from inside that very turn included).
-        if !queues_behind_turn(&task) && self.overlapped_thread(&task).await.is_some() {
+        if self.blocked_by(&task, Trigger::Manual).await.is_some() {
             return Err(ScheduleServiceError::Conflict(
                 "The previous run is still working. Wait for it to finish.".into(),
             ));
@@ -647,7 +672,7 @@ impl ScheduleService {
                     .await
             }
             Err(AdmissionError::NotFound) => Err(ScheduleServiceError::NotFound(task_id.clone())),
-            Err(AdmissionError::Busy) => Err(ScheduleServiceError::Conflict(
+            Err(AdmissionError::Busy(_)) => Err(ScheduleServiceError::Conflict(
                 "A run for this task is already starting.".into(),
             )),
             Err(AdmissionError::Pending) => Err(ScheduleServiceError::Conflict(
@@ -695,47 +720,70 @@ impl ScheduleService {
                 "The prompt has too many placeholders; edit the task.".into(),
             );
         }
-        if !self.take_delivery_slot(&task.task_id).await {
+        // With filters, the run slot is taken once a delivery matches.
+        let taken = if filters(&task).is_empty() {
+            self.take_delivery_slot(&task.task_id).await
+        } else {
+            self.take_read_slot(&task.task_id).await
+        };
+        if !taken {
             return WebhookStart::RateLimited;
         }
-        match self.admit(&task.task_id, Trigger::Webhook, None).await {
-            Ok((task, reservation)) => {
-                WebhookStart::Start(Box::new(WebhookAdmission { reservation, task }))
-            }
-            Err(AdmissionError::Busy) => {
-                self.record_skip(
-                    &task.task_id,
-                    None,
-                    "Another delivery for this task was already starting.".into(),
-                    Trigger::Webhook,
-                )
-                .await;
-                WebhookStart::Skipped
-            }
-            // The previous run is still waiting for its journal write. Do not
-            // queue another delivery behind it.
-            Err(AdmissionError::Pending) => WebhookStart::Skipped,
-            Err(_) => WebhookStart::NotFound,
-        }
+        WebhookStart::Start(Box::new(WebhookAdmission { task }))
     }
 
-    /// Renders a reserved delivery and starts its run on its own task.
+    /// Checks a delivery against the task's filters, reserves the task and
+    /// starts the run on its own task.
     ///
     /// The HTTP answer does not wait for a harness. The reservation is held
     /// until the run is recorded, so a second delivery that arrives meanwhile
-    /// is skipped with a reason.
+    /// is skipped with a reason. A delivery that does not match never holds
+    /// it, and leaves no entry in the history, where it would push out the
+    /// real runs: the task counts it instead (ADR-268).
     pub async fn deliver_webhook(
         &self,
         admission: WebhookAdmission,
         request: WebhookRequest,
     ) -> WebhookOutcome {
-        let prompt = match render_prompt(&admission.task.prompt, &request) {
+        let accepted = admission.task;
+        if let Some(path) = webhook::failed_filter(filters(&accepted), &request) {
+            self.note_filtered(&accepted.task_id, path).await;
+            return WebhookOutcome::Filtered;
+        }
+        if !filters(&accepted).is_empty() && !self.take_delivery_slot(&accepted.task_id).await {
+            return WebhookOutcome::RateLimited;
+        }
+        let (task, reservation) = match self.admit(&accepted.task_id, Trigger::Webhook, None).await
+        {
+            Ok(admitted) => admitted,
+            Err(AdmissionError::Busy(blocked)) => {
+                self.record_skip(&accepted.task_id, None, blocked, Trigger::Webhook)
+                    .await;
+                return WebhookOutcome::Skipped;
+            }
+            // The previous run is still waiting for its journal write. Do not
+            // queue another delivery behind it.
+            Err(AdmissionError::Pending) => return WebhookOutcome::Skipped,
+            Err(_) => return WebhookOutcome::NotFound,
+        };
+        // The URL may have been replaced, or the filters edited, while the
+        // body was read. The task runs as it is now, so what it asks for now
+        // decides.
+        if task.webhook_path != accepted.webhook_path {
+            return WebhookOutcome::NotFound;
+        }
+        if filters(&task) != filters(&accepted)
+            && let Some(path) = webhook::failed_filter(filters(&task), &request)
+        {
+            drop(reservation);
+            self.note_filtered(&task.task_id, path).await;
+            return WebhookOutcome::Filtered;
+        }
+        let prompt = match render_prompt(&task.prompt, &request) {
             Ok(prompt) => prompt,
             Err(message) => return WebhookOutcome::Rejected(message),
         };
         let service = self.clone();
-        let task = admission.task.clone();
-        let reservation = admission.reservation;
         tokio::spawn(async move {
             if let Err(error) = service
                 .execute(reservation, task, Trigger::Webhook, prompt)
@@ -805,14 +853,9 @@ impl ScheduleService {
                         service.wake();
                     });
                 }
-                Err(AdmissionError::Busy) => {
-                    self.record_skip(
-                        &task_id,
-                        Some(slot),
-                        "The previous run is still working.".into(),
-                        Trigger::Scheduled,
-                    )
-                    .await;
+                Err(AdmissionError::Busy(blocked)) => {
+                    self.record_skip(&task_id, Some(slot), blocked, Trigger::Scheduled)
+                        .await;
                 }
                 // The schedule cannot name the slot after this one: disarm it
                 // and record why, so no thread is started for a task that
@@ -1053,18 +1096,51 @@ impl ScheduleService {
 
     /// Records one delivery against the rolling limit, or refuses it.
     async fn take_delivery_slot(&self, task_id: &ScheduleTaskId) -> bool {
+        self.take_slot(
+            task_id.as_str().to_owned(),
+            WEBHOOK_RATE_LIMIT_PER_MINUTE as usize,
+        )
+        .await
+    }
+
+    /// Records one delivery whose body is read to check the task's filters,
+    /// or refuses it.
+    async fn take_read_slot(&self, task_id: &ScheduleTaskId) -> bool {
+        self.take_slot(reads_key(task_id), WEBHOOK_READS_PER_MINUTE)
+            .await
+    }
+
+    async fn take_slot(&self, key: String, limit: usize) -> bool {
         let now = Instant::now();
         let cutoff = now - Duration::from_secs(60);
         let mut deliveries = self.inner.deliveries.lock().await;
-        let entries = deliveries.entry(task_id.as_str().to_owned()).or_default();
+        let entries = deliveries.entry(key).or_default();
         while entries.front().is_some_and(|at| *at < cutoff) {
             entries.pop_front();
         }
-        if entries.len() >= WEBHOOK_RATE_LIMIT_PER_MINUTE as usize {
+        if entries.len() >= limit {
             return false;
         }
         entries.push_back(now);
         true
+    }
+
+    /// Counts a delivery the task's filters ignored, and which one did.
+    ///
+    /// Only in memory, and announced with the task's next change: whoever
+    /// holds the URL decides how often this runs. A task that is saved from an
+    /// older read at the same moment may lose one count.
+    async fn note_filtered(&self, task_id: &ScheduleTaskId, path: String) {
+        let now = self.inner.clock.now();
+        let mut tasks = self.inner.tasks.lock().await;
+        if let Some(task) = tasks.get_mut(task_id) {
+            let count = task.webhook_filtered.as_ref().map_or(0, |seen| seen.count);
+            task.webhook_filtered = Some(WebhookFiltered {
+                count: count.saturating_add(1),
+                last_at: now,
+                path,
+            });
+        }
     }
 
     fn wake(&self) {
@@ -1147,19 +1223,18 @@ impl ScheduleService {
         {
             let mut in_flight = lock(&self.inner.in_flight);
             if !in_flight.insert(task_id.clone()) {
-                return Err(AdmissionError::Busy);
+                return Err(AdmissionError::Busy(Blocked {
+                    thread_id: None,
+                    reason: ALREADY_STARTING,
+                }));
             }
         }
         // A previous run's thread may still be working even though this task
         // has no run in flight. Check it under the same admission so a webhook
-        // answer can say "skipped" instead of "accepted". A wake-up queues
-        // behind the running turn instead: skipping would lose its one slot.
-        if !is_wakeup(&task)
-            && !(matches!(trigger, Trigger::Manual) && queues_behind_turn(&task))
-            && self.overlapped_thread(&task).await.is_some()
-        {
+        // answer can say "skipped" instead of "accepted".
+        if let Some(blocked) = self.blocked_by(&task, trigger).await {
             lock(&self.inner.in_flight).remove(task_id);
-            return Err(AdmissionError::Busy);
+            return Err(AdmissionError::Busy(blocked));
         }
         let mut task = task;
         // A once slot is consumed when it is admitted, not when its run is
@@ -1280,18 +1355,15 @@ impl ScheduleService {
             Trigger::Scheduled => task.next_run_at,
             Trigger::Manual | Trigger::Webhook => None,
         };
-        if !is_wakeup(&task)
-            && !(matches!(trigger, Trigger::Manual) && queues_behind_turn(&task))
-            && let Some(thread_id) = self.overlapped_thread(&task).await
-        {
+        if let Some(blocked) = self.blocked_by(&task, trigger).await {
             let run = ScheduleRun {
                 run_id: 0,
                 task_id: task.task_id.clone(),
                 scheduled_for,
                 started_at,
-                thread_id: Some(thread_id),
+                thread_id: blocked.thread_id,
                 outcome: ScheduleRunOutcome::Skipped,
-                detail: Some("The previous run is still working.".into()),
+                detail: Some(blocked.reason.into()),
             };
             return self
                 .record(
@@ -1318,7 +1390,11 @@ impl ScheduleService {
             None => AfterRun::Advance,
         };
         let (thread_id, outcome, detail) = match result {
-            Ok(thread_id) => (thread_id, ScheduleRunOutcome::Started, None),
+            Ok(run) => (
+                Some(run.thread_id),
+                ScheduleRunOutcome::Started,
+                run.waits.then(|| RUN_WAITS.to_owned()),
+            ),
             Err(error) => {
                 let target = if departed.is_some() {
                     departed
@@ -1360,7 +1436,7 @@ impl ScheduleService {
         task: &ScheduleTask,
         prompt: String,
         place: OwnedSemaphorePermit,
-    ) -> Result<Option<rein_protocol::ThreadId>, String> {
+    ) -> Result<StartedRun, String> {
         let start = self.start_thread(task, prompt);
         tokio::pin!(start);
         tokio::select! {
@@ -1388,15 +1464,15 @@ impl ScheduleService {
 
     /// Starts or continues the right thread for one run.
     ///
-    /// A one-thread destination first reconciles the thread's model, and the
-    /// effort and fast tier the task names, with the task, so a run uses the
-    /// settings the task was saved with rather than whatever the thread last
-    /// switched to.
+    /// A one-thread destination runs on the task's model, and on the effort and
+    /// fast tier the task names, so a run uses the settings the task was saved
+    /// with rather than whatever the thread last switched to. A run that waits
+    /// brings them along (ADR-268).
     async fn start_thread(
         &self,
         task: &ScheduleTask,
         prompt: String,
-    ) -> Result<Option<rein_protocol::ThreadId>, String> {
+    ) -> Result<StartedRun, String> {
         #[cfg(test)]
         {
             let stall = lock(&self.inner.test.stall_starts)
@@ -1428,104 +1504,50 @@ impl ScheduleService {
             chat: false,
             start_id: None,
         };
-        let created = |outcome: crate::threads::CreatedThread| Ok(Some(outcome.thread_id));
-        match task.destination {
-            ScheduleDestination::NewThread => self
-                .inner
-                .manager
+        let manager = &self.inner.manager;
+        let run = ScheduledRun {
+            task_id: task.task_id.clone(),
+            model: task.model.clone(),
+            reasoning_effort: task.reasoning_effort.clone(),
+            fast: task.fast,
+        };
+        let kept = kept_thread(task);
+        if let Some(thread_id) = kept
+            && task.destination == ScheduleDestination::ContinueThread
+        {
+            return manager
+                .send_scheduled_message(thread_id, prompt, Some(task.runtime_mode), run)
+                .await
+                .map(|accepted| StartedRun {
+                    thread_id: accepted.thread_id,
+                    waits: accepted.queued_message_id.is_some(),
+                })
+                .map_err(|error| error.to_string());
+        }
+        let (thread_id, turn_id) = if let Some(thread_id) = kept {
+            let accepted = manager
+                .send_scheduled_fresh(thread_id, prompt, Some(task.runtime_mode), &run)
+                .await
+                .map_err(|error| error.to_string())?;
+            (accepted.thread_id, accepted.turn_id)
+        } else {
+            let CreatedThread {
+                thread_id, turn_id, ..
+            } = manager
                 .create_thread(open(prompt))
                 .await
-                .map(created)
-                .map_err(|error| error.to_string())?,
-            ScheduleDestination::ContinueThread => {
-                if let Some(thread_id) = &task.thread_id {
-                    self.reconcile_thread(thread_id, task).await?;
-                    self.inner
-                        .manager
-                        .send_automatic_message(
-                            thread_id,
-                            prompt,
-                            Vec::new(),
-                            Some(task.runtime_mode),
-                            None,
-                        )
-                        .await
-                        .map(|accepted| Some(accepted.thread_id))
-                        .map_err(|error| error.to_string())
-                } else {
-                    self.inner
-                        .manager
-                        .create_thread(open(prompt))
-                        .await
-                        .map(created)
-                        .map_err(|error| error.to_string())?
-                }
-            }
-            ScheduleDestination::FreshSession => {
-                if let Some(thread_id) = &task.thread_id {
-                    self.reconcile_thread(thread_id, task).await?;
-                    self.inner
-                        .manager
-                        .send_message_fresh(thread_id, prompt, Some(task.runtime_mode))
-                        .await
-                        .map(|accepted| Some(accepted.thread_id))
-                        .map_err(|error| error.to_string())
-                } else {
-                    self.inner
-                        .manager
-                        .create_thread(open(prompt))
-                        .await
-                        .map(created)
-                        .map_err(|error| error.to_string())?
-                }
-            }
-        }
-    }
-
-    /// Makes a continuing thread's settings match the task.
-    async fn reconcile_thread(
-        &self,
-        thread_id: &rein_protocol::ThreadId,
-        task: &ScheduleTask,
-    ) -> Result<(), String> {
-        let Some(meta) = self.inner.manager.thread_meta(thread_id).await else {
-            return Ok(());
+                .map_err(|error| error.to_string())?;
+            (thread_id, turn_id)
         };
-        // The permission mode is left as the person set it on the thread: the
-        // run is capped by the task's mode instead (its ceiling), so it runs
-        // with the stricter of the two and a downgrade made after the task was
-        // saved always holds.
-        let (mut effort, mut fast) = (meta.reasoning_effort, meta.fast);
-        if meta.model != task.model {
-            // A new model may not keep the level or the tier.
-            let changed = self
-                .inner
-                .manager
-                .set_thread_model(thread_id, task.model.clone())
-                .await
-                .map_err(|error| error.to_string())?;
-            (effort, fast) = (changed.reasoning_effort, changed.fast);
-        }
-        // A task that names neither leaves the thread's own as they are.
-        if let Some(wanted) = &task.reasoning_effort
-            && effort.as_ref() != Some(wanted)
-        {
-            self.inner
-                .manager
-                .set_thread_reasoning_effort(thread_id, Some(wanted.clone()))
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        if let Some(wanted) = task.fast
-            && fast != wanted
-        {
-            self.inner
-                .manager
-                .set_thread_fast(thread_id, wanted)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
+        // The next slot has to know this turn from the person's (ADR-268). The
+        // task is still reserved here, so no slot can look before it is noted.
+        manager
+            .note_scheduled_turn(&thread_id, &turn_id, &task.task_id)
+            .await;
+        Ok(StartedRun {
+            thread_id,
+            waits: false,
+        })
     }
 
     /// The thread a task's previous run used, for the overlap check.
@@ -1545,6 +1567,56 @@ impl ScheduleService {
             return Some(thread_id);
         }
         task.thread_id.clone()
+    }
+
+    /// What a run of `task` must not start on top of, with the reason its
+    /// history shows.
+    ///
+    /// A run asked for by hand, and a wake-up, whose one slot a skip would
+    /// lose, queue behind whatever runs in the thread they continue. So does
+    /// a clock run behind somebody else's turn, unless a run of the same task
+    /// already waits there (ADR-268). Everything else needs its last run to be
+    /// over.
+    async fn blocked_by(&self, task: &ScheduleTask, trigger: Trigger) -> Option<Blocked> {
+        if is_wakeup(task) || (trigger == Trigger::Manual && queues_behind_turn(task)) {
+            return None;
+        }
+        let overlapped = |thread_id| Blocked {
+            thread_id: Some(thread_id),
+            reason: STILL_WORKING,
+        };
+        let Some(thread_id) = task
+            .thread_id
+            .as_ref()
+            .filter(|_| trigger == Trigger::Scheduled && queues_behind_turn(task))
+        else {
+            return self.overlapped_thread(task).await.map(overlapped);
+        };
+        let reason = match self
+            .inner
+            .manager
+            .scheduled_run_place(thread_id, &task.task_id)
+            .await
+        {
+            ScheduledRunPlace::Free | ScheduledRunPlace::BehindTurn => {
+                // A run it started in another thread, before it was given this
+                // one, may still work.
+                let last = self
+                    .busy_thread(task)
+                    .await
+                    .filter(|last| last != thread_id)?;
+                let busy = self.inner.manager.thread_is_busy(&last).await;
+                return busy.then(|| overlapped(last));
+            }
+            ScheduledRunPlace::OwnRun => STILL_WORKING,
+            ScheduledRunPlace::AlreadyWaits => "An earlier run still waits in the thread's queue.",
+            ScheduledRunPlace::NeedsPerson => "The thread waits for your answer.",
+            ScheduledRunPlace::LimitPaused => "The thread is paused by a usage limit.",
+        };
+        Some(Blocked {
+            thread_id: Some(thread_id.clone()),
+            reason,
+        })
     }
 
     /// The thread whose unfinished work a run of `task` must not overlap.
@@ -1634,18 +1706,22 @@ impl ScheduleService {
         &self,
         task_id: &ScheduleTaskId,
         slot: Option<DateTime<Utc>>,
-        detail: String,
+        blocked: Blocked,
         trigger: Trigger,
     ) -> Option<ScheduleRun> {
         let task = self.task(task_id).await?;
+        let thread_id = match blocked.thread_id {
+            Some(thread_id) => Some(thread_id),
+            None => self.busy_thread(&task).await,
+        };
         let run = ScheduleRun {
             run_id: 0,
             task_id: task_id.clone(),
             scheduled_for: slot,
             started_at: self.inner.clock.now(),
-            thread_id: self.busy_thread(&task).await,
+            thread_id,
             outcome: ScheduleRunOutcome::Skipped,
-            detail: Some(detail),
+            detail: Some(blocked.reason.into()),
         };
         match self
             .record(
@@ -2114,6 +2190,23 @@ impl ScheduleService {
                 rein_protocol::MAX_WEBHOOK_PLACEHOLDERS
             )));
         }
+        // Absent (an older client, or an agent) keeps the task's filters:
+        // dropping them unsaid would start a run for every delivery.
+        let webhook_filters = if draft.schedule.is_webhook() {
+            match draft.webhook_filters {
+                Some(filters) => {
+                    webhook::checked_filters(filters).map_err(ScheduleServiceError::Invalid)?
+                }
+                None => existing
+                    .and_then(|task| task.webhook_filters.clone())
+                    .unwrap_or_default(),
+            }
+        } else {
+            Vec::new()
+        };
+        let webhook_filtered = existing
+            .filter(|task| filters(task) == webhook_filters.as_slice())
+            .and_then(|task| task.webhook_filtered.clone());
         // An effort and a fast tier belong to one harness's model. A client
         // that does not name them (an older one) keeps the task's while that
         // stays the same.
@@ -2188,6 +2281,8 @@ impl ScheduleService {
             runtime_mode: draft.runtime_mode,
             prompt: prompt.to_owned(),
             schedule: draft.schedule,
+            webhook_filters: Some(webhook_filters),
+            webhook_filtered,
             timezone,
             destination: draft.destination,
             enabled: draft.enabled,
@@ -2278,7 +2373,7 @@ impl Drop for Reservation {
 enum AdmissionError {
     NotFound,
     Disabled,
-    Busy,
+    Busy(Blocked),
     NotDue,
     StaleSlot,
     /// The task's previous write has not landed yet: a run waiting for its own
@@ -2288,6 +2383,21 @@ enum AdmissionError {
     /// The schedule cannot name the slot after this one, so the run is not
     /// dispatched and the task is disarmed with a visible reason.
     Uncomputable(String),
+}
+
+/// Why a run did not start: the thread in its way, when one is, and the words
+/// its history shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Blocked {
+    thread_id: Option<rein_protocol::ThreadId>,
+    reason: &'static str,
+}
+
+/// Where a run went.
+struct StartedRun {
+    thread_id: rein_protocol::ThreadId,
+    /// Its prompt waits in the thread's queue (ADR-268).
+    waits: bool,
 }
 
 /// What caused a run.
@@ -2398,6 +2508,16 @@ fn kept_thread(task: &ScheduleTask) -> Option<&rein_protocol::ThreadId> {
     task.thread_id
         .as_ref()
         .filter(|_| task.destination != ScheduleDestination::NewThread)
+}
+
+/// The filters a webhook task has, if any.
+fn filters(task: &ScheduleTask) -> &[rein_protocol::WebhookFilter] {
+    task.webhook_filters.as_deref().unwrap_or_default()
+}
+
+/// The key a task's reads are counted under in [`Inner::deliveries`].
+fn reads_key(task_id: &ScheduleTaskId) -> String {
+    format!("{task_id}/reads")
 }
 
 /// Whether a task's runs continue a thread it already has, so a run asked

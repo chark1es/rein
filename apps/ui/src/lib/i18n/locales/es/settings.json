@@ -428,7 +428,7 @@
       },
       "continue_thread": {
         "label": "Un hilo, continuando",
-        "hint": "Las ejecuciones siguientes publican en la misma conversación."
+        "hint": "Las ejecuciones siguientes publican en la misma conversación. Si toca una mientras la usas, espera su turno."
       },
       "fresh_session": {
         "label": "Un hilo, sesión nueva",
@@ -492,6 +492,24 @@
       "placeholdersHint": "Ningún valor queda vacío. Cada valor se envuelve como datos de petición no confiables.",
       "tunnel": "Una URL pública necesita un túnel hasta este daemon (el relay de Connect transporta el socket tipado, no HTTP simple). Apunta Tailscale Funnel, Cloudflare Tunnel u otro proxy inverso al puerto de loopback de este daemon y conserva la ruta."
     },
+    "filters": {
+      "title": "Filtros",
+      "hint": "Solo las entregas que cumplen todos los filtros inician una ejecución. Nombra un valor como un marcador, sin las llaves.",
+      "path": "Valor del filtro {{row}}",
+      "test": "Condición del filtro {{row}}",
+      "value": "Texto del filtro {{row}}",
+      "remove": "Quitar el filtro {{row}}",
+      "add": "Añadir filtro",
+      "ops": {
+        "equals": "es",
+        "not_equals": "no es",
+        "contains": "contiene",
+        "exists": "existe"
+      },
+      "ignored_one": "{{count}} entrega no cumplió los filtros. Última {{when}}: {{path}}",
+      "ignored_many": "{{count}} de entregas no cumplieron los filtros. Última {{when}}: {{path}}",
+      "ignored_other": "{{count}} entregas no cumplieron los filtros. Última {{when}}: {{path}}"
+    },
     "task": {
       "toggleFailed": "La tarea no cambió.",
       "runFailed": "La ejecución no se inició.",
@@ -552,7 +570,9 @@
       "dateTime": "Elige una fecha y una hora válidas.",
       "intervalRange": "Elige entre 1 y 10080 unidades.",
       "time": "Elige una hora del día válida.",
-      "weekday": "Elige al menos un día de la semana."
+      "weekday": "Elige al menos un día de la semana.",
+      "filterPath": "Filtro {{row}}: nombra un valor de body, headers o query, como body.action.",
+      "filterValue": "Filtro {{row}}: escribe el texto con el que comparar."
     },
     "cron": {
       "fiveFields": "Usa cinco campos: minuto hora día-del-mes mes día-de-la-semana.",

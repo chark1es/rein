@@ -19919,6 +19919,76 @@ the thread's row); recreating a deleted branch without asking; `git worktree add
 missing registration but also takes a branch another checkout uses; restoring on opening the thread, which
 would check out trees for people who only read.
 
+## ADR-268: A scheduled run waits behind the person's turn, once, and webhook tasks choose their deliveries
+
+**Status:** Accepted (2026-12-25). Amends ADR-078 (which runs queue behind a turn). Extends ADR-250 and
+ADR-251, whose hold rules stay. Ports t3code #23609 and #22194.
+
+**Problem.** A slot of a task that continues a thread was skipped whenever that thread was busy. When the
+busy turn was the person's own, a daily run was lost until the next day, and the history said "The
+previous run is still working", which was not true. And a webhook task ran for every event its sender
+posted: a GitHub `pull_request` hook fires for labels, edits and pushes, each a paid turn. Of two
+events close together the second was a skip, so the one that mattered could be the one dropped.
+
+### Decision
+
+1. **A clock run queues behind somebody else's turn** in the thread its task continues. The task's own
+   run still working, an approval or question waiting for the person, and a usage limit still skip: the
+   last because a message sent into a pause releases it early. Webhook deliveries, new-thread and
+   fresh-session tasks skip as before.
+2. **At most one run of a task waits.** The queue row and the running turn name their task
+   (`StoredQueuedMessage::scheduled`, `ActiveTurn::schedule`), which is how the person's turn is told
+   from the task's. A slot that finds a waiting run is skipped. A Run now or a wake-up, which is never
+   skipped, takes the waiting row's place and id, so an edited prompt is the one that runs. A row that may
+   already have been delivered does not count, since it never starts by itself.
+3. **A held queue keeps ADR-251's rule**: the run joins it, a later one reuses its row, and nothing
+   starts. The match is by task first, so an edited prompt no longer adds a second row, and then by the
+   same text and files, as before.
+4. **The run carries its model, effort and speed, and the thread takes them when its turn starts.** They
+   used to be set just before the send. On a live session that acts on the turn it is running, so a
+   waiting run would have moved the person's own turn, and the messages ahead of it, to the task's
+   model. They are applied in the append that starts the turn and undone if it is refused. The delivery
+   then replaces a session that runs something else, as for any setting a live session did not take. An
+   idle thread with nothing waiting still switches in place.
+5. **A skip says its real reason**, and a run that queued says so in its history entry. The outcome stays
+   `started`: a new outcome would not parse in an older client.
+6. **A webhook task may carry filters** (`webhook_filters`): a path in placeholder syntax, a test (is, is
+   not, contains, exists) and a text. All must match. A value that is missing or `null` matches no test,
+   "is not" included: a filter that guesses wrong should cost a run, not start one.
+7. **The work per delivery is bounded.** At most 16 filters, paths of 200 and texts of 500 characters, one
+   parse of a body already capped at 64 KiB, and plain comparisons. There are no patterns of any kind, so
+   no request can make one expensive. Filters read the sanitized request, as placeholders do, so a
+   credential header is refused when saved rather than never matching.
+8. **The task is reserved after the body is read and matches**, for every webhook task. The reservation
+   used to be taken before the body, so an ignored or slow delivery would have turned a matching one
+   away. The path is still checked and a rate slot taken first. Edited filters or a rotated URL are
+   checked again under the reservation.
+9. **An ignored delivery answers 202** (`ignored`), so senders do not retry. It takes none of the 30 runs
+   a minute; reading has its own bound of 300 a minute per task with filters. It leaves no history entry,
+   which would push out the 100 real ones. The task counts them in memory with the path that failed,
+   which is the person's own text and nothing from the request. The count is not broadcast as it grows,
+   because whoever holds the URL decides how often that happens.
+10. **Older versions.** The filters are one nullable column added by `ensure_columns` (no sqlx migration,
+    ADR-220) and optional on the wire: absent on an update keeps them, an empty list clears them.
+    `hello.schedule_filters` gates the editor, since an older daemon would drop them and run for
+    everything. The queue row's new field is optional too; an older daemon runs a waiting run on the
+    thread's own model.
+
+### Consequences
+
+- A turn that goes on after a restart or a usage limit names no task. If it was the task's own run, the
+  next slot waits behind it instead of being skipped, still at most once.
+- A model that a waiting run brings starts a new session for the thread, which resumes the conversation.
+- The thread stays on the task's model afterwards, as after any run of it.
+- Pausing or deleting a task leaves a run that already waits; the person removes it in the queue.
+- A webhook delivery that is going to be skipped now has its body read first, within the rate limit.
+- After a downgrade, the older daemon ignores stored filters and runs the task for every delivery.
+
+**Rejected.** Queueing webhook deliveries behind a turn (each carries its own payload, so one waiting run
+could not stand for them); putting the filters inside `ScheduleSpec::Webhook` (an older client's edit would
+clear them unsaid); regular expressions; history entries for ignored deliveries; and dropping deliveries
+the sender repeats, which is left for later.
+
 ## ADR-269: A phone can mute finished turns and keep every other alert
 
 **Status:** Accepted (2026-12-25). Extends ADR-051 and ADR-052 (phone alerts), ADR-053 (Live Updates),

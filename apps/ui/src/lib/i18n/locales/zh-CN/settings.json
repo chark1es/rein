@@ -418,7 +418,7 @@
       },
       "continue_thread": {
         "label": "同一对话，延续上下文",
-        "hint": "之后的运行会发到同一段对话中。"
+        "hint": "之后的运行会发到同一段对话中。如果到时您正在使用该对话，运行会排队等待。"
       },
       "fresh_session": {
         "label": "同一对话，新会话",
@@ -482,6 +482,22 @@
       "placeholdersHint": "不会留下空值。每个值都会作为不可信的请求数据包裹起来。",
       "tunnel": "公开 URL 需要一条通往此守护进程的隧道（Connect 中继传输的是类型化套接字，而不是普通 HTTP）。请将 Tailscale Funnel、Cloudflare Tunnel 或其他反向代理指向此守护进程的回环端口，并保留路径。"
     },
+    "filters": {
+      "title": "过滤条件",
+      "hint": "只有满足所有条件的请求才会触发运行。值的写法与占位符相同，但不带花括号。",
+      "path": "过滤条件 {{row}} 的值",
+      "test": "过滤条件 {{row}} 的判断方式",
+      "value": "过滤条件 {{row}} 的文本",
+      "remove": "移除过滤条件 {{row}}",
+      "add": "添加过滤条件",
+      "ops": {
+        "equals": "等于",
+        "not_equals": "不等于",
+        "contains": "包含",
+        "exists": "存在"
+      },
+      "ignored_other": "{{count}} 个请求不符合过滤条件。最近一次 {{when}}：{{path}}"
+    },
     "task": {
       "toggleFailed": "任务未更改。",
       "runFailed": "运行未启动。",
@@ -538,7 +554,9 @@
       "dateTime": "请选择有效的日期和时间。",
       "intervalRange": "请在 1 到 10080 之间选择。",
       "time": "请选择有效的时刻。",
-      "weekday": "请至少选择一天。"
+      "weekday": "请至少选择一天。",
+      "filterPath": "过滤条件 {{row}}：请填写 body、headers 或 query 下的值，例如 body.action。",
+      "filterValue": "过滤条件 {{row}}：请填写要比较的文本。"
     },
     "cron": {
       "fiveFields": "请使用五个字段：分 时 日 月 星期。",

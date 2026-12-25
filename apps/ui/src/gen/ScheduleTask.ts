@@ -7,6 +7,8 @@ import type { ScheduleRun } from "./ScheduleRun";
 import type { ScheduleSpec } from "./ScheduleSpec";
 import type { ScheduleTaskId } from "./ScheduleTaskId";
 import type { ThreadId } from "./ThreadId";
+import type { WebhookFilter } from "./WebhookFilter";
+import type { WebhookFiltered } from "./WebhookFiltered";
 
 /**
  * One stored task as the Settings list reads it.
@@ -61,6 +63,16 @@ prompt: string,
  * When the task runs.
  */
 schedule: ScheduleSpec, 
+/**
+ * Which webhook deliveries start a run; empty for every one. A daemon
+ * from before filters does not send the field at all.
+ */
+webhook_filters?: Array<WebhookFilter> | null, 
+/**
+ * The deliveries the filters ignored, when there were any. Not announced
+ * as they arrive: it is as fresh as the last read or change of the task.
+ */
+webhook_filtered?: WebhookFiltered | null, 
 /**
  * IANA time zone name.
  */
