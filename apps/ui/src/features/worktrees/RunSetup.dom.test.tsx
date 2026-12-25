@@ -6,10 +6,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GitThreadStatus } from "@/gen";
 import "@/lib/i18n";
 
-const daemon = vi.hoisted(() => ({ request: vi.fn(), toasts: [] as { variant?: string }[] }));
+const daemon = vi.hoisted(() => ({
+  request: vi.fn(),
+  toasts: [] as { variant?: string }[],
+  state: { focus: null as string | null },
+}));
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: daemon.request }),
-  getState: () => ({ focus: null }),
+  clientFor: (key: string) => ({
+    request: (body: unknown) => daemon.request(body, key),
+  }),
+  getState: () => daemon.state,
+  summaryOf: (id: string) => (id.startsWith("th") ? { title: "Fix the widget" } : undefined),
+  useApp: (selector: (state: unknown) => unknown) => selector(daemon.state),
 }));
 vi.mock("@/lib/toast", () => ({
   pushToast: (toast: { variant?: string }) => daemon.toasts.push(toast),
@@ -33,14 +42,21 @@ vi.mock("@/components/ui/menu", () => ({
 
 import { noteWorktreeStatus } from "./missingWorktree";
 import { RunSetupDialog, RunSetupItem } from "./RunSetup";
+import { useSetupAsked } from "./worktreeSetup";
 
 const status = (setup_held?: boolean) => ({ setup_held }) as unknown as GitThreadStatus;
+
+/** The shell's one dialog, wherever the item was: a thread's pane or its row in the list. */
+function Shell() {
+  const asked = useSetupAsked();
+  return asked ? <RunSetupDialog asked={asked} /> : null;
+}
 
 function show() {
   return render(
     <>
       <RunSetupItem threadId="th" />
-      <RunSetupDialog threadId="th" />
+      <Shell />
     </>,
   );
 }
@@ -52,6 +68,7 @@ afterEach(() => {
   act(() => noteWorktreeStatus("th", status()));
   daemon.request.mockReset();
   daemon.toasts = [];
+  daemon.state = { focus: null };
 });
 
 describe("Run setup", () => {
@@ -88,6 +105,26 @@ describe("Run setup", () => {
     });
     expect(daemon.toasts[0]?.variant).toBe("success");
     expect(item()).toBeNull();
+  });
+
+  it("names the thread, since a row can ask while another one is open", async () => {
+    noteWorktreeStatus("th", status(true));
+    show();
+    fireEvent.click(item() as HTMLElement);
+    expect(await screen.findByText(/^Thread: Fix the widget\./)).toBeTruthy();
+  });
+
+  it("runs on the computer it was asked about, whichever is in front when it is confirmed", async () => {
+    noteWorktreeStatus("th", status(true));
+    daemon.request.mockResolvedValue({ type: "git_status", status: status() });
+    daemon.state = { focus: "studio" };
+    show();
+    fireEvent.click(item() as HTMLElement);
+    const confirm = await screen.findByRole("button", { name: "Run setup" });
+    daemon.state = { focus: "laptop" };
+    fireEvent.click(confirm);
+    await waitFor(() => expect(daemon.request).toHaveBeenCalled());
+    expect(daemon.request.mock.calls[0]?.[1]).toBe("studio");
   });
 
   it("stays offered when it fails, with the reason", async () => {

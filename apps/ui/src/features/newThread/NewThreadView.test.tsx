@@ -95,7 +95,7 @@ const mock = vi.hoisted(() => {
   return {
     submissionOf,
     /** The front computer's client: one object, as the store keeps it. */
-    client: { request },
+    client: { request, prActions: true },
     /** The store's subscribers (window capture's chooser wait). */
     storeListeners: new Set<() => void>(),
     addAttachmentFiles: vi.fn((_tray: string, files: readonly File[], _client: unknown) =>
@@ -1381,7 +1381,9 @@ describe("NewThreadView drafts", () => {
       await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
       mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/other" };
       view.rerender(<NewThreadView />);
-      writeNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE, "second task", "plan");
+      writeNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE, "second task", {
+        pickedMode: "plan",
+      });
       await act(async () => finish(false));
       expect(readNewThreadDraftEntry("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toMatchObject({
         text: "second task\n\nfirst task",
@@ -1414,7 +1416,7 @@ describe("NewThreadView drafts", () => {
       expect(textarea().value).toBe("read first");
       expect(shown()).toBe("Permissions: Approval required");
 
-      writeNewThreadDraft("host_c", "/api", "existing", "plan");
+      writeNewThreadDraft("host_c", "/api", "existing", { pickedMode: "plan" });
       moveTo("host_c");
       expect(textarea().value).toBe("existing");
       expect(shown()).toBe("Permissions: Plan");
@@ -2700,8 +2702,10 @@ describe("NewThreadView drafts", () => {
       pull,
     });
 
+    // The start took the draft, and the pull request with it.
     cleanup();
     mock.createThread.mockClear();
+    mock.state.ui.newThreadPreset = { ...preset };
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "Start without this pull request" }));
@@ -2711,6 +2715,164 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
     expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ worktree: null });
     expect(mock.createThread.mock.calls[0]?.[0]).not.toHaveProperty("pull");
+  });
+
+  describe("a draft's pull request (ADR-266)", () => {
+    const pull = {
+      repo: { forge: "github", base_url: "https://github.com", owner: "acme", repo: "widget" },
+      number: 7,
+      headSha: "abc1234",
+      title: "Fix the widget",
+    } as const;
+    const folder = DEFAULT_NEW_THREAD_WORKSPACE;
+    const note = () => screen.queryByText("Starts on #7, Fix the widget");
+    const stored = () => readNewThreadDraftEntry("host_a", folder);
+    const startSent = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      return mock.createThread.mock.calls[0]?.[0];
+    };
+    /** The view as a phone turned to landscape, a reopened draft or a reload mounts it. */
+    const show = async () => {
+      cleanup();
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+    };
+    /** Presses **Work on this PR**. */
+    const work = async () => {
+      mock.state.ui.newThreadPreset = {
+        host: "host_a",
+        workspace: folder,
+        carry: "Look at this pull request.",
+        pull,
+      } as never;
+      await show();
+      expect(note()).toBeTruthy();
+    };
+
+    beforeEach(() => {
+      mock.client.prActions = true;
+      mock.createThread.mockResolvedValue(true);
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.projects = [{ host: "host_a", path: folder, git: true }];
+    });
+    afterEach(() => {
+      mock.client.prActions = true;
+    });
+
+    it("is there with the project's next ordinary New thread, as the words about it are", async () => {
+      await work();
+      flushDrafts();
+      mock.state.ui.newThreadPreset = { host: "host_a", workspace: folder };
+      await show();
+      expect(textarea().value).toBe("Look at this pull request.");
+      expect(note()).toBeTruthy();
+      expect(await startSent()).toMatchObject({ pull, worktree: true });
+    });
+
+    it("stays when the words are deleted, and stays out once the person took it out", async () => {
+      await work();
+      fireEvent.change(textarea(), { target: { value: "" } });
+      await show();
+      expect(textarea().value, "a view mounted again brings no words back").toBe("");
+      expect(note()).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "Start without this pull request" }));
+      // The same draft in the other layout, then a copy of it that was parked.
+      await show();
+      expect(note()).toBeNull();
+      expect(stored().pull).toBeUndefined();
+      fireEvent.change(textarea(), { target: { value: "something else" } });
+      const sent = await startSent();
+      expect(sent).not.toHaveProperty("pull");
+      expect(sent).toMatchObject({ worktree: null });
+    });
+
+    it("belongs to its project's draft, not to the one chosen next", async () => {
+      const view = render(<NewThreadView />);
+      view.unmount();
+      await work();
+      cleanup();
+      mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/other" };
+      await show();
+      expect(note()).toBeNull();
+      mock.state.ui.newThreadPreset = { host: "host_a", workspace: folder };
+      await show();
+      expect(note()).toBeTruthy();
+    });
+
+    it("is kept when a share's words or a stashed prompt come in", async () => {
+      await work();
+      await act(async () => void activeCaptureSlot()?.addText?.("https://x.dev"));
+      expect(stored()).toMatchObject({
+        text: "Look at this pull request.\n\nhttps://x.dev",
+        pull,
+      });
+      // Set aside as one, the draft is an ordinary one until it comes back.
+      const stash = () =>
+        act(async () => {
+          fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+        });
+      await stash();
+      expect(textarea().value).toBe("");
+      expect(note()).toBeNull();
+      expect(readStashes(stashKey("new-thread", "host_a", folder))[0]?.pull).toEqual(pull);
+      await stash();
+      expect(textarea().value).toContain("https://x.dev");
+      expect(note()).toBeTruthy();
+    });
+
+    it("comes back with a prompt whose start in the background was refused", async () => {
+      await work();
+      let finish: (started: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ pull });
+      // The next task goes where this one did, and never quietly to the checkout.
+      expect(textarea().value).toBe("");
+      expect(note()).toBeTruthy();
+      await act(async () => finish(false));
+      expect(textarea().value).toBe("Look at this pull request.");
+      expect(stored()).toMatchObject({ text: "Look at this pull request.", pull });
+    });
+
+    it("does not start on a computer that cannot, and says how to go on", async () => {
+      mock.client.prActions = false;
+      await work();
+      expect(screen.getByText(/too old to start on a pull request/)).toBeTruthy();
+      const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
+      expect(start.disabled).toBe(true);
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true });
+      await act(async () => undefined);
+      expect(mock.createThread).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Start without this pull request" }));
+      expect(await startSent()).not.toHaveProperty("pull");
+    });
+
+    it("waits for a computer whose hosts are not known yet", async () => {
+      mock.state.hosts = {};
+      mock.state.localHostId = null;
+      mock.state.ui.newThreadPreset = {
+        host: "host_a",
+        workspace: folder,
+        carry: "Look at this pull request.",
+        pull,
+      } as never;
+      const view = render(<NewThreadView />);
+      expect(note()).toBeNull();
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      view.rerender(<NewThreadView />);
+      await waitFor(() => expect(note()).toBeTruthy());
+      expect(textarea().value).toBe("Look at this pull request.");
+    });
   });
 
   it("remembers a worktree that starts from the local branch", async () => {
@@ -4276,7 +4438,7 @@ describe("NewThreadView drafts", () => {
       });
       render(<NewThreadView />);
       await waitFor(() => expect(activeCaptureSlot()).toMatchObject({ ready: true }));
-      act(() => activeCaptureSlot()?.addText?.("https://x.dev"));
+      act(() => void activeCaptureSlot()?.addText?.("https://x.dev"));
       expect(readNewThreadDraft("host_a", "~/site")).toBe("Fix this:\n\nhttps://x.dev");
       expect(screen.getByDisplayValue(/https:\/\/x\.dev/)).toBeTruthy();
       expect(mock.createThread).not.toHaveBeenCalled();

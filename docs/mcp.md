@@ -63,7 +63,8 @@ Some hosted servers want you to sign in instead of taking a token. When one refu
    (`http://127.0.0.1:…`). Copy the whole address from the browser's address bar, paste it into the card
    and press **Finish**. If your phone reloaded rein meanwhile, **Paste address** opens the field again.
 
-A sign-in waits ten minutes, and starting another ends it. rein renews it by itself. If the server stops
+A sign-in waits ten minutes, and starting another ends it. If you declined it in the browser, or the link
+ran out, press **Start again**. rein renews it by itself. If the server stops
 accepting it, the row asks again. **Sign out** in the row forgets it on this computer; to end it on the
 server's side too, remove rein in that service's settings.
 

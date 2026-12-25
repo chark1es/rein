@@ -196,8 +196,11 @@ vi.mock("@/lib/store/appStore", async () => ({
 }));
 
 import { openNewThread, openThread, pushToast } from "@/lib/store/appStore";
+import { pauseBeforeConfirming } from "@/test/twoStep";
 import { forgetAccountDrafts } from "./commentDrafts";
 import { PullRequestsPage } from "./PullRequestsPage";
+import { beginPrWrite, endPrWrite, resetPrWrites } from "./prWrites";
+import { PR_ACTION_TIMEOUT_MS } from "./store";
 
 // The screen's own production preload list, not a hand-written superset.
 await ensureNamespaces(PANE_NAMESPACES.pullRequests);
@@ -217,6 +220,7 @@ afterEach(() => {
   mock.state.threads = {};
   mock.state.ui.selectedThreadId = null;
   forgetAccountDrafts("acct_1");
+  resetPrWrites();
   mock.client.prActions = false;
   vi.mocked(pushToast).mockClear();
   vi.mocked(openNewThread).mockClear();
@@ -1057,6 +1061,10 @@ describe("acting on a pull request", () => {
     // The second half of a double click is not a confirmation.
     fireEvent.click(confirm, { detail: 2 });
     expect(sent()).toHaveLength(0);
+    // Nor is a second press of Enter right after the first, or a double tap.
+    fireEvent.click(confirm, { detail: 0 });
+    expect(sent()).toHaveLength(0);
+    await pauseBeforeConfirming();
     fireEvent.click(confirm);
     await waitFor(() => expect(sent()).toHaveLength(1));
     expect(sent()[0]).toMatchObject({
@@ -1174,6 +1182,9 @@ describe("acting on a pull request", () => {
     expect(sent()).toHaveLength(0);
     expect(screen.getByText("GitHub cannot reopen a closed pull request.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Close for good" }));
+    expect(sent()).toHaveLength(0);
+    await pauseBeforeConfirming();
+    fireEvent.click(screen.getByRole("button", { name: "Close for good" }));
     await waitFor(() => expect(sent()[0]).toMatchObject({ action: { type: "close" } }));
   });
 
@@ -1241,6 +1252,300 @@ describe("acting on a pull request", () => {
     await waitFor(() => expect(pushToast).toHaveBeenCalled());
     const after = (await screen.findByLabelText("Comment on #7")) as HTMLTextAreaElement;
     expect(after.value).toBe("Nice.\n\nOne more thing");
+  });
+
+  /** Holds every action until it is answered. */
+  function held() {
+    let settle: { resolve: (body: ResponseBody) => void; reject: (cause: Error) => void } | null =
+      null;
+    return {
+      acted: () =>
+        new Promise<ResponseBody>((resolve, reject) => {
+          settle = { resolve, reject };
+        }),
+      answer: (body: ResponseBody) => act(async () => settle?.resolve(body)),
+      lose: () => act(async () => settle?.reject(new Error("socket hung up"))),
+    };
+  }
+  /** Changes what one request type answers from now on. */
+  function answering(
+    type: ClientRequest["type"],
+    answer: (request: ClientRequest) => Promise<ResponseBody>,
+  ) {
+    const before = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request: ClientRequest) =>
+      request.type === type ? answer(request) : before(request),
+    );
+  }
+  /** The pull request as the forge has it, in another state or at another head. */
+  async function read(patch: { state?: string; head_sha?: string }) {
+    const body = await mock.defaultRequest({
+      type: "forge_get_pr",
+      account_id: null,
+      repo,
+      number: 7,
+    });
+    if (body.type !== "forge_pr") throw new Error(body.type);
+    return { ...body.pr, summary: { ...body.pr.summary, ...patch } } as typeof body.pr;
+  }
+  const detail = async (patch: Parameters<typeof read>[0]): Promise<ResponseBody> => ({
+    type: "forge_pr",
+    pr: await read(patch),
+  });
+  const reconnect = () =>
+    act(async () => {
+      for (const listener of [...mock.state.readyListeners]) listener({ reconnected: true });
+    });
+  const badge = (name: string) =>
+    document.querySelector(".q-pr-meta .q-badge")?.textContent === name;
+  const confirmMerge = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Squash and merge" }));
+    await pauseBeforeConfirming();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm merge" }));
+    await waitFor(() => expect(sent()).toHaveLength(1));
+  };
+
+  it("gives a merge the time a forge needs, not the ordinary request's", async () => {
+    serve(allowed);
+    await openPr();
+    await confirmMerge();
+    const call = mock.client.request.mock.calls.find(
+      ([request]) => request.type === "forge_act_on_pr",
+    ) as unknown[];
+    expect(call[1]).toEqual({ timeoutMs: PR_ACTION_TIMEOUT_MS });
+  });
+
+  it("keeps the page through a lost answer offline, claims no state, and heals by itself", async () => {
+    const merge = held();
+    serve(allowed, merge.acted);
+    await openPr();
+    const box = (await screen.findByLabelText("Comment on #7")) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "Half a thought" } });
+    await confirmMerge();
+    answering("forge_get_pr", async () => {
+      throw new Error("not connected");
+    });
+    await merge.lose();
+    expect(await screen.findByText(/#7 could not be read again/)).toBeTruthy();
+    // It may be merged by now: neither Open nor another Merge.
+    expect(badge("State unknown")).toBe(true);
+    expect(screen.queryByRole("button", { name: "Squash and merge" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.queryByText("No conflicts")).toBeNull();
+    // What is on the page, and the box being typed in, is not replaced.
+    expect(screen.getByText("Fixes the widget.")).toBeTruthy();
+    expect(screen.getByLabelText("Comment on #7")).toBe(box);
+    expect(box.value).toBe("Half a thought");
+
+    answering("forge_get_pr", () => detail({ state: "merged" }));
+    await reconnect();
+    await waitFor(() => expect(badge("Merged")).toBe(true));
+    expect(screen.queryByText(/could not be read again/)).toBeNull();
+    expect(screen.getByLabelText("Comment on #7")).toBe(box);
+  });
+
+  it("opens by itself after a first read that failed offline", async () => {
+    answering("forge_get_pr", async () => {
+      throw new Error("not connected");
+    });
+    render(<PullRequestsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+    await screen.findByText("This pull request did not load");
+    answering("forge_get_pr", () => detail({}));
+    await reconnect();
+    expect(await screen.findByRole("heading", { name: /Fix the widget/ })).toBeTruthy();
+  });
+
+  it("reads the state itself when the answer came without it", async () => {
+    serve(allowed);
+    await openPr();
+    await screen.findByRole("button", { name: "Squash and merge" });
+    let answer: () => void = () => undefined;
+    answering(
+      "forge_get_pr",
+      () =>
+        new Promise((resolve) => {
+          answer = () => void detail({ state: "merged" }).then(resolve);
+        }),
+    );
+    await confirmMerge();
+    await waitFor(() => expect(badge("State unknown")).toBe(true));
+    expect(screen.queryByText("Loading pull requests")).toBeNull();
+    await act(async () => answer());
+    await waitFor(() => expect(badge("Merged")).toBe(true));
+  });
+
+  it("does not let a read that began before the merge bring Open back", async () => {
+    const merge = held();
+    serve(allowed, merge.acted);
+    await openPr();
+    await confirmMerge();
+    // A failed read is tried again on a reconnect; this one answers late.
+    let late: () => void = () => undefined;
+    answering("forge_get_pr", async () => {
+      throw new Error("not connected");
+    });
+    await merge.lose();
+    await screen.findByText(/could not be read again/);
+    answering(
+      "forge_get_pr",
+      () =>
+        new Promise((resolve) => {
+          late = () => void detail({ state: "open" }).then(resolve);
+        }),
+    );
+    await reconnect();
+    // Meanwhile a second window's page of the same pull request closed it.
+    const place = JSON.stringify([null, "acct_1", "pull", repo.base_url, "acme/widget", "7"]);
+    const closed = await read({ state: "closed" });
+    act(() => {
+      beginPrWrite(place, "act", "close");
+      endPrWrite(place, "act", { pr: closed });
+    });
+    expect(badge("Closed")).toBe(true);
+    await act(async () => late());
+    expect(badge("Closed")).toBe(true);
+  });
+
+  it("shows a newer head only when the person asks for it", async () => {
+    serve(allowed);
+    await openPr();
+    await screen.findByRole("button", { name: "Squash and merge" });
+    answering("forge_get_pr", () => detail({ head_sha: "def456" }));
+    answering("forge_pr_actions", async () => ({
+      type: "forge_pr_actions",
+      actions: { ...allowed, head_sha: "def456" },
+    }));
+    // The answer has no pull request, so it is read again, at a commit nobody looked at.
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(await screen.findByText(/New commits were pushed/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show them" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(sent().at(-1)).toMatchObject({ head_sha: "def456" }));
+  });
+
+  it("leaves the box and its focus alone when a review with a comment lands", async () => {
+    const review = held();
+    serve(allowed, review.acted);
+    await openPr();
+    const box = (await screen.findByLabelText("Comment on #7")) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "Nice." } });
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    box.focus();
+    fireEvent.change(box, { target: { value: "One mo" } });
+    let list: () => void = () => undefined;
+    answering(
+      "forge_list_pr_comments",
+      (request) =>
+        new Promise((resolve) => {
+          list = () => void mock.defaultRequest(request).then(resolve);
+        }),
+    );
+    await review.answer({ type: "forge_pr_acted", pr: await read({}) });
+    // The list is being read again: typing goes on in the same box.
+    expect(document.activeElement).toBe(box);
+    fireEvent.change(box, { target: { value: "One more" } });
+    await act(async () => list());
+    expect(document.activeElement).toBe(box);
+    expect(box.value).toBe("One more");
+  });
+
+  it("knows an action is still running after the page was left, and shows how it ended", async () => {
+    const approval = held();
+    serve(allowed, approval.acted);
+    await openPr();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Pull requests" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+    const running = (await screen.findByRole("button", {
+      name: "Approving…",
+    })) as HTMLButtonElement;
+    expect(running.disabled).toBe(true);
+    const merge = screen.getByRole("button", { name: "Squash and merge" }) as HTMLButtonElement;
+    expect(merge.disabled).toBe(true);
+    fireEvent.click(running);
+    expect(sent()).toHaveLength(1);
+    await approval.answer({ type: "forge_pr_acted", pr: await read({ state: "closed" }) });
+    // The page opened since is the one that shows it.
+    expect(badge("Closed")).toBe(true);
+    expect(screen.queryByRole("button", { name: "Approving…" })).toBeNull();
+  });
+
+  it("does not hand the pull request over twice, or post twice, across a visit elsewhere", async () => {
+    mock.client.prActions = false;
+    for (const type of ["forge_comment"] as const) {
+      answering(type, () => new Promise(() => undefined));
+    }
+    await openPr();
+    const box = (await screen.findByLabelText("Comment on #7")) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "Once" } });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(requestsOfType("forge_comment")).toBe(1));
+    fireEvent.click(screen.getByRole("button", { name: "Pull requests" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+    const again = (await screen.findByLabelText("Comment on #7")) as HTMLTextAreaElement;
+    fireEvent.change(again, { target: { value: "Twice" } });
+    const post = screen.getByRole("button", { name: "Posting…" }) as HTMLButtonElement;
+    expect(post.disabled).toBe(true);
+    fireEvent.keyDown(again, { key: "Enter", ctrlKey: true });
+    expect(requestsOfType("forge_comment")).toBe(1);
+    expect(again.value).toBe("Twice");
+  });
+
+  it("gives the reasons of Request changes and Resolve as text the button names", async () => {
+    serve({ ...allowed, resolve_threads: no("unsupported") });
+    answering("forge_list_pr_comments", async () => ({
+      type: "forge_comments",
+      page: {
+        repo,
+        number: 7,
+        comments: [],
+        threads: [
+          {
+            thread_id: "PRRT_1",
+            path: "src/lib.rs",
+            line: 12,
+            side: "right",
+            resolved: false,
+            outdated: false,
+            comments: [],
+          },
+        ],
+        reviews: [],
+        has_more: false,
+      },
+    }));
+    await openPr();
+    const reason = async (name: string) => {
+      const button = await screen.findByRole("button", { name });
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+      expect(button.closest("[title]")).toBeNull();
+      return document.getElementById(button.getAttribute("aria-describedby") ?? "")?.textContent;
+    };
+    expect(await reason("Request changes")).toBe(
+      "To request changes, write what should change first.",
+    );
+    expect(await reason("Resolve")).toBe(
+      "Conversations cannot be resolved here. GitHub does not offer this through its API.",
+    );
+    fireEvent.change(screen.getByLabelText("Comment on #7"), { target: { value: "Add a test." } });
+    expect(screen.queryByText(/To request changes/)).toBeNull();
+  });
+
+  it("leaves no empty section on a merged pull request", async () => {
+    serve({ ...allowed, merge: no("not_applicable") });
+    answering("forge_get_pr", async () => ({
+      type: "forge_pr",
+      pr: { ...(await read({ state: "merged" })), mergeable: "unknown" },
+    }));
+    await openPr();
+    await waitFor(() => expect(requestsOfType("forge_pr_actions")).toBeGreaterThan(0));
+    for (const section of document.querySelectorAll(".q-side-sec")) {
+      expect(section.childElementCount).toBeGreaterThan(0);
+    }
   });
 
   it("starts work in this repository's folder at the commit on screen", async () => {

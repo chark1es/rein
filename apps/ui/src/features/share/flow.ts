@@ -21,7 +21,6 @@ import { addAttachmentFiles, whenAttachmentKept } from "@/features/attachments/u
 import { bindCaptureTarget, type CaptureSlot, waitForChosenDraft } from "@/features/capture/target";
 import { isDemoMode } from "@/features/demo/demoMode";
 import { startableHosts } from "@/features/newThread/startableHosts";
-import { flushDrafts } from "@/lib/drafts";
 import { formatNumber, i18n } from "@/lib/i18n";
 import type { Share, ShareInboxBridge } from "@/lib/platform/shareInbox";
 import { getState, openNewThread, store } from "@/lib/store/appStore";
@@ -95,9 +94,14 @@ async function place(share: Share, bridge: ShareInboxBridge): Promise<void> {
     const file = new File([share.text], pastedTextName(), { type: "text/plain" });
     parts.push({ file, done: wordsDone });
   } else {
-    if (share.text) slot.addText?.(share.text);
-    flushDrafts();
-    await wordsDone();
+    // Only once the draft is stored: in a full storage it is on the screen
+    // alone, and the shell's copy is the one that outlives the app.
+    if (share.text)
+      void slot
+        .addText?.(share.text)
+        .then(wordsDone)
+        .catch(() => undefined);
+    else await wordsDone();
   }
   const { read, failed } = await reading;
   parts.push(...read);

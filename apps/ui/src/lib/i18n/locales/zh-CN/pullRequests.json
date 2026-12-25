@@ -88,12 +88,14 @@
     "label": "拉取请求",
     "failed": "此拉取请求未能加载",
     "noDetail": "平台未返回详情。",
+    "notRead": "无法重新读取 #{{number}}，此页面可能不是最新的。",
     "back": "返回列表",
     "breadcrumb": "面包屑导航",
     "commits_other": "{{count, number}} 个提交",
     "openedBy": "{{author}} 创建于 {{when}}",
     "openedByNow": "{{author}} 刚刚创建",
     "onForge": "{{forge}} 上的 {{repo}}",
+    "stateUnknown": "状态未知",
     "openOn": "在 {{forge}} 上打开"
   },
   "tabs": {
@@ -108,6 +110,7 @@
     "noDescription": "没有描述。",
     "loading": "正在加载评论…",
     "failed": "评论未能加载",
+    "notRead": "无法重新读取评论，可能缺少最新的评论。",
     "sending": "发送中…",
     "line": "第 {{line}} 行",
     "resolved": "已解决",
@@ -183,6 +186,7 @@
   },
   "actions": {
     "loading": "正在加载可用操作",
+    "reading": "正在读取结果…",
     "failed": "未能加载此处的可用操作。",
     "moved": "你打开此页面后又推送了新的提交。",
     "reload": "查看",
@@ -215,7 +219,8 @@
     "approving": "正在批准…",
     "requestChanges": "请求更改",
     "requesting": "正在请求…",
-    "requestNeedsBody": "请先写明需要更改什么",
+    "requestNeedsBody": "要请求更改，请先写明需要更改什么。",
+    "resolveBlocked": "无法在这里解决讨论。{{reason}}",
     "block": {
       "unsupported": "{{forge}} 的 API 不提供此操作。",
       "not_permitted": "此账户无权在该仓库中执行此操作。",
@@ -235,7 +240,7 @@
   },
   "start": {
     "button": "处理此 PR",
-    "hint": "从此提交新建分支，并在独立的 worktree 中开始会话。",
+    "hint": "从此提交新建分支，并在独立的 worktree 中开始对话。",
     "needsProject": "要从这里开始，请先把该仓库的检出添加为项目。",
     "prompt": "看一下这个拉取请求，告诉我还缺什么。"
   },
@@ -262,7 +267,7 @@
     "reviewWithoutComment": "你的审查已生效，但评论未发布。",
     "reviewWithoutCommentBody": "文字仍在输入框中。请将其作为评论发布。",
     "actFailed": "#{{number}} 没有任何更改。",
-    "actUnknown": "无法确认 #{{number}} 的结果。页面会显示其当前状态。",
+    "actUnknown": "无法确认 #{{number}} 的结果。页面读取到状态后会显示。",
     "openThread": "打开线程"
   },
   "linked": {

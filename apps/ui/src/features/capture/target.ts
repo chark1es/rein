@@ -50,8 +50,12 @@ export type CaptureSlot = {
    * placeholder its first render has). Absent means ready.
    */
   ready?: boolean;
-  /** The New thread draft only: puts words under what its box holds (a share, ADR-270). */
-  addText?: (text: string) => void;
+  /**
+   * The New thread draft only: puts words under what its box holds (a share,
+   * ADR-270). Resolves once that draft is stored, or was sent or emptied;
+   * never while storage refuses it.
+   */
+  addText?: (text: string) => Promise<void>;
 };
 
 /** A capture bound to its draft and computer when it started. */
@@ -103,7 +107,7 @@ export function useCaptureSlot(
   draft: {
     selection: object | null;
     ready: boolean;
-    addText: (text: string) => void;
+    addText: (text: string) => Promise<void>;
   } | null = null,
 ): void {
   const selection = draft?.selection;
@@ -118,7 +122,7 @@ export function useCaptureSlot(
       reason,
       ...(selection !== undefined ? { selection } : {}),
       ...(ready !== undefined ? { ready } : {}),
-      ...(addText.current ? { addText: (text: string) => addText.current?.(text) } : {}),
+      ...(addText.current ? { addText: async (text: string) => addText.current?.(text) } : {}),
     });
   }, [trayKey, host, active, enabled, reason, selection, ready]);
 }

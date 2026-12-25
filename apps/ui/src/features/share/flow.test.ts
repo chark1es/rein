@@ -54,7 +54,14 @@ const { chooserOpened, reportChooser } = await import("@/features/newThread/choo
 const { registerCaptureSlot, resetCaptureSlots } = await import("@/features/capture/target");
 
 const { ASK_AGAIN_MS, CONNECT_QUIET_MS, receiveShares, resetShareFlow } = await import("./flow");
-const addText = vi.fn();
+/** Lets the draft that took the words count as stored. */
+let storeDraft: () => void = () => undefined;
+const addText = vi.fn(
+  (_text: string) =>
+    new Promise<void>((resolve) => {
+      storeDraft = resolve;
+    }),
+);
 const SHOT = { key: 0, name: "shot.png", mime: "image/png", size: 3 };
 const LOG = { key: 1, name: "build.log", mime: "text/plain", size: 3 };
 
@@ -124,6 +131,10 @@ describe("a share from another app", () => {
     pick();
     await done;
     expect(addText).toHaveBeenCalledExactlyOnceWith("https://x.dev");
+    // On screen is not stored: the shell still has the only copy that lasts.
+    expect(bridge.wordsDone).not.toHaveBeenCalled();
+    storeDraft();
+    await settled();
     expect(bridge.wordsDone).toHaveBeenCalledOnce();
     const [trayKey, files, client] = tray.addAttachmentFiles.mock.calls[0] ?? [];
     expect([trayKey, client]).toEqual(["tray-site", world.client]);
@@ -134,6 +145,37 @@ describe("a share from another app", () => {
     await settled();
     expect(bridge.fileDone).toHaveBeenCalledExactlyOnceWith(expect.anything(), LOG);
     expect(bridge.discard).not.toHaveBeenCalled();
+  });
+
+  it("keeps the shell's copy of the words while the draft is not stored, until the next start", async () => {
+    const bridge = inbox([share({ text: "a note" }), share({ id: "s2", files: [SHOT] })]);
+    const done = receiveShares(bridge);
+    await settled();
+    pick();
+    await settled();
+    expect(addText).toHaveBeenCalledExactlyOnceWith("a note");
+    expect(bridge.wordsDone).not.toHaveBeenCalledWith(expect.objectContaining({ id: "s1" }));
+    // It holds up no other share.
+    expect(world.openNewThread).toHaveBeenCalledTimes(2);
+    reportChooser({ kind: "dismissed" });
+    await vi.advanceTimersByTimeAsync(ASK_AGAIN_MS);
+    await done;
+
+    // Killed before the draft was stored: a cold start offers the words again.
+    resetShareFlow();
+    resetCaptureSlots();
+    world.openNewThread.mockClear();
+    const again = receiveShares(bridge);
+    await settled();
+    expect(world.openNewThread).toHaveBeenCalledOnce();
+    pick();
+    await settled();
+    storeDraft();
+    await settled();
+    expect(bridge.wordsDone).toHaveBeenCalledWith(expect.objectContaining({ id: "s1" }));
+    reportChooser({ kind: "dismissed" });
+    await vi.advanceTimersByTimeAsync(ASK_AGAIN_MS);
+    await again;
   });
 
   it("is asked about once, though the shell lists it until its files are stored", async () => {

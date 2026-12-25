@@ -777,11 +777,15 @@ A daemon whose `hello` reports `pr_actions` lets a person act on a pull request
   since, nothing is sent and the page offers to show them. The forge checks the commit itself for a
   merge (except on Bitbucket), for an approval on GitLab, and for a review on GitHub, Gitea and
   Forgejo; for the rest rein reads the head right before it writes.
-- **Merging** asks for a second click, which says what it does. rein refuses a merge the branch
+- **Merging** asks for a second press, which says what it does. It counts after a short pause, so a double
+  click, a double tap or a held key never merges. rein refuses a merge the branch
   rules block, also for an administrator, and never sends Azure DevOps' policy bypass.
 - **Reviews** take their text from the comment box. Requesting changes needs one. On GitLab,
   Bitbucket and Azure DevOps the text is posted as a comment after the verdict.
-- **Closing on Bitbucket is final**, so it asks for a second click too.
+- **Closing on Bitbucket is final**, so it asks for a second press too.
+- **When the answer is lost**, the page says **State unknown** and offers nothing until it has read the pull
+  request again, which it also does by itself when the connection is back. You can leave the page while
+  something is on its way: it goes on, and cannot be sent twice.
 
 ### Work on this PR
 
@@ -793,6 +797,10 @@ branch is reset or reused, even one named like the pull request's. The daemon fe
 branch (Bitbucket, Azure DevOps) with an explicit refspec, so a clone that fetches only some branches
 works. The agent gets your words, then the same context as **Hand PR to agent**, and the pull request
 is linked to the thread.
+
+The pull request is saved with the draft, like its text. It is still there after a reload or when you
+open that project's draft later, and it goes along to another computer, until you start the thread or
+press × beside it. If rein on the other computer is too old for this, the draft says so and does not start.
 
 The branch does not track the pull request. The agent is told to push to the pull request's own
 branch by name; the git button would push the new branch instead.
