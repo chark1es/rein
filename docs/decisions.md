@@ -19008,3 +19008,837 @@ slot (ADR-165).
   stops a turn the person was about to steer.
 - A two-in-one with a touch screen and a keyboard reports a fine or coarse primary pointer
   depending on its mode; in tablet mode with the keyboard detached the on-screen rule applies.
+
+## ADR-250: Subagents finish with the work they started, keep uncommitted checkouts, and schedules leave waited work alone
+
+**Status:** Accepted (2026-12-25). Amends ADR-039 (worktree cleanup) and ADR-225 (when a run ends and
+wakes its parent). Extends ADR-078 (waits), ADR-152 (workflow steps), ADR-176 (thread moves) and
+ADR-228 (work a session runs). Ports t3code #42432, #34958, #36411, #32504, #49490, #50959, #56388 and
+#30253.
+
+**Problem.** The supervisor ended a subagent's run at its first completed turn. A child that started
+its own helpers, or a background agent, and ended its turn to wait was reported `completed` with an
+interim answer; the later results reached nobody, because a finished run drops its wakes. The same
+finalize step then ran `git worktree remove --force` on every outcome, so a worktree child that had not
+committed lost its files, and nothing told it to commit. A "One thread, fresh session" schedule ended
+the live session while its background agent still worked. A task whose thread had moved to another
+computer failed at every slot for good.
+
+### Decision
+
+1. **A run ends when its child owes no further turn.** After a completed turn the supervisor asks
+   whether the child still owes one: an unfinished subagent of its own (from the supervisor's records,
+   local or remote), one whose result is still to be delivered (`wake_owed`), a turn already running, an
+   armed auto-resume, a held goal, or a wait that wakes the thread (`ThreadManager::owes_turn`: a
+   background agent, a marked task, a wake-up). Then the record stays `running` with `waiting` set
+   (stored, `#[serde(default)]`). Three things do not count: a watched pull request, which can stay open
+   for days; a plain background command, as often a dev server; and a message left in the queue once
+   the turn ended, which only the person sends (what starts by itself starts in the turn's settlement).
+2. **The tick ends a wait** once nothing has been owed for 5 s, the goal grace of ADR-144: a harness
+   reports a task gone a moment before it starts the turn that answers it. The run takes the latest
+   turn's status and answer. A cancel, a budget error and a person's Stop end it at once.
+3. **A budget bounds the wait but does not void the answer.** Waiting time counts. A child that runs out
+   of time or tokens while it only waits ends `completed` with a line saying its answer may be an interim
+   one. So does one whose woken turn goes over a budget: that turn is interrupted, and the answer is that
+   of the last turn that completed. `budget_exceeded` would hide the answer, which is worse than what the
+   same child got before.
+4. **Runs under another computer's sign-in still end with their turn** (ADR-157), here and for a helper
+   that inherited the grant: their later turns are refused by design.
+5. **After a restart a waiting run goes on** while a subagent or a wake-up can still wake the child.
+   When nothing can, it ends `failed` with the restart reason: the harness's own work died with it. An
+   older daemon reading the record ends it `failed`, as it does any running child it does not continue.
+6. **A finished checkout is removed only when nothing in it can be lost.** The worktree goes only when
+   `git status` answers and is empty, no git operation is unfinished, its commit is on a branch, and
+   nothing the child started still runs. `git worktree remove` then runs without `--force`, and its refusal
+   keeps the checkout too. Otherwise it stays with its branch, and the result says where and why: in the
+   error for `failed` and `budget_exceeded`, in the text for the others, so it reaches older parents and
+   other computers without a protocol change. rein does not commit for the child (hooks and identity make
+   that surprising); `spawn_subagent` tells the parent to ask for it.
+   - **Only a child none of whose turns completed is discarded.** `cancelled` and `budget_exceeded` then
+     delete the worktree and the branch. Once a turn completed, in this run or an earlier one, its work was
+     handed over, and any end takes the path above. The record says so (`answered`, `#[serde(default)]`),
+     and the end of a run also reads the journal, which can be ahead of the supervisor.
+   - **Only the child's own registration is dropped**, never `git worktree prune`: another thread's stale
+     registration is what ADR-264 restores its worktree from.
+7. **A fresh-session run counts waited work as overlap.** `send_message_fresh` refuses while the live
+   session runs work the thread is Waiting on (`runs_waited_work`), and the scheduler asks first, so the
+   slot is **Skipped**. A send refused later gives the thread its resume id back.
+8. **A departed thread pauses its task.** Only `Departed` counts, never `Departing`, which can still
+   come back. The failure and the pause are one write, like the pause for a schedule with no next slot,
+   and an edit that points the task elsewhere first wins. The thread's PR watches end with the departure.
+9. **A task may name an effort and a fast tier.** Both are optional on the draft and the task, and two
+   nullable columns added by `ensure_columns`, which an older daemon ignores (no sqlx migration,
+   ADR-220). Absent on an update keeps the stored value while harness, agent and model stay the same;
+   an empty effort clears it; none chosen leaves a continued thread as it is. An agent's
+   `schedule_task` names neither, so its runs follow the thread's own setting. Naming them would undo a
+   change the person makes on the thread later.
+10. **A failed workflow agent step repeats its turn's error**: the last one the log holds between that
+    turn's start and end, at most 500 characters, leaving out update-wait notices (ADR-227).
+
+### Consequences
+
+- A child that waits is `running` for longer, so `get_subagent_result` may time out more often before
+  it answers, and a follow-up is refused until the run ends.
+- Kept checkouts take disk space until someone clears them in Settings → Worktrees.
+- Cancelling a waiting child stops its harness's own subagents. The rein subagents it started go on, as
+  for any cancelled child.
+- A workflow agent step still ends with its own first turn, so a step that delegates hands on an interim
+  answer. Following rein's wake turns there is left for later.
+
+## ADR-251: A repeated failure holds the queue, automatic messages respect a hold, and idle agents do not outlive their network
+
+**Status:** Accepted (2026-12-25). Amends ADR-201 (a failed turn moves the queue on), ADR-225 (its
+"left for a follow-up" gap) and ADR-123 (idle sessions). Extends ADR-182. Ports t3code #22425, #27221
+and #62515.
+
+**Problem.** A settlement started the next queued message whatever the last turn's outcome, so an
+expired sign-in or an outage failed every waiting message in seconds, each to be sent again by hand.
+After a Stop with messages waiting, a schedule or PR watch found the thread idle and started a turn
+at once, on newer work than the messages the person had left on hold. And an idle agent kept its
+provider connection across a VPN change, a new network or a night's sleep; the next message was
+written into the dead connection and waited minutes for it to time out.
+
+### Decision
+
+1. **The second failure in a row that did no work holds the queue.** "No work" is
+   `ActiveTurn::saw_work` unset: no text, tool, plan, subagent or tokens. One failure still moves on
+   (ADR-201), since a fresh session often recovers. The count is per thread, in memory, and any other
+   end resets it, a usage limit with a resume armed included: that pause holds the queue itself. The
+   hold is ADR-182's `queue_held`, written in the settlement's own append, so **Queue paused** and
+   **Send now** need nothing new. It applies only while a message someone typed waits, never to a
+   thread with a subagent id (nobody would press Send now there), and a restart steer or a goal
+   command still goes first.
+2. **An automatic message joins a held queue.** With `queue_held` and a typed message waiting,
+   `send_message_with_work` appends the row and starts nothing. A waiting automatic row with the same
+   text and files is reused, taking the newer ceiling and grant, so a five-minute schedule leaves one
+   row. With no typed message waiting it runs at once, as before, so a schedule cannot get stuck.
+   Continuations and goal prompts keep their own rules.
+3. **A fresh-session run is refused there** before it touches the session: the held messages belong to
+   the conversation it would drop. The task records it as failed, with the reason.
+4. **An idle session ends when its connection has probably died.** At each look the idle reaper asks
+   which local address a new internet connection would use (a UDP `connect` to 192.0.2.1, which sends
+   nothing). A change counts when either address is not on a network card that is up (a
+   point-to-point interface is a tunnel); between two cards that are up, connections live on. A sleep
+   is the wall clock running at least 60 s ahead of the monotonic one. The session then needs 10 s of
+   idle time instead of the timeout, because an agent whose background work just ended may be about
+   to start its own turn. Every other guard of the reaper applies: a session that cannot resume, has
+   background work, wake-ups or scheduled jobs, or whose dev server listens is kept.
+
+### Consequences
+
+- After a hold, a new typed message still starts at once, as after a Stop; the held ones wait for
+  Send now even if it succeeds.
+- Failures the provider reports after some output (a stream cut half way) never hold the queue.
+- Windows gets neither half of item 4: the probe may raise a firewall prompt (t3code skips it too),
+  and its monotonic clock runs through sleep, so there only the ordinary timeout applies.
+- `REIN_IDLE_SESSION_MINUTES=0` turns item 4 off with the rest of the reaper.
+- A message sent within seconds of the change, before the reaper's next look, can still hang.
+
+## ADR-252: OpenCode's forms are question cards, a limit waits for the turn's outcome, and Full access allows what is not denied
+
+**Status:** Accepted (2026-12-25). Extends ADR-156 (question cards, native subagents), ADR-201
+(retries on the turn) and ADR-128 (images by path). Ports t3code #63745, #55518, #65001, #61693,
+#18248, #9282, #35401 and 5be6bc99c.
+
+**Problem.** OpenCode's `question` tool raises `form.created`, which rein ignored, so the turn waited
+for an answer nobody was asked for. A retry notice that looked like a limit armed a resume at once:
+when OpenCode's own retry worked, the finished thread read as rate-limited and later got a turn
+nobody sent. Codex's account snapshot at 100% did the same. Full access allowed only commands and
+edits, and a mode switch left running subagents on the old rules. Codex's file approvals named no
+file, and its generated images were dropped.
+
+### Decision
+
+1. **A form is a question card.** Text and multiple-choice fields map to `ApprovalQuestion` with
+   opaque ids (`q1.o1`); the field key and the option's value stay in the adapter. Approve replies,
+   Deny cancels with a message so the agent carries on, Cancel cancels without one, which ends the
+   step. An answer the form would refuse is not sent. Forms are listed in the reconcile beside
+   permissions, and a failed read of one list withdraws nothing of that kind.
+2. **A form rein cannot show is cancelled, with a message to the agent and a notice.** Links,
+   numbers, yes/no values, hidden and conditional fields are such forms. t3code fails the turn
+   there; telling the agent lets it ask in its reply.
+3. **A limit is decided by the turn's end,** as the Claude adapter does. A refusal being retried is
+   a `ProviderRetry`; its reset is kept and used only if the turn fails on a limit. There is no
+   early pause for a long wait: OpenCode caps its own waits at 15 minutes. OpenCode's error type and
+   status decide first; an overload behind a 429 and an empty balance (402) are not limits.
+4. **The mode answers for everything the person did not deny.** Full access allows what the config
+   asks for; the asking modes decide commands, edits and `external_directory`. OpenCode takes the last
+   matching rule of the agent's list and then the session's, so a blanket session rule would undo a
+   deny. rein instead repeats the agent's own ordered rules in the session with the mode's answers in
+   them, from the first rule the mode changes. A list counts only once OpenCode's plugin list names
+   `opencode.config.agent`: a starting server shows its built-in agents before the config's rules are
+   in them. Unread rules fail towards asking, with a notice. `agent.updated` writes them again.
+   Checked in the source of OpenCode 2.2.6 and 2.6.7.
+5. **Each subagent session gets its own agent's rules,** when it starts, when it is continued as
+   another agent, and on a mode switch, finished ones included since the agent can write to them
+   again. What OpenCode added to such a session is kept. A narrowing that misses a running subagent
+   fails the switch.
+6. **A file approval is worded from the item it names:** up to five files with what happens to each,
+   a count of the rest, the folder it would open, then Codex's reason.
+7. **rein adds a generated image to the reply at the turn's end,** as a Markdown image, unless the
+   reply already shows it. Writing it when the image is made was declined: the agent often shows
+   its image in its last words, and the picture would appear twice.
+
+### Consequences
+
+- A deny in `opencode.json`, global or for one agent, and a built-in subagent's restrictions hold in
+  Full access. A thread that must do what the config denies needs the config changed.
+- OpenCode copies the thread's rules to a new subagent, so for the moment until rein has rewritten
+  them, an agent-only deny may not hold. A failed rewrite is said in the thread.
+- An MCP server's form is filed under `global`, not a session. rein shows it, but cannot catch up one
+  raised while the event stream was down.
+- A Codex subagent's image shows as a tool call without the picture: the daemon serves only paths
+  the thread's own messages name.
+
+## ADR-253: Images reach a model only in a form it accepts, and "Allow for this session" is a Claude rule the person can read
+
+**Status:** Accepted (2026-12-25). Amends ADR-008 (attachment delivery), ADR-155 and ADR-156 (Claude's
+approvals), and uses ADR-200 (a rejected history starts a fresh session). Ports t3code #19364, #62364,
+#57144, #21355, #8161, #44902, #63455, #5041, #29463, #34474, #26184, #8853, #58180, #61609, #21231,
+#58097, #58095 and #46181.
+
+**Problem.** An image stays in the provider's conversation, so one it refuses fails every later turn.
+rein sent any `image/*` up to 10 MiB as it was: HEIC, which no provider reads, damaged files, and phone
+photos over the 2,000 px a side Anthropic allows once a request holds more than 20 images (t3code's
+finding; not reproduced here). Claude Code fits a prompt's images but forwards a steer's unchanged.
+Separately, Claude's approvals had an "Always allow" control that did nothing, so in Approval required
+each `cargo test` asked again, and the only way out was a wider mode for the whole thread.
+
+### Decision
+
+1. **The harness adapter decides, from the bytes.** `attachments::native_image` is the only source of an
+   inlined image, for Claude and ACP. It takes a PNG, JPEG, GIF or WebP that really decodes. Within
+   2,000 px a side and 3.75 MB (5 MB as base64) it goes byte for byte; otherwise a copy is fitted,
+   turned upright and encoded for the message only. Anything else is named by its path. The type comes
+   from the bytes, not the name. This covers every client, old ones included.
+2. **`AttachmentClass::Image` means those four formats,** so Codex and OpenCode give other images by path
+   too. They still get the original file; how each handles a very large one was not checked.
+3. **The decode budget is shared.** The thumbnailer's header-first limits moved from the daemon's blob
+   store to `rein_harness::image_decode`. Message images decode one at a time on the blocking pool.
+   The fitted copy is not cached: a message is built once, and a resumed conversation holds it.
+4. **A client prepares what only it can, or what costs an upload.** Any client turns HEIC, AVIF, BMP and
+   TIFF into a JPEG or PNG when its webview decodes them, as the daemon has no decoder for them. Only a
+   touch device also fits a large PNG or JPEG. On a computer the original goes up, since the agent may
+   be asked to use the file itself, which is why there is no setting to turn fitting off.
+5. **"Allow for this session" sends `updatedPermissions` for the session only.** It passes on the CLI's
+   suggested allow rules and folders. A suggested mode change is always dropped: the mode is the
+   thread's setting. For an edit, where the CLI suggests only accept-edits, rein remembers the file's
+   folder, or that file alone when the folder is the home folder or holds it. A command with no
+   suggestion is remembered exactly, and not at all when it has a `*` or several lines. Questions and
+   plans never offer it.
+6. **The option's label names the rules in full,** because a suggested rule can cover more than the
+   call on the card. When they do not fit in 80 characters, the option is not offered.
+7. **A capped turn neither offers nor inherits it.** The daemon removes the option from a capped turn's
+   request, treats it as a plain Approve when it was not offered or is picked on an older card while a
+   capped turn runs, and starts a fresh session for a capped turn when the live one remembers
+   something. Switching to plan mode also takes a fresh session, since the CLI would honour an edit
+   rule there.
+8. **A model Claude Code switched to is reported, not selected** (`HarnessEvent::ModelSwitched` sets
+   `reported_model`). The next process starts on the person's choice again.
+
+### Consequences
+
+- Remembered permissions end with the Claude process: an idle session that is reaped, a restart or a
+  harness change asks again.
+- A capped turn after a remembered permission costs a resume, and ends background work in that session.
+- A session kept alive for its background work (ADR-228) is not replaced by a switch to plan mode. The
+  CLI is in plan mode there, but still honours what the person allowed until that work ends.
+- The agent sees only the fitted file for a photo picked on a phone, without its EXIF data.
+- An animated GIF or WebP over the limits reaches the model as its first frame.
+- Codex's, OpenCode's and ACP agents' own lasting options are not covered by point 7. They were offered
+  on capped turns before this and still are.
+
+## ADR-254: An MCP import keeps off servers off and reads variables once; list prices match exact models
+
+**Status:** Accepted (2026-12-25). Extends ADR-037 (MCP configuration and secrets live apart) and
+ADR-079 (live turn usage). Ports t3code #58014, #57907, #58017, #58016 and part of #59021.
+
+**Problem.** The importer read only a server's command or URL, plain environment and headers. A
+server the person had turned off started for every harness, a WebSocket server became an HTTP one
+that could never connect, Codex's `bearer_token_env_var`, `env_http_headers` and `env_vars` were
+dropped without a word, and `${VAR}` or `{env:VAR}` was stored as if it were the secret. Separately,
+the built-in price table matched six prefixes, so GPT-6 models had no cost and every model of a
+family shared one price, wrong by up to several times.
+
+### Decision
+
+1. **Off is this computer's switch.** `enabled: false` or `disabled: true` imports the server with
+   its `by_machine` switch off for the importing computer: the switch on the server's row, so one
+   click turns it on and the harness switches keep their meaning. `enabled` wins over `disabled`.
+2. **Variables are read at import, from the daemon's environment,** and the value goes to the secret
+   store like any other. Each syntax is read only for the harness that has it. Resolving at every
+   start was declined: it needs a new kind of stored secret that sync and older daemons would have
+   to understand.
+3. **A variable that is not set is named, never stored.** The setting is left out and the server's
+   `last_error` says which variable was missing until it connects, is edited, or the daemon
+   restarts; a failed start keeps the name beside its own error. This uses the existing field, so
+   every client shows it, as "needs credential". For Codex's `bearer_token_env_var` and
+   `env_http_headers` the setting is named, not its value: a token pasted there by mistake would
+   otherwise reach every client.
+4. **References in a command, argument or URL stay as written.** Clients see those fields, so
+   filling them in could show a token.
+5. **The preview says what an import does.** Optional `notes` on each entry list the variables it
+   reads, the ones not set, and whether it arrives off, so a project's file cannot take a token
+   unnoticed. WebSocket servers are not imported, and `skipped` names them.
+6. **List prices match an exact model id,** ignoring only a snapshot date, Claude Code's `[1m]` and a
+   Gemini effort suffix. A model its maker's page does not price is unknown. The table cites its
+   pages and date; there is no live feed.
+
+### Consequences
+
+- With MCP sync on, a server imported as off is off only on the computer that imported it.
+- A daemon started as a service may lack variables the person's shell has; the note says so.
+- Changing a variable later does not change an imported server.
+- Unlisted ids that a prefix used to price (`gemini-4-argon`, `gpt-5.1-codex`, `gpt-5.5-pro`) are now
+  unpriced. Long-context, fast-tier and one-hour cache-write rates are not applied, so those turns
+  are underestimated.
+
+## ADR-255: The git button makes a branch and fast-forwards; staging for a failed commit is undone
+
+**Status:** Accepted. Amends ADR-077, which left out a pull step because rein had no pull.
+
+Local threads start on `main`, where the git button could only push to `main` or stop. Its "behind"
+came from refs nothing refreshed, so it offered pushes the remote refused. And a commit staged
+everything in the real index before the hooks ran, so any failing hook flattened the person's own
+staging.
+
+- **A new branch is one request, offered where it is needed.** `GitCreateBranch` runs `checkout
+  --no-track -b` at `HEAD` and answers with the status. The client pins the rest of the chain to that
+  status, as ADR-077 has it, so nothing after the switch can reach the branch it left. The local
+  default branch is not reset when its unpushed commits go along: moving a branch someone else may
+  use is not the button's call, and the dialog says that both have them.
+- **The daemon names the branch.** `suggested_branch` in the status is the branch prefix and the
+  thread's title with a free suffix, read only on the default branch. The client knows neither the
+  prefix nor the names taken.
+- **Pull only fast-forwards.** `GitPull` fetches one branch and runs `merge --ff-only` with
+  `merge.autoStash` off. Diverged branches, overlapping edits and operations in progress are refused in
+  git's words. A merge, rebase or stash can stop halfway, which a button cannot finish. Automatic
+  pulls are left out. An ignored file in the way refuses it too (`--no-overwrite-ignore`): git would
+  replace a `.env.local` without a word.
+- **Neither moves files under an agent.** A pull is refused while any turn runs in the checkout, a new
+  branch while another thread's does; workspaces are compared by checkout, not by path. A turn that
+  starts between the check and the write is not covered.
+- **Fetching follows a person looking.** The app asks (`GitFetch`) on window focus and when the menu
+  opens, after it has shown the status it has. The daemon fetches the push branch and the remote's
+  default branch, at most once a minute per repository and branch, and backs off to 32 minutes while the
+  remote fails. There is no timer: an idle window opens no connection and asks no ssh key. Failures are
+  silent, as the status is then what it always was.
+- **Such a fetch never moves a remote-tracking ref.** `push --force-with-lease` takes that ref for what
+  its caller has seen, so moving it on window focus would let an agent overwrite commits nobody looked
+  at. The fetch writes `refs/rein/remote/seen/…` (with `--refmap=`, or git would update the tracking ref
+  as well) and notes in `refs/rein/remote/over/…` what the tracking ref said. The status counts against
+  the first while the tracking ref still says the second; once a fetch, a push or Pull moves it, it
+  counts by itself. Refs of deleted remote branches go with the next such fetch.
+- **Support is read from the status.** `can_pull`, `suggested_branch` and `staged_renames` are optional
+  fields an older daemon does not send, and the app then offers no pull, no new branch and no choice of
+  files.
+- **A failed commit undoes its own staging and nothing else.** rein keeps a hard link to the index
+  before and after its `git add`. When the commit fails, HEAD has not moved and the index still stages
+  exactly what rein's `add` left, the old one is renamed back under `index.lock` (the swap of ADR-207).
+  The index is compared with the kept one right before each `add`, so what another git staged meanwhile
+  is kept too.
+  Committing through a private index was rejected: hooks such as lint-staged read and write the
+  repository's index, so they must see the real one. `git reset` was rejected: it cannot restore
+  partly staged files.
+- **A stopped revert is refused but not reported.** `GitOperation` is a closed enum on the wire, so a
+  new variant would make an older client unable to read the status. The daemon refuses the commit or
+  push with its own message.
+
+## ADR-256: Files by name come from one list the daemon keeps, and a file downloads as a stream
+
+**Status:** Accepted (2026-12-25). Extends ADR-128 (file references) and ADR-209 (search and watching).
+
+**Problem.** The daemon could list one folder, search file contents and read a file that fits one
+transport frame. Choosing a file by name therefore walked `fs_list` from the client: at most 3,000
+files, 250 round trips and 8 levels, so in a monorepo most files were never offered, and the Files
+filter saw only the folders already open. Downloading went through `fs_read`'s base64 field, capped at
+360 KiB for the HTML preview's sake, so a PDF, a build or most screenshots could not leave the
+computer. Agents cite files as `src/a.ts:42` in inline code far more often than as links, and that
+text did nothing.
+
+### Decision
+
+- **`FsFindFiles { host, workspace, query, limit }` answers `FsFiles { paths, truncated }`**, with the
+  `files` scope and the authorised-root check of `FsList`, only to a client that saw
+  `hello.fs_find_files`. An older daemon keeps the client-side walk.
+- **One list per workspace, walked once.** It holds every regular file the repository does not ignore
+  (the search's walk, less what the watcher never reports: `.git`, `node_modules`, a Rust `target`,
+  the worktree trash), up to 200,000 paths, for the last three workspaces. Links are left out, so
+  nothing outside the root is listed. The list is used for 60 s, or for 2 s after the walk once the
+  watcher reported a file that came or went: an agent that writes files all day costs a walk every
+  2 s at most, and only while somebody types. Concurrent callers share a walk.
+- **The daemon shortlists, the client ranks.** The score is a port of the client's `fuzzyScore`, on
+  text folded to lowercase without accents. The client ranks what it holds for the text on screen, so
+  a late answer adds files and never a row for older text (docs/composer.md). A whole answer also
+  covers every longer text, which is then not asked for. At most 500 paths and 64 KiB per answer, so
+  it fits a paired session's frame however it is escaped.
+- **`FsDownload { host, workspace, path }` answers `FsDownload { name, size, stream_id }`**, then exactly
+  `size` bytes in `blob_chunk` frames, only with `hello.fs_download`. The path is resolved as `FsRead`
+  resolves it. The file is read from one handle, 64 KiB at a time, up to 50 MiB (an attachment's cap).
+  An empty chunk before the end says that the rest will not come, so a file that shrank fails at once
+  and is never saved cut. One connection downloads at most 8 files at a time.
+- **Its bytes use the queue behind live output** (ADR-205's, for preview pages), from a task of their
+  own that ends with the connection. On the main queue 200 chunks would hold back replies and overflow
+  the 128 frames after which a connection is dropped.
+- **It has its own response** rather than `Blob`: `BlobDownload.id` is a content address, and hashing
+  the file first would mean reading it twice.
+- **A path in inline code is a reference, strictly read.** It needs a folder and an extension, a name
+  such as `Dockerfile`, or a file name with a line; spaces only in an absolute path. Nothing is asked
+  of the daemon until it is pressed, and a missing file says so in its tab. An image in inline code
+  opens in the IDE or copies its path: the daemon still shows only images a message shows or links
+  (ADR-128's access rule is unchanged). `~/` paths only copy.
+
+### Consequences
+
+- A workspace nobody watches can miss a new file for up to a minute, and a watched one for 2 s.
+- A list of 200,000 paths takes about 12 MB in the daemon while it is kept.
+- A tracked `vendor/` or `dist/` is offered now; the old walk skipped those names everywhere.
+- Host names that look like files with a line (`cache.host:6379`) can read as references.
+
+## ADR-257: A pull request watch reports the state once the agent can act on it, and links what the agent opens
+
+**Status:** Accepted. Extends ADR-056 (links, watches and settling) and ADR-078 (waiting threads).
+
+The watch only knew "every required check passed". Most repositories require none, so a green run
+was never told and the thread waited for ever. Eight failed reads of any kind ended a watch, so did
+sixteen minutes without a network. While the agent worked, each poll with news queued a turn, and
+the queue then ran through states that were already over. And only pull requests opened with rein's
+button were linked, while agents use `gh`.
+
+- **The gate is the required checks or, without any, every reported check.** Checks held for a
+  person's approval are left out of the second kind, since they may wait for ever, and named in the
+  message. A pass is remembered per head commit with the names of its checks: a re-run that passes
+  again is silent, a failure in between or a check that joins later makes it news again. Checks
+  register one by one, so an early pass can be told before the last check exists; the later one is
+  then told too.
+- **A new watch answers with its baseline.** What is true at the start is never reported, so the
+  tool says it: already green, already failed, still running, or already merged and not watched.
+- **A busy thread keeps its baseline.** The poll applies nothing while a turn runs or a resume after a
+  usage limit is armed, and the next one after it compares with what the agent last heard. That
+  yields the net change without editing queued messages, which a person may see and reorder. A
+  completed turn triggers that poll at once; an interrupted or failed one does not, so Stop is not
+  followed by a new turn. Merge and close are delivered at once, because they end the watch.
+  Messages waiting in a thread with no turn do not make it busy: a settlement starts the next one
+  itself, so those left are held, unclear or from before a restart, and wait for the person. The
+  news goes the way of any automatic message there (ADR-251).
+- **What the pull request says is marked as other people's words.** A wake or a handoff reads as the
+  user's message, and anyone can write a title, a comment or a check's name. They go on one line in
+  “ ” quotes that they cannot close, or as a block quote, and the prompt says who wrote them.
+- **An outage is not a refusal.** Network errors, server errors and unreadable answers space the
+  reads out to about ten minutes and count for nothing. A refused read (401, 403, 404, no account)
+  still ends the watch after eight, with a last message.
+- **Bots report by editing.** Their edit counts when the visible text changed, not when
+  `updated_at` did: bots rewrite hidden state in their comments all the time. Known start notices of
+  CodeRabbit and Codex are skipped by their own markers. A person's edit stays silent.
+- **Links from the shell follow the command, not the output.** A small shell reader decides whether
+  a create really ran (not quoted, not in a heredoc body or a comment), and only then a URL on its
+  own line counts. It works from the event stream after the fact, so it can neither delay nor fail a
+  turn. Calls older than five minutes are ignored and handled ones are remembered in memory, so
+  neither a restart nor a fork brings back a link the person removed. No table is needed.
+
+Rejected: asking agents in a prompt to call `link_pull_request` (spends context in every session and
+depends on the model); storing handled call ids (a migration, ADR-220); replacing queued watch
+messages in place; guessing a thread for a pull request on the Pull requests page (another thread
+works on something else, so it is offered and never assumed).
+
+## ADR-258: A terminal outlives its view, and the daemon decides when an abandoned one ends
+
+**Status:** Accepted (2026-12-25). Amends ADR-123 (terminals nobody views), ADR-147 (an unviewed
+action was closed after an hour), ADR-056 (what auto-settle waits for) and ADR-192 (the credit window).
+Ports t3code #13673, #39835, #62384, #27948, #27451, #5638, #55850, #58821, #11305 and #1032.
+
+**Problem.** The app closed every terminal it had opened when the view went away, so opening another
+thread, Inbox, Settings or a full-width preview hung up a dev server, a test run or an ssh session. After
+a reload the shell still ran, but nothing listed it and the hour-long reaper ended it. ADR-123 had
+recorded "the app never attaches to an old terminal" as a fact, not as something to keep. Once views no
+longer end shells, something else must, or every visited thread leaves one behind.
+
+### Decision
+
+- **Only the tab's X closes.** A view that goes sends `terminal_detach`. The panel asks `terminal_list` when
+  it mounts and shows what still runs as tabs, on the one last in front, and opens a shell only when there
+  is none. A shell whose view went before the daemon had answered the open is closed: nobody saw it.
+- **Who may come back.** Whoever could before: `terminal_list`, `terminal_attach` and `terminal_close` need
+  the device's `terminal` scope, and a device with it could already attach to any terminal of the computer.
+  A guest link has none of them. Nothing new is granted; the app now uses what it had.
+- **A listed tab is viewed once it is shown.** The PTY runs at the smallest viewer's size, and a tab behind
+  another has no size, so attaching it would shrink the terminal on every other device.
+- **An abandoned terminal ends by what it does.** The reaper reads the process table while an unviewed
+  shell of a thread is open. One that runs a command is not closed, and its hour starts over while the
+  command runs, so the output of a long job can be read for an hour after it ends. A shell at its prompt
+  keeps ADR-123's hour. A terminal of no thread keeps the hour whatever it runs, since no client can find
+  it again. When the process table cannot be read, nothing is closed on that round.
+- **"Runs a command"** is a foreground process group other than the shell's (Unix), or any descendant that
+  is not a prompt helper. A copy of the shell itself (an asynchronous prompt, the launcher a Windows
+  terminal starts through, Git Bash's two processes) does not count, but its children do; `gitstatusd`
+  does not count. Closing ends the terminal's whole workload, so a program that left the shell's tree (a
+  detached `tmux`, a `setsid` job) counts as well: any other member of the workload or of the shell's
+  process group, except key agents and git's own background processes, which a profile or a prompt starts
+  and which never end. So does the shell's own process once it is another program (`exec vim`).
+  A project action is one command, so it runs one for as long as it lives. `wsl.exe` hides
+  what runs inside it, so a WSL shell keeps the hour and is never treated as idle by a settle.
+- **Settling winds down.** The thread's shells get the one-minute grace of an exited terminal instead of
+  the hour. Attaching or typing takes that back, and so does a command the reaper finds running. Nothing
+  is closed at the moment of the settle, because the person's own view is usually still attached and a
+  command may just have been typed.
+- **Auto-settle waits for a command typed in the thread's terminal**, not for a project action: that one
+  has `stopOnSettle`, which would never fire if the action itself held the settle back. Settling by hand
+  is never refused.
+- **Clearing a worktree** closes the unviewed shells at their prompt that started in it. Before, leaving the
+  thread had ended them; now they would make the clear say the folder is in use. A shell that runs a
+  command, or that somebody looks at, still does.
+- **The credit window grows with the link.** ADR-192's eight chunks and 64 KiB carry about 40 chunks a
+  second at 200 ms, and 320 KB/s. They are now the starting window. What was in flight when a chunk was
+  sent, over the time until its ack, is a rate; the window holds that rate for one round trip plus a queue
+  of at most another round trip or 60 ms, up to 64 chunks and 1 MiB. A slow link's acks are late because
+  its queue is long, so its window stays small. A pause of 60 ms or a resync starts over, and a snapshot's
+  ack is not measured. Chunks are not merged: query replies are named by chunk (ADR-007).
+- **A close is answered from its own task**, once the shell has ended. The terminal is gone for later
+  requests from the moment the lane has handled the request.
+- **Character widths come from the daemon's crate.** xterm counted by Unicode 6. The app registers a table
+  made from `unicode-width` 0.2.3, the crate `rein-vt`'s grid uses. `@xterm/addon-unicode11` was not
+  installed, and it would still have differed from the grid on newer characters.
+
+### Consequences
+
+- A forgotten dev server runs until its thread's terminal is closed, its command ends or `reind` stops.
+  `stopOnSettle` is the way to bound one.
+- A command left running (an open `vim`, `top`) keeps a thread out of auto-settle.
+- An older daemon still ends an unviewed terminal after an hour, whatever it runs.
+- When `unicode-width` moves, `terminal-width.ts` must be printed again; the same samples are checked in
+  `rein-vt` and in the app.
+
+**Not done.** A device is not told when another device closes a terminal they both view (as before): its
+tab looks live until it is used.
+
+**Rejected.** Attaching every listed terminal on mount (it resizes them for everyone); counting a WSL shell
+as busy (auto-settle would never run); closing idle shells at the moment of the settle, as T3 does;
+treating every terminal with a child process as busy (powerlevel10k's `gitstatusd` lives as long as its
+shell).
+
+## ADR-259: Browser tabs save a person's downloads, give rein its shortcuts back, and tell agents what a page did
+
+**Status:** Accepted (2026-12-25). Builds on ADR-148 (the built-in browser) and ADR-216 (its SOCKS
+listener); replaces ADR-148's "downloads are refused" for a person's tabs.
+
+**Problem.** A tab refused every download and said nothing, so an Export button looked broken. A page is
+a native webview of its own, so once it had the keyboard none of rein's shortcuts ran, and the tab had
+no keys for reload or the address bar. Agents were told "ok" for typing into a disabled field or a list
+without that option, could not learn why a page was blank, and had to poll snapshots. On a Mac a tab's
+user agent names no browser, which some sign-in pages refuse.
+
+### Decision
+
+- **A person's tab saves; an agent's refuses. Both say so.** The shell picks the path: the system's
+  Downloads folder, a name made safe (no folder, hidden file, control or text-reordering character, or
+  Windows device name) and never one that is taken. The tab's navigation policy is checked again,
+  because macOS asks no navigation rule about a link marked `download`, and at most eight run at once.
+  The view hears a name and an id, never a path, and `browser_show_download` takes only that id. On a Mac
+  the shell sets the quarantine mark itself, so Gatekeeper checks what is opened.
+- **The shell takes keys, not the page.** The view sends the chords it wants (`browser_keys`), resolved
+  from the person's own bindings; a local `NSEvent` monitor and WebView2's `AcceleratorKeyPressed` take
+  only those, by physical key, and report them. A script in the page was declined: a page could then run
+  rein's commands. No approval, send or editing key is on the list, whatever command was moved onto it:
+  `⌘↵` in a web form must never approve an agent's request. AltGr is typing, never a chord.
+- **Page errors travel in the snapshot's text**, so an older computer passes them on unchanged. A
+  document-start script in agents' tabs only notes the last 50. The app cuts them to 20 of 300
+  characters, puts each on one quoted line and labels them the page's own words, whatever the page did to
+  the note. Anything else a page answers to an action is quoted the same way.
+- **`wait_for`, `press` and `scroll` go only to an app that offers them** (`host` `page_actions`, default
+  false). An older app would leave the call to time out, so the agent hears at once that it needs an
+  update; from now on an app answers an op it does not know.
+- **A script's key does nothing by itself**, so the page runtime does what a browser would once the page
+  leaves the key alone: Enter and Space press a control, Enter sends a form, Escape closes a dialog. Keys
+  that would only pretend (Tab, letters) are not offered.
+- **Rich text goes in through `execCommand("insertText")`**, which editors with their own model hear. The
+  engine marks those events trusted, so the input lock steps aside for exactly that call.
+- **A Mac tab names Safari only when it is Safari's engine**: when Safari's and the system WebKit's build
+  numbers name the same release. A newer Safari on an older macOS brings its own engine, and its version
+  would promise pages what a tab cannot do; the tab then keeps WebKit's plain name.
+
+### Consequences
+
+- An interface update on an older shell keeps the old behaviour: no keys taken, downloads refused in
+  silence.
+- A download ends with its tab. There is no list of past downloads.
+- `⌘B`, `⌘E`, `⌘F` and `⌘/` stay the page's: editors in pages use them. Find on page is still to come.
+
+## ADR-260: Back closes what is open, and unsent words, files and recordings outlive the screen they were made on
+
+**Status:** Accepted (2026-12-25). Amends ADR-075 (a send while files upload), ADR-111 (dictation offline and its
+limit), ADR-118 (the image viewer and the share sheet), ADR-156 and ADR-196 (answers to a question that
+ends). Ports t3code #64390, #53350, #62403, #33092, #57368, #62310, #24972, #59391, #12227, #15502, #62609,
+#56593, #52526, #40686, #55505, #8868, #64259, #48400, #29598, #47253 and #50467.
+
+**Problem.** On a phone, leaving a screen is one accidental press, a lock or a network change away. Android's Back
+skipped every open layer, because none writes history, and left the thread or the app. What was on that
+screen went too: an answer typed for a question, an edit of a queued message, a recording, an upload in flight.
+
+### Decision
+
+1. **The page answers Back first.** `MainActivity` evaluates `window.__reinBack()` and walks the history or
+   leaves only when it is not true. The page (`lib/platform/backStack.ts`) sends an Escape to the document that
+   does not bubble to the window. The UI SDK's popup stack already closes its newest layer on Escape, through
+   the same `onOpenChange` as the X, and marks the event as taken even when the app refuses to close. Not
+   bubbling keeps it from the page's own Escape shortcuts, and dispatching at the document from a focused
+   terminal. Full-screen things that are not such popups register with `useBackLayer`. Wrapping every shared
+   popup in a stack of rein's own was rejected: most menus keep their own open state, and the SDK already
+   orders them. The SDK's `CloseWatcher` does not help: in a WebView, Back goes to the activity.
+2. **An uploader waits for its connection.** It resumes from `query_upload` by itself; the tray is not involved.
+   Three drops with no byte accepted between them fail it, and so does a connection that will not come back
+   by itself. A chunk has 90 s, since the connection's status now ends the wait when it drops.
+3. **A press on Send during an upload is the send.** The snapshot is still taken at the press and still names
+   chips by id. Only the thread that was sent from waits. The wait belongs to that thread's tray, not to the
+   composer on screen (`features/attachments/pendingSends.ts`), so a composer opened again shows it, can cancel
+   it and cannot send a second time. Going out of reach ends the wait, whichever page is open: a message leaving
+   minutes later, unseen, would surprise. The new-thread draft keeps its rule, since a saved start has its own.
+4. **Unsent words that are not a draft have one store** (`lib/sideDrafts.ts`): queued-message edits and
+   approval answers, by host and thread, with the drafts' age limit and flush rules. An `approval_resolved`
+   with neither an option nor a device means nobody answered, so its typed words join the draft. A local
+   Skip looks the same on the wire, so the device that skipped marks its entry. Secret cards never use it.
+5. **A recording needs the host only at Stop.** Going offline no longer discards it; stopped while still
+   offline, it is kept for Try again. Switching threads still discards. The limit is 20 minutes at about
+   32 kbit/s, or just under the host's 25 MiB: the provider call still has one 120 s deadline.
+6. **Sharing a file goes through the app's cache.** `share_file` takes base64 (Android's IPC is text), builds the
+   file name itself in a folder of its own, and hands the sheet that copy. Copies over a day old go at the next
+   start. No storage permission; iOS adds `NSPhotoLibraryAddUsageDescription` for Save Image.
+
+### Consequences
+
+- Items 1 and 6, the manifest's optional hardware and its `<queries>` entry for a camera app change the phone's
+  OTA fingerprint: they need a store build. The rest is interface code, but it can reach phones on the current
+  store build only if it is published before the native files change.
+- A new full-screen layer outside the shared popups must call `useBackLayer`, or Back skips it.
+- Find still counts matches in the Markdown source, so a count can differ from the marks by what markup hides.
+
+## ADR-261: The desktop proves whose daemon it talks to, and stops making people wait or lose work
+
+**Status:** Accepted (2026-12-25). Amends ADR-099 (which local daemon a launch uses), ADR-220 (the
+login shell, the boot URL) and ADR-227 (release retries). Ports t3code #1870, #41985, #59014, #35033,
+#48666, #19706, #63689, #38038, #5508, #9076, #19232, #4469, #24034, #53108 and #56804.
+
+**Problem.** The shell took any `/healthz` answer on 127.0.0.1:47800 for this user's daemon. With two
+accounts on one computer, or a `reind` in WSL that Windows forwards, that was somebody else's: "this
+computer" was refused with no reason given, and the view's WebSocket carried this user's access token
+to a process of another user. Any local program that bound the port first could collect it, also while
+the daemon was down for a moment, because the view redials the address it booted with. Around it: a
+login shell slower than 5 s left every agent without `PATH` until the app restarted, the window stayed
+hidden for the whole start, a dropped connection threw an update away, and ⌘Q stopped running agents
+without a word.
+
+### Decision
+
+1. **Ownership is proved from the data folder**, which only this user can write. A daemon holds the
+   folder's lock while it runs. It removes a predecessor's `serving.json` once it has the lock, writes
+   `{pid, port}` after binding, and removes it before its listeners close. Lock free: no daemon of this
+   user runs, whatever answers. Lock held and the file's pid alive: the daemon is on that port and
+   nowhere else. Lock held and no such file (a daemon older than this ADR, starting or stopping): the
+   usual port is the candidate. Either way the system must also say that what listens where
+   `127.0.0.1:<port>` leads is a process of this user (`/proc/net/tcp`'s uid, `lsof` on macOS), and on
+   Windows that it is a `reind` in this logon session, since WSL's port relay belongs to the user too.
+   A stopping daemon holds the lock for seconds after its port is free, and its tailnet listener has the
+   same port on another address. What cannot be told counts as foreign.
+2. **The check comes before every connection.** The view asks `local_connect_endpoint` for the address
+   and token of each dial and never uses the ones it booted with. This is ADR-179's rule for WSL,
+   applied to the native daemon. `reind workflow` sends the same token, so it takes the address from the
+   data folder too (`serving::own_address`), never from `--bind`: the folder is locked and the pid in
+   `serving.json` itself holds the listener. It has no fallback for a daemon that names no address. A
+   daemon that answers on `::1` alone writes `port_v6`, which the app ignores.
+3. **A taken port is not a dead end.** The sidecar gets `--bind 127.0.0.1:<port>` on the first free port
+   of 47900-47999 (past WSL's range). 47800 is preferred whenever it is free, and `REIN_BIND` stands.
+4. **The `/loopback-proof` challenge (ADR-179) was not reused here.** Its answer does not name the port, so
+   a program on 47800 could pass the challenge on to this user's daemon on another port.
+5. **The window opens on a static `starting.html`** and shows once that has loaded. It opens no
+   connection and gets no token. The app loads when the endpoint is known.
+6. **A slow login shell is asked twice**, 5 s and then 20 s. The daemon starts meanwhile with the last
+   good answer (`login-env`, 0600, the allow-list only, for the same `$SHELL`, without an agent socket
+   that is gone). A late answer with another `PATH` restarts an idle sidecar once.
+7. **Downloads.** `reind update`: no answer is brief while bytes are held, else tried once more. The app
+   resumes with `Range`/`If-Range`, keeps a verified file across launches, and leaves a bundle that
+   arrived but could not be used alone for 24 h in the background. A broken connection does not count.
+8. **A person's quit asks while the shell's own sidecar runs turns.** Only ⌘Q, Ctrl+Q, the tray and
+   Settings ask, never a logout, a restart or the updater. No answer from the daemon in 300 ms, or a
+   page that does not show the question in 3 s, quits. A second request quits; key repeat is not one.
+9. **Shortcuts follow the layout** for Latin letters and unshifted punctuation, else the physical key.
+   The capture shortcut stays physical on macOS, whose hot-key API takes key positions.
+
+### Consequences
+
+- Between the check and the dial there is still an instant in which the daemon could exit and another
+  program bind its port. Closing it needs a mutual proof on the connection itself.
+- On macOS the check costs an `lsof` run per connection.
+- Outside agents set up with `http://127.0.0.1:47800/mcp` do not follow the daemon to another port.
+- Saved shortcuts recorded on a non-QWERTY layout hold the physical letter and are not migrated.
+
+## ADR-262: The daemon survives damaged files, keeps its computer awake for agents, and follows its networks
+
+**Status:** Accepted (2026-12-25). Ports t3code #64572, #34128, #39490, #51700, #27360, #25217, #33441,
+#51116, #15468, #17158, #50174, #42240, #32140 and #52838.
+
+**Problem.** Several small files stopped the daemon for good when they held bad bytes, and secrets were
+rewritten in place, so a power cut could leave them empty. An unreadable project list loaded as empty and
+the next add saved that over it. A laptop went to idle sleep in the middle of a turn. On Windows only the
+default route's address was found, and the tailnet listener was bound once, at start.
+
+### Decision
+
+- **One way to write, one way to read.** `atomic_file::write_atomic` (unique temporary file, `0600` from
+  creation, sync, rename, folder sync) writes the daemon's lists. `rein_transport::keys` does the same for
+  the encrypted secrets and identities. `atomic_file::read_json` moves a file that does not parse aside as
+  `<name>.corrupt-<time>.json` and starts with the defaults; the log names the file and never quotes its
+  contents. A file that cannot be read (permissions) stays an error where it was one. Damaged Connect
+  credentials move aside with their key file, under the credentials lock, and read as signed out.
+- **Whole JSON of another shape is not damage.** A newer rein wrote it and the person went back a
+  version. `read_json` moves it to `<name>.unread.json`, and a start that finds no `<name>.json` tries it
+  again and takes it back. A list saved in between wins, being the person's latest, and the other stays.
+- **A paired-device list that cannot be read is never saved over.** Until a start that can read it,
+  changes to it fail: a new pairing is refused, and a revocation goes to `devices.revoked`.
+- **Three exceptions.** The transport identity still fails loudly: a new one would break every pairing.
+  `forge-hosts.json` is written by hand and never by rein, so a file with a mistake stays where it is and
+  is ignored with a warning. `network-access.json` holds one switch and still reads as off.
+- **Awake while agents work.** A turn that runs, or a background agent, holds the system's sleep lock,
+  released 60 s after the last one. A turn waiting for an approval, an answer or a usage limit, a wake-up,
+  a watched pull request and a plain background command (as often a dev server) do not hold it. The
+  daemon looks every 5 s. A lock that fails is asked for again after 5 s, doubling to 10 minutes, and
+  logged once.
+- **Every hold ends with the daemon.** macOS: `caffeinate -i -w <pid>`. Linux: `systemd-inhibit
+  --what=sleep` around `cat`, whose input is a pipe only the daemon holds: a release, a stop and a crash
+  all close it. Windows: `SetThreadExecutionState` on its own thread. No shell and no polling helper.
+  `sleep` and not `idle`, which would also stop the screen from locking.
+- **The setting is `ThreadLifecycleSettings::keep_awake`**, on by default, per computer, beside "Continue
+  threads after restarts". An older client's save keeps the stored value. A daemon that cannot do it (WSL)
+  leaves the field out, as an older one does, and the app offers no switch for that computer.
+- **Addresses come from the adapter list on every system.** Windows uses `GetAdaptersAddresses`. Container
+  and VM networks are known by name, by VirtualBox's and VMware's host-only hardware addresses, and on
+  Linux by a bridge with no port that leads to hardware. They are used only when nothing else exists. A
+  `br-*` that can't be told is kept but tried last.
+- **The tailnet listener follows Tailscale.** The interface with an address in `fd7a:115c:a1e0::/48` is
+  Tailscale's; `100.64.0.0/10` alone also matches Cloudflare WARP and carrier NAT. The CLI is only a
+  fallback, also from inside the macOS app. A supervisor binds, moves and drops the listener, signed in or
+  not, and the address is advertised only while it is bound.
+
+### Consequences
+
+- Inside WSL the computer is not kept awake. The one way without a new dependency is to run a script in
+  `powershell.exe`, and helpers are not run through a shell here.
+- On Linux logind may refuse the lock to a daemon outside a desktop session (over SSH, on a server), and
+  choosing Suspend while an agent works may ask to confirm.
+- `reind login` publishes no tailnet address of its own: only the serving daemon knows whether it listens.
+
+## ADR-263: A start reads stored thread states, finished tool calls shed their copies, and a damaged journal is left alone
+
+**Status:** Accepted (2026-12-25). Extends ADR-124, ADR-209, ADR-220 and ADR-229. Ports t3code #1648,
+#29806, #58816, #58622, #54252, #19429, #35057, #19436, #30357, #31842, #54682 and #29874.
+
+**Problem.** A start replayed every thread's whole lifecycle log, two rows per tool call ever made, before
+the daemon answered. A thread waiting on a card was parsed from its first event to find it. Each update
+of a tool call was journaled whole, so a written file's text was stored two or more times. Compaction
+freed pages the file never gave back. A damaged `events.db` was a bare SQLite error in a restart loop.
+Message search showed text a rewind had removed. The journal is the only copy of someone's threads, so
+none of this may lose anything a reader uses.
+
+### Decision
+
+- **The lifecycle log is kept whole; a stored state is only a shortcut.** t3code prunes the events its
+  projection covers. rein stores the folded `ThreadState` in `daemon_lifecycle_states` with the sequence
+  it ends at and a mark: a SHA-256 of the fold's version, the thread, that sequence, that event's stored
+  text and the state itself. A start uses it only when the mark and the creation time fit, then folds
+  the events after it. A missing, unreadable, stale or foreign state means the full replay, and is
+  dropped so the next pass writes a good one. The fold's version is a hash of `lifecycle.rs`' own text at
+  compile time, so nobody has to remember to raise a number; an edit there costs one full replay. The
+  background pass stores a state once a thread's log is 256 events past the last one.
+- **A finished call keeps its first and last row.** Below ADR-124's horizon, the rows between them that
+  still say running go. Every reader was checked: the clients' fold keeps the newest row per id, and
+  handoff, recall, checkpoints and `thread_read` skip running rows or take the last; a fork copies all
+  rows and its reader folds them the same way. Two exceptions made the rule narrower: clients carry an
+  earlier row's `stats` over, and the MCP App lookup reads any row. So a row that holds an input, output,
+  stats, app or command mark the finished one lacks stays. A call that never finished keeps every row. Rows
+  and cursor move in one transaction.
+- **The same report again is not written.** A running call equal to its last row in everything but its
+  times, compared with the family's secrets taken out, is neither journaled nor sent.
+- **What is open is looked for from the end.** Cards, guest messages and, after a crash, the turn that ran
+  are found walking back from the thread's newest row. The whole transcript is read only when its last
+  turn is not the open one (an older journal, a rewind in between).
+- **A person starts the rebuild.** `VACUUM` holds the only writer for its whole length, so it runs only
+  from Settings, never while an agent works, and only with room for its two copies (SQLite's temporary
+  folder and the write-ahead log). It is one SQLite transaction. New journals use incremental
+  auto-vacuum, and the background pass gives back up to 200 MB of free pages at a time, keeping 16 MB;
+  a rebuilt older journal does the same. `hello.journal_space` gates the two requests.
+- **A damaged journal is a typed, permanent failure.** `SQLITE_CORRUPT` and `SQLITE_NOTADB` end `reind`
+  with code 65 and a message naming the file. The desktop app says so and stops restarting it; the
+  systemd unit lists 65 and 78 in `RestartPreventExitStatus`. rein never repairs, moves or replaces the
+  file.
+- **Search skips rewound turns.** A match is checked against the turns its thread's rewinds removed,
+  worked out by whole turns as the transcript is, since a queued prompt can lie before the last words
+  of the turn that stays.
+- **No new migration.** The table and indexes are created with `IF NOT EXISTS`, and the lifecycle log's
+  duplicate index is dropped the same way, so an older `reind` still opens the journal (ADR-220). The two
+  new indexes on wire events are built in the background.
+
+### Consequences
+
+- The lifecycle log still grows by two small rows per tool call; only the time to start is bounded.
+- The first start after an update that changes the fold replays everything once.
+- While the file is rebuilt, a message is accepted only once it is done.
+- A systemd service installed before this keeps restarting on 65 and 78 until it is installed again;
+  launchd cannot tell exit codes apart.
+
+## ADR-264: A thread whose worktree was removed gets it back, and nobody else loses anything
+
+**Status:** Accepted (2026-12-25). Extends ADR-022 (thread worktrees), ADR-208 (clearing and long
+checkouts) and ADR-147 (worktree setup). Ports t3code #7839, #30773 and #36251.
+
+**Problem.** Clearing a worktree in Settings keeps the branch, so the work is safe, but the thread was
+stuck: every message failed with "is not a directory on this host". Nothing knew the branch any more: the
+thread's row never held it, and the clear deletes the row in `worktrees.db`.
+
+### Decision
+
+- **The thread records its checkout.** `ThreadMeta::checkout` holds the repository's common git dir, the
+  branch and the commit. It is written when the worktree is made, after every turn, and once more just
+  before a clear removes the folder. It is one nullable column added by `ensure_columns`, which an older
+  daemon ignores (no sqlx migration, ADR-220). A fork or side chat copies it, since it shares the folder.
+  When git fails or runs out of time, the record stays as it was.
+- **Only worktrees rein made.** A thread opened in a person's own linked worktree has no record and is
+  left as it was. A subagent's checkout belongs to its supervisor (ADR-250).
+- **The session start restores it**, before the harness launches, outside every lock and before the
+  launch permit, because a checkout can run hooks for minutes. A live session whose folder is gone is
+  replaced first, unless it runs work the thread waits on.
+- **Same path, same branch, or nothing.** The restore goes through the create's claim, recovery record,
+  long-write checkout, submodules and rollback, with three rules of its own:
+  - a path where anything exists, an empty folder included, is refused;
+  - a branch checked out in any other worktree, the main checkout included, or held by a rebase or bisect,
+    is refused, and the refusal names where;
+  - `git worktree add` never gets `--force`, so git checks the same again.
+- **A stale registration is dropped only when it holds nothing.** A folder deleted by hand leaves one. Its
+  `HEAD` is newer than the thread's record, so it names the branch. A lock, staged changes, an operation in
+  progress or commits on no branch keep it, and the message gives the command that gives them up. There is
+  still no repository-wide prune.
+- **A deleted branch is a question, not a step.** Somebody deleted it, often after a merge. The turn fails
+  and says so; **Recreate branch** makes it at the last commit the thread had, if the repository still
+  holds it. The request names that commit, and any other is refused.
+- **A missing parent folder outside rein's data folder is refused.** A clear leaves that folder. Without
+  it a drive may be away, and a new checkout would hide the one on it.
+- **An unfinished restore is swept although a thread uses the path.** For a create, a thread at the path
+  proves the checkout was adopted; here the thread had the path all along. The recovery record therefore
+  says `restoring`, and the sweep takes such a checkout back only while it has no index, which git writes
+  last: nobody can have worked there yet.
+- **The status carries the state.** `GitThreadStatus.missing_worktree` is optional; its presence says the
+  daemon serves `RestoreWorktree`. An older app gets an empty status where it got an error, and an older
+  daemon never sends the field, so nothing is offered.
+
+### Consequences
+
+- Uncommitted changes and ignored files (`node_modules`, `.env.local`) do not come back. The setup actions
+  run again for that reason.
+- Worktree threads run a few short git reads after each turn, and write their row when the commit changed.
+- A thread cleared by an older version comes back only when the person had named its branch. A generated
+  name was not kept, and rein does not guess it from the folder's name.
+- A worktree folder that a person moved by hand still looks deleted to git, unless git ran in it since. If
+  nothing is staged there, a restore drops its registration and the moved copy stops being a worktree; its
+  files stay.
+
+**Rejected.** Keeping the branch only in `worktrees.db` (a clear empties it, and it would not travel with
+the thread's row); recreating a deleted branch without asking; `git worktree add --force`, which accepts a
+missing registration but also takes a branch another checkout uses; restoring on opening the thread, which
+would check out trees for people who only read.

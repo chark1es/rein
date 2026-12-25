@@ -1494,6 +1494,11 @@ struct Connection {
     /// Workspace searches still forwarding results, by search id. Ending a
     /// task drops its receiver, which stops the search's walk (ADR-209).
     searches: HashMap<String, JoinHandle<()>>,
+    /// Workspace files being sent (ADR-256); dropping the set ends them.
+    downloads: tokio::task::JoinSet<()>,
+    /// The queue the writer serves after `tx` (ADR-205), for a download's
+    /// bytes: on `tx` they would hold back live events until it overflows.
+    page_queue: mpsc::Sender<Outbound>,
     /// Client frames being reassembled from chunks, by request id.
     chunks: HashMap<u64, ChunkAssembly>,
     /// Set when this connection must be dropped with a resume hint.
@@ -2006,6 +2011,8 @@ async fn handle_socket<S, E>(
         origin,
         watches: HashMap::new(),
         searches: HashMap::new(),
+        downloads: tokio::task::JoinSet::new(),
+        page_queue: tunnel_tx.clone(),
         chunks: HashMap::new(),
         overflowed: Arc::clone(&overflowed),
         notify: Arc::clone(&notify),
@@ -2209,7 +2216,7 @@ impl PingLane {
 }
 
 impl Connection {
-    /// Aborts every filesystem watcher and search task owned by this
+    /// Aborts every filesystem watcher, search and download task owned by this
     /// connection.
     ///
     /// Watcher tasks hold a sender clone, so they would otherwise outlive the
@@ -2219,6 +2226,7 @@ impl Connection {
         for (_, handle) in self.watches.drain().chain(self.searches.drain()) {
             handle.abort();
         }
+        self.downloads.abort_all();
     }
 
     /// Returns an error when the request names a host this daemon does not run.
@@ -2476,6 +2484,40 @@ impl Connection {
             return None;
         }
 
+        // A file's bytes take as long as the link needs; they go out from
+        // their own task, behind everything else (ADR-256).
+        if let ClientRequest::FsDownload {
+            host,
+            workspace,
+            path,
+        } = body
+        {
+            if let Some(error) = self.local_host_error(&host) {
+                return Some(error_frame(id, error));
+            }
+            while self.downloads.try_join_next().is_some() {}
+            if self.downloads.len() >= MAX_DOWNLOADS {
+                return Some(error_frame(
+                    id,
+                    ProtoError::new(
+                        ProtoErrorCode::RateLimited,
+                        "too many files are downloading over this connection",
+                        "Wait for one to finish, then try again",
+                    ),
+                ));
+            }
+            self.downloads.spawn(send_download(
+                id,
+                Arc::clone(&self.state.fs),
+                workspace,
+                path,
+                self.state.blobs.next_stream_id(),
+                self.tx.clone(),
+                self.page_queue.clone(),
+            ));
+            return None;
+        }
+
         // A start with a client start id answers from its own task: it may wait
         // minutes for a fetch, or join a start that is already running, and
         // the connection keeps serving frames meanwhile.
@@ -2654,6 +2696,9 @@ impl Connection {
                             guarded_delete: true,
                             guarded_revert: true,
                             fs_search_cancel: true,
+                            fs_find_files: true,
+                            fs_download: true,
+                            journal_space: true,
                             ping: true,
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,
@@ -3216,13 +3261,25 @@ impl Connection {
                     .ack(&terminal_id, self.viewer_id, up_to_chunk)
                     .map(|()| ResponseBody::Ack)
                     .map_err(crate::terminal::TerminalError::into_proto),
-                ClientRequest::TerminalClose { terminal_id } => self
-                    .state
-                    .terminals
-                    .close(&terminal_id)
-                    .await
-                    .map(|()| ResponseBody::Ack)
-                    .map_err(crate::terminal::TerminalError::into_proto),
+                ClientRequest::TerminalClose { terminal_id } => {
+                    match self.state.terminals.start_close(&terminal_id) {
+                        // Answered once the shell ended, from its own task: a
+                        // shell that ignores its hangup takes over two
+                        // seconds, and everything else this client sends
+                        // must not wait for it.
+                        Ok(closing) => {
+                            let tx = self.tx.clone();
+                            let limit = self.frame_limit();
+                            tokio::spawn(async move {
+                                let _ = closing.await;
+                                let reply = response_frame(id, ResponseBody::Ack, limit);
+                                let _ = tx.send(Outbound::Text(reply)).await;
+                            });
+                            return None;
+                        }
+                        Err(error) => Err(error.into_proto()),
+                    }
+                }
                 ClientRequest::TerminalDetach { terminal_id } => self
                     .state
                     .terminals
@@ -3386,7 +3443,7 @@ impl Connection {
                         )
                     })
                     .await;
-                    let (search_id, mut rx) = match searched {
+                    let (search_id, rx) = match searched {
                         Ok(Ok(value)) => value,
                         Ok(Err(error)) => return Some(error_frame(id, error.into_proto())),
                         Err(error) => {
@@ -3400,29 +3457,14 @@ impl Connection {
                         }
                     };
 
-                    let tx = self.tx.clone();
-                    let seq = self.last_seq.load(Ordering::Relaxed);
                     let response_id = search_id.clone();
                     self.searches.retain(|_, handle| !handle.is_finished());
-                    let forwarder = tokio::spawn(async move {
-                        while let Some(batch) = rx.recv().await {
-                            let frame = ServerFrame::Event {
-                                seq,
-                                event: Event::FsSearchBatch {
-                                    search_id: batch.search_id,
-                                    results: batch.results,
-                                    done: batch.done,
-                                    truncated: batch.truncated,
-                                },
-                            };
-                            let Ok(text) = serde_json::to_string(&frame) else {
-                                continue;
-                            };
-                            if tx.send(Outbound::Text(text)).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
+                    let forwarder = tokio::spawn(forward_search(
+                        search_id.clone(),
+                        rx,
+                        self.tx.clone(),
+                        self.last_seq.load(Ordering::Relaxed),
+                    ));
                     self.searches.insert(search_id, forwarder);
                     Ok(ResponseBody::FsSearchStarted {
                         search_id: response_id,
@@ -4342,11 +4384,125 @@ fn resume_hint(last_seq: u64) -> String {
     })
 }
 
-/// The host of a filesystem request that runs git, which
-/// [`git_backed_fs`] answers off the connection's loop.
+/// Sends a search's batches to the client. The last one always says `done`,
+/// also when the search ended without one (its worker failed), or the client
+/// would wait for results forever.
+async fn forward_search(
+    search_id: String,
+    mut batches: mpsc::Receiver<rein_protocol::FsSearchBatch>,
+    tx: mpsc::Sender<Outbound>,
+    seq: u64,
+) {
+    let mut done = false;
+    while !done {
+        let batch = batches
+            .recv()
+            .await
+            .unwrap_or_else(|| rein_protocol::FsSearchBatch {
+                search_id: search_id.clone(),
+                results: Vec::new(),
+                done: true,
+                truncated: false,
+            });
+        done = batch.done;
+        let frame = ServerFrame::Event {
+            seq,
+            event: Event::FsSearchBatch {
+                search_id: batch.search_id,
+                results: batch.results,
+                done: batch.done,
+                truncated: batch.truncated,
+            },
+        };
+        let Ok(text) = serde_json::to_string(&frame) else {
+            continue;
+        };
+        if tx.send(Outbound::Text(text)).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Bytes of a downloaded file per frame. Small enough that a preview's page
+/// bytes, which share the queue, still get their turn.
+const FILE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Files one connection may download at a time. Each keeps a file open for as
+/// long as the client takes to read it.
+const MAX_DOWNLOADS: usize = 8;
+
+/// Answers `FsDownload` on `tx`, then sends the file's bytes on `queue`.
+async fn send_download(
+    id: u64,
+    fs: Arc<FsService>,
+    workspace: String,
+    path: String,
+    stream_id: u32,
+    tx: mpsc::Sender<Outbound>,
+    queue: mpsc::Sender<Outbound>,
+) {
+    let mut download = match fs_block(fs, move |fs| fs.open_download(&workspace, &path)).await {
+        Ok(download) => download,
+        Err(error) => {
+            let _ = tx.send(Outbound::Text(error_frame(id, error))).await;
+            return;
+        }
+    };
+    let reply = ResponseBody::FsDownload {
+        name: download.name.clone(),
+        size: download.size,
+        stream_id,
+    };
+    // One name and two numbers: no frame limit applies.
+    let reply = response_frame(id, reply, None);
+    if tx.send(Outbound::Text(reply)).await.is_err() {
+        return;
+    }
+    let frame = |seq: u64, payload: Vec<u8>| {
+        let chunk = BinaryFrame {
+            kind: BinaryKind::BlobChunk,
+            stream_id,
+            seq,
+            payload,
+        };
+        Outbound::Binary(chunk.encode())
+    };
+    let mut left = download.size;
+    let mut seq = 0;
+    while left > 0 {
+        let read = tokio::task::spawn_blocking(move || {
+            let chunk = download.next_chunk(FILE_CHUNK_BYTES);
+            (download, chunk)
+        })
+        .await;
+        let chunk = match read {
+            Ok((rest, Ok(chunk))) => {
+                download = rest;
+                chunk
+            }
+            stopped => {
+                if let Ok((_, Err(error))) = stopped {
+                    tracing::warn!(%error, "a file download stopped early");
+                }
+                // An empty chunk says that the rest will not come.
+                let _ = queue.send(frame(seq, Vec::new())).await;
+                return;
+            }
+        };
+        left = left.saturating_sub(chunk.len() as u64);
+        if queue.send(frame(seq, chunk)).await.is_err() {
+            return;
+        }
+        seq += 1;
+    }
+}
+
+/// The host of a filesystem request that runs git or walks a whole workspace,
+/// which [`git_backed_fs`] answers off the connection's loop.
 fn git_backed_fs_host(body: &ClientRequest) -> Option<&rein_protocol::HostId> {
     match body {
         ClientRequest::FsList { host, .. }
+        | ClientRequest::FsFindFiles { host, .. }
         | ClientRequest::FsDiff { host, .. }
         | ClientRequest::FsDiffFiles { host, .. }
         | ClientRequest::FsDiffCommits { host, .. }
@@ -4368,6 +4524,19 @@ async fn git_backed_fs(
             .list_async(workspace, path, crate::fs::LIST_STATUS_WAIT)
             .await
             .map(|listing| ResponseBody::FsListing { listing })
+            .map_err(FsError::into_proto),
+        ClientRequest::FsFindFiles {
+            workspace,
+            query,
+            limit,
+            ..
+        } => fs
+            .find_files(workspace, query, limit)
+            .await
+            .map(|found| ResponseBody::FsFiles {
+                paths: found.paths,
+                truncated: found.truncated,
+            })
             .map_err(FsError::into_proto),
         ClientRequest::FsDiff {
             workspace,
@@ -4638,6 +4807,10 @@ fn request_name(request: &ClientRequest) -> &'static str {
         ClientRequest::GitStatus { .. } => "git_status",
         ClientRequest::GitCommit { .. } => "git_commit",
         ClientRequest::GitPush { .. } => "git_push",
+        ClientRequest::GitFetch { .. } => "git_fetch",
+        ClientRequest::GitPull { .. } => "git_pull",
+        ClientRequest::GitCreateBranch { .. } => "git_create_branch",
+        ClientRequest::RestoreWorktree { .. } => "restore_worktree",
         ClientRequest::GenerateGitCommitMessage { .. } => "generate_git_commit_message",
         ClientRequest::GeneratePullRequestText { .. } => "generate_pull_request_text",
         ClientRequest::ForgeHandPrToAgent { .. } => "forge_hand_pr_to_agent",
@@ -6042,6 +6215,8 @@ mod tests {
             origin: SessionOrigin::local(),
             watches: HashMap::new(),
             searches: HashMap::new(),
+            downloads: tokio::task::JoinSet::new(),
+            page_queue: tx.clone(),
             chunks: HashMap::new(),
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
@@ -6878,6 +7053,170 @@ mod tests {
             connection.searches.is_empty(),
             "the close ends live searches"
         );
+    }
+
+    /// A search whose worker died sends no last batch; the client still hears
+    /// that it is over, after the results already found.
+    #[tokio::test]
+    async fn a_search_that_ends_without_a_last_batch_still_ends_for_the_client() {
+        let (batches, rx) = mpsc::channel(4);
+        let (tx, mut out) = mpsc::channel(4);
+        batches
+            .send(rein_protocol::FsSearchBatch {
+                search_id: "search-7".into(),
+                results: Vec::new(),
+                done: false,
+                truncated: false,
+            })
+            .await
+            .expect("a batch");
+        drop(batches);
+        forward_search("search-7".into(), rx, tx, 0).await;
+        let mut ends = Vec::new();
+        while let Some(Outbound::Text(text)) = out.recv().await {
+            let frame: ServerFrame = serde_json::from_str(&text).expect("a server frame");
+            let ServerFrame::Event {
+                event:
+                    Event::FsSearchBatch {
+                        search_id, done, ..
+                    },
+                ..
+            } = frame
+            else {
+                panic!("not a search batch: {text}");
+            };
+            assert_eq!(search_id, "search-7");
+            ends.push(done);
+        }
+        assert_eq!(ends, vec![false, true]);
+    }
+
+    /// `FsDownload` answers with the size, then sends every byte in order; a
+    /// file it will not send is an error and no stream (ADR-256).
+    #[tokio::test]
+    async fn a_file_past_one_frame_downloads_whole() {
+        let (data, state, _thread_id) = replay_fixture().await;
+        let root = data.path().join("downloads");
+        std::fs::create_dir_all(&root).expect("workspace");
+        let bytes: Vec<u8> = (0..5 * 1024 * 1024 + 7_u32)
+            .map(|value| (value % 251) as u8)
+            .collect();
+        std::fs::write(root.join("film.bin"), &bytes).expect("file");
+        std::fs::write(root.join("empty.txt"), "").expect("file");
+        let workspace = state
+            .fs
+            .allow_root(&root)
+            .expect("allow the workspace")
+            .display()
+            .to_string();
+        let (mut connection, mut out) = replay_connection(&state, 256);
+        let request = |id: u64, path: &str| {
+            serde_json::to_string(&ClientFrame {
+                id,
+                body: ClientRequest::FsDownload {
+                    host: rein_protocol::HostId::new("host_replay_test"),
+                    workspace: workspace.clone(),
+                    path: path.into(),
+                },
+            })
+            .expect("frame")
+        };
+        async fn answer(out: &mut mpsc::Receiver<Outbound>) -> Result<ResponseBody, ProtoError> {
+            let Some(Outbound::Text(text)) = out.recv().await else {
+                panic!("no answer");
+            };
+            match serde_json::from_str(&text).expect("a server frame") {
+                ServerFrame::Response { result, .. } => result,
+                other => panic!("not a response: {other:?}"),
+            }
+        }
+
+        let deferred = connection.handle_frame(&request(1, "film.bin")).await;
+        assert!(deferred.is_none(), "it answers from its own task");
+        let Ok(ResponseBody::FsDownload {
+            name,
+            size,
+            stream_id,
+        }) = answer(&mut out).await
+        else {
+            panic!("the download did not start");
+        };
+        assert_eq!((name.as_str(), size), ("film.bin", bytes.len() as u64));
+        let mut read = Vec::new();
+        let mut next = 0;
+        while read.len() < bytes.len() {
+            let Some(Outbound::Binary(frame)) = out.recv().await else {
+                panic!("the stream ended early");
+            };
+            let frame = BinaryFrame::decode(&frame).expect("a binary frame");
+            assert_eq!(frame.kind, BinaryKind::BlobChunk);
+            assert_eq!((frame.stream_id, frame.seq), (stream_id, next));
+            next += 1;
+            read.extend(frame.payload);
+        }
+        assert!(read == bytes, "the bytes arrive as they are on disk");
+
+        connection.handle_frame(&request(2, "empty.txt")).await;
+        assert!(matches!(
+            answer(&mut out).await,
+            Ok(ResponseBody::FsDownload { size: 0, .. })
+        ));
+        // The next message is the next answer: an empty file sends no chunk.
+        connection.handle_frame(&request(3, "../host.db")).await;
+        let error = answer(&mut out).await.expect_err("outside the workspace");
+        assert_eq!(error.code, ProtoErrorCode::Forbidden);
+    }
+
+    /// A client that reads nothing keeps its downloads open; one connection
+    /// gets only so many, and a finished one makes room (ADR-256).
+    #[tokio::test]
+    async fn a_connection_downloads_only_so_many_files_at_a_time() {
+        let (data, state, _thread_id) = replay_fixture().await;
+        let root = data.path().join("downloads");
+        std::fs::create_dir_all(&root).expect("workspace");
+        std::fs::write(root.join("film.bin"), vec![7_u8; FILE_CHUNK_BYTES * 4]).expect("file");
+        let workspace = state
+            .fs
+            .allow_root(&root)
+            .expect("allow the workspace")
+            .display()
+            .to_string();
+        // Room for one frame: every download waits for the client.
+        let (mut connection, mut out) = replay_connection(&state, 1);
+        let request = |id: u64| {
+            serde_json::to_string(&ClientFrame {
+                id,
+                body: ClientRequest::FsDownload {
+                    host: rein_protocol::HostId::new("host_replay_test"),
+                    workspace: workspace.clone(),
+                    path: "film.bin".into(),
+                },
+            })
+            .expect("frame")
+        };
+        for id in 0..MAX_DOWNLOADS as u64 {
+            assert!(connection.handle_frame(&request(id)).await.is_none());
+        }
+        let refused = connection
+            .handle_frame(&request(90))
+            .await
+            .expect("refused at once");
+        let ServerFrame::Response {
+            result: Err(error), ..
+        } = serde_json::from_str(&refused).expect("a server frame")
+        else {
+            panic!("one too many was accepted: {refused}");
+        };
+        assert_eq!(error.code, ProtoErrorCode::RateLimited);
+
+        // Read until every download is through, then ask again.
+        while !connection.downloads.is_empty() {
+            tokio::select! {
+                _ = out.recv() => {}
+                _ = connection.downloads.join_next() => {}
+            }
+        }
+        assert!(connection.handle_frame(&request(91)).await.is_none());
     }
 
     /// `Subscribe { thread_ids }` names the set before the replay, as a client

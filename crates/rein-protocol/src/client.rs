@@ -698,6 +698,18 @@ pub enum ClientRequest {
         /// New settings.
         settings: crate::ThreadLifecycleSettings,
     },
+    /// How much space this machine's thread history takes and how much of it
+    /// is free (ADR-263). Needs `hello.journal_space`.
+    GetJournalSpace,
+    /// Give the free space of this machine's thread history back to the disk
+    /// (ADR-263).
+    ///
+    /// The file is rebuilt in the background and no message can be recorded
+    /// meanwhile, so it is refused while an agent works and when the disk has
+    /// no room for the copy. Answered at once with
+    /// [`crate::ResponseBody::JournalSpace`]; ask `GetJournalSpace` for the
+    /// outcome. Needs `hello.journal_space`.
+    ReclaimJournalSpace,
     /// Subscribe to event topics after `Hello`.
     Subscribe {
         /// Topics to subscribe to.
@@ -944,6 +956,34 @@ pub enum ClientRequest {
         #[serde(default)]
         #[ts(optional, type = "number")]
         max_bytes: Option<u64>,
+    },
+    /// Find files by name, best match first (ADR-256).
+    ///
+    /// Sent only to a daemon whose hello reports `fs_find_files`. The daemon
+    /// looks at every file the repository does not ignore, however deep.
+    FsFindFiles {
+        /// Host that owns the filesystem.
+        host: HostId,
+        /// Canonical workspace root.
+        workspace: String,
+        /// Part of a path; its characters may be spread over it, in order.
+        /// Empty lists the shortest paths.
+        query: String,
+        /// Result cap; the daemon clamps it.
+        limit: u32,
+    },
+    /// Stream one file's bytes as binary `blob_chunk` frames (ADR-256).
+    ///
+    /// Sent only to a daemon whose hello reports `fs_download`. Unlike
+    /// [`Self::FsRead`], the file does not have to fit one frame; the daemon
+    /// refuses one past its own cap.
+    FsDownload {
+        /// Host that owns the filesystem.
+        host: HostId,
+        /// Canonical workspace root.
+        workspace: String,
+        /// Workspace-relative file path.
+        path: String,
     },
     /// Write one file, refusing to overwrite a version the client did not see.
     FsWrite {
@@ -2151,6 +2191,62 @@ pub enum ClientRequest {
         #[ts(optional)]
         expect: Option<crate::git_actions::GitTarget>,
     },
+    /// Fetch the branch the thread's branch is pushed to, and that remote's
+    /// default branch, so a status counts what the remote has now.
+    ///
+    /// Answered with `GitStatus`. The daemon fetches at most once a minute
+    /// for a branch and less often while the remote fails; a fetch that is
+    /// not due or fails still answers with the status. Sent only to a daemon
+    /// whose status says `can_pull`.
+    GitFetch {
+        /// Thread whose workspace is fetched.
+        thread_id: ThreadId,
+    },
+    /// Fast-forward the thread branch to the remote branch it is pushed to.
+    ///
+    /// Answered with `GitStatus`. Never merges, rebases or stashes: a branch
+    /// that diverged, local edits the new commits would overwrite, and a turn
+    /// running in the checkout are refused. Sent only to a daemon whose status
+    /// says `can_pull`.
+    GitPull {
+        /// Thread whose branch is pulled.
+        thread_id: ThreadId,
+        /// The branch and remote the client decided from, as for `GitPush`.
+        #[serde(default)]
+        #[ts(optional)]
+        expect: Option<crate::git_actions::GitTarget>,
+    },
+    /// Switch the thread workspace to a new branch at `HEAD`, keeping the
+    /// index and every file as they are.
+    ///
+    /// Answered with `GitStatus`. The branch that was checked out keeps its
+    /// commits. Refused while another thread's turn runs in the checkout. Sent
+    /// only to a daemon whose status names a `suggested_branch`.
+    GitCreateBranch {
+        /// Thread whose workspace is switched.
+        thread_id: ThreadId,
+        /// The new branch's name.
+        name: String,
+        /// The branch and remote the client decided from, as for `GitPush`.
+        #[serde(default)]
+        #[ts(optional)]
+        expect: Option<crate::git_actions::GitTarget>,
+    },
+    /// Check the thread's removed worktree out again, at the path and on the
+    /// branch it had (ADR-264).
+    ///
+    /// Answered with `GitStatus`. A path that exists is never written to, and
+    /// a branch checked out elsewhere stays there: both are refused. Sent only
+    /// to a daemon whose status has a `missing_worktree`.
+    RestoreWorktree {
+        /// Thread whose worktree is gone.
+        thread_id: ThreadId,
+        /// Make the deleted branch again at this commit, the one
+        /// `BranchGone` names.
+        #[serde(default)]
+        #[ts(optional)]
+        commit: Option<String>,
+    },
     /// Write a commit message from the staged diff and recent subjects.
     ///
     /// The mode lives in Settings → Source control. Off returns an empty
@@ -2209,6 +2305,11 @@ pub enum ClientRequest {
         thread_id: Option<ThreadId>,
         /// Creation target when `thread_id` is absent.
         target: Option<crate::forge::ForgeAgentTarget>,
+        /// Hand over only this review thread instead of the whole pull
+        /// request. An older daemon ignores it and hands over everything.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        review_thread_id: Option<String>,
     },
     /// Link a pull request to a thread.
     ///
@@ -3136,6 +3237,7 @@ impl ClientRequest {
             | Self::GetGuestSettings
             | Self::GetAgentAlertSettings
             | Self::GetThreadLifecycleSettings
+            | Self::GetJournalSpace
             | Self::ListSchedules
             | Self::ListScheduleRuns { .. }
             | Self::GitStatus { .. }
@@ -3178,6 +3280,10 @@ impl ClientRequest {
             | Self::FailOver { .. }
             | Self::GitCommit { .. }
             | Self::GitPush { .. }
+            | Self::GitFetch { .. }
+            | Self::GitPull { .. }
+            | Self::GitCreateBranch { .. }
+            | Self::RestoreWorktree { .. }
             | Self::GenerateGitCommitMessage { .. }
             | Self::GeneratePullRequestText { .. }
             | Self::EnhancePrompt { .. }
@@ -3228,6 +3334,8 @@ impl ClientRequest {
             | Self::RunProjectAction { .. } => Terminal,
             Self::FsList { .. }
             | Self::FsRead { .. }
+            | Self::FsFindFiles { .. }
+            | Self::FsDownload { .. }
             | Self::FsWrite { .. }
             | Self::FsCreate { .. }
             | Self::FsRename { .. }
@@ -3323,6 +3431,7 @@ impl ClientRequest {
             | Self::SetGuestSettings { .. }
             | Self::SetAgentAlertSettings { .. }
             | Self::SetThreadLifecycleSettings { .. }
+            | Self::ReclaimJournalSpace
             | Self::SetThreadGroupsEnabled { .. }
             | Self::SetProjectSettings { .. }
             | Self::SetProjectConfigTrust { .. }
@@ -3826,6 +3935,23 @@ mod tests {
                 },
                 Files,
             ),
+            (
+                ClientRequest::FsFindFiles {
+                    host: HostId::new("h"),
+                    workspace: "/w".into(),
+                    query: "a".into(),
+                    limit: 10,
+                },
+                Files,
+            ),
+            (
+                ClientRequest::FsDownload {
+                    host: HostId::new("h"),
+                    workspace: "/w".into(),
+                    path: "a".into(),
+                },
+                Files,
+            ),
             // A diff carries file contents, so a view-only device must not
             // be able to ask for one.
             (
@@ -4068,6 +4194,9 @@ mod tests {
                 Approve,
             ),
             (ClientRequest::GetThreadLifecycleSettings, View),
+            // Rebuilding the history holds every thread up meanwhile.
+            (ClientRequest::GetJournalSpace, View),
+            (ClientRequest::ReclaimJournalSpace, Admin),
             (
                 ClientRequest::SetThreadLifecycleSettings {
                     settings: crate::ThreadLifecycleSettings::default(),

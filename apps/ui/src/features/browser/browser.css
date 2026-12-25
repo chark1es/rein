@@ -160,6 +160,7 @@
 .q-bw-line .grow {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 .q-bw-line .q-btn {
   flex: none;

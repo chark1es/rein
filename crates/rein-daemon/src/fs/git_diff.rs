@@ -218,45 +218,53 @@ fn resolves_commit(repo: &Path, spec: &str) -> Option<String> {
     .filter(|sha| !sha.is_empty())
 }
 
-fn upstream_remote(workspace: &Path) -> Option<String> {
-    let out = run_git_ok(
-        workspace,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )?;
-    let upstream = text_of(&out);
-    upstream
-        .split_once('/')
-        .map(|(remote, _)| remote.to_owned())
-}
-
-fn first_remote(workspace: &Path) -> Option<String> {
-    let out = run_git_ok(workspace, &["remote"])?;
-    text_of(&out)
+/// The remote whose default branch a review compares with: the one the
+/// checked-out branch tracks (`branch.<name>.remote`), else `origin`, else
+/// the first by name. A branch cut with `--no-track` tracks nothing until its
+/// first push, and `git remote` lists by name, so a fork's remote would
+/// otherwise win over `origin` (t3code #42176).
+fn review_remote(workspace: &Path) -> Option<String> {
+    let listed = text_of(&run_git_ok(workspace, &["remote"])?);
+    let remotes: Vec<&str> = listed
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_owned)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let tracked = super::git::branch(workspace).and_then(|branch| {
+        run_git_ok(
+            workspace,
+            &["config", "--get", &format!("branch.{branch}.remote")],
+        )
+        .map(|out| text_of(&out))
+    });
+    // `.` (a local branch is tracked) and a plain URL name no remote here.
+    tracked
+        .filter(|remote| remotes.contains(&remote.as_str()))
+        .or_else(|| {
+            remotes
+                .iter()
+                .find(|remote| **remote == "origin")
+                .or_else(|| remotes.first())
+                .map(|remote| (*remote).to_owned())
+        })
 }
 
 /// The base name a request without an explicit base would use.
 ///
-/// Order: the upstream's default branch (`refs/remotes/<remote>/HEAD`), then
-/// its `main`, its `master`, a local `main`, a local `master`. A repository
-/// with none of those has no base; the caller says so instead of guessing.
+/// Order: the default branch of [`review_remote`]
+/// (`refs/remotes/<remote>/HEAD`), then its `main`, its `master`, a local
+/// `main`, a local `master`. A repository with none of those has no base; the
+/// caller says so instead of guessing.
 pub fn default_base_name(workspace: &Path) -> Option<String> {
     repository_root(workspace)?;
-    if let Some(remote) = upstream_remote(workspace).or_else(|| first_remote(workspace)) {
+    if let Some(remote) = review_remote(workspace) {
         let head_ref = format!("refs/remotes/{remote}/HEAD");
-        if let Some(out) = run_git_ok(
-            workspace,
-            &["symbolic-ref", "--quiet", "--short", &head_ref],
-        ) {
-            let name = text_of(&out);
+        if let Some(out) = run_git_ok(workspace, &["symbolic-ref", "--quiet", &head_ref]) {
+            let target = text_of(&out);
+            let name = target
+                .strip_prefix("refs/remotes/")
+                .unwrap_or(&target)
+                .to_owned();
             // A symbolic ref outlives the branch it points at. A `HEAD` left
             // dangling by a deleted or never-fetched branch is not a base; fall
             // through to the remote's main or master instead of failing later.
@@ -1213,10 +1221,13 @@ pub fn commit_files(workspace: &Path, sha: &str) -> Result<(String, RangeFiles),
 pub fn commits(workspace: &Path, requested: Option<&str>) -> Result<FsDiffCommitList, FsError> {
     let base = resolve_base(workspace, requested)?;
     let range = format!("{}..HEAD", base.merge_base);
+    let [log, no_signatures, utf8] = git::LOG;
     let out = run_git(
         workspace,
         &[
-            "log",
+            log,
+            no_signatures,
+            utf8,
             "--max-count=101",
             "--format=%H%x1f%h%x1f%aI%x1f%an%x1f%s",
             &range,
@@ -1427,6 +1438,45 @@ mod tests {
             self.read.set(self.read.get() + read);
             Ok(read)
         }
+    }
+
+    /// A repository whose `main` was fetched from each of `remotes`.
+    fn repo_with_remotes(remotes: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = |args: &[&str]| git::run(dir.path(), args).expect("git");
+        run(&["init", "-b", "feature"]);
+        run(&["config", "user.name", "rein test"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        run(&["commit", "--allow-empty", "--no-gpg-sign", "-m", "Initial"]);
+        for remote in remotes {
+            run(&["remote", "add", remote, "https://example.invalid/r.git"]);
+            run(&["update-ref", &format!("refs/remotes/{remote}/main"), "HEAD"]);
+        }
+        dir
+    }
+
+    /// `git remote` lists by name, so `fork` comes before `origin`; a branch
+    /// that tracks nothing is still reviewed against `origin` (t3code #42176).
+    #[test]
+    fn a_review_compares_with_origin_unless_the_branch_tracks_another_remote() {
+        let base = |dir: &tempfile::TempDir| default_base_name(dir.path());
+        let dir = repo_with_remotes(&["fork", "origin"]);
+        assert_eq!(base(&dir).as_deref(), Some("origin/main"));
+
+        git::run(dir.path(), ["config", "branch.feature.remote", "fork"]).expect("track");
+        assert_eq!(base(&dir).as_deref(), Some("fork/main"));
+        // A local branch as upstream names no remote.
+        git::run(dir.path(), ["config", "branch.feature.remote", "."]).expect("track");
+        assert_eq!(base(&dir).as_deref(), Some("origin/main"));
+
+        assert_eq!(
+            base(&repo_with_remotes(&["upstream"])).as_deref(),
+            Some("upstream/main")
+        );
+        assert_eq!(
+            base(&repo_with_remotes(&["team/fork"])).as_deref(),
+            Some("team/fork/main")
+        );
     }
 
     #[test]

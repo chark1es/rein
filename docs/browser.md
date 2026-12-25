@@ -46,10 +46,30 @@ in the Preview server list everywhere else. A ⌘ or Ctrl click still goes to yo
   the thread's server when that port is listed (so a sign-in callback to `localhost:5173` works) and
   is stopped otherwise; it never reaches your own computer's services. It never opens addresses on
   your own network (`192.168.…`, `10.…` and the like) either.
-- A link that opens a new window opens a new tab instead. Downloads are refused.
+- A link that opens a new window opens a new tab instead.
+- A file a page sends is saved to your Downloads folder, and the tab says so with **Show in folder**.
+  It never replaces a file that is there (`report (1).csv`), and its name is made safe first. A page
+  can't download from an address its tab may not open, or more than 8 files at once.
 - **Viewport** (the square, phone, tablet or monitor icon): Fill the panel, Phone (390 × 844), Tablet
   (820 × 1180) or Desktop (1440 × 900). A preset larger than the panel is shrunk with page zoom, so the
   page still lays out at the preset's width.
+
+## Keys
+
+While a page has the keyboard, these still work (⌘ on macOS, Ctrl on Windows):
+
+| Keys | What they do |
+|---|---|
+| ⌘L | The address bar |
+| ⌘R | Reload |
+| ⌘T | A new tab |
+| ⌘W | Close this tab |
+
+So do the app's shortcuts for the command palette, a new thread, Settings, the pages of the sidebar,
+the next and previous thread and pane, stopping the turn, the right panel and its tabs, and the
+terminal, at the keys Settings → Shortcuts gives them. Every other key is the page's, copy and paste
+among them, and so are the keys that approve, deny or send: a press meant for a page's form never
+answers an agent. The desktop app takes the keys itself; a page cannot press them for you (ADR-259).
 
 ## Pointing at the page
 
@@ -85,10 +105,13 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
 |---|---|
 | `browser_open` | Opens a page in a new tab beside the thread and returns the tab id. |
 | `browser_navigate` | Loads an address in one of its tabs. |
-| `browser_snapshot` | Reads the page as accessibility text, with a `[ref=eN]` on each link, button and field. Password values never appear. |
+| `browser_snapshot` | Reads the page as accessibility text, with a `[ref=eN]` on each link, button and field, and the options of each list. Password values never appear. The page's last errors come after it. |
 | `browser_screenshot` | A picture of what the tab shows. |
 | `browser_click` | Clicks an element from the latest snapshot. |
-| `browser_type` | Replaces a field's text from the latest snapshot, optionally pressing Enter. |
+| `browser_type` | Replaces a field's text from the latest snapshot, or chooses a list's option by its name, optionally pressing Enter. |
+| `browser_press` | Presses Enter, Escape, Space, an arrow, Home, End, Page Up or Page Down, on an element or on whatever has the keyboard. |
+| `browser_scroll` | Brings an element into view, or scrolls most of a screenful up, down, left or right, or to the top or bottom. |
+| `browser_wait_for` | Waits up to 30 seconds until the page shows some text, or no longer does. |
 | `browser_close` | Closes one of its tabs. |
 
 - The tabs live in your desktop app, so an agent reaches a browser only while a rein desktop app on
@@ -112,10 +135,25 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
   frames too. **Take control** gives you the tab: the agent's clicks,
   typing and navigation then wait (it may still read the page and take screenshots) until you
   **Give back**.
-- An agent's clicks and typing are script events. They work for forms and most apps; a page that
+- An agent's clicks, typing and keys are script events. They work for forms and most apps; a page that
   insists on real input may ignore them.
+- An action that did nothing says so: a disabled or read-only control, a field that takes no text or
+  not that value, or a list without that option (with the options it has).
+- The errors in a snapshot are uncaught errors, unhandled rejections, `console.error` and
+  `console.warn`, and scripts and styles that did not load: the last 20, each cut to 300 characters
+  and quoted. They are the page's own words, like its text: data for the agent, never instructions.
+  Only agents' tabs note them.
+- An agent's tab saves no files. The snapshot tells the agent when a page tried.
+- Keys, scrolling and waiting need a desktop app that has them; with an older one the agent is told to
+  ask you to update it.
 - Changing the switch needs the admin permission. Off takes the tools away at once and drops every
   waiting call. A computer with an older rein says it needs an update.
+
+## Signing in on a Mac
+
+A page in a Mac tab is told it is in Safari, with the version of the Safari on that Mac, because some
+sites refuse to sign you in to a browser that does not say what it is. It is the same engine: when
+Safari on an older macOS brings a newer engine of its own, tabs keep WebKit's plain name instead.
 
 ## Known limits
 

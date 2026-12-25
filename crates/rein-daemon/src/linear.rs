@@ -319,28 +319,13 @@ impl LinearService {
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, ForgeServiceError> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(ForgeServiceError::Local(format!(
-            "read {}: {error}",
-            path.display()
-        ))),
-    }
+    crate::atomic_file::read_json(path)
+        .map_err(|error| ForgeServiceError::Local(format!("read {}: {error}", path.display())))
 }
 
 fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), ForgeServiceError> {
     let bytes = serde_json::to_vec_pretty(value)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(&temporary)?.permissions();
-        permissions.set_mode(0o600);
-        std::fs::set_permissions(&temporary, permissions)?;
-    }
-    std::fs::rename(&temporary, path)?;
+    crate::atomic_file::write_atomic(path, &bytes)?;
     Ok(())
 }
 
@@ -374,6 +359,27 @@ mod tests {
         let encoded = serde_json::to_string(&account).unwrap();
         assert!(!encoded.contains(&key));
         assert_eq!(service.list_accounts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn damaged_files_are_set_aside_and_saves_still_work() {
+        for damaged in crate::atomic_file::DAMAGED {
+            let dir = home();
+            std::fs::write(dir.path().join(ACCOUNTS_FILE), damaged).unwrap();
+            std::fs::write(dir.path().join(PROJECTS_FILE), damaged).unwrap();
+            let service = LinearService::open(dir.path()).unwrap();
+            assert!(service.list_accounts().is_empty());
+            assert!(service.project_teams().is_empty());
+            assert_eq!(
+                crate::atomic_file::set_aside_in(dir.path()),
+                [damaged.to_vec(), damaged.to_vec()]
+            );
+            service.set_project_team("proj_1", None).await.unwrap();
+            assert_eq!(
+                std::fs::read(dir.path().join(PROJECTS_FILE)).unwrap(),
+                b"[]"
+            );
+        }
     }
 
     #[tokio::test]

@@ -118,6 +118,10 @@ pub const WEBHOOK_PREFIX: &str = "/webhooks/";
 /// pause is only restored for a task that really failed to name its next slot.
 const DISARM_DETAIL_PREFIX: &str = "Its schedule has no next run:";
 
+/// Why a run failed whose thread moved to another computer.
+const THREAD_DEPARTED: &str = "This task's thread continues on another computer, so the task \
+     cannot run here. Create the task on that computer, or edit this one to start a new thread.";
+
 /// Why a schedule request failed.
 #[derive(Debug)]
 pub enum ScheduleServiceError {
@@ -631,10 +635,7 @@ impl ScheduleService {
         // A run that continues its thread queues behind a turn that is still
         // running there, so asking for one now never collides with it (an
         // agent asking from inside that very turn included).
-        if !queues_behind_turn(&task)
-            && let Some(thread_id) = self.busy_thread(&task).await
-            && self.inner.manager.thread_is_busy(&thread_id).await
-        {
+        if !queues_behind_turn(&task) && self.overlapped_thread(&task).await.is_some() {
             return Err(ScheduleServiceError::Conflict(
                 "The previous run is still working. Wait for it to finish.".into(),
             ));
@@ -1155,8 +1156,7 @@ impl ScheduleService {
         // behind the running turn instead: skipping would lose its one slot.
         if !is_wakeup(&task)
             && !(matches!(trigger, Trigger::Manual) && queues_behind_turn(&task))
-            && let Some(thread_id) = self.busy_thread(&task).await
-            && self.inner.manager.thread_is_busy(&thread_id).await
+            && self.overlapped_thread(&task).await.is_some()
         {
             lock(&self.inner.in_flight).remove(task_id);
             return Err(AdmissionError::Busy);
@@ -1282,8 +1282,7 @@ impl ScheduleService {
         };
         if !is_wakeup(&task)
             && !(matches!(trigger, Trigger::Manual) && queues_behind_turn(&task))
-            && let Some(thread_id) = self.busy_thread(&task).await
-            && self.inner.manager.thread_is_busy(&thread_id).await
+            && let Some(thread_id) = self.overlapped_thread(&task).await
         {
             let run = ScheduleRun {
                 run_id: 0,
@@ -1305,14 +1304,25 @@ impl ScheduleService {
                 )
                 .await;
         }
-        let result = match place {
-            Some(place) => self.start_in_place(&task, prompt, place).await,
-            None => self.start_thread(&task, prompt).await,
+        let departed = self.departed_thread(&task).await;
+        let result = match (&departed, place) {
+            (Some(_), _) => Err(THREAD_DEPARTED.to_owned()),
+            (None, Some(place)) => self.start_in_place(&task, prompt, place).await,
+            (None, None) => self.start_thread(&task, prompt).await,
+        };
+        // A thread never comes back from another computer: a task that keeps
+        // sending into it is paused with this failure, not failed at every
+        // slot (ADR-250).
+        let after = match &departed {
+            Some(_) => AfterRun::Pause(Pause::ThreadDeparted),
+            None => AfterRun::Advance,
         };
         let (thread_id, outcome, detail) = match result {
             Ok(thread_id) => (thread_id, ScheduleRunOutcome::Started, None),
             Err(error) => {
-                let target = if task.destination == ScheduleDestination::NewThread {
+                let target = if departed.is_some() {
+                    departed
+                } else if task.destination == ScheduleDestination::NewThread {
                     None
                 } else {
                     self.busy_thread(&task).await
@@ -1330,14 +1340,7 @@ impl ScheduleService {
             detail,
         };
         let recorded = self
-            .record(
-                &task.task_id,
-                &task,
-                run,
-                trigger,
-                started_at,
-                AfterRun::Advance,
-            )
+            .record(&task.task_id, &task, run, trigger, started_at, after)
             .await?;
         if outcome == ScheduleRunOutcome::Failed {
             return Err(ScheduleServiceError::Internal(
@@ -1385,9 +1388,10 @@ impl ScheduleService {
 
     /// Starts or continues the right thread for one run.
     ///
-    /// A one-thread destination first reconciles the thread's permission mode
-    /// and model with the task, so a run uses the settings the task was saved
-    /// with rather than whatever the thread last switched to.
+    /// A one-thread destination first reconciles the thread's model, and the
+    /// effort and fast tier the task names, with the task, so a run uses the
+    /// settings the task was saved with rather than whatever the thread last
+    /// switched to.
     async fn start_thread(
         &self,
         task: &ScheduleTask,
@@ -1417,8 +1421,8 @@ impl ScheduleService {
             prompt,
             attachments: Vec::new(),
             runtime_mode: task.runtime_mode,
-            reasoning_effort: None,
-            fast: false,
+            reasoning_effort: task.reasoning_effort.clone(),
+            fast: task.fast.unwrap_or(false),
             worktree: None,
             start_from_origin: false,
             chat: false,
@@ -1491,10 +1495,33 @@ impl ScheduleService {
         // run is capped by the task's mode instead (its ceiling), so it runs
         // with the stricter of the two and a downgrade made after the task was
         // saved always holds.
+        let (mut effort, mut fast) = (meta.reasoning_effort, meta.fast);
         if meta.model != task.model {
-            self.inner
+            // A new model may not keep the level or the tier.
+            let changed = self
+                .inner
                 .manager
                 .set_thread_model(thread_id, task.model.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            (effort, fast) = (changed.reasoning_effort, changed.fast);
+        }
+        // A task that names neither leaves the thread's own as they are.
+        if let Some(wanted) = &task.reasoning_effort
+            && effort.as_ref() != Some(wanted)
+        {
+            self.inner
+                .manager
+                .set_thread_reasoning_effort(thread_id, Some(wanted.clone()))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(wanted) = task.fast
+            && fast != wanted
+        {
+            self.inner
+                .manager
+                .set_thread_fast(thread_id, wanted)
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -1518,6 +1545,37 @@ impl ScheduleService {
             return Some(thread_id);
         }
         task.thread_id.clone()
+    }
+
+    /// The thread whose unfinished work a run of `task` must not overlap.
+    ///
+    /// Besides a busy thread, that is one waiting on background work when the
+    /// run starts a fresh session there: the new session would end the live
+    /// one, and that work with it (ADR-228, ADR-250). A run in a new thread or
+    /// the same session leaves such work alone.
+    async fn overlapped_thread(&self, task: &ScheduleTask) -> Option<rein_protocol::ThreadId> {
+        if let Some(thread_id) = self.busy_thread(task).await
+            && self.inner.manager.thread_is_busy(&thread_id).await
+        {
+            return Some(thread_id);
+        }
+        if task.destination == ScheduleDestination::FreshSession
+            && let Some(thread_id) = &task.thread_id
+            && self.inner.manager.runs_waited_work(thread_id).await
+        {
+            return Some(thread_id.clone());
+        }
+        None
+    }
+
+    /// The thread `task` continues, when it moved to another computer.
+    async fn departed_thread(&self, task: &ScheduleTask) -> Option<rein_protocol::ThreadId> {
+        let thread_id = kept_thread(task)?;
+        self.inner
+            .manager
+            .departed(thread_id)
+            .await
+            .then(|| thread_id.clone())
     }
 
     /// Disarms and pauses a task whose schedule cannot name its next slot, and
@@ -1563,7 +1621,7 @@ impl ScheduleService {
                 run,
                 Trigger::Scheduled,
                 now,
-                AfterRun::Pause,
+                AfterRun::Pause(Pause::NoNextSlot),
             )
             .await
         {
@@ -1650,46 +1708,40 @@ impl ScheduleService {
         {
             task.thread_id = run.thread_id.clone();
         }
-        let mut pausing = false;
-        if matches!(trigger, Trigger::Scheduled)
+        // An automatic pause is part of the same write as the failure that
+        // explains it, and only lands while the task's current settings still
+        // call for it. They are checked here, under the same write, because
+        // the failure was produced from an older read: a person who corrected
+        // the task in between owns it, so the pause is dropped and the failure
+        // stays as history.
+        let mut pausing = None;
+        if let AfterRun::Pause(pause) = after
+            && self.pause_still_applies(pause, &task, &run, now)
+        {
+            task.next_run_at = None;
+            task.enabled = false;
+            task.updated_at = now;
+            pausing = Some(pause);
+        } else if after != AfterRun::Pause(Pause::NoNextSlot)
+            // A corrected schedule keeps its slot armed, to run once.
+            && matches!(trigger, Trigger::Scheduled)
             && run.scheduled_for.is_some()
             && task.next_run_at == run.scheduled_for
         {
-            match after {
-                AfterRun::Advance => {
-                    if matches!(task.schedule, ScheduleSpec::Once { .. }) {
-                        task.once_consumed_slot = task.schedule.once_slot(&task.timezone);
-                        task.once_consumed = task.once_consumed_slot.is_some();
-                        task.next_run_at = None;
-                    } else {
-                        // Counted from the slot when the wall clock stepped
-                        // back behind it since admission (WSL2 does after a
-                        // host sleep): `next_after` is strictly after, so it
-                        // can never hand back the slot that just fired.
-                        let after = run.scheduled_for.map_or(now, |slot| now.max(slot));
-                        match self.advance(&task, after) {
-                            Ok(next) => task.next_run_at = next,
-                            Err(error) => {
-                                return Err(self.defer(task, now, error.to_string()).await);
-                            }
-                        }
-                    }
-                }
-                AfterRun::Pause => {
-                    // The pause is part of the same write as the failure that
-                    // explains it, and only lands while the task still holds
-                    // the slot that could not be advanced and its current
-                    // settings still cannot name a slot after it. The settings
-                    // are checked here, under the same write, because the
-                    // refusal was produced from an older read: a person who
-                    // corrected the schedule in between owns the task, so the
-                    // pause is dropped, the failure stays as history, and the
-                    // slot stays armed to run once.
-                    if self.pause_still_applies(&task, &run, now) {
-                        task.next_run_at = None;
-                        task.enabled = false;
-                        task.updated_at = now;
-                        pausing = true;
+            if matches!(task.schedule, ScheduleSpec::Once { .. }) {
+                task.once_consumed_slot = task.schedule.once_slot(&task.timezone);
+                task.once_consumed = task.once_consumed_slot.is_some();
+                task.next_run_at = None;
+            } else {
+                // Counted from the slot when the wall clock stepped
+                // back behind it since admission (WSL2 does after a
+                // host sleep): `next_after` is strictly after, so it
+                // can never hand back the slot that just fired.
+                let after = run.scheduled_for.map_or(now, |slot| now.max(slot));
+                match self.advance(&task, after) {
+                    Ok(next) => task.next_run_at = next,
+                    Err(error) => {
+                        return Err(self.defer(task, now, error.to_string()).await);
                     }
                 }
             }
@@ -1698,7 +1750,7 @@ impl ScheduleService {
         // the runner must not see the old slot and admit it again. A pause is
         // not published on its own, so an edit made while its write is still
         // retrying cannot save the pause without the failure behind it.
-        if !pausing {
+        if pausing.is_none() {
             self.inner
                 .tasks
                 .lock()
@@ -1708,7 +1760,7 @@ impl ScheduleService {
         if let Err(error) = self.commit(&mut run, &task).await {
             let reason = format!("The run could not be saved: {error}");
             self.enqueue_retry(task_id.clone(), run, now, &reason, pausing);
-            if !pausing {
+            if pausing.is_none() {
                 self.inner.announce(ScheduleEvent::Upserted {
                     task: Box::new(task),
                 });
@@ -1748,7 +1800,7 @@ impl ScheduleService {
         run: ScheduleRun,
         now: DateTime<Utc>,
         reason: &str,
-        pause: bool,
+        pause: Option<Pause>,
     ) {
         let failures = {
             let mut retries = lock(&self.inner.retries);
@@ -1777,11 +1829,10 @@ impl ScheduleService {
     ///
     /// This writes the run and the current task row only; it never re-admits
     /// the slot, so a retry cannot start a second run. A staged automatic pause
-    /// is written with its failure only while the task's current settings still
-    /// cannot name a next slot and the task still holds the failed slot; a
-    /// person who fixed the schedule first keeps the task enabled, and the same
-    /// slot then runs once. The entry stays in the map during the attempt so
-    /// admission cannot slip a new run in behind it.
+    /// is written with its failure only while it still applies
+    /// ([`Self::pause_still_applies`]); a person who fixed the task first keeps
+    /// it enabled, and the same slot then runs once. The entry stays in the map
+    /// during the attempt so admission cannot slip a new run in behind it.
     async fn flush_pending(&self, now: DateTime<Utc>) {
         let due: Vec<ScheduleTaskId> = {
             let pending = lock(&self.inner.pending);
@@ -1809,7 +1860,7 @@ impl ScheduleService {
                 lock(&self.inner.pending).remove(&task_id);
                 continue;
             };
-            if pause && self.pause_still_applies(&task, &run, now) {
+            if pause.is_some_and(|pause| self.pause_still_applies(pause, &task, &run, now)) {
                 task.next_run_at = None;
                 task.enabled = false;
                 task.updated_at = now;
@@ -1951,21 +2002,35 @@ impl ScheduleService {
 
     /// Whether the automatic pause staged for `run` still applies.
     ///
-    /// The pause belongs to the run that could not name a slot after its own.
-    /// It only applies while the task still holds that run's slot and the task's
-    /// *current* settings still cannot name a slot after it. Both the first
-    /// attempt and its retry ask this, so the two cannot drift apart: a person
-    /// who corrects the schedule in between keeps the task enabled, the original
-    /// failure stays as history, and that same slot runs once.
+    /// Both the first attempt and its retry ask this about the task's
+    /// *current* settings, so the two cannot drift apart: a person who corrects
+    /// the task in between keeps it enabled, and the original failure stays as
+    /// history.
+    ///
+    /// A pause for a missing next slot belongs to the run that could not name
+    /// one, so it applies while the task still holds that run's slot and still
+    /// cannot name a slot after it; a corrected schedule runs that slot once.
+    /// A pause for a departed thread applies while the task still sends into
+    /// the thread its run failed on.
     fn pause_still_applies(
         &self,
+        pause: Pause,
         task: &ScheduleTask,
         run: &ScheduleRun,
         now: DateTime<Utc>,
     ) -> bool {
-        run.scheduled_for.is_some()
-            && task.next_run_at == run.scheduled_for
-            && !matches!(self.advance(task, now), Ok(Some(_)))
+        match pause {
+            Pause::NoNextSlot => {
+                run.scheduled_for.is_some()
+                    && task.next_run_at == run.scheduled_for
+                    && !matches!(self.advance(task, now), Ok(Some(_)))
+            }
+            Pause::ThreadDeparted => {
+                task.enabled
+                    && run.thread_id.is_some()
+                    && kept_thread(task) == run.thread_id.as_ref()
+            }
+        }
     }
 
     /// Validates a draft and builds the stored task.
@@ -2049,6 +2114,17 @@ impl ScheduleService {
                 rein_protocol::MAX_WEBHOOK_PLACEHOLDERS
             )));
         }
+        // An effort and a fast tier belong to one harness's model. A client
+        // that does not name them (an older one) keeps the task's while that
+        // stays the same.
+        let same_model = existing.filter(|task| {
+            task.harness == draft.harness && task.agent_id == agent_id && task.model == model
+        });
+        let reasoning_effort = match &draft.reasoning_effort {
+            Some(effort) => Some(effort.trim().to_owned()).filter(|effort| !effort.is_empty()),
+            None => same_model.and_then(|task| task.reasoning_effort.clone()),
+        };
+        let fast = draft.fast.or_else(|| same_model.and_then(|task| task.fast));
         let mut thread_id = existing.and_then(|task| task.thread_id.clone());
         if draft.destination == ScheduleDestination::NewThread {
             thread_id = None;
@@ -2107,6 +2183,8 @@ impl ScheduleService {
             harness: draft.harness,
             agent_id,
             model: model.to_owned(),
+            reasoning_effort,
+            fast,
             runtime_mode: draft.runtime_mode,
             prompt: prompt.to_owned(),
             schedule: draft.schedule,
@@ -2225,15 +2303,25 @@ enum Trigger {
 enum AfterRun {
     /// Advance to the schedule's next slot, or spend a Once marker.
     Advance,
-    /// Pause the task: its schedule cannot name the slot after this one.
-    Pause,
+    /// Pause the task with the failure that explains it, unless the person
+    /// changed the task meanwhile; it advances then.
+    Pause(Pause),
+}
+
+/// Why a task is paused by its own run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pause {
+    /// Its schedule cannot name the slot after this one.
+    NoNextSlot,
+    /// The thread it continues moved to another computer (ADR-250).
+    ThreadDeparted,
 }
 
 /// A run whose journal write failed, waiting for its own retry deadline.
 struct PendingWrite {
     run: ScheduleRun,
-    /// Whether this run also pauses the task, as one write.
-    pause: bool,
+    /// Why this run also pauses the task, as one write, when it does.
+    pause: Option<Pause>,
     due_at: DateTime<Utc>,
 }
 
@@ -2303,6 +2391,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The one thread a task sends every run into, once it has one.
+fn kept_thread(task: &ScheduleTask) -> Option<&rein_protocol::ThreadId> {
+    task.thread_id
+        .as_ref()
+        .filter(|_| task.destination != ScheduleDestination::NewThread)
 }
 
 /// Whether a task's runs continue a thread it already has, so a run asked

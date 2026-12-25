@@ -603,7 +603,7 @@ thread_id: ThreadId, } | { "type": "get_thread_lifecycle_settings" } | { "type":
 /**
  * New settings.
  */
-settings: ThreadLifecycleSettings, } | { "type": "subscribe", 
+settings: ThreadLifecycleSettings, } | { "type": "get_journal_space" } | { "type": "reclaim_journal_space" } | { "type": "subscribe", 
 /**
  * Topics to subscribe to.
  */
@@ -824,7 +824,36 @@ bytes_base64: boolean,
  * error: it comes back with `content_omitted` and its size. Raw-byte
  * reads keep their own frame-sized cap.
  */
-max_bytes?: number, } | { "type": "fs_write", 
+max_bytes?: number, } | { "type": "fs_find_files", 
+/**
+ * Host that owns the filesystem.
+ */
+host: HostId, 
+/**
+ * Canonical workspace root.
+ */
+workspace: string, 
+/**
+ * Part of a path; its characters may be spread over it, in order.
+ * Empty lists the shortest paths.
+ */
+query: string, 
+/**
+ * Result cap; the daemon clamps it.
+ */
+limit: number, } | { "type": "fs_download", 
+/**
+ * Host that owns the filesystem.
+ */
+host: HostId, 
+/**
+ * Canonical workspace root.
+ */
+workspace: string, 
+/**
+ * Workspace-relative file path.
+ */
+path: string, } | { "type": "fs_write", 
 /**
  * Host that owns the filesystem.
  */
@@ -1976,7 +2005,40 @@ set_upstream: boolean,
  * the write when the workspace no longer matches. `None` skips the
  * check (the panel's own buttons act on whatever is checked out).
  */
-expect?: GitTarget, } | { "type": "generate_git_commit_message", 
+expect?: GitTarget, } | { "type": "git_fetch", 
+/**
+ * Thread whose workspace is fetched.
+ */
+thread_id: ThreadId, } | { "type": "git_pull", 
+/**
+ * Thread whose branch is pulled.
+ */
+thread_id: ThreadId, 
+/**
+ * The branch and remote the client decided from, as for `GitPush`.
+ */
+expect?: GitTarget, } | { "type": "git_create_branch", 
+/**
+ * Thread whose workspace is switched.
+ */
+thread_id: ThreadId, 
+/**
+ * The new branch's name.
+ */
+name: string, 
+/**
+ * The branch and remote the client decided from, as for `GitPush`.
+ */
+expect?: GitTarget, } | { "type": "restore_worktree", 
+/**
+ * Thread whose worktree is gone.
+ */
+thread_id: ThreadId, 
+/**
+ * Make the deleted branch again at this commit, the one
+ * `BranchGone` names.
+ */
+commit?: string, } | { "type": "generate_git_commit_message", 
 /**
  * Thread whose workspace the diff comes from.
  */
@@ -2036,7 +2098,12 @@ thread_id: ThreadId | null,
 /**
  * Creation target when `thread_id` is absent.
  */
-target: ForgeAgentTarget | null, } | { "type": "link_pull_request", 
+target: ForgeAgentTarget | null, 
+/**
+ * Hand over only this review thread instead of the whole pull
+ * request. An older daemon ignores it and hands over everything.
+ */
+review_thread_id?: string, } | { "type": "link_pull_request", 
 /**
  * Thread that will hold the link.
  */

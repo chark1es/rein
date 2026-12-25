@@ -137,7 +137,13 @@ type ResponseOfRest<T extends ClientRequest["type"]> = T extends "thread_move_op
               ? Extract<ResponseBody, { type: "compaction_settings" }>
               : T extends "compact_thread"
                 ? Extract<ResponseBody, { type: "compact_started" }>
-                : ResponseOfOthers<T>;
+                : T extends "fs_find_files"
+                  ? Extract<ResponseBody, { type: "fs_files" }>
+                  : T extends "fs_download"
+                    ? Extract<ResponseBody, { type: "fs_download" }>
+                    : T extends "get_journal_space" | "reclaim_journal_space"
+                      ? Extract<ResponseBody, { type: "journal_space" }>
+                      : ResponseOfOthers<T>;
 
 /** Revert needs a daemon that verifies the turn and refuses redirected paths. */
 function isGuardedRevert(body: ClientRequest): boolean {
@@ -1285,6 +1291,10 @@ export class ReinClient {
   private guardedRevertSupported = false;
   /** Whether the daemon answers `fs_search_cancel` (`hello.fs_search_cancel`, ADR-209). */
   private fsSearchCancelSupported = false;
+  private fsFindFilesSupported = false;
+  private fsDownloadSupported = false;
+  /** Whether the daemon says how much space its history takes (`hello.journal_space`, ADR-263). */
+  private journalSpaceSupported = false;
   /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
   private mcpEditsSupported = false;
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
@@ -1719,6 +1729,33 @@ export class ReinClient {
    */
   get threadTail(): boolean {
     return this.threadTailSupported;
+  }
+
+  /**
+   * Whether the daemon last reached finds files by name (`fs_find_files`,
+   * ADR-256). `false` before the first hello and for an older daemon, whose
+   * folders are listed one by one instead.
+   */
+  get fsFindFiles(): boolean {
+    return this.fsFindFilesSupported;
+  }
+
+  /**
+   * Whether the daemon last reached answers `get_journal_space` (ADR-263).
+   * `false` before the first hello and for an older daemon, which cannot
+   * parse it: nothing is offered there.
+   */
+  get journalSpace(): boolean {
+    return this.journalSpaceSupported;
+  }
+
+  /**
+   * Whether the daemon last reached streams a workspace file (`fs_download`,
+   * ADR-256). `false` before the first hello and for an older daemon, which
+   * sends only files that fit one frame.
+   */
+  get fsDownload(): boolean {
+    return this.fsDownloadSupported;
   }
 
   /**
@@ -2344,6 +2381,9 @@ export class ReinClient {
       this.guardedDeleteSupported = hello.guarded_delete ?? false;
       this.guardedRevertSupported = hello.guarded_revert ?? false;
       this.fsSearchCancelSupported = hello.fs_search_cancel ?? false;
+      this.fsFindFilesSupported = hello.fs_find_files ?? false;
+      this.fsDownloadSupported = hello.fs_download ?? false;
+      this.journalSpaceSupported = hello.journal_space ?? false;
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;

@@ -13,7 +13,48 @@
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 
 use crate::config::Config;
-use crate::remote::TailscaleMode;
+
+/// The system whose interface names are being read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Os {
+    Linux,
+    Mac,
+    Windows,
+    Other,
+}
+
+/// The system this daemon runs on.
+const OS: Os = if cfg!(target_os = "linux") {
+    Os::Linux
+} else if cfg!(target_os = "macos") {
+    Os::Mac
+} else if cfg!(windows) {
+    Os::Windows
+} else {
+    Os::Other
+};
+
+/// One address the system reports, and what is known of its interface.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Interface {
+    /// The interface name; on Windows the name the person sees.
+    pub name: String,
+    /// The hardware address, where the system reports one with the address.
+    pub mac: Option<[u8; 6]>,
+    /// For a Linux bridge, whether a port leads to real hardware.
+    pub bridges_hardware: Option<bool>,
+}
+
+/// How likely another device can reach an interface's addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// A network card, a VPN or anything not known to be virtual.
+    Network,
+    /// A bridge that may or may not lead to the LAN: tried last.
+    Bridge,
+    /// A container or VM network inside this computer.
+    Virtual,
+}
 
 /// The host's primary non-loopback IPv4 address, as the routing table would
 /// use it for outbound traffic.
@@ -51,50 +92,51 @@ pub fn local_ipv4() -> Option<IpAddr> {
 /// An empty result is normal on a host with only loopback, so callers must
 /// treat "no address" as a state rather than an error.
 pub fn interface_addresses() -> Vec<IpAddr> {
-    ordered_addresses(enumerate_interfaces(), local_ipv4())
+    ordered_addresses(OS, enumerate_interfaces(), local_ipv4())
 }
 
 /// Orders reported interfaces into the advertised list.
 ///
-/// Split out so "no interfaces" is testable: an empty input yields an empty
-/// list rather than an error or a panic.
-fn ordered_addresses(interfaces: Vec<(String, IpAddr)>, preferred: Option<IpAddr>) -> Vec<IpAddr> {
-    let mut physical = Vec::new();
+/// Split out so every system's rules are tested on every system, and so "no
+/// interfaces" is testable: an empty input yields an empty list rather than an
+/// error or a panic.
+fn ordered_addresses(
+    os: Os,
+    interfaces: Vec<(Interface, IpAddr)>,
+    preferred: Option<IpAddr>,
+) -> Vec<IpAddr> {
+    let mut network = Vec::new();
+    let mut bridges = Vec::new();
     let mut virtual_ = Vec::new();
-    for (name, ip) in interfaces {
+    for (interface, ip) in interfaces {
         if !is_usable(ip) {
             continue;
         }
-        let bucket = if is_virtual_interface(&name) {
-            &mut virtual_
-        } else {
-            &mut physical
-        };
-        if !bucket.contains(&ip) {
-            bucket.push(ip);
+        match reach(os, &interface) {
+            Reach::Network => network.push(ip),
+            Reach::Bridge => bridges.push(ip),
+            Reach::Virtual => virtual_.push(ip),
         }
     }
 
-    // A container-heavy host may have nothing but bridge addresses; they are
-    // still better than refusing to pair, so fall back to them.
-    let mut candidates = physical;
+    // Stable sorts keep IPv4 ahead of IPv6 while preserving interface order.
+    network.sort_by_key(IpAddr::is_ipv6);
+    bridges.sort_by_key(IpAddr::is_ipv6);
+    let mut candidates = network;
+    candidates.append(&mut bridges);
+    // A container-heavy host may have nothing but container addresses; they
+    // are still better than refusing to pair, so fall back to them.
     if candidates.is_empty() {
+        virtual_.sort_by_key(IpAddr::is_ipv6);
         candidates = virtual_;
     }
-    // Stable split keeps IPv4 ahead of IPv6 while preserving interface order.
-    candidates.sort_by_key(|ip| match ip {
-        IpAddr::V4(_) => 0,
-        IpAddr::V6(_) => 1,
-    });
 
     let mut out = Vec::new();
-    if let Some(ip) = preferred
-        && is_usable(ip)
-        && !out.contains(&ip)
+    for ip in preferred
+        .into_iter()
+        .filter(|ip| is_usable(*ip))
+        .chain(candidates)
     {
-        out.push(ip);
-    }
-    for ip in candidates {
         if !out.contains(&ip) {
             out.push(ip);
         }
@@ -155,28 +197,120 @@ fn is_usable(ip: IpAddr) -> bool {
     }
 }
 
-/// Container and bridge interfaces that are not reachable from another
-/// device. Cheap name matching; an unusual hypervisor may still leak one.
-fn is_virtual_interface(name: &str) -> bool {
-    const PREFIXES: [&str; 8] = [
-        "docker", "veth", "virbr", "br-", "cni", "podman", "lxc", "vmnet",
+/// Which interfaces another device can reach, by what the system calls them.
+/// Cheap matching; an unusual hypervisor may still leak one.
+fn reach(os: Os, interface: &Interface) -> Reach {
+    // Docker, libvirt, the CNI plugins (Flannel, Calico), VirtualBox, LXD and
+    // Incus. `kube-ipvs` carries every service address of a Kubernetes node.
+    const PREFIXES: [&str; 14] = [
+        "docker",
+        "veth",
+        "virbr",
+        "cni",
+        "podman",
+        "lxc",
+        "vmnet",
+        "flannel",
+        "cali",
+        "tunl",
+        "kube-ipvs",
+        "vboxnet",
+        "lxdbr",
+        "incusbr",
     ];
-    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    // systemd-nspawn's and NixOS containers' interfaces.
+    const LINUX_PREFIXES: [&str; 3] = ["ve-", "vb-", "vz-"];
+    // Hyper-V's own switches. Exact names: `vEthernet (External)` is the
+    // person's own switch and carries the real LAN address.
+    const WINDOWS_NAMES: [&str; 3] = [
+        "vEthernet (Default Switch)",
+        "vEthernet (WSL)",
+        "vEthernet (WSL (Hyper-V firewall))",
+    ];
+
+    let name = interface.name.as_str();
+    let host_only_adapter = interface.mac.is_some_and(|mac| {
+        // VirtualBox and VMware.
+        mac.starts_with(&[0x0a, 0x00, 0x27]) || mac.starts_with(&[0x00, 0x50, 0x56, 0xc0, 0x00])
+    });
+    let known = match os {
+        Os::Windows => WINDOWS_NAMES.contains(&name),
+        Os::Linux => LINUX_PREFIXES.iter().any(|prefix| name.starts_with(prefix)),
+        // macOS numbers the bridges of VMs and Internet Sharing from 100;
+        // `bridge0` joins the Thunderbolt ports.
+        Os::Mac => name
+            .strip_prefix("bridge")
+            .and_then(|number| number.parse::<u32>().ok())
+            .is_some_and(|number| number >= 100),
+        Os::Other => false,
+    };
+    let container = os != Os::Windows && PREFIXES.iter().any(|prefix| name.starts_with(prefix));
+    // Docker names a network's bridge `br-` and 12 hex digits. Any other
+    // `br-*` may be the LAN itself, such as OpenWrt's `br-lan`.
+    let bridge = name.strip_prefix("br-").filter(|_| os != Os::Windows);
+    let docker_bridge =
+        bridge.is_some_and(|id| id.len() == 12 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+    if host_only_adapter || known || container || docker_bridge {
+        return Reach::Virtual;
+    }
+    match interface.bridges_hardware {
+        Some(true) => Reach::Network,
+        Some(false) => Reach::Virtual,
+        None if bridge.is_some() => Reach::Bridge,
+        None => Reach::Network,
+    }
 }
 
-/// Every `(interface name, address)` pair the OS reports.
+/// Whether one of a Linux bridge's ports leads to hardware (a network card,
+/// also under a bond or a VLAN). `None` when `name` is not a bridge.
+///
+/// `sysfs` is `/sys/class/net`, where an interface the kernel found on a bus
+/// has a `device` and a stacked one has a `lower_<name>` per interface below.
+#[cfg(any(target_os = "linux", test))]
+fn bridges_hardware(sysfs: &std::path::Path, name: &str) -> Option<bool> {
+    /// How deep a port may be stacked, such as a VLAN on a bond of cards.
+    const LEVELS: u8 = 3;
+
+    fn leads_to_hardware(sysfs: &std::path::Path, name: &std::ffi::OsStr, levels: u8) -> bool {
+        let interface = sysfs.join(name);
+        if interface.join("device").exists() {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(&interface) else {
+            return false;
+        };
+        levels > 0
+            && entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("lower_"))
+                    .is_some_and(|lower| leads_to_hardware(sysfs, lower.as_ref(), levels - 1))
+            })
+    }
+
+    let ports = std::fs::read_dir(sysfs.join(name).join("brif")).ok()?;
+    Some(
+        ports
+            .flatten()
+            .any(|port| leads_to_hardware(sysfs, &port.file_name(), LEVELS)),
+    )
+}
+
+/// Every `(interface, address)` pair the OS reports.
 #[cfg(unix)]
-fn enumerate_interfaces() -> Vec<(String, IpAddr)> {
+pub(super) fn enumerate_interfaces() -> Vec<(Interface, IpAddr)> {
     use std::ffi::CStr;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    let mut out = Vec::new();
+    let mut found: Vec<(String, IpAddr)> = Vec::new();
     // SAFETY: `getifaddrs` initialises the list head and `freeifaddrs` releases
     // it once; every pointer dereference below is checked for null first.
     unsafe {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut head) != 0 {
-            return out;
+            return Vec::new();
         }
         let mut current = head;
         while !current.is_null() {
@@ -194,29 +328,143 @@ fn enumerate_interfaces() -> Vec<(String, IpAddr)> {
                 let family = (*entry.ifa_addr).sa_family as i32;
                 if family == libc::AF_INET {
                     let addr = &*(entry.ifa_addr as *const libc::sockaddr_in);
-                    out.push((
+                    found.push((
                         name,
                         IpAddr::V4(Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes())),
                     ));
                 } else if family == libc::AF_INET6 {
                     let addr = &*(entry.ifa_addr as *const libc::sockaddr_in6);
-                    out.push((name, IpAddr::V6(Ipv6Addr::from(addr.sin6_addr.s6_addr))));
+                    found.push((name, IpAddr::V6(Ipv6Addr::from(addr.sin6_addr.s6_addr))));
                 }
             }
             current = entry.ifa_next;
         }
         libc::freeifaddrs(head);
     }
-    out
+    found
+        .into_iter()
+        .map(|(name, ip)| {
+            #[cfg(target_os = "linux")]
+            let bridges_hardware = bridges_hardware(std::path::Path::new("/sys/class/net"), &name);
+            #[cfg(not(target_os = "linux"))]
+            let bridges_hardware = None;
+            let interface = Interface {
+                name,
+                mac: None,
+                bridges_hardware,
+            };
+            (interface, ip)
+        })
+        .collect()
 }
 
-/// Platforms without `getifaddrs` fall back to the route probe.
-#[cfg(not(unix))]
-fn enumerate_interfaces() -> Vec<(String, IpAddr)> {
-    match local_ipv4() {
-        Some(ip) => vec![(String::new(), ip)],
-        None => Vec::new(),
+/// Every `(adapter, address)` pair Windows reports, for adapters that are up.
+#[cfg(windows)]
+pub(super) fn enumerate_interfaces() -> Vec<(Interface, IpAddr)> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+
+    // The size Microsoft suggests to start with; the list may grow between
+    // two calls.
+    let mut size: u32 = 15 * 1024;
+    let mut list: Option<Vec<u64>> = None;
+    for _ in 0..8 {
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        // SAFETY: the buffer is `size` bytes or more and 8-byte aligned, which
+        // covers the list's alignment; `size` is in and out.
+        let status = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_UNSPEC),
+                GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        match status {
+            NO_ERROR => {
+                list = Some(buffer);
+                break;
+            }
+            ERROR_BUFFER_OVERFLOW => continue,
+            _ => break,
+        }
     }
+    let Some(list) = list else {
+        // No adapter list (or none at all): the route probe still finds the
+        // default route's address.
+        return local_ipv4()
+            .map(|ip| (Interface::default(), ip))
+            .into_iter()
+            .collect();
+    };
+
+    let mut found = Vec::new();
+    // SAFETY: a successful call wrote a linked list into the buffer, which
+    // outlives this loop; every pointer in it is null or points into the
+    // buffer, and each socket address has the size its family says.
+    unsafe {
+        let mut current = list.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !current.is_null() {
+            let adapter = &*current;
+            current = adapter.Next;
+            if adapter.OperStatus != IfOperStatusUp || adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+                continue;
+            }
+            let mut name = Vec::new();
+            let mut unit = adapter.FriendlyName.cast_const();
+            while !unit.is_null() && *unit != 0 {
+                name.push(*unit);
+                unit = unit.add(1);
+            }
+            let [a, b, c, d, e, f, ..] = adapter.PhysicalAddress;
+            let interface = Interface {
+                name: String::from_utf16_lossy(&name),
+                mac: (adapter.PhysicalAddressLength == 6).then_some([a, b, c, d, e, f]),
+                bridges_hardware: None,
+            };
+            let mut unicast = adapter.FirstUnicastAddress;
+            while !unicast.is_null() {
+                let socket = (*unicast).Address.lpSockaddr;
+                unicast = (*unicast).Next;
+                if socket.is_null() {
+                    continue;
+                }
+                let ip = match (*socket).sa_family {
+                    AF_INET => {
+                        let address = &*socket.cast::<SOCKADDR_IN>();
+                        let octets = address.sin_addr.S_un.S_addr.to_ne_bytes();
+                        IpAddr::V4(Ipv4Addr::from(octets))
+                    }
+                    AF_INET6 => {
+                        let address = &*socket.cast::<SOCKADDR_IN6>();
+                        IpAddr::V6(Ipv6Addr::from(address.sin6_addr.u.Byte))
+                    }
+                    _ => continue,
+                };
+                found.push((interface.clone(), ip));
+            }
+        }
+    }
+    found
+}
+
+/// Other platforms fall back to the route probe.
+#[cfg(not(any(unix, windows)))]
+pub(super) fn enumerate_interfaces() -> Vec<(Interface, IpAddr)> {
+    local_ipv4()
+        .map(|ip| (Interface::default(), ip))
+        .into_iter()
+        .collect()
 }
 
 /// Every candidate a client should try, most preferred first.
@@ -229,7 +477,16 @@ fn enumerate_interfaces() -> Vec<(String, IpAddr)> {
 /// the network listener's port: an address on the loopback port would be a
 /// dead end. An explicit `--extra-bind` is advertised as given, and the relay
 /// entry is unchanged.
-pub fn advertised_addresses(config: &Config, relay_url: Option<&str>) -> Vec<String> {
+///
+/// `tailnet` is the tailnet address the daemon listens on right now
+/// ([`super::tailnet::TailnetListener::bound`]). A process that is not the
+/// serving daemon cannot know it and passes `None`; the daemon publishes the
+/// full list itself.
+pub fn advertised_addresses(
+    config: &Config,
+    relay_url: Option<&str>,
+    tailnet: Option<SocketAddr>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut push = |address: String| {
         if !address.is_empty() && !out.contains(&address) {
@@ -248,12 +505,10 @@ pub fn advertised_addresses(config: &Config, relay_url: Option<&str>) -> Vec<Str
                 push(address);
             }
         }
-    } else if config.tailscale == TailscaleMode::Auto
-        && let Some(ip) = super::tailscale::tailnet_ip()
-    {
+    } else if let Some(tailnet) = tailnet {
         // Tailscale keeps its own listener on the primary port even without
         // network access, because the tailnet is already authenticated.
-        push(SocketAddr::new(ip, config.bind.port()).to_string());
+        push(tailnet.to_string());
     }
     if let Some(url) = relay_url {
         push(format!("relay:{}", url.trim_end_matches('/')));
@@ -272,16 +527,19 @@ pub const ADDRESS_CHECK_INTERVAL: std::time::Duration = std::time::Duration::fro
 pub const ADDRESS_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What the advertised list depends on, cheap enough to read every few
-/// seconds: the interface addresses, the network-access switch and the relay.
-///
-/// The full list may run the tailscale CLI, so it is only rebuilt when this
-/// changes or the refresh is due.
-pub fn address_fingerprint(config: &Config, relay_url: Option<&str>) -> Vec<String> {
+/// seconds: the interface addresses, the network-access switch, the tailnet
+/// listener and the relay.
+pub fn address_fingerprint(
+    config: &Config,
+    relay_url: Option<&str>,
+    tailnet: Option<SocketAddr>,
+) -> Vec<String> {
     let mut fingerprint: Vec<String> = interface_addresses()
         .into_iter()
         .map(|ip| ip.to_string())
         .collect();
     fingerprint.push(format!("network:{}", config.network_access_enabled()));
+    fingerprint.push(format!("tailnet:{tailnet:?}"));
     fingerprint.push(format!("relay:{}", relay_url.unwrap_or_default()));
     fingerprint
 }
@@ -390,13 +648,28 @@ pub async fn republish_addresses(
 mod tests {
     use super::*;
 
+    fn ip(address: &str) -> IpAddr {
+        address.parse().expect("an address")
+    }
+
+    fn on(name: &str, address: &str) -> (Interface, IpAddr) {
+        let interface = Interface {
+            name: name.to_owned(),
+            ..Interface::default()
+        };
+        (interface, ip(address))
+    }
+
+    fn reach_of(os: Os, name: &str) -> Reach {
+        reach(os, &on(name, "10.0.0.1").0)
+    }
+
     #[test]
     fn relay_is_advertised_last_and_once() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = Config::with_data_dir(dir.path());
         config.bind = "127.0.0.1:47800".parse().unwrap();
-        config.tailscale = TailscaleMode::Off;
-        let addresses = advertised_addresses(&config, Some("https://connect.example.com/"));
+        let addresses = advertised_addresses(&config, Some("https://connect.example.com/"), None);
         assert_eq!(
             addresses.last().map(String::as_str),
             Some("relay:https://connect.example.com")
@@ -414,15 +687,14 @@ mod tests {
     fn the_network_port_is_advertised_only_when_access_is_on() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = Config::with_data_dir(dir.path());
-        config.tailscale = TailscaleMode::Off;
         config.network_port = 47810;
         assert!(
-            advertised_addresses(&config, None).is_empty(),
+            advertised_addresses(&config, None, None).is_empty(),
             "network access is off by default"
         );
 
         crate::network_access::write_enabled(dir.path(), true).expect("persist");
-        for address in advertised_addresses(&config, None) {
+        for address in advertised_addresses(&config, None, None) {
             assert!(
                 address.ends_with(":47810"),
                 "a LAN candidate must name the network port: {address}"
@@ -430,9 +702,26 @@ mod tests {
         }
         // The loopback port is never a LAN candidate.
         assert!(
-            !advertised_addresses(&config, None)
+            !advertised_addresses(&config, None, None)
                 .iter()
                 .any(|address| address.ends_with(":47800"))
+        );
+    }
+
+    #[test]
+    fn the_tailnet_is_advertised_only_while_its_listener_is_bound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = Config::with_data_dir(dir.path());
+        assert!(advertised_addresses(&config, None, None).is_empty());
+        let bound: SocketAddr = "100.64.1.5:47800".parse().unwrap();
+        assert_eq!(
+            advertised_addresses(&config, None, Some(bound)),
+            ["100.64.1.5:47800"]
+        );
+        // Binding it is a change to publish.
+        assert_ne!(
+            address_fingerprint(&config, None, None),
+            address_fingerprint(&config, None, Some(bound))
         );
     }
 
@@ -449,43 +738,34 @@ mod tests {
 
     #[test]
     fn a_host_with_no_interfaces_yields_an_empty_list() {
-        assert!(ordered_addresses(Vec::new(), None).is_empty());
+        assert!(ordered_addresses(Os::Linux, Vec::new(), None).is_empty());
         // Loopback and link-local addresses alone are not candidates.
         let only_unusable = vec![
-            ("lo".to_owned(), "127.0.0.1".parse().unwrap()),
-            ("eth0".to_owned(), "169.254.10.1".parse().unwrap()),
-            ("eth0".to_owned(), "::1".parse().unwrap()),
+            on("lo", "127.0.0.1"),
+            on("eth0", "169.254.10.1"),
+            on("eth0", "::1"),
         ];
-        assert!(ordered_addresses(only_unusable, None).is_empty());
+        assert!(ordered_addresses(Os::Linux, only_unusable, None).is_empty());
     }
 
     #[test]
     fn the_routing_preference_leads_but_never_replaces_collected_addresses() {
         let interfaces = vec![
-            ("eth0".to_owned(), "10.0.0.5".parse().unwrap()),
-            ("wlan0".to_owned(), "192.168.1.20".parse().unwrap()),
-            ("tailscale0".to_owned(), "100.64.1.5".parse().unwrap()),
-            ("fe80::1".to_owned(), "fe80::1".parse().unwrap()),
-            ("docker0".to_owned(), "172.17.0.1".parse().unwrap()),
+            on("eth0", "10.0.0.5"),
+            on("wlan0", "192.168.1.20"),
+            on("tailscale0", "100.64.1.5"),
+            on("fe80::1", "fe80::1"),
+            on("docker0", "172.17.0.1"),
         ];
-        let preferred: IpAddr = "192.168.1.20".parse().unwrap();
         assert_eq!(
-            ordered_addresses(interfaces.clone(), Some(preferred)),
-            vec![
-                preferred,
-                "10.0.0.5".parse().unwrap(),
-                "100.64.1.5".parse().unwrap(),
-            ],
+            ordered_addresses(Os::Linux, interfaces.clone(), Some(ip("192.168.1.20"))),
+            [ip("192.168.1.20"), ip("10.0.0.5"), ip("100.64.1.5")],
             "the preferred address leads, virtual and link-local stay out"
         );
         // With no default route the collected addresses still work.
         assert_eq!(
-            ordered_addresses(interfaces, None),
-            vec![
-                "10.0.0.5".parse::<IpAddr>().unwrap(),
-                "192.168.1.20".parse::<IpAddr>().unwrap(),
-                "100.64.1.5".parse::<IpAddr>().unwrap(),
-            ]
+            ordered_addresses(Os::Linux, interfaces, None),
+            [ip("10.0.0.5"), ip("192.168.1.20"), ip("100.64.1.5")]
         );
     }
 
@@ -494,17 +774,15 @@ mod tests {
         // Clash, Surge and sing-box in TUN mode give the computer a fake-IP
         // address on a `utun` interface and route the default route through
         // it, so the routing table "prefers" it. A phone can never reach it.
-        let tun: IpAddr = "198.18.0.1".parse().unwrap();
-        let lan: IpAddr = "192.168.1.20".parse().unwrap();
         let interfaces = vec![
-            ("utun4".to_owned(), tun),
-            ("en0".to_owned(), lan),
-            ("utun4".to_owned(), "fdfe:dcba:9876::1".parse().unwrap()),
-            ("utun5".to_owned(), "100.64.1.5".parse().unwrap()),
+            on("utun4", "198.18.0.1"),
+            on("en0", "192.168.1.20"),
+            on("utun4", "fdfe:dcba:9876::1"),
+            on("utun5", "100.64.1.5"),
         ];
         assert_eq!(
-            ordered_addresses(interfaces, Some(tun)),
-            vec![lan, "100.64.1.5".parse().unwrap()],
+            ordered_addresses(Os::Mac, interfaces, Some(ip("198.18.0.1"))),
+            [ip("192.168.1.20"), ip("100.64.1.5")],
             "the LAN address leads and the tailnet stays"
         );
         // The whole 198.18.0.0/15 benchmarking range, and nothing beside it.
@@ -513,6 +791,64 @@ mod tests {
         assert!(is_usable("198.20.0.1".parse().unwrap()));
         // Tailscale's own IPv6 range stays.
         assert!(is_usable("fd7a:115c:a1e0::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn windows_lists_every_network_a_phone_can_reach() {
+        // A full-tunnel VPN has the default route; the phone is on the Wi-Fi.
+        let vpn = vec![on("Work VPN", "10.8.0.2"), on("Wi-Fi", "192.168.1.20")];
+        assert_eq!(
+            ordered_addresses(Os::Windows, vpn, Some(ip("10.8.0.2"))),
+            [ip("10.8.0.2"), ip("192.168.1.20")]
+        );
+        // A TUN proxy has the default route.
+        let proxy = vec![on("Meta", "198.18.0.1"), on("Ethernet", "192.168.1.20")];
+        assert_eq!(
+            ordered_addresses(Os::Windows, proxy, Some(ip("198.18.0.1"))),
+            [ip("192.168.1.20")]
+        );
+        // Hyper-V's own switches stay out; an external one is the LAN.
+        let switches = vec![
+            on("vEthernet (Default Switch)", "172.20.0.1"),
+            on("vEthernet (WSL)", "172.21.0.1"),
+            on("vEthernet (WSL (Hyper-V firewall))", "172.22.0.1"),
+            on("vEthernet (External)", "192.168.1.20"),
+        ];
+        assert_eq!(
+            ordered_addresses(Os::Windows, switches, None),
+            [ip("192.168.1.20")]
+        );
+        // The tailnet stays beside the Wi-Fi.
+        let tailnet = vec![on("Tailscale", "100.64.1.5"), on("Wi-Fi", "192.168.1.20")];
+        assert_eq!(
+            ordered_addresses(Os::Windows, tailnet, Some(ip("192.168.1.20"))),
+            [ip("192.168.1.20"), ip("100.64.1.5")]
+        );
+    }
+
+    #[test]
+    fn host_only_adapters_are_known_by_their_hardware_address() {
+        for (mac, expected) in [
+            ([0x0a, 0x00, 0x27, 0x00, 0x00, 0x05], Reach::Virtual),
+            ([0x00, 0x50, 0x56, 0xc0, 0x00, 0x08], Reach::Virtual),
+            // A VMware guest's own card.
+            ([0x00, 0x50, 0x56, 0x12, 0x34, 0x56], Reach::Network),
+        ] {
+            let interface = Interface {
+                name: "Ethernet 3".to_owned(),
+                mac: Some(mac),
+                bridges_hardware: None,
+            };
+            assert_eq!(reach(Os::Windows, &interface), expected, "{mac:x?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_enumeration_reports_no_loopback() {
+        for (interface, ip) in enumerate_interfaces() {
+            assert!(!ip.is_loopback(), "{interface:?} {ip}");
+        }
     }
 
     #[test]
@@ -525,14 +861,86 @@ mod tests {
     }
 
     #[test]
-    fn virtual_interfaces_are_recognised() {
-        assert!(is_virtual_interface("docker0"));
-        assert!(is_virtual_interface("veth1a2b"));
-        assert!(is_virtual_interface("br-9f8e"));
-        assert!(is_virtual_interface("virbr0"));
-        assert!(!is_virtual_interface("eth0"));
-        assert!(!is_virtual_interface("tailscale0"));
-        assert!(!is_virtual_interface("wlan0"));
+    fn container_and_vm_interfaces_are_recognised() {
+        for name in [
+            "docker0",
+            "veth1a2b",
+            "br-0123456789ab",
+            "virbr0",
+            "flannel.1",
+            "cali12ab",
+            "tunl0",
+            "kube-ipvs0",
+            "vboxnet0",
+            "lxdbr0",
+            "incusbr0",
+        ] {
+            assert_eq!(reach_of(Os::Linux, name), Reach::Virtual, "{name}");
+        }
+        for name in ["ve-web", "vb-web", "vz-lab"] {
+            assert_eq!(reach_of(Os::Linux, name), Reach::Virtual, "{name}");
+            assert_eq!(reach_of(Os::Mac, name), Reach::Network, "{name}");
+        }
+        for name in ["eth0", "wlan0", "tailscale0", "br0"] {
+            assert_eq!(reach_of(Os::Linux, name), Reach::Network, "{name}");
+        }
+        // `bridge0` joins a Mac's Thunderbolt ports; VMs start at 100.
+        assert_eq!(reach_of(Os::Mac, "bridge0"), Reach::Network);
+        assert_eq!(reach_of(Os::Mac, "bridge100"), Reach::Virtual);
+        assert_eq!(reach_of(Os::Mac, "en0"), Reach::Network);
+        assert_eq!(reach_of(Os::Linux, "bridge100"), Reach::Network);
+    }
+
+    #[test]
+    fn a_named_bridge_is_kept_but_tried_last() {
+        let interfaces = vec![
+            on("br-lan", "192.168.1.1"),
+            on("br-0123456789ab", "172.18.0.1"),
+            on("eth0", "10.0.0.5"),
+            on("eth0", "2001:db8::5"),
+        ];
+        assert_eq!(
+            ordered_addresses(Os::Linux, interfaces, None),
+            [ip("10.0.0.5"), ip("2001:db8::5"), ip("192.168.1.1")]
+        );
+    }
+
+    #[test]
+    fn a_linux_bridge_counts_when_a_port_leads_to_hardware() {
+        let sysfs = tempfile::tempdir().expect("tempdir");
+        let make = |path: &str| std::fs::create_dir_all(sysfs.path().join(path)).expect("sysfs");
+        // br0 over a VLAN on a bond of two cards.
+        make("br0/brif/bond0.7");
+        make("bond0.7/lower_bond0");
+        make("bond0/lower_eth0");
+        make("bond0/lower_eth1");
+        make("eth0");
+        make("eth1/device");
+        // OpenWrt's LAN, a VM network with no way out, and no port at all.
+        make("br-lan/brif/lan1");
+        make("lan1/device");
+        make("br1/brif/tap0");
+        make("tap0");
+        make("br2/brif");
+        for (name, expected) in [
+            ("br0", Some(true)),
+            ("br-lan", Some(true)),
+            ("br1", Some(false)),
+            ("br2", Some(false)),
+            ("eth1", None),
+            ("missing", None),
+        ] {
+            assert_eq!(bridges_hardware(sysfs.path(), name), expected, "{name}");
+        }
+
+        let bridge = |bridges_hardware| Interface {
+            name: "br-lan".to_owned(),
+            mac: None,
+            bridges_hardware,
+        };
+        assert_eq!(reach(Os::Linux, &bridge(Some(true))), Reach::Network);
+        assert_eq!(reach(Os::Linux, &bridge(Some(false))), Reach::Virtual);
+        assert_eq!(reach(Os::Linux, &bridge(None)), Reach::Bridge);
     }
 
     /// Interfaces and connect as a table the test changes.
@@ -611,7 +1019,7 @@ mod tests {
         assert_eq!(table.published().len(), 1, "published at start");
 
         // Nothing changed: the minute refresh is the only publish, and the
-        // full list (which may run the tailscale CLI) is not rebuilt per tick.
+        // full list is not rebuilt per tick.
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         assert_eq!(table.published().len(), 1);
         assert_eq!(table.builds.load(std::sync::atomic::Ordering::SeqCst), 1);

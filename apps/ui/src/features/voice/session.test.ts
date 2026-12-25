@@ -46,6 +46,7 @@ import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { MAX_DICTATION_BYTES } from "./dictationStore";
 import {
   type DictationCallbacks,
+  MAX_RECORDING_MS,
   microphoneFailure,
   retryTranscription,
   startDictation,
@@ -56,6 +57,9 @@ await ensureNamespaces(["composer"]);
 
 class FakeTrack {
   stopped = false;
+  muted = false;
+  onmute: ((event: Event) => void) | null = null;
+  onunmute: ((event: Event) => void) | null = null;
   stop() {
     this.stopped = true;
   }
@@ -116,6 +120,96 @@ beforeEach(() => {
 
 afterEach(() => {
   delete (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+});
+
+describe("a recording in the making", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("ends with a reason once the microphone stays muted", async () => {
+    vi.useFakeTimers();
+    const out = callbacks();
+    startDictation("host", "en", out);
+    await settle();
+    const [track] = tracks;
+    // A moment of silence while the system hands the microphone over.
+    track?.onmute?.(new Event("mute"));
+    vi.advanceTimersByTime(500);
+    track?.onunmute?.(new Event("unmute"));
+    vi.advanceTimersByTime(5_000);
+    expect(out.onFailure).not.toHaveBeenCalled();
+
+    track?.onmute?.(new Event("mute"));
+    vi.advanceTimersByTime(1_100);
+    expect(out.onFailure).toHaveBeenCalledWith({ kind: "muted" });
+    expect(track?.stopped).toBe(true);
+    await settle();
+    expect(mocks.uploads).toHaveLength(0);
+  });
+
+  it("ends the same way for a microphone muted from the start", async () => {
+    vi.useFakeTimers();
+    const [track] = tracks;
+    if (track) track.muted = true;
+    const out = callbacks();
+    startDictation("host", "en", out);
+    await settle();
+    vi.advanceTimersByTime(1_100);
+    expect(out.onFailure).toHaveBeenCalledWith({ kind: "muted" });
+  });
+
+  it("goes on while the host is away, and is kept if it still is when stopped", async () => {
+    const out = callbacks();
+    const session = startDictation("host", "en", out);
+    await settle();
+    session.suspend();
+    expect(FakeRecorder.last?.state).toBe("recording");
+    expect(out.onFailure).not.toHaveBeenCalled();
+
+    // The recorder hands the last second over after the button's effect ran.
+    const recorder = FakeRecorder.last;
+    const stop = recorder?.stop.bind(recorder);
+    if (recorder) recorder.stop = () => undefined;
+    session.finish();
+    session.suspend();
+    stop?.();
+    await settle();
+    const failure = out.onFailure.mock.calls[0]?.[0];
+    expect(failure?.kind).toBe("disconnected");
+    expect(mocks.uploads).toHaveLength(0);
+  });
+
+  it("transcribes what it has at its longest, and says so", async () => {
+    vi.useFakeTimers();
+    const out = { ...callbacks(), onLimit: vi.fn() };
+    startDictation("host", "en", out);
+    await settle();
+    vi.advanceTimersByTime(MAX_RECORDING_MS);
+    await settle();
+    expect(out.onLimit).toHaveBeenCalledTimes(1);
+    expect(mocks.uploads).toHaveLength(1);
+  });
+
+  it("stops just under the size the host takes", async () => {
+    const out = { ...callbacks(), onLimit: vi.fn() };
+    startDictation("host", "en", out);
+    await settle();
+    const data = new Blob([new Uint8Array(MAX_DICTATION_BYTES - 1024)], { type: "audio/webm" });
+    FakeRecorder.last?.ondataavailable?.({ data });
+    await settle();
+    expect(out.onLimit).toHaveBeenCalledTimes(1);
+    expect(mocks.uploads).toHaveLength(1);
+    expect(mocks.uploads[0]?.file.size).toBeLessThanOrEqual(MAX_DICTATION_BYTES);
+  });
+
+  it("does not report a limit for one the person stopped", async () => {
+    vi.useFakeTimers();
+    const out = { ...callbacks(), onLimit: vi.fn() };
+    const session = startDictation("host", "en", out);
+    await settle();
+    session.finish();
+    vi.advanceTimersByTime(MAX_RECORDING_MS);
+    expect(out.onLimit).not.toHaveBeenCalled();
+  });
 });
 
 describe("a recording the host transcribes", () => {
@@ -286,18 +380,6 @@ describe("a recording the host transcribes", () => {
     await settle();
     expect(mocks.request).toHaveBeenCalledWith({ type: "discard_recording", blob: "blob-late" });
     expect(out.onText).not.toHaveBeenCalled();
-  });
-
-  it("drops a recording still being made when the connection drops", async () => {
-    const out = callbacks();
-    const session = startDictation("host", "en", out);
-    await settle();
-    session.suspend();
-    await settle();
-    expect(out.onFailure).not.toHaveBeenCalled();
-    expect(out.onText).not.toHaveBeenCalled();
-    expect(mocks.uploads).toHaveLength(0);
-    expect(tracks[0]?.stopped).toBe(true);
   });
 
   it("ends with a message, sending nothing, when the recorder fails", async () => {

@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { subagentStore } from "@/features/subagents/subagentStore";
 import type { HostSummary, SubagentView, ThreadSummary } from "@/gen";
+import { approvalDrafts } from "@/lib/sideDrafts";
 import { getState, store } from "@/lib/store/appStore";
 import { type ApprovalItem, createThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
@@ -70,6 +71,127 @@ const colorQuestion = {
   ],
   multi_select: false,
 };
+
+describe("an approval's own options (ADR-253)", () => {
+  const approval: ApprovalItem = {
+    kind: "approval",
+    itemId: "approval:s1",
+    approvalId: "s1",
+    approvalKind: "command",
+    prompt: "cargo test",
+    options: [
+      {
+        id: "allow_session",
+        label: "Allow for this session: Bash(cargo test:*)",
+        decision: "approve",
+      },
+    ],
+  } as ApprovalItem;
+  const remembered = { name: "Allow for this session: Bash(cargo test:*)" };
+
+  it("remembers a permission from the card, and Approve stays for one call", () => {
+    seed(approval);
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    fireEvent.click(screen.getByRole("button", remembered));
+    expect(respondApproval).toHaveBeenLastCalledWith(
+      thread.thread_id,
+      "s1",
+      "approve",
+      "allow_session",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "s1", "approve", undefined);
+  });
+
+  it("offers the same on the phone sheet", () => {
+    seed(approval);
+    render(
+      <PhoneApprovalSheet
+        thread={thread}
+        hostName="atlas"
+        approval={approval}
+        onClose={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", remembered));
+    expect(respondApproval).toHaveBeenLastCalledWith(
+      thread.thread_id,
+      "s1",
+      "approve",
+      "allow_session",
+    );
+  });
+
+  it("shows no control that does nothing when there is nothing to remember", () => {
+    seed({ ...approval, options: [] });
+    const { container } = render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    expect(
+      [...container.querySelectorAll("button")].map((button) => button.textContent?.trim()),
+    ).toEqual(["Deny", "Approve"]);
+  });
+});
+
+describe("an answer not sent yet (ADR-260)", () => {
+  const question: ApprovalItem = {
+    kind: "approval",
+    itemId: "approval:d1",
+    approvalId: "d1",
+    approvalKind: "question",
+    prompt: "Color?",
+    options: [],
+    questions: [colorQuestion, { ...colorQuestion, id: "second", question: "And the border?" }],
+  };
+  const field = () =>
+    screen.getByRole("textbox", {
+      name: "Answer to: Which color do you prefer?",
+    }) as HTMLInputElement;
+  const sheet = () => (
+    <PhoneApprovalSheet thread={thread} hostName="atlas" approval={question} onClose={() => {}} />
+  );
+
+  afterEach(() => approvalDrafts.write([thread.host, thread.thread_id, "d1"], null));
+
+  it("is there when the phone's sheet opens again, and on the card", () => {
+    seed(question);
+    const view = render(sheet());
+    fireEvent.change(field(), { target: { value: "dark green" } });
+    view.unmount();
+    const again = render(sheet());
+    expect(field().value).toBe("dark green");
+    again.unmount();
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    expect(field().value).toBe("dark green");
+  });
+
+  it("keeps typed words under a picked suggestion, and sends the suggestion", () => {
+    seed(question);
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    fireEvent.change(field(), { target: { value: "dark green" } });
+    const [blue] = screen.getAllByRole("button", { name: /^Blue/ });
+    const borders = screen.getAllByRole("button", { name: /^Red/ });
+    fireEvent.click(blue as HTMLElement);
+    expect(field().value).toBe("");
+    fireEvent.click(borders[1] as HTMLElement);
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    expect(respondApproval).toHaveBeenLastCalledWith(
+      thread.thread_id,
+      "d1",
+      "approve",
+      JSON.stringify({ "Which color do you prefer?": "Blue", second: "Red" }),
+    );
+    // Unpicked: the words are back.
+    fireEvent.click(blue as HTMLElement);
+    expect(field().value).toBe("dark green");
+  });
+
+  it("is not handed back after Skip", () => {
+    seed(question);
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    fireEvent.change(field(), { target: { value: "dark green" } });
+    fireEvent.click(screen.getByRole("button", { name: "Skip" }));
+    expect(approvalDrafts.read([thread.host, thread.thread_id, "d1"])?.left).toBe(true);
+  });
+});
 
 describe("ApprovalCard answers (ADR-156)", () => {
   it("answers a lone question with one tap on a suggestion", () => {

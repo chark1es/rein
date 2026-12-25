@@ -8,6 +8,7 @@
 import { secretShell } from "@/lib/platform/secrets";
 import { listenOnShell, tauriInternals } from "@/lib/platform/tauri";
 import { type PageMethod, pageCall } from "./pageRuntime";
+import type { TabDownload } from "./tabs";
 
 /** Where a tab's page sits, in the view's CSS pixels. */
 export type TabLayout = {
@@ -30,7 +31,11 @@ export type TabEvent =
    * navigation: true on Windows, unknown (null) on macOS, which asks about
    * every frame's.
    */
-  | { kind: "blocked"; tab: string; url: string; reason: string; top?: boolean | null };
+  | { kind: "blocked"; tab: string; url: string; reason: string; top?: boolean | null }
+  /** The page sent a file (ADR-259); `id` names it once the shell saves it. */
+  | { kind: "download"; tab: string; state: TabDownload["state"]; name: string; id: number | null }
+  /** The person pressed one of the chords `keys` asked for while the page had the keyboard. */
+  | { kind: "key"; tab: string; chord: string };
 
 /**
  * Where a tab's pages may go, held and enforced by the shell on every
@@ -90,6 +95,14 @@ export interface BrowserBridge {
   /** Calls the page runtime (`pageRuntime.ts`) in the tab; resolves to its answer. */
   call(tab: string, method: PageMethod, args?: unknown): Promise<unknown>;
   screenshot(tab: string): Promise<Blob>;
+  /**
+   * The chords (`formatChord`) the shell takes from a page that has the
+   * keyboard and reports as `key` events (ADR-259); true gives the keyboard
+   * back to rein's view first. An older shell takes none.
+   */
+  keys(chords: Record<string, boolean>): Promise<void>;
+  /** Shows a saved download in the Finder or Explorer. */
+  showDownload(id: number): Promise<void>;
   close(tab: string): Promise<void>;
   closeAll(): Promise<void>;
   listen(listener: (event: TabEvent) => void): () => void;
@@ -164,6 +177,12 @@ export function nativeBrowserBridge(): BrowserBridge | null {
       const bytes = await shell.invoke<ArrayBuffer | number[]>("browser_screenshot", { tab });
       const data = Array.isArray(bytes) ? Uint8Array.from(bytes) : new Uint8Array(bytes);
       return new Blob([data], { type: "image/png" });
+    },
+    keys: async (chords) => {
+      await shell.invoke("browser_keys", { chords });
+    },
+    showDownload: async (id) => {
+      await shell.invoke("browser_show_download", { id });
     },
     close: async (tab) => {
       await shell.invoke("browser_close", { tab });

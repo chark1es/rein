@@ -1444,10 +1444,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-pr-checks.pending {
   color: var(--warn);
 }
-.q-pr-review.you {
-  color: var(--accent-tx);
-  font-weight: 500;
-}
 .q-pr-review.warn {
   color: var(--warn);
 }
@@ -2909,6 +2905,32 @@ dl.q-tool-io-in {
   overflow-wrap: anywhere;
 }
 .q-tool-io-out.q-tool-io-none {
+  color: var(--fg-3);
+}
+/* A command's own colours, in the page's inks so they read on every theme
+   (lib/ansiOutput.ts). */
+.q-ansi-red {
+  color: var(--danger);
+}
+.q-ansi-green {
+  color: var(--ok);
+}
+.q-ansi-yellow {
+  color: var(--warn);
+}
+.q-ansi-blue {
+  color: var(--accent-tx);
+}
+.q-ansi-magenta {
+  color: var(--syn-kw);
+}
+.q-ansi-cyan {
+  color: var(--syn-fn);
+}
+.q-ansi-b {
+  font-weight: 600;
+}
+.q-ansi-d {
   color: var(--fg-3);
 }
 
@@ -10748,6 +10770,44 @@ button.q-upd-notes {
   color: var(--fg-3);
   overflow-wrap: anywhere;
 }
+/* A path that can be left out of the commit. */
+.q-git-path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+.q-git-path.off {
+  color: var(--fg-3);
+  cursor: default;
+}
+.q-git-paths .q-git-path.off .q-check {
+  opacity: 0.5;
+}
+.q-git-paths .q-git-path:has(input:focus-visible) .q-check {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.q-git-partly {
+  flex: none;
+  margin-left: auto;
+  color: var(--fg-3);
+}
+.q-git-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+@media (pointer: coarse) {
+  .q-git-paths:has(.q-git-path) {
+    max-height: 176px;
+  }
+  .q-git-path {
+    min-height: 44px;
+  }
+}
 .q-git-label {
   display: flex;
   align-items: center;
@@ -12974,4 +13034,71 @@ button.q-upd-notes {
 }
 .q-ssh-signin-note:not(.q-danger) {
   color: var(--fg-2);
+}
+
+/* Windows contrast themes (ADR-261). The system replaces every background and
+   drops every shadow, which is all that draws a switch, a tick, a selected
+   row or a field's focus here. The system's own colours put them back; they
+   are kept because `forced-color-adjust` is off on what uses them. */
+@media (forced-colors: active) {
+  :is([role="switch"], [role="checkbox"], [role="radio"]):not(input),
+  .q-check,
+  .q-radio {
+    border: 1px solid ButtonText;
+  }
+  [role="switch"] {
+    /* The border takes one of the two pixels around the thumb. */
+    padding: 1px;
+  }
+  [role="switch"] > * {
+    forced-color-adjust: none;
+    background: ButtonText;
+  }
+  [role="switch"][aria-checked="true"] > * {
+    background: HighlightText;
+  }
+  :is([role="switch"], [role="checkbox"], [role="radio"]):not(input):is(
+    [aria-checked="true"],
+    [aria-checked="mixed"]
+  ),
+  :is(.q-check, .q-radio, .q-nav, .q-side-dest, .q-hostbtn, .q-ibtn, .navbtn).on,
+  :is(
+    .q-row,
+    .q-ln,
+    .q-diff-file,
+    .q-node,
+    .q-ttab-row,
+    .q-etab-wrap,
+    .q-mrow,
+    .q-ph-li,
+    .q-fr
+  ).sel,
+  .q-nav[aria-current="page"],
+  .q-ph-tab[aria-current="page"],
+  .q-set-subrow[aria-current="true"],
+  .q-ask-opt[aria-pressed="true"],
+  .q-comp-menu-item[aria-selected="true"],
+  .q-tg-pick-row[aria-selected="true"],
+  [role="tab"][aria-selected="true"] {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+  /* What sits on a chosen row keeps its own quieter colours otherwise. */
+  :is(.q-row, .q-ln, .q-diff-file, .q-node, .q-ttab-row, .q-etab-wrap, .q-mrow, .q-ph-li, .q-fr).sel
+    *,
+  .q-nav[aria-current="page"] *,
+  .q-ph-tab[aria-current="page"] *,
+  .q-set-subrow[aria-current="true"] *,
+  .q-ask-opt[aria-pressed="true"] *,
+  .q-comp-menu-item[aria-selected="true"] *,
+  .q-tg-pick-row[aria-selected="true"] *,
+  [role="tab"][aria-selected="true"] * {
+    color: HighlightText;
+  }
+  .q-input:focus-visible,
+  :is(.q-side-search, .q-composer, .q-filter, .q-chip-field):focus-within {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
 }

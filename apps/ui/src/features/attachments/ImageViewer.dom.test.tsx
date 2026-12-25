@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Attachment, AttachmentId } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -19,6 +19,11 @@ vi.mock("./use-blob", () => ({
     options.enabled === false
       ? { url: null, loading: true, error: null }
       : { url: `blob:${id}${options.thumbnail ? ":thumb" : ""}`, loading: false, error: null },
+}));
+
+vi.mock("./blobCache", async (original) => ({
+  ...(await original<typeof import("./blobCache")>()),
+  cachedBlob: async () => new Blob(["hi"], { type: "image/png" }),
 }));
 
 import { MessageAttachments } from "./MessageAttachments";
@@ -77,6 +82,30 @@ describe("the image viewer", () => {
     expect(within(viewer).getByRole("button", { name: "Download three.png" })).toBeTruthy();
     fireEvent.click(within(viewer).getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("heading", { name: "three.png" })).toBeNull();
+  });
+
+  it("shares the open image from a phone app, which cannot download", async () => {
+    const invoke = vi.fn(async () => null);
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+      invoke,
+      transformCallback: () => 1,
+    };
+    vi.stubGlobal("navigator", { ...navigator, userAgent: "Mozilla/5.0 (Linux; Android 16)" });
+    try {
+      const viewer = await openViewer(/three\.png/);
+      expect(within(viewer).queryByRole("button", { name: /Download/ })).toBeNull();
+      fireEvent.click(within(viewer).getByRole("button", { name: "Share three.png" }));
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith("share_file", {
+          name: "three.png",
+          mime: "image/png",
+          data: "aGk=",
+        }),
+      );
+    } finally {
+      delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+      vi.unstubAllGlobals();
+    }
   });
 
   it("explains the gestures to a screen reader", async () => {

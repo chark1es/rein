@@ -18,6 +18,9 @@
 //!   service): it stays, since something else manages it. A different version
 //!   is logged.
 //!
+//! All of this is about a daemon of this user. One that is not (`ownership`)
+//! never gets here: it is left alone and not used (ADR-261).
+//!
 //! Pure: the shell feeds it what it read.
 
 /// What a daemon's `/healthz` reports.
@@ -27,6 +30,8 @@ pub struct Health {
     pub version: Option<String>,
     /// Turns running right now.
     pub active_turns: u64,
+    /// Harness installs running right now; 0 from a daemon that does not say.
+    pub running_installs: u64,
 }
 
 /// What to do about the daemon that answers on the local port.
@@ -123,6 +128,10 @@ pub fn parse_health(response: &str) -> Option<Health> {
             .get("active_turns")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0),
+        running_installs: value
+            .get("running_installs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
     })
 }
 
@@ -134,6 +143,7 @@ mod tests {
         Health {
             version: Some(version.to_owned()),
             active_turns,
+            running_installs: 0,
         }
     }
 
@@ -214,7 +224,8 @@ mod tests {
             decide(
                 Some(&Health {
                     version: None,
-                    active_turns: 0
+                    active_turns: 0,
+                    running_installs: 0
                 }),
                 0,
                 "2.3.0"
@@ -240,7 +251,8 @@ mod tests {
             parse_health("HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\"}"),
             Some(Health {
                 version: None,
-                active_turns: 0
+                active_turns: 0,
+                running_installs: 0
             })
         );
     }

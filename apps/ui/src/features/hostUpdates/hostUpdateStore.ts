@@ -38,7 +38,9 @@ import { createWslPrimaryClient } from "@/features/wsl/wslClient";
 import type { HarnessKind, MachineSummary, SelfUpdate } from "@/gen";
 import { CLIENT_VERSION, ReinClient } from "@/lib/client/client";
 import { DEFAULT_WS_URL, readBootConfig } from "@/lib/client/config";
+import { createVerifiedLocalClient } from "@/lib/client/localClient";
 import { machineEnabled } from "@/lib/host-switch";
+import { localDaemonShell } from "@/lib/platform/localDaemonShell";
 import { getState as getAppState } from "@/lib/store/appStore";
 import { connectionKey, type HostSession, sessionOpener } from "./hostSessions";
 import {
@@ -273,16 +275,18 @@ async function askLoopback(): Promise<LoopbackHello | null> {
   const config = readBootConfig();
   if (!config.token) return null;
   const url = config.daemonUrl ?? DEFAULT_WS_URL;
-  // The WSL boot token identifies a distro. Only the shell can authorize a dial.
+  const options = {
+    requestTimeoutMs: LOOPBACK_TIMEOUT_MS,
+    reconnect: { baseMs: 500, maxMs: 1_000, jitter: 0, maxAttempts: 3 },
+  };
+  const shell = localDaemonShell();
+  // The WSL boot token identifies a distro. Only the shell can authorize a
+  // dial, there and to this computer's own daemon (ADR-261).
   const client = config.wslPrimary
     ? createWslPrimaryClient(config.wslPrimary, url, config.token)
-    : new ReinClient({
-        url,
-        token: config.token,
-        transportLabel: "direct",
-        requestTimeoutMs: LOOPBACK_TIMEOUT_MS,
-        reconnect: { baseMs: 500, maxMs: 1_000, jitter: 0, maxAttempts: 3 },
-      });
+    : shell
+      ? createVerifiedLocalClient(shell, url, options)
+      : new ReinClient({ url, token: config.token, transportLabel: "direct", ...options });
   try {
     return await new Promise<LoopbackHello | null>((resolve) => {
       const timer = setTimeout(() => {

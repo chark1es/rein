@@ -76,6 +76,8 @@
     "terminal": "终端",
     "terminalMatches": "与应用主题一致",
     "terminalToggle": "终端与应用主题一致",
+    "terminalScreenReader": "供屏幕阅读器读取的终端文本",
+    "terminalScreenReaderHint": "让屏幕阅读器能够读出此设备上终端的输出。输出很长时会稍慢一些。",
     "math": "回复中的数学公式",
     "mathHint": "在此设备上排版回复和 Markdown 预览中的公式。关闭后按原样显示 TeX。",
     "language": "语言",
@@ -361,6 +363,22 @@
       "continueHint": "更新、崩溃或重启电脑后，被 rein 打断的轮次会在智能体能恢复对话时自动继续。其余的会等你点“继续”。",
       "updateDaemon": "请在这台电脑上更新 rein，才能在重启后继续线程。"
     },
+    "sleep": {
+      "title": "睡眠",
+      "keepAwake": "智能体工作时让电脑保持唤醒",
+      "keepAwakeHint": "最后一个智能体停止一分钟后，或智能体只是在等你时，电脑可以重新自动睡眠。屏幕仍会关闭并锁定，合上笔记本电脑的盖子仍会让它睡眠。",
+      "unavailable": "rein 无法让 {{computers}} 保持唤醒：那里的 rein 需要更新，或者它运行在 WSL 中，由 Windows 决定。"
+    },
+    "storage": {
+      "title": "存储",
+      "history": "线程历史",
+      "historyOn": "{{computer}} 上的线程历史",
+      "hint": "历史文件占用 {{size}}，其中 {{free}} 已不再使用。rein 可以去掉这部分并重建文件，不会删除任何线程或消息。完成之前新消息会等待，请在没有智能体工作时进行。",
+      "reclaim": "回收空间",
+      "reclaiming": "正在回收…",
+      "done": "已完成。历史文件现在占用 {{size}}。",
+      "failed": "未能回收，历史没有变化：{{reason}}"
+    },
     "suggestions": {
       "title": "建议",
       "suggest": "建议下一条提示词",
@@ -433,6 +451,9 @@
       "workspace": "工作区",
       "workspaceLabel": "工作区路径",
       "harness": "Harness",
+      "effort": "推理强度",
+      "effortUnset": "未设置",
+      "effortHint": "未设置时，已有对话保留自己的强度，新对话使用模型的默认强度。",
       "prompt": "提示词",
       "enabled": "启用",
       "enabledHint": "暂停的任务会保留历史记录和 URL。",
@@ -1120,7 +1141,7 @@
       "goneRegistration": "磁盘上已没有检出目录；它的注册信息会被移除。",
       "skipsUnmerged": "有未提交更改或未合并工作的会被跳过。",
       "skipsUncommitted": "有未提交更改的会被跳过。",
-      "threadResume": "它的对话仍可能在那里继续。"
+      "threadResume": "如果它是 rein 为某个线程创建的，向该线程发送下一条消息时会重新检出该分支。"
     },
     "force": {
       "button": "仍然移除",

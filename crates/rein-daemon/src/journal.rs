@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rein_core::{EventStore, SqliteEventStore, StoreError, ThreadEvent};
+use rein_core::{
+    EventStore, SqliteEventStore, StoreError, StoreSpace, ThreadEvent, ThreadState, apply_all,
+};
 use rein_protocol::{
     Event, ForgeKind, ForgeRepoRef, FsTurnChanges, HarnessKind, HostId, Item, RuntimeMode,
     ScheduleDestination, ScheduleRun, ScheduleRunOutcome, ScheduleSpec, ScheduleTask,
@@ -28,6 +30,8 @@ use sqlx::{Row, SqlitePool};
 
 use crate::issue_links::IssueLinkRecord;
 use crate::pr_links::{PrLinkEnd, PrLinkOutcome, PrLinkRecord, StoredPrWatch};
+
+mod upkeep;
 
 /// The answer a send under a client message id got, kept with the append
 /// that accepted it (ADR-093).
@@ -97,6 +101,23 @@ pub struct WorktreeIdentity {
     pub git_dir: String,
     /// The repository's common git dir (`rev-parse --git-common-dir`).
     pub common_dir: String,
+}
+
+/// What was checked out in the worktree rein made for a thread, the last time
+/// rein looked (ADR-264).
+///
+/// When the folder is removed, this is all that says which branch to check out
+/// there again: clearing a worktree also forgets its row in Settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCheckout {
+    /// The repository's common git dir.
+    pub common_dir: String,
+    /// The branch checked out there; `None` with a detached `HEAD`.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// The commit checked out there; `None` until a turn has ended.
+    #[serde(default)]
+    pub head: Option<String>,
 }
 
 /// The provider's own id for one delivered prompt.
@@ -261,6 +282,11 @@ pub struct ThreadMeta {
     pub pending_rewind: Option<rein_protocol::PendingRewind>,
     /// The git registration this thread's linked worktree had at creation.
     pub worktree_identity: Option<WorktreeIdentity>,
+    /// What to check out at `workspace_path` again when the worktree rein made
+    /// there is gone (ADR-264). A fork carries its source's, as it shares the
+    /// folder. `None` for a folder rein did not make, and for a row older than
+    /// the field until its next turn ends or its worktree is cleared.
+    pub checkout: Option<ThreadCheckout>,
     /// The provider ids of each delivered prompt, keyed by the thread's turn.
     pub provider_turns: std::collections::BTreeMap<String, ProviderTurnRecord>,
 
@@ -337,7 +363,8 @@ pub struct ThreadMeta {
 /// What restarts of rein left on a thread (ADR-117).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestartRecord {
-    /// Stop keeps the queue paused across daemon restarts (ADR-182).
+    /// Stop keeps the queue paused across daemon restarts (ADR-182), and so
+    /// does a second turn in a row that failed without working (ADR-251).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_held: bool,
     /// When the person last pressed Stop on the thread, until they next send
@@ -450,6 +477,7 @@ impl ThreadMeta {
             parked: None,
             pending_rewind: None,
             worktree_identity: None,
+            checkout: None,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -965,6 +993,8 @@ pub struct JournaledMessage {
     pub seq: u64,
     /// Owning thread.
     pub thread_id: ThreadId,
+    /// The turn it belongs to: a rewind removes whole turns.
+    pub turn_id: TurnId,
     /// Who wrote it.
     pub role: rein_protocol::MessageRole,
     /// The message text.
@@ -1135,6 +1165,15 @@ pub struct DeltaCompaction {
     /// Streamed delta rows removed.
     pub removed: u64,
     /// The batch stopped at its limit or its row budget: more may be left.
+    pub more: bool,
+}
+
+/// What one [`Journal::compact_tool_calls`] batch did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToolCallCompaction {
+    /// Superseded rows removed.
+    pub removed: u64,
+    /// The batch ended before the horizon: call again.
     pub more: bool,
 }
 
@@ -1743,6 +1782,75 @@ pub trait Journal: Send + Sync {
     /// The domain log for one thread, used to rebuild lifecycle state.
     async fn read_domain(&self, thread_id: &ThreadId) -> Result<Vec<ThreadEvent>, JournalError>;
 
+    /// The lifecycle state of a thread created at `created_at`, as its whole
+    /// domain log folds to (ADR-263).
+    ///
+    /// The SQL journal starts from the thread's stored state when that fits
+    /// the log and reads only the events after it. A stored state that is
+    /// missing, damaged, stale or folded by other rules is not used: the
+    /// whole log is replayed instead, which is always kept.
+    async fn read_lifecycle(
+        &self,
+        thread_id: &ThreadId,
+        created_at: DateTime<Utc>,
+    ) -> Result<ThreadState, JournalError> {
+        Ok(apply_all(
+            ThreadState::new(created_at),
+            &self.read_domain(thread_id).await?,
+        ))
+    }
+
+    /// Threads whose stored lifecycle state is missing or far behind their
+    /// log (ADR-263), each for [`Self::store_lifecycle_state`].
+    async fn lifecycle_states_due(&self) -> Result<Vec<ThreadId>, JournalError> {
+        Ok(Vec::new())
+    }
+
+    /// Folds a thread's log and stores the state it ends in, for the next
+    /// start. The log itself keeps every event.
+    async fn store_lifecycle_state(&self, _thread_id: &ThreadId) -> Result<(), JournalError> {
+        Ok(())
+    }
+
+    /// The thread's events of the given `type` tags, oldest first. A journal
+    /// without SQL returns every event, so a caller still matches on them.
+    async fn read_wire_of_types(
+        &self,
+        thread_id: &ThreadId,
+        _types: &[&str],
+    ) -> Result<Vec<WireEvent>, JournalError> {
+        self.read_wire_since(thread_id, 0).await
+    }
+
+    /// The newest turn the thread's journal saw start, and the sequence of
+    /// that `turn_started` row.
+    async fn newest_turn_started(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<(u64, TurnId)>, JournalError> {
+        Ok(self
+            .read_wire_since(thread_id, 0)
+            .await?
+            .into_iter()
+            .rev()
+            .find_map(|wire| match wire.event {
+                Event::TurnStarted { turn_id, .. } => Some((wire.seq, turn_id)),
+                _ => None,
+            }))
+    }
+
+    /// The turns this thread's rewinds removed from the conversation.
+    async fn removed_turns(&self, thread_id: &ThreadId) -> Result<HashSet<TurnId>, JournalError> {
+        let events = self.read_wire_since(thread_id, 0).await?;
+        Ok(upkeep::rewound_turns(events.iter().map(|wire| &wire.event)))
+    }
+
+    /// Builds the index [`Self::removed_turns`] looks a thread's rewinds up
+    /// in, once per database and in the background.
+    async fn ensure_rewind_index(&self) -> Result<(), JournalError> {
+        Ok(())
+    }
+
     /// Whether the one-time migration `name` already ran on this journal.
     ///
     /// A journal with no migration table (a test double) has nothing to
@@ -1919,10 +2027,12 @@ pub trait Journal: Send + Sync {
             .filter_map(|entry| match entry.event {
                 Event::ItemCompleted {
                     item: Item::Message { role, text, .. },
+                    turn_id,
                     ..
                 } => Some(JournaledMessage {
                     seq: entry.seq,
                     thread_id: entry.thread_id,
+                    turn_id,
                     role,
                     text,
                 }),
@@ -1980,6 +2090,40 @@ pub trait Journal: Send + Sync {
         _limit: usize,
     ) -> Result<DeltaCompaction, JournalError> {
         Ok(DeltaCompaction::default())
+    }
+
+    /// Removes the rows a finished tool call replaced (ADR-263), over the
+    /// next stretch of the journal at or below `through` that no earlier
+    /// batch walked; `more` says whether to call again.
+    ///
+    /// Every update of a call is journaled whole, so a call that ran leaves
+    /// several copies of its input. For each finished row, the call's rows of
+    /// the same turn that still say running go, except its first, which keeps
+    /// the card's place and time in the turn. Every reader takes the newest
+    /// row of a call, or its finished one. A row that holds something the
+    /// finished one lacks (an edit's diffstat, an MCP App, the input) stays,
+    /// and so does everything of a call that never finished.
+    async fn compact_tool_calls(&self, _through: u64) -> Result<ToolCallCompaction, JournalError> {
+        Ok(ToolCallCompaction::default())
+    }
+
+    /// The journal's file and how much of it holds nothing (ADR-263); `None`
+    /// for a journal without a file.
+    async fn space(&self) -> Result<Option<(std::path::PathBuf, StoreSpace)>, JournalError> {
+        Ok(None)
+    }
+
+    /// Rebuilds the journal's file without its free space (ADR-263). Every
+    /// write waits until it is done, so only a person's request does this;
+    /// the caller has checked the disk and that nothing runs.
+    async fn reclaim_space(&self) -> Result<(), JournalError> {
+        Ok(())
+    }
+
+    /// Gives a bounded amount of free space back to the disk, when the file
+    /// can do that a little at a time; answers whether more is left.
+    async fn release_free_space(&self) -> Result<bool, JournalError> {
+        Ok(false)
     }
 
     /// Where a tail-first read of `thread_id` starts (ADR-229): the sequence
@@ -2049,12 +2193,14 @@ pub trait Journal: Send + Sync {
     }
 
     /// The guest messages of `thread_id` below `below` still waiting for the
-    /// owner (ADR-229). A tail-first read sends them with its newest turns,
-    /// since the card above the composer must not wait for older pages.
+    /// owner (ADR-229), `waiting` naming every one the thread's state holds.
+    /// A tail-first read sends them with its newest turns, since the card
+    /// above the composer must not wait for older pages.
     async fn unresolved_guest_requests(
         &self,
         _thread_id: &ThreadId,
         _below: u64,
+        _waiting: &[String],
     ) -> Result<Vec<WireEvent>, JournalError> {
         Ok(Vec::new())
     }
@@ -2271,6 +2417,9 @@ pub struct SqliteJournal {
     summary_index: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether this journal has made sure the streamed-delta index exists.
     delta_index: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The same for the tool-call and the rewind index (ADR-263).
+    tool_call_index: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rewind_index: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A pause the next append takes after its commit (tests).
     #[cfg(test)]
     after_commit: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<CommitPause>>>>,
@@ -2282,6 +2431,9 @@ pub struct SqliteJournal {
     /// that prove a path no longer needs one.
     #[cfg(test)]
     whole_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Lifecycle rows read to fold a thread's state, for the same purpose.
+    #[cfg(test)]
+    lifecycle_rows_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The id the journal at `path` was created with (ADR-094), read without
@@ -2349,12 +2501,16 @@ impl SqliteJournal {
             counts: Default::default(),
             summary_index: Default::default(),
             delta_index: Default::default(),
+            tool_call_index: Default::default(),
+            rewind_index: Default::default(),
             #[cfg(test)]
             after_commit: Default::default(),
             #[cfg(test)]
             instance: page_hook::next_instance(),
             #[cfg(test)]
             whole_reads: Default::default(),
+            #[cfg(test)]
+            lifecycle_rows_read: Default::default(),
         };
         journal.ensure_schema().await?;
         Ok(journal)
@@ -2405,7 +2561,8 @@ impl SqliteJournal {
                 group_json     TEXT,
                 goal_json      TEXT,
                 goal_controls_json TEXT,
-                instructions_json TEXT
+                instructions_json TEXT,
+                checkout_json  TEXT
             )",
         )
         .execute(&self.pool)
@@ -2451,6 +2608,7 @@ impl SqliteJournal {
                 ("goal_json", "TEXT"),
                 ("goal_controls_json", "TEXT"),
                 ("instructions_json", "TEXT"),
+                ("checkout_json", "TEXT"),
             ],
         )
         .await?;
@@ -2483,6 +2641,30 @@ impl SqliteJournal {
         .bind(format!("jrn_{}", uuid::Uuid::now_v7().simple()))
         .execute(&self.pool)
         .await?;
+
+        // Each thread's lifecycle log folded up to `through_seq` (ADR-263), so
+        // a start does not replay every tool call ever made. Only a shortcut:
+        // `mark` ties it to the fold's rules and to the event it ends at, and
+        // one that does not fit is replaced by a full replay. An older daemon
+        // ignores the table and appends events after it.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS daemon_lifecycle_states (
+                thread_id   TEXT PRIMARY KEY,
+                through_seq INTEGER NOT NULL,
+                state_json  TEXT NOT NULL,
+                mark        TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // The lifecycle log's first migration declared this index beside a
+        // UNIQUE constraint on the same columns, which is an index already, so
+        // every append wrote two (ADR-263). Dropped here and not by a new
+        // migration, which an older daemon would refuse to open (ADR-220).
+        sqlx::query("DROP INDEX IF EXISTS idx_thread_events_thread_seq")
+            .execute(&self.pool)
+            .await?;
 
         // The provider's own id for an rein turn, when its adapter reported
         // one. A native fork names it as the turn to copy through, so it has to
@@ -2749,7 +2931,9 @@ impl SqliteJournal {
                 once_slot      TEXT,
                 next_run_at    TEXT,
                 created_at     TEXT NOT NULL,
-                updated_at     TEXT NOT NULL
+                updated_at     TEXT NOT NULL,
+                reasoning_effort TEXT,
+                fast           INTEGER
             )",
         )
         .execute(&self.pool)
@@ -2759,11 +2943,15 @@ impl SqliteJournal {
         // column added; the default keeps every stored task re-runnable.
         // The spent marker now carries the slot's identity; a database from
         // before that column derives it from the stored schedule on read.
+        // A task from before the effort and fast tier names neither (ADR-250);
+        // an older daemon ignores both columns.
         self.ensure_columns(
             "daemon_schedules",
             &[
                 ("once_consumed", "INTEGER NOT NULL DEFAULT 0"),
                 ("once_slot", "TEXT"),
+                ("reasoning_effort", "TEXT"),
+                ("fast", "INTEGER"),
             ],
         )
         .await?;
@@ -3194,6 +3382,7 @@ struct ThreadRowValues {
     goal_json: Option<String>,
     goal_controls_json: Option<String>,
     instructions_json: Option<String>,
+    checkout_json: Option<String>,
 }
 
 impl ThreadRowValues {
@@ -3261,6 +3450,11 @@ impl ThreadRowValues {
             instructions_json: (!meta.instructions.is_empty())
                 .then(|| serde_json::to_string(&meta.instructions))
                 .transpose()?,
+            checkout_json: meta
+                .checkout
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
         })
     }
 
@@ -3272,8 +3466,8 @@ impl ThreadRowValues {
         let provider_turns_json: Option<String> = None;
         sqlx::query(
         "INSERT INTO daemon_threads
-            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
             host = excluded.host,
             harness = excluded.harness,
@@ -3315,7 +3509,8 @@ impl ThreadRowValues {
             group_json = excluded.group_json,
             goal_json = excluded.goal_json,
             goal_controls_json = excluded.goal_controls_json,
-            instructions_json = excluded.instructions_json",
+            instructions_json = excluded.instructions_json,
+            checkout_json = excluded.checkout_json",
         )
         .bind(&self.thread_id)
         .bind(&self.host)
@@ -3360,6 +3555,7 @@ impl ThreadRowValues {
         .bind(&self.goal_json)
         .bind(&self.goal_controls_json)
         .bind(&self.instructions_json)
+        .bind(&self.checkout_json)
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -3900,35 +4096,9 @@ impl Journal for SqliteJournal {
         &self,
         thread_id: &ThreadId,
         below: u64,
+        waiting: &[String],
     ) -> Result<Vec<WireEvent>, JournalError> {
-        let rows = sqlx::query(
-            "SELECT asked.seq, asked.event_json
-               FROM daemon_wire_events AS asked
-              WHERE asked.thread_id = ?1
-                AND asked.seq < ?2
-                AND json_extract(asked.event_json, '$.type') = 'guest_requested'
-                AND NOT EXISTS (
-                  SELECT 1 FROM daemon_wire_events AS resolved
-                   WHERE json_extract(resolved.event_json, '$.request_id')
-                         = json_extract(asked.event_json, '$.request.request_id')
-                     AND json_extract(resolved.event_json, '$.type') = 'guest_request_resolved')
-              ORDER BY asked.seq",
-        )
-        .bind(thread_id.as_str())
-        .bind(i64::try_from(below).unwrap_or(i64::MAX))
-        .fetch_all(&self.reader)
-        .await?;
-        let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            let seq: i64 = row.try_get("seq")?;
-            let event_json: String = row.try_get("event_json")?;
-            events.push(WireEvent {
-                seq: u64::try_from(seq).unwrap_or(0),
-                thread_id: thread_id.clone(),
-                event: serde_json::from_str(&event_json)?,
-            });
-        }
-        Ok(events)
+        self.waiting_guest_rows(thread_id, below, waiting).await
     }
 
     async fn first_open_wait(
@@ -3937,27 +4107,23 @@ impl Journal for SqliteJournal {
         approvals: &[String],
         secrets: &[String],
     ) -> Result<Option<u64>, JournalError> {
-        if approvals.is_empty() && secrets.is_empty() {
-            return Ok(None);
-        }
-        let approvals = serde_json::to_string(approvals)?;
-        let secrets = serde_json::to_string(secrets)?;
-        let seq: Option<i64> = sqlx::query_scalar(
-            "SELECT MIN(seq) FROM daemon_wire_events
-              WHERE thread_id = ?1
-                AND ((json_extract(event_json, '$.type') = 'approval_requested'
-                      AND json_extract(event_json, '$.approval_id')
-                          IN (SELECT value FROM json_each(?2)))
-                  OR (json_extract(event_json, '$.type') = 'secret_requested'
-                      AND json_extract(event_json, '$.request.request_id')
-                          IN (SELECT value FROM json_each(?3))))",
-        )
-        .bind(thread_id.as_str())
-        .bind(approvals)
-        .bind(secrets)
-        .fetch_one(&self.reader)
-        .await?;
-        Ok(seq.and_then(|seq| u64::try_from(seq).ok()))
+        self.lowest_open_card(thread_id, approvals, secrets).await
+    }
+
+    async fn compact_tool_calls(&self, through: u64) -> Result<ToolCallCompaction, JournalError> {
+        self.drop_superseded_tool_calls(through).await
+    }
+
+    async fn space(&self) -> Result<Option<(std::path::PathBuf, StoreSpace)>, JournalError> {
+        self.file_space().await
+    }
+
+    async fn reclaim_space(&self) -> Result<(), JournalError> {
+        self.rebuild_file().await
+    }
+
+    async fn release_free_space(&self) -> Result<bool, JournalError> {
+        self.release_pages().await
     }
 
     async fn compact_deltas(
@@ -4056,7 +4222,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -4209,6 +4375,9 @@ impl Journal for SqliteJournal {
                     .flatten()
                     .and_then(|json| serde_json::from_str(&json).ok())
                     .unwrap_or_default(),
+                checkout: row
+                    .try_get::<Option<String>, _>("checkout_json")?
+                    .and_then(|json| serde_json::from_str(&json).ok()),
             });
         }
         // The table's rows are the current ones; an older daemon's map in the
@@ -4699,9 +4868,11 @@ impl Journal for SqliteJournal {
     }
 
     async fn journal_id(&self) -> Result<Option<String>, JournalError> {
+        // Written once, at open. Every hello reads it, and must not wait
+        // while the writer rebuilds the file (ADR-263).
         let id: Option<String> =
             sqlx::query_scalar("SELECT value FROM daemon_journal_meta WHERE key = 'journal_id'")
-                .fetch_optional(&self.pool)
+                .fetch_optional(&self.reader)
                 .await?;
         Ok(id)
     }
@@ -4809,10 +4980,52 @@ impl Journal for SqliteJournal {
             .collect())
     }
 
+    async fn read_lifecycle(
+        &self,
+        thread_id: &ThreadId,
+        created_at: DateTime<Utc>,
+    ) -> Result<ThreadState, JournalError> {
+        self.lifecycle_state(thread_id, created_at).await
+    }
+
+    async fn lifecycle_states_due(&self) -> Result<Vec<ThreadId>, JournalError> {
+        self.due_lifecycle_states().await
+    }
+
+    async fn store_lifecycle_state(&self, thread_id: &ThreadId) -> Result<(), JournalError> {
+        self.save_lifecycle_state(thread_id).await
+    }
+
+    async fn read_wire_of_types(
+        &self,
+        thread_id: &ThreadId,
+        types: &[&str],
+    ) -> Result<Vec<WireEvent>, JournalError> {
+        self.wire_rows_of_types(thread_id, types).await
+    }
+
+    async fn newest_turn_started(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<(u64, TurnId)>, JournalError> {
+        self.last_turn_started(thread_id).await
+    }
+
+    async fn removed_turns(&self, thread_id: &ThreadId) -> Result<HashSet<TurnId>, JournalError> {
+        self.turns_rewound_away(thread_id).await
+    }
+
+    async fn ensure_rewind_index(&self) -> Result<(), JournalError> {
+        self.build_rewind_index().await
+    }
+
     async fn read_journaled_turns(
         &self,
         thread_id: &ThreadId,
     ) -> Result<Vec<JournaledTurn>, JournalError> {
+        #[cfg(test)]
+        self.whole_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let rows = sqlx::query(
             "SELECT seq, event_json, recorded_at FROM daemon_wire_events
              WHERE thread_id = ? ORDER BY seq ASC",
@@ -5180,17 +5393,13 @@ impl Journal for SqliteJournal {
         // forever. The domain log still holds the evidence: a turn that had
         // already started when a host loss was recorded, and which never
         // reported its own end, ended with that loss. It is settled as
-        // interrupted here, exactly as a restart records it now.
-        let host_lost: Vec<DateTime<Utc>> = self
-            .read_domain(thread_id)
-            .await?
-            .into_iter()
-            .filter_map(|event| match event {
-                ThreadEvent::HostLost { at } => Some(at),
-                _ => None,
-            })
-            .collect();
-        if !host_lost.is_empty() {
+        // interrupted here, exactly as a restart records it now. The domain
+        // log is asked only when such a turn is there.
+        if turns
+            .iter()
+            .any(|turn| turn.status.is_none() && turn.started_at.is_some())
+        {
+            let host_lost = self.host_losses(thread_id).await?;
             for turn in &mut turns {
                 if turn.status.is_some() {
                     continue;
@@ -5449,6 +5658,7 @@ impl Journal for SqliteJournal {
         // which is what lets SQLite walk `idx_daemon_wire_events_messages`.
         let rows = sqlx::query(
             "SELECT seq, thread_id,
+                    json_extract(event_json, '$.turn_id') AS turn_id,
                     json_extract(event_json, '$.item.role') AS role,
                     json_extract(event_json, '$.item.text') AS text
              FROM daemon_wire_events
@@ -5466,6 +5676,7 @@ impl Journal for SqliteJournal {
         for row in rows {
             let seq: i64 = row.try_get("seq")?;
             let thread_id: String = row.try_get("thread_id")?;
+            let turn_id: Option<String> = row.try_get("turn_id")?;
             let role: Option<String> = row.try_get("role")?;
             let text: Option<String> = row.try_get("text")?;
             let role = match role.as_deref() {
@@ -5477,6 +5688,7 @@ impl Journal for SqliteJournal {
             messages.push(JournaledMessage {
                 seq: seq as u64,
                 thread_id: ThreadId::new(thread_id),
+                turn_id: TurnId::new(turn_id.unwrap_or_default()),
                 role,
                 text: text.unwrap_or_default(),
             });
@@ -5598,7 +5810,8 @@ impl Journal for SqliteJournal {
         let rows = sqlx::query(
             "SELECT task_id, name, host, workspace_path, harness, agent_id, model,
                     runtime_mode, prompt, schedule_json, timezone, destination, enabled,
-                    thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at
+                    thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at,
+                    reasoning_effort, fast
              FROM daemon_schedules ORDER BY created_at ASC, rowid ASC",
         )
         .fetch_all(&self.pool)
@@ -5619,7 +5832,8 @@ impl Journal for SqliteJournal {
         let row = sqlx::query(
             "SELECT task_id, name, host, workspace_path, harness, agent_id, model,
                     runtime_mode, prompt, schedule_json, timezone, destination, enabled,
-                    thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at
+                    thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at,
+                    reasoning_effort, fast
              FROM daemon_schedules WHERE task_id = ?",
         )
         .bind(task_id.as_str())
@@ -6358,8 +6572,9 @@ async fn upsert_schedule_row(
         "INSERT INTO daemon_schedules
             (task_id, name, host, workspace_path, harness, agent_id, model,
              runtime_mode, prompt, schedule_json, timezone, destination, enabled,
-             thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at,
+             reasoning_effort, fast)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(task_id) DO UPDATE SET
             name = excluded.name,
             host = excluded.host,
@@ -6378,7 +6593,9 @@ async fn upsert_schedule_row(
             once_consumed = excluded.once_consumed,
             once_slot = excluded.once_slot,
             next_run_at = excluded.next_run_at,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            reasoning_effort = excluded.reasoning_effort,
+            fast = excluded.fast",
     )
     .bind(task.task_id.as_str())
     .bind(&task.name)
@@ -6400,6 +6617,8 @@ async fn upsert_schedule_row(
     .bind(task.next_run_at.map(|at| at.to_rfc3339()))
     .bind(task.created_at.to_rfc3339())
     .bind(task.updated_at.to_rfc3339())
+    .bind(task.reasoning_effort.as_deref())
+    .bind(task.fast.map(i64::from))
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -6460,6 +6679,8 @@ fn schedule_task_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleTask, 
         harness: decode_enum(&harness, "daemon_schedules.harness")?,
         agent_id: row.try_get("agent_id")?,
         model: row.try_get("model")?,
+        reasoning_effort: row.try_get("reasoning_effort")?,
+        fast: row.try_get::<Option<i64>, _>("fast")?.map(|fast| fast != 0),
         runtime_mode: decode_enum(&runtime_mode, "daemon_schedules.runtime_mode")?,
         prompt: row.try_get("prompt")?,
         schedule,
@@ -6714,6 +6935,7 @@ pub fn thread_meta_json(meta: &ThreadMeta) -> serde_json::Value {
         "parked": meta.parked,
         "pending_rewind": meta.pending_rewind,
         "worktree_identity": meta.worktree_identity,
+        "checkout": meta.checkout,
         "provider_turns": meta.provider_turns,
     })
 }
@@ -6807,6 +7029,7 @@ mod tests {
             parked: None,
             pending_rewind: None,
             worktree_identity: None,
+            checkout: None,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -7661,8 +7884,11 @@ mod tests {
             .await
             .unwrap();
         let head = journal.head().await.unwrap();
+        // One the state still counts although its answer is journaled, and one
+        // the journal never saw, are not carried.
+        let ids = ["g_waiting", "g_sent", "g_unknown"].map(String::from);
         let waiting = journal
-            .unresolved_guest_requests(&thread, head + 1)
+            .unresolved_guest_requests(&thread, head + 1, &ids)
             .await
             .unwrap();
         assert_eq!(waiting.len(), 1);
@@ -7671,7 +7897,7 @@ mod tests {
         );
         assert!(
             journal
-                .unresolved_guest_requests(&thread, waiting[0].seq)
+                .unresolved_guest_requests(&thread, waiting[0].seq, &ids)
                 .await
                 .unwrap()
                 .is_empty()
@@ -8571,6 +8797,20 @@ mod tests {
         journal.upsert_thread(&one).await.unwrap();
         let rows = journal.list_threads().await.unwrap();
         assert_eq!(rows, vec![one]);
+    }
+
+    /// What brings a removed worktree back survives a restart (ADR-264).
+    #[tokio::test]
+    async fn a_thread_s_checkout_round_trips() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let mut one = meta("th_worktree");
+        one.checkout = Some(ThreadCheckout {
+            common_dir: "/code/api/.git".into(),
+            branch: Some("feat/x".into()),
+            head: Some("abc".into()),
+        });
+        journal.upsert_thread(&one).await.unwrap();
+        assert_eq!(journal.list_threads().await.unwrap(), vec![one]);
     }
 
     /// A fork's lineage is part of its row, so a restart shows where it came

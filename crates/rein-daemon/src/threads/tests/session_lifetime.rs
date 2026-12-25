@@ -1,9 +1,144 @@
 //! A session's lifetime respects the work it still runs (ADR-228): a settings
 //! change does not end background agents, a usage limit that lands after Stop
-//! does not resume the thread, and scheduled jobs keep an idle session.
+//! does not resume the thread, and scheduled jobs keep an idle session. A
+//! sleep or a network change ends an idle one early (ADR-251).
+
+use std::net::Ipv4Addr;
 
 use super::*;
+use crate::host_network::HostNetwork;
 use rein_harness::{NativeBackgroundTask, NativeCron};
+
+const WIFI: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 2);
+const CABLE: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 3);
+const VPN: Ipv4Addr = Ipv4Addr::new(10, 9, 0, 2);
+
+/// A network the test moves by hand: the address in use and the cards up.
+struct TestNetwork(std::sync::Mutex<(Ipv4Addr, Vec<Ipv4Addr>)>);
+
+impl TestNetwork {
+    /// Installs a network on Wi-Fi and lets the reaper see it once.
+    async fn on_wifi(manager: &ThreadManager) -> Arc<Self> {
+        let network = Arc::new(Self(std::sync::Mutex::new((WIFI, vec![WIFI]))));
+        manager.set_host_network(Arc::clone(&network) as Arc<dyn HostNetwork>);
+        manager.inner.tick().await;
+        network
+    }
+
+    fn move_to(&self, address: Ipv4Addr, cards: &[Ipv4Addr]) {
+        *self.0.lock().unwrap() = (address, cards.to_vec());
+    }
+}
+
+impl HostNetwork for TestNetwork {
+    fn internet_address(&self) -> Option<Ipv4Addr> {
+        Some(self.0.lock().unwrap().0)
+    }
+
+    fn card_addresses(&self) -> Option<HashSet<Ipv4Addr>> {
+        Some(self.0.lock().unwrap().1.iter().copied().collect())
+    }
+}
+
+#[tokio::test]
+async fn a_tunnel_coming_up_ends_an_idle_session_and_the_next_message_resumes_it() {
+    let (harness, shutdowns) = FakeHarness::new()
+        .with_resumable_sessions()
+        .with_shutdown_count();
+    let (harness, starts) = harness.with_session_starts();
+    let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+    let resume_id = {
+        let handle = manager.inner.handle(&thread_id).await.expect("handle");
+        handle.lock().await.meta.resume_id.clone()
+    };
+    assert!(resume_id.is_some(), "the fake session is resumable");
+    let network = TestNetwork::on_wifi(&manager).await;
+
+    // Another card takes over while Wi-Fi stays up: its connections live on.
+    clock.advance(chrono::Duration::minutes(1));
+    network.move_to(CABLE, &[WIFI, CABLE]);
+    manager.inner.tick().await;
+    assert!(session_is_live(&manager, &thread_id).await);
+
+    clock.advance(chrono::Duration::minutes(1));
+    network.move_to(VPN, &[WIFI, CABLE]);
+    manager.inner.tick().await;
+    assert!(!session_is_live(&manager, &thread_id).await);
+    shut_down(shutdowns.wait_for(1)).await;
+
+    manager
+        .send_message(&thread_id, "again".into(), Vec::new())
+        .await
+        .expect("send");
+    wait_for_idle(&manager, &thread_id).await;
+    let starts = starts.get();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(
+        starts[1].resume_id, resume_id,
+        "the same conversation goes on"
+    );
+}
+
+#[tokio::test]
+async fn a_network_change_leaves_a_session_with_background_work_alone() {
+    let (harness, injector) = FakeHarness::new()
+        .with_resumable_sessions()
+        .with_event_injector();
+    let (harness, shutdowns) = harness.with_shutdown_count();
+    let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+    injector.emit(background(vec![agent_task("a1")], Vec::new()));
+    wait_for_waits(&manager, &thread_id, |waits, generation| {
+        waits.runs_waited_work(generation)
+    })
+    .await;
+    let network = TestNetwork::on_wifi(&manager).await;
+    clock.advance(chrono::Duration::minutes(1));
+    network.move_to(VPN, &[WIFI]);
+    manager.inner.tick().await;
+    clock.advance(chrono::Duration::minutes(1));
+    manager.inner.tick().await;
+    assert!(session_is_live(&manager, &thread_id).await);
+    assert_eq!(shutdowns.get(), 0);
+}
+
+#[tokio::test]
+async fn a_network_change_leaves_a_session_with_a_dev_server_alone() {
+    let (harness, shutdowns) = FakeHarness::new()
+        .with_resumable_sessions()
+        .with_shutdown_count();
+    let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+    let servers = with_agent_servers(&manager, &thread_id).await;
+    servers.answer(Some(&[&thread_id]));
+    let network = TestNetwork::on_wifi(&manager).await;
+    clock.advance(chrono::Duration::minutes(1));
+    network.move_to(VPN, &[WIFI]);
+    reap(&manager).await;
+    assert_eq!(servers.asked.load(Ordering::SeqCst), 1);
+    // It is back on the ordinary timeout, not asked about on every look.
+    clock.advance(chrono::Duration::minutes(1));
+    reap(&manager).await;
+    assert_eq!(servers.asked.load(Ordering::SeqCst), 1);
+    assert!(session_is_live(&manager, &thread_id).await);
+    assert_eq!(shutdowns.get(), 0);
+}
+
+#[tokio::test]
+async fn a_sleep_ends_an_idle_session() {
+    let (harness, shutdowns) = FakeHarness::new()
+        .with_resumable_sessions()
+        .with_shutdown_count();
+    let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+    manager.inner.tick().await;
+    // Only the wall clock runs while the computer sleeps. The turn ended just
+    // before, so its agent first gets a moment to start one of its own.
+    clock.shift_wall(chrono::Duration::minutes(10));
+    manager.inner.tick().await;
+    assert!(session_is_live(&manager, &thread_id).await);
+    clock.advance(chrono::Duration::seconds(11));
+    manager.inner.tick().await;
+    assert!(!session_is_live(&manager, &thread_id).await);
+    shut_down(shutdowns.wait_for(1)).await;
+}
 
 /// Waits, bounded, for the session shutdowns `wait` waits for.
 async fn shut_down(wait: impl std::future::Future<Output = ()>) {
@@ -47,6 +182,48 @@ async fn wait_for_waits(
         .await,
         "the session's background work never arrived"
     );
+}
+
+/// What keeps the computer awake (ADR-262).
+#[tokio::test]
+async fn agents_work_while_a_turn_or_a_background_agent_runs_and_nobody_is_asked() {
+    let (harness, injector) = FakeHarness::new()
+        .with_resumable_sessions()
+        .with_event_injector();
+    let (harness, gate) = harness.with_send_gate();
+    let (manager, _clock, thread_id, _workspace) = idle_session_manager(harness).await;
+    assert!(!manager.agents_working().await, "the turn ended");
+
+    injector.emit(background(vec![agent_task("a1")], Vec::new()));
+    wait_for_waits(&manager, &thread_id, |waits, generation| {
+        waits.works_in_background(generation)
+    })
+    .await;
+    assert!(manager.agents_working().await, "a background agent runs");
+    injector.emit(background(Vec::new(), Vec::new()));
+    wait_for_waits(&manager, &thread_id, |waits, generation| {
+        !waits.works_in_background(generation)
+    })
+    .await;
+    assert!(!manager.agents_working().await);
+
+    // The gate holds this turn open.
+    manager
+        .send_message(&thread_id, "next".into(), Vec::new())
+        .await
+        .expect("send");
+    assert!(manager.agents_working().await, "a turn runs");
+    let handle = manager.inner.handle(&thread_id).await.expect("handle");
+    handle.lock().await.state.pending_approval = true;
+    assert!(!manager.agents_working().await, "it waits for an approval");
+    handle.lock().await.state.pending_approval = false;
+    handle.lock().await.state.pending_question = true;
+    assert!(!manager.agents_working().await, "it waits for an answer");
+    handle.lock().await.state.pending_question = false;
+    assert!(manager.agents_working().await);
+    gate.release();
+    wait_for_idle(&manager, &thread_id).await;
+    assert!(!manager.agents_working().await);
 }
 
 #[tokio::test]

@@ -85,6 +85,8 @@ export function SearchPanel({ search, onQuery, onOption, onRun, onOpen }: Search
             placeholder={t("search.find")}
             aria-label={t("search.find")}
             spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
             className="q-mono"
             style={{
               flex: 1,
@@ -132,6 +134,8 @@ export function SearchPanel({ search, onQuery, onOption, onRun, onOpen }: Search
             placeholder="*.ts"
             aria-label={t("search.glob")}
             spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
             className="q-mono"
             style={{
               height: 24,

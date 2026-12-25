@@ -202,8 +202,6 @@
     "now": "now",
     "reconnect": "Reconnect to approve or deny. Nothing runs until you do.",
     "mayNotHaveSent": "Your answer may not have been sent. This card clears if it arrived; answer again if it stays.",
-    "alwaysAllow": "Always allow",
-    "notAvailable": "Not available yet",
     "deny": "Deny",
     "approve": "Approve",
     "approving": "Approving…",
@@ -221,8 +219,7 @@
       "runCommandOn": "Run a command on {{host}}",
       "reviewRequestOn": "Review a request on {{host}}",
       "folder": "Folder",
-      "asked": "Asked",
-      "alwaysAllow": "Always allow in this thread"
+      "asked": "Asked"
     },
     "plainForm": "The full form didn’t load. You can still answer here."
   },
@@ -236,7 +233,10 @@
     "dismiss": "Dismiss",
     "send": "Send"
   },
+  "table": "Table",
   "attachments": {
+    "share": "Share {{name}}",
+    "shareFailed": "Couldn’t share {{name}}.",
     "download": "Download {{name}}",
     "downloadFailed": "Couldn’t download {{name}}.",
     "notSent": "The daemon did not send the file.",
@@ -570,7 +570,11 @@
     "closedAway": "This terminal closed while you were away.",
     "inputNotSent": "Terminal input wasn’t sent",
     "inputPartlySent": "Only part of the paste reached the terminal",
-    "inputNotSentHint": "The connection was busy or down. Try again once the terminal is live."
+    "inputNotSentHint": "The connection was busy or down. Try again once the terminal is live.",
+    "addToChat": "Add to chat",
+    "quoted": "From the terminal ({{name}}):",
+    "pasteFailed": "Can’t read the clipboard",
+    "pasteFailedHint": "Allow rein to use it, or paste from your keyboard’s own clipboard."
   },
   "wait": {
     "pullRequest": "#{{number}}",
@@ -622,6 +626,18 @@
     "noResume": "This agent can’t resume its conversation, so Continue sends it the thread so far.",
     "continue": "Continue",
     "continuing": "Continuing…"
+  },
+  "missingWorktree": {
+    "title": "This thread’s worktree was removed.",
+    "ready": "Your next message checks {{branch}} out again in the same folder.",
+    "branchGone": "Its branch {{branch}} was deleted too. The last commit, {{commit}}, is still in the repository.",
+    "branchLost": "Its branch {{branch}} was deleted too, and rein knows no commit to make it from.",
+    "branchInUse": "Its branch {{branch}} is checked out at {{path}}. Switch that checkout to another branch to go on here.",
+    "blocked": "It can’t be checked out again: {{reason}}.",
+    "restore": "Restore now",
+    "recreate": "Recreate branch",
+    "restoring": "Restoring…",
+    "move": "Move to project…"
   },
   "message": {
     "copy": "Copy message",

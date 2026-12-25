@@ -48,9 +48,9 @@ use rein_protocol::{
 use serde_json::{Value, json};
 
 use crate::common::{
-    azure_check_status, azure_policy_status, azure_thread_resolved, duration_ms, end_times,
-    finish_checks, lenient_datetime, optional_text, parse_datetime, parse_optional_datetime,
-    split_message, text, validate_repo,
+    aggregate_review, azure_check_status, azure_policy_status, azure_thread_resolved, duration_ms,
+    end_times, finish_checks, lenient_datetime, optional_text, parse_datetime,
+    parse_optional_datetime, split_message, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, basic_auth_header};
@@ -558,7 +558,6 @@ impl Forge for AzureDevOpsClient {
             .map(|(commits, _)| commits.len() as u32)
             .unwrap_or(0);
         pr.reviewers = map_reviewers(&value);
-        pr.summary.review = aggregate_review(&pr.reviewers);
         Ok(pr)
     }
 
@@ -1110,7 +1109,7 @@ pub(crate) fn map_pr_summary(repo: &ForgeRepoRef, value: &Value) -> Option<Forge
         closed_at,
         web_url: pr_web_url(repo, value, number),
         checks: ForgeChecksState::Unknown,
-        review: ForgeReviewState::Pending,
+        review: aggregate_review(&map_reviewers(value)),
         draft: value["isDraft"].as_bool().unwrap_or(false),
     })
 }
@@ -1186,27 +1185,6 @@ fn map_reviewers(pr: &Value) -> Vec<ForgeReview> {
         });
     }
     reviews
-}
-
-fn aggregate_review(reviews: &[ForgeReview]) -> ForgeReviewState {
-    if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::ChangesRequested)
-    {
-        ForgeReviewState::ChangesRequested
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Approved)
-    {
-        ForgeReviewState::Approved
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Commented)
-    {
-        ForgeReviewState::Commented
-    } else {
-        ForgeReviewState::Pending
-    }
 }
 
 /// A review comment from a thread. `pr_url` is the PR's browser URL when one

@@ -61,7 +61,7 @@ import {
 } from "./bridge";
 import { demoBrowserBridge } from "./demoBridge";
 import { noticeOverPage } from "./noticeCover";
-import { FORM_WATCH_SCRIPT, lockScript } from "./pageRuntime";
+import { ERROR_WATCH_SCRIPT, FORM_WATCH_SCRIPT, lockScript } from "./pageRuntime";
 import {
   captureName,
   cropImage,
@@ -629,7 +629,9 @@ async function load(
   latestLoad.set(tabId, id);
   if (!follows || !requests.has(tabId)) requests.set(tabId, id);
   arriving.set(tabId, { id, load: null });
-  setTabs((state) => patchTab(state, tabId, { url: shown, loading: true, problem: null }));
+  setTabs((state) =>
+    patchTab(state, tabId, { url: shown, loading: true, problem: null, download: null }),
+  );
   const latest = () => latestLoad.get(tabId) === id;
   try {
     // A tab's proxy is chosen once, when the shell first makes its page.
@@ -937,7 +939,11 @@ function onShellEvent(event: TabEvent): void {
       if (current(tab, "loading", event.url)) {
         noteArrival(tab, event.url);
         setTabs((state) =>
-          patchTab(state, tab.id, { loading: true, url: shownFor(tab, event.url) }),
+          patchTab(state, tab.id, {
+            loading: true,
+            url: shownFor(tab, event.url),
+            download: null,
+          }),
         );
       }
       // A new document starts locked; the person who has control keeps it.
@@ -967,7 +973,38 @@ function onShellEvent(event: TabEvent): void {
     case "blocked":
       void onBlocked(tab, event);
       return;
+    case "download":
+      onDownload(tab, event);
+      return;
   }
+}
+
+/**
+ * The page sent a file. A load in flight that turned out to be one never
+ * shows a page: the tab keeps the page it had and stops loading.
+ */
+function onDownload(tab: BrowserTab, event: Extract<TabEvent, { kind: "download" }>): void {
+  const { state: outcome, name, id } = event;
+  const instead = arriving.get(tab.id)?.load != null;
+  if (instead) arriving.delete(tab.id);
+  setTabs((state) =>
+    patchTab(state, tab.id, {
+      download: { state: outcome, name, id },
+      ...(instead ? { loading: false } : {}),
+    }),
+  );
+}
+
+/** Shows a download the tab saved in the Finder or Explorer. */
+export async function showDownload(id: number): Promise<void> {
+  await browserBridge()
+    ?.showDownload(id)
+    .catch(() => undefined);
+}
+
+/** Puts away a tab's download line. */
+export function dismissDownload(tabId: string): void {
+  setTabs((state) => patchTab(state, tabId, { download: null }));
 }
 
 /**
@@ -1079,10 +1116,12 @@ function agentLock(tabId: string): string {
 
 /**
  * What runs at the start of every document in a tab: the note of forms the
- * page sends (every tab), and an agent's tab's lock.
+ * page sends (every tab), and for an agent's tab the note of its page's
+ * errors and the lock.
  */
 function tabScript(tabId: string, owner: TabOwner): string {
-  return owner === "agent" ? `${FORM_WATCH_SCRIPT}\n${agentLock(tabId)}` : FORM_WATCH_SCRIPT;
+  if (owner !== "agent") return FORM_WATCH_SCRIPT;
+  return [FORM_WATCH_SCRIPT, ERROR_WATCH_SCRIPT, agentLock(tabId)].join("\n");
 }
 
 async function applyLock(tabId: string, on: boolean): Promise<void> {

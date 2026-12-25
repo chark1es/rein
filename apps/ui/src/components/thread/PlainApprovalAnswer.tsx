@@ -34,8 +34,9 @@ export function PlainApprovalAnswer({
   const place = useApprovalPlaceText(thread, approval, thread.thread_id);
   const asker = useApprovalAskerLine(thread.thread_id, approval);
   const unreachable = useApprovalUnreachable(thread.thread_id, approval);
-  const draft = useQuestionDraft(approval);
+  const draft = useQuestionDraft(approval, thread.thread_id);
   const answer = (decision: "approve" | "deny", optionId?: string) => {
+    if (optionId === undefined) draft.leave();
     void respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
     onDone();
   };

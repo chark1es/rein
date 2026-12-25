@@ -47,7 +47,7 @@ const IGNORED_DIRS: [&str; 3] = [".git", "node_modules", crate::worktrees::trash
 
 /// Whether the entry `name` inside `parent` is left out of watching: an
 /// [`IGNORED_DIRS`] name anywhere, or `target` beside a `Cargo.toml`.
-fn ignored(parent: &Path, name: &OsStr) -> bool {
+pub(super) fn ignored(parent: &Path, name: &OsStr) -> bool {
     IGNORED_DIRS
         .iter()
         .any(|ignored| name == OsStr::new(ignored))

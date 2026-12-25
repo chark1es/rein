@@ -10,6 +10,73 @@ All notable changes to rein are recorded here. The format follows
 - **Install rein on a server with your username and IP address.** In the desktop app, go to
   Settings → Hosts → Add host → Over SSH. Use your SSH key pair (recommended) or enter a
   password for this session. You can also specify a port, such as `192.0.2.10:2222`.
+- **Browser tabs save downloads.** A file a page sends goes to your Downloads folder, and the tab offers
+  to show it. Agents' tabs still refuse downloads, and now say so instead of doing nothing (ADR-259).
+- **Shortcuts work while a browser page has the keyboard.** `⌘L`, `⌘R`, `⌘T` and `⌘W` (Ctrl on Windows)
+  reach the address bar, reload, and open and close tabs, and the command palette, thread, panel and
+  terminal shortcuts run as they do elsewhere (ADR-259).
+- **Agents can press keys, scroll and wait for text in a browser tab**, and see the page's errors in its
+  snapshot, so a blank page tells them why (Labs, ADR-259).
+- **Agents can start an emulator or Simulator and press Back, Home and Recent apps** (Labs).
+- **Allow a Claude tool for the rest of the session.** An approval can now remember a command pattern,
+  a tool, or edits in one folder, so Claude stops asking for the same thing. The button says exactly
+  what is remembered, on the desktop and on the phone. Approve still allows one call.
+- **Share or save an image from the viewer.** On a phone it opens the system's share sheet, which includes
+  Save Image. On a desktop, images an agent showed now have Download too.
+- **Take a photo while attaching on Android.** The attach button offers Take photo beside Photos and files.
+- **Your computer stays awake while agents work.** It no longer goes to sleep on its own in the middle
+  of a turn, so you can start work, walk away and follow it from your phone. It may sleep again a minute
+  after the last agent stops, or while agents only wait for you. The screen still turns off and locks,
+  and closing a laptop's lid still puts it to sleep. Turn it off per computer in Settings → Threads →
+  Sleep. Not available inside WSL.
+- **rein asks before quitting while agents work.** Quitting stops the agents on this computer, and
+  `⌘Q` sits beside `⌘W`. Keep running puts the window away instead. Press the shortcut again to quit.
+- **A pull request your agent opens is linked to its thread.** When an agent runs `gh pr create`,
+  `glab mr create` or `tea pr create`, the thread shows the pull request and can watch it. Before,
+  only rein's own button did this.
+- **The pull request list shows how checks and reviews stand.** Checks show on GitHub; the review
+  state shows on GitHub, Bitbucket and Azure DevOps.
+- **Hand one review conversation to an agent.** The button on a conversation now sends that
+  conversation, not the whole pull request.
+- **Remotes such as `git@github.com-work:…` and `ssh.github.com:443` work**, and GitLab's
+  `altssh.gitlab.com`. Projects cloned that way get pull requests and issues without a host file.
+- **Open a pull request from your default branch.** Pushing to `main` still asks first, and now also
+  offers Create branch & open PR: your changes move to a new branch, named after the thread, and
+  rein commits, pushes and opens the pull request from there.
+- **Pull from the git button.** A branch that is only behind its remote offers Pull, which
+  fast-forwards and never merges, rebases or stashes. rein now checks the remote when you open the
+  git menu or come back to the window, so "behind" is current. That check never changes what an agent's
+  `git push --force-with-lease` compares with.
+- **Choose which files to commit.** Each file in the Commit, push and PR panel has a checkbox, and
+  Generate describes only the files you keep.
+- **Find any file by name.** `@` in the composer and the filter in the Files tab (`⌘P`) now look
+  through the whole workspace, however deep, instead of the first 3,000 files or the folders you had
+  open. Needs this version on the computer the files are on.
+- **Find in a file.** `⌘F` (`Ctrl+F`) in the IDE finds and replaces in the open file.
+- **Download files up to 50 MiB from another computer.** Files in the Files tab were limited to
+  360 KiB. In the phone apps, Download opens the share sheet.
+- **Paths in an agent's inline code open the file.** `src/http.ts:42` in a reply opens the IDE at
+  that line, like a link.
+- **Hide whitespace changes in a diff.** The `¶` button in the diff bar treats reindented lines as
+  unchanged.
+- **Reclaim space from a large thread history.** rein already removed what it no longer needs from the
+  history, but the file never got smaller. When at least 512 MB and a quarter of it are unused,
+  Settings → Threads → Storage offers **Reclaim space** for that computer. No thread or message is
+  deleted. New installs give the space back on their own.
+- **Choose the reasoning effort of a scheduled task.** Settings → Scheduled tasks offers the levels the
+  task's model has, and Fast where the model has it. Leave the effort at Not set and a thread keeps its
+  own level.
+- **Send terminal output to the agent.** Select it and choose **Add to chat**: it lands in the thread's
+  draft as a code block.
+- **File positions in terminal output are links.** Click `src/app.ts:12:5` to open that line in the IDE.
+- **Find in the terminal from the keyboard**: `⌘F` on a Mac, `Ctrl+Shift+F` elsewhere. It searches as
+  you type and shows which match you are on.
+- **Terminals work with screen readers.** Turn on Settings → Appearance → Terminal text for screen
+  readers.
+- **A thread goes on after its worktree was removed.** The next message checks the same branch out in the
+  same folder, with its submodules and the project's setup actions. A strip above the composer says the
+  worktree is gone and offers **Restore now**. When the branch was deleted but its last commit is still in
+  the repository, it offers **Recreate branch**.
 
 ### Changed
 
@@ -26,6 +93,55 @@ All notable changes to rein are recorded here. The format follows
   It still runs on iOS 16.2 and later.
 - **Updated dependencies**, including Tauri 2.13, the Android libraries and the Rust and Bun
   toolchains.
+- **Attach any file from the picker,** not only images, PDFs and text.
+- **Photos from a phone upload faster.** A picture larger than a model can use is fitted on the phone
+  first. HEIC photos go up as JPEG where the device can read them, so the agent sees them.
+- **Press Send while files are still uploading.** The message goes once they are up, also when you
+  open another page meanwhile; Cancel calls it off and keeps your draft.
+- **Dictate for up to 20 minutes** instead of five. A note says when the limit was reached.
+- The Android app can be installed on tablets and Chromebooks without a rear camera or a microphone.
+- **The desktop window opens at once.** It says rein is starting until this computer's daemon answers,
+  instead of showing nothing while a slow shell profile, a data upgrade or WSL holds it up.
+- **The desktop window fits half of a laptop screen.** Its smallest size is now 640 × 480.
+- **App updates survive a dropped connection.** A download continues where it stopped, and one you
+  haven't installed yet is not downloaded again after a relaunch. `reind update` also keeps going when
+  the network drops for a moment.
+- **News about a watched pull request waits for the agent's turn to end.** It then arrives as one
+  message about the current state. Before, each change queued a turn of its own.
+- **Text from a pull request reaches the agent marked as other people's words.** Titles, comments and
+  check names are quoted, so a comment cannot pass for your instructions.
+- **A bot's comment is news when the bot rewrites it.** "Review in progress" notices no longer start
+  a turn, and the message quotes the words without HTML and badges.
+- **An open diff follows the file.** It updates in place while an agent works, and your comments,
+  including one you are still writing, move with the lines they are about.
+- **rein starts faster on a computer with a long history.** Starting read every tool call ever made in
+  every thread. It now reads each thread's saved state and what came after it, also after a crash.
+- **Threads waiting for you open faster.** A thread with an open approval, question or guest message was
+  read from its beginning to find the card.
+- **The thread history grows more slowly.** A finished tool call no longer keeps several copies of its
+  input, and an agent that repeats the same report writes it once.
+- **Cost estimates use current list prices.** Prices for Claude, GPT and Gemini models come from each
+  maker's price page as of 25 December 2026. A model without a published price now shows no
+  estimate instead of a similar model's price. You can set your own under Usage → Prices.
+- **OpenCode's Full access no longer stops to ask.** It now allows every action your `opencode.json`
+  does not deny. What you deny there, for all agents or for one, is refused in every mode, also
+  when you add it while a thread runs. The other modes always ask before reading or writing outside
+  the project folder.
+- **A subagent finishes when the work it started does.** One that starts its own helper or background
+  agent and ends its turn now shows as working, and the parent agent gets its final answer instead of
+  "I started two helpers". Waiting counts against the subagent's time budget (15 minutes unless the
+  agent that started it asks for more); past it, the parent gets the answer so far.
+- **Terminals keep running when you leave the thread.** Opening another thread or page, or reloading
+  the app, no longer ends a dev server or a test run: its tab is there when you come back, on any
+  device. Only the tab's X ends a terminal. An unused shell still closes after an hour, or about a
+  minute after its thread settles.
+- **A thread stays open while a command you typed runs in its terminal.** Auto-settle waits for the
+  command to end. You can still settle the thread yourself.
+- **On Linux, `Ctrl+V` in the terminal goes to the shell**, as in other Linux terminals. Paste with
+  `Ctrl+Shift+V`.
+- **Snoozed threads finish quietly.** A finished turn in a snoozed thread no longer notifies your
+  computer or your phone. Approvals, questions, failures and limits still do. A phone already told that
+  the turn is working or waiting for you still hears that it finished.
 
 ### Fixed
 
@@ -34,6 +150,162 @@ All notable changes to rein are recorded here. The format follows
 - **Dialogs opened in Settings look right again.** On wide windows, some stretched to the width of
   the page and dimmed only part of the window, such as the one offering rein memory in place of
   Claude's.
+- **Command output in a thread reads as it would in a terminal.** Colours show as colours, not codes, and
+  a progress bar shows its last state instead of every step. Copy and find use the same plain text.
+- **An agent hears when its typing or click did nothing** in a browser tab: a disabled or read-only
+  field, a checkbox, or a list without that option, which it now sees listed. Rich text editors keep
+  what an agent types.
+- **Browser tabs on a Mac say they are Safari**, the engine they run on, so sites that refuse unnamed
+  browsers may let you sign in.
+- **One large or broken image no longer ruins a thread.** Images are fitted to what models accept, and
+  one a model cannot read is given to the agent as a file. An Antigravity conversation that already
+  holds a refused image continues in a fresh session with the thread's history.
+- **SVG files can be attached.**
+- **Approve never means "always".** With an ACP agent that lists its lasting option first, Approve
+  could allow a tool for good. Approve and Deny now pick the one-time answer.
+- **An ACP agent can no longer write outside the project through a link** in the project's folder.
+- **Claude's own notices are shown,** such as a hook that blocked your message or a switch to another
+  model. The thread then names the model that really answers.
+- **ACP and Antigravity tools keep their output** when they finish, and no longer repeat it as JSON.
+- Thumbnails of photos taken on their side are upright.
+- **Android's Back closes what is open first.** A sheet, dialog, menu, the terminal or a new-thread draft
+  closes instead of leaving the thread or the app.
+- **Uploads survive a dropped connection.** They go on from where they were, without Retry, and slow
+  uplinks no longer time out. Files picked while the phone reconnects are kept.
+- **A text reply can be sent while the computer is offline.** It waits and goes out later, as intended; the
+  composer refused it.
+- **Typed answers are not lost.** Words written for an agent's question or plan stay when you close the
+  sheet, leave the thread or reload, and join your draft if the turn ends first.
+- **An unsaved edit of a queued message opens again** after you visit another thread or reload. If the
+  message is gone and you have a draft, the edit is stashed.
+- **Text pasted from Word, Excel or Pages pastes as text,** not as a picture of it.
+- **Dictation explains silence.** It says when nothing was heard or the microphone is muted, keeps the
+  screen on, and no longer throws a recording away when the connection drops.
+- **Find in thread marks matches in coloured code** and across bold or linked words.
+- **Wide tables scroll** instead of breaking words into slivers.
+- **The phone keyboard no longer capitalizes or corrects** commands, paths, names and searches.
+- **A power cut or a typo no longer locks you out of a computer.** When a settings file was damaged
+  (forge hosts, forge or Linear accounts, the Connect sign-in), rein's daemon never started again, and a
+  damaged project list was emptied for good by the next project you added. rein now starts without the
+  damaged file and keeps it beside the original, and saves can no longer be cut in half. A list from a
+  newer rein comes back when you update again.
+- **On Windows, a phone on your Wi-Fi can connect while a VPN or proxy is on.** Network access found one
+  address at most, and turning it on dropped the Tailscale one.
+- **Tailscale works when it starts after rein, and with the macOS app.** rein listened on the tailnet only
+  if Tailscale was already up at start, and needed its command-line tool. It also no longer advertises a
+  Tailscale address it isn't listening on.
+- Pairing codes no longer fill up with container and VM addresses (Kubernetes, VirtualBox, LXD, Incus,
+  Hyper-V and others), and a LAN bridge such as `br-lan` is no longer hidden.
+- **The desktop app never uses, or signs in to, someone else's daemon.** When another account or a
+  `reind` inside WSL held rein's port, "this computer" was refused, and the app sent it your access
+  token. The app now checks that the daemon is yours before every connection, and starts yours on
+  another port when the usual one is taken. `reind workflow` checks the same and finds that port.
+- **Shortcuts follow your keyboard layout.** On AZERTY, Ctrl+A no longer quits rein; on Dvorak, paste
+  no longer stops the agent. A shortcut you recorded on such a layout was saved by the key's place on a
+  US keyboard: record it again in Settings → Shortcuts if it moved.
+- **Agents find your tools after a slow login shell.** A shell that takes more than five seconds after a
+  boot is asked again, and rein uses its last answer meanwhile.
+- **Switches, ticks and the selected thread are visible in Windows contrast themes.**
+- **Two windows no longer undo each other's collapsed folders and pane widths.**
+- Searching Settings, files, models, skills and groups finds accented names typed without the accent.
+- **A watch says when checks pass in a repository without required checks.** The agent waited for
+  ever there, on Bitbucket, and with a token that cannot read branch rules.
+- **Being offline no longer ends pull request watches.** About 16 minutes without a network removed
+  all of them without a word. A watch that ends because the forge refuses access now says so.
+- **The Pull requests page no longer uses threads of other projects.** It could hand a pull request
+  to an agent in another repository, and push that thread's branch to the wrong remote.
+- **"Review requested" no longer shows on every pull request.**
+- **Requested changes no longer stay after the same reviewer approves**, on GitHub, Gitea and Forgejo.
+- **A known merge conflict is not announced again each time the base branch moves.**
+- **Gitea and Forgejo:** drafts no longer read as having conflicts, inline comments keep their own
+  file, line and side, resolved ones show as resolved, and a failed read no longer brings back old
+  comments as new.
+- **A half-written pull request or issue comment stays** when you look at something else. Saving an
+  issue's title no longer discards an unsaved description.
+- **GitHub issue lists are no longer nearly empty** in repositories with many pull requests.
+- **Files with conflict markers are no longer committed.** After a stash, squash or cherry-pick
+  conflict, rein names the files still to resolve instead of committing `<<<<<<<` and pushing it.
+- **A commit that a hook rejects leaves your staging as it was.** Hunks chosen with `git add -p`
+  stay chosen and new files stay untracked.
+- **A rejected commit keeps the message you wrote.** Edit message on the notice opens the panel
+  again, and closing the panel no longer clears it.
+- **A commit or push that went through is no longer reported as failed** when reading the status
+  afterwards was slow or failed.
+- **New worktrees work with `submodule.recurse=true`.** Threads in a new worktree could not start in
+  a repository with submodules.
+- **A branch that shares its name with a tag** can be committed, pushed and reviewed.
+- **Branch review compares with `origin`** instead of the first remote by name, for a branch that
+  tracks nothing yet.
+- **Commit subjects and pull request titles no longer include signature checks** when
+  `log.showSignature` is on.
+- **An agent's edit no longer replaces what you are typing.** Text typed in an open file while rein
+  read the agent's change was lost and could not be undone. Changed files also no longer jump in
+  front of the tab you are reading.
+- **Saving a file twice quickly no longer reports a conflict with your own save.**
+- **A file or folder read for one workspace no longer lands in another** when you switch threads while
+  it loads.
+- **Project search no longer hangs on some non-English text.** Results also show the match when it is
+  far along a long line, and spaces around the search text count.
+- **A `~/…` link in a reply copies its path** instead of opening a broken page.
+- **Search no longer finds messages you removed with Edit from here.**
+- **A damaged thread history no longer makes rein restart forever.** rein stops, names the file and says
+  what you can do. It never changes or moves the damaged file.
+- **Codex turns on GPT-6 models show a cost.** New turns are priced; turns already recorded without a
+  cost stay that way unless you set a price for the model.
+- **Imported MCP servers arrive as you had them.** A server you had turned off stays off on this
+  computer, WebSocket servers are no longer offered as HTTP, and tokens and headers your Codex, Claude
+  Code or OpenCode settings take from environment variables come along. If a variable is not set,
+  the server says which one. The import list shows all of this before you import, and names the
+  WebSocket servers it leaves out. Import also finds servers Claude Code keeps for one project and settings
+  moved with `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
+- **OpenCode's questions reach you.** When OpenCode or one of its subagents asks a question, the
+  thread shows a card you can answer or dismiss. Before, the thread stayed on Working until you
+  stopped it.
+- **A short provider retry no longer pauses a thread.** A 429 that OpenCode gets past by itself, or a
+  Codex account reaching 100% on a turn that still finishes, no longer marks the thread as
+  rate-limited or sends an extra "continue" later. An overloaded service or an empty balance no
+  longer reads as a usage limit in OpenCode.
+- **Codex says which files it wants to change.** The approval names them, on the phone and in
+  notifications too, for its subagents as well.
+- **Changing an OpenCode thread's permission mode reaches its subagents.** If a running one could not
+  be given the stricter mode, rein tells you.
+- **Images Codex generates appear in the thread**, with a step in the work log while they are made.
+- **A subagent's uncommitted work is no longer deleted.** When a subagent in its own worktree finished
+  or failed without committing, its files were removed with the worktree. The worktree now stays, and
+  the result says where it is, also with commits on no branch or an unfinished rebase or merge. Clean
+  worktrees are still removed. Once a subagent has finished a turn, stopping it or a used-up budget no
+  longer deletes its branch.
+- **"One thread, fresh session" tasks no longer end the last run's background work.** A slot that comes
+  due while the thread still waits on a background agent or a build is skipped.
+- **A scheduled task whose thread moved to another computer is paused with one failed run** instead of
+  failing at every slot. The thread's pull request watches end too.
+- **A failed workflow agent step says why**, such as an expired sign-in, instead of only pointing to its
+  thread.
+- **Pasting in the terminal with `Ctrl+V` no longer pastes twice.**
+- **`Ctrl+C` stops a program again after you copy.** Copying clears the selection. On a Mac, `Ctrl+C` and
+  `Ctrl+V` always go to the shell. Copying also works on a page served over plain HTTP.
+- **Links in the terminal open in the desktop app.** `localhost` links open the server on the thread's
+  computer.
+- **Terminals can be scrolled on a phone**, and the `Ctrl` key works with letters, so you can press
+  `Ctrl` then `C`. If rein can't read the clipboard, **Paste** says so.
+- **Emoji no longer misalign prompts and full-screen programs** in the terminal.
+- **Terminals on a distant computer keep up** with programs that redraw often, instead of falling
+  seconds behind.
+- **Closing a stuck terminal no longer holds up** your typing, messages and approvals.
+- **An expired sign-in or a provider outage no longer uses up your queue.** After two turns in a row
+  fail before the agent does anything, the rest of your messages stay under **Queue paused** until
+  you press **Send now**.
+- **Scheduled tasks and watched pull requests wait behind the messages you left on hold.** After a
+  Stop with messages waiting, they used to start the thread again ahead of them.
+- **The next message no longer hangs after a VPN change, a new network or a sleep.** rein ends an idle
+  agent whose connection has died, and your next message resumes the conversation (macOS and Linux).
+- **Undo on a second snooze brings the first one back** instead of waking the thread.
+- **A damaged thread settings file no longer turns auto-settle back on.** rein keeps the settings it can
+  still read, settles nothing on its own otherwise, and saves a copy of the file before replacing it.
+- **A message to a thread whose worktree is gone says what is in the way** (the branch is checked out
+  elsewhere or deleted, something else is at the path, a drive is missing) instead of "is not a
+  directory on this host". rein never writes to a path that exists and never takes a branch from another
+  checkout.
 
 ## 2.8.1 — 2026-12-23
 

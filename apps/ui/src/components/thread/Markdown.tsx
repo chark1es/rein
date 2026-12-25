@@ -1,11 +1,26 @@
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { createContext, memo, Suspense, useContext, useEffect, useMemo, useState } from "react";
+import {
+  createContext,
+  memo,
+  type ReactNode,
+  Suspense,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { previewLinkOpens, previewPathFromLink } from "@/features/preview/previewLink";
 import { isLocalLink, openLocalLink } from "@/lib/browserLinks";
-import { keepLocalUrls, parseLocalRef, remarkKeepWindowsPaths } from "@/lib/fileRefs";
+import {
+  CODE_REF_ATTRIBUTE,
+  keepLocalUrls,
+  parseFileRef,
+  remarkInlineFileRefs,
+  remarkKeepWindowsPaths,
+} from "@/lib/fileRefs";
 import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
 import { plainBlock, plainSegments, splitMarkdownBlocks } from "@/lib/markdownBlocks";
 import { copyMath, mayContainMath, useMathRendering } from "@/lib/math/detect";
@@ -14,7 +29,7 @@ import { codeThemeFor, useAppearance } from "@/lib/theme/appearance";
 import { cn } from "@/lib/utils";
 import { BlockBoundary, ChunkBoundary } from "./ChunkBoundary";
 import { lazyChunk } from "./lazyChunk";
-import { FileReference, MessageGallery, MessageImage } from "./MessageMedia";
+import { CodeFileReference, FileReference, MessageGallery, MessageImage } from "./MessageMedia";
 
 function languageOf(className: string | undefined): string | null {
   const match = /language-([\w+-]+)/.exec(className ?? "");
@@ -140,7 +155,7 @@ export function markdownComponents(interceptHtmlLinks: boolean): Components {
   return {
     a: ({ children, href }) => {
       const preview = interceptHtmlLinks && href ? previewPathFromLink(href) : null;
-      const file = interceptHtmlLinks ? parseLocalRef(href) : null;
+      const file = interceptHtmlLinks ? parseFileRef(href) : null;
       // A relative page keeps opening in Preview as before; every other
       // local path is a file reference.
       if (href && file && !(preview && !file.absolute)) {
@@ -173,26 +188,51 @@ export function markdownComponents(interceptHtmlLinks: boolean): Components {
     },
     ...(interceptHtmlLinks ? { img: ({ src, alt }) => <MessageImage src={src} alt={alt} /> } : {}),
     ...baseComponents,
+    ...(interceptHtmlLinks ? { code: ThreadCode } : {}),
   };
 }
 
+/** A wide table scrolls sideways in place; focusable, so the arrow keys scroll it too. */
+function ScrollTable({ children }: { children?: ReactNode }) {
+  const { t } = useTranslation("thread");
+  return (
+    // biome-ignore lint/a11y/useSemanticElements: a fieldset is for form fields
+    // biome-ignore lint/a11y/noNoninteractiveTabindex: a scroll area must be reachable by keyboard
+    <div role="group" className="md-table" tabIndex={0} aria-label={t("table")}>
+      <table>{children}</table>
+    </div>
+  );
+}
+
+type CodeProps = { className?: string | undefined; children?: ReactNode };
+
+function Code({ className, children }: CodeProps) {
+  const text = String(children ?? "").replace(/\n$/, "");
+  const language = languageOf(className);
+  if (!language && !text.includes("\n")) {
+    return <code>{text}</code>;
+  }
+  return <CodeBlock code={text} language={language} />;
+}
+
+/** Code in a thread message, where a path in a sentence opens its file. */
+function ThreadCode(props: CodeProps & { [CODE_REF_ATTRIBUTE]?: string | undefined }) {
+  if (props[CODE_REF_ATTRIBUTE] === undefined) return <Code {...props} />;
+  return <CodeFileReference text={String(props.children ?? "")} />;
+}
+
 const baseComponents: Components = {
-  code: ({ className, children }) => {
-    const text = String(children ?? "").replace(/\n$/, "");
-    const language = languageOf(className);
-    if (!language && !text.includes("\n")) {
-      return <code>{text}</code>;
-    }
-    return <CodeBlock code={text} language={language} />;
-  },
+  table: ({ children }) => <ScrollTable>{children}</ScrollTable>,
+  code: Code,
   pre: ({ children }) => <>{children}</>,
 };
 
 const REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [remarkGfm];
-/** Thread messages keep the backslashes of Windows paths (ADR-128). */
+/** Thread messages keep Windows paths' backslashes and open paths in code (ADR-128). */
 const THREAD_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
   remarkGfm,
   remarkKeepWindowsPaths as never,
+  remarkInlineFileRefs as never,
 ];
 
 /**

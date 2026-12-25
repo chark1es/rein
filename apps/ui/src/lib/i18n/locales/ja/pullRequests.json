@@ -53,7 +53,6 @@
   "reviewChip": {
     "changes_requested": "変更要求あり",
     "approved": "承認済み",
-    "pending": "レビュー依頼中",
     "commented": "レビューコメントあり"
   },
   "mergeable": {
@@ -72,6 +71,7 @@
     "noAccount": "このリポジトリに一致する {{forge}} アカウントがありません",
     "title": "{{branch}} からプルリクエストを作成",
     "description": "デーモンが必要に応じてスレッドのブランチをプッシュし、{{forge}} でリクエストを作成します。",
+    "thread": "スレッド",
     "titleField": "タイトル",
     "titleLabel": "プルリクエストのタイトル",
     "base": "ベースブランチ",
@@ -172,6 +172,7 @@
     "watching": "このプルリクエストをウォッチ中",
     "agentThread": "エージェントのスレッド",
     "noAgentThread": "このリポジトリでスレッドを開くと、レビューをエージェントに渡せます。",
+    "chooseThread": "スレッドを選択",
     "handPr": "PR をエージェントに渡す",
     "noAccount": "このホストに一致するアカウントがありません。",
     "addOne": "追加する"

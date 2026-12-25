@@ -12,6 +12,7 @@ import {
   chordText,
   formatChord,
   isApplePlatform,
+  physicalKey,
 } from "@/lib/keybindings";
 import {
   type CapturePermission,
@@ -69,7 +70,9 @@ function ShortcutField({
         return;
       }
       if (["Control", "Meta", "Shift", "Alt", "AltGraph"].includes(event.key)) return;
-      const chord = chordFromEvent(event);
+      // The shell registers it with the system: macOS takes a key by its
+      // place, Windows by what the layout types with it.
+      const chord = chordFromEvent(event, isApplePlatform ? physicalKey : undefined);
       if (!chord?.mod) {
         setError(
           isApplePlatform

@@ -196,8 +196,6 @@
     "now": "今",
     "reconnect": "承認または拒否するには再接続してください。それまで何も実行されません。",
     "mayNotHaveSent": "回答が送信されなかった可能性があります。届いていればこのカードは消えます。残っている場合はもう一度回答してください。",
-    "alwaysAllow": "常に許可",
-    "notAvailable": "まだ利用できません",
     "deny": "拒否",
     "approve": "承認",
     "approving": "承認中…",
@@ -215,8 +213,7 @@
       "runCommandOn": "{{host}} でコマンドを実行",
       "reviewRequestOn": "{{host}} のリクエストを確認",
       "folder": "フォルダー",
-      "asked": "リクエスト日時",
-      "alwaysAllow": "このスレッドでは常に許可"
+      "asked": "リクエスト日時"
     },
     "plainForm": "完全なフォームを読み込めませんでした。ここからでも回答できます。"
   },
@@ -230,7 +227,10 @@
     "dismiss": "却下",
     "send": "送信"
   },
+  "table": "表",
   "attachments": {
+    "share": "{{name}} を共有",
+    "shareFailed": "{{name}} を共有できませんでした。",
     "download": "{{name}} をダウンロード",
     "downloadFailed": "{{name}} をダウンロードできませんでした。",
     "notSent": "デーモンからファイルが送られてきませんでした。",
@@ -548,7 +548,11 @@
     "closedAway": "離れている間にこのターミナルは閉じられました。",
     "inputNotSent": "ターミナルへの入力は送信されませんでした",
     "inputPartlySent": "貼り付けた内容の一部しかターミナルに届きませんでした",
-    "inputNotSentHint": "接続が混雑しているか切断されています。ターミナルが復帰してからもう一度お試しください。"
+    "inputNotSentHint": "接続が混雑しているか切断されています。ターミナルが復帰してからもう一度お試しください。",
+    "addToChat": "チャットに追加",
+    "quoted": "ターミナル（{{name}}）より:",
+    "pasteFailed": "クリップボードを読み取れません",
+    "pasteFailedHint": "rein にクリップボードの使用を許可するか、キーボードのクリップボードから貼り付けてください。"
   },
   "wait": {
     "pullRequest": "#{{number}}",
@@ -599,6 +603,18 @@
     "noResume": "このエージェントは会話を再開できないため、「続行」はここまでのスレッドを送ります。",
     "continue": "続行",
     "continuing": "続行しています…"
+  },
+  "missingWorktree": {
+    "title": "このスレッドの worktree は削除されました。",
+    "ready": "次のメッセージを送ると、{{branch}} が同じフォルダーに再びチェックアウトされます。",
+    "branchGone": "ブランチ {{branch}} も削除されています。最後のコミット {{commit}} はまだリポジトリにあります。",
+    "branchLost": "ブランチ {{branch}} も削除されており、作り直すためのコミットが rein には分かりません。",
+    "branchInUse": "ブランチ {{branch}} は {{path}} でチェックアウトされています。ここで続けるには、そのチェックアウトを別のブランチに切り替えてください。",
+    "blocked": "再びチェックアウトできません: {{reason}}",
+    "restore": "今すぐ復元",
+    "recreate": "ブランチを作り直す",
+    "restoring": "復元しています…",
+    "move": "プロジェクトへ移動…"
   },
   "message": {
     "copy": "メッセージをコピー",

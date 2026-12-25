@@ -227,6 +227,8 @@ export class ForgeApi {
     number: number,
     threadId: string | null,
     target: ForgeAgentTarget | null,
+    /** Hands over this one conversation; the whole pull request when null. */
+    reviewThreadId: string | null = null,
   ): Promise<ForgeHandoff> {
     const response = await this.call(
       {
@@ -236,6 +238,7 @@ export class ForgeApi {
         number,
         thread_id: threadId,
         target,
+        ...(reviewThreadId ? { review_thread_id: reviewThreadId } : {}),
       },
       "forge_handoff",
     );
@@ -480,20 +483,24 @@ export function summaryChecksLabel(state: ForgeChecksState): string | null {
   }
 }
 
-/** The list row's review chip, or `null` when there is nothing to say. */
+/**
+ * The list row's review chip, or `null` when there is nothing to say.
+ *
+ * `pending` says nothing: it is also what a row carries when the list cannot
+ * tell how the review stands.
+ */
 export function reviewChip(state: ForgeReviewState): {
   label: string;
-  tone: "ok" | "warn" | "danger" | "you" | "";
+  tone: "ok" | "warn" | "";
 } | null {
   switch (state) {
     case "changes_requested":
       return { label: i18n.t("pullRequests:reviewChip.changes_requested"), tone: "warn" };
     case "approved":
       return { label: i18n.t("pullRequests:reviewChip.approved"), tone: "ok" };
-    case "pending":
-      return { label: i18n.t("pullRequests:reviewChip.pending"), tone: "you" };
     case "commented":
       return { label: i18n.t("pullRequests:reviewChip.commented"), tone: "" };
+    case "pending":
     case "dismissed":
       return null;
   }

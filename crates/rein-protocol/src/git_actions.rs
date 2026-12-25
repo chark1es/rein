@@ -105,6 +105,74 @@ pub struct GitThreadStatus {
     #[serde(default)]
     #[ts(optional, type = "number | null")]
     pub remote_count: Option<u32>,
+    /// Renames among the staged changes, whose old names `staged` does not
+    /// list: a commit of chosen paths names both, or it would record half a
+    /// rename. A daemon older than the field sends nothing, and a client then
+    /// offers no choice of files.
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<GitRename>>")]
+    pub staged_renames: Vec<GitRename>,
+    /// This daemon serves `GitFetch` and `GitPull`. Absent (false) from an
+    /// older one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub can_pull: bool,
+    /// A free name for a new branch, from the thread's title and the branch
+    /// prefix in Settings, when the checked-out branch is (or may be) the
+    /// push remote's default branch. Its presence says this daemon serves
+    /// `GitCreateBranch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub suggested_branch: Option<String>,
+    /// The thread's worktree is gone (ADR-264); every other field is empty
+    /// then. Its presence says this daemon serves `RestoreWorktree`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub missing_worktree: Option<MissingWorktree>,
+}
+
+/// A worktree rein made for a thread, whose folder was removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MissingWorktree {
+    /// Where it was, and where it is checked out again.
+    pub path: String,
+    /// The branch it was on, when rein knows it.
+    pub branch: Option<String>,
+    /// Whether it can be checked out again.
+    pub restore: WorktreeRestore,
+}
+
+/// Whether a removed worktree can be checked out again, as git says now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WorktreeRestore {
+    /// The next message, or `RestoreWorktree`, brings it back.
+    Ready,
+    /// The branch was deleted.
+    BranchGone {
+        /// The last commit the thread had there, when the repository still
+        /// holds it: `RestoreWorktree` can make the branch again from it.
+        commit: Option<String>,
+    },
+    /// The branch is checked out somewhere else, and stays there.
+    BranchInUse {
+        /// That checkout.
+        path: String,
+    },
+    /// Something else is in the way.
+    Blocked {
+        /// What, as the end of a sentence without its full stop.
+        reason: String,
+    },
+}
+
+/// One staged rename.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitRename {
+    /// The path in `HEAD`.
+    pub from: String,
+    /// The path now, as `staged` lists it.
+    pub to: String,
 }
 
 /// This machine's Labs switch for git actions.

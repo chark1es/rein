@@ -20,6 +20,11 @@
 //! which nobody chose: an agent the shell names (1Password, Secretive)
 //! replaces it.
 //!
+//! A shell can need longer than its deadline just once: the first one after a
+//! boot, with nvm or oh-my-zsh on a cold disk. It is asked once more with
+//! [`RETRY_TIMEOUT`], and an app that cannot wait uses what the shell said the
+//! last time meanwhile ([`save`], [`load`]; ADR-261).
+//!
 //! Values are never logged: callers report names and counts only.
 //! `REIN_NO_SHELL_ENV=1` turns the whole thing off. Windows has no login
 //! shell to ask, and [`login_environment`] returns nothing there.
@@ -62,6 +67,10 @@ pub const NAMES: &[&str] = &[
 
 /// How long the login shell may take before it is killed (t3code's budget).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the second try may take, after the first one timed out (t3code
+/// #48666).
+pub const RETRY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Set to `1` (or any non-empty value) to skip the login shell entirely.
 pub const OPT_OUT: &str = "REIN_NO_SHELL_ENV";
@@ -278,13 +287,99 @@ pub fn merge_path(first: &str, then: &str) -> String {
 /// The variables to set for processes started from this one: the login
 /// shell's ([`capture`]), merged over this process's environment
 /// ([`merge`]).
+///
+/// Asks once more, with [`RETRY_TIMEOUT`], when the shell needs longer than
+/// `timeout`: for a caller nobody is waiting on.
 pub fn login_environment(timeout: Duration) -> Result<Vec<(String, String)>, CaptureError> {
+    let captured = match ask_login_shell(timeout) {
+        Err(CaptureError::TimedOut) => ask_login_shell(RETRY_TIMEOUT)?,
+        answer => answer?,
+    };
+    Ok(over_own_environment(&captured))
+}
+
+/// What the person's login shell sets of [`NAMES`], as it says it.
+pub fn ask_login_shell(timeout: Duration) -> Result<Vec<(String, String)>, CaptureError> {
     if std::env::var_os(OPT_OUT).is_some_and(|value| !value.is_empty()) {
         return Err(CaptureError::OptedOut);
     }
     let shell = login_shell().ok_or(CaptureError::NoShell)?;
-    let captured = capture(&shell, NAMES, timeout)?;
-    Ok(merge(|name| std::env::var_os(name), &captured))
+    capture(&shell, NAMES, timeout)
+}
+
+/// [`merge`] over this process's own environment.
+pub fn over_own_environment(captured: &[(String, String)]) -> Vec<(String, String)> {
+    merge(|name| std::env::var_os(name), captured)
+}
+
+/// Keeps what `shell` said for a start whose shell is too slow: readable by
+/// its owner only, written whole. An answer without a `PATH` is not one worth
+/// keeping, and never replaces the last good one.
+///
+/// The format is `/proc/<pid>/environ`'s: `NAME=value` entries that each end
+/// in a NUL byte, which no variable can hold, after a first `SHELL` entry.
+pub fn save(
+    file: &std::path::Path,
+    shell: &std::path::Path,
+    captured: &[(String, String)],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    if !captured.iter().any(|(name, _)| name == "PATH") {
+        return Ok(());
+    }
+    let mut text = format!("SHELL={}\0", shell.display());
+    for (name, value) in captured {
+        text.push_str(&format!("{name}={value}\0"));
+    }
+    if let Some(directory) = file.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    let mut temporary = file.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = std::path::PathBuf::from(temporary);
+    // A leftover's permissions would be kept: start from no file.
+    let _ = std::fs::remove_file(&temporary);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let written = options.open(&temporary).and_then(|mut out| {
+        out.write_all(text.as_bytes())?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&temporary, file)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// What [`save`] kept, when `shell` is still the person's shell. Only
+/// [`NAMES`], and no `SSH_AUTH_SOCK` whose socket is gone: an agent's socket
+/// often has a new name after each login.
+pub fn load(file: &std::path::Path, shell: &std::path::Path) -> Option<Vec<(String, String)>> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let mut entries = text
+        .split_terminator('\0')
+        .filter_map(|entry| entry.split_once('='));
+    let (first, saved_shell) = entries.next()?;
+    if first != "SHELL" || std::path::Path::new(saved_shell) != shell {
+        return None;
+    }
+    Some(
+        entries
+            .filter(|(name, value)| {
+                NAMES.contains(name)
+                    && (*name != "SSH_AUTH_SOCK" || std::path::Path::new(value).exists())
+            })
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+    )
 }
 
 /// The person's login shell: `$SHELL` when it is an absolute path that
@@ -732,6 +827,80 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn said(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn the_last_good_answer_is_kept_for_the_same_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app/login-env");
+        let zsh = std::path::Path::new("/bin/zsh");
+        assert_eq!(load(&file, zsh), None, "nothing kept yet");
+        let answer = said(&[("PATH", "/opt/homebrew/bin:/usr/bin"), ("LANG", "a\nb=c")]);
+        save(&file, zsh, &answer).unwrap();
+        assert_eq!(load(&file, zsh), Some(answer.clone()));
+        assert_eq!(load(&file, std::path::Path::new("/bin/bash")), None);
+
+        // A shell that gave nothing says nothing about the last one that did.
+        save(&file, zsh, &[]).unwrap();
+        save(&file, zsh, &said(&[("LANG", "C")])).unwrap();
+        assert_eq!(load(&file, zsh), Some(answer));
+        let newer = said(&[("PATH", "/usr/bin")]);
+        save(&file, zsh, &newer).unwrap();
+        assert_eq!(load(&file, zsh), Some(newer));
+
+        std::fs::write(&file, "half a line").unwrap();
+        assert_eq!(load(&file, zsh), None);
+    }
+
+    #[test]
+    fn a_kept_agent_socket_that_is_gone_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("login-env");
+        let socket = dir.path().join("agent.sock");
+        std::fs::write(&socket, b"").unwrap();
+        let shell = std::path::Path::new("/bin/zsh");
+        let answer = said(&[
+            ("PATH", "/usr/bin"),
+            ("SSH_AUTH_SOCK", socket.to_str().unwrap()),
+        ]);
+        save(&file, shell, &answer).unwrap();
+        assert_eq!(load(&file, shell), Some(answer));
+        std::fs::remove_file(&socket).unwrap();
+        assert_eq!(load(&file, shell), Some(said(&[("PATH", "/usr/bin")])));
+    }
+
+    #[test]
+    fn only_the_allow_list_is_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("login-env");
+        std::fs::write(&file, "SHELL=/bin/zsh\0PATH=/bin\0LD_PRELOAD=/x.so\0").unwrap();
+        assert_eq!(
+            load(&file, std::path::Path::new("/bin/zsh")),
+            Some(said(&[("PATH", "/bin")]))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_kept_answer_is_its_owner_s_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("login-env");
+        save(
+            &file,
+            std::path::Path::new("/bin/zsh"),
+            &said(&[("PATH", "/bin")]),
+        )
+        .unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
     #[test]
     fn the_account_has_a_shell() {
         // An account in the user database names one; a container user may

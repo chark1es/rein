@@ -295,6 +295,8 @@ function ProjectGroup({
                       value={branch}
                       placeholder={inheritedBranch}
                       spellCheck={false}
+                      autoCapitalize="none"
+                      autoCorrect="off"
                       disabled={saving}
                       onChange={(event) => setBranch(event.target.value)}
                       onKeyDown={(event) => {

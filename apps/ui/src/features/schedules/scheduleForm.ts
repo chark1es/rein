@@ -110,6 +110,9 @@ export function draftOf(task: ScheduleTask): ScheduleDraft {
     harness: task.harness,
     agent_id: task.agent_id,
     model: task.model,
+    // A daemon from before these leaves them out, and so does its draft.
+    ...(task.reasoning_effort === undefined ? {} : { reasoning_effort: task.reasoning_effort }),
+    ...(task.fast === undefined ? {} : { fast: task.fast }),
     runtime_mode: task.runtime_mode,
     prompt: task.prompt,
     schedule: task.schedule,
@@ -154,6 +157,15 @@ export function today(now = new Date()): string {
   const month = String(now.getMonth() + 1).padStart(2, "0");
   const day = String(now.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+
+/**
+ * Whether the daemon behind `tasks` lets a task name its effort and fast tier.
+ * One from before that would drop them without a word, and its tasks come
+ * without the field. With no task to go by, it is taken for a current one.
+ */
+export function effortKnown(tasks: readonly ScheduleTask[]): boolean {
+  return tasks.every((task) => task.reasoning_effort !== undefined);
 }
 
 /** The browser's IANA zone, or UTC when it cannot name one. */

@@ -11,6 +11,7 @@ import type {
 import {
   buildMenuItems,
   type ConfirmedBase,
+  commitSelection,
   confirmBase,
   type ForgeContext,
   forkBaseName,
@@ -585,5 +586,74 @@ describe("split fetch and push URLs", () => {
     // A remote that fetches and pushes the same repository keeps its HEAD.
     const plain = status({ branch: "feature/widget" }, { default_branch: "main" });
     expect(pushesToDefaultBranch(plain, "push", { kind: "loading" })).toBe(false);
+  });
+});
+
+describe("pull", () => {
+  const behind = (overrides: Partial<GitPushTarget> = {}, more: Partial<GitThreadStatus> = {}) =>
+    status({ can_pull: true, ...more }, { behind: 2, ...overrides });
+
+  it("is the one action for a clean branch that is only behind", () => {
+    expect(resolveQuickAction(behind(), READY)).toEqual({ kind: "pull", label: "pull" });
+    expect(resolveQuickAction(behind({ ahead: 1 }), READY)).toMatchObject({ hint: "diverged" });
+    // Uncommitted work is committed first; the menu still offers the pull.
+    expect(resolveQuickAction(behind({}, { unstaged: ONE }), READY)).toMatchObject({
+      action: "commit",
+    });
+    // An older daemon cannot pull, so the hint stays.
+    expect(resolveQuickAction(status({}, { behind: 2 }), READY)).toMatchObject({ hint: "behind" });
+  });
+
+  it("has a menu row that says why it is off, and none on an older daemon", () => {
+    const row = (given: GitThreadStatus) =>
+      buildMenuItems(given, READY, false).find((item) => item.id === "pull");
+    expect(row(behind())?.disabledReason).toBeNull();
+    expect(row(behind({}, { unstaged: ONE }))?.disabledReason).toBeNull();
+    expect(row(behind({ ahead: 1 }))?.disabledReason).toBe("diverged");
+    expect(row(behind({ behind: 0 }))?.disabledReason).toBe("nothingToPull");
+    expect(row(behind({ counts_unknown: true }))?.disabledReason).toBe("nothingToPull");
+    expect(row(behind({}, { operation: "merge" }))?.disabledReason).toBe("operation");
+    expect(row(status({}, { behind: 2 }))).toBeUndefined();
+  });
+});
+
+describe("commitSelection", () => {
+  const list = (...paths: string[]) => ({ count: paths.length, paths, truncated: false });
+  const given = status({
+    staged: list("a.ts", "new.ts"),
+    unstaged: list("a.ts", "b.ts"),
+    untracked: list("c.ts"),
+    staged_renames: [{ from: "old.ts", to: "new.ts" }],
+  });
+
+  it("asks for everything while nothing that is offered was taken out", () => {
+    expect(commitSelection(given, true, []).paths).toBeNull();
+    // Not on offer without unstaged changes, so it changes nothing.
+    expect(commitSelection(given, false, ["b.ts", "gone.ts"]).paths).toBeNull();
+  });
+
+  it("names both sides of a rename and warns about partly staged files", () => {
+    expect(commitSelection(given, true, ["c.ts"])).toEqual({
+      selectable: true,
+      paths: ["a.ts", "new.ts", "b.ts", "old.ts"],
+      none: false,
+      whole: [],
+    });
+    expect(commitSelection(given, false, ["new.ts"])).toMatchObject({
+      paths: ["a.ts"],
+      whole: ["a.ts"],
+    });
+    expect(commitSelection(given, false, ["a.ts", "new.ts"])).toMatchObject({ none: true });
+  });
+
+  it("offers no choice when a list was cut short or the daemon is older", () => {
+    const cut = { ...given, untracked: { count: 200, paths: ["c.ts"], truncated: true } };
+    const { staged_renames: _, ...older } = given;
+    for (const one of [cut, older]) {
+      expect(commitSelection(one, true, ["a.ts"])).toMatchObject({
+        selectable: false,
+        paths: null,
+      });
+    }
   });
 });

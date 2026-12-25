@@ -45,6 +45,13 @@ const LOAD_WAIT_MS = 20_000;
 /** Screenshots are scaled down to at most this many pixels across. */
 const SHOT_WIDTH = 1280;
 const SNAPSHOT_CHARS = 48_000;
+/** Page errors a snapshot ends with: the newest, each cut to this many characters. */
+const ERRORS_SHOWN = 20;
+const ERROR_CHARS = 300;
+/** How often `wait_for` looks at the page. */
+const WAIT_POLL_MS = 250;
+/** Longest `wait_for` waits; the computer gives a call 45 seconds. */
+const WAIT_MAX_MS = 30_000;
 
 let started = false;
 let stopStarted: (() => void) | null = null;
@@ -134,7 +141,10 @@ function hostFor(client: ReinClient, machine: MachineKey | null): () => void {
         }
         return;
       }
-      await client.request({ type: "browser", request: { type: "host", enabled: true } });
+      await client.request({
+        type: "browser",
+        request: { type: "host", enabled: true, page_actions: true },
+      });
       if (live && mine === turn) accepted = true;
     } catch {
       // An older computer, or one that went offline: the next ready tries again.
@@ -303,7 +313,66 @@ function loadedResult(done: Settled): BrowserCallResult {
     return err("unreachable", `${problem.reason}:${problem.port}`);
   if (problem?.kind === "form") return err("refused", `form:${problem.port}`);
   if (problem?.kind === "failed") return err("failed", problem.message);
+  if (tab.download) return err("refused", "it is a file download, which agents' tabs refuse");
   return ok({ tab: tab.id, url: tab.url, title: tab.title || undefined });
+}
+
+/** Something a page said, on one line, cut short and quoted: data, not rein's words. */
+function pageWords(value: unknown, max: number): string {
+  const words = String(value)
+    .slice(0, max * 4)
+    .replace(/\s+/g, " ")
+    .trim();
+  return JSON.stringify(words.length > max ? `${words.slice(0, max - 1)}…` : words);
+}
+
+/**
+ * The errors a page noted (`errorWatch`), for the end of its snapshot. A page
+ * can put anything there, so the app bounds and quotes it again.
+ */
+function errorLines(errors: unknown): string {
+  if (!Array.isArray(errors) || errors.length === 0) return "";
+  const shown = errors
+    .slice(-ERRORS_SHOWN)
+    .map((error) => `\n  - ${pageWords(error, ERROR_CHARS)}`);
+  return `\n- page errors, in the page's own words, newest last:${shown.join("")}`;
+}
+
+/** What a page action answers (`pageRuntime`). */
+type ActionAnswer = {
+  ok?: boolean;
+  error?: string;
+  options?: unknown;
+  at?: unknown;
+  end?: unknown;
+} | null;
+
+/** Why a page action did nothing, or null when it worked. */
+function actionError(answer: ActionAnswer): BrowserCallResult | null {
+  if (answer?.ok) return null;
+  switch (answer?.error) {
+    case undefined:
+      return err("failed", "the page did not answer");
+    case "stale":
+      return err("stale_element");
+    case "disabled":
+      return err("failed", "that element is disabled");
+    case "read_only":
+      return err("failed", "that field is read-only");
+    case "not_editable":
+      return err("failed", "that element takes no text; use browser_click on it instead");
+    case "bad_value":
+      return err("failed", "that field does not accept this value; check the format it wants");
+    case "no_option": {
+      const offered = answer?.options;
+      const options = Array.isArray(offered) ? offered.slice(0, 20) : [];
+      // i18n-ignore-next-line: a list for the agent, in the page's own words
+      const names = options.map((option) => pageWords(option, 40)).join(", ");
+      return err("failed", `that list has no such option; the page offers: ${names}`);
+    }
+    default:
+      return err("failed", `the page answered ${pageWords(answer?.error, 200)}`);
+  }
 }
 
 async function screenshot(tabId: string): Promise<BrowserCallResult> {
@@ -379,12 +448,19 @@ export async function answer(
           url?: string;
           title?: string;
           truncated?: boolean;
+          errors?: unknown;
           error?: string;
         } | null;
         if (!page || page.error) return err("failed", page?.error ?? "the page did not answer");
-        const text = page.truncated
-          ? `${page.text ?? ""}\n- (the page goes on)`
-          : (page.text ?? "");
+        const refused = findTab(getTabs(), tab.id)?.download;
+        const text = [
+          page.text ?? "",
+          page.truncated ? "\n- (the page goes on)" : "",
+          refused
+            ? `\n- (the page started a download, ${pageWords(refused.name, 120)}, which agents' tabs refuse)`
+            : "",
+          errorLines(page.errors),
+        ].join("");
         return ok({ tab: tab.id, url: tab.url, title: page.title || undefined, text });
       }
       case "screenshot": {
@@ -393,19 +469,44 @@ export async function answer(
         return await screenshot(tab.id);
       }
       case "click":
-      case "type": {
+      case "type":
+      case "press":
+      case "scroll": {
         const tab = own(op.tab, true);
         if (isResult(tab)) return tab;
-        const result = (await bridge.call(
-          tab.id,
-          op.op,
-          op.op === "click"
-            ? { ref: op.element }
-            : { ref: op.element, text: op.text, submit: op.submit },
-        )) as { ok?: boolean; error?: string } | null;
-        if (result?.error === "stale") return err("stale_element");
-        if (!result?.ok) return err("failed", result?.error ?? "the page did not answer");
-        return ok({ tab: tab.id, url: findTab(getTabs(), tab.id)?.url });
+        const { op: method, tab: _tab, element, ...rest } = op;
+        const result = (await bridge.call(tab.id, method, {
+          ref: element,
+          ...rest,
+        })) as ActionAnswer;
+        const failed = actionError(result);
+        if (failed) return failed;
+        const url = findTab(getTabs(), tab.id)?.url;
+        if (op.op !== "scroll") return ok({ tab: tab.id, url });
+        const [at, end] = [Number(result?.at) || 0, Number(result?.end) || 0];
+        return ok({ tab: tab.id, url, text: `(scrolled to ${at} of ${end} pixels)` });
+      }
+      case "wait_for": {
+        const until = Date.now() + Math.min(op.timeout_ms, WAIT_MAX_MS);
+        for (;;) {
+          // Looked up each time: the tab may close while the agent waits.
+          const tab = own(op.tab, false);
+          if (isResult(tab)) return tab;
+          const answer = (await bridge
+            .call(tab.id, "hasText", { text: op.text })
+            .catch(() => null)) as { found?: boolean } | null;
+          // A page still loading shows nothing yet, which is not "gone".
+          const there = answer?.found === true;
+          const met = op.gone ? answer?.found === false && !tab.loading : there;
+          if (met) return ok({ tab: tab.id, url: tab.url, title: tab.title || undefined });
+          if (Date.now() >= until) {
+            return err(
+              "failed",
+              `the text ${op.gone ? "is still there" : "did not appear in time"}`,
+            );
+          }
+          await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS));
+        }
       }
       case "close": {
         const tab = own(op.tab, false);
@@ -413,6 +514,9 @@ export async function answer(
         closeTab(tab.id);
         return ok({ tab: tab.id });
       }
+      default:
+        // A newer computer's op: an answer, not a call nobody ends.
+        return err("failed", "this version of the rein desktop app can't do that; update it");
     }
   } catch (caught) {
     return err("failed", caught instanceof Error ? caught.message : String(caught));

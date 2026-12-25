@@ -4,7 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 import { lastToast } from "@/test/toasts";
 
-const client = vi.hoisted(() => ({ request: vi.fn() }));
+const client = vi.hoisted(() => ({
+  request: vi.fn(),
+  fsDownload: false,
+  onBinary: () => () => undefined,
+}));
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => client,
@@ -109,7 +113,30 @@ describe("downloadWorkspaceFile", () => {
     client.request.mockResolvedValue(fsFile({ bytes_omitted: "too_large" }));
     expect(await downloadWorkspaceFile("host_a", "/work/api", "big.bin")).toBe(false);
     expect(lastToast()?.variant).toBe("error");
-    expect(lastToast()?.title).toContain("big.bin");
+    expect(lastToast()?.title).toBe("big.bin is too large to download here. The limit is 360 KiB.");
+  });
+
+  it("streams the file from a daemon that can, whatever its size", async () => {
+    client.fsDownload = true;
+    client.request.mockResolvedValue({
+      type: "fs_download",
+      name: "empty.log",
+      size: 0,
+      stream_id: 4,
+    });
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => undefined);
+    expect(await downloadWorkspaceFile("host_a", "/work/api", "logs/empty.log")).toBe(true);
+    expect(client.request).toHaveBeenCalledWith({
+      type: "fs_download",
+      host: "host_a",
+      workspace: "/work/api",
+      path: "logs/empty.log",
+    });
+    expect((click.mock.contexts[0] as HTMLAnchorElement).download).toBe("empty.log");
+    click.mockRestore();
+    client.fsDownload = false;
   });
 
   it("says why a failed read could not be saved", async () => {

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GitThreadStatus, ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -12,6 +12,8 @@ vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request }),
   pushToast,
 }));
+
+import { clearCommitDraft } from "@/features/git-actions/store";
 
 import { CreatePullRequestDialog, GitActionsDialog } from "./GitActionsDialog";
 
@@ -53,10 +55,18 @@ function renderActions() {
   return { ...view, onOpenChange };
 }
 
+/** A file's checkbox in one group of the panel. */
+function box(group: string, path: string): HTMLInputElement {
+  const list = screen.getByRole("list", { name: `${group} paths` });
+  return within(list).getByRole("checkbox", { name: new RegExp(path) }) as HTMLInputElement;
+}
+
 describe("GitActionsDialog", () => {
   beforeEach(() => {
     request.mockReset();
     pushToast.mockReset();
+    clearCommitDraft("th_1");
+    clearCommitDraft("th_2");
   });
 
   afterEach(cleanup);
@@ -164,8 +174,117 @@ describe("GitActionsDialog", () => {
       target: { value: "  Add the widget  " },
     });
     fireEvent.click(primary);
-    expect(run).toHaveBeenCalledWith("Add the widget", true);
+    expect(run).toHaveBeenCalledWith("Add the widget", true, null);
     expect(request.mock.calls.some(([body]) => body.type === "git_commit")).toBe(false);
+  });
+
+  /** A daemon that says what a staged rename was called, so files can be chosen. */
+  const CHOOSABLE: GitThreadStatus = {
+    ...STATUS,
+    staged: { count: 2, paths: ["src/widget.ts", "src/renamed.ts"], truncated: false },
+    unstaged: { count: 2, paths: ["src/app.ts", "src/widget.ts"], truncated: false },
+    untracked: { count: 1, paths: ["scratch.txt"], truncated: false },
+    staged_renames: [{ from: "src/old.ts", to: "src/renamed.ts" }],
+  };
+
+  it("commits exactly the files left checked, and describes the same ones", async () => {
+    respond((body) => {
+      if (body.type === "git_status") return { type: "git_status", status: CHOOSABLE };
+      if (body.type === "generate_git_commit_message") {
+        return { type: "generated_commit_message", message: "Widget" };
+      }
+      if (body.type === "git_commit") throw new Error("the hook failed");
+      throw new Error(`unexpected ${body.type}`);
+    });
+    renderActions();
+    await screen.findByText("feature/widget");
+    // Only staged files are on offer until unstaged changes are included.
+    expect(box("Staged", "src/widget.ts").checked).toBe(true);
+    expect(box("Untracked", "scratch.txt").disabled).toBe(true);
+    expect(box("Untracked", "scratch.txt").checked).toBe(false);
+    fireEvent.click(screen.getByLabelText("Include unstaged changes"));
+    expect(box("Untracked", "scratch.txt").checked).toBe(true);
+    fireEvent.click(box("Untracked", "scratch.txt"));
+
+    const chosen = ["src/widget.ts", "src/renamed.ts", "src/app.ts", "src/old.ts"];
+    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await waitFor(() =>
+      expect((screen.getByLabelText("Commit message") as HTMLTextAreaElement).value).toBe("Widget"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await screen.findByText("the hook failed");
+    for (const type of ["generate_git_commit_message", "git_commit"]) {
+      const sent = request.mock.calls.find(([body]) => body.type === type)?.[0];
+      expect(sent).toMatchObject({ include_unstaged: true, paths: chosen });
+    }
+    // The failed commit and a refresh keep the choice.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh git status" }));
+    await waitFor(() =>
+      expect(request.mock.calls.filter(([body]) => body.type === "git_status")).toHaveLength(2),
+    );
+    expect(box("Untracked", "scratch.txt").checked).toBe(false);
+  });
+
+  it("says that a chosen file is committed whole, and needs at least one", async () => {
+    respond(() => ({ type: "git_status", status: CHOOSABLE }));
+    renderActions();
+    await screen.findByText("feature/widget");
+    expect(screen.getAllByText("partly staged")).toHaveLength(2);
+    expect(screen.queryByText(/takes all its changes/)).toBeNull();
+    fireEvent.change(screen.getByLabelText("Commit message"), { target: { value: "Widget" } });
+    fireEvent.click(box("Staged", "src/renamed.ts"));
+    expect(screen.getByText(/1 chosen file is partly staged/)).toBeTruthy();
+    const commit = screen.getByRole("button", { name: "Commit" }) as HTMLButtonElement;
+    expect(commit.disabled).toBe(false);
+    fireEvent.click(box("Staged", "src/widget.ts"));
+    expect(screen.getByText("Choose at least one file to commit.")).toBeTruthy();
+    expect(commit.disabled).toBe(true);
+  });
+
+  it("offers no choice from a list that leaves files out, or to an older daemon", async () => {
+    let status: GitThreadStatus = {
+      ...CHOOSABLE,
+      untracked: { count: 400, paths: ["scratch.txt"], truncated: true },
+    };
+    respond(() => ({ type: "git_status", status }));
+    renderActions();
+    expect(await screen.findByText(/Too many changes to choose/)).toBeTruthy();
+    expect(screen.queryByRole("checkbox", { name: /scratch/ })).toBeNull();
+    status = STATUS;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh git status" }));
+    await waitFor(() => expect(screen.queryByText(/Too many changes to choose/)).toBeNull());
+    expect(screen.queryByRole("checkbox", { name: /widget/ })).toBeNull();
+  });
+
+  it("keeps a typed message when the panel closes, for its own thread only", async () => {
+    respond((body) => {
+      if (body.type === "git_status") return { type: "git_status", status: STATUS };
+      if (body.type === "git_commit") {
+        return {
+          type: "git_committed",
+          result: { commit: "abc", short_commit: "abc", subject: "Mine", status: STATUS },
+        };
+      }
+      throw new Error(`unexpected ${body.type}`);
+    });
+    const panel = (thread: ThreadSummary, open: boolean) => (
+      <GitActionsDialog summary={thread} open={open} onOpenChange={() => {}} />
+    );
+    const other = { ...THREAD, thread_id: "th_2" } as ThreadSummary;
+    const field = () => screen.getByLabelText("Commit message") as HTMLTextAreaElement;
+    const view = render(panel(THREAD, true));
+    await screen.findByText("feature/widget");
+    fireEvent.change(field(), { target: { value: "Mine" } });
+    view.rerender(panel(THREAD, false));
+    view.rerender(panel(other, true));
+    expect(field().value).toBe("");
+    view.rerender(panel(THREAD, true));
+    expect(field().value).toBe("Mine");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Commit" }).hasAttribute("disabled")).toBe(false),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() => expect(field().value).toBe(""));
   });
 
   it("uses the live status: a detached HEAD disables push and the PR dialog", async () => {

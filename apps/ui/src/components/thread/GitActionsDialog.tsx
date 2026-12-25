@@ -24,8 +24,19 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { ForgeApi, forgeLabel } from "@/features/forge/store";
 import { describeError, NO_MESSAGE } from "@/features/git-actions/chain";
-import { type ForgeContext, pullRequestBase } from "@/features/git-actions/logic";
-import { gitActionsApi, type PullRequestText } from "@/features/git-actions/store";
+import {
+  type CommitSelection,
+  commitSelection,
+  type ForgeContext,
+  pullRequestBase,
+} from "@/features/git-actions/logic";
+import {
+  clearCommitDraft,
+  editCommitDraft,
+  gitActionsApi,
+  type PullRequestText,
+  useCommitDraft,
+} from "@/features/git-actions/store";
 import { loadForgeContext } from "@/features/git-actions/useGitRepoState";
 import type { ForgeRepoRef, GitThreadStatus, ThreadSummary } from "@/gen";
 import { getClient, pushToast } from "@/lib/store/appStore";
@@ -41,17 +52,29 @@ function shownError(error: string, t: (key: "git.failed") => string): string {
 
 const forgeApi = () => new ForgeApi((request, options) => getClient().request(request, options));
 
-/** One group of changes: its exact count and the paths the daemon sent. */
+/**
+ * One group of changes: its exact count and the paths the daemon sent. With
+ * `choice`, each path has a checkbox; a path in two groups is one choice.
+ */
 function ChangeSet({
   label,
   count,
   paths,
   truncated,
+  choice,
 }: {
   label: string;
   count: number;
   paths: string[];
   truncated: boolean;
+  choice: {
+    /** The next commit can take this group at all. */
+    offered: boolean;
+    excluded: ReadonlySet<string>;
+    partly: ReadonlySet<string>;
+    disabled: boolean;
+    toggle: (path: string) => void;
+  } | null;
 }) {
   const { t } = useTranslation("dialogs");
   return (
@@ -62,11 +85,37 @@ function ChangeSet({
       </span>
       {paths.length === 0 ? null : (
         <ul className="q-git-paths" aria-label={t("git.paths", { label })}>
-          {paths.map((path) => (
-            <li key={path} className="q-mono">
-              {path}
-            </li>
-          ))}
+          {paths.map((path) =>
+            choice ? (
+              <li key={path}>
+                <label className={cn("q-git-path", !choice.offered && "off")}>
+                  <input
+                    type="checkbox"
+                    className="sr-only"
+                    checked={choice.offered && !choice.excluded.has(path)}
+                    disabled={!choice.offered || choice.disabled}
+                    onChange={() => choice.toggle(path)}
+                  />
+                  <span
+                    className={cn("q-check", choice.offered && !choice.excluded.has(path) && "on")}
+                    aria-hidden
+                  >
+                    {choice.offered && !choice.excluded.has(path) ? (
+                      <CheckIcon className="q-icon s14" strokeWidth={2} />
+                    ) : null}
+                  </span>
+                  <span className="q-mono">{path}</span>
+                  {choice.partly.has(path) ? (
+                    <span className="q-git-partly">{t("git.partlyStaged")}</span>
+                  ) : null}
+                </label>
+              </li>
+            ) : (
+              <li key={path} className="q-mono">
+                {path}
+              </li>
+            ),
+          )}
           {truncated ? (
             <li className="q-faint">{t("git.more", { count: count - paths.length })}</li>
           ) : null}
@@ -91,13 +140,17 @@ export function GitActionsDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /**
-   * A one-click chain that stopped for a message: the panel says why, and its
-   * primary button carries on with the message written here.
+   * A one-click chain that stopped for a message, or whose commit failed:
+   * the panel says why, and its primary button carries on with the message
+   * and files chosen here.
    */
   chain?: {
     label: string;
-    notice: string;
-    run: (message: string, includeUnstaged: boolean) => void;
+    notice?: string;
+    /** Why the commit failed the last time. */
+    error?: string;
+    /** `paths` is `null` for a commit of everything. */
+    run: (message: string, includeUnstaged: boolean, paths: string[] | null) => void;
     /** Opens Settings → Source control, where generation is switched on. */
     openSettings?: () => void;
   };
@@ -105,8 +158,6 @@ export function GitActionsDialog({
   const { t } = useTranslation(["dialogs", "common"]);
   const [status, setStatus] = useState<GitThreadStatus | null>(null);
   const [loading, setLoading] = useState(false);
-  const [message, setMessage] = useState("");
-  const [includeUnstaged, setIncludeUnstaged] = useState(false);
   const [busy, setBusy] = useState<null | "commit" | "push" | "both">(null);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -116,6 +167,17 @@ export function GitActionsDialog({
 
   const api = useMemo(gitActionsApi, []);
   const threadId = summary.thread_id;
+  // What was typed and chosen survives closing the panel; a commit clears it.
+  const draft = useCommitDraft(threadId);
+  const { message } = draft;
+  // The chain stages everything, so the panel continuing it starts that way.
+  const includeUnstaged = draft.includeUnstaged ?? chain !== undefined;
+  const selection: CommitSelection | null = status
+    ? commitSelection(status, includeUnstaged, draft.excluded)
+    : null;
+  const paths = selection?.paths ?? null;
+  // New files among chosen paths are only added with this on.
+  const stageAll = includeUnstaged || paths !== null;
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -129,16 +191,8 @@ export function GitActionsDialog({
     }
   }, [api, threadId]);
 
-  // The chain stages everything, so the panel continuing it starts the same way.
-  const continuing = chain !== undefined;
-  useEffect(() => {
-    if (open) setIncludeUnstaged(continuing);
-  }, [open, continuing]);
-
   useEffect(() => {
     if (!open) {
-      setMessage("");
-      setIncludeUnstaged(false);
       setError(null);
       setGenerationOff(false);
       setBusy(null);
@@ -153,13 +207,13 @@ export function GitActionsDialog({
     setError(null);
     setGenerationOff(false);
     try {
-      const generated = await api.generateCommitMessage(threadId, includeUnstaged, null);
+      const generated = await api.generateCommitMessage(threadId, stageAll, paths);
       if (!generated) {
         // Off never touches what the person typed; it only says why nothing
         // was written.
         setGenerationOff(true);
       } else {
-        setMessage(generated);
+        editCommitDraft(threadId, { message: generated });
       }
     } catch (cause) {
       setError(describeError(cause));
@@ -172,9 +226,9 @@ export function GitActionsDialog({
     setBusy("commit");
     setError(null);
     try {
-      const result = await api.commit(threadId, message, includeUnstaged, null);
+      const result = await api.commit(threadId, message, stageAll, paths);
       setStatus(result.status);
-      setMessage("");
+      clearCommitDraft(threadId);
       pushToast({
         title: t("git.committed", { commit: result.short_commit, subject: result.subject }),
         variant: "success",
@@ -211,9 +265,9 @@ export function GitActionsDialog({
     setBusy("both");
     setError(null);
     try {
-      const committed = await api.commit(threadId, message, includeUnstaged, null);
+      const committed = await api.commit(threadId, message, stageAll, paths);
       setStatus(committed.status);
-      setMessage("");
+      clearCommitDraft(threadId);
       pushToast({
         title: t("git.committed", { commit: committed.short_commit, subject: committed.subject }),
         variant: "success",
@@ -236,7 +290,30 @@ export function GitActionsDialog({
   const detached = status !== null && status.branch === null;
   const branch = status ? status.branch : (summary.branch ?? null);
   const canPush = busy === null && !loading && !detached && branch !== null;
-  const canCommit = message.trim().length > 0 && busy === null && !loading && !detached;
+  const canCommit =
+    message.trim().length > 0 && busy === null && !loading && !detached && !selection?.none;
+
+  const choice = (offered: boolean) =>
+    status && selection?.selectable
+      ? {
+          offered,
+          excluded: new Set(draft.excluded),
+          partly: new Set(
+            status.staged.paths.filter((path) => status.unstaged.paths.includes(path)),
+          ),
+          disabled: busy !== null,
+          toggle: (path: string) =>
+            editCommitDraft(threadId, {
+              excluded: draft.excluded.includes(path)
+                ? draft.excluded.filter((out) => out !== path)
+                : [...draft.excluded, path],
+            }),
+        }
+      : null;
+  // Files cannot be chosen from a list that leaves some out; an older daemon
+  // that cannot take a choice says nothing of it.
+  const tooMany =
+    status !== null && status.staged_renames !== undefined && selection?.selectable === false;
 
   return (
     <>
@@ -316,20 +393,30 @@ export function GitActionsDialog({
                     count={status.staged.count}
                     paths={status.staged.paths}
                     truncated={status.staged.truncated}
+                    choice={choice(true)}
                   />
                   <ChangeSet
                     label={t("git.unstaged")}
                     count={status.unstaged.count}
                     paths={status.unstaged.paths}
                     truncated={status.unstaged.truncated}
+                    choice={choice(includeUnstaged)}
                   />
                   <ChangeSet
                     label={t("git.untracked")}
                     count={status.untracked.count}
                     paths={status.untracked.paths}
                     truncated={status.untracked.truncated}
+                    choice={choice(includeUnstaged)}
                   />
                 </div>
+                {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
+                {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}
+                {selection && selection.whole.length > 0 ? (
+                  <p className="q-git-note">
+                    {t("git.takesWhole", { count: selection.whole.length })}
+                  </p>
+                ) : null}
               </div>
             ) : null}
 
@@ -353,12 +440,12 @@ export function GitActionsDialog({
                 value={message}
                 placeholder={t("git.messagePlaceholder")}
                 aria-label={t("git.commitMessage")}
-                onChange={(event) => setMessage(event.target.value)}
+                onChange={(event) => editCommitDraft(threadId, { message: event.target.value })}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
                     event.preventDefault();
                     if (!canCommit) return;
-                    if (chain) chain.run(message.trim(), includeUnstaged);
+                    if (chain) chain.run(message.trim(), stageAll, paths);
                     else void commit();
                   }
                 }}
@@ -370,7 +457,9 @@ export function GitActionsDialog({
                 type="checkbox"
                 className="sr-only"
                 checked={includeUnstaged}
-                onChange={(event) => setIncludeUnstaged(event.target.checked)}
+                onChange={(event) =>
+                  editCommitDraft(threadId, { includeUnstaged: event.target.checked })
+                }
               />
               <span className={cn("q-check", includeUnstaged && "on")} aria-hidden>
                 {includeUnstaged ? <CheckIcon className="q-icon s14" strokeWidth={2} /> : null}
@@ -383,7 +472,7 @@ export function GitActionsDialog({
                 {t("git.generationOff")}
               </p>
             ) : null}
-            {chain ? (
+            {chain?.notice ? (
               <div className="q-git-notice" role="status">
                 <p className="q-faint q-git-notice-text">{chain.notice}</p>
                 {chain.openSettings ? (
@@ -397,9 +486,9 @@ export function GitActionsDialog({
                 ) : null}
               </div>
             ) : null}
-            {error ? (
+            {(error ?? chain?.error) ? (
               <div className="q-banner err wrap" role="alert">
-                {shownError(error, t)}
+                {shownError(error ?? chain?.error ?? NO_MESSAGE, t)}
               </div>
             ) : null}
           </DialogBody>
@@ -414,7 +503,7 @@ export function GitActionsDialog({
             </Button>
             {chain ? (
               <Button
-                onClick={() => chain.run(message.trim(), includeUnstaged)}
+                onClick={() => chain.run(message.trim(), stageAll, paths)}
                 disabled={!canCommit}
               >
                 <GitCommitHorizontalIcon className="q-icon s14" aria-hidden />
@@ -771,13 +860,17 @@ export function CreatePullRequestDialog({
   );
 }
 
-/** Confirms pushing straight to a default branch before running the git chain. */
+/**
+ * Confirms pushing straight to a default branch before running the git chain,
+ * and, with `newBranch`, offers to move the work to a branch of its own.
+ */
 export function GitDefaultBranchConfirmDialog({
   open,
   title,
   description,
   cancelLabel,
   continueLabel,
+  newBranch,
   onCancel,
   onContinue,
 }: {
@@ -786,9 +879,22 @@ export function GitDefaultBranchConfirmDialog({
   description: string;
   cancelLabel: string;
   continueLabel: string;
+  newBranch?: {
+    suggested: string;
+    fieldLabel: string;
+    actionLabel: string;
+    note?: string;
+    onCreate: (name: string) => void;
+  };
   onCancel: () => void;
   onContinue: () => void;
 }) {
+  // `null` until the person types: the suggestion may arrive after the dialog.
+  const [typed, setTyped] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open) setTyped(null);
+  }, [open]);
+  const name = (typed ?? newBranch?.suggested ?? "").trim();
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onCancel()}>
       <DialogContent>
@@ -796,11 +902,34 @@ export function GitDefaultBranchConfirmDialog({
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
-        <DialogFooter>
+        {newBranch ? (
+          <DialogBody>
+            <label className="q-field q-field-block">
+              <span className="t">{newBranch.fieldLabel}</span>
+              <input
+                className="q-input q-mono"
+                value={typed ?? newBranch.suggested}
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                onChange={(event) => setTyped(event.target.value)}
+              />
+              {newBranch.note ? <span className="s">{newBranch.note}</span> : null}
+            </label>
+          </DialogBody>
+        ) : null}
+        <DialogFooter className={newBranch ? "flex-wrap" : undefined}>
           <Button variant="ghost" onClick={onCancel}>
             {cancelLabel}
           </Button>
-          <Button onClick={onContinue}>{continueLabel}</Button>
+          <Button variant={newBranch ? "secondary" : undefined} onClick={onContinue}>
+            {continueLabel}
+          </Button>
+          {newBranch ? (
+            <Button onClick={() => newBranch.onCreate(name)} disabled={!name}>
+              {newBranch.actionLabel}
+            </Button>
+          ) : null}
         </DialogFooter>
       </DialogContent>
     </Dialog>

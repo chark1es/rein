@@ -52,6 +52,7 @@ mod ids;
 pub mod import;
 pub mod instructions;
 pub mod issues;
+mod journal_space;
 pub mod legacy;
 pub mod library_sync;
 pub mod local_servers;
@@ -97,7 +98,7 @@ pub use blob::{
 };
 pub use browser::{
     BrowserAgentSettings, BrowserCallError, BrowserCallResult, BrowserOp, BrowserRequest,
-    MAX_BROWSER_IMAGE, MAX_BROWSER_TEXT,
+    BrowserScroll, MAX_BROWSER_IMAGE, MAX_BROWSER_TEXT,
 };
 pub use client::{ClientFrame, ClientRequest, QueueAction, QueueDirection};
 pub use common::{
@@ -138,7 +139,8 @@ pub use fs::{
 };
 pub use git_actions::{
     GitChangeSet, GitCommitResult, GitOperation, GitPrCandidate, GitPushResult, GitPushTarget,
-    GitSettings, GitTarget, GitThreadStatus, MAX_GIT_PATHS,
+    GitRename, GitSettings, GitTarget, GitThreadStatus, MAX_GIT_PATHS, MissingWorktree,
+    WorktreeRestore,
 };
 pub use goals::{
     GOAL_OBJECTIVE_MAX, GOAL_TURN_CAP, GoalCommand, GoalDriver, GoalHalt, GoalStatus, GoalSupport,
@@ -183,6 +185,7 @@ pub use instructions::{
     InstructionsRequest, ThreadInstructionStatus, ThreadInstructions,
 };
 pub use issues::*;
+pub use journal_space::JournalSpace;
 pub use local_servers::{
     LocalServer, LocalServerDiscovery, LocalServerSource, LocalServersRequest, LocalServersView,
     PreviewTunnelSettings, TUNNEL_CHUNK, TUNNEL_WINDOW, TunnelAvailability, TunnelCloseReason,
@@ -190,11 +193,11 @@ pub use local_servers::{
 pub use mcp::{
     AgentToolSettings, McpAppCsp, McpAppDocument, McpAppPermissions, McpAppRef, McpAppToolInfo,
     McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle, McpImportCandidate,
-    McpImportConflict, McpImportPreview, McpMachineToggle, McpRequest, McpSecretInput,
-    McpServerExpected, McpServerInput, McpServerPatch, McpServerStatusKind, McpServerView,
-    McpShareApproval, McpSharePolicy, McpShareView, McpTestCallResult, McpToolInfo,
-    McpTransportInput, McpTransportView, OutsideAgentLevel, OutsideAgentSettings,
-    OutsideAgentSignIn, OutsideAgentView,
+    McpImportConflict, McpImportNotes, McpImportPreview, McpImportSkipped, McpMachineToggle,
+    McpRequest, McpSecretInput, McpServerExpected, McpServerInput, McpServerPatch,
+    McpServerStatusKind, McpServerView, McpShareApproval, McpSharePolicy, McpShareView,
+    McpTestCallResult, McpToolInfo, McpTransportInput, McpTransportView, OutsideAgentLevel,
+    OutsideAgentSettings, OutsideAgentSignIn, OutsideAgentView,
 };
 pub use mcp_sync::{
     McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,

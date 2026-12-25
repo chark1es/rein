@@ -11,8 +11,23 @@ import {
   speechRecognitionCtor,
 } from "./engine";
 
-/** Longest a recording may run; T3 Code stops at the same mark. */
-export const MAX_RECORDING_MS = 5 * 60 * 1000;
+/**
+ * Longest a recording may run. The host's whole call to the provider has
+ * 120 s, and some transcription models refuse audio over about 23 minutes.
+ */
+export const MAX_RECORDING_MS = 20 * 60 * 1000;
+
+/** Plenty for speech, and far under the host's size limit at the longest length. */
+const AUDIO_BITS_PER_SECOND = 32_000;
+
+/** Stops this far under the host's limit: the last second and the file's end still come. */
+const SIZE_MARGIN = 512 * 1024;
+
+/**
+ * How long the microphone may be muted before the recording ends. Systems mute
+ * it for a moment when it opens or changes hands.
+ */
+export const MUTED_GRACE_MS = 1_000;
 
 /**
  * How long the client waits for the host's transcript: the host gives the
@@ -30,6 +45,8 @@ export type DictationFailure =
   | { kind: "noMicrophone" }
   /** The recording stopped by itself (the microphone went away). */
   | { kind: "interrupted" }
+  /** The system or a hardware switch muted the microphone: only silence comes. */
+  | { kind: "muted" }
   /** The browser's speech service did not answer. */
   | { kind: "service" }
   /**
@@ -53,6 +70,8 @@ export type DictationCallbacks = {
   /** The finished transcript; empty when nothing was said. */
   onText: (text: string) => void;
   onFailure: (failure: DictationFailure) => void;
+  /** The recording reached its limit: it is transcribed, later words were not heard. */
+  onLimit?: () => void;
 };
 
 /** One recording, from the press to the transcript. */
@@ -62,9 +81,9 @@ export type DictationSession = {
   /** Stops at once and delivers nothing. */
   discard: () => void;
   /**
-   * The connection went away. A recording still being made is discarded;
-   * one already finished and on its way to the host fails as
-   * `disconnected`, keeping the audio, instead of being lost.
+   * The host is out of reach. One already finished and on its way there fails
+   * as `disconnected`, keeping the audio, instead of being lost. One still
+   * being made goes on: it needs the host only once it is stopped.
    */
   suspend: () => void;
 };
@@ -111,6 +130,9 @@ function guard(callbacks: DictationCallbacks) {
     },
     phase(phase: DictationPhase) {
       if (!over) callbacks.onPhase(phase);
+    },
+    limit() {
+      if (!over) callbacks.onLimit?.();
     },
     text(text: string) {
       if (over) return;
@@ -179,6 +201,7 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
     queueMicrotask(() => out.fail({ kind: "service" }));
   }
   timer = setTimeout(() => {
+    out.limit();
     out.phase("transcribing");
     recognition.stop();
   }, MAX_RECORDING_MS);
@@ -261,7 +284,7 @@ async function transcribeOnHost(
       return;
     }
     if (!blob) {
-      const failure = uploader.getSnapshot().failure;
+      const { failure } = uploader.getSnapshot();
       const described = failure ? describeUploadFailure(failure, file.name) : null;
       // An upload refused for its size or name fails the same way again;
       // one that broke on the way (a lost connection, an unanswered chunk)
@@ -326,19 +349,28 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
   let recorder: MediaRecorder | null = null;
   let uploader: AttachmentUploader | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let mutedTimer: ReturnType<typeof setTimeout> | null = null;
   let stopRequested = false;
+  /** The host was out of reach when the recording was stopped. */
+  let suspended = false;
   /** The finished recording, once it is on its way to the host. */
   let finished: Blob | null = null;
   const chunks: Blob[] = [];
+  let recorded = 0;
 
   const release = () => {
     if (timer) clearTimeout(timer);
+    if (mutedTimer) clearTimeout(mutedTimer);
     for (const track of stream?.getTracks() ?? []) track.stop();
     stream = null;
   };
 
   const transcribe = (recording: Blob) => {
     finished = recording;
+    if (suspended) {
+      out.fail({ kind: "disconnected", recording });
+      return Promise.resolve();
+    }
     return transcribeOnHost(recording, out, (started) => {
       uploader = started;
     });
@@ -349,6 +381,14 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
     stopRequested = true;
     if (recorder && recorder.state !== "inactive") recorder.stop();
     else release();
+  };
+
+  /** The recording may not grow any further: what was said so far is transcribed. */
+  const limit = () => {
+    if (stopRequested) return;
+    out.limit();
+    out.phase("transcribing");
+    stop();
   };
 
   // The recorder failed, or stopped without being asked (the microphone was
@@ -379,7 +419,10 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
     const mimeType = recordingMimeType();
     let active: MediaRecorder;
     try {
-      active = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      active = new MediaRecorder(stream, {
+        ...(mimeType ? { mimeType } : {}),
+        audioBitsPerSecond: AUDIO_BITS_PER_SECOND,
+      });
     } catch {
       // The encoder was refused: nothing can be recorded on this device.
       release();
@@ -388,7 +431,11 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
     }
     recorder = active;
     active.ondataavailable = (event) => {
-      if (event.data.size > 0) chunks.push(event.data);
+      if (event.data.size === 0) return;
+      chunks.push(event.data);
+      recorded += event.data.size;
+      // A recorder may ignore the bit rate asked for.
+      if (recorded >= MAX_DICTATION_BYTES - SIZE_MARGIN) limit();
     };
     active.onerror = () => {
       if (out.over) return;
@@ -422,7 +469,22 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       return;
     }
     out.phase("listening");
-    timer = setTimeout(stop, MAX_RECORDING_MS);
+    timer = setTimeout(limit, MAX_RECORDING_MS);
+    for (const track of stream.getTracks()) {
+      track.onmute = () => {
+        if (mutedTimer) clearTimeout(mutedTimer);
+        mutedTimer = setTimeout(() => {
+          if (stopRequested || out.over) return;
+          out.fail({ kind: "muted" });
+          stop();
+        }, MUTED_GRACE_MS);
+      };
+      track.onunmute = () => {
+        if (mutedTimer) clearTimeout(mutedTimer);
+        mutedTimer = null;
+      };
+      if (track.muted) track.onmute(new Event("mute"));
+    }
   })();
 
   return {
@@ -438,16 +500,14 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       release();
     },
     suspend() {
-      const recording = finished;
-      if (!recording) {
-        // Still recording: nothing finished to keep; stop cleanly.
-        out.end();
-        stop();
-        release();
+      if (!finished) {
+        // Stopped, with the recorder still handing over the last second:
+        // that recording is kept instead of sent.
+        suspended = stopRequested;
         return;
       }
       uploader?.cancel();
-      out.fail({ kind: "disconnected", recording });
+      out.fail({ kind: "disconnected", recording: finished });
     },
   };
 }

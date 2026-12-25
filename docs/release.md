@@ -200,7 +200,13 @@ downloaded. When `latest.json` names a newer version the app downloads the
 signed bundle in the background to `updates/` in its cache folder, verifies it
 against `plugins.updater.pubkey`, and shows "rein X.Y.Z is available" with
 **Restart to update** and **Later**. The download stays on disk, not in memory,
-until you restart. Restarting reads the file back and verifies it before
+until you restart. A download that breaks off is tried up to three more times
+(after 2, 4 and 8 seconds) and continues from the bytes it has. A verified
+download outlives the app: after a relaunch without installing, the next check
+that offers the same version verifies the file again instead of fetching it. A
+bundle that arrives but can't be used (a bad signature, a full disk) is left
+alone by the background checks for 24 hours; **Retry** and **Check for updates**
+still fetch it (ADR-261). Restarting reads the file back and verifies it before
 anything stops; a file the OS cleared, or one cut short or corrupt, is
 downloaded again first, and if that fails nothing is stopped and the download
 can be retried. The installer verifies the same bytes again and relaunches.
@@ -290,9 +296,11 @@ A brief GitHub failure does not fail the update (ADR-227). The release lookup
 and each download are tried up to three more times, waiting 2, 4 and 8 seconds
 (longer when GitHub answers with `Retry-After`, up to a minute), after a 5xx,
 429 or 408 answer or a download that broke off. A broken download resumes with
-`Range` from the bytes it already has. No answer at all (offline, DNS, refused),
-a connection that stalls for 30 seconds, any other 4xx and a checksum mismatch
-fail at once. A connection that keeps sending but at less than 256 KiB a minute
+`Range` from the bytes it already has, and a server that can't be reached in
+the middle of one (a Wi-Fi drop) counts as brief too. With nothing downloaded
+yet, no answer (offline, DNS, refused) is tried once more after 2 seconds. A
+connection that stalls for 30 seconds, any other 4xx and a checksum mismatch
+fail at once (ADR-261). A connection that keeps sending but at less than 256 KiB a minute
 is dropped and resumed on a new connection (up to ten times; after that the
 download carries on at whatever pace the link gives). Resumed bytes go through
 the same signature and checksum check, so a resume can never install anything

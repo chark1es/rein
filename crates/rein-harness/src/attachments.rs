@@ -7,6 +7,12 @@
 //! attachment tells the model the absolute path it was materialised at, even
 //! when a native block also carries the bytes.
 //!
+//! Only a PNG, JPEG, GIF or WebP counts as an image here. Anything else
+//! (HEIC, AVIF, BMP, TIFF, SVG) goes by path: no provider takes those, and an
+//! image a provider refuses stays in the conversation and fails every later
+//! turn of the thread. [`native_image`] holds the inlined ones to that rule by
+//! their bytes (ADR-253).
+//!
 //! | Harness | Images | PDFs and other files |
 //! | --- | --- | --- |
 //! | Claude Code | native `image` block (base64) | path reference |
@@ -15,15 +21,34 @@
 //! | Antigravity (ACP) | image block when the capability negotiated | path reference |
 
 use std::path::Path;
+use std::sync::Mutex;
 
+use image::{DynamicImage, ImageFormat};
 use rein_protocol::HarnessKind;
 
-use crate::AttachmentRef;
+use crate::image_decode::{self, DecodedImage};
+use crate::{AttachmentRef, HarnessError};
+
+/// The longest side of an image sent in a message. Anthropic refuses a larger
+/// one once a request holds more than 20 images, and Claude Code forwards an
+/// image steered into a running turn unchanged, so one phone photo would break
+/// every later request of its conversation (t3code #19364).
+const MAX_IMAGE_SIDE: u32 = 2_000;
+
+/// The most bytes one image sent in a message may have: 5 MB once base64
+/// encoded, the smallest per-image limit of the providers behind Claude Code.
+const MAX_IMAGE_BYTES: usize = 5_000_000 / 4 * 3;
+
+/// The most image bytes one message carries; the rest go by path.
+const MAX_TOTAL_IMAGE_BYTES: usize = 80 * 1024 * 1024;
+
+/// The JPEG quality of a fitted photo.
+const JPEG_QUALITY: u8 = 85;
 
 /// What kind of content an attachment holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachmentClass {
-    /// Raster image; a harness may accept it natively.
+    /// An image format every provider reads; a harness may accept it natively.
     Image,
     /// PDF or another document that some harnesses accept natively.
     Document,
@@ -39,7 +64,10 @@ impl AttachmentClass {
         } else {
             media_type.to_ascii_lowercase()
         };
-        if media_type.starts_with("image/") {
+        if matches!(
+            media_type.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+        ) {
             Self::Image
         } else if media_type == "application/pdf" {
             Self::Document
@@ -89,6 +117,135 @@ pub fn media_type(attachment: &AttachmentRef) -> String {
         return attachment.media_type.clone();
     }
     media_type_from_path(&attachment.path).to_owned()
+}
+
+/// An image ready to travel inside a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeImage {
+    /// The media type of `bytes`, read from them and not from a file name.
+    pub media_type: &'static str,
+    /// The encoded image.
+    pub bytes: Vec<u8>,
+}
+
+/// Counts the image bytes of one message against its limit.
+#[derive(Debug, Default)]
+pub struct ImageBudget {
+    used: usize,
+}
+
+impl ImageBudget {
+    /// [`native_image`], unless the message is full.
+    pub fn take(&mut self, attachment: &AttachmentRef) -> Option<NativeImage> {
+        let image = native_image(attachment)?;
+        let used = self.used.saturating_add(image.bytes.len());
+        if used > MAX_TOTAL_IMAGE_BYTES {
+            return None;
+        }
+        self.used = used;
+        Some(image)
+    }
+}
+
+/// The image to put in a message for `attachment`, or `None` when it has to go
+/// by path alone: another kind of file, bytes that do not decode, or an image
+/// over the decode budget.
+///
+/// An image within the limits is sent byte for byte. A larger one is fitted
+/// for the message only; the attached file and its path line stay the
+/// original. Blocking: it decodes, so call it off the async workers.
+pub fn native_image(attachment: &AttachmentRef) -> Option<NativeImage> {
+    if AttachmentClass::of(&media_type(attachment), &attachment.path) != AttachmentClass::Image {
+        return None;
+    }
+    // One decode at a time, as each may hold hundreds of megabytes.
+    static DECODING: Mutex<()> = Mutex::new(());
+    let _turn = DECODING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let image = image_decode::decode(&attachment.path)?;
+    let media_type = match image.format {
+        ImageFormat::Png => "image/png",
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::Gif => "image/gif",
+        ImageFormat::WebP => "image/webp",
+        _ => return None,
+    };
+    let length = std::fs::metadata(&attachment.path).ok()?.len();
+    if image.pixels.width().max(image.pixels.height()) <= MAX_IMAGE_SIDE
+        && length <= MAX_IMAGE_BYTES as u64
+    {
+        let bytes = std::fs::read(&attachment.path).ok()?;
+        return Some(NativeImage { media_type, bytes });
+    }
+    fit_image(image)
+}
+
+/// Shrinks an image to the message limits. A drawing or a screenshot (PNG,
+/// GIF, or anything see-through) stays a PNG while that is small enough; the
+/// rest becomes a JPEG.
+fn fit_image(image: DecodedImage) -> Option<NativeImage> {
+    let DecodedImage {
+        mut pixels,
+        orientation,
+        format,
+    } = image;
+    let side = pixels.width().max(pixels.height());
+    if side >= MAX_IMAGE_SIDE * 2 {
+        // Averages whole pixels, without the float copy a filter makes of an
+        // image this size.
+        pixels = pixels.thumbnail(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE);
+    } else if side > MAX_IMAGE_SIDE {
+        pixels = pixels.resize(
+            MAX_IMAGE_SIDE,
+            MAX_IMAGE_SIDE,
+            image::imageops::FilterType::CatmullRom,
+        );
+    }
+    pixels.apply_orientation(orientation);
+    let lossless =
+        matches!(format, ImageFormat::Png | ImageFormat::Gif) || pixels.color().has_alpha();
+    if lossless && let Some(image) = encode(&pixels, ImageFormat::Png) {
+        return Some(image);
+    }
+    encode(&pixels, ImageFormat::Jpeg)
+}
+
+/// Encodes `pixels`, or `None` when the result is over [`MAX_IMAGE_BYTES`].
+fn encode(pixels: &DynamicImage, format: ImageFormat) -> Option<NativeImage> {
+    let mut bytes = Vec::new();
+    let media_type = if format == ImageFormat::Png {
+        pixels
+            .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+            .ok()?;
+        "image/png"
+    } else {
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY)
+            .encode_image(&pixels.to_rgb8())
+            .ok()?;
+        "image/jpeg"
+    };
+    (bytes.len() <= MAX_IMAGE_BYTES).then_some(NativeImage { media_type, bytes })
+}
+
+/// Runs a prompt `build` that may decode attachments, off the async workers
+/// when there are any.
+pub(crate) async fn build_off_thread<T: Send + 'static>(
+    harness: HarnessKind,
+    attachments: Vec<AttachmentRef>,
+    build: impl FnOnce(&[AttachmentRef]) -> Result<T, HarnessError> + Send + 'static,
+) -> Result<T, HarnessError> {
+    if attachments.is_empty() {
+        return build(&attachments);
+    }
+    tokio::task::spawn_blocking(move || build(&attachments))
+        .await
+        .unwrap_or_else(|error| {
+            Err(HarnessError::Protocol {
+                harness,
+                message: format!("could not prepare the attachments: {error}"),
+            })
+        })
 }
 
 /// The prompt line that tells the model where the bytes live.
@@ -243,6 +400,118 @@ mod tests {
             AttachmentClass::of("", Path::new("/tmp/a.bin")),
             AttachmentClass::Other
         );
+    }
+
+    #[test]
+    fn a_format_no_provider_reads_goes_by_path() {
+        for media_type in [
+            "image/heif",
+            "image/heic",
+            "image/avif",
+            "image/bmp",
+            "image/tiff",
+            "image/svg+xml",
+        ] {
+            assert_eq!(
+                AttachmentClass::of(media_type, Path::new("/tmp/a.png")),
+                AttachmentClass::Other,
+                "{media_type}"
+            );
+        }
+        assert_eq!(
+            AttachmentClass::of("image/jpg", Path::new("/tmp/a")),
+            AttachmentClass::Image
+        );
+    }
+
+    fn encoded(pixels: DynamicImage, format: ImageFormat) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut bytes, format).expect("encode");
+        bytes.into_inner()
+    }
+
+    fn sized(image: &NativeImage) -> (u32, u32) {
+        let decoded = image::load_from_memory(&image.bytes).expect("decode");
+        (decoded.width(), decoded.height())
+    }
+
+    #[test]
+    fn an_image_within_the_limits_is_sent_byte_for_byte() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("small.png");
+        let bytes = encoded(DynamicImage::new_rgb8(40, 30), ImageFormat::Png);
+        std::fs::write(&path, &bytes).expect("write");
+        // The type comes from the bytes, whatever the blob claims.
+        let image = native_image(&attachment(path.to_str().unwrap(), "image/jpeg"));
+        assert_eq!(
+            image,
+            Some(NativeImage {
+                media_type: "image/png",
+                bytes
+            })
+        );
+    }
+
+    #[test]
+    fn a_large_image_is_fitted_and_its_file_left_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, format, media_type, size, fitted) in [
+            // A phone screenshot and a phone photo.
+            (
+                "a.png",
+                ImageFormat::Png,
+                "image/png",
+                (1290, 2796),
+                (923, 2000),
+            ),
+            (
+                "b.jpg",
+                ImageFormat::Jpeg,
+                "image/jpeg",
+                (4032, 3024),
+                (2000, 1500),
+            ),
+        ] {
+            let path = dir.path().join(name);
+            let bytes = encoded(DynamicImage::new_rgb8(size.0, size.1), format);
+            std::fs::write(&path, &bytes).expect("write");
+            let image =
+                native_image(&attachment(path.to_str().unwrap(), media_type)).expect("an image");
+            assert_eq!(image.media_type, media_type);
+            assert_eq!(sized(&image), fitted);
+            assert_eq!(std::fs::read(&path).expect("read"), bytes);
+        }
+    }
+
+    #[test]
+    fn a_fitted_photo_is_turned_upright() {
+        let image = fit_image(DecodedImage {
+            pixels: DynamicImage::new_rgb8(4000, 3000),
+            orientation: image::metadata::Orientation::Rotate90,
+            format: ImageFormat::Jpeg,
+        })
+        .expect("an image");
+        assert_eq!(sized(&image), (1500, 2000));
+    }
+
+    #[test]
+    fn bytes_that_do_not_decode_are_never_inlined() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let whole = encoded(DynamicImage::new_rgb8(64, 64), ImageFormat::Png);
+        for (name, bytes) in [
+            ("empty.png", b"".as_slice()),
+            ("header.png", b"\x89PNG".as_slice()),
+            ("cut.png", &whole[..whole.len() / 2]),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).expect("write");
+            assert_eq!(
+                native_image(&attachment(path.to_str().unwrap(), "image/png")),
+                None,
+                "{name}"
+            );
+        }
+        assert_eq!(native_image(&attachment("/nowhere/a.png", "")), None);
     }
 
     #[test]

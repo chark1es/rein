@@ -118,6 +118,8 @@ struct Inner {
     clear_lock: Mutex<()>,
     /// Scheduled tasks whose threads keep their worktrees through a clear.
     schedules: std::sync::Mutex<Option<Arc<crate::schedules::ScheduleService>>>,
+    /// The daemon's terminals: a clear ends the idle ones in its checkout.
+    terminals: std::sync::Mutex<Option<Arc<crate::terminal::TerminalManager>>>,
     watcher: std::sync::Mutex<Option<JoinHandle<()>>>,
     /// This machine's worktree settings, for the location a clear's trash
     /// folder may sit in (ADR-208).
@@ -442,6 +444,7 @@ impl WorktreeTracker {
                 recent: std::sync::Mutex::new(HashMap::new()),
                 clear_lock: Mutex::new(()),
                 schedules: std::sync::Mutex::new(None),
+                terminals: std::sync::Mutex::new(None),
                 watcher: std::sync::Mutex::new(None),
                 settings: std::sync::Mutex::new(None),
                 closed: AtomicBool::new(false),
@@ -468,6 +471,12 @@ impl WorktreeTracker {
     /// checkout from a clear.
     pub fn set_schedule_service(&self, service: Arc<crate::schedules::ScheduleService>) {
         *lock(&self.inner.schedules) = Some(service);
+    }
+
+    /// Installs the terminals, so a clear can end the shells left at their
+    /// prompt in the checkout it removes (ADR-258).
+    pub fn set_terminals(&self, terminals: Arc<crate::terminal::TerminalManager>) {
+        *lock(&self.inner.terminals) = Some(terminals);
     }
 
     /// Starts the observation watcher over the thread event stream.
@@ -528,13 +537,7 @@ impl WorktreeTracker {
                 if repo == worktree {
                     return None;
                 }
-                let branch = git::run_with_timeout(
-                    &worktree,
-                    ["symbolic-ref", "--quiet", "--short", "HEAD"],
-                    GIT_BUDGET,
-                )
-                .ok()
-                .filter(|branch| !branch.is_empty());
+                let branch = git::current_branch(&worktree, GIT_BUDGET).ok().flatten();
                 Some((repo, branch))
             }
         })
@@ -803,7 +806,12 @@ impl Inner {
     async fn handle_wire(self: &Arc<Self>, wire: WireEvent) {
         match wire.event {
             Event::TurnStarted { thread_id, .. } => self.turn_started(&thread_id).await,
-            Event::TurnCompleted { thread_id, .. } => self.turn_completed(&thread_id).await,
+            Event::TurnCompleted { thread_id, .. } => {
+                // The agent may have committed or switched branches; that is
+                // what a removed worktree comes back to (ADR-264).
+                self.threads.note_checkout(&thread_id).await;
+                self.turn_completed(&thread_id).await;
+            }
             Event::ToolCall {
                 thread_id,
                 tool_call,
@@ -1212,6 +1220,27 @@ impl Inner {
             Some(LiveUse::ThreadWorkspace)
         } else {
             None
+        }
+    }
+
+    /// Has every thread that works in the checkout at `path` record what is
+    /// checked out there.
+    async fn note_checkouts(&self, path: &str) {
+        let threads = self.threads.list_threads(&thread_filter()).await;
+        let checkout = PathBuf::from(path);
+        let there = tokio::task::spawn_blocking(move || {
+            threads
+                .into_iter()
+                .filter(|summary| {
+                    workspace_forms(Path::new(&summary.workspace_path)).contains(&checkout)
+                })
+                .map(|summary| summary.thread_id)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        for thread_id in there {
+            self.threads.note_checkout(&thread_id).await;
         }
     }
 
@@ -2078,12 +2107,8 @@ fn any_ref_contains(repo: &Path, sha: &str) -> Result<bool, String> {
 /// `git worktree remove`, so a checkout detached or replaced after preflight is
 /// still caught. Both callers report the same reasons.
 fn verify_checkout(path: &Path, repo: &Path, branch: Option<&str>) -> Result<(), String> {
-    match git::run_with_timeout(
-        path,
-        ["symbolic-ref", "--short", "-q", "HEAD"],
-        CLEAR_GIT_TIMEOUT,
-    ) {
-        Ok(current) => {
+    match git::current_branch(path, CLEAR_GIT_TIMEOUT) {
+        Ok(Some(current)) => {
             if let Some(branch) = branch
                 && current != *branch
             {
@@ -2093,7 +2118,7 @@ fn verify_checkout(path: &Path, repo: &Path, branch: Option<&str>) -> Result<(),
         Err(error) if git::timed_out(&error) => return Err(error),
         // A detached HEAD can hold commits no branch reaches; removing the
         // checkout would leave them unreachable.
-        Err(_) => {
+        Ok(None) | Err(_) => {
             let sha = git::run_with_timeout(path, ["rev-parse", "HEAD"], CLEAR_GIT_TIMEOUT)?;
             if !any_ref_contains(repo, &sha)? {
                 return Err("detached HEAD has commits on no branch".into());
@@ -2215,6 +2240,20 @@ fn branch_delete_failure(branch: &str, why: &str) -> String {
 /// [`git::SAFETY_CONFIG`] keeps a filesystem monitor or the untracked cache
 /// from hiding anything from that `git status` either.
 fn worktree_remove(repo: &Path, path: &Path, force: bool) -> Result<(), String> {
+    // In place this deletes the whole tree (a big `node_modules`, `target`
+    // or `.venv`), which can take minutes: only the leak guard bounds it
+    // (ADR-208). After a move aside it only drops the registration.
+    worktree_remove_within(repo, path, force, crate::process_tree::LONG_WRITE_CEILING)
+}
+
+/// [`worktree_remove`] with a deadline of its own, also for a settled
+/// subagent's checkout (ADR-250).
+pub(crate) fn worktree_remove_within(
+    repo: &Path,
+    path: &Path,
+    force: bool,
+    limit: Duration,
+) -> Result<(), String> {
     let mut args: Vec<&OsStr> = git::SAFETY_CONFIG
         .into_iter()
         .chain(git::mode_config(path).iter().copied())
@@ -2232,10 +2271,36 @@ fn worktree_remove(repo: &Path, path: &Path, force: bool) -> Result<(), String> 
         args.push(OsStr::new("--force"));
     }
     args.push(path.as_os_str());
-    // In place this deletes the whole tree (a big `node_modules`, `target`
-    // or `.venv`), which can take minutes: only the leak guard bounds it
-    // (ADR-208). After a move aside it only drops the registration.
-    git::run_with_timeout(repo, args, crate::process_tree::LONG_WRITE_CEILING).map(|_| ())
+    git::run_with_timeout(repo, args, limit).map(|_| ())
+}
+
+/// Refuses a clean checkout at `path` whose removal would still lose work: a
+/// git operation is unfinished, or its commits are on no branch. Blocking.
+pub(crate) fn verify_holds_no_loose_work(repo: &Path, path: &Path) -> Result<(), String> {
+    let (_, registrations) = snapshot(repo, &git::CommonDirs::default())?;
+    verify_no_operation(&registrations, &git::norm(path))?;
+    verify_checkout(path, repo, None)
+}
+
+/// Drops the registration a checkout's folder left behind at `path`, if there
+/// is one, and no other: never a prune of the repository. Without `force`, one
+/// that still holds work is kept and refused. Blocking.
+pub(crate) fn drop_missing_registration(
+    repo: &Path,
+    path: &Path,
+    force: bool,
+) -> Result<(), String> {
+    let (_, registrations) = snapshot(repo, &git::CommonDirs::default())?;
+    let listed = git::norm_listed(path);
+    let Some(own) = exact_registration(&registrations, &listed) else {
+        return Ok(());
+    };
+    if !force {
+        verify_no_operation(&registrations, &listed)?;
+        verify_missing_registration(repo, own)?;
+        verify_nothing_staged(&registrations, &listed, own)?;
+    }
+    drop_registration(repo, &listed, force)
 }
 
 /// Whether two paths name the same directory entry (without following a final
@@ -2531,8 +2596,17 @@ where
         Some(LiveUse::ScheduledThread) => return Err(SCHEDULED_THREAD.into()),
         None => {}
     }
+    // The last look before the folder goes: with it, a message to one of its
+    // threads brings the worktree back (ADR-264).
+    inner.note_checkouts(&path).await;
     let data_dir = inner.data_dir.clone();
     let trash_roots = inner.trash_roots();
+    // A shell left at its prompt in the checkout outlives the thread's view
+    // (ADR-258) and would only make the clear say the folder is in use.
+    let terminals = lock(&inner.terminals).clone();
+    if let Some(terminals) = terminals {
+        terminals.close_idle_in(Path::new(&path)).await;
+    }
     match tokio::task::spawn_blocking(move || {
         execute(
             &entry,

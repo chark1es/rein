@@ -1,8 +1,10 @@
 //! Local daemon lifecycle (ADR-001, ADR-019).
 //!
-//! The shell owns exactly one process decision: if a local daemon is not
-//! answering on the loopback port, start the bundled `reind` sidecar. It reads
+//! The shell owns exactly one process decision: if no daemon of this user
+//! answers on this computer, start the bundled `reind` sidecar. It reads
 //! the access token from that same binary (`reind token`) and never logs it.
+//! A daemon it cannot tell is this user's own is never used and never gets the
+//! token ([`ownership`], ADR-261); the sidecar then runs on another port.
 //! WSL distributions are listed as additional hosts; a daemon inside one is
 //! started on demand by `daemon_endpoints(activate: Some(distro))`.
 //!
@@ -15,7 +17,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -30,12 +32,10 @@ use crate::lifecycle::{
     self, AfterExit, DaemonFailure, ExitMark, NotStarted, Quitting, RestartGuard, Settle,
     SpawnAttempts, SpawnGate,
 };
+use crate::ownership::{self, Claim, DEFAULT_PORT};
 use crate::platform;
 use crate::shutdown::{self, StopOutcome, StopReport, StopTarget, UpdateStopError};
 use crate::takeover::{self, Takeover};
-
-/// The local daemon's loopback port (`reind serve` default).
-pub const LOCAL_PORT: u16 = 47800;
 
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,9 +50,18 @@ const RESTART_DELAY: Duration = Duration::from_millis(500);
 /// a cold login) is waited for rather than leaving this daemon without
 /// `PATH`, CA or locale for its whole life. The read starts at bootstrap, so
 /// only a shell slower than the takeover checks adds to the first start; a
-/// later start (a restart) has the result at once.
+/// later start (a restart) has the result at once. A shell slower than that
+/// goes on in the background, and this start uses what it said the last time
+/// ([`LoginEnv`]).
 const LOGIN_ENV_WAIT: Duration =
     rein_shell_env::DEFAULT_TIMEOUT.saturating_add(Duration::from_millis(500));
+
+/// The page the window opens on, until the daemon's address is known
+/// (`apps/ui/public/starting.html`; the window's `url` in `tauri.conf.json`).
+pub const STARTING_PAGE: &str = "/starting.html";
+
+/// How long the window waits for its start page before it shows anyway.
+const START_PAGE_WAIT: Duration = Duration::from_secs(2);
 
 /// The view's event for the local daemon's state (ADR-220).
 pub const EVENT_DAEMON_STATE: &str = "rein://daemon-state";
@@ -69,7 +78,7 @@ pub struct DaemonEndpoint {
     pub ws_url: String,
     /// The host's local access token; empty when it could not be read.
     pub token: String,
-    /// Whether `/healthz` answered while this list was assembled.
+    /// Whether the daemon answered while this list was assembled.
     pub online: bool,
     /// The WSL distribution, when this is a WSL host.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -114,65 +123,167 @@ pub struct DaemonState {
     failure: Mutex<Option<DaemonFailure>>,
     /// The login shell's variables for the sidecar (ADR-220).
     login_env: Arc<LoginEnv>,
+    /// The loopback port this user's daemon was last found or started on; 0
+    /// before that ([`DaemonState::port`]).
+    local_port: AtomicU16,
+    /// Holds one permit once the start page has loaded.
+    start_page: tokio::sync::Notify,
 }
+
+/// The file in the app's data folder that keeps the login shell's last answer
+/// (`rein_shell_env::save`).
+const LOGIN_ENV_FILE: &str = "login-env";
 
 /// The person's login-shell environment, read once in the background
 /// (`rein_shell_env`), for the sidecar and so for every agent it runs.
+///
+/// A shell that needs longer than the first try (a cold disk after a boot) is
+/// asked once more with more time. The daemon does not wait for that: it
+/// starts with what the shell said the last time, and starts again once with
+/// the new answer when that has another `PATH` and nothing runs yet (ADR-261).
 #[derive(Default)]
 struct LoginEnv {
     started: AtomicBool,
     /// Finished once the shell answered or gave up; empty when it gave
-    /// nothing.
+    /// nothing. Finished again when the second try answers.
     vars: rein_shell_env::Pending,
+}
+
+/// What one login shell session came to.
+#[derive(Debug, PartialEq, Eq)]
+struct LateAnswer {
+    vars: Vec<(String, String)>,
+    /// The `PATH` differs from what the daemon was started with.
+    new_path: bool,
+}
+
+/// Asks the login shell through `ask`, first within the usual deadline, and
+/// once more with a longer one when it was too slow. `first` gets the
+/// environment to start with (merged over this process's); the result is the
+/// second try's answer, if there was one.
+fn read_login_env(
+    file: Option<&std::path::Path>,
+    shell: Option<&std::path::Path>,
+    ask: impl Fn(Duration) -> Result<Vec<(String, String)>, rein_shell_env::CaptureError>,
+    first: impl FnOnce(Vec<(String, String)>),
+) -> Option<LateAnswer> {
+    use rein_shell_env::{CaptureError, DEFAULT_TIMEOUT, RETRY_TIMEOUT};
+
+    let kept = file.zip(shell);
+    let keep = |captured: &[(String, String)]| {
+        if let Some((file, shell)) = kept
+            && let Err(error) = rein_shell_env::save(file, shell, captured)
+        {
+            diagnostics::warn(&format!(
+                "could not keep the login shell's environment: {error}"
+            ));
+        }
+    };
+    let error = match ask(DEFAULT_TIMEOUT) {
+        Ok(captured) => {
+            keep(&captured);
+            let vars = rein_shell_env::over_own_environment(&captured);
+            log_login_env("login shell environment for reind", &vars);
+            first(vars);
+            return None;
+        }
+        Err(error) => error,
+    };
+    if !matches!(error, CaptureError::TimedOut) {
+        diagnostics::info(&format!(
+            "reind runs without the login shell's environment: {error}"
+        ));
+        first(Vec::new());
+        return None;
+    }
+    let saved = kept
+        .and_then(|(file, shell)| rein_shell_env::load(file, shell))
+        .unwrap_or_default();
+    let used = rein_shell_env::over_own_environment(&saved);
+    log_login_env(
+        "the login shell is slow; reind starts with its last answer",
+        &used,
+    );
+    let path = |vars: &[(String, String)]| {
+        vars.iter()
+            .find(|(name, _)| name == "PATH")
+            .map(|(_, value)| value.clone())
+    };
+    let used_path = path(&used);
+    first(used);
+    match ask(RETRY_TIMEOUT) {
+        Ok(captured) => {
+            keep(&captured);
+            let vars = rein_shell_env::over_own_environment(&captured);
+            // A shell that named nothing is no better than the last answer.
+            if captured.is_empty() {
+                return None;
+            }
+            log_login_env("the login shell answered late", &vars);
+            Some(LateAnswer {
+                new_path: path(&vars) != used_path,
+                vars,
+            })
+        }
+        Err(error) => {
+            diagnostics::warn(&format!("the login shell did not answer again: {error}"));
+            None
+        }
+    }
+}
+
+/// Names only: values can name private paths.
+fn log_login_env(what: &str, vars: &[(String, String)]) {
+    let names: Vec<&str> = vars.iter().map(|(name, _)| name.as_str()).collect();
+    diagnostics::info(&format!(
+        "{what}: {}",
+        if names.is_empty() {
+            "nothing to add".to_owned()
+        } else {
+            names.join(", ")
+        }
+    ));
 }
 
 impl LoginEnv {
     /// Asks the login shell, once, on a thread of its own. Windows has no
     /// login shell: nothing to ask.
-    fn start(self: &Arc<Self>) {
+    fn start(self: &Arc<Self>, app: &AppHandle) {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
         if cfg!(windows) {
-            self.finish(Vec::new());
+            self.vars.finish(Vec::new());
             return;
         }
         let this = Arc::clone(self);
+        let app = app.clone();
         let spawned = std::thread::Builder::new()
             .name("rein-login-env".to_owned())
             .spawn(move || {
-                let vars = match rein_shell_env::login_environment(rein_shell_env::DEFAULT_TIMEOUT)
-                {
-                    Ok(vars) => {
-                        // Names only: values can name private paths.
-                        let names: Vec<&str> = vars.iter().map(|(name, _)| name.as_str()).collect();
-                        diagnostics::info(&format!(
-                            "login shell environment for reind: {}",
-                            if names.is_empty() {
-                                "nothing to add".to_owned()
-                            } else {
-                                names.join(", ")
-                            }
-                        ));
-                        vars
+                let file = app
+                    .path()
+                    .app_data_dir()
+                    .ok()
+                    .map(|dir| dir.join(LOGIN_ENV_FILE));
+                let late = read_login_env(
+                    file.as_deref(),
+                    rein_shell_env::login_shell().as_deref(),
+                    rein_shell_env::ask_login_shell,
+                    |vars| this.vars.finish(vars),
+                );
+                if let Some(late) = late {
+                    // Every later start uses it, whatever happens now.
+                    this.vars.finish(late.vars);
+                    if late.new_path {
+                        restart_with_login_env(&app);
                     }
-                    Err(error) => {
-                        diagnostics::info(&format!(
-                            "reind runs without the login shell's environment: {error}"
-                        ));
-                        Vec::new()
-                    }
-                };
-                this.finish(vars);
+                }
             });
         if let Err(error) = spawned {
             diagnostics::warn(&format!("could not ask the login shell: {error}"));
-            self.finish(Vec::new());
+            self.vars.finish(Vec::new());
         }
-    }
-
-    fn finish(&self, vars: Vec<(String, String)>) {
-        self.vars.finish(vars);
     }
 
     /// The variables, waiting up to `bound` for the shell to answer.
@@ -187,13 +298,49 @@ impl LoginEnv {
     }
 }
 
+/// Starts this shell's own daemon again with the environment the login shell
+/// gave late, seconds after the launch: agents would otherwise miss their
+/// tools until the app restarts. Only while it answers and runs nothing;
+/// otherwise its next start has the environment. Synchronous.
+fn restart_with_login_env(app: &AppHandle) {
+    let state = app.state::<DaemonState>();
+    let started = lock(&state.sidecar)
+        .as_ref()
+        .is_some_and(|sidecar| !sidecar.has_exited());
+    if !started || !app.state::<Quitting>().may_spawn_sidecar() {
+        return;
+    }
+    let idle = matches!(
+        probe_health(state.port(), TAKEOVER_HEALTH_TIMEOUT),
+        HealthProbe::Healthy(health) if health.active_turns == 0 && health.running_installs == 0
+    );
+    if !idle {
+        diagnostics::info(
+            "reind is busy or still starting; its next start has the login shell's environment",
+        );
+        return;
+    }
+    diagnostics::info("starting reind again with the login shell's environment");
+    let deadline = Instant::now() + shutdown::QUIT_STOP_BUDGET;
+    state.stop_registered(deadline, &|| state.port_answers());
+    state.allow_respawn();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        ensure_local(&app).await;
+    });
+}
+
 /// The local daemon's state, as the view's `rein://daemon-state` event and
 /// `daemon_state` command carry it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonStatePayload {
     /// Why it cannot run, or `None` while nothing is known to be wrong.
     pub failure: Option<DaemonFailure>,
+    /// The data folder, when something in it is what is wrong and the person
+    /// has to look there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 /// The daemon process this shell spawned.
@@ -315,11 +462,67 @@ impl StopTarget for Sidecar {
 /// waiting on one slow health check.
 const STOP_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
-fn local_port_answers() -> bool {
-    answers_within(LOCAL_PORT, STOP_PROBE_TIMEOUT)
-}
-
 impl DaemonState {
+    /// The loopback port this user's daemon is on, as far as this shell
+    /// knows: the usual one until it found or started one elsewhere.
+    fn port(&self) -> u16 {
+        match self.local_port.load(Ordering::SeqCst) {
+            0 => DEFAULT_PORT,
+            port => port,
+        }
+    }
+
+    fn set_port(&self, port: u16) {
+        self.local_port.store(port, Ordering::SeqCst);
+    }
+
+    fn port_answers(&self) -> bool {
+        answers_within(self.port(), STOP_PROBE_TIMEOUT)
+    }
+
+    /// The port of this user's own daemon, verified now ([`ownership`]),
+    /// among those where `answers` says something does. `None` when none
+    /// runs, whatever else holds the usual port. Synchronous.
+    fn own_port(&self, answers: impl Fn(u16) -> bool) -> Option<u16> {
+        self.own_port_in(&ownership::data_dirs(), answers)
+    }
+
+    /// [`DaemonState::own_port`] with the daemon's data in one of `dirs`.
+    fn own_port_in(
+        &self,
+        dirs: &[std::path::PathBuf],
+        answers: impl Fn(u16) -> bool,
+    ) -> Option<u16> {
+        let port = ownership::own_port(
+            ownership::claim(dirs),
+            &[self.port(), DEFAULT_PORT],
+            answers,
+            ownership::listener_is_own,
+        )?;
+        self.set_port(port);
+        Some(port)
+    }
+
+    /// How many turns run on the daemon this shell started: 0 when it runs
+    /// none, or its daemon does not answer within `timeout`.
+    pub fn sidecar_turns(&self, timeout: Duration) -> u64 {
+        let running = lock(&self.sidecar)
+            .as_ref()
+            .is_some_and(|sidecar| !sidecar.has_exited());
+        if !running {
+            return 0;
+        }
+        match probe_health(self.port(), timeout) {
+            HealthProbe::Healthy(health) => health.active_turns,
+            HealthProbe::NotListening | HealthProbe::ConnectedSilent => 0,
+        }
+    }
+
+    /// The window's start page has loaded and can be shown.
+    pub fn start_page_loaded(&self) {
+        self.start_page.notify_one();
+    }
+
     /// Stops the daemon this shell started, if any, and waits until
     /// `deadline` for it to exit and for the loopback port to stop answering.
     ///
@@ -330,7 +533,7 @@ impl DaemonState {
     /// A sidecar that did not exit stays in the state, so a later stop can
     /// still reach it.
     pub fn stop_and_wait(&self, deadline: Instant) -> Option<StopReport> {
-        self.stop_sidecar(deadline, &local_port_answers)
+        self.stop_sidecar(deadline, &|| self.port_answers())
     }
 
     /// [`DaemonState::stop_and_wait`], waiting on `port_answers` for the port.
@@ -411,9 +614,12 @@ impl DaemonState {
 
     /// What the view's `daemon_state` command answers.
     pub fn payload(&self) -> DaemonStatePayload {
-        DaemonStatePayload {
-            failure: *lock(&self.failure),
-        }
+        let failure = *lock(&self.failure);
+        let folder = (failure == Some(DaemonFailure::DamagedData))
+            .then(ownership::data_dirs)
+            .and_then(|dirs| dirs.into_iter().find(|dir| dir.is_dir()))
+            .map(|dir| dir.display().to_string());
+        DaemonStatePayload { failure, folder }
     }
 }
 
@@ -511,7 +717,7 @@ impl shutdown::UpdateStop for LiveUpdateStop<'_> {
     }
 
     fn port_answers(&self) -> bool {
-        local_port_answers()
+        self.state.port_answers()
     }
 }
 
@@ -524,7 +730,9 @@ pub async fn restart_after_failed_install(app: &AppHandle) -> bool {
     ensure_local(app).await
 }
 
-/// Builds the local endpoint, starting the sidecar when nothing answers.
+/// Builds the local endpoint, starting the sidecar when no daemon of this
+/// user answers. The address is this user's daemon's, never another's; the
+/// view still asks [`local_connect_endpoint`] before every connection.
 ///
 /// When WSL-only mode is enabled and available (ADR-179), the chosen WSL
 /// distribution's `reind` serves as this computer and the Windows sidecar
@@ -538,7 +746,7 @@ pub async fn local_endpoint(app: &AppHandle) -> DaemonEndpoint {
     DaemonEndpoint {
         kind: EndpointKind::Local,
         host_label: platform::hostname(),
-        ws_url: ws_url(LOCAL_PORT),
+        ws_url: ws_url(app.state::<DaemonState>().port()),
         token,
         online,
         distro: None,
@@ -551,7 +759,46 @@ pub async fn wsl_endpoints(app: &AppHandle, activate: Option<&str>) -> Vec<Daemo
     crate::wsl::wsl_endpoints(app, activate).await
 }
 
+/// Where the view connects now, and the token for it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalConnection {
+    ws_url: String,
+    token: String,
+}
+
+/// The local daemon's address for one connection the view is about to make.
+///
+/// Asked before each one, not only at boot: while the daemon is down, any
+/// program on this computer can bind its port, and the view's next reconnect
+/// would hand it the token. An error when no daemon of this user runs; the
+/// view tries again as after any failed connection.
+#[tauri::command]
+pub async fn local_connect_endpoint(app: AppHandle) -> Result<LocalConnection, String> {
+    // The token first, so nothing slow sits between the check and the dial.
+    let token = local_token(&app)
+        .await
+        .ok_or_else(|| "this computer's access token could not be read".to_owned())?;
+    let handle = app.clone();
+    // Whether it answers is what the connection itself finds out.
+    let port = tauri::async_runtime::spawn_blocking(move || {
+        handle.state::<DaemonState>().own_port(|_| true)
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or_else(|| "rein's daemon is not running on this computer".to_owned())?;
+    Ok(LocalConnection {
+        ws_url: ws_url(port),
+        token,
+    })
+}
+
 /// Loads the UI with the chosen endpoint.
+///
+/// The window is on its start page until then, and shows as soon as that page
+/// has loaded: the login shell, the daemon's start or a WSL distribution's
+/// boot can each take seconds (ADR-261).
 ///
 /// The UI is `index.html` served from the shell's origin, loaded with
 /// `?daemon=<ws_url>&token=<token>`. The token travels only in the page's query
@@ -561,8 +808,22 @@ pub async fn wsl_endpoints(app: &AppHandle, activate: Option<&str>) -> Vec<Daemo
 pub async fn bootstrap(app: AppHandle) {
     // Overlaps with the takeover checks below; the first start waits for it
     // (at most its own deadline, ADR-220).
-    app.state::<DaemonState>().login_env.start();
+    app.state::<DaemonState>().login_env.start(&app);
+    let (Some(window), Some(view)) = (
+        crate::main_view::window(&app),
+        crate::main_view::webview(&app),
+    ) else {
+        diagnostics::warn("the main window is missing; not loading the UI");
+        return;
+    };
+    // A page that dies meanwhile comes back here, not to the app without its
+    // daemon's address.
+    if let Some(renderer) = app.try_state::<crate::renderer::RendererState>() {
+        renderer.set_boot_url(starting_url(&app, &view));
+    }
+    let shown = tauri::async_runtime::spawn(show_start_page(app.clone(), window));
     let endpoint = local_endpoint(&app).await;
+    let _ = shown.await;
     diagnostics::info(&format!(
         "local daemon {} at {}",
         if endpoint.online {
@@ -572,14 +833,6 @@ pub async fn bootstrap(app: AppHandle) {
         },
         endpoint.ws_url
     ));
-
-    let (Some(window), Some(view)) = (
-        crate::main_view::window(&app),
-        crate::main_view::webview(&app),
-    ) else {
-        diagnostics::warn("the main window is missing; not loading the UI");
-        return;
-    };
 
     let url = ui_url(&app, &view, &endpoint);
     // A page whose process dies is reloaded at this URL (ADR-220).
@@ -591,14 +844,26 @@ pub async fn bootstrap(app: AppHandle) {
             "could not load the UI at the daemon endpoint: {error}"
         ));
     }
+    crate::wsl::spawn_background_reconcile(app);
+}
+
+/// Shows the window once its start page has loaded. Once only: a window the
+/// person put away while the daemon started stays away.
+async fn show_start_page(app: AppHandle, window: tauri::Window) {
+    let state = app.state::<DaemonState>();
+    if tokio::time::timeout(START_PAGE_WAIT, state.start_page.notified())
+        .await
+        .is_err()
+    {
+        diagnostics::warn("the start page did not load in time; showing the window as it is");
+    }
     if let Err(error) = window.show() {
         diagnostics::warn(&format!("could not show the main window: {error}"));
     }
     let _ = window.set_focus();
-    crate::wsl::spawn_background_reconcile(app);
 }
 
-/// Ensures something answers on the local daemon port.
+/// Ensures this user's own daemon answers on this computer.
 ///
 /// A sidecar that exits before it answers (a daemon that was still shutting
 /// down held the data directory) is started again after a short backoff, a
@@ -623,24 +888,13 @@ async fn ensure_local_inline(app: &AppHandle) -> Option<ExitMark> {
     let daemon = app.state::<DaemonState>();
     let restarting = &daemon.restarting;
     let mut mark = restarting.mark();
-    let mut port_state = take_over_leftovers(app).await;
+    if take_over_leftovers(app).await {
+        return Some(mark);
+    }
     loop {
-        match port_state {
-            PortState::AlreadyHealthy => return Some(mark),
-            PortState::NotListening => {
-                // `take_over_leftovers` just saw ECONNREFUSED on the loopback
-                // port; skip a duplicate `/healthz` probe before spawning.
-                port_state = PortState::CheckAgain;
-            }
-            PortState::CheckAgain => {
-                mark = restarting.mark();
-                let healthy = tauri::async_runtime::spawn_blocking(|| is_healthy(LOCAL_PORT))
-                    .await
-                    .unwrap_or(false);
-                if healthy {
-                    return Some(mark);
-                }
-            }
+        mark = restarting.mark();
+        if own_daemon_answers(app).await {
+            return Some(mark);
         }
         let launch = launch_local(app).await?;
         if launch == Launch::Skipped {
@@ -678,6 +932,16 @@ async fn ensure_local_inline(app: &AppHandle) -> Option<ExitMark> {
             }
         }
     }
+}
+
+/// Whether this user's own daemon answers now; its port is noted.
+async fn own_daemon_answers(app: &AppHandle) -> bool {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        handle.state::<DaemonState>().own_port(is_healthy).is_some()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Starts the sidecar again in the background after it exited on its own, or
@@ -747,6 +1011,10 @@ fn on_sidecar_exit(app: &AppHandle, code: Option<i32>, current: bool) {
                     "reind cannot open its data: a newer rein wrote it. Install that \
                      version (or a newer one) again; not starting reind again"
                 }
+                DaemonFailure::DamagedData => {
+                    "reind cannot open its thread history: events.db is damaged, and is left \
+                     as it is. Not starting reind again"
+                }
             });
             publish_state(app);
         }
@@ -763,34 +1031,27 @@ const TAKEOVER_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 /// How often a busy leftover is asked whether its turns finished.
 const TAKEOVER_IDLE_POLL: Duration = Duration::from_secs(15);
 
-/// What the single startup probe observed on [`LOCAL_PORT`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PortState {
-    /// A healthy daemon is already answering and was kept.
-    AlreadyHealthy,
-    /// Nothing was listening (`ECONNREFUSED`), so we can spawn immediately.
-    NotListening,
-    /// Caller should run a normal health check.
-    CheckAgain,
-}
-
+/// What the one look at startup decided.
 struct TakeoverOutcome {
+    /// `Some(silent polls so far)` when a replacement waits.
     deferred: Option<u32>,
-    port_state: PortState,
+    /// This user's own daemon answered and is used for now.
+    in_use: bool,
 }
 
 /// Once per launch, before the first start: a daemon that runs this
 /// install's bundled binary but that this launch did not start is replaced
 /// by this app's own, like T3 Code does with a backend an earlier desktop
 /// left (ADR-099). Never while turns run: then it waits for them in the
-/// background and uses the old daemon meanwhile.
-async fn take_over_leftovers(app: &AppHandle) -> PortState {
+/// background and uses the old daemon meanwhile. Returns whether a daemon
+/// that answers is in use.
+async fn take_over_leftovers(app: &AppHandle) -> bool {
     if app
         .state::<DaemonState>()
         .takeover_checked
         .swap(true, Ordering::SeqCst)
     {
-        return PortState::CheckAgain;
+        return false;
     }
     let handle = app.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || check_takeover(&handle))
@@ -798,45 +1059,37 @@ async fn take_over_leftovers(app: &AppHandle) -> PortState {
         .ok()
         .unwrap_or(TakeoverOutcome {
             deferred: None,
-            port_state: PortState::CheckAgain,
+            in_use: false,
         });
     if let Some(silent_polls) = outcome.deferred {
         let handle = app.clone();
         tauri::async_runtime::spawn(replace_when_idle(handle, silent_polls));
     }
-    outcome.port_state
+    outcome.in_use
 }
 
-/// Decides about the daemon that holds the port, and replaces it now when
-/// that is the decision. `deferred` is `Some(silent polls so far)` when the
-/// replacement waits: for running turns, or for a silent leftover to answer.
+/// Decides about this user's daemon when one runs already, and replaces it
+/// now when that is the decision. A replacement can wait: for running turns,
+/// or for a silent leftover to answer. Somebody else's daemon on the usual
+/// port is left alone and never used ([`ownership`]).
 fn check_takeover(app: &AppHandle) -> TakeoverOutcome {
+    let outcome = |in_use: bool| TakeoverOutcome {
+        deferred: None,
+        in_use,
+    };
     if !app.state::<Quitting>().may_spawn_sidecar() {
-        return TakeoverOutcome {
-            deferred: None,
-            port_state: PortState::CheckAgain,
-        };
+        return outcome(false);
     }
-    let health = match probe_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT) {
-        HealthProbe::NotListening => {
-            // Nothing holds the port: skip redundant probes and start our own.
-            return TakeoverOutcome {
-                deferred: None,
-                port_state: PortState::NotListening,
-            };
-        }
+    let Some(port) = app.state::<DaemonState>().own_port(|_| true) else {
+        return outcome(false);
+    };
+    let health = match probe_health(port, TAKEOVER_HEALTH_TIMEOUT) {
+        HealthProbe::NotListening => return outcome(false),
         HealthProbe::ConnectedSilent => None,
         HealthProbe::Healthy(health) => Some(health),
     };
     let Some(identity) = bundled_identity() else {
-        return TakeoverOutcome {
-            deferred: None,
-            port_state: if health.is_some() {
-                PortState::AlreadyHealthy
-            } else {
-                PortState::CheckAgain
-            },
-        };
+        return outcome(health.is_some());
     };
     // Found by executable, so a leftover that does not answer still counts.
     let leftovers = match find_leftovers(app, &identity) {
@@ -846,14 +1099,7 @@ fn check_takeover(app: &AppHandle) -> TakeoverOutcome {
                 "could not look for a reind left by an earlier launch ({error}); \
                  using the daemon on the local port as it is"
             ));
-            return TakeoverOutcome {
-                deferred: None,
-                port_state: if health.is_some() {
-                    PortState::AlreadyHealthy
-                } else {
-                    PortState::CheckAgain
-                },
-            };
+            return outcome(health.is_some());
         }
     };
     let version = app.package_info().version.to_string();
@@ -867,39 +1113,23 @@ fn check_takeover(app: &AppHandle) -> TakeoverOutcome {
                 "a daemon holds the local port but does not answer, and it is not this \
                  install's; it is left running",
             );
-            TakeoverOutcome {
-                deferred: None,
-                port_state: PortState::CheckAgain,
-            }
+            outcome(false)
         }
-        Takeover::Keep => TakeoverOutcome {
-            deferred: None,
-            port_state: PortState::AlreadyHealthy,
-        },
+        Takeover::Keep => outcome(true),
         Takeover::Foreign { version: theirs } => {
             diagnostics::warn(&format!(
                 "the daemon on the local port is reind {} from another install, not this \
                  app's {version}; it is left running",
                 theirs.as_deref().unwrap_or("of an unknown version")
             ));
-            TakeoverOutcome {
-                deferred: None,
-                port_state: if health.is_some() {
-                    PortState::AlreadyHealthy
-                } else {
-                    PortState::CheckAgain
-                },
-            }
+            outcome(health.is_some())
         }
         Takeover::Replace => {
             diagnostics::info(&format!(
                 "replacing reind {theirs} left by an earlier launch with this app's {version}"
             ));
-            stop_leftovers(&identity, &leftovers);
-            TakeoverOutcome {
-                deferred: None,
-                port_state: PortState::CheckAgain,
-            }
+            stop_leftovers(&identity, &leftovers, port);
+            outcome(false)
         }
         Takeover::ReplaceWhenIdle {
             active_turns: Some(active_turns),
@@ -910,7 +1140,7 @@ fn check_takeover(app: &AppHandle) -> TakeoverOutcome {
             ));
             TakeoverOutcome {
                 deferred: Some(0),
-                port_state: PortState::AlreadyHealthy,
+                in_use: true,
             }
         }
         Takeover::ReplaceWhenIdle { active_turns: None } => {
@@ -920,7 +1150,7 @@ fn check_takeover(app: &AppHandle) -> TakeoverOutcome {
             ));
             TakeoverOutcome {
                 deferred: Some(1),
-                port_state: PortState::CheckAgain,
+                in_use: false,
             }
         }
     }
@@ -942,8 +1172,14 @@ fn replace_when_idle(
             if !app.state::<Quitting>().may_spawn_sidecar() {
                 return;
             }
-            let (health, held) = tauri::async_runtime::spawn_blocking(|| {
-                match probe_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT) {
+            let handle = app.clone();
+            let (health, held) = tauri::async_runtime::spawn_blocking(move || {
+                let Some(port) = handle.state::<DaemonState>().own_port(|_| true) else {
+                    // Gone, unless it still holds its data folder.
+                    let held = ownership::claim(&ownership::data_dirs()) != Claim::Free;
+                    return (None, held);
+                };
+                match probe_health(port, TAKEOVER_HEALTH_TIMEOUT) {
                     HealthProbe::NotListening => (None, false),
                     HealthProbe::ConnectedSilent => (None, true),
                     HealthProbe::Healthy(health) => (Some(health), true),
@@ -969,7 +1205,10 @@ fn replace_when_idle(
                 return;
             };
             match find_leftovers(&handle, &identity) {
-                Ok(leftovers) => stop_leftovers(&identity, &leftovers),
+                Ok(leftovers) => {
+                    let port = handle.state::<DaemonState>().port();
+                    stop_leftovers(&identity, &leftovers, port);
+                }
                 Err(error) => diagnostics::warn(&format!(
                     "could not look for the earlier launch's reind again ({error}); \
                      leaving it running"
@@ -1020,8 +1259,8 @@ enum HealthProbe {
 }
 
 /// Stops each leftover, gracefully where the platform allows, and waits for
-/// the port to be free.
-fn stop_leftovers(identity: &leftovers::Identity, pids: &[u32]) {
+/// their `port` to be free.
+fn stop_leftovers(identity: &leftovers::Identity, pids: &[u32], port: u16) {
     let deadline = Instant::now() + shutdown::UPDATE_STOP_BUDGET;
     for &pid in pids {
         let Some(mut target) = shutdown::PidTarget::new(pid, identity.clone()) else {
@@ -1033,7 +1272,8 @@ fn stop_leftovers(identity: &leftovers::Identity, pids: &[u32]) {
             report,
         );
     }
-    if !shutdown::wait_for_port_release(&local_port_answers, deadline, shutdown::STOP_POLL) {
+    let port_answers = || answers_within(port, STOP_PROBE_TIMEOUT);
+    if !shutdown::wait_for_port_release(&port_answers, deadline, shutdown::STOP_POLL) {
         diagnostics::warn("the local port still answers after stopping the earlier reind");
     }
 }
@@ -1092,7 +1332,7 @@ async fn launch_local(app: &AppHandle) -> Option<Launch> {
         let state = handle.state::<DaemonState>();
         // Before the gate, so a stop never waits behind a slow login shell;
         // the start below reads the result without waiting (ADR-220).
-        state.login_env.start();
+        state.login_env.start(&handle);
         let login_env = state.login_env.wait(LOGIN_ENV_WAIT);
         let quitting = handle.state::<Quitting>();
         lifecycle::launch_if_due(
@@ -1114,7 +1354,7 @@ async fn launch_local(app: &AppHandle) -> Option<Launch> {
 }
 
 /// Waits for the daemon to announce `ToShell::Ready` on its control channel or
-/// answer `/healthz` (fallback for older daemons), giving up immediately when
+/// to answer as this user's own (older daemons), giving up immediately when
 /// our sidecar exits (ADR-178).
 async fn wait_for_start(app: &AppHandle, launch: Launch) -> Start {
     if launch == Launch::Failed {
@@ -1130,7 +1370,7 @@ async fn wait_for_start(app: &AppHandle, launch: Launch) -> Start {
         let mut notified = std::pin::pin!(notify.notified());
         notified.as_mut().enable();
 
-        if *lock(&state.ready_port) == Some(LOCAL_PORT) {
+        if lock(&state.ready_port).is_some() {
             return Start::Healthy;
         }
         let exited = lock(&state.sidecar)
@@ -1151,13 +1391,7 @@ async fn wait_for_start(app: &AppHandle, launch: Launch) -> Start {
             .await
             .is_err()
         {
-            if *lock(&state.ready_port) == Some(LOCAL_PORT) {
-                return Start::Healthy;
-            }
-            let healthy = tauri::async_runtime::spawn_blocking(|| is_healthy(LOCAL_PORT))
-                .await
-                .unwrap_or(false);
-            if healthy {
+            if lock(&state.ready_port).is_some() || own_daemon_answers(app).await {
                 return Start::Healthy;
             }
         }
@@ -1196,7 +1430,22 @@ fn settle_local(
 /// Synchronous, and does not register the child: the caller settles it
 /// under the spawn gate.
 fn spawn_local(app: &AppHandle, login_env: Vec<(String, String)>) -> Result<Sidecar, String> {
-    *lock(&app.state::<DaemonState>().ready_port) = None;
+    let state = app.state::<DaemonState>();
+    *lock(&state.ready_port) = None;
+    let args = serve_args(
+        ownership::port_to_bind(ownership::port_is_free),
+        ["REIN_BIND", "H4RN_BIND"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())),
+    );
+    if args.port != DEFAULT_PORT {
+        diagnostics::warn(&format!(
+            "port {DEFAULT_PORT} is taken, and not by a daemon of this user that answers; \
+             starting reind on port {}",
+            args.port
+        ));
+    }
+    state.set_port(args.port);
     let shell = app.shell();
     let sidecar = shell
         .sidecar("reind")
@@ -1210,7 +1459,7 @@ fn spawn_local(app: &AppHandle, login_env: Vec<(String, String)>) -> Result<Side
     // login shell; an app opened from the Dock or a launcher has none of
     // them (ADR-220).
     let (receiver, mut child) = match sidecar
-        .args(["serve"])
+        .args(&args.list)
         .envs(login_env.clone())
         .env(control_key, control_value)
         .set_process_group(true)
@@ -1223,7 +1472,7 @@ fn spawn_local(app: &AppHandle, login_env: Vec<(String, String)>) -> Result<Side
             ));
             shell
                 .command("reind")
-                .args(["serve"])
+                .args(&args.list)
                 .envs(login_env.clone())
                 .env(control_key, control_value)
                 .set_process_group(true)
@@ -1232,7 +1481,7 @@ fn spawn_local(app: &AppHandle, login_env: Vec<(String, String)>) -> Result<Side
                     // A 1.x daemon updated in place still runs as `h4rnd`.
                     shell
                         .command(crate::legacy::LEGACY_DAEMON_BINARY)
-                        .args(["serve"])
+                        .args(&args.list)
                         .envs(login_env)
                         .env(control_key, control_value)
                         .set_process_group(true)
@@ -1261,6 +1510,31 @@ fn spawn_local(app: &AppHandle, login_env: Vec<(String, String)>) -> Result<Side
         #[cfg(windows)]
         handle: leftovers::ProcessHandle::open(pid, true),
     })
+}
+
+/// How `reind` is started.
+#[derive(Debug, PartialEq, Eq)]
+struct ServeArgs {
+    /// The loopback port it is expected on.
+    port: u16,
+    list: Vec<String>,
+}
+
+/// `reind serve` on `port`. The usual port needs no argument, and an address
+/// the environment names (`bind_named`) is the person's own choice and stands;
+/// the daemon says which port that is once it is ready.
+fn serve_args(port: u16, bind_named: bool) -> ServeArgs {
+    let mut list = vec!["serve".to_owned()];
+    if bind_named {
+        return ServeArgs {
+            port: DEFAULT_PORT,
+            list,
+        };
+    }
+    if port != DEFAULT_PORT {
+        list.extend(["--bind".to_owned(), format!("127.0.0.1:{port}")]);
+    }
+    ServeArgs { port, list }
 }
 
 /// Writes one control message to the sidecar's stdin (ADR-095). Dropped when
@@ -1295,6 +1569,8 @@ async fn drain(
                     match message {
                         crate::control::ToShell::Ready { port, journal_id } => {
                             let state = app.state::<DaemonState>();
+                            // Its own word, over its own output.
+                            state.set_port(port);
                             *lock(&state.ready_port) = Some(port);
                             if let Some(id) = journal_id.as_deref().and_then(parse_journal_id) {
                                 *lock(&state.local_journal) = Some(id);
@@ -1470,11 +1746,12 @@ pub fn parse_journal_id(output: &str) -> Option<String> {
     valid.then(|| id.to_owned())
 }
 
-/// Whether `/healthz` answers on a loopback port.
+/// Whether `/healthz` answers on a loopback port. Says nothing about whose
+/// daemon it is ([`ownership`]).
 ///
 /// A raw HTTP/1.1 request keeps the shell free of an HTTP client dependency;
 /// the daemon's health endpoint is a public, unauthenticated liveness check.
-pub fn is_healthy(port: u16) -> bool {
+fn is_healthy(port: u16) -> bool {
     answers_within(port, HEALTH_TIMEOUT)
 }
 
@@ -1508,13 +1785,21 @@ fn answers_within(port: u16, timeout: Duration) -> bool {
 /// and keeps its CSP.
 fn ui_url(app: &AppHandle, view: &Webview, endpoint: &DaemonEndpoint) -> tauri::Url {
     let mut url = base_url(app, view);
-    // Keep the root path: the UI's router treats `/` as the inbox and would
-    // render a placeholder for `/index.html`. Both the Tauri asset protocol and
-    // Vite serve `index.html` at `/`.
-    if url.path().is_empty() {
-        url.set_path("/");
-    }
+    // The root path, not the start page the window is on: the UI's router
+    // treats `/` as the inbox and would render a placeholder for
+    // `/index.html`. Both the Tauri asset protocol and Vite serve `index.html`
+    // at `/`.
+    url.set_path("/");
     apply_endpoint_query(&mut url, endpoint);
+    url
+}
+
+/// The start page on the shell's own origin.
+fn starting_url(app: &AppHandle, view: &Webview) -> tauri::Url {
+    let mut url = base_url(app, view);
+    url.set_path(STARTING_PAGE);
+    url.set_query(None);
+    url.set_fragment(None);
     url
 }
 
@@ -1564,7 +1849,108 @@ mod tests {
 
     #[test]
     fn websocket_urls_point_at_the_daemon_route() {
-        assert_eq!(ws_url(LOCAL_PORT), "ws://127.0.0.1:47800/ws");
+        assert_eq!(
+            ws_url(DaemonState::default().port()),
+            "ws://127.0.0.1:47800/ws"
+        );
+    }
+
+    #[test]
+    fn the_sidecar_is_told_its_port_only_when_it_is_another() {
+        assert_eq!(serve_args(DEFAULT_PORT, false).list, ["serve"]);
+        let moved = serve_args(47900, false);
+        assert_eq!(moved.port, 47900);
+        assert_eq!(moved.list, ["serve", "--bind", "127.0.0.1:47900"]);
+        // `REIN_BIND` is the person's own choice.
+        assert_eq!(serve_args(47900, true).list, ["serve"]);
+    }
+
+    /// Answers `/healthz` as a daemon does, and keeps what it was sent.
+    fn fake_daemon() -> (u16, Arc<Mutex<Vec<u8>>>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut request = [0_u8; 1024];
+                let read = stream.read(&mut request).unwrap_or(0);
+                lock(&heard).extend_from_slice(&request[..read]);
+                let body = "{\"status\":\"ok\",\"version\":\"2.8.1\",\"active_turns\":0}";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (port, seen)
+    }
+
+    #[test]
+    fn a_healthy_daemon_that_is_not_this_user_s_is_not_used() {
+        let (port, seen) = fake_daemon();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dirs = [dir.path().to_path_buf()];
+        std::fs::write(dir.path().join("access_token"), "tok_secret").expect("token");
+        let state = DaemonState::default();
+        state.set_port(port);
+        assert!(is_healthy(port), "it answers like any daemon");
+        assert_eq!(state.own_port_in(&dirs, is_healthy), None);
+
+        // What a crashed daemon of this user left names that very port.
+        std::fs::write(dir.path().join(".h4rn-daemon.lock"), b"").expect("lock");
+        std::fs::write(
+            dir.path().join("serving.json"),
+            format!("{{\"pid\":{},\"port\":{port}}}", std::process::id()),
+        )
+        .expect("serving");
+        assert_eq!(state.own_port_in(&dirs, is_healthy), None);
+        let heard = String::from_utf8_lossy(&lock(&seen)).into_owned();
+        assert!(heard.starts_with("GET /healthz"));
+        assert!(!heard.contains("tok_secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn this_user_s_daemon_is_found_on_the_port_it_names() {
+        use std::os::fd::AsRawFd;
+        let (port, _) = fake_daemon();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dirs = [dir.path().to_path_buf()];
+        let held = std::fs::File::create(dir.path().join(".h4rn-daemon.lock")).expect("lock");
+        // SAFETY: a valid descriptor, as a daemon locks it.
+        let locked = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(locked, 0);
+        std::fs::write(
+            dir.path().join("serving.json"),
+            format!("{{\"pid\":{},\"port\":{port}}}", std::process::id()),
+        )
+        .expect("serving");
+        let state = DaemonState::default();
+        assert_eq!(state.own_port_in(&dirs, is_healthy), Some(port));
+        assert_eq!(state.port(), port, "and it is the one used from then on");
+
+        // A stop closes the listener while the lock and the file are still
+        // there: whoever binds that port next is not ours. Nobody is here.
+        let left = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = left.local_addr().expect("address").port();
+        drop(left);
+        std::fs::write(
+            dir.path().join("serving.json"),
+            format!("{{\"pid\":{},\"port\":{port}}}", std::process::id()),
+        )
+        .expect("serving");
+        assert_eq!(state.own_port_in(&dirs, |_| true), None);
+    }
+
+    #[test]
+    fn a_daemon_this_shell_did_not_start_has_no_turns_to_ask_about() {
+        let (port, _) = fake_daemon();
+        let state = DaemonState::default();
+        state.set_port(port);
+        assert_eq!(state.sidecar_turns(Duration::from_millis(300)), 0);
     }
 
     #[test]
@@ -1578,6 +1964,83 @@ mod tests {
         assert_eq!(parse_journal_id("error: unrecognized subcommand"), None);
         assert_eq!(parse_journal_id("jrn_a b"), None);
         assert_eq!(parse_journal_id(&format!("jrn_{}", "a".repeat(200))), None);
+    }
+
+    type Vars = Vec<(String, String)>;
+
+    fn path_of(vars: &Vars) -> &str {
+        vars.iter()
+            .find(|(name, _)| name == "PATH")
+            .map_or("", |(_, value)| value)
+    }
+
+    /// Runs one login shell session whose tries answer in turn.
+    fn login_session(
+        file: &std::path::Path,
+        answers: Vec<Result<&str, rein_shell_env::CaptureError>>,
+    ) -> (Vars, Option<LateAnswer>, Vec<Duration>) {
+        let answers = std::cell::RefCell::new(answers.into_iter());
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut started_with = None;
+        let late = read_login_env(
+            Some(file),
+            Some(std::path::Path::new("/bin/zsh")),
+            |timeout| {
+                asked.borrow_mut().push(timeout);
+                let answer = answers.borrow_mut().next().expect("asked too often");
+                answer.map(|path| vec![("PATH".to_owned(), path.to_owned())])
+            },
+            |vars| started_with = Some(vars),
+        );
+        (
+            started_with.expect("the daemon is never held back"),
+            late,
+            asked.into_inner(),
+        )
+    }
+
+    #[test]
+    fn a_slow_login_shell_is_asked_again_and_its_last_answer_used_meanwhile() {
+        use rein_shell_env::CaptureError::{Io, TimedOut};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("login-env");
+
+        // Slow on the very first launch: nothing kept to start with.
+        let (first, late, asked) = login_session(&file, vec![Err(TimedOut), Ok("/rein-test/one")]);
+        assert!(first.is_empty());
+        let late = late.expect("the second try answered");
+        assert!(late.new_path);
+        assert!(path_of(&late.vars).contains("/rein-test/one"));
+        assert_eq!(
+            asked,
+            [
+                rein_shell_env::DEFAULT_TIMEOUT,
+                rein_shell_env::RETRY_TIMEOUT
+            ]
+        );
+
+        // The next slow launch starts with that, and nothing changes later.
+        let (first, late, _) = login_session(&file, vec![Err(TimedOut), Ok("/rein-test/one")]);
+        assert!(path_of(&first).contains("/rein-test/one"));
+        assert!(!late.expect("answered").new_path);
+
+        // One that never answers keeps what was kept.
+        let (first, late, _) = login_session(&file, vec![Err(TimedOut), Err(TimedOut)]);
+        assert!(path_of(&first).contains("/rein-test/one"));
+        assert_eq!(late, None);
+
+        // One in time is used at once and kept.
+        let (first, late, asked) = login_session(&file, vec![Ok("/rein-test/two")]);
+        assert!(path_of(&first).contains("/rein-test/two"));
+        assert_eq!((late, asked.len()), (None, 1));
+        let (first, _, _) = login_session(&file, vec![Err(TimedOut), Err(TimedOut)]);
+        assert!(path_of(&first).contains("/rein-test/two"));
+
+        // A shell that cannot run at all is not asked twice.
+        let broken = Err(Io(std::io::Error::other("no such shell")));
+        let (first, late, asked) = login_session(&file, vec![broken]);
+        assert!(first.is_empty());
+        assert_eq!((late, asked.len()), (None, 1));
     }
 
     #[test]

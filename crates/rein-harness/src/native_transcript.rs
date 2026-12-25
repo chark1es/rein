@@ -586,6 +586,26 @@ fn codex_item(
                 item["status"].as_str() == Some("failed"),
             )
         }
+        // The hosted tool's item, and the one Codex's own extension files
+        // under a `kind`. Only the call is shown: the picture is a file that
+        // no message of the thread names, so the daemon would refuse it
+        // (ADR-128).
+        kind @ ("ImageGeneration" | "Extension")
+            if kind == "ImageGeneration"
+                || item["kind"].as_str() == Some("image_gen.generation") =>
+        {
+            let prompt = item["revised_prompt"]
+                .as_str()
+                .or_else(|| item["revisedPrompt"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let input = (!prompt.is_empty()).then(|| serde_json::json!({ "prompt": prompt }));
+            let (output, failed) = match crate::codex::image_generation_outcome(item) {
+                Ok(path) => (path, false),
+                Err(reason) => (Some(reason), true),
+            };
+            tool("image_generation", prompt, input, output, failed)
+        }
         "WebSearch" => tool(
             "web_search",
             item["query"].as_str().unwrap_or_default().to_owned(),
@@ -832,6 +852,36 @@ mod tests {
             &transcript.entries[1].item,
             Item::Message { role: MessageRole::Assistant, text, .. } if text == "Created `sub.txt` containing `hi`."
         ));
+    }
+
+    /// Both shapes a rollout keeps an image in, and never the image's bytes.
+    #[test]
+    fn a_codex_subagents_image_is_a_tool_call() {
+        let at = Utc::now();
+        let call = |item: Value| match codex_item(&item, at, Some(at)) {
+            Some(Item::ToolCall { tool_call, .. }) => tool_call,
+            other => panic!("{other:?}"),
+        };
+        let hosted = call(
+            serde_json::json!({"type":"ImageGeneration","id":"ig_1","status":"generating",
+            "revised_prompt":"A blue square","result":"cG5n","saved_path":"/tmp/a.png"}),
+        );
+        assert_eq!(hosted.name, "image_generation");
+        assert_eq!(hosted.summary, "A blue square");
+        assert_eq!(hosted.status, ToolCallStatus::Completed);
+        assert_eq!(hosted.output.as_deref(), Some("/tmp/a.png"));
+        let failed = call(
+            serde_json::json!({"type":"Extension","kind":"image_gen.generation","id":"ig_2",
+            "status":"failed","revisedPrompt":"A red square","failure":{"type":"usageLimitExceeded","limitId":"x","resetsAt":null}}),
+        );
+        assert_eq!(failed.summary, "A red square");
+        assert_eq!(failed.status, ToolCallStatus::Failed);
+        assert_eq!(
+            failed.output.as_deref(),
+            Some("The image generation limit is reached.")
+        );
+        let sleep = serde_json::json!({"type":"Extension","kind":"clock.sleep","id":"s"});
+        assert!(codex_item(&sleep, at, None).is_none());
     }
 
     #[test]

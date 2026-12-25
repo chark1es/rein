@@ -55,7 +55,6 @@
   "reviewChip": {
     "changes_requested": "Cambios solicitados",
     "approved": "Aprobado",
-    "pending": "Revisión solicitada",
     "commented": "Comentarios de revisión"
   },
   "mergeable": {
@@ -74,6 +73,7 @@
     "noAccount": "Ninguna cuenta de {{forge}} coincide con este repositorio",
     "title": "Abrir un pull request desde {{branch}}",
     "description": "El daemon sube la rama del hilo cuando hace falta y abre la solicitud en {{forge}}.",
+    "thread": "Hilo",
     "titleField": "Título",
     "titleLabel": "Título del pull request",
     "base": "Rama de destino",
@@ -178,6 +178,7 @@
     "watching": "Siguiendo este pull request",
     "agentThread": "Hilo del agente",
     "noAgentThread": "Abre un hilo en este repositorio para pasar revisiones a un agente.",
+    "chooseThread": "Elige un hilo",
     "handPr": "Pasar el PR al agente",
     "noAccount": "Ninguna cuenta coincide con este host.",
     "addOne": "Añadir una"

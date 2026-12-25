@@ -31,14 +31,18 @@
     "steer": "引导",
     "steerHint": "立即进入正在运行的回合",
     "choiceDefault": "当前默认",
-    "choiceHold": "长按可选择排队或引导"
+    "choiceHold": "长按可选择排队或引导",
+    "waiting": "上传完成后发送"
   },
   "edit": {
     "title": "正在编辑排队的消息",
-    "titleNoSteer": "正在编辑排队的消息 · 此智能体无法在回合中途接收"
+    "titleNoSteer": "正在编辑排队的消息 · 此智能体无法在回合中途接收",
+    "stashed": "消息在你保存之前已离开队列。你的修改已暂存。"
   },
   "attach": {
     "label": "附加文件",
+    "files": "照片和文件",
+    "takePhoto": "拍照",
     "drop": "拖放文件以附加",
     "count_other": "已附加 {{count, number}} 个"
   },
@@ -276,7 +280,12 @@
     "tooLarge": "这段录音超出了主机可转写的大小（25 MB）。请录一段更短的。",
     "connectionLost": "主机转写之前连接断开了。录音已保留；按麦克风按钮即可重新发送。",
     "kept": "录音会保留 10 分钟；按麦克风按钮即可重新发送。",
-    "sendAgain": "重新发送录音"
+    "sendAgain": "重新发送录音",
+    "muted": "麦克风已静音。请在设备或系统设置中取消静音，然后重试。",
+    "nothingHeard": "没有听到声音",
+    "nothingHeardHint": "请检查麦克风，然后重试。",
+    "limit": "听写已达到上限",
+    "limitHint": "正在转写你目前说的内容。之后说的话没有录下来。"
   },
   "suggestion": {
     "use": "使用建议",

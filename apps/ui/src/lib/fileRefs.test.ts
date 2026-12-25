@@ -5,6 +5,8 @@ import {
   isImagePath,
   keepLocalUrls,
   labelIsThePath,
+  parseFileRef,
+  parseInlineCodeRef,
   parseLocalRef,
   workspaceRelative,
 } from "./fileRefs";
@@ -113,5 +115,71 @@ describe("destinations as micromark hands them over", () => {
     );
     expect(destinationForDaemon("/tmp/a%20b.png")).toBe("/tmp/a b.png");
     expect(destinationForDaemon("file:///tmp/a%20b.png")).toBe("file:///tmp/a%20b.png");
+  });
+});
+
+describe("paths in the home folder", () => {
+  it("are references outside every workspace", () => {
+    expect(parseFileRef("~/notes.md:3")).toEqual({ path: "~/notes.md", absolute: true, line: 3 });
+    expect(workspaceRelative({ path: "~/notes.md", absolute: true }, "/work")).toBeNull();
+    expect(parseFileRef("~someone/notes.md")).toBeNull();
+    expect(parseFileRef("src/a.ts")).toEqual({ path: "src/a.ts", absolute: false });
+  });
+});
+
+describe("paths in inline code", () => {
+  it.each([
+    ["src/a.ts", { path: "src/a.ts", absolute: false }],
+    ["src/a.ts:42", { path: "src/a.ts", absolute: false, line: 42 }],
+    ["src/a.ts:42:7", { path: "src/a.ts", absolute: false, line: 42, column: 7 }],
+    ["./a.ts", { path: "./a.ts", absolute: false }],
+    ["app/(auth)/[id]/page.tsx", { path: "app/(auth)/[id]/page.tsx", absolute: false }],
+    ["config/.env", { path: "config/.env", absolute: false }],
+    ["docker/Dockerfile", { path: "docker/Dockerfile", absolute: false }],
+    ["Makefile", { path: "Makefile", absolute: false }],
+    ["Makefile:12", { path: "Makefile", absolute: false, line: 12 }],
+    ["http.ts:9", { path: "http.ts", absolute: false, line: 9 }],
+    ["/work/repo/src/a.ts", { path: "/work/repo/src/a.ts", absolute: true }],
+    ["/Users/me/My Notes/a.md", { path: "/Users/me/My Notes/a.md", absolute: true }],
+    ["C:\\repo\\a.ts:4", { path: "C:\\repo\\a.ts", absolute: true, line: 4 }],
+    ["~/.config/app.toml", { path: "~/.config/app.toml", absolute: true }],
+  ])("reads %s", (text, expected) => {
+    expect(parseInlineCodeRef(text)).toEqual(expected);
+  });
+
+  it.each([
+    "",
+    "foo",
+    "README.md",
+    "useState",
+    "and/or",
+    "src/",
+    "src/lib",
+    "cat src/a.ts",
+    "bun run test src/a.ts",
+    "src/**/*.ts",
+    "src/{a,b}.ts",
+    "$HOME/a.ts",
+    "<dir>/a.ts",
+    "src/.../a.ts",
+    "--config=a/b.json",
+    "-f a/b.json",
+    "@/lib/a.ts",
+    "a/b.ts,c/d.ts",
+    "A1:B2",
+    "10:30",
+    "1/2.5",
+    "127.0.0.1:8080",
+    "localhost:3000",
+    "example.com:443",
+    "db.internal:5432",
+    "example.com/a.js",
+    "https://example.com/a.js",
+    "//cdn.example.com/a.js",
+    "HEAD:src/a.ts",
+    "import('./a.ts')",
+    "foo/bar.baz()",
+  ])("leaves %s as code", (text) => {
+    expect(parseInlineCodeRef(text)).toBeNull();
   });
 });

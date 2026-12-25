@@ -307,6 +307,15 @@ pub(crate) trait AgentServers: Send + Sync {
     async fn listening(&self, threads: &[ThreadId]) -> Option<HashSet<ThreadId>>;
 }
 
+/// Whether a thread's terminals still work for the person (ADR-258).
+#[async_trait::async_trait]
+pub(crate) trait ThreadTerminals: Send + Sync {
+    /// Whether a command somebody typed runs in one of `thread_id`'s
+    /// terminals. Called outside every record lock: answering reads the
+    /// process table.
+    async fn runs_command(&self, thread_id: &ThreadId) -> bool;
+}
+
 /// What the auto-settle sweep needs to know about a thread's pull requests.
 #[async_trait::async_trait]
 pub trait LinkFactsSource: Send + Sync {
@@ -676,6 +685,8 @@ impl Drop for WorktreeRollback {
 
 pub(crate) mod action_ledger;
 mod bundle;
+mod checkout;
+pub use checkout::WorktreeRestored;
 mod checkpoints;
 pub use checkpoints::CheckpointView;
 mod context;
@@ -689,6 +700,7 @@ mod native_tails;
 mod nudge;
 mod recall;
 mod resolved_approvals;
+mod upkeep;
 mod watchdog;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
 pub(crate) use extras::same_folder;
@@ -1273,6 +1285,8 @@ struct Inner {
     settle_hooks: std::sync::RwLock<Vec<Arc<dyn SettleHook>>>,
     /// Told when a person's thread gets a new worktree (ADR-147).
     worktree_hook: std::sync::OnceLock<Arc<dyn WorktreeHook>>,
+    /// Told when a thread's removed worktree is back (ADR-264).
+    worktree_restored: std::sync::OnceLock<WorktreeRestored>,
     /// The machine's auto-settle settings (ADR-056).
     lifecycle_settings:
         std::sync::RwLock<Arc<crate::thread_lifecycle::ThreadLifecycleSettingsStore>>,
@@ -1281,6 +1295,10 @@ struct Inner {
     /// Which threads' agents have a dev server listening, installed once by
     /// the daemon; the idle reaper keeps those sessions (ADR-203).
     agent_servers: std::sync::OnceLock<Arc<dyn AgentServers>>,
+    /// What runs in each thread's terminals, installed once by the daemon;
+    /// the auto-settle sweep leaves a thread with a running command alone
+    /// (ADR-258).
+    thread_terminals: std::sync::OnceLock<Arc<dyn ThreadTerminals>>,
     /// Scheduled wake-ups, installed once by the daemon (ADR-078).
     wakeups: std::sync::OnceLock<Arc<dyn WakeupSource>>,
     /// How close each harness's account is to its limit, installed once by
@@ -1302,6 +1320,12 @@ struct Inner {
     idle_session_timeout: std::sync::Mutex<Option<Duration>>,
     /// When the tick last looked for idle sessions (monotonic).
     last_idle_check: std::sync::Mutex<Option<Instant>>,
+    /// The computer's network, installed once by the daemon: a change ends
+    /// idle sessions whose provider connection died with the old one
+    /// (ADR-251).
+    host_network: std::sync::OnceLock<Arc<dyn crate::host_network::HostNetwork>>,
+    /// What the idle reaper last saw of the clocks and that network.
+    connection_watch: std::sync::Mutex<crate::host_network::ConnectionWatch>,
     /// The shutdowns of idle sessions the daemon ended, still running. The
     /// manager's shutdown waits for them (bounded) so no agent process is
     /// left behind when the daemon stops (ADR-123).
@@ -1330,6 +1354,8 @@ struct Inner {
     last_compaction: std::sync::Mutex<Option<DateTime<Utc>>>,
     /// A compaction pass is running in its own task.
     compacting: AtomicBool,
+    /// The rebuild of the journal's file a person asked for (ADR-263).
+    reclaim: upkeep::Reclaim,
     /// Set when something the sweep reads changed (a turn ended, a setting
     /// changed), so the next tick sweeps at once.
     settlement_sweep_requested: AtomicBool,
@@ -2159,6 +2185,10 @@ struct ThreadRecord {
     /// person asks for it. Not durable: a restart never promotes queue rows on
     /// its own, and the row itself lives in `meta.queued`.
     held_promotions: Vec<QueuedMessageId>,
+    /// How many turns in a row failed without doing any work (ADR-251). At
+    /// [`WORKLESS_FAILURES_HOLD`] the settlement holds the person's queue.
+    /// Memory only: a restart gives the provider a fresh try.
+    workless_failures: u32,
     /// Effort values the live session advertised; `None` until a live
     /// session reports its controls, so an empty list can mean "no level".
     advertised_efforts: Option<Vec<String>>,
@@ -2508,6 +2538,9 @@ enum SessionSlot {
         /// load sampler attributes memory and CPU to, and what a force stop
         /// ends when the turn does not (ADR-140).
         process: Option<AgentProcess>,
+        /// Whether the person allowed something for the rest of this session,
+        /// which a capped turn must not inherit (ADR-253).
+        remembers_grants: bool,
     },
 }
 
@@ -3375,6 +3408,10 @@ struct SessionIdle {
     began: Instant,
     /// Server checks in a row that could not be read.
     failed_checks: u8,
+    /// The computer slept or its network changed while the session sat idle,
+    /// so its connection to the provider is likely dead (ADR-251): it is
+    /// ended after [`DEAD_CONNECTION_GRACE`] instead of the timeout.
+    dead_connection: bool,
 }
 
 /// The longest a listening agent server keeps an idle session (ADR-203): a
@@ -3384,6 +3421,15 @@ const AGENT_SERVER_CEILING: Duration = Duration::from_secs(24 * 60 * 60);
 /// Server checks in a row that may fail before an idle session is ended
 /// anyway (ADR-203): a scan that keeps failing must not keep it for a day.
 const MAX_FAILED_SERVER_CHECKS: u8 = 2;
+
+/// How long a session must have been idle before one whose connection to its
+/// provider is taken for dead is ended (ADR-251). An agent whose background
+/// work just finished may be about to start a turn of its own.
+const DEAD_CONNECTION_GRACE: Duration = Duration::from_secs(10);
+
+/// Turns in a row that fail without doing any work before the person's queued
+/// messages are held (ADR-251).
+const WORKLESS_FAILURES_HOLD: u32 = 2;
 
 /// A session whose transport died between turns, detached from the slot for
 /// delivery but kept by its pump for the exit report.
@@ -6365,6 +6411,7 @@ impl ThreadRecord {
             ceiling,
             grant,
             process,
+            remembers_grants,
         } = std::mem::replace(&mut self.session, SessionSlot::None)
         else {
             return;
@@ -6378,6 +6425,7 @@ impl ThreadRecord {
                 ceiling,
                 grant,
                 process,
+                remembers_grants,
             };
             return;
         }
@@ -6444,11 +6492,16 @@ impl ThreadRecord {
 
     /// Notes one look at the session for the idle reaper, and returns the
     /// generation to end when it has been idle for `timeout` without a break.
+    ///
+    /// `dead_connection` says the computer just slept or changed networks: an
+    /// idle session is then ended after [`DEAD_CONNECTION_GRACE`], because its
+    /// next message would wait minutes on the dead connection (ADR-251).
     fn observe_idle(
         &mut self,
         working_children: u32,
         now: Instant,
         timeout: Duration,
+        dead_connection: bool,
     ) -> Option<u64> {
         let Some(generation) = self.idle_session(working_children) else {
             self.session_idle = None;
@@ -6459,20 +6512,29 @@ impl ThreadRecord {
             self.last_turn_id.clone(),
             self.state.last_event_at,
         );
-        match &self.session_idle {
-            Some(idle) if idle.key == key => {
-                (now.saturating_duration_since(idle.since) >= timeout).then_some(generation)
-            }
-            Some(_) | None => {
-                self.session_idle = Some(SessionIdle {
-                    key,
-                    since: now,
-                    began: now,
-                    failed_checks: 0,
-                });
-                None
-            }
+        // An event that is not a turn (the person opened the thread) starts a
+        // fresh stretch but does not bring a dead connection back.
+        let dead_connection = dead_connection
+            || self.session_idle.as_ref().is_some_and(|idle| {
+                idle.dead_connection && idle.key.0 == key.0 && idle.key.1 == key.1
+            });
+        if let Some(idle) = self.session_idle.as_mut().filter(|idle| idle.key == key) {
+            idle.dead_connection = dead_connection;
+            let wait = if dead_connection {
+                timeout.min(DEAD_CONNECTION_GRACE)
+            } else {
+                timeout
+            };
+            return (now.saturating_duration_since(idle.since) >= wait).then_some(generation);
         }
+        self.session_idle = Some(SessionIdle {
+            key,
+            since: now,
+            began: now,
+            failed_checks: 0,
+            dead_connection,
+        });
+        None
     }
 
     /// Whether the idle session has sat idle past [`AGENT_SERVER_CEILING`],
@@ -6503,6 +6565,8 @@ impl ThreadRecord {
         };
         if keep {
             idle.since = now;
+            // Kept on purpose: back to the ordinary timeout (ADR-251).
+            idle.dead_connection = false;
         }
         keep
     }
@@ -6629,6 +6693,17 @@ impl ThreadRecord {
         }
     }
 
+    /// Whether what the session `generation` asks for now belongs to a capped
+    /// turn, so that nothing may be remembered (ADR-253). The slot's ceiling
+    /// covers work the session goes on with after the turn.
+    fn is_capped(&self, generation: u64) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|active| active.dispatch.ceiling())
+            .or_else(|| self.session.ceiling_for(generation))
+            .is_some()
+    }
+
     /// Whether the live session still fits the thread, for a turn capped at
     /// `ceiling`. See [`Self::detach_stale_session`].
     ///
@@ -6656,6 +6731,19 @@ impl ThreadRecord {
         if self.mcp_token_revoked {
             return StaleSession::Replace(generation);
         }
+        // What the person allowed for the rest of this session was for their
+        // own work: a capped turn must ask, so it gets a session without it.
+        if ceiling.is_some()
+            && matches!(
+                self.session,
+                SessionSlot::Live {
+                    remembers_grants: true,
+                    ..
+                }
+            )
+        {
+            return StaleSession::Replace(generation);
+        }
         let Some(started) = self.session_settings.as_ref() else {
             return StaleSession::Current;
         };
@@ -6667,6 +6755,13 @@ impl ThreadRecord {
             wanted.runtime_mode = wanted.runtime_mode.clamped_to(ceiling);
         }
         if started == &wanted {
+            // The folder it runs in was removed: a fresh session gets the
+            // worktree checked out again first (ADR-264).
+            let folder_gone = crate::worktrees::create::restore::Target::of(&self.meta)
+                .is_some_and(|target| target.is_missing());
+            if folder_gone && !self.waits.runs_waited_work(generation) {
+                return StaleSession::Replace(generation);
+            }
             return StaleSession::Current;
         }
         let above_cap = ceiling.is_some_and(|ceiling| {
@@ -6976,6 +7071,36 @@ impl ThreadRecord {
     /// prompt ran, and a map that only holds running calls would forget it.
     fn active_turn_is_quiet(&self) -> bool {
         self.active.as_ref().is_some_and(|active| !active.saw_work)
+    }
+
+    /// How many turns in a row have failed without doing any work, counting
+    /// the active one that settles with `domain` (ADR-251). Any other end
+    /// starts the count again, and so does a usage limit with a resume armed:
+    /// that pause holds the queue itself and lifts on its own.
+    fn workless_failures_after(&self, domain: &[ThreadEvent]) -> u32 {
+        let failed = domain.iter().any(|event| {
+            matches!(
+                event,
+                ThreadEvent::TurnCompleted {
+                    status: TurnStatus::Failed,
+                    ..
+                }
+            )
+        });
+        if failed && self.scheduled_limit.is_none() && self.active_turn_is_quiet() {
+            self.workless_failures.saturating_add(1)
+        } else {
+            0
+        }
+    }
+
+    /// Whether a message someone wrote waits in the queue, known not to have
+    /// been sent: what a held queue protects.
+    fn typed_message_waits(&self) -> bool {
+        self.meta
+            .queued
+            .iter()
+            .any(|row| !row.automatic && !row.message.delivery_unknown)
     }
 
     /// Hands a promoted turn whose prompt never ran back to the pause that
@@ -7563,6 +7688,7 @@ impl ThreadManager {
             advertised_commands: std::sync::Mutex::new(AdvertisedCommands::default()),
             settle_hooks: std::sync::RwLock::new(Vec::new()),
             worktree_hook: std::sync::OnceLock::new(),
+            worktree_restored: std::sync::OnceLock::new(),
             lifecycle_settings: std::sync::RwLock::new(Arc::new(
                 crate::thread_lifecycle::ThreadLifecycleSettingsStore::in_memory(
                     rein_protocol::ThreadLifecycleSettings::default(),
@@ -7570,6 +7696,7 @@ impl ThreadManager {
             )),
             link_facts: std::sync::OnceLock::new(),
             agent_servers: std::sync::OnceLock::new(),
+            thread_terminals: std::sync::OnceLock::new(),
             wakeups: std::sync::OnceLock::new(),
             limit_gauge: std::sync::OnceLock::new(),
             update_gate: std::sync::OnceLock::new(),
@@ -7577,6 +7704,8 @@ impl ThreadManager {
             working_children: std::sync::Mutex::new(HashMap::new()),
             idle_session_timeout: std::sync::Mutex::new(Some(DEFAULT_IDLE_SESSION_TIMEOUT)),
             last_idle_check: std::sync::Mutex::new(None),
+            host_network: std::sync::OnceLock::new(),
+            connection_watch: std::sync::Mutex::new(Default::default()),
             retiring_sessions: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             reaper_check: std::sync::Mutex::new(None),
             waits_stopped: std::sync::Mutex::new(HashSet::new()),
@@ -7586,6 +7715,7 @@ impl ThreadManager {
             last_settlement_sweep: std::sync::Mutex::new(None),
             last_compaction: std::sync::Mutex::new(None),
             compacting: AtomicBool::new(false),
+            reclaim: upkeep::Reclaim::default(),
             settlement_sweep_requested: AtomicBool::new(false),
             pull_request_refresh: std::sync::Mutex::new(None),
             settle_hooks_after_restart: AtomicBool::new(true),
@@ -8256,6 +8386,19 @@ impl ThreadManager {
     /// session (ADR-203); later calls are ignored.
     pub(crate) fn set_agent_servers(&self, servers: Arc<dyn AgentServers>) {
         let _ = self.inner.agent_servers.set(servers);
+    }
+
+    /// Installs the network reading the idle reaper watches for a change that
+    /// leaves idle agents on a dead connection (ADR-251); later calls are
+    /// ignored.
+    pub(crate) fn set_host_network(&self, network: Arc<dyn crate::host_network::HostNetwork>) {
+        let _ = self.inner.host_network.set(network);
+    }
+
+    /// Installs the look at a thread's terminals the auto-settle sweep takes
+    /// before it settles one (ADR-258); later calls are ignored.
+    pub(crate) fn set_thread_terminals(&self, terminals: Arc<dyn ThreadTerminals>) {
+        let _ = self.inner.thread_terminals.set(terminals);
     }
 
     /// Installs the scheduler's wake-ups; later calls are ignored.
@@ -8983,6 +9126,48 @@ impl ThreadManager {
         Some(record.waits.current().to_vec())
     }
 
+    /// Whether the thread will take another turn by itself: one is running or
+    /// waiting for its session, an auto-resume is armed, a held goal goes on,
+    /// or it waits on work that wakes it (ADR-250). Read fresh from every
+    /// source, under the record lock.
+    ///
+    /// Three things do not count. A watched pull request can stay open for
+    /// days. The subagents it started are the supervisor's to know, first
+    /// hand. And a message left in the queue once the turn ended waits for
+    /// the person: what starts by itself starts in the turn's own settlement.
+    pub(crate) async fn owes_turn(&self, thread_id: &ThreadId) -> bool {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return false;
+        };
+        let mut record = handle.lock().await;
+        if record.active.is_some() || record.auto_resume_armed() || record.goal_resume_pending() {
+            return true;
+        }
+        if record.state.is_settled() {
+            return false;
+        }
+        let now = self.now();
+        let (waits, _) = self.inner.gather_waits(&mut record, now);
+        waits.iter().any(|wait| {
+            matches!(
+                wait,
+                rein_protocol::ThreadWait::Task { .. } | rein_protocol::ThreadWait::Wakeup { .. }
+            )
+        })
+    }
+
+    /// Whether ending the thread's live session would end work the thread is
+    /// Waiting on (ADR-228): a background agent, a marked task or a wake-up.
+    pub async fn runs_waited_work(&self, thread_id: &ThreadId) -> bool {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return false;
+        };
+        let record = handle.lock().await;
+        record
+            .live_generation()
+            .is_some_and(|generation| record.waits.runs_waited_work(generation))
+    }
+
     /// The same visible, delivered transcript a handoff numbers, after rewind cuts.
     pub(crate) async fn readable_history(
         &self,
@@ -9038,6 +9223,25 @@ impl ThreadManager {
                 | AgentState::AwaitingApproval
                 | AgentState::RateLimited
         )
+    }
+
+    /// Whether a turn runs in the thread, or the resume after a usage limit is
+    /// armed to start one.
+    ///
+    /// Waiting messages do not count. A turn's settlement starts the next one
+    /// in its own append, so a message in a thread with no turn never starts
+    /// by itself: it is held, may have been delivered, or was left by a
+    /// restart. Nor does a limit that nothing resumes.
+    pub(crate) async fn turn_runs_or_is_armed(&self, thread_id: &ThreadId) -> bool {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return false;
+        };
+        let record = handle.lock().await;
+        // The agent state too: after a restart only the meter's own schedule
+        // and this state still know of an armed resume.
+        record.active.is_some()
+            || record.auto_resume_armed()
+            || matches!(record.state.agent_state, AgentState::Scheduled)
     }
 
     /// The turn a thread is running, if any, and whether an auto-resume is
@@ -9801,6 +10005,7 @@ impl ThreadManager {
             parked: None,
             pending_rewind: None,
             worktree_identity: None,
+            checkout: None,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -9821,6 +10026,16 @@ impl ThreadManager {
         };
         meta.worktree_identity =
             crate::worktrees::git::linked_identity(std::path::Path::new(&meta.workspace_path));
+        // What brings the worktree back should its folder be removed (ADR-264).
+        meta.checkout = worktree_guard
+            .0
+            .as_ref()
+            .zip(meta.worktree_identity.as_ref())
+            .map(|(created, identity)| crate::journal::ThreadCheckout {
+                common_dir: identity.common_dir.clone(),
+                branch: Some(created.branch.clone()),
+                head: None,
+            });
         let title_workspace = meta.workspace_path.clone();
 
         let mut record = ThreadRecord {
@@ -9870,6 +10085,7 @@ impl ThreadManager {
             transport_error_reported: None,
             queue_revision: 0,
             held_promotions: Vec::new(),
+            workless_failures: 0,
             transport_report: None,
             dying_sessions: BTreeMap::new(),
             #[cfg(test)]
@@ -10095,6 +10311,7 @@ impl ThreadManager {
             parked: None,
             pending_rewind: None,
             worktree_identity: None,
+            checkout: None,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -10248,6 +10465,7 @@ impl ThreadManager {
             transport_error_reported: None,
             queue_revision: 0,
             held_promotions: Vec::new(),
+            workless_failures: 0,
             transport_report: None,
             dying_sessions: BTreeMap::new(),
             #[cfg(test)]
@@ -10585,6 +10803,7 @@ impl ThreadManager {
             parked: None,
             pending_rewind: None,
             worktree_identity: None,
+            checkout: meta.checkout.clone(),
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -10890,6 +11109,7 @@ impl ThreadManager {
             transport_error_reported: None,
             queue_revision: 0,
             held_promotions: Vec::new(),
+            workless_failures: 0,
             transport_report: None,
             dying_sessions: BTreeMap::new(),
             #[cfg(test)]
@@ -12726,6 +12946,80 @@ impl ThreadManager {
         // waits right behind it, at the front for a continuation or a goal's
         // prompt and at the back for anything else (ADR-144).
         let control_waits = record.goal_control_waits();
+        // A held queue holds what rein sends on its own too: a schedule or a
+        // PR watch that started now would run the thread the person stopped,
+        // ahead of the messages they left waiting (ADR-251). It joins the
+        // queue and nothing starts. The same message still waiting from an
+        // earlier fire is kept once, so a frequent schedule does not pile up.
+        if automatic
+            && !control_waits
+            && continuation.is_none()
+            && goal.is_none()
+            && record.meta.restart.queue_held
+            && record.typed_message_waits()
+        {
+            let previous_queue = record.meta.queued.clone();
+            let previous_state = record.state.clone();
+            let waiting = record.meta.queued.iter().position(|row| {
+                row.automatic
+                    && !row.message.delivery_unknown
+                    && row.message.text == text
+                    && row.message.attachments == resolved_attachments
+            });
+            let message_id = match waiting {
+                Some(position) => {
+                    // The newer fire's authority is the one that applies.
+                    let row = &mut record.meta.queued[position];
+                    row.ceiling = ceiling;
+                    row.grant = grant;
+                    row.message.message_id.clone()
+                }
+                None => {
+                    let message_id = QueuedMessageId::new_uuid_v7();
+                    record.meta.queued.push(StoredQueuedMessage {
+                        message: QueuedMessage {
+                            message_id: message_id.clone(),
+                            text,
+                            attachments: resolved_attachments,
+                            queued_at: now,
+                            steerable: false,
+                            delivery_unknown: false,
+                        },
+                        ceiling,
+                        grant,
+                        item_id,
+                        automatic,
+                        replaces_binding,
+                    });
+                    message_id
+                }
+            };
+            record.note_queue_change();
+            // No turn takes the message yet; the thread's last one stands in.
+            let turn_id = record.turn_id_for_event();
+            record.next_receipt = receipt(&turn_id, Some(&message_id));
+            let emitted = self
+                .inner
+                .emit(
+                    &mut record,
+                    vec![ThreadEvent::MessageReceived { source, at: now }],
+                    Vec::new(),
+                )
+                .await;
+            if emitted.is_err() {
+                record.meta.queued = previous_queue;
+                record.state = previous_state;
+            }
+            let (_, seq) = emitted?;
+            return Ok(AcceptedMessage {
+                thread_id: thread_id.clone(),
+                turn_id,
+                seq,
+                queued_message_id: Some(message_id),
+                unrecorded: false,
+                steer_pending: false,
+            });
+        }
         if control_waits
             || (!record.meta.restart.queue_held
                 && continuation.is_none()
@@ -13852,7 +14146,8 @@ impl ThreadManager {
     /// This is the scheduled task's "one thread, fresh session each run" mode.
     ///
     /// A thread whose previous turn is still running is refused rather than
-    /// queued, so two scheduled runs can never overlap.
+    /// queued, so two scheduled runs can never overlap. So is one waiting on
+    /// background work in its session, which the new session would end.
     ///
     /// `ceiling` caps the turn's permission mode like a queued message's
     /// (a scheduled task's saved mode).
@@ -13863,7 +14158,7 @@ impl ThreadManager {
         ceiling: Option<RuntimeMode>,
     ) -> Result<AcceptedMessage, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        let detached = {
+        let (detached, previous) = {
             let mut record = handle.lock().await;
             if record.closed {
                 return Err(ManagerError::NotFound(format!(
@@ -13875,6 +14170,14 @@ impl ThreadManager {
                     "thread {thread_id} is still working"
                 )));
             }
+            // The run would wait behind the messages a held queue keeps
+            // (ADR-251), and they belong to the conversation this would drop.
+            if record.meta.restart.queue_held && record.typed_message_waits() {
+                return Err(ManagerError::Conflict(
+                    "the thread's queue is paused with messages waiting; send or remove them first"
+                        .into(),
+                ));
+            }
             let generation = match &record.session {
                 SessionSlot::Live { generation, .. } => Some(*generation),
                 SessionSlot::Starting(_) => {
@@ -13884,20 +14187,46 @@ impl ThreadManager {
                 }
                 SessionSlot::None => None,
             };
-            record.meta.resume_id = None;
-            record.meta.agent_fingerprint = None;
+            // Ending the session would end the work the thread waits on.
+            if generation.is_some_and(|generation| record.waits.runs_waited_work(generation)) {
+                return Err(ManagerError::Conflict(format!(
+                    "thread {thread_id} is waiting on background work in its session"
+                )));
+            }
+            let previous = (
+                record.meta.resume_id.take(),
+                record.meta.agent_fingerprint.take(),
+                record.meta.instructions.clone(),
+            );
             // Start them fresh replaces the provider conversation: nothing it
             // was given of the person's instructions carries over (ADR-242).
             record.meta.instructions.conversation_replaced();
-            generation.and_then(|generation| record.detach_session(generation))
+            let detached = generation.and_then(|generation| record.detach_session(generation));
+            (detached, previous)
         };
         if let Some(session) = detached
             && let Err(error) = session.lock().await.shutdown().await
         {
             tracing::warn!(%thread_id, %error, "harness shutdown before a fresh scheduled run failed");
         }
-        self.send_automatic_message(thread_id, text, Vec::new(), ceiling, None)
-            .await
+        let sent = self
+            .send_automatic_message(thread_id, text, Vec::new(), ceiling, None)
+            .await;
+        if sent.is_err() {
+            // Nothing started: the next message resumes the conversation this
+            // run would have replaced, as if it had never been tried.
+            let mut record = handle.lock().await;
+            if record.active.is_none()
+                && record.meta.resume_id.is_none()
+                && matches!(record.session, SessionSlot::None)
+            {
+                let (resume_id, agent_fingerprint, instructions) = previous;
+                record.meta.resume_id = resume_id;
+                record.meta.agent_fingerprint = agent_fingerprint;
+                record.meta.instructions = instructions;
+            }
+        }
+        sent
     }
 
     /// Whether any thread on `kind` has a turn in flight.
@@ -13934,6 +14263,34 @@ impl ThreadManager {
             }
         }
         active
+    }
+
+    /// Whether any agent works right now, for keep-awake (ADR-262): a turn
+    /// runs, or a session's background agents do. A turn that waits on the
+    /// person or on a usage limit does not work.
+    pub(crate) async fn agents_working(&self) -> bool {
+        let handles: Vec<ThreadHandle> = {
+            let threads = self.inner.threads.lock().await;
+            threads.values().cloned().collect()
+        };
+        for handle in handles {
+            let record = handle.lock().await;
+            let turn_works = record.active.is_some()
+                && !record.state.pending_approval
+                && !record.state.pending_question
+                && !matches!(
+                    record.state.phase,
+                    rein_core::Phase::AwaitingApproval | rein_core::Phase::RateLimited
+                );
+            let background_works = record
+                .session
+                .generation()
+                .is_some_and(|generation| record.waits.works_in_background(generation));
+            if turn_works || background_works {
+                return true;
+            }
+        }
+        false
     }
 
     /// Waits at the settings change's read-to-decide window, when a test
@@ -14923,9 +15280,33 @@ impl ThreadManager {
         // `cancel_claimed_turn`), so holding the record while waiting for the
         // session here would deadlock the two. The switch gates taken above
         // still keep a switch from detaching this session in between.
+        //
+        // "Allow for this session" counts only where the card offered it, and
+        // not while a capped turn runs: a card from before that turn still
+        // shows it, but the capped turn would inherit what it allows. There
+        // it approves this one call.
+        let remember = decision == ApprovalDecision::Approve
+            && pending.kind != ApprovalKind::Question
+            && option_id.as_deref() == Some(rein_harness::ALLOW_SESSION_OPTION);
+        let mut harness_option = option_id
+            .as_deref()
+            .filter(|id| !remember || pending.options.iter().any(|option| option.id == *id));
         let session = {
-            let target_record = target.lock().await;
+            let mut target_record = target.lock().await;
             if target_record.session.generation() == Some(target_generation) {
+                if remember && target_record.is_capped(target_generation) {
+                    harness_option = None;
+                }
+                // Noted before the answer goes out: one whose reply is lost
+                // may still have reached the harness.
+                if remember
+                    && harness_option.is_some()
+                    && let SessionSlot::Live {
+                        remembers_grants, ..
+                    } = &mut target_record.session
+                {
+                    *remembers_grants = true;
+                }
                 target_record.live_session().cloned()
             } else {
                 None
@@ -14936,7 +15317,7 @@ impl ThreadManager {
                 session
                     .lock()
                     .await
-                    .respond_approval(&target_provider, decision, option_id.as_deref())
+                    .respond_approval(&target_provider, decision, harness_option)
                     .await,
             ),
             None => None,
@@ -16831,7 +17212,7 @@ impl ThreadManager {
         skip_summaries: bool,
     ) -> Result<ThreadSnapshot, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        let (summary, approvals, secrets) = {
+        let (summary, approvals, secrets, guests) = {
             let record = handle.lock().await;
             // An answer on its way holds its card outside the map; it is
             // still waiting until the harness takes the answer.
@@ -16841,6 +17222,12 @@ impl ThreadManager {
                 record.summary(&self.inner.options.settings, self.now()),
                 approvals,
                 record.pending_secrets.keys().cloned().collect::<Vec<_>>(),
+                record
+                    .state
+                    .guest_requests
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
             )
         };
         let journal = &self.inner.journal;
@@ -16875,10 +17262,10 @@ impl ThreadManager {
         let mut events = page.events;
         if let Some(below) = earlier
             && before_seq.is_none()
-            && summary.pending_guest_requests > 0
+            && !guests.is_empty()
         {
             let mut waiting = journal
-                .unresolved_guest_requests(thread_id, below)
+                .unresolved_guest_requests(thread_id, below, &guests)
                 .await
                 .map_err(internal)?;
             waiting.retain(|event| event.seq > since_seq);
@@ -17089,6 +17476,25 @@ impl ThreadManager {
         if let Err(error) = self.inner.emit(&mut record, Vec::new(), wire).await {
             tracing::warn!(%error, "could not show the unreadable restore journal's notice");
         }
+    }
+
+    /// The workspaces of the threads with a turn in flight, `except` left out.
+    ///
+    /// Asked before the git button moves a checkout's files or branch under
+    /// whoever works there.
+    pub async fn running_workspaces(&self, except: Option<&ThreadId>) -> Vec<String> {
+        let handles: Vec<ThreadHandle> = {
+            let threads = self.inner.threads.lock().await;
+            threads.values().cloned().collect()
+        };
+        let mut paths = Vec::new();
+        for handle in handles {
+            let record = handle.lock().await;
+            if record.active.is_some() && except != Some(&record.meta.thread_id) {
+                paths.push(record.meta.workspace_path.clone());
+            }
+        }
+        paths
     }
 
     /// Every distinct workspace path any thread has used.
@@ -19957,105 +20363,6 @@ impl Inner {
         Ok(entries.into_iter().map(|(_, message)| message).collect())
     }
 
-    /// The newest turn the wire rows saw start and never saw end.
-    ///
-    /// A restart's repair needs the turn that was running even when the
-    /// journal's host-loss recovery already gave it an end: the recovery keeps
-    /// later turns forkable, but the projection still needs the turn's own
-    /// completion row to leave Working.
-    /// The waits a thread's journal shows as still open: secret cards and
-    /// approvals or questions, its own and its subagents' shown here, raised
-    /// and never resolved (ADR-151). Every one of them waited in the old
-    /// daemon's memory, so none can be answered after a restart.
-    async fn unresolved_waits(&self, thread_id: &ThreadId) -> JournaledWaits {
-        let events = match self.journal.read_wire_since(thread_id, 0).await {
-            Ok(events) => events,
-            Err(error) => {
-                tracing::warn!(%error, "could not read a thread's open waits for a restart");
-                return JournaledWaits::default();
-            }
-        };
-        let mut open = JournaledWaits::default();
-        for wire in events {
-            match wire.event {
-                Event::SecretRequested { request, .. } => {
-                    if !open.cards.contains(&request.request_id) {
-                        open.cards.push(request.request_id);
-                    }
-                }
-                Event::SecretRequestResolved { request_id, .. } => {
-                    open.cards.retain(|open| open != &request_id);
-                }
-                Event::ApprovalRequested { approval_id, .. } => {
-                    if !open.approvals.contains(&approval_id) {
-                        open.approvals.push(approval_id);
-                    }
-                }
-                Event::ApprovalResolved { approval_id, .. } => {
-                    open.approvals.retain(|open| open != &approval_id);
-                }
-                _ => {}
-            }
-        }
-        open
-    }
-
-    /// The tool calls of `turn_id` whose last journaled row still says
-    /// running, in the order they started (ADR-196).
-    async fn open_tool_calls(
-        &self,
-        thread_id: &ThreadId,
-        turn_id: &TurnId,
-    ) -> Vec<rein_protocol::ToolCall> {
-        let events = match self.journal.read_wire_since(thread_id, 0).await {
-            Ok(events) => events,
-            Err(error) => {
-                tracing::warn!(%error, "could not read a thread's tool calls for a restart");
-                return Vec::new();
-            }
-        };
-        let mut open: Vec<rein_protocol::ToolCall> = Vec::new();
-        for wire in events {
-            let Event::ToolCall {
-                turn_id: owner,
-                tool_call,
-                ..
-            } = wire.event
-            else {
-                continue;
-            };
-            if &owner != turn_id {
-                continue;
-            }
-            open.retain(|call| call.tool_call_id != tool_call.tool_call_id);
-            if tool_call.status == ToolCallStatus::Running {
-                open.push(tool_call);
-            }
-        }
-        open
-    }
-
-    async fn last_unsettled_wire_turn(&self, thread_id: &ThreadId) -> Option<TurnId> {
-        let events = match self.journal.read_wire_since(thread_id, 0).await {
-            Ok(events) => events,
-            Err(error) => {
-                tracing::warn!(%error, "could not read a thread's wire rows for a restart");
-                return None;
-            }
-        };
-        let mut open: Option<TurnId> = None;
-        for wire in events {
-            match wire.event {
-                Event::TurnStarted { turn_id, .. } => open = Some(turn_id),
-                Event::TurnCompleted { turn_id, .. } if open.as_ref() == Some(&turn_id) => {
-                    open = None
-                }
-                _ => {}
-            }
-        }
-        open
-    }
-
     /// The suggestion gate a session of this thread starts with (ADR-143),
     /// or `None` when it never suggests.
     ///
@@ -20286,13 +20593,12 @@ impl Inner {
                     tracing::warn!(%error, "could not backfill an imported thread's handoff flag");
                 }
             }
-            let domain = self
-                .journal
-                .read_domain(&meta.thread_id)
-                .await
-                .map_err(|error| ManagerError::Internal(error.to_string()))?;
-            let mut domain = domain;
-            if let Some(anchor) = migration_anchor {
+            let state = if let Some(anchor) = migration_anchor {
+                let mut domain = self
+                    .journal
+                    .read_domain(&meta.thread_id)
+                    .await
+                    .map_err(|error| ManagerError::Internal(error.to_string()))?;
                 let events = crate::thread_lifecycle::lifecycle_v2_events(
                     &meta,
                     &domain,
@@ -20310,8 +20616,16 @@ impl Inner {
                         }
                     }
                 }
-            }
-            let state = apply_all(ThreadState::new(meta.created_at), &domain);
+                apply_all(ThreadState::new(meta.created_at), &domain)
+            } else {
+                // From the state the last pass stored and the events after it
+                // when that fits the log, from the whole log otherwise
+                // (ADR-263).
+                self.journal
+                    .read_lifecycle(&meta.thread_id, meta.created_at)
+                    .await
+                    .map_err(|error| ManagerError::Internal(error.to_string()))?
+            };
             let (branch, linked_worktree) = workspace_facts
                 .get(&meta.workspace_path)
                 .cloned()
@@ -20361,6 +20675,7 @@ impl Inner {
                 transport_error_reported: None,
                 queue_revision: 0,
                 held_promotions: Vec::new(),
+                workless_failures: 0,
                 transport_report: None,
                 dying_sessions: BTreeMap::new(),
                 #[cfg(test)]
@@ -20484,8 +20799,20 @@ impl Inner {
             // finished again, and only a turn that was running is reported
             // as interrupted below.
             let hand_up = record.state.pending_question || record.state.pending_approval;
+            // The turn it was running, with its rows, read once from the end
+            // of the thread (ADR-263).
+            let newest = if record.state.phase.is_active() {
+                self.newest_turn(&record.meta.thread_id).await
+            } else {
+                None
+            };
             if hand_up || record.state.phase.is_active() {
-                let open = self.unresolved_waits(&record.meta.thread_id).await;
+                // A hand can be a card of a much older turn. With none up, the
+                // running turn's own rows are the only ones that could wait.
+                let open = match &newest {
+                    Some(newest) if !hand_up => upkeep::open_waits(&newest.events),
+                    _ => self.unresolved_waits(&record.meta.thread_id).await,
+                };
                 let now = self.now();
                 let mut domain = Vec::new();
                 if record.state.pending_question {
@@ -20541,30 +20868,37 @@ impl Inner {
                 // turn really ended when the host was lost, so record its
                 // interruption in the journal too: the person's fork and the
                 // sidebar both read the turn's own end, not the in-memory queue.
-                let interrupted = match self
-                    .journal
-                    .read_journaled_turns(&record.meta.thread_id)
-                    .await
+                let interrupted = if let Some(newest) = &newest
+                    && newest.is_open()
                 {
-                    Ok(turns) => {
-                        let open = turns
+                    Some(newest.turn_id.clone())
+                } else {
+                    // An older journal's leftovers, or a rewind in between:
+                    // the whole transcript says which turn never ended.
+                    match self
+                        .journal
+                        .read_journaled_turns(&record.meta.thread_id)
+                        .await
+                    {
+                        Ok(turns) => turns
                             .into_iter()
                             .rev()
                             .find(|turn| turn.started_at.is_some() && turn.status.is_none())
-                            .map(|turn| turn.turn_id);
-                        match open {
-                            Some(turn_id) => Some(turn_id),
-                            // The journal's host-loss recovery already gave the
-                            // lost turn a status, so it no longer reads as open.
-                            // Its completion row is still missing, and the
-                            // projection needs it to leave Working: the wire rows
-                            // still name the turn that started and never ended.
-                            None => self.last_unsettled_wire_turn(&record.meta.thread_id).await,
+                            .map(|turn| turn.turn_id)
+                            // The journal's host-loss recovery may have given
+                            // the lost turn a status, so it no longer reads as
+                            // open. Its completion row is still missing, and
+                            // the projection needs it to leave Working.
+                            .or_else(|| {
+                                newest
+                                    .as_ref()
+                                    .filter(|newest| !newest.ended)
+                                    .map(|newest| newest.turn_id.clone())
+                            }),
+                        Err(error) => {
+                            tracing::warn!(%error, "could not find a turn a restart interrupted");
+                            None
                         }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "could not find a turn a restart interrupted");
-                        None
                     }
                 };
                 let now = self.now();
@@ -20595,7 +20929,15 @@ impl Inner {
                 if let Some(turn_id) = interrupted {
                     // The calls it left running ended with the old daemon's
                     // agents: they are stopped with the turn (ADR-196).
-                    let open = self.open_tool_calls(&record.meta.thread_id, &turn_id).await;
+                    let open = match &newest {
+                        Some(newest) if newest.turn_id == turn_id => {
+                            upkeep::open_tool_calls(&newest.events, &turn_id)
+                        }
+                        _ => {
+                            self.journaled_open_tool_calls(&record.meta.thread_id, &turn_id)
+                                .await
+                        }
+                    };
                     wire.extend(open.into_iter().map(|call| Event::ToolCall {
                         thread_id: record.meta.thread_id.clone(),
                         turn_id: turn_id.clone(),
@@ -20948,7 +21290,8 @@ impl Inner {
         if !ours {
             return Ok(());
         }
-        // Worked out before the snapshot takes the active turn (ADR-144).
+        // Both worked out before the snapshot takes the active turn (ADR-144).
+        let workless_failures = record.workless_failures_after(domain);
         let goal_step = self.goal_after_turn(record, turn_id, domain, now);
         let settling_control = record.active.as_ref().is_some_and(|active| {
             active
@@ -20994,6 +21337,18 @@ impl Inner {
         // A late steer refusal can restore a follow-up after settlement.
         if record.meta.queued.is_empty() && record.meta.claimed.iter().all(|claim| claim.promoted) {
             record.meta.restart.queue_held = false;
+        }
+        // One failure moves the queue on (ADR-201). A second in a row that did
+        // no work says the next one fails too (an expired sign-in, a provider
+        // outage), so the person's messages wait for Send now instead of being
+        // spent one by one (ADR-251). A subagent's queue is its parent agent's:
+        // nobody would press Send now there.
+        if workless_failures >= WORKLESS_FAILURES_HOLD
+            && record.meta.parent_thread_id.is_none()
+            && record.meta.subagent_id.is_none()
+            && record.typed_message_waits()
+        {
+            record.meta.restart.queue_held = true;
         }
         // A restart-mode steer cut this turn short so its row runs next, even
         // while a Stop holds the rest of the queue (ADR-183).
@@ -21102,6 +21457,7 @@ impl Inner {
                 // The restored rows are durable now, so the hold that kept this
                 // settlement from promoting them is spent.
                 record.held_promotions.clear();
+                record.workless_failures = workless_failures;
                 // The turn a `/goal` command stopped is settled for good; its
                 // skip is spent only now, so a refused append that is retried
                 // still skips it (ADR-144).
@@ -21587,6 +21943,12 @@ impl Inner {
                     }
                 }
             }
+        }
+        // A worktree that was removed is checked out again first (ADR-264).
+        // Before the permit and a fork's copy window: a checkout can take
+        // minutes.
+        if !self.worktree_ready(&handle, generation).await {
+            return;
         }
         // An update is replacing this harness's CLI: wait for it rather than
         // launch a missing or half-written binary (ADR-227). The permit is
@@ -22083,6 +22445,7 @@ impl Inner {
                 ceiling: turn.ceiling(),
                 grant: turn.grant().cloned(),
                 process,
+                remembers_grants: false,
             };
             if let Some(pid) = process.as_ref().map(|process| process.pid) {
                 self.session_processes
@@ -25596,11 +25959,16 @@ impl Inner {
                         }
                     }
                     let turn_id = record.turn_id_for_event();
-                    wire.push(Event::ToolCall {
-                        thread_id: thread_id.clone(),
-                        turn_id: turn_id.clone(),
-                        tool_call: tool_call.clone(),
-                    });
+                    // An ACP agent reports a running call again and again
+                    // with nothing new in it: that is not written, or sent,
+                    // another time (ADR-263).
+                    if !self.repeats_shown_call(&record, &tool_call) {
+                        wire.push(Event::ToolCall {
+                            thread_id: thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            tool_call: tool_call.clone(),
+                        });
+                    }
                     // IDE mode's "diff vs agent changes": the first time a turn
                     // reports a file tool, resolve its paths against the
                     // checkpoint off the async worker. A first observation
@@ -25681,10 +26049,14 @@ impl Inner {
                     approval_id,
                     kind,
                     prompt,
-                    options,
+                    mut options,
                     native_subagent,
                     questions,
                 } => {
+                    // A capped turn asks for every call.
+                    if record.is_capped(generation) {
+                        options.retain(|option| option.id != rein_harness::ALLOW_SESSION_OPTION);
+                    }
                     let turn_id = record.turn_id_for_event();
                     let parent_thread_id = record.meta.parent_thread_id.clone();
                     let subagent_id = record.meta.subagent_id.clone();
@@ -26404,6 +26776,19 @@ impl Inner {
                             hint: None,
                             retryable: false,
                         });
+                    }
+                }
+                HarnessEvent::ModelSwitched { model } => {
+                    // A report, like a session's own model at its start: the
+                    // thread is shown and priced on it, and the saved choice
+                    // stays the person's.
+                    if record.session.is_live(&session) {
+                        record.meta.reported_model =
+                            (model != record.meta.model).then(|| model.clone());
+                        if let Some(active) = record.active.as_mut() {
+                            active.model = model.clone();
+                        }
+                        record.session_model = Some(model);
                     }
                 }
                 HarnessEvent::Error { message, retryable } => {
@@ -28301,24 +28686,43 @@ impl Inner {
             return;
         };
         let now = self.clock.monotonic();
+        let wall = self.now();
+        let slept = self
+            .connection_watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .slept(now, wall);
         {
             let mut last = self
                 .last_idle_check
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if last.is_some_and(|last| {
-                now.saturating_duration_since(last) < IDLE_SESSION_CHECK_INTERVAL
-            }) {
+            // Right after a sleep every session is looked at, whatever the
+            // interval: the person may be about to write.
+            if !slept
+                && last.is_some_and(|last| {
+                    now.saturating_duration_since(last) < IDLE_SESSION_CHECK_INTERVAL
+                })
+            {
                 return;
             }
             *last = Some(now);
         }
+        // Agents keep a connection to their provider open while idle. One made
+        // before a sleep or a network change is dead without anyone being
+        // told, and the next message would wait minutes on it (ADR-251).
+        let network_changed = self.host_network.get().is_some_and(|network| {
+            self.connection_watch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .network_changed(network.as_ref())
+        });
+        let dead_connections = slept || network_changed;
         // While a check runs, sessions it would cover are left for the next
         // look rather than retired without one.
         let checked = self.agent_servers.get().cloned();
         let servers = checked.clone().filter(|_| !self.reaper_check_running());
         let mut due: Vec<(ThreadHandle, ThreadId, u64)> = Vec::new();
-        let wall = self.now();
         for handle in handles {
             if self.closed.load(Ordering::Relaxed) {
                 return;
@@ -28329,7 +28733,7 @@ impl Inner {
                 // (ADR-228).
                 record.waits.expire_crons(wall);
                 let working = self.working_children_of(&record.meta.thread_id);
-                let retired = match record.observe_idle(working, now, timeout) {
+                let retired = match record.observe_idle(working, now, timeout, dead_connections) {
                     Some(generation) if checked.is_some() && !record.idle_past_ceiling(now) => {
                         if servers.is_some() {
                             due.push((
@@ -28409,7 +28813,7 @@ impl Inner {
                 let mut record = handle.lock().await;
                 let working = self.working_children_of(&thread_id);
                 // Anything the session did meanwhile started a new stretch.
-                if record.observe_idle(working, now, timeout) != Some(generation) {
+                if record.observe_idle(working, now, timeout, false) != Some(generation) {
                     continue;
                 }
                 let answer = listening
@@ -28622,6 +29026,13 @@ impl Inner {
                     continue;
                 }
             } else if !child_ready {
+                continue;
+            }
+            // A command still running in one of its terminals keeps the
+            // thread open; a later sweep settles it (ADR-258).
+            if let Some(terminals) = self.thread_terminals.get()
+                && terminals.runs_command(&thread_id).await
+            {
                 continue;
             }
             #[cfg(test)]
@@ -28967,13 +29378,16 @@ impl Inner {
         }
         let inner = Arc::clone(self);
         tokio::spawn(async move {
+            inner.store_lifecycle_states().await;
             inner.compact_journal().await;
+            inner.finish_upkeep().await;
             inner.compacting.store(false, Ordering::SeqCst);
         });
     }
 
     /// One compaction pass below the horizon, in batches: replaced summaries,
-    /// then the streamed text of settled replies (ADR-229).
+    /// then the streamed text of settled replies (ADR-229), then the rows
+    /// finished tool calls replaced (ADR-263).
     async fn compact_journal(&self) {
         let head = match self.journal.head().await {
             Ok(head) => head,
@@ -29036,6 +29450,7 @@ impl Inner {
         if removed > 0 {
             tracing::debug!(removed, through, "compacted settled replies' streamed text");
         }
+        self.compact_tool_calls(through).await;
     }
 
     async fn tick(self: &Arc<Self>) {
@@ -30022,6 +30437,7 @@ mod restore_probe_tests {
 
 #[cfg(test)]
 mod tests {
+    mod checkout;
     mod compaction;
     mod context;
     mod extras;
@@ -30032,6 +30448,7 @@ mod tests {
     mod lifecycle;
     mod moves;
     mod peer_grants;
+    mod queue_hold;
     mod recall;
     mod restart_resume;
     mod secrets;
@@ -30040,6 +30457,7 @@ mod tests {
     mod startup_report;
     mod suggestions;
     mod update_gate;
+    mod upkeep;
     mod watchdog;
     mod write_path;
 
@@ -33730,8 +34148,8 @@ mod tests {
     }
 
     /// A harness whose sessions all exit right after the handshake fails each
-    /// turn on the one session it started, and moves the queue on instead of
-    /// starting replacements forever.
+    /// turn on the one session it started, instead of starting replacements
+    /// forever. The second such failure in a row holds the queue (ADR-251).
     #[tokio::test]
     async fn sessions_that_exit_at_startup_end_their_turn_without_a_respawn_loop() {
         let workspace = tempfile::tempdir().expect("tempdir");
@@ -33758,8 +34176,8 @@ mod tests {
             "the dead session was not replaced in a loop"
         );
 
-        // Two messages queue behind each other; each gets exactly one session
-        // and fails on it.
+        // A second message gets exactly one session and fails on it. The one
+        // queued behind it is held, not spent on a third.
         let second = manager
             .send_message(&created.thread_id, "second".into(), Vec::new())
             .await
@@ -33780,9 +34198,34 @@ mod tests {
         let (turn, status) = next_turn_completion(&mut events).await;
         assert_eq!(turn, second.turn_id);
         assert_eq!(status, TurnStatus::Failed);
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sessions.get(), 2, "the held message starts no session");
+        let summary = manager
+            .thread_summary(&created.thread_id)
+            .await
+            .expect("summary");
+        assert!(summary.active_turn_id.is_none());
+        assert!(summary.turn_controls.expect("turn controls").queue_held);
+        let page = manager
+            .thread_queue(&created.thread_id, 0)
+            .await
+            .expect("queue");
+        assert_eq!(queued_texts(&page), ["third"]);
+
+        // Send now tries it once: its turn ends too, on one session.
+        manager
+            .queue_message(
+                &created.thread_id,
+                &page.queued[0].message_id,
+                QueueAction::SendNow { turn_id: None },
+            )
+            .await
+            .expect("send now");
         let (turn, status) = next_turn_completion(&mut events).await;
         assert_ne!(turn, second.turn_id);
-        assert_eq!(status, TurnStatus::Failed, "the queued turn advanced");
+        assert_eq!(status, TurnStatus::Failed);
         assert_eq!(sessions.get(), 3, "one session per turn, none replaced");
         for _ in 0..64 {
             tokio::task::yield_now().await;
@@ -57208,6 +57651,195 @@ mod tests {
                 .expect("the clamped turn completed");
         assert_eq!(turn, sent.turn_id);
         assert_eq!(status, TurnStatus::Completed);
+        manager.shutdown().await;
+    }
+
+    /// "Allow for this session" is for the person's own turns (ADR-253): a
+    /// supervised message gets a session that remembers nothing, and what its
+    /// turn raises cannot be remembered either.
+    #[tokio::test]
+    async fn a_remembered_permission_never_reaches_a_supervised_turn() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, injector) = FakeHarness::new().with_event_injector();
+        let (harness, sessions) = harness.with_session_count();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        let ask = |id: &str| HarnessEvent::ApprovalRequested {
+            approval_id: id.into(),
+            kind: ApprovalKind::Command,
+            prompt: "cargo test".into(),
+            options: vec![rein_protocol::ApprovalOption {
+                id: rein_harness::ALLOW_SESSION_OPTION.into(),
+                label: "Allow for this session: Bash(cargo test)".into(),
+                decision: Some(ApprovalDecision::Approve),
+            }],
+            native_subagent: None,
+            questions: Vec::new(),
+        };
+        injector.emit(ask("own"));
+        let cue = approval_cue(&handle, "own").await;
+        manager
+            .respond_approval(
+                &created.thread_id,
+                &cue,
+                ApprovalDecision::Approve,
+                Some(rein_harness::ALLOW_SESSION_OPTION.into()),
+                None,
+            )
+            .await
+            .expect("answered");
+
+        manager
+            .send_message(&created.thread_id, "second".into(), Vec::new())
+            .await
+            .expect("send");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        assert_eq!(
+            sessions.get(),
+            1,
+            "the person's next turn keeps the session"
+        );
+
+        manager
+            .send_message_at_most(
+                &created.thread_id,
+                "third".into(),
+                Vec::new(),
+                Some(RuntimeMode::ApprovalRequired),
+            )
+            .await
+            .expect("send");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        assert_eq!(sessions.get(), 2, "the supervised turn got a fresh session");
+
+        injector.emit(ask("supervised"));
+        let cue = approval_cue(&handle, "supervised").await;
+        assert!(
+            handle.lock().await.pending_approvals[&cue]
+                .options
+                .is_empty(),
+            "a supervised turn's request cannot be remembered"
+        );
+        manager.shutdown().await;
+    }
+
+    /// A card from before a supervised turn still offers "Allow for this
+    /// session"; picked while that turn runs, it approves the one call.
+    #[tokio::test]
+    async fn an_old_card_answered_during_a_supervised_turn_is_not_remembered() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, injector) = FakeHarness::new().with_event_injector();
+        let (harness, completion) = harness.with_later_completion_gate();
+        let (harness, sends) = harness.with_send_count();
+        let (harness, answers) = harness.with_approval_answers();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        injector.emit(HarnessEvent::ApprovalRequested {
+            approval_id: "old".into(),
+            kind: ApprovalKind::Command,
+            prompt: "cargo test".into(),
+            options: vec![rein_protocol::ApprovalOption {
+                id: rein_harness::ALLOW_SESSION_OPTION.into(),
+                label: "Allow for this session: Bash(cargo test)".into(),
+                decision: Some(ApprovalDecision::Approve),
+            }],
+            native_subagent: None,
+            questions: Vec::new(),
+        });
+        let cue = approval_cue(&handle, "old").await;
+
+        manager
+            .send_message_at_most(
+                &created.thread_id,
+                "supervised".into(),
+                Vec::new(),
+                Some(RuntimeMode::ApprovalRequired),
+            )
+            .await
+            .expect("send");
+        assert!(wait_until(|| sends.get() >= 2).await);
+        manager
+            .respond_approval(
+                &created.thread_id,
+                &cue,
+                ApprovalDecision::Approve,
+                Some(rein_harness::ALLOW_SESSION_OPTION.into()),
+                None,
+            )
+            .await
+            .expect("answered");
+        assert_eq!(
+            answers.get(),
+            [("old".to_owned(), ApprovalDecision::Approve, None)]
+        );
+        assert!(
+            matches!(
+                handle.lock().await.session,
+                SessionSlot::Live {
+                    remembers_grants: false,
+                    ..
+                }
+            ),
+            "nothing is remembered"
+        );
+        completion.release();
+        manager.shutdown().await;
+    }
+
+    /// A model the harness moved to by itself is shown, and never selected.
+    #[tokio::test]
+    async fn a_model_the_harness_switched_to_is_reported_not_selected() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, injector) = FakeHarness::new().with_event_injector();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        injector.emit(HarnessEvent::ModelSwitched {
+            model: "fallback-model".into(),
+        });
+        let summary = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let summary = manager
+                    .thread_summary(&created.thread_id)
+                    .await
+                    .expect("summary");
+                if summary.reported_model.is_some() {
+                    break summary;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the model was reported");
+        assert_eq!(summary.reported_model.as_deref(), Some("fallback-model"));
+        assert_ne!(summary.model, "fallback-model", "the choice is untouched");
         manager.shutdown().await;
     }
 

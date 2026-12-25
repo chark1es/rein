@@ -5,14 +5,13 @@
 //! writer of runs and every rule (the Labs switch, concurrency, validation)
 //! applies the same way.
 //!
-//! The token only ever goes to a loopback address: a wildcard bind is reached
-//! through the loopback address of the same family, and any other bind is
-//! refused before anything is sent. The workflow request waits for the
-//! daemon's `hello`, so an older daemon is reported as such instead of timing
-//! out.
+//! The token only ever goes to this user's own daemon, on the loopback address
+//! its data folder names (ADR-261): whoever else holds the configured port gets
+//! nothing. The workflow request waits for the daemon's `hello`, so an older
+//! daemon is reported as such instead of timing out.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -101,38 +100,17 @@ fn run_line(run: &WorkflowRunSummary) -> String {
     line
 }
 
-/// The loopback address of this computer's daemon, from its binds.
-///
-/// A loopback bind is used as it is, and a wildcard bind (`0.0.0.0`, `::`)
-/// answers on the loopback address of its family. Anything else would carry
-/// the owner token off this computer in plain text, so it is refused.
-fn local_target(config: &Config) -> Result<SocketAddr> {
-    for addr in std::iter::once(config.bind).chain(config.extra_bind) {
-        let ip = addr.ip();
-        if ip.is_loopback() {
-            return Ok(addr);
-        }
-        if ip.is_unspecified() {
-            let loopback = match ip {
-                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-            };
-            return Ok(SocketAddr::new(loopback, addr.port()));
-        }
-    }
-    bail!(
-        "reind listens on {}, which is not this computer's loopback address. `reind workflow` only sends the local access token to 127.0.0.1 or ::1; run it with a loopback --bind (the default).",
-        config.bind
-    )
-}
-
 /// One request over the local socket.
 async fn request(config: &Config, request: WorkflowRequest) -> Result<ResponseBody> {
-    let target = local_target(config)?;
     let token = crate::auth::TokenStore::new(&config.data_dir)
         .load()
         .context("read the local access token")?
         .ok_or_else(|| anyhow!("this computer has no access token yet; start reind first"))?;
+    // Last, so nothing slow sits between the check and the dial.
+    let data_dir = config.data_dir.clone();
+    let target = tokio::task::spawn_blocking(move || crate::serving::own_address(&data_dir))
+        .await
+        .context("look for this computer's reind")??;
     request_at(target, &token, request).await
 }
 
@@ -315,40 +293,47 @@ pub async fn run(config: &Config, command: WorkflowCommand) -> Result<String> {
 mod tests {
     use super::*;
 
-    fn config(bind: &str, extra: Option<&str>) -> Config {
-        Config {
-            bind: bind.parse().unwrap(),
-            extra_bind: extra.map(|extra| extra.parse().unwrap()),
-            ..Config::default()
-        }
-    }
+    /// Another program holds the configured port: with no daemon of this user
+    /// running, or with one that is somewhere else, it is never even dialled.
+    #[tokio::test]
+    async fn the_token_never_goes_to_somebody_else_s_listener() {
+        let stranger = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        stranger.set_nonblocking(true).unwrap();
+        let addr = stranger.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        crate::auth::TokenStore::new(dir.path())
+            .load_or_create()
+            .unwrap();
+        let config = Config {
+            bind: addr,
+            ..Config::with_data_dir(dir.path())
+        };
+        let refused = async || {
+            request(&config, WorkflowRequest::List)
+                .await
+                .unwrap_err()
+                .to_string()
+        };
+        let error = refused().await;
+        assert!(error.contains("not running"), "{error}");
 
-    #[test]
-    fn the_token_only_goes_to_a_loopback_address() {
-        let target = |bind: &str, extra: Option<&str>| local_target(&config(bind, extra));
+        // A daemon of ours holds the folder, and names no port yet.
+        let _held = crate::daemon::DataDirLock::acquire(dir.path()).unwrap();
+        let error = refused().await;
+        assert!(error.contains("names no address"), "{error}");
+
+        // It names the port, but another process has it. Pid 0 is nobody's.
+        std::fs::write(
+            dir.path().join(crate::serving::SERVING_FILE),
+            format!("{{\"pid\":0,\"port\":{}}}", addr.port()),
+        )
+        .unwrap();
+        let error = refused().await;
+        assert!(error.contains("was not sent"), "{error}");
         assert_eq!(
-            target("127.0.0.1:47800", None).unwrap(),
-            "127.0.0.1:47800".parse().unwrap()
-        );
-        assert_eq!(
-            target("[::1]:47800", None).unwrap(),
-            "[::1]:47800".parse().unwrap()
-        );
-        // A wildcard bind is reached through loopback on its port.
-        assert_eq!(
-            target("0.0.0.0:5000", None).unwrap(),
-            "127.0.0.1:5000".parse().unwrap()
-        );
-        assert_eq!(
-            target("[::]:5000", None).unwrap(),
-            "[::1]:5000".parse().unwrap()
-        );
-        // A LAN bind is never used; a loopback extra bind is.
-        assert!(target("192.168.1.20:47800", None).is_err());
-        assert!(target("100.64.0.7:47800", Some("10.0.0.2:1")).is_err());
-        assert_eq!(
-            target("192.168.1.20:47800", Some("127.0.0.1:47801")).unwrap(),
-            "127.0.0.1:47801".parse().unwrap()
+            stranger.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "nothing connected"
         );
     }
 

@@ -10,6 +10,7 @@ import { TruncatedText } from "@/components/ui/tooltip";
 import type { SkillSummary } from "@/gen";
 import { formatList } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
+import { fold } from "@/lib/palette";
 import { pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { rowSource } from "./labels";
@@ -127,12 +128,9 @@ export function InstalledSkills({
   // Derive the retry selection from the report even if this page was away
   // when the daemon replied. Live rows below still decide what can be sent.
   const selected = report ? new Set(report.failures.map(({ id }) => id)) : picked;
-  const query = filter.trim().toLowerCase();
+  const query = fold(filter.trim());
   const visible = skills.filter(
-    (row) =>
-      !query ||
-      row.name.toLowerCase().includes(query) ||
-      row.description.toLowerCase().includes(query),
+    (row) => !query || fold(row.name).includes(query) || fold(row.description).includes(query),
   );
   // Derive every action from the live filtered rows, including while a
   // confirmation is open. A sync can remove a row or change a description.

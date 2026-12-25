@@ -208,8 +208,6 @@
     "now": "ahora",
     "reconnect": "Reconecta para aprobar o denegar. No se ejecuta nada hasta entonces.",
     "mayNotHaveSent": "Puede que tu respuesta no se haya enviado. Esta tarjeta desaparece si llegó; responde de nuevo si sigue aquí.",
-    "alwaysAllow": "Permitir siempre",
-    "notAvailable": "Aún no disponible",
     "deny": "Denegar",
     "approve": "Aprobar",
     "approving": "Aprobando…",
@@ -227,8 +225,7 @@
       "runCommandOn": "Ejecutar un comando en {{host}}",
       "reviewRequestOn": "Revisar una solicitud en {{host}}",
       "folder": "Carpeta",
-      "asked": "Solicitado",
-      "alwaysAllow": "Permitir siempre en este hilo"
+      "asked": "Solicitado"
     },
     "plainForm": "El formulario completo no se cargó. Aún puedes responder aquí."
   },
@@ -242,7 +239,10 @@
     "dismiss": "Descartar",
     "send": "Enviar"
   },
+  "table": "Tabla",
   "attachments": {
+    "share": "Compartir {{name}}",
+    "shareFailed": "No se pudo compartir {{name}}.",
     "download": "Descargar {{name}}",
     "downloadFailed": "No se pudo descargar {{name}}.",
     "notSent": "El daemon no envió el archivo.",
@@ -592,7 +592,11 @@
     "closedAway": "Esta terminal se cerró mientras no estabas.",
     "inputNotSent": "La entrada no llegó a la terminal",
     "inputPartlySent": "Solo una parte de lo pegado llegó a la terminal",
-    "inputNotSentHint": "La conexión estaba ocupada o caída. Vuelve a intentarlo cuando la terminal esté activa."
+    "inputNotSentHint": "La conexión estaba ocupada o caída. Vuelve a intentarlo cuando la terminal esté activa.",
+    "addToChat": "Añadir al chat",
+    "quoted": "De la terminal ({{name}}):",
+    "pasteFailed": "No se puede leer el portapapeles",
+    "pasteFailedHint": "Permite que rein lo use o pega desde el portapapeles de tu teclado."
   },
   "wait": {
     "pullRequest": "#{{number}}",
@@ -645,6 +649,18 @@
     "noResume": "Este agente no puede retomar su conversación, así que Continuar le envía el hilo hasta ahora.",
     "continue": "Continuar",
     "continuing": "Continuando…"
+  },
+  "missingWorktree": {
+    "title": "El worktree de este hilo se quitó.",
+    "ready": "Tu próximo mensaje vuelve a extraer {{branch}} en la misma carpeta.",
+    "branchGone": "Su rama {{branch}} también se eliminó. El último commit, {{commit}}, sigue en el repositorio.",
+    "branchLost": "Su rama {{branch}} también se eliminó y rein no conoce ningún commit desde el que crearla.",
+    "branchInUse": "Su rama {{branch}} está extraída en {{path}}. Cambia esa copia a otra rama para seguir aquí.",
+    "blocked": "No se puede volver a extraer: {{reason}}.",
+    "restore": "Restaurar ahora",
+    "recreate": "Volver a crear la rama",
+    "restoring": "Restaurando…",
+    "move": "Mover a proyecto…"
   },
   "message": {
     "copy": "Copiar mensaje",

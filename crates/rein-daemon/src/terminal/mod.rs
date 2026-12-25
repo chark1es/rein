@@ -7,14 +7,15 @@
 //! its own credit window and its own requested viewport, while the PTY itself
 //! runs at the smallest attached viewport so a phone never sees wrapped output.
 //!
-//! A terminal outlives its viewers: detaching (closing the socket) never kills
-//! the process at once, so a client can attach again. A terminal nobody views
-//! is closed after a grace period (ADR-123): [`EXITED_TERMINAL_GRACE`] once its
-//! shell has exited, [`UNVIEWED_TERMINAL_GRACE`] while it still runs. Before
-//! that, every terminal whose client went away without `TerminalClose` (the
-//! app never attaches to an old terminal again; it opens a new one) kept its
-//! process and scrollback until the daemon stopped.
+//! A terminal outlives its viewers: detaching (leaving the thread, closing the
+//! socket) never kills the process, and the app attaches to a thread's
+//! terminals again when it comes back (ADR-258). So the daemon decides when an
+//! abandoned one ends. A terminal nobody views is closed after a grace period
+//! (ADR-123): [`EXITED_TERMINAL_GRACE`] once its shell has exited,
+//! [`UNVIEWED_TERMINAL_GRACE`] while the shell waits at its prompt. A thread's
+//! terminal that runs a command is never closed for being out of sight.
 
+mod activity;
 pub mod audit;
 pub mod env;
 pub mod session;
@@ -22,8 +23,8 @@ pub mod shells;
 mod workload;
 pub use workload::init_launcher;
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -258,8 +259,8 @@ pub const SHELLS_TTL: Duration = Duration::from_secs(30);
 /// How long a terminal whose shell exited stays open with no viewer.
 pub const EXITED_TERMINAL_GRACE: Duration = Duration::from_secs(60);
 
-/// How long a running terminal stays open with no viewer. Long enough for a
-/// client that lost its connection to come back and attach again.
+/// How long a shell at its prompt stays open with no viewer. Long enough for
+/// a client that lost its connection to come back and attach again.
 pub const UNVIEWED_TERMINAL_GRACE: Duration = Duration::from_secs(60 * 60);
 
 /// How often the reaper looks for terminals nobody views.
@@ -368,6 +369,25 @@ impl TerminalManager {
         spec: OpenSpec,
         device: &DeviceInfo,
     ) -> Result<TerminalInfo, TerminalError> {
+        self.open_session(spec, device, false).await
+    }
+
+    /// Opens a PTY that runs one command (a project action, ADR-147) rather
+    /// than a shell to type in: while it lives, it is working (ADR-258).
+    pub async fn open_command(
+        &self,
+        spec: OpenSpec,
+        device: &DeviceInfo,
+    ) -> Result<TerminalInfo, TerminalError> {
+        self.open_session(spec, device, true).await
+    }
+
+    async fn open_session(
+        &self,
+        spec: OpenSpec,
+        device: &DeviceInfo,
+        command: bool,
+    ) -> Result<TerminalInfo, TerminalError> {
         self.require_host(&spec.host)?;
         let cwd = validate_cwd(&spec.cwd)?;
         let shell = match spec.shell {
@@ -397,7 +417,7 @@ impl TerminalManager {
         let spawned = spawn_shell(family, &shell, &args, &spec.env, &cwd, cols, rows).await?;
         let stream_id = session::next_stream_id(&self.next_stream);
         let id = TerminalId::new_uuid_v7();
-        let session = Arc::new(Session::new(
+        let session = Session::new(
             id.clone(),
             stream_id,
             spec.thread_id.clone(),
@@ -409,7 +429,12 @@ impl TerminalManager {
             spawned.master,
             spawned.child,
             spawned.writer,
-        ));
+        );
+        let session = Arc::new(if command {
+            session.for_command()
+        } else {
+            session
+        });
         *lock(&session.workload) = spawned.workload;
         session.start_reader(spawned.reader);
 
@@ -606,19 +631,38 @@ impl TerminalManager {
     /// POSIX signals; the ConPTY ends when the PTY is dropped, which closes
     /// the console processes attached to it.
     pub async fn close(&self, terminal_id: &TerminalId) -> Result<(), TerminalError> {
+        let _ = self.start_close(terminal_id)?.await;
+        Ok(())
+    }
+
+    /// Starts [`Self::close`] and returns its task, which ends once the shell
+    /// has. The terminal is gone for every later request from the moment this
+    /// returns, so a caller need not wait (a shell that ignores its hangup
+    /// takes over two seconds).
+    pub fn start_close(
+        &self,
+        terminal_id: &TerminalId,
+    ) -> Result<tokio::task::JoinHandle<()>, TerminalError> {
+        self.close_if(terminal_id, |_| true)
+            .ok_or_else(|| TerminalError::NotFound(terminal_id.clone()))
+    }
+
+    /// Removes `terminal_id` and starts ending it if `due` still holds, judged
+    /// under the session map lock: one a client attached to meanwhile is kept.
+    fn close_if(
+        &self,
+        terminal_id: &TerminalId,
+        due: impl Fn(&Session) -> bool,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let session = {
             let mut sessions = lock(&self.sessions);
-            sessions.remove(terminal_id)
-        };
-        let Some(session) = session else {
-            return Err(TerminalError::NotFound(terminal_id.clone()));
-        };
-        {
-            let mut streams = lock(&self.stream_ids);
-            streams.retain(|_, id| id != terminal_id);
-        }
-        let _ = self.spawn_close(session).await;
-        Ok(())
+            match sessions.get(terminal_id) {
+                Some(session) if due(session) => sessions.remove(terminal_id),
+                Some(_) | None => None,
+            }
+        }?;
+        lock(&self.stream_ids).retain(|_, id| id != terminal_id);
+        Some(self.spawn_close(session))
     }
 
     /// Ends a terminal already removed from the map, in a task of its own.
@@ -639,45 +683,152 @@ impl TerminalManager {
     }
 
     /// Closes the terminals nobody has viewed for their grace period at `now`
-    /// and returns how many it closed (ADR-123).
+    /// and returns how many it closed (ADR-123, ADR-258).
     ///
-    /// Each terminal is judged again under the session map lock right before
+    /// A thread's terminal that runs a command is not abandoned: its grace
+    /// starts over while the command runs, so what it printed can still be
+    /// read afterwards. A terminal without a thread gets no such care, since
+    /// no client can find it again. Each terminal is judged again right before
     /// it is removed, so one a client attached to meanwhile is kept.
     pub async fn reap_unviewed(&self, now: std::time::Instant) -> usize {
-        let unviewed = |session: &Session| {
-            let grace = if session.is_alive() || session.kept_after_exit() {
+        let findable: Vec<Arc<Session>> = self.sessions_where(|session| {
+            session.is_alive()
+                && session.thread_id().is_some()
+                && session.unviewed_for(now).is_some()
+        });
+        let working = self.working(&findable).await;
+        if let Some(working) = &working {
+            for session in &findable {
+                if working.contains(session.id()) {
+                    session.note_working(now);
+                }
+            }
+        }
+        let due = |session: &Session| {
+            if working.is_none() && session.is_alive() && session.thread_id().is_some() {
+                // It could not be asked this time.
+                return false;
+            }
+            let long = if session.is_alive() {
+                !session.is_winding_down()
+            } else {
+                session.kept_after_exit()
+            };
+            let grace = if long {
                 UNVIEWED_TERMINAL_GRACE
             } else {
                 EXITED_TERMINAL_GRACE
             };
             session.unviewed_for(now).is_some_and(|idle| idle >= grace)
         };
-        let due: Vec<TerminalId> = lock(&self.sessions)
-            .values()
-            .filter(|session| unviewed(session))
-            .map(|session| session.id().clone())
-            .collect();
         let mut closes = Vec::new();
-        for terminal_id in due {
-            let session = {
-                let mut sessions = lock(&self.sessions);
-                match sessions.get(&terminal_id) {
-                    Some(session) if unviewed(session) => sessions.remove(&terminal_id),
-                    Some(_) | None => None,
-                }
-            };
-            let Some(session) = session else {
+        for session in self.sessions_where(due) {
+            let Some(close) = self.close_if(session.id(), due) else {
                 continue;
             };
-            lock(&self.stream_ids).retain(|_, id| *id != terminal_id);
-            tracing::info!(terminal = %terminal_id, alive = session.is_alive(), "closed a terminal nobody viewed");
+            tracing::info!(terminal = %session.id(), alive = session.is_alive(), "closed a terminal nobody viewed");
             // Every due terminal is ended at once: each close may wait for
             // its shell's hangup, and those waits overlap.
-            closes.push(self.spawn_close(session));
+            closes.push(close);
         }
         let closed = closes.len();
         futures::future::join_all(closes).await;
         closed
+    }
+
+    fn sessions_where(&self, wanted: impl Fn(&Session) -> bool) -> Vec<Arc<Session>> {
+        lock(&self.sessions)
+            .values()
+            .filter(|session| wanted(session))
+            .cloned()
+            .collect()
+    }
+
+    /// Which of `sessions` run a command now, or `None` when the process
+    /// table could not be read.
+    ///
+    /// A shell the table cannot see into ([`activity::is_opaque`]) counts as
+    /// one at its prompt.
+    async fn working(&self, sessions: &[Arc<Session>]) -> Option<HashSet<TerminalId>> {
+        let mut working = HashSet::new();
+        let mut shells = Vec::new();
+        for session in sessions.iter().filter(|session| session.is_alive()) {
+            if session.is_command() || session.foreground_job() {
+                working.insert(session.id().clone());
+            } else if let Some(pid) = session.running_shell_pid() {
+                shells.push((session.id().clone(), pid, session.shell().to_owned()));
+            }
+        }
+        if shells.is_empty() {
+            return Some(working);
+        }
+        let found = tokio::task::spawn_blocking(move || {
+            let pids: Vec<u32> = shells.iter().map(|(_, pid, _)| *pid).collect();
+            let members = rein_harness::resources::members_by_leader(&pids);
+            let rows = crate::local_servers::process_table()?;
+            let processes = activity::Processes::of(&rows);
+            Ok::<_, std::io::Error>(
+                shells
+                    .into_iter()
+                    .filter(|(_, pid, shell)| {
+                        let members = members.get(pid).map(Vec::as_slice).unwrap_or_default();
+                        processes.runs_command(*pid, shell, members)
+                    })
+                    .map(|(id, _, _)| id)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        .map_err(std::io::Error::other);
+        match found.and_then(|found| found) {
+            Ok(found) => working.extend(found),
+            // Nothing will ever tell on this system: only the grace is left.
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
+            Err(error) => {
+                tracing::warn!(%error, "could not see what the open terminals run");
+                return None;
+            }
+        }
+        Some(working)
+    }
+
+    /// `thread_id` settled: its shells at their prompt close after
+    /// [`EXITED_TERMINAL_GRACE`] instead of the hour, unless somebody opens
+    /// or types in one again. One that runs a command keeps the usual rules,
+    /// which the reaper finds out; so does one it cannot see into.
+    pub fn wind_down(&self, thread_id: &ThreadId) {
+        for session in self.sessions_where(|session| {
+            session.thread_id() == Some(thread_id)
+                && !session.is_command()
+                && !activity::is_opaque(session.shell())
+        }) {
+            session.wind_down();
+        }
+    }
+
+    /// Closes the shells at their prompt that were started inside `dir` and
+    /// that nobody views, before its folder is removed (a worktree clear).
+    /// One that runs a command, or that somebody is looking at, keeps the
+    /// folder in use, and the clear says so.
+    pub async fn close_idle_in(&self, dir: &Path) {
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let dir = real(dir);
+        let now = std::time::Instant::now();
+        let mut inside = self.sessions_where(|session| session.unviewed_for(now).is_some());
+        inside.retain(|session| real(Path::new(session.cwd())).starts_with(&dir));
+        let Some(working) = self.working(&inside).await else {
+            return;
+        };
+        let closes: Vec<_> = inside
+            .iter()
+            .filter(|session| {
+                !working.contains(session.id()) && !activity::is_opaque(session.shell())
+            })
+            .filter_map(|session| {
+                self.close_if(session.id(), |session| session.unviewed_for(now).is_some())
+            })
+            .collect();
+        futures::future::join_all(closes).await;
     }
 
     /// Starts the task that closes terminals nobody views. It ends when the
@@ -698,9 +849,8 @@ impl TerminalManager {
     }
 
     /// Removes one connection's viewer from one terminal and leaves the
-    /// terminal running (a client stopped showing a project action's
-    /// terminal, ADR-147). Once nobody views it, it is closed after its grace
-    /// period like any other.
+    /// terminal running (the person left its thread). Once nobody views it,
+    /// it is closed after its grace period (see [`Self::reap_unviewed`]).
     pub fn detach(
         &self,
         terminal_id: &TerminalId,
@@ -742,6 +892,32 @@ impl TerminalManager {
             .get(terminal_id)
             .cloned()
             .ok_or_else(|| TerminalError::NotFound(terminal_id.clone()))
+    }
+}
+
+/// Settling a thread winds its idle shells down (ADR-258).
+#[async_trait::async_trait]
+impl crate::threads::SettleHook for TerminalManager {
+    async fn settled(&self, _thread_id: &ThreadId) {}
+
+    async fn settled_now(self: Arc<Self>, thread_id: &ThreadId) {
+        self.wind_down(thread_id);
+    }
+}
+
+/// The auto-settle sweep leaves a thread alone while a command somebody typed
+/// runs in one of its terminals (ADR-258). A project action does not count:
+/// it says for itself whether it stops on settle (ADR-147).
+#[async_trait::async_trait]
+impl crate::threads::ThreadTerminals for TerminalManager {
+    async fn runs_command(&self, thread_id: &ThreadId) -> bool {
+        let shells = self.sessions_where(|session| {
+            session.is_alive() && !session.is_command() && session.thread_id() == Some(thread_id)
+        });
+        // A sweep comes every minute, so a failed look only waits for the next.
+        self.working(&shells)
+            .await
+            .is_none_or(|working| !working.is_empty())
     }
 }
 

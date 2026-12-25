@@ -65,9 +65,14 @@ The generic adapter is the shared ACP runtime used by Antigravity, so an agent t
 protocol gets:
 
 - one session per thread, with prompts and streamed assistant text;
-- tool calls and their output;
+- tool calls and their output: an update that names only a status keeps the output and counts shown
+  so far, and a raw result is shown only when the agent sent no text;
 - plans and thought chunks (thoughts stay out of the transcript);
-- `session/request_permission` approvals, answered by the thread's approval card;
+- `session/request_permission` approvals, answered by the thread's approval card. The card shows the
+  agent's own options; plain Approve and Deny (the shortcuts and a notification's buttons too) pick
+  the one-time option, and a lasting one only when the agent offers nothing else;
+- file reads and writes for the agent, inside the thread's folder only: a link that leads out of it,
+  a dangling one included, is refused;
 - cancel, which asks the agent to stop the current turn without killing the process. Any
   permission request still open is answered `cancelled` first, as the ACP spec asks, so an agent
   waiting on that answer can reach its cancel point, and its card closes when you press Stop. A

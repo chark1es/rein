@@ -13,6 +13,20 @@ const fieldClasses = [
   "phone:rounded-lg phone:text-lg",
 ];
 
+/**
+ * A phone keyboard capitalizes and corrects what is typed unless told not to,
+ * which breaks commands, paths, names and searches. A field that already says
+ * its text is not prose (`spellCheck={false}`, or a type that holds none) gets
+ * both off. The caller's own props are spread after these and win.
+ */
+function literalText({ spellCheck, type }: { spellCheck?: unknown; type?: unknown }) {
+  const literal =
+    spellCheck === false ||
+    spellCheck === "false" ||
+    (typeof type === "string" && ["search", "url", "email", "password"].includes(type));
+  return literal ? { autoCapitalize: "none", autoCorrect: "off" } : {};
+}
+
 type InputProps = Omit<React.ComponentProps<typeof InputPrimitive>, "className"> & {
   className?: string;
 };
@@ -21,9 +35,10 @@ function Input({ className, ...props }: InputProps) {
   return (
     <InputPrimitive
       className={cn(fieldClasses, "h-7 px-2.5 phone:h-11 phone:px-3", className)}
+      {...literalText(props)}
       {...props}
     />
   );
 }
 
-export { fieldClasses, Input, type InputProps };
+export { fieldClasses, Input, type InputProps, literalText };

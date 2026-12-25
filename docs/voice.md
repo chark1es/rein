@@ -9,9 +9,15 @@ would run into the text around them. Nothing is sent until you send it.
 - Press the microphone button beside the attach button, or `⌘⌥V` / `Ctrl+Alt+V`, to start. Press
   either again to stop; the text appears when the transcript is back.
 - `Esc` discards the recording, and so does switching threads (or, in the new-thread draft,
-  switching its host or folder), the host going offline, or closing the draft. The microphone is
+  switching its host or folder) or closing the draft. The microphone is
   released at once, and a recording already uploaded is deleted from the host. A transcript never
   lands in a draft you are not looking at.
+- The host going offline does not stop a recording: it is made on this device, and the host is
+  needed only once you stop. If it is still away then, the recording is kept, as below.
+- The screen stays on while the microphone listens, so a phone's auto-lock does not cut you off
+  (where the system offers it; a phone on a low battery may refuse).
+- If nothing was heard, a note says so. If the system or a switch mutes the microphone for more than
+  a second, the recording ends and the note says that instead of recording silence.
 - If the recording stops by itself (the microphone was unplugged, or the system took it), nothing
   is added and a note says so; a half-finished recording is never transcribed as if you had
   pressed stop.
@@ -26,7 +32,8 @@ would run into the text around them. Nothing is sent until you send it.
   Settings → Voice instead.
 - A recording larger than the host transcribes (25 MiB) is not uploaded or kept; the note says to
   record a shorter one.
-- A recording stops on its own after five minutes, the same limit T3 Code uses.
+- A recording stops on its own after 20 minutes, or just under the size the host takes. What you said
+  so far is transcribed, and a note says that later words were not recorded.
 - The button is hidden when this device has no way to turn speech into text. Settings → Voice says
   why, and pressing the shortcut then shows a note with a link there.
 

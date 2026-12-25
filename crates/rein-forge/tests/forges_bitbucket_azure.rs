@@ -179,6 +179,8 @@ async fn bitbucket_reads_pull_requests_threads_and_checks() {
     assert_eq!(page.prs[0].state, ForgePrState::Open);
     assert_eq!(page.prs[1].state, ForgePrState::Draft);
     assert_eq!(page.prs[0].head_branch, "alice/fix");
+    assert_eq!(page.prs[0].review, ForgeReviewState::Approved);
+    assert_eq!(page.prs[1].review, ForgeReviewState::Pending);
     assert!(!page.has_more);
 
     let pr = client.get_pr(&repo, 42).await.unwrap();
@@ -466,13 +468,13 @@ async fn bitbucket_filtered_lists_use_the_documented_q_filter() {
             .collect();
         assert_eq!(query.get("q").map(String::as_str), Some(expected.as_str()));
         assert_eq!(query.get("page").map(String::as_str), Some("3"));
-        if matches!(filter, ForgePrFilter::ReviewRequested) {
-            assert_eq!(
-                query.get("fields").map(String::as_str),
-                Some("+values.reviewers"),
-                "reviewer rows ask for the documented partial-response addition"
-            );
-        }
+        let fields = (!matches!(filter, ForgePrFilter::ByBranch { .. }))
+            .then_some("+values.reviewers,+values.participants");
+        assert_eq!(
+            query.get("fields").map(String::as_str),
+            fields,
+            "listed rows ask for the documented partial-response addition"
+        );
     }
 }
 
@@ -1396,6 +1398,7 @@ async fn azure_reads_pull_requests_diff_threads_and_checks() {
     assert_eq!(page.prs[0].head_branch, "alice/fix");
     assert_eq!(page.prs[0].base_branch, "main");
     assert_eq!(page.prs[0].author, "Alice Example");
+    assert_eq!(page.prs[0].review, ForgeReviewState::Approved);
     assert_eq!(
         page.prs[0].updated_at,
         DateTime::<Utc>::from_timestamp(1714554000, 0).unwrap(),

@@ -580,6 +580,12 @@ daemon republishes them on startup, on a new `reind login`, after each relay
 reconnect, within about 5 s of a network change, and every minute. Addresses are
 metadata; nothing about the relay payload is stored.
 
+The daemon listens on the tailnet address while Tailscale is up, also when
+Tailscale starts after rein, and advertises it only while it listens there.
+Container and VM networks (Docker, Kubernetes, libvirt, LXD, Hyper-V's own
+switches, host-only adapters) are left out of the list unless the machine has
+nothing else.
+
 `PUT /v1/machines/{id}/hosts/{host_id}/enabled` with `{ "enabled": false }`
 switches one host off for the whole account (ADR-057); any signed-in device of
 the owner may call it, a daemon may not, and another account's machine answers

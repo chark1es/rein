@@ -15,8 +15,9 @@
 //! - After each resubscribe, the stream reconciles with OpenCode's state
 //!   (t3code #39134): `GET /api/session/active`, the history's `idle` end of
 //!   an open turn the session no longer runs, and each session's pending
-//!   permissions, raising the ones never shown and withdrawing shown ones
-//!   OpenCode no longer has. Subagent sessions are reconciled the same way.
+//!   permissions and forms (its questions), raising the ones never shown and
+//!   withdrawing shown ones OpenCode no longer has. Subagent sessions are
+//!   reconciled the same way.
 //! - OpenCode going idle after a started execution whose end never arrived
 //!   also reconciles, so a lost end settles from history instead of keeping
 //!   the turn Working.
@@ -36,6 +37,8 @@ use reqwest::header::ACCEPT;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
+use super::forms::{DeclinedForm, is_form_id};
+use super::permissions::SessionRules;
 use super::protocol::HistoryEnd;
 use super::subagents::OpenCodeSubagentTracker;
 use super::{DIAGNOSTIC_CHARS, OpenCodeParser, SseLines, lock, route_line, route_value, truncate};
@@ -50,6 +53,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many times an idle session's history is read for an end that may not
 /// be saved yet.
 const HISTORY_READS: usize = 3;
+/// How many times a form rein cannot show is asked to be cancelled.
+const DECLINE_ATTEMPTS: u32 = 3;
 
 /// The stream's deadlines and retry pacing.
 #[derive(Clone, Copy, Debug)]
@@ -90,6 +95,7 @@ pub(super) struct StreamContext {
     pub(super) password: String,
     pub(super) parser: Arc<Mutex<OpenCodeParser>>,
     pub(super) subagents: Arc<Mutex<OpenCodeSubagentTracker>>,
+    pub(super) rules: Arc<SessionRules>,
     pub(super) timing: StreamTiming,
 }
 
@@ -277,6 +283,8 @@ impl EventStream {
             let complete = match step {
                 Step::Reconciled(events) => {
                     pending = None;
+                    self.ctx.decline_forms();
+                    self.ctx.follow_rules();
                     if !self.send_all(events).await {
                         return Followed::Stop;
                     }
@@ -331,6 +339,8 @@ impl EventStream {
             }
             for line in complete {
                 let events = route_line(&self.ctx.parser, &self.ctx.subagents, &line);
+                self.ctx.decline_forms();
+                self.ctx.follow_rules();
                 if !self.send_all(events).await {
                     return Followed::Stop;
                 }
@@ -424,24 +434,45 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
             .iter()
             .filter(|child| !child_ends.iter().any(|(ended, _)| ended == *child)),
     ) {
-        match ctx.permissions(session).await {
-            Ok(requests) => listed.push((session.clone(), requests)),
-            // Unknown is not "none": nothing is withdrawn on a failed read.
-            Err(reason) => tracing::warn!(
-                target: "rein_harness::opencode",
-                reason,
-                "opencode permission list failed"
-            ),
+        let mut asks = Vec::new();
+        let mut ids = HashSet::new();
+        for (event_type, list, forms) in [
+            ("permission.asked", "permission", false),
+            ("form.created", "form", true),
+        ] {
+            match ctx.requests(session, list).await {
+                Ok(requests) => {
+                    ids.extend(
+                        requests
+                            .iter()
+                            .filter_map(|request| request["id"].as_str().map(str::to_owned)),
+                    );
+                    asks.extend(requests.into_iter().map(|request| (event_type, request)));
+                }
+                // Unknown is not "none": nothing of this kind is withdrawn
+                // on a failed read.
+                Err(reason) => {
+                    tracing::warn!(
+                        target: "rein_harness::opencode",
+                        reason,
+                        "opencode {list} list failed"
+                    );
+                    ids.extend(
+                        own_before
+                            .iter()
+                            .chain(child_before.iter().map(|(id, _)| id))
+                            .filter(|id| is_form_id(id) == forms)
+                            .cloned(),
+                    );
+                }
+            }
         }
+        listed.push((session.clone(), asks, ids));
     }
 
     let mut events = Vec::new();
-    for (session, requests) in listed {
-        let ids: HashSet<String> = requests
-            .iter()
-            .filter_map(|request| request["id"].as_str().map(str::to_owned))
-            .collect();
-        for request in requests {
+    for (session, asks, ids) in listed {
+        for (event_type, request) in asks {
             let Some(id) = request["id"].as_str() else {
                 continue;
             };
@@ -453,12 +484,16 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
             events.extend(route_value(
                 &ctx.parser,
                 &ctx.subagents,
-                &json!({ "type": "permission.asked", "data": request }),
+                &match event_type {
+                    "form.created" => json!({ "type": event_type, "data": { "form": request } }),
+                    _ => json!({ "type": event_type, "data": request }),
+                },
             ));
         }
         if session == own {
             events.extend(lock(&ctx.parser).withdraw_missing(&own_before, &ids));
         } else {
+            let mut withdrawn = Vec::new();
             let mut tracker = lock(&ctx.subagents);
             let mut gone: Vec<&String> = child_before
                 .iter()
@@ -472,7 +507,13 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
                         approval_id: id.clone(),
                     });
                     events.extend(tracker.note_answered(id));
+                    withdrawn.push(id);
                 }
+            }
+            // The parser is never locked while the tracker is.
+            drop(tracker);
+            for id in withdrawn {
+                lock(&ctx.parser).note_answered(id);
             }
         }
     }
@@ -527,17 +568,88 @@ impl StreamContext {
         Ok(active.keys().cloned().collect())
     }
 
-    /// A session's pending permission requests (`GET
-    /// /api/session/{id}/permission`: `{data: [request]}`, each shaped like
-    /// `permission.asked`'s data).
-    async fn permissions(&self, session: &str) -> Result<Vec<Value>, String> {
+    /// What a session waits for the person on: its pending permission
+    /// requests or its pending forms (`GET /api/session/{id}/permission` or
+    /// `/form`: `{data: [request]}`, each shaped like `permission.asked`'s
+    /// data or `form.created`'s `form`).
+    async fn requests(&self, session: &str, list: &str) -> Result<Vec<Value>, String> {
         let value = self
-            .get_json(&format!("/api/session/{session}/permission"), &[])
+            .get_json(&format!("/api/session/{session}/{list}"), &[])
             .await?;
         value["data"]
             .as_array()
             .cloned()
-            .ok_or_else(|| "the permission list had no data".into())
+            .ok_or_else(|| format!("the {list} list had no data"))
+    }
+
+    /// Cancels the forms rein could not show, beside the stream: OpenCode
+    /// would wait for their answers forever.
+    fn decline_forms(&self) {
+        let declined = lock(&self.parser).take_declined_forms();
+        for form in declined {
+            let ctx = self.clone();
+            tokio::spawn(async move { ctx.decline_form(&form).await });
+        }
+    }
+
+    /// Keeps the permission rules in step with OpenCode's agents and with the
+    /// subagents that start, beside the stream.
+    fn follow_rules(&self) {
+        let (news, children) = {
+            let mut tracker = lock(&self.subagents);
+            let news = tracker.take_rules_news();
+            let children = if news.agents_changed {
+                tracker.children()
+            } else {
+                Vec::new()
+            };
+            (news, children)
+        };
+        if news.agents_changed {
+            let rules = self.rules.clone();
+            tokio::spawn(async move { rules.refresh(children).await });
+        }
+        for child in news.adopt {
+            let rules = self.rules.clone();
+            tokio::spawn(async move { rules.adopt(child).await });
+        }
+    }
+
+    async fn decline_form(&self, form: &DeclinedForm) {
+        let mut delay = self.timing.retry;
+        for attempt in 1..=DECLINE_ATTEMPTS {
+            let sent = super::cancel_form(
+                &self.http,
+                &self.base_url,
+                &form.session,
+                &form.id,
+                Some(&form.message),
+            )
+            .basic_auth("opencode", Some(&self.password))
+            .timeout(READ_TIMEOUT)
+            .send()
+            .await;
+            let reason = match sent {
+                // A 4xx says the form is already gone or settled.
+                Ok(response)
+                    if response.status().is_success() || response.status().is_client_error() =>
+                {
+                    return;
+                }
+                Ok(response) => response.status().to_string(),
+                Err(error) => error.to_string(),
+            };
+            tracing::warn!(
+                target: "rein_harness::opencode",
+                attempt,
+                reason,
+                "could not cancel an opencode form rein cannot show"
+            );
+            if attempt < DECLINE_ATTEMPTS {
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2);
+            }
+        }
     }
 
     /// The newest execution end in a session's history, when it is no older
@@ -754,6 +866,13 @@ mod tests {
                 password: "pw".into(),
                 parser: parser.clone(),
                 subagents: Arc::default(),
+                rules: Arc::new(SessionRules::new(
+                    reqwest::Client::new(),
+                    url.to_owned(),
+                    "pw".into(),
+                    "/work".into(),
+                    events_tx.downgrade(),
+                )),
                 timing,
             },
             workload: Weak::new(),
@@ -955,6 +1074,116 @@ mod tests {
         )));
         assert!(ended(&events).is_empty());
         assert!(lock(&running.parser).turn_probe().is_some());
+    }
+
+    fn question(id: &str, hidden: bool) -> Value {
+        json!({ "id": id, "sessionID": OWN, "title": "Questions", "fields": [
+            { "key": "q0", "type": "string", "title": "Color", "hidden": hidden, "custom": true },
+        ] })
+    }
+
+    /// A question OpenCode asked during the gap is raised; one shown that it
+    /// no longer has is withdrawn. A failed permission list beside it
+    /// withdraws no permission.
+    #[tokio::test]
+    async fn a_reconnect_raises_missed_questions_and_withdraws_stale_ones() {
+        let fake = fake(Arc::new(|path, nth| match path {
+            "/api/event" if nth == 1 => Reply::Events {
+                events: vec![
+                    connected(),
+                    own("session.execution.started"),
+                    ev("permission.asked", json!({ "id": "per_1", "sessionID": OWN, "action": "shell", "resources": ["ls"] })),
+                    ev("form.created", json!({ "form": question("frm_old", false) })),
+                ],
+                hold: false,
+            },
+            "/api/event" => Reply::Events { events: vec![connected()], hold: true },
+            "/api/session/active" => {
+                Reply::Json(200, json!({ "data": { OWN: { "type": "running" } } }))
+            }
+            "/api/session/ses_own/form" => {
+                Reply::Json(200, json!({ "data": [question("frm_new", false)] }))
+            }
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await;
+        let mut running = follow(&fake.url, Some(now() - 1_000));
+        let events = collect(&mut running.rx, Duration::from_secs(5), |event| {
+            matches!(event, HarnessEvent::ApprovalWithdrawn { .. })
+        })
+        .await;
+        let mut asked: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ApprovalRequested { approval_id, .. } => Some(approval_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        asked.sort_unstable();
+        assert_eq!(asked, ["frm_new", "frm_old", "per_1"], "{events:?}");
+        let withdrawn: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ApprovalWithdrawn { approval_id } => Some(approval_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(withdrawn, ["frm_old"]);
+        assert!(lock(&running.parser).form("frm_new").is_some());
+        assert!(lock(&running.parser).form("frm_old").is_none());
+    }
+
+    /// A question rein cannot show is cancelled with the reason and the person
+    /// is told: OpenCode would wait for it forever. A failed cancel is tried
+    /// again.
+    #[tokio::test]
+    async fn a_question_rein_cannot_show_is_cancelled() {
+        let fake = fake(Arc::new(|path, nth| match path {
+            "/api/event" => Reply::Events {
+                events: vec![
+                    connected(),
+                    own("session.execution.started"),
+                    ev("form.created", json!({ "form": question("frm_1", true) })),
+                ],
+                hold: true,
+            },
+            "/api/session/ses_own/form/frm_1" if nth == 1 => Reply::Json(500, json!({})),
+            "/api/session/ses_own/form/frm_1" => Reply::Json(200, json!({})),
+            "/api/session/active" => {
+                Reply::Json(200, json!({ "data": { OWN: { "type": "running" } } }))
+            }
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await;
+        let mut running = follow_with(
+            &fake.url,
+            Some(now() - 1_000),
+            StreamTiming {
+                silence: Duration::from_secs(10),
+                ..timing()
+            },
+        );
+        let events = collect(&mut running.rx, Duration::from_secs(5), |event| {
+            matches!(event, HarnessEvent::Notice { .. })
+        })
+        .await;
+        assert!(
+            matches!(events.last(), Some(HarnessEvent::Notice { message }) if message.contains("a hidden field")),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::ApprovalRequested { .. }))
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while fake.count("/api/session/ses_own/form/frm_1?message=") < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the cancel is tried again"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Two failed subscriptions are a blip, not a failure.

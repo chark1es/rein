@@ -41,6 +41,15 @@ agent_id: string | null,
  */
 model: string, 
 /**
+ * Reasoning effort for every run, when the task names one. A daemon from
+ * before it could be chosen does not send the field at all.
+ */
+reasoning_effort?: string | null, 
+/**
+ * Whether every run asks for the harness's fast tier, when the task says.
+ */
+fast?: boolean | null, 
+/**
  * Permission autonomy.
  */
 runtime_mode: RuntimeMode, 

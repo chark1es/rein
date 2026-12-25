@@ -53,7 +53,6 @@
   "reviewChip": {
     "changes_requested": "要求修改",
     "approved": "已批准",
-    "pending": "请求评审",
     "commented": "有评审意见"
   },
   "mergeable": {
@@ -72,6 +71,7 @@
     "noAccount": "没有与此仓库匹配的 {{forge}} 账户",
     "title": "从 {{branch}} 创建拉取请求",
     "description": "守护进程会在需要时推送对话分支，并在 {{forge}} 上创建请求。",
+    "thread": "对话",
     "titleField": "标题",
     "titleLabel": "拉取请求标题",
     "base": "目标分支",
@@ -172,6 +172,7 @@
     "watching": "正在关注此拉取请求",
     "agentThread": "智能体对话",
     "noAgentThread": "在此仓库中打开一个对话，即可把评审交给智能体。",
+    "chooseThread": "选择一个对话",
     "handPr": "把 PR 交给智能体",
     "noAccount": "没有与此主机匹配的账户。",
     "addOne": "添加账户"

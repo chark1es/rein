@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
+import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
 import type {
   ClientRequest,
   ForgeAccount,
@@ -525,6 +526,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  for (const account of ["acct_1", "acct_2", "lin_1"]) forgetAccountDrafts(account);
 });
 
 function requestsOfType(type: string): ClientRequest[] {
@@ -727,6 +729,35 @@ describe("the Issues page", () => {
     // only the list behind it was refreshed.
     const draft = await screen.findByLabelText("New comment");
     expect((draft as HTMLTextAreaElement).value).toBe("Still here after the edit");
+  });
+
+  it("keeps an unsaved description when only the title is saved", async () => {
+    await openIssue();
+    const body = screen.getByLabelText<HTMLTextAreaElement>("Issue description");
+    fireEvent.change(body, { target: { value: "A longer story" } });
+    const title = screen.getByLabelText<HTMLInputElement>("Issue title");
+    fireEvent.change(title, { target: { value: "  Dark mode flickers on load " } });
+    fireEvent.blur(title);
+    // The saved field shows what the tracker kept, the other one the edit.
+    await waitFor(() => expect(title.value).toBe("Dark mode flickers on load"));
+    expect(body.value).toBe("A longer story");
+    expect(requestsOfType("forge_update_issue")).toMatchObject([{ update: { body: null } }]);
+  });
+
+  it("keeps an unsent comment across a visit elsewhere, until it is posted", async () => {
+    await openIssue();
+    fireEvent.change(screen.getByLabelText("New comment"), { target: { value: "Half a thought" } });
+    cleanup();
+
+    await openIssue();
+    const comment = screen.getByLabelText<HTMLTextAreaElement>("New comment");
+    expect(comment.value).toBe("Half a thought");
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(comment.value).toBe(""));
+    cleanup();
+
+    await openIssue();
+    expect(screen.getByLabelText<HTMLTextAreaElement>("New comment").value).toBe("");
   });
 
   it("names a project whose repository no connected account serves", async () => {

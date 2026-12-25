@@ -111,6 +111,8 @@ fn webhook_draft(host: &rein_protocol::HostId, workspace: &std::path::Path) -> S
         harness: HarnessKind::ClaudeCode,
         agent_id: None,
         model: "fake-model".into(),
+        reasoning_effort: None,
+        fast: None,
         runtime_mode: RuntimeMode::ApprovalRequired,
         prompt: "Review {{body.pull_request.html_url}} from {{headers.x-event}}".into(),
         schedule: ScheduleSpec::Webhook,

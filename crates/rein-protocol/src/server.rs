@@ -557,6 +557,22 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         fs_search_cancel: bool,
+        /// Whether the daemon answers `FsFindFiles` (ADR-256). An older
+        /// daemon omits it, and a client lists folders one by one instead.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        fs_find_files: bool,
+        /// Whether the daemon answers `FsDownload` (ADR-256). An older daemon
+        /// omits it, and a client reads a file with `fs_read`, up to one frame.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        fs_download: bool,
+        /// Whether the daemon answers `GetJournalSpace` and
+        /// `ReclaimJournalSpace` (ADR-263). An older daemon omits it and
+        /// cannot parse them, and a client shows nothing for it.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        journal_space: bool,
         /// The daemon answers [`crate::ClientRequest::Ping`] ahead of
         /// running requests (ADR-204). An older daemon omits it, and a
         /// client keeps probing with `list_hosts`.
@@ -872,6 +888,28 @@ pub enum ResponseBody {
     FsRestored {
         /// Workspace-relative path that is back on disk.
         path: String,
+    },
+    /// Files whose path matches `FsFindFiles`, best match first (ADR-256).
+    FsFiles {
+        /// Workspace-relative paths.
+        paths: Vec<String>,
+        /// More files match than `paths` holds, or the workspace has more
+        /// files than the daemon looks at.
+        truncated: bool,
+    },
+    /// A file's bytes follow as binary `blob_chunk` frames (ADR-256).
+    ///
+    /// Exactly `size` bytes arrive, in order. An empty chunk before that ends
+    /// the stream early: the file could not be read to its end.
+    FsDownload {
+        /// The file's own name.
+        name: String,
+        /// Number of bytes that will follow on this stream.
+        #[ts(type = "number")]
+        size: u64,
+        /// Binary stream id the client should collect.
+        #[ts(type = "number")]
+        stream_id: u32,
     },
     /// Search started; results follow as `fs_search_batch` events.
     FsSearchStarted {
@@ -1665,6 +1703,11 @@ pub enum ResponseBody {
     ThreadLifecycleSettings {
         /// Current settings, as saved.
         settings: crate::ThreadLifecycleSettings,
+    },
+    /// The space this machine's thread history takes (ADR-263).
+    JournalSpace {
+        /// As it is now.
+        space: crate::JournalSpace,
     },
     /// This machine's switch for sending agent alerts to a phone.
     AgentAlertSettings {
@@ -2732,6 +2775,9 @@ mod tests {
                 guarded_delete,
                 guarded_revert,
                 fs_search_cancel,
+                fs_find_files,
+                fs_download,
+                journal_space,
                 daemon_now,
                 mcp_edits,
                 idempotent_actions,
@@ -2747,6 +2793,11 @@ mod tests {
                 assert_eq!(daemon_now, None);
                 // ... and cannot parse `FsSearchCancel` (ADR-209).
                 assert!(!fs_search_cancel);
+                // ... or `FsFindFiles` and `FsDownload` (ADR-256).
+                assert!(!fs_find_files);
+                assert!(!fs_download);
+                // ... or `GetJournalSpace` (ADR-263).
+                assert!(!journal_space);
                 // ... and ignores a delete's `base_etag` (ADR-222).
                 assert!(!guarded_delete);
                 assert!(!guarded_revert);

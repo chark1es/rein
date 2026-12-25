@@ -304,14 +304,78 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
     : fallback;
 }
 
+/** How long a pane's width has to rest before it is saved. */
+const LAYOUT_WRITE_DELAY_MS = 250;
+
+/** What this window changed in its layout and has not saved yet. */
+let unsavedLayout: Partial<LayoutState> = {};
+let layoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Remembers what `layout` changes in the one on screen. Call it before the
+ * state takes `layout`.
+ *
+ * Another window has its own copy, read when it opened: only the changed
+ * fields (and folders) go into what is stored now, so its folders and widths
+ * stay (ADR-261). A pane being dragged changes its width with every pointer
+ * move and is saved once it rests.
+ */
 function writeLayout(layout: LayoutState): void {
+  const { closedProjects: shownFolders, ...shown } = getState().ui.layout;
+  const { closedProjects: folders, ...fields } = layout;
+  // The view (Thread/IDE) is a per-visit choice; the rest of the shell is
+  // remembered the way the prototype remembers panel and width.
+  const changed = (Object.keys(fields) as (keyof typeof fields)[]).filter(
+    (key) => key !== "view" && fields[key] !== shown[key],
+  );
+  const toggled = Object.keys({ ...shownFolders, ...folders }).filter(
+    (key) => folders[key] !== shownFolders[key],
+  );
+  if (changed.length === 0 && toggled.length === 0) return;
+  unsavedLayout = {
+    ...unsavedLayout,
+    ...Object.fromEntries(changed.map((key) => [key, fields[key]])),
+    closedProjects: {
+      ...unsavedLayout.closedProjects,
+      ...Object.fromEntries(toggled.map((key) => [key, folders[key] === true])),
+    },
+  };
+  const resizing =
+    toggled.length === 0 && changed.every((key) => key === "sidebarWidth" || key === "panelWidth");
+  if (!resizing) {
+    saveLayout();
+    return;
+  }
+  if (layoutTimer !== null) clearTimeout(layoutTimer);
+  layoutTimer = setTimeout(saveLayout, LAYOUT_WRITE_DELAY_MS);
+}
+
+/** Puts this window's unsaved changes into the layout stored now. */
+function saveLayout(): void {
+  if (layoutTimer !== null) clearTimeout(layoutTimer);
+  layoutTimer = null;
+  const { closedProjects: toggled = {}, ...fields } = unsavedLayout;
+  if (Object.keys(fields).length === 0 && Object.keys(toggled).length === 0) return;
+  unsavedLayout = {};
+  const stored = readLayout();
+  const closedProjects = { ...stored.closedProjects };
+  for (const [key, closed] of Object.entries(toggled)) {
+    if (closed) closedProjects[key] = true;
+    else delete closedProjects[key];
+  }
   try {
-    // The view (Thread/IDE) is a per-visit choice; the rest of the shell is
-    // remembered the way the prototype remembers panel and width.
-    window.localStorage.setItem(LAYOUT_KEY, JSON.stringify({ ...layout, view: "thread" }));
+    window.localStorage.setItem(
+      LAYOUT_KEY,
+      JSON.stringify({ ...stored, ...fields, closedProjects, view: "thread" }),
+    );
   } catch {
     // Layout memory is a convenience; the session still works without it.
   }
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  // A window closed right after a drag keeps its width.
+  window.addEventListener("pagehide", saveLayout);
 }
 
 export type PendingCreate = {
@@ -1879,15 +1943,12 @@ export function toggleTerminal(): void {
 
 export function requestFilesFocus(): void {
   const state = getState();
+  const layout = claimPanelRoom({ ...state.ui.layout, panelOpen: true, panelTab: "files" });
+  writeLayout(layout);
   setState({
     ...state,
-    ui: {
-      ...state.ui,
-      layout: claimPanelRoom({ ...state.ui.layout, panelOpen: true, panelTab: "files" }),
-      focusFilesNonce: state.ui.focusFilesNonce + 1,
-    },
+    ui: { ...state.ui, layout, focusFilesNonce: state.ui.focusFilesNonce + 1 },
   });
-  writeLayout(getState().ui.layout);
 }
 
 /**
@@ -5717,9 +5778,9 @@ export async function runBulkThreadAction(
         case "snooze": {
           if (!options.until) break;
           const claim = claimThreadUndo("snooze", id);
+          const plan = planThreadUndo("snooze", undoState(id));
           ok = await sendSnooze(id, options.until, undefined, report);
-          if (ok)
-            undos.push({ action: "snoozed", claim, undo: undoWith(id, planThreadUndo("snooze")) });
+          if (ok) undos.push({ action: "snoozed", claim, undo: undoWith(id, plan) });
           else claim.finish();
           break;
         }
@@ -5826,13 +5887,10 @@ export function toggleSettle(threadId: ThreadId): void {
 export async function snoozeThread(threadId: ThreadId, until: string): Promise<boolean> {
   const fixed = fixedThreadId(threadId);
   const claim = claimThreadUndo("snooze", threadId);
+  const plan = planThreadUndo("snooze", undoState(threadId));
   const ok = await sendSnooze(threadId, until);
   if (ok) {
-    showUndoNotice({
-      action: "snoozed",
-      claim,
-      undo: undoWith(fixed, planThreadUndo("snooze")),
-    });
+    showUndoNotice({ action: "snoozed", claim, undo: undoWith(fixed, plan) });
   } else {
     claim.finish();
   }

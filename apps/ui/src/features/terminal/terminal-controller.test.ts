@@ -11,7 +11,7 @@ import { ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
 import type { TransportHandlers } from "@/lib/client/types";
 import { i18n } from "@/lib/i18n";
-import type { TerminalShellChoice } from "./terminal-controller";
+import type { TerminalControllerOptions, TerminalShellChoice } from "./terminal-controller";
 import { SNAPSHOT_ORDINAL_BASE } from "./terminal-reply";
 
 /**
@@ -26,10 +26,29 @@ const fakes = vi.hoisted(() => {
     osc = new Map<number, (data: string) => boolean>();
     cols = 80;
     rows = 24;
-    options: Record<string, unknown> = {};
+    options: Record<string, unknown>;
 
-    constructor() {
+    constructor(options: Record<string, unknown> = {}) {
+      this.options = { ...options };
       FakeTerminal.last = this;
+    }
+    unicode = {
+      registered: [] as string[],
+      activeVersion: "6",
+      register(provider: { version: string }) {
+        this.registered.push(provider.version);
+      },
+    };
+    modes = { applicationCursorKeysMode: false, mouseTrackingMode: "none" };
+    buffer = { active: { type: "normal", viewportY: 0 } };
+    registerLinkProvider() {
+      return { dispose: () => undefined };
+    }
+    onSelectionChange() {
+      return { dispose: () => undefined };
+    }
+    onRender() {
+      return { dispose: () => undefined };
     }
 
     parser = {
@@ -82,8 +101,15 @@ const fakes = vi.hoisted(() => {
     attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean): void {
       this.keyHandler = handler;
     }
+    selection = "";
     hasSelection(): boolean {
-      return false;
+      return this.selection !== "";
+    }
+    getSelection(): string {
+      return this.selection;
+    }
+    clearSelection(): void {
+      this.selection = "";
     }
     private writeCallbacks: Array<(() => void) | undefined> = [];
     write(data: string | Uint8Array, callback?: () => void): void {
@@ -137,8 +163,35 @@ vi.mock("@/lib/toast", () => ({
   },
 }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class {} }));
-vi.mock("@xterm/addon-search", () => ({ SearchAddon: class {} }));
-vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
+const search = vi.hoisted(() => ({
+  results: null as null | ((results: { resultIndex: number; resultCount: number }) => void),
+  asked: [] as Array<{ query: string; incremental: boolean | undefined }>,
+  cleared: 0,
+}));
+vi.mock("@xterm/addon-search", () => ({
+  SearchAddon: class {
+    onDidChangeResults(listener: typeof search.results) {
+      search.results = listener;
+      return { dispose: () => undefined };
+    }
+    findNext(query: string, options: { incremental?: boolean }) {
+      search.asked.push({ query, incremental: options.incremental });
+    }
+    clearDecorations() {
+      search.cleared += 1;
+    }
+  },
+}));
+const links = vi.hoisted(() => ({
+  click: null as null | ((event: MouseEvent, uri: string) => void),
+}));
+vi.mock("@xterm/addon-web-links", () => ({
+  WebLinksAddon: class {
+    constructor(click: typeof links.click) {
+      links.click = click;
+    }
+  },
+}));
 vi.mock("@xterm/addon-webgl", () => ({ WebglAddon: class {} }));
 
 const { INPUT_CHUNK_BYTES, PENDING_FRAMES_MAX, TerminalController } = await import(
@@ -210,6 +263,15 @@ function fakeClient(
   } as unknown as ReinClient;
 }
 
+/** The element xterm opens in: never laid out, so nothing is fitted. */
+function surface(): HTMLElement {
+  return Object.assign(new EventTarget(), {
+    clientWidth: 0,
+    clientHeight: 0,
+    querySelector: () => null,
+  }) as unknown as HTMLElement;
+}
+
 async function startController(
   sent: BinaryFrame[],
   startSeq = 0,
@@ -225,6 +287,8 @@ async function startController(
     exit?: TerminalExit;
     /** The inline snapshot in the attach reply. */
     snapshot?: string;
+    /** Callbacks and switches of the view, as they are. */
+    view?: Partial<TerminalControllerOptions>;
   } = {},
 ) {
   const controller = new TerminalController();
@@ -236,8 +300,9 @@ async function startController(
     threadId: null,
     host: "host_test",
     cwd: "/tmp",
-    element: { clientWidth: 0, clientHeight: 0 } as HTMLElement,
+    element: surface(),
     shell: extra.shell ?? null,
+    ...extra.view,
     ...(extra.onShell ? { onShell: extra.onShell } : {}),
     ...(extra.inputDescribedBy ? { inputDescribedBy: extra.inputDescribedBy } : {}),
     ...(extra.attachTo ? { attachTo: extra.attachTo } : {}),
@@ -408,7 +473,7 @@ describe("terminal controller query replies", () => {
     expect(requests.map((request) => request.type)).not.toContain("terminal_close");
   });
 
-  it("stops viewing a borrowed terminal when its view goes, and can view it again", async () => {
+  it("stops viewing a terminal when its view goes, and can view it again", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const client = fakeClient([], { handler: null }, 0, requests);
     const types = () => requests.map((request) => request.type);
@@ -428,7 +493,7 @@ describe("terminal controller query replies", () => {
     expect(types()).not.toContain("terminal_close");
   });
 
-  it("keeps viewing a borrowed terminal while another view on the connection shows it", async () => {
+  it("keeps viewing a terminal while another view on the connection shows it", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const client = fakeClient([], { handler: null }, 0, requests);
     const types = () => requests.map((request) => request.type);
@@ -442,12 +507,189 @@ describe("terminal controller query replies", () => {
     expect(types().filter((type) => type === "terminal_detach")).toHaveLength(1);
   });
 
-  it("closes a terminal it opened itself when the view goes", async () => {
+  it("leaves a terminal it opened itself running when the view goes", async () => {
     const requests: Array<Record<string, unknown>> = [];
-    const { controller } = await startController([], 0, { requests });
+    const opened: string[] = [];
+    const { controller } = await startController([], 0, {
+      requests,
+      view: { onTerminal: (terminalId) => opened.push(terminalId) },
+    });
+    // The view learns the id, so it can come back to the same shell.
+    expect(opened).toEqual([TERMINAL_INFO.terminal_id]);
     controller.dispose();
     await Promise.resolve();
-    expect(requests.map((request) => request.type)).toContain("terminal_close");
+    expect(requests.at(-1)).toEqual({
+      type: "terminal_detach",
+      terminal_id: TERMINAL_INFO.terminal_id,
+    });
+    expect(requests.map((request) => request.type)).not.toContain("terminal_close");
+  });
+
+  it("ends the terminal only when the person closes it", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const { controller } = await startController([], 0, { requests });
+    controller.close();
+    controller.dispose();
+    await Promise.resolve();
+    const after = requests.map((request) => request.type).slice(2);
+    // Nothing is left to detach from.
+    expect(after).toEqual(["terminal_close"]);
+  });
+
+  it("closes a terminal that opened after its view was gone", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    let answer: () => void = () => undefined;
+    const base = fakeClient([], { handler: null }, 0, requests);
+    const client = {
+      ...base,
+      request: async (body: { type: string }) => {
+        if (body.type === "terminal_open") await new Promise<void>((done) => (answer = done));
+        return (base.request as (body: unknown) => Promise<unknown>)(body);
+      },
+    } as unknown as ReinClient;
+    const controller = new TerminalController();
+    const started = controller.start({
+      client,
+      threadId: "thread",
+      host: "host_test",
+      cwd: "/tmp",
+      element: surface(),
+    });
+    controller.dispose();
+    answer();
+    await started;
+    expect(requests.map((request) => request.type)).toEqual(["terminal_open", "terminal_close"]);
+  });
+
+  it("counts characters like the daemon and hands links to the app", async () => {
+    const opened: string[] = [];
+    const { controller, term } = await startController([], 0, {
+      view: { onLink: (uri) => opened.push(uri), screenReader: true },
+    });
+    expect(term.unicode.registered).toEqual(["rein"]);
+    expect(term.unicode.activeVersion).toBe("rein");
+    expect(term.options.screenReaderMode).toBe(true);
+    controller.setScreenReader(false);
+    expect(term.options.screenReaderMode).toBe(false);
+
+    links.click?.({} as MouseEvent, "https://example.com/pr/1");
+    // An OSC 8 link takes the same way, not xterm's own confirm dialog.
+    const handler = term.options.linkHandler as {
+      activate: (event: MouseEvent, uri: string) => void;
+    };
+    handler.activate({} as MouseEvent, "http://localhost:5173/");
+    expect(opened).toEqual(["https://example.com/pr/1", "http://localhost:5173/"]);
+    controller.dispose();
+  });
+
+  it("copies on Ctrl+C once, then lets it interrupt the program", async () => {
+    const copied: string[] = [];
+    vi.stubGlobal("navigator", {
+      platform: "Win32",
+      clipboard: { writeText: async (text: string) => void copied.push(text) },
+    });
+    try {
+      const { controller, term } = await startController([]);
+      const press = () => {
+        const event = { type: "keydown", key: "c", ctrlKey: true, preventDefault: vi.fn() };
+        return term.keyHandler?.(event as unknown as KeyboardEvent);
+      };
+      term.selection = "npm ERR!";
+      expect(press()).toBe(false);
+      expect(copied).toEqual(["npm ERR!"]);
+      // The selection is gone: xterm sends ^C.
+      expect(press()).toBe(true);
+      expect(copied).toHaveLength(1);
+      controller.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("leaves pasting to the browser, and reads the clipboard only when it does not", async () => {
+    vi.useFakeTimers();
+    const readText = vi.fn(async () => "ls\n");
+    vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText } });
+    try {
+      const sent: BinaryFrame[] = [];
+      const { controller, term } = await startController(sent);
+      const input = Object.assign(new EventTarget(), { setAttribute: () => undefined });
+      Object.assign(term, { textarea: input });
+      const press = () => {
+        const event = { type: "keydown", key: "v", ctrlKey: true, preventDefault: vi.fn() };
+        expect(term.keyHandler?.(event as unknown as KeyboardEvent)).toBe(false);
+        // Prevented, the browser would never send its paste event.
+        expect(event.preventDefault).not.toHaveBeenCalled();
+      };
+      press();
+      input.dispatchEvent(new Event("paste"));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(readText).not.toHaveBeenCalled();
+      expect(sent).toHaveLength(0);
+
+      // A webview that binds no paste to the chord.
+      press();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(readText).toHaveBeenCalledOnce();
+      expect(sent.map(payload)).toEqual(["ls\n"]);
+      controller.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("applies the phone's Ctrl to one typed character, never to an answer or a paste", async () => {
+    const sent: BinaryFrame[] = [];
+    let used = 0;
+    const { controller, term, binary } = await startController(sent, 0, {
+      view: { onCtrlUsed: () => (used += 1) },
+    });
+    controller.armCtrl(true);
+    // The program asks for the cursor meanwhile, and the person pastes a letter.
+    pushOutput(binary, 1, "");
+    term.query({ final: "n" }, [6]);
+    term.input("\x1b[12;40R");
+    controller.paste("x");
+    expect(used).toBe(0);
+    term.input("c");
+    term.input("c");
+    expect(used).toBe(1);
+    controller.armCtrl(true);
+    term.input(" ");
+    expect(sent.map(payload)).toEqual(["\x1b[12;40R", "x", "\x03", "c", "\x00"]);
+    controller.dispose();
+  });
+
+  it("sends arrows the way the program asked for them", async () => {
+    const sent: BinaryFrame[] = [];
+    const { controller, term } = await startController(sent);
+    controller.sendArrow("A", false);
+    controller.sendArrow("C", true);
+    term.modes.applicationCursorKeysMode = true;
+    controller.sendArrow("A", false);
+    expect(sent.map(payload)).toEqual(["\x1b[A", "\x1b[1;5C", "\x1bOA"]);
+    controller.dispose();
+  });
+
+  it("counts matches while the query is typed and clears them when find ends", async () => {
+    search.asked.length = 0;
+    const results: unknown[] = [];
+    const { controller } = await startController([], 0, {
+      view: { onFindResults: (found) => results.push(found) },
+    });
+    controller.findNext("err", true);
+    controller.findNext("err");
+    expect(search.asked).toEqual([
+      { query: "err", incremental: true },
+      { query: "err", incremental: false },
+    ]);
+    search.results?.({ resultIndex: 1, resultCount: 7 });
+    const cleared = search.cleared;
+    controller.endFind();
+    expect(search.cleared).toBe(cleared + 1);
+    expect(results).toEqual([{ index: 1, total: 7 }, null]);
+    controller.dispose();
   });
 
   it("opens the chosen shell with its arguments and reports what was spawned", async () => {
@@ -800,7 +1042,7 @@ describe("terminal controller query replies", () => {
         threadId: null,
         host: "host_test",
         cwd: "/tmp",
-        element: { clientWidth: 0, clientHeight: 0 } as HTMLElement,
+        element: surface(),
       });
       return { controller, started };
     }
@@ -967,7 +1209,7 @@ describe("terminal controller query replies", () => {
       threadId: null,
       host: "host_test",
       cwd: "/tmp",
-      element: { clientWidth: 0, clientHeight: 0 } as HTMLElement,
+      element: surface(),
       ...(options.attachTo ? { attachTo: options.attachTo } : {}),
       onStatus: (status) => statuses.push(status.phase),
     });
@@ -1402,7 +1644,7 @@ describe("terminal controller query replies", () => {
       controller.dispose();
     });
 
-    it("attaches a borrowed terminal again", async () => {
+    it("attaches a terminal again", async () => {
       const { controller, link } = await startLinked([], { attachTo: TERMINAL_INFO.terminal_id });
       link.drop();
       link.hello();
@@ -1467,7 +1709,7 @@ describe("terminal controller query replies", () => {
         threadId: null,
         host: "host_test",
         cwd: "/tmp",
-        element: { clientWidth: 0, clientHeight: 0 } as HTMLElement,
+        element: surface(),
       });
       const term = fakes.FakeTerminal.last;
       if (!term) throw new Error("xterm was not created");

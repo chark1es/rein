@@ -177,6 +177,8 @@ mod tests {
             origin,
             watches: HashMap::new(),
             searches: HashMap::new(),
+            downloads: tokio::task::JoinSet::new(),
+            page_queue: tx.clone(),
             chunks: HashMap::new(),
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),

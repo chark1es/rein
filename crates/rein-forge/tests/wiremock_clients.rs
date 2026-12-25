@@ -220,6 +220,206 @@ async fn github_reads_rest_and_graphql_into_normalised_types() {
     assert_eq!(checks.state, rein_protocol::ForgeChecksState::Failing);
 }
 
+/// One PR of the row query's answer.
+fn github_row(decision: Value, verdicts: &[&str], rollup: Value) -> Value {
+    json!({
+        "headRefName": "alice/fix",
+        "headRefOid": "abc123",
+        "baseRefName": "main",
+        "reviewDecision": decision,
+        "latestOpinionatedReviews": {
+            "nodes": verdicts.iter().map(|state| json!({"state": state})).collect::<Vec<_>>()
+        },
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}
+    })
+}
+
+#[tokio::test]
+async fn github_list_rows_say_how_review_and_checks_stand() {
+    use rein_protocol::{ForgeChecksState, ForgeReviewState};
+    let server = MockServer::start().await;
+    let numbers = [42, 43, 44, 45];
+    let rows: Vec<Value> = numbers
+        .iter()
+        .map(|number| {
+            let mut row = github_pr_summary();
+            row["number"] = json!(number);
+            row
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls"))
+        .respond_with(json_body(json!(rows)))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .respond_with(json_body(json!({"data": {"repository": {
+            "p42": github_row(json!("APPROVED"), &[], json!({"state": "SUCCESS"})),
+            "p43": github_row(json!("CHANGES_REQUESTED"), &["APPROVED"], json!({"state": "FAILURE"})),
+            // No rule asks for a review here, so GitHub decides nothing.
+            "p44": github_row(Value::Null, &["APPROVED"], json!({"state": "EXPECTED"})),
+            "p45": github_row(json!("REVIEW_REQUIRED"), &[], Value::Null),
+        }}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let page = client
+        .list_prs(
+            &repo(ForgeKind::GitHub, &server.uri()),
+            &ForgePrFilter::Open,
+            1,
+        )
+        .await
+        .unwrap();
+    let states: Vec<_> = page
+        .prs
+        .iter()
+        .map(|pr| (pr.number, pr.review, pr.checks))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            (42, ForgeReviewState::Approved, ForgeChecksState::Passing),
+            (
+                43,
+                ForgeReviewState::ChangesRequested,
+                ForgeChecksState::Failing
+            ),
+            (44, ForgeReviewState::Approved, ForgeChecksState::Pending),
+            (45, ForgeReviewState::Pending, ForgeChecksState::Unknown),
+        ]
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn github_search_rows_get_their_branches() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/search/issues"))
+        .respond_with(json_body(json!({"total_count": 1, "items": [{
+            "number": 42,
+            "title": "Fix the widget",
+            "state": "open",
+            "user": {"login": "alice"},
+            "updated_at": "2024-05-01T12:00:00Z",
+            "pull_request": {"html_url": "https://github.com/acme/widget/pull/42"}
+        }]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .respond_with(json_body(json!({"data": {"repository": {
+            "p42": github_row(json!("APPROVED"), &[], json!({"state": "SUCCESS"})),
+        }}})))
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let page = client
+        .list_prs(
+            &repo(ForgeKind::GitHub, &server.uri()),
+            &ForgePrFilter::Mine,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.prs[0].head_branch, "alice/fix");
+    assert_eq!(page.prs[0].base_branch, "main");
+    assert_eq!(page.prs[0].head_sha.as_deref(), Some("abc123"));
+}
+
+#[tokio::test]
+async fn github_list_survives_a_refused_row_query() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls"))
+        .respond_with(json_body(json!([github_pr_summary()])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": "Forbidden"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let page = client
+        .list_prs(
+            &repo(ForgeKind::GitHub, &server.uri()),
+            &ForgePrFilter::Open,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.prs.len(), 1);
+    assert_eq!(page.prs[0].head_branch, "alice/fix");
+    assert_eq!(page.prs[0].checks, rein_protocol::ForgeChecksState::Unknown);
+    server.verify().await;
+}
+
+/// A reviewer who asked for changes and then approved is one approving
+/// reviewer in the detail; the comment page keeps both reviews.
+#[tokio::test]
+async fn github_detail_keeps_each_reviewers_latest_verdict() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls/42"))
+        .respond_with(json_body(github_pr_detail()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls/42/reviews"))
+        .respond_with(json_body(json!([
+            {"user": {"login": "bob"}, "state": "CHANGES_REQUESTED", "submitted_at": "2024-05-01T12:00:00Z"},
+            {"user": {"login": "bob"}, "state": "APPROVED", "submitted_at": "2024-05-02T12:00:00Z"},
+            {"user": {"login": "bob"}, "state": "COMMENTED", "submitted_at": "2024-05-03T12:00:00Z"}
+        ])))
+        .mount(&server)
+        .await;
+    for list in ["issues/42/comments", "pulls/42/comments"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v3/repos/acme/widget/{list}")))
+            .respond_with(json_body(json!([])))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .respond_with(json_body(json!({
+            "data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": [{
+                    "id": "PRRT_1", "isResolved": false, "isOutdated": false,
+                    "path": "src/lib.rs", "line": 12, "originalLine": 12, "diffSide": "RIGHT",
+                    "comments": {"pageInfo": {"hasNextPage": false}, "nodes": [{
+                        "id": "PRRC_1", "databaseId": 1001, "body": "Nit.",
+                        "createdAt": "2024-05-01T11:00:00Z",
+                        "author": {"__typename": "Bot", "login": "reviewer"},
+                        "replyTo": null
+                    }]}
+                }]
+            }}}}
+        })))
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let repo = repo(ForgeKind::GitHub, &server.uri());
+
+    let pr = client.get_pr(&repo, 42).await.unwrap();
+    assert_eq!(pr.reviewers.len(), 1);
+    assert_eq!(pr.summary.review, rein_protocol::ForgeReviewState::Approved);
+
+    let page = client.list_comments(&repo, 42).await.unwrap();
+    assert_eq!(page.reviews.len(), 3, "the history stays whole");
+    assert_eq!(
+        page.threads[0].comments[0].author, "reviewer[bot]",
+        "GraphQL and REST name an app the same way"
+    );
+}
+
 #[tokio::test]
 async fn github_etag_revalidation_serves_the_cached_body() {
     let server = MockServer::start().await;
@@ -720,6 +920,7 @@ async fn gitea_reads_pulls_raw_diff_comments_and_statuses() {
             "id": 7001,
             "path": "src/lib.rs",
             "position": 12,
+            "original_position": 0,
             "body": "This can panic.",
             "user": {"login": "bob"},
             "created_at": "2024-05-01T11:05:00Z"
@@ -774,10 +975,184 @@ async fn gitea_reads_pulls_raw_diff_comments_and_statuses() {
     assert_eq!(comments.comments.len(), 1);
     assert_eq!(comments.threads.len(), 1);
     assert_eq!(comments.threads[0].path, "src/lib.rs");
+    assert_eq!(comments.threads[0].line, Some(12));
+    assert_eq!(comments.threads[0].side, ForgeDiffSide::Right);
 
     let checks = client.list_checks(&repo, 5).await.unwrap();
     assert_eq!(checks.total, 1);
     assert_eq!(checks.passed, 1);
+}
+
+/// Mounts one Gitea PR with the given detail fields, reviews and no general
+/// comments.
+async fn gitea_server(detail: Value, reviews: Value) -> MockServer {
+    let server = MockServer::start().await;
+    for (at, body) in [
+        ("pulls/5", detail),
+        ("pulls/5/reviews", reviews),
+        ("issues/5/comments", json!([])),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/repos/acme/widget/{at}")))
+            .respond_with(json_body(body))
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+/// `mergeable: false` is also what Gitea says of a draft, and of any PR it is
+/// still checking.
+#[tokio::test]
+async fn a_gitea_draft_is_not_in_conflict() {
+    let mut detail = gitea_pr_detail();
+    detail["draft"] = json!(true);
+    detail["mergeable"] = json!(false);
+    let server = gitea_server(detail, json!([])).await;
+    let client = GiteaClient::new(ForgeKind::Gitea, &server.uri(), "token", 120).unwrap();
+    let pr = client
+        .get_pr(&repo(ForgeKind::Gitea, &server.uri()), 5)
+        .await
+        .unwrap();
+    assert_eq!(pr.mergeable, rein_protocol::ForgeMergeable::Unknown);
+}
+
+/// A dismissed review keeps the state it was submitted with, and a later
+/// approval replaces the same person's change request.
+#[tokio::test]
+async fn gitea_detail_reads_dismissed_and_replaced_reviews() {
+    let server = gitea_server(
+        gitea_pr_detail(),
+        json!([
+            {"id": 1, "user": {"login": "ana"}, "state": "REQUEST_CHANGES", "dismissed": true, "submitted_at": "2024-05-01T11:00:00Z"},
+            {"id": 2, "user": {"login": "bob"}, "state": "REQUEST_CHANGES", "submitted_at": "2024-05-01T12:00:00Z"},
+            {"id": 3, "user": {"login": "bob"}, "state": "APPROVED", "submitted_at": "2024-05-02T12:00:00Z"}
+        ]),
+    )
+    .await;
+    let client = GiteaClient::new(ForgeKind::Gitea, &server.uri(), "token", 120).unwrap();
+    let pr = client
+        .get_pr(&repo(ForgeKind::Gitea, &server.uri()), 5)
+        .await
+        .unwrap();
+    let states: Vec<_> = pr
+        .reviewers
+        .iter()
+        .map(|review| (review.author.as_str(), review.state))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("ana", rein_protocol::ForgeReviewState::Dismissed),
+            ("bob", rein_protocol::ForgeReviewState::Approved),
+        ]
+    );
+    assert_eq!(pr.summary.review, rein_protocol::ForgeReviewState::Approved);
+}
+
+/// One review comments on several files and both sides of the diff. Each
+/// comment keeps its own place.
+#[tokio::test]
+async fn gitea_review_comments_keep_their_own_file_line_and_side() {
+    let server = gitea_server(
+        gitea_pr_detail(),
+        json!([{"id": 11, "user": {"login": "bob"}, "state": "COMMENT", "submitted_at": "2024-05-01T11:00:00Z"}]),
+    )
+    .await;
+    let comment = |id: u64, file: &str, new: u64, old: u64, resolver: Value| {
+        json!({
+            "id": id, "path": file, "position": new, "original_position": old,
+            "resolver": resolver, "body": "Look here.", "user": {"login": "bob"},
+            "created_at": "2024-05-01T11:05:00Z"
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path(
+            "/api/v1/repos/acme/widget/pulls/5/reviews/11/comments",
+        ))
+        .respond_with(json_body(json!([
+            comment(1, "src/lib.rs", 12, 0, Value::Null),
+            comment(2, "src/old.rs", 0, 30, json!({"login": "alice"})),
+            comment(3, "README.md", 0, 0, Value::Null)
+        ])))
+        .mount(&server)
+        .await;
+    let client = GiteaClient::new(ForgeKind::Gitea, &server.uri(), "token", 120).unwrap();
+    let page = client
+        .list_comments(&repo(ForgeKind::Gitea, &server.uri()), 5)
+        .await
+        .unwrap();
+    let threads: Vec<_> = page
+        .threads
+        .iter()
+        .map(|thread| {
+            (
+                thread.path.as_str(),
+                thread.line,
+                thread.side,
+                thread.resolved,
+            )
+        })
+        .collect();
+    assert_eq!(
+        threads,
+        [
+            ("src/lib.rs", Some(12), ForgeDiffSide::Right, false),
+            ("src/old.rs", Some(30), ForgeDiffSide::Left, true),
+            ("README.md", None, ForgeDiffSide::Unknown, false),
+        ]
+    );
+}
+
+/// A read that fails for one review must not look like "no comments": the
+/// next good read would make every old comment new to a watch.
+#[tokio::test]
+async fn a_failed_gitea_review_read_fails_the_comment_read() {
+    for (status, readable) in [(500, false), (403, true)] {
+        let server = gitea_server(
+            gitea_pr_detail(),
+            json!([{"id": 11, "user": {"login": "bob"}, "state": "COMMENT", "submitted_at": "2024-05-01T11:00:00Z"}]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/v1/repos/acme/widget/pulls/5/reviews/11/comments",
+            ))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let client = GiteaClient::new(ForgeKind::Gitea, &server.uri(), "token", 120).unwrap();
+        let page = client
+            .list_comments(&repo(ForgeKind::Gitea, &server.uri()), 5)
+            .await;
+        assert_eq!(page.is_ok(), readable, "HTTP {status}: {page:?}");
+    }
+}
+
+/// The same for GitLab's approvals, which the watch compares as reviews.
+#[tokio::test]
+async fn a_failed_gitlab_approval_read_fails_the_comment_read() {
+    let mut mr = gitlab_mr_detail();
+    mr["approved_by"] = Value::Null;
+    for (status, readable) in [(500, false), (403, true)] {
+        let server = MockServer::start().await;
+        for (at, response) in [
+            ("/merge_requests/7$", json_body(mr.clone())),
+            ("/discussions$", json_body(json!([]))),
+            ("/approvals$", ResponseTemplate::new(status)),
+        ] {
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path_regex(at))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+        let client = GitLabClient::new(&server.uri(), "token", 120).unwrap();
+        let page = client
+            .list_comments(&repo(ForgeKind::GitLab, &server.uri()), 7)
+            .await;
+        assert_eq!(page.is_ok(), readable, "HTTP {status}: {page:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------

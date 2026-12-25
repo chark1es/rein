@@ -231,6 +231,18 @@ impl ThreadWaits {
         })
     }
 
+    /// Whether the session `generation` works right now in the background: a
+    /// background agent, or a command the agent marked as waited for. A
+    /// wake-up is a time, not work. Keep-awake asks this (ADR-262).
+    pub fn works_in_background(&self, generation: u64) -> bool {
+        self.native.as_ref().is_some_and(|native| {
+            native.generation == generation
+                && native.tasks.iter().any(|task| {
+                    task.kind == WaitTaskKind::Agent || self.marked.contains_key(&task.task_id)
+                })
+        })
+    }
+
     /// How many scheduled jobs the session `generation` keeps, held or not.
     pub fn crons_of(&self, generation: u64) -> usize {
         self.native
@@ -776,10 +788,12 @@ mod tests {
             at(0),
         );
         assert!(!waits.runs_waited_work(1));
+        assert!(!waits.works_in_background(1));
         assert!(waits.holds_session(1), "it still keeps an idle session");
         // Once the agent marks it, the thread waits on it.
         waits.mark(&["srv".into()], true, None, at(60), Some(1), true);
         assert!(waits.runs_waited_work(1));
+        assert!(waits.works_in_background(1));
         assert!(
             !waits.runs_waited_work(2),
             "only for the session that runs it"
@@ -788,5 +802,6 @@ mod tests {
         let mut waits = ThreadWaits::default();
         waits.set_native(1, Vec::new(), Some(at(5)), Vec::new(), at(0));
         assert!(waits.runs_waited_work(1));
+        assert!(!waits.works_in_background(1), "a wake-up is no work yet");
     }
 }

@@ -30,7 +30,7 @@ with T3 Code's orchestrator, the parent decides what to spawn: it reads
 | `spawn_subagent` | Create the child on the chosen harness, model, effort and computer, start its first turn, return its id immediately. |
 | `get_subagent_status` | Read state, budget counters and the current activity. |
 | `get_subagent_result` | Wait up to `wait_secs` (default 30, max 45) and return the handoff; a timed-out wait says `wait_timed_out` and the child keeps running. A long result comes in 24 KiB pages: pass the `next_offset` it returns as `offset` to read on. |
-| `cancel_subagent` | Interrupt the child and clean up its worktree. |
+| `cancel_subagent` | Interrupt the child. Its worktree is cleaned up as in [Isolation](#isolation). |
 | `list_subagents` | List this thread's children, newest first. |
 | `follow_up_subagent` | Send a finished child a follow-up `message`; its thread continues and `get_subagent_result` waits for the new answer. |
 
@@ -124,6 +124,11 @@ Subagent sa_… (Review the diff) in child thread th_… [completed]:
 - A child that was stopped (by the parent's `cancel_subagent` or by you) is not
   news, and nothing is sent to a parent that is settled, deleted, or is itself
   a subagent whose own run has already ended.
+- A child is finished only once the work it started is too. One that ends its
+  turn while its own subagent, a background agent, a task it marked with
+  `background_wait` or a wake-up is still to come reads as working, with
+  "waiting for background work". That work starts its next turn, and the parent
+  hears the answer that comes last, once. See [Waiting children](#waiting-children).
 - When you press **Stop** on the parent, children that finish afterwards wake
   nothing until you write to the parent again: a new message, or **Send now**
   or **Steer** on a message the Stop held in the queue. Any send that is not
@@ -148,6 +153,33 @@ Subagent sa_… (Review the diff) in child thread th_… [completed]:
   a transport error. The parent can also end its turn and wait to be told.
 
 The parent's computer sends the message for a child on another computer too.
+
+### Waiting children
+
+A child's run goes on after a completed turn while the child still owes one
+([ADR-250](decisions.md#adr-250-subagents-finish-with-the-work-they-started-keep-uncommitted-checkouts-and-schedules-leave-waited-work-alone)):
+
+- **What it waits for:** a subagent it started that is unfinished or whose
+  result it has not had, its harness's own background agent, a background task
+  marked with `background_wait`, and a wake-up. A plain background command (as
+  often a dev server) does not count, nor does a watched pull request, which
+  can stay open for days, nor a message left in its paused queue.
+- **When it ends:** when its latest turn leaves nothing owed, as that turn
+  ended. If the work ends without waking it, the run ends 5 seconds later.
+  A failed or interrupted turn ends the run at once, and so do cancelling it
+  and pressing **Stop** on its thread.
+- **Its budget goes on.** Waiting counts against the wall-time budget (900
+  seconds unless the parent sets `max_wall_time_secs`). When that or the token
+  budget runs out while the child only waits, the run ends `completed` with the
+  answer it has and a line saying it may be an interim one. Its work keeps
+  running and its checkout is kept. A turn that its work wakes and that goes over
+  a budget is interrupted, and the run ends the same way, with the answer from
+  before that turn.
+- **After a restart** the run goes on if a subagent or a wake-up can still wake
+  the child. A harness's own background work ends with the daemon, so a child
+  that waited only for that ends `failed`.
+- A run another computer asked for under a sign-in ends with its turn, because
+  nothing may run under that sign-in afterwards (ADR-157).
 
 ## On another computer
 
@@ -328,7 +360,7 @@ session) run subagents inside the same server process. Their child's events
 arrive on the parent's stream; the adapters keep them out of the parent's turn
 and report each child as a native subagent: title, model, status, nesting,
 activity, tool calls, tokens and its last reply as the report. A child's
-permission asks on the parent's card, naming it. Stop interrupts the child's
+permission or question asks on the parent's card, naming it. Stop interrupts the child's
 own turn. ACP agents have no standard subagent, so none are shown for them.
 
 ## Questions and plans (ADR-156)
@@ -338,8 +370,13 @@ suggestions as buttons and a field for your own words. A single question with
 choices is answered by one tap; Skip lets Claude carry on without an answer.
 `ExitPlanMode` is a plan card showing the plan; **Approve plan** lets Claude
 start (in the thread's own mode, accept-edits or full access included), and
-**Keep planning** sends your optional feedback back. A subagent's question or
-plan asks on the parent's card, naming the subagent.
+**Keep planning** sends your optional feedback back. What you typed or picked
+is kept on this device until the card is answered, so closing the phone's sheet,
+opening another thread or a reload loses nothing; tapping a suggestion keeps your
+own words, and unpicking it brings them back. If the turn ends before anyone
+answers, your words join the thread's draft (ADR-260). A subagent's question or
+plan asks on the parent's card, naming the subagent. OpenCode's questions use
+the same card ([opencode.md](opencode.md#questions)).
 
 ## The Subagents tab
 
@@ -410,9 +447,10 @@ new run:
 - its result is that run's only: the text and usage after the follow-up
   began, an empty answer included when the run only used tools;
 - it runs in the parent's mode as it is now, not the mode an earlier run had;
-- a worktree child's worktree is checked out again on its kept branch, and
-  removed again when it settles; a child that was stopped or went over budget
-  lost its branch, so it is refused. rein reuses or removes the folder only
+- a worktree child works in its kept checkout, or has its branch checked out
+  again when the clean checkout was removed, and the same rule applies when it
+  settles (see [Isolation](#isolation)); a child that was stopped or went over budget
+  before any of its turns completed lost its branch, so it is refused. rein reuses or removes the folder only
   when git has it registered as that child's worktree on its branch; anything
   else at that path is refused and left as it is;
 - a child on another computer is followed up there (`follow_up` on the peer
@@ -453,8 +491,17 @@ OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
   parent will review as it happens.
 - **worktree** — the child gets `git worktree` at
   `<data_dir>/subagents/<subagent id>/worktree` on branch `rein/sa-<short id>`.
-  On success the worktree is removed and the branch is kept so the parent can
-  merge or inspect it. On cancel or a budget overrun the branch is deleted too.
+  When the child finishes or fails, the branch is kept so the parent can merge
+  or inspect it, and the worktree is removed only if nothing in it can be lost.
+  A worktree with uncommitted changes stays where it is, and so does one with
+  commits on no branch or an unfinished git operation, one git cannot read or
+  refuses to remove, and one that work the child started may still be using.
+  The child's result then says where the worktree is and why it was kept; a
+  follow-up works there again, and **Settings → Worktrees** lists it as orphaned,
+  to clear by hand. The same holds for a cancel, a Stop or a budget overrun once
+  a turn of the child has completed, in this run or an earlier one. Before that,
+  they delete the worktree and its branch.
+  rein never commits for the child, so ask it to commit its work.
 
 There is no automatic merge. A parent that wants the work uses the branch name
 shown in the subagent view.
@@ -923,7 +970,7 @@ selection does no filesystem work at all.
   valid name doubled, so the two can never collide;
   an untracked directory is one row, so a child's build output cannot flood the
   card), bounded at 30 seconds and off the async runtime. The subagent
-  worktree's own cleanup (`worktree remove`, `prune`, `branch -D`) has the same
+  worktree's own cleanup (`worktree remove`, `branch -D`) has the same
   per-command deadline.
 - Without `force`, an existing checkout must still be on the branch the listing
   gave it. If the current branch differs, the entry is skipped as

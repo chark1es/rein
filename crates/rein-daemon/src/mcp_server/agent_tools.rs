@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use super::redact::Redactor;
 use super::settings::AgentToolSettingsStore;
 use crate::forge::{ForgeService, ForgeServiceError};
-use crate::pr_links::{PrLinkError, PrLinkService, WatchGrant};
+use crate::pr_links::{PrLinkError, PrLinkService, WatchGrant, WatchStart};
 use crate::schedules::ScheduleService;
 use crate::secret_requests::{Answered, Remembered, SecretRequests, Shared};
 use crate::thread_recall::{self, RecallEntries, RecallKind};
@@ -510,7 +510,7 @@ impl ToolProvider for AgentToolsProvider {
             ),
             write_tool(
                 "watch_pull_request",
-                "Watch a linked pull request: when its checks, reviews or comments change, the daemon appends a message that starts a turn.",
+                "Watch a linked pull request: when its checks, reviews or comments change, the daemon appends a message that starts a turn. The answer says how the checks stand now; what it shows is not reported again.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -673,16 +673,27 @@ impl ToolProvider for AgentToolsProvider {
                     family: work.family.clone(),
                     ceiling: work.ceiling,
                 });
-                self.pr_links
+                let start = self
+                    .pr_links
                     .watch_with_grant(&thread_id, &repo, number, grant)
                     .await
                     .map_err(Self::pr_error)?;
+                let mut value = json!({
+                    "repository": repo,
+                    "number": number,
+                    "watching": start.is_watching(),
+                });
+                if let WatchStart::Watching { checks, .. } = &start {
+                    value["checks"] = json!({
+                        "state": checks.state,
+                        "passed": checks.passed,
+                        "failed": checks.failed,
+                        "pending": checks.pending,
+                    });
+                }
                 Ok(structured(
-                    format!(
-                        "Watching {}#{number}; a change starts a turn in this thread.",
-                        repo.full_name()
-                    ),
-                    json!({"repository": repo, "number": number, "watching": true}),
+                    start.text(&format!("{}#{number}", repo.full_name())),
+                    value,
                 ))
             }
             "unwatch_pull_request" => {
@@ -965,12 +976,13 @@ impl ToolProvider for AgentToolsProvider {
                         .iter()
                         .map(|pull| {
                             format!(
-                                "{}#{} {} [{}] by {}",
+                                "{}#{} {} [{}] by {}{}",
                                 pull.repo.full_name(),
                                 pull.number,
                                 pull.title,
                                 pr_state(pull),
-                                pull.author
+                                pull.author,
+                                standing(pull)
                             )
                         })
                         .collect::<Vec<_>>()
@@ -981,7 +993,7 @@ impl ToolProvider for AgentToolsProvider {
                     json!({
                         "repository": repo,
                         "page": page,
-                        "pull_requests": result.prs,
+                        "pull_requests": result.prs.iter().map(listed_pull).collect::<Vec<_>>(),
                         "has_more": result.has_more,
                     }),
                 ))
@@ -1181,6 +1193,10 @@ impl AgentToolsProvider {
             harness: summary.harness,
             agent_id: summary.agent_id,
             model: summary.model,
+            // The task continues this thread, whose own effort and speed
+            // apply to each run as they are then.
+            reasoning_effort: None,
+            fast: None,
             runtime_mode: summary.runtime_mode,
             prompt,
             schedule: ScheduleSpec::Webhook,
@@ -1454,6 +1470,39 @@ fn pull_text(prefix: &str, pull: &ThreadPullRequest) -> String {
             if pull.watching { "; watching" } else { "" }
         ),
     }
+}
+
+/// A list row without the review and check states the list could not tell.
+/// The type has no "unknown" review, so a row says "pending" for it, which
+/// would read as a review someone asked for.
+fn listed_pull(summary: &rein_protocol::ForgePrSummary) -> Value {
+    let mut row = json!(summary);
+    if let Some(fields) = row.as_object_mut() {
+        if summary.review == rein_protocol::ForgeReviewState::Pending {
+            fields.remove("review");
+        }
+        if summary.checks == rein_protocol::ForgeChecksState::Unknown {
+            fields.remove("checks");
+        }
+    }
+    row
+}
+
+/// How a listed pull request's review and checks stand, as far as known.
+fn standing(summary: &rein_protocol::ForgePrSummary) -> String {
+    use rein_protocol::{ForgeChecksState, ForgeReviewState};
+    let review = match summary.review {
+        ForgeReviewState::Approved => "; approved",
+        ForgeReviewState::ChangesRequested => "; changes requested",
+        ForgeReviewState::Commented | ForgeReviewState::Pending | ForgeReviewState::Dismissed => "",
+    };
+    let checks = match summary.checks {
+        ForgeChecksState::Passing => "; checks passing",
+        ForgeChecksState::Failing => "; checks failing",
+        ForgeChecksState::Pending => "; checks running",
+        ForgeChecksState::Unknown => "",
+    };
+    format!("{review}{checks}")
 }
 
 fn pr_state(summary: &rein_protocol::ForgePrSummary) -> &'static str {
@@ -1929,6 +1978,44 @@ fn harness_label(harness: HarnessKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listed_pull_request_says_only_what_the_list_knows() {
+        use rein_protocol::{ForgeChecksState, ForgeReviewState};
+        let row = |review, checks| rein_protocol::ForgePrSummary {
+            repo: rein_protocol::ForgeRepoRef {
+                forge: rein_protocol::ForgeKind::GitHub,
+                base_url: "https://github.com".into(),
+                owner: "acme".into(),
+                repo: "widget".into(),
+            },
+            number: 7,
+            title: "Fix".into(),
+            state: rein_protocol::ForgePrState::Open,
+            author: "alice".into(),
+            head_branch: "fix".into(),
+            base_branch: "main".into(),
+            head_sha: None,
+            updated_at: Utc::now(),
+            merged_at: None,
+            closed_at: None,
+            web_url: String::new(),
+            checks,
+            review,
+            draft: false,
+        };
+        let unknown = row(ForgeReviewState::Pending, ForgeChecksState::Unknown);
+        let listed = listed_pull(&unknown);
+        assert_eq!(listed["number"], 7);
+        assert!(listed.get("review").is_none() && listed.get("checks").is_none());
+        assert_eq!(standing(&unknown), "");
+
+        let known = row(ForgeReviewState::Approved, ForgeChecksState::Failing);
+        let listed = listed_pull(&known);
+        assert_eq!(listed["review"], "approved");
+        assert_eq!(listed["checks"], "failing");
+        assert_eq!(standing(&known), "; approved; checks failing");
+    }
 
     #[test]
     fn history_pages_label_tool_results_as_activity() {

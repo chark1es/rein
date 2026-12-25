@@ -172,7 +172,11 @@
     "commit": "提交",
     "committing": "正在提交…",
     "committed": "已提交 {{commit}}（{{subject}}）。",
-    "pushed": "已将 {{branch}} 推送到 {{upstream}}。"
+    "pushed": "已将 {{branch}} 推送到 {{upstream}}。",
+    "partlyStaged": "部分暂存",
+    "tooManyToChoose": "改动太多，无法在这里选择单个文件。",
+    "noneChosen": "请至少选择一个要提交的文件。",
+    "takesWhole_other": "所选文件中有 {{count, number}} 个只暂存了一部分。提交所选文件会包含其全部改动。"
   },
   "pullRequest": {
     "title": "创建拉取请求",
@@ -205,7 +209,8 @@
       "push": "推送",
       "pushPr": "推送并创建 PR",
       "createPr": "创建 PR",
-      "viewPr": "查看 PR"
+      "viewPr": "查看 PR",
+      "pull": "拉取"
     },
     "actionInto": {
       "commitPushPr": "提交、推送并向 {{repo}} 创建 PR",
@@ -216,6 +221,8 @@
       "generating_message": "正在撰写提交信息…",
       "committing": "正在提交…",
       "pushing": "正在推送…",
+      "pulling": "正在拉取…",
+      "creating_branch": "正在创建分支…",
       "generating_pr": "正在撰写拉取请求…",
       "opening_pr": "正在创建拉取请求…",
       "checking_pr": "正在检查是否已有拉取请求…"
@@ -236,6 +243,7 @@
     },
     "menu": {
       "commit": "提交…",
+      "pull": "拉取",
       "push": "推送",
       "pr": "创建拉取请求",
       "view_pr": "查看拉取请求",
@@ -250,6 +258,8 @@
       "behind": "分支落后于上游；请先拉取或变基。",
       "noRemote": "没有可推送的远程仓库。",
       "nothingToPush": "没有要推送的内容。",
+      "nothingToPull": "没有要拉取的内容。",
+      "diverged": "分支与上游已分叉；请先变基或合并。",
       "noForge": "此工作区没有受支持的代码托管远程仓库。",
       "noAccount": "请在“设置 → 代码托管平台”中登录 {{forge}}。",
       "forgeError": "代码托管平台没有响应。",
@@ -263,7 +273,9 @@
     "failed": {
       "commit": "提交失败",
       "push": "推送失败",
-      "pr": "无法创建拉取请求"
+      "pr": "无法创建拉取请求",
+      "pull": "拉取失败",
+      "branch": "无法创建分支"
     },
     "after": {
       "committedNotPushed": "已提交 {{commit}}，但未推送。",
@@ -277,8 +289,13 @@
       "body": "{{branch}} 是仓库的默认分支。此操作会直接推送到该分支，不经过拉取请求。",
       "continue": "推送到 {{branch}}",
       "bodyFork": "{{branch}} 是你的复刻 {{repo}} 的默认分支。此操作会直接推送到该分支，不经过拉取请求。",
-      "bodyUnknown": "rein 无法确认 {{repo}} 的默认分支，{{branch}} 可能就是它。此操作会直接推送到该分支，不经过拉取请求。"
+      "bodyUnknown": "rein 无法确认 {{repo}} 的默认分支，{{branch}} 可能就是它。此操作会直接推送到该分支，不经过拉取请求。",
+      "newBranch": "新分支",
+      "createBranch": "创建分支并打开 PR",
+      "localCommits_other": "你尚未推送的 {{count, number}} 个提交会一并带到新分支。这台电脑上的 {{branch}} 也会保留它们。"
     },
+    "pulled": "已从 {{upstream}} 拉取 {{branch}}。",
+    "editMessage": "编辑提交信息",
     "alreadyOpen": "{{ref}} 已经打开。"
   },
   "guest": {
@@ -497,6 +514,10 @@
       "scanning": "正在查找服务器…",
       "nothingFound": "未找到新的服务器。",
       "unreadable": "无法读取 {{harness}} 的配置。",
+      "off": "在那里已关闭，因此导入后也是关闭状态。",
+      "reads": "从环境变量取值：{{names}}",
+      "missing": "此计算机上未设置，因此不会导入：{{names}}",
+      "skipped": "{{harness}} 中的以下服务器未列出，因为 rein 不支持 WebSocket 服务器：{{names}}",
       "conflict": "{{harnesses}} 中的配置不同",
       "importFrom": "从 {{harnesses}} 导入 {{name}}",
       "resolutionFor": "来自 {{harnesses}} 的 {{name}} 的处理方式",

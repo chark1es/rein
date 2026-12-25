@@ -55,13 +55,119 @@ impl ModelPrice {
     }
 }
 
+/// Version recorded on a row priced from [`LIST_PRICES`].
+const LIST_VERSION: &str = "rein-list-2026-12";
+
+/// Standard-tier list prices, read on 2026-12-25 from the makers' own pages:
+///
+/// - Anthropic: <https://platform.claude.com/docs/en/about-claude/pricing>
+/// - OpenAI: <https://developers.openai.com/api/docs/pricing>
+/// - Google: <https://ai.google.dev/gemini-api/docs/pricing>
+///
+/// Columns: model id, input, output, cached read, cached write, in millionths
+/// of a US dollar per million tokens. Only models those pages price are
+/// listed; never add one from another model's price.
+///
+/// A turn's counters add up many requests, so a rate that depends on the size
+/// of one request cannot be applied: models with a long-context rate carry
+/// their short-context one. Cached writes are the shortest cache lifetime's
+/// (5 minutes at Anthropic, 30 minutes at OpenAI), or the input rate where the
+/// page has no separate write price.
+#[rustfmt::skip]
+const LIST_PRICES: &[(&str, u64, u64, u64, u64)] = &[
+    // Anthropic.
+    ("claude-fable-5-2", 8_000_000, 40_000_000, 200_000, 10_000_000),
+    ("claude-mythos-5-2", 8_000_000, 40_000_000, 200_000, 10_000_000),
+    ("claude-fable-5-1", 10_000_000, 50_000_000, 250_000, 12_500_000),
+    ("claude-mythos-5-1", 10_000_000, 50_000_000, 250_000, 12_500_000),
+    ("claude-fable-5", 10_000_000, 50_000_000, 1_000_000, 12_500_000),
+    ("claude-mythos-5", 10_000_000, 50_000_000, 1_000_000, 12_500_000),
+    ("claude-opus-5-6", 4_000_000, 20_000_000, 200_000, 5_000_000),
+    ("claude-opus-5-5", 4_000_000, 20_000_000, 200_000, 5_000_000),
+    ("claude-opus-5", 5_000_000, 25_000_000, 500_000, 6_250_000),
+    ("claude-opus-4-8", 5_000_000, 25_000_000, 500_000, 6_250_000),
+    ("claude-opus-4-7", 5_000_000, 25_000_000, 500_000, 6_250_000),
+    ("claude-opus-4-6", 5_000_000, 25_000_000, 500_000, 6_250_000),
+    ("claude-opus-4-5", 5_000_000, 25_000_000, 500_000, 6_250_000),
+    ("claude-opus-4-1", 15_000_000, 75_000_000, 1_500_000, 18_750_000),
+    ("claude-opus-4", 15_000_000, 75_000_000, 1_500_000, 18_750_000),
+    ("claude-sonnet-5-6", 2_000_000, 10_000_000, 100_000, 2_500_000),
+    ("claude-sonnet-5-5", 2_000_000, 10_000_000, 100_000, 2_500_000),
+    ("claude-sonnet-5", 2_000_000, 10_000_000, 200_000, 2_500_000),
+    ("claude-sonnet-4-6", 3_000_000, 15_000_000, 300_000, 3_750_000),
+    ("claude-sonnet-4-5", 3_000_000, 15_000_000, 300_000, 3_750_000),
+    ("claude-sonnet-4", 3_000_000, 15_000_000, 300_000, 3_750_000),
+    // Prompts up to 100,000 tokens.
+    ("claude-haiku-5-5", 100_000, 500_000, 10_000, 125_000),
+    ("claude-haiku-4-5", 1_000_000, 5_000_000, 100_000, 1_250_000),
+    // OpenAI. Requests up to 272,000 input tokens where the page has two rates.
+    ("gpt-6.3-astra", 8_000_000, 40_000_000, 400_000, 10_000_000),
+    ("gpt-6.2-astra", 8_000_000, 40_000_000, 400_000, 10_000_000),
+    ("gpt-6.2-sol", 2_000_000, 10_000_000, 100_000, 2_500_000),
+    ("gpt-6.1-sol", 2_000_000, 10_000_000, 100_000, 2_500_000),
+    ("gpt-6.1-terra", 1_000_000, 5_000_000, 50_000, 1_250_000),
+    ("gpt-6-astra", 10_000_000, 50_000_000, 1_000_000, 12_500_000),
+    ("gpt-6-sol", 2_000_000, 10_000_000, 200_000, 2_500_000),
+    ("gpt-6-luna", 100_000, 500_000, 10_000, 125_000),
+    ("gpt-5.6-sol", 5_000_000, 30_000_000, 500_000, 6_250_000),
+    ("gpt-5.6-terra", 2_000_000, 12_000_000, 200_000, 2_500_000),
+    ("gpt-5.6-luna", 200_000, 1_200_000, 20_000, 250_000),
+    ("gpt-5.5", 5_000_000, 30_000_000, 500_000, 5_000_000),
+    ("gpt-5.4", 2_500_000, 15_000_000, 250_000, 2_500_000),
+    ("gpt-5.4-mini", 750_000, 4_500_000, 75_000, 750_000),
+    ("gpt-5.4-nano", 200_000, 1_250_000, 20_000, 200_000),
+    ("gpt-5.3-codex", 1_750_000, 14_000_000, 175_000, 1_750_000),
+    ("gpt-5.2", 1_750_000, 14_000_000, 175_000, 1_750_000),
+    ("gpt-5.1", 1_250_000, 10_000_000, 125_000, 1_250_000),
+    ("gpt-4.1", 2_000_000, 8_000_000, 500_000, 2_000_000),
+    ("gpt-4.1-mini", 400_000, 1_600_000, 100_000, 400_000),
+    ("gpt-4o", 2_500_000, 10_000_000, 1_250_000, 2_500_000),
+    ("gpt-4o-mini", 150_000, 600_000, 75_000, 150_000),
+    // Google. Gemini 4 cache writes cost 1.25x input from 2027-01-12.
+    ("gemini-4-carbon", 4_000_000, 20_000_000, 200_000, 4_000_000),
+    ("gemini-4-neon", 3_000_000, 15_000_000, 150_000, 3_000_000),
+    ("gemini-4-hydrogen", 1_500_000, 7_500_000, 75_000, 1_500_000),
+    ("gemini-helium", 1_500_000, 7_500_000, 75_000, 1_500_000),
+    // The price from 2027-01-01; half of it until then.
+    ("gemini-3.8-flash", 1_500_000, 7_500_000, 150_000, 1_500_000),
+    ("gemini-3.6-flash", 1_500_000, 7_500_000, 150_000, 1_500_000),
+    ("gemini-3.5-flash-lite", 300_000, 2_500_000, 30_000, 300_000),
+    ("gemini-3.1-flash-lite", 250_000, 1_500_000, 25_000, 250_000),
+    // Prompts up to 200,000 tokens.
+    ("gemini-3.1-pro-preview", 2_000_000, 12_000_000, 200_000, 2_000_000),
+];
+
+/// `model` without the parts of an id that never change its price: Claude
+/// Code's `[1m]` context marker, the effort Antigravity puts at the end of a
+/// Gemini id, and a snapshot date.
+fn listed_id(model: &str) -> &str {
+    let model = model.strip_suffix("[1m]").unwrap_or(model);
+    if model.starts_with("gemini-")
+        && let Some((base, "low" | "medium" | "high")) = model.rsplit_once('-')
+    {
+        return base;
+    }
+    for date in ["-dddddddd", "-dddd-dd-dd"] {
+        if let Some(at) = model.len().checked_sub(date.len())
+            && model.as_bytes()[at..]
+                .iter()
+                .zip(date.bytes())
+                .all(|(byte, shape)| match shape {
+                    b'd' => byte.is_ascii_digit(),
+                    _ => *byte == shape,
+                })
+        {
+            return &model[..at];
+        }
+    }
+    model
+}
+
 /// A versioned price table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PriceTable {
     version: String,
     entries: BTreeMap<String, ModelPrice>,
-    /// Prefixes are matched longest-first, so `claude-opus` beats `claude`.
-    prefixes: Vec<(String, ModelPrice)>,
     /// Prices the person set, by exact model id. They beat every other entry
     /// and a harness-reported cost.
     custom: BTreeMap<String, ModelPrice>,
@@ -79,7 +185,6 @@ impl PriceTable {
         Self {
             version: version.into(),
             entries: BTreeMap::new(),
-            prefixes: Vec::new(),
             custom: BTreeMap::new(),
         }
     }
@@ -110,77 +215,33 @@ impl PriceTable {
         self.custom.get(model.trim())
     }
 
-    /// What the table charges for `model` without the person's prices.
+    /// What the table charges for `model` without the person's prices: its
+    /// exact id, else the listed model it is a snapshot or variant of.
     pub fn builtin_price(&self, model: &str) -> Option<&ModelPrice> {
-        if let Some(price) = self.entries.get(model) {
-            return Some(price);
-        }
-        self.prefixes
-            .iter()
-            .find(|(prefix, _)| model.starts_with(prefix.as_str()))
-            .map(|(_, price)| price)
+        self.entries
+            .get(model)
+            .or_else(|| self.entries.get(listed_id(model)))
     }
 
-    /// The table rein ships, with a small set of list prices.
+    /// The table rein ships: `LIST_PRICES`.
     ///
+    /// A model the makers' pages do not price is unknown, not priced like its
+    /// relatives: list prices within one family differ by up to ten times.
     /// These are estimates for the user's own dashboard; the harness-reported
     /// cost is the system of record when it exists.
     pub fn builtin() -> Self {
-        let mut table = Self::empty("rein-list-2026-11");
-        table.insert_prefix(
-            "claude-opus",
-            ModelPrice {
-                input_per_million: 15_000_000,
-                output_per_million: 75_000_000,
-                cached_read_per_million: 1_500_000,
-                cached_creation_per_million: 18_750_000,
-            },
-        );
-        table.insert_prefix(
-            "claude-sonnet",
-            ModelPrice {
-                input_per_million: 3_000_000,
-                output_per_million: 15_000_000,
-                cached_read_per_million: 300_000,
-                cached_creation_per_million: 3_750_000,
-            },
-        );
-        table.insert_prefix(
-            "claude-haiku",
-            ModelPrice {
-                input_per_million: 800_000,
-                output_per_million: 4_000_000,
-                cached_read_per_million: 80_000,
-                cached_creation_per_million: 1_000_000,
-            },
-        );
-        table.insert_prefix(
-            "gpt-5",
-            ModelPrice {
-                input_per_million: 1_250_000,
-                output_per_million: 10_000_000,
-                cached_read_per_million: 125_000,
-                cached_creation_per_million: 1_250_000,
-            },
-        );
-        table.insert_prefix(
-            "gpt-4",
-            ModelPrice {
-                input_per_million: 2_500_000,
-                output_per_million: 10_000_000,
-                cached_read_per_million: 1_250_000,
-                cached_creation_per_million: 2_500_000,
-            },
-        );
-        table.insert_prefix(
-            "gemini",
-            ModelPrice {
-                input_per_million: 1_250_000,
-                output_per_million: 5_000_000,
-                cached_read_per_million: 312_500,
-                cached_creation_per_million: 1_250_000,
-            },
-        );
+        let mut table = Self::empty(LIST_VERSION);
+        for &(model, input, output, cached_read, cached_creation) in LIST_PRICES {
+            table.insert(
+                model,
+                ModelPrice {
+                    input_per_million: input,
+                    output_per_million: output,
+                    cached_read_per_million: cached_read,
+                    cached_creation_per_million: cached_creation,
+                },
+            );
+        }
         table
     }
 
@@ -189,8 +250,7 @@ impl PriceTable {
         &self.version
     }
 
-    /// The person's price, then an exact model entry, then the longest
-    /// matching prefix.
+    /// The person's price, then the table's (see [`Self::builtin_price`]).
     pub fn price_for(&self, model: &str) -> Option<&ModelPrice> {
         self.custom_price(model)
             .or_else(|| self.builtin_price(model))
@@ -199,14 +259,6 @@ impl PriceTable {
     /// Adds an exact model entry.
     pub fn insert(&mut self, model: impl Into<String>, price: ModelPrice) {
         self.entries.insert(model.into(), price);
-    }
-
-    /// Adds a prefix fallback.
-    pub fn insert_prefix(&mut self, prefix: impl Into<String>, price: ModelPrice) {
-        let prefix = prefix.into();
-        self.prefixes.push((prefix.clone(), price));
-        self.prefixes
-            .sort_by_key(|left| std::cmp::Reverse(left.0.len()));
     }
 
     /// Estimates a turn's cost from its normalized counters.
@@ -272,17 +324,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_and_prefix_lookup_are_deterministic() {
+    fn listed_models_are_priced_once_each() {
         let table = PriceTable::builtin();
-        assert!(table.price_for("claude-opus-5-5").is_some());
-        assert!(table.price_for("claude-sonnet-5-5").is_some());
-        assert!(table.price_for("unknown-model").is_none());
+        for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-5",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+            "gemini-4-hydrogen",
+        ] {
+            assert!(table.price_for(model).is_some(), "{model}");
+        }
+        assert_eq!(table.entries.len(), LIST_PRICES.len(), "a model twice");
+    }
+
+    #[test]
+    fn a_codex_turn_on_gpt_6_has_a_cost() {
+        let table = PriceTable::builtin();
+        let estimate = table.estimate("gpt-6.3-astra", 1_000_000, 100_000, 400_000, 0);
+        // 600k plain * $8/M + 100k out * $40/M + 400k read * $0.40/M
+        // = 4.8 + 4 + 0.16 = 8.96 USD.
+        assert_eq!(estimate.cost_micros, 8_960_000);
+        assert_eq!(estimate.source, CostSource::PriceTable);
+    }
+
+    #[test]
+    fn a_snapshot_or_variant_costs_what_its_model_does() {
+        let table = PriceTable::builtin();
+        for (variant, model) in [
+            ("claude-opus-5-5[1m]", "claude-opus-5-5"),
+            ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
+            ("claude-sonnet-4-5-20250929[1m]", "claude-sonnet-4-5"),
+            ("gpt-5.1-2025-11-13", "gpt-5.1"),
+            ("gemini-4-hydrogen-high", "gemini-4-hydrogen"),
+        ] {
+            let price = table.price_for(variant);
+            assert!(price.is_some(), "{variant}");
+            assert_eq!(price, table.price_for(model), "{variant}");
+        }
+    }
+
+    #[test]
+    fn a_model_the_makers_do_not_price_is_never_priced_like_a_relative() {
+        let table = PriceTable::builtin();
+        for model in [
+            "claude-opus",
+            "claude-opus-5-9",
+            "gpt-6",
+            "gpt-6.3-sol",
+            "gpt-5.5-pro",
+            "gpt-5.1-codex",
+            "gemini-4-argon-medium",
+            "é",
+            "",
+        ] {
+            assert!(table.price_for(model).is_none(), "{model}");
+        }
     }
 
     #[test]
     fn estimates_price_cached_and_plain_input_separately() {
         let table = PriceTable::builtin();
-        let estimate = table.estimate("claude-sonnet", 1_000_000, 100_000, 400_000, 100_000);
+        let estimate = table.estimate("claude-sonnet-4-6", 1_000_000, 100_000, 400_000, 100_000);
         // 500k plain * $3/M + 100k out * $15/M + 400k read * $0.30/M
         // + 100k creation * $3.75/M = 1.5 + 1.5 + 0.12 + 0.375 = 3.495 USD.
         assert_eq!(estimate.cost_micros, 3_495_000);
@@ -308,7 +413,7 @@ mod tests {
         let estimate = table.estimate("claude-sonnet-5-5", 1_000_000, 100_000, 400_000, 100_000);
         assert_eq!(estimate.cost_micros, 2_200_000);
         assert_eq!(estimate.price_table.as_deref(), Some(CUSTOM_PRICE_TABLE));
-        // Another model of the same family keeps the built-in prefix price.
+        // Another model of the same family keeps its built-in price.
         let other = table.estimate("claude-sonnet-4", 1_000_000, 100_000, 400_000, 100_000);
         assert_eq!(other.cost_micros, 3_495_000);
         assert_eq!(other.price_table.as_deref(), Some(table.version()));

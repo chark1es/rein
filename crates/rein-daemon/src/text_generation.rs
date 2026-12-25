@@ -26,7 +26,7 @@
 //! landed. A corrupt or missing file never stops the daemon from starting.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use std::process::Command;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+pub(crate) use crate::atomic_file::write_atomic;
 use crate::config::create_private_dir;
 
 mod dictation;
@@ -1994,46 +1995,6 @@ async fn save_json<T: Serialize + Send + 'static>(
         .await
         .map_err(|error| TextGenerationError::Local(format!("save the settings task: {error}")))?
         .map_err(|error| TextGenerationError::Local(format!("save {}: {error}", path.display())))
-}
-
-/// Writes `bytes` to a fresh temp file beside `path`, syncs it, then renames.
-///
-/// The temp name is unique per write, so two writers that somehow overlap can
-/// never truncate each other's file, and a reader sees either the old file or
-/// the new one, never half of either. A failed write removes its temp file.
-/// Other small daemon settings files save through this too.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "settings.json".to_owned());
-    let temporary = directory.join(format!(".{name}.{}.tmp", uuid::Uuid::now_v7().simple()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)?;
-        // Make the rename itself durable, not just the bytes it points at.
-        #[cfg(unix)]
-        if let Ok(directory) = std::fs::File::open(directory) {
-            let _ = directory.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
 }
 
 #[async_trait]

@@ -158,7 +158,7 @@ clients subscribed to `Topic::Mcp` as the transient `McpServerStatus` and `McpTo
 
 | Harness | Files |
 | --- | --- |
-| Claude Code | `~/.claude.json`, `<workspace>/.mcp.json` |
+| Claude Code | `~/.claude.json` (your servers, and the ones added for `<workspace>`), `<workspace>/.mcp.json` |
 | Codex | `~/.codex/config.toml`, `[mcp_servers]` |
 | OpenCode | `~/.config/opencode/opencode.json`, `<workspace>/opencode.json` |
 | Antigravity | `~/.gemini/config/mcp_config.json` |
@@ -172,15 +172,38 @@ explicit `ResolveConflict` with one of `KeepMine`, `UseTheirs`, `Rename { name }
 `Rename` is refused when the new name is already taken, checked under the hub's edit lock.
 Imported secret values are moved into the secret store; the registry keeps references.
 
+`CLAUDE_CONFIG_DIR` and `CODEX_HOME` in the daemon's environment move the first two, as they do for
+the harnesses themselves.
+
+What an entry says beyond its command or URL is kept (ADR-254):
+
+- **Off stays off.** `enabled: false` or `disabled: true` imports the server with its switch for this
+  computer off. When both are written, `enabled` counts.
+- **Variables are read once, at import, from the daemon's environment.** That covers Codex's
+  `bearer_token_env_var`, `env_http_headers` and `env_vars`, `${NAME}` and `${NAME:-default}` in
+  Claude Code's environment and headers, and `{env:NAME}` in OpenCode's. A daemon started as a
+  service may not have what your shell has. A variable that is not set is left out, never stored as
+  the text of its reference, and the server says which one is missing until it connects or you edit
+  it. For `bearer_token_env_var` and `env_http_headers` it names the setting, in case a token was
+  written there instead of a variable's name; after a daemon restart only the server's own error is left. References in a command, an
+  argument or a URL are kept as written, because those are not secret and are shown to clients.
+- **WebSocket servers are not offered.** rein has no transport for them. The preview names them
+  (`skipped`), and so does the daemon log.
+- **The preview says so first.** An entry's optional `notes` hold whether it arrives off (`off`), the
+  variables it takes values from (`reads`) and the ones that are not set (`missing`). The dialog shows
+  them under the server. An older daemon sends none.
+
 The client detects servers without being asked: the import dialog sends `Import` for every
 harness as soon as it opens. Harnesses with the same name and config share one row; a config that
-differs, or that holds secrets (a preview has their names, not their values), gets its own row,
+differs, that is off in only one of them, or that holds secrets or reads variables (a preview has
+their names, not their values), gets its own row,
 and only one row per name can be checked, since rein keeps one server per name. Each row imports
 from the first harness listed. Within one harness only its first entry for a name is offered,
 because that is the one the daemon imports. After a partial failure the dialog reads again, so it
 lists only what is left with the user's choices kept, and the server list is reloaded. An empty
 MCP page shows how many servers were found, and the Add server dialog always links to the
-import. A project folder is optional and only adds that folder's `.mcp.json` and `opencode.json`.
+import. A project folder is optional and only adds that folder's `.mcp.json` and `opencode.json`, and
+the servers Claude Code keeps for it in `~/.claude.json`.
 
 ## Secrets
 
@@ -514,7 +537,8 @@ The thread-scoped PR tools and `thread_status` are the `AgentToolsProvider` in
 harness's rein-tools switch is on and memory is not off for the thread or its project
 ([memory.md](memory.md), ADR-088, ADR-240). `memory_list`, `memory_context` and
 `memory_feedback` are no longer offered to harnesses. The browser tools (`rein__browser_open`,
-`_navigate`, `_snapshot`, `_screenshot`, `_click`, `_type`, `_close`) are the
+`_navigate`, `_snapshot`, `_screenshot`, `_click`, `_type`, `_press`, `_scroll`, `_wait_for`,
+`_close`) are the
 `BrowserToolsProvider` in `crates/rein-daemon/src/browser_agent.rs`, listed only while Settings →
 Labs → Agent browser access is on and the harness's rein-tools switch is on; each call goes to a
 desktop app that hosts the browser ([browser.md](browser.md), ADR-148). Outside agents use the same `/mcp` route with
@@ -542,7 +566,7 @@ thread only.
 
 | Tool | What it does |
 | --- | --- |
-| `watch_pull_request` / `unwatch_pull_request` | A watched PR is polled every two minutes; a change to its checks, reviews, comments or state starts a turn. The watch ends on merge or close. |
+| `watch_pull_request` / `unwatch_pull_request` | A watched PR is polled every two minutes; a change to its checks, reviews, comments or state starts a turn, once no other turn runs in the thread. The answer says how the checks stand now, and with `watching: false` that the PR has already ended. The watch ends on merge or close ([forges.md](forges.md#thread-links-and-watching)). |
 | `background_wait` | Marks background tasks the agent waits for: Claude Code's background commands and Monitors by the task id it reports (background agents count without a mark), or a name of the agent's own with a `label` for work rein cannot see (on Claude Code an unknown id without a label is refused, so a mistyped task id cannot hold the thread). A mark ends when the harness reports the task gone, after `timeout_minutes` (default 60, at most 1440), or with `waiting: false`. |
 | `schedule_wakeup` | Sends `prompt` into this thread after `delay_minutes` or at `at`, rounded up to the minute and at most a week ahead. It is a once task in Settings → Scheduled tasks. |
 | `schedule_task` | A scheduled task on any clock schedule (not a webhook) that sends into this thread with its harness, model and permissions. A recurring task does not hold the thread. |

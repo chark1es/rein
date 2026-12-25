@@ -16,15 +16,36 @@ every device on the account), when you removed it on this device, or when this d
 paired with it yet (Settings → Hosts shows how to pair). The desktop never reaches its own daemon
 a second time through the relay.
 
+## Whose daemon it is
+
+rein's daemon listens on this computer's port 47800. Another account on the same computer (fast
+user switching, a shared workstation) or a `reind` you started inside WSL can hold that port
+first. The app uses a daemon, and gives it this computer's access token, only after checking that
+it is yours: the daemon holds a lock on your rein data folder and names its port there. It checks
+again before every connection. When someone else has the port, your daemon starts on another one
+(47900 to 47999) and everything works as usual; `shell.log` says so. A daemon of your own on
+another port, such as a service installed with `--bind`, is found the same way (ADR-261).
+
 ## When this computer's daemon stops
 
 The desktop app runs this computer's daemon itself and watches it (ADR-220). If it crashes, runs
 out of memory or is stopped from Activity Monitor or Task Manager, the app starts it again on its
 own: at once the first time, then waiting longer (up to 10 seconds) while it keeps failing, and
 never more than six times in five minutes. Quitting rein, or installing an update, stops it for
-good. If the daemon's data was saved by a newer version of rein (you reinstalled an older one),
+good. While agents are working on this computer, quitting asks first: **Keep running** puts the
+window where closing it does, and pressing the quit shortcut again quits. A daemon that runs as a
+service goes on without the app, so nothing is asked. If the daemon's data was saved by a newer version of rein (you reinstalled an older one),
 starting it again cannot help: the app stops trying and says so until you install that version or
 a newer one.
+
+**A damaged history.** Threads are kept in one file, `events.db`, in the daemon's data folder
+(`~/.local/share/rein` on Linux, `~/Library/Application Support/rein` on macOS, `%APPDATA%\rein` on
+Windows, or `REIN_DATA_DIR`). If a disk fault damages it so that it cannot be read, rein stops
+trying to start, says which file it is, and leaves it exactly as it is: it never repairs, moves or
+replaces it. Restore the file from a backup, or move `events.db` and any `events.db-wal` and
+`events.db-shm` beside it to another folder to start with no threads. `reind` exits with code 65
+then (78 for data from a newer rein); the systemd service `reind service install` writes does not
+restart after either.
 
 Agents the daemon runs get your login shell's `PATH`, language, certificate bundle
 (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …) and `SSH_AUTH_SOCK`, read once from `$SHELL` when the
@@ -33,8 +54,14 @@ entries come first (unless your `PATH` already has them all, as in a terminal wi
 and nothing already set is replaced. On macOS every app gets a default SSH agent socket from the
 system; an agent your shell sets up (1Password, Secretive) takes its place. Whatever your profile
 prints (a banner, a terminal title) and options such as `set -e` don't get in the way. The first
-start waits up to about five seconds for a slow shell. A launchd service (`reind service install`)
-does the same at start. Set `REIN_NO_SHELL_ENV=1` to turn it off.
+start waits up to about five seconds for a slow shell. A slower one, usual right after a boot, gets
+another 20 seconds in the background; meanwhile the daemon starts with what the shell said last
+time, which the app keeps in `login-env` in its data folder, readable by you only. If the late
+answer has another `PATH` and nothing is running, the daemon starts again once with it. A launchd
+service (`reind service install`) reads the shell at start too, and waits for the second try. Set
+`REIN_NO_SHELL_ENV=1` to turn it off.
+
+The window opens at once and says that rein is starting until the daemon answers.
 
 If the window's page crashes, it reloads after a second; if it keeps crashing, it waits up to a
 minute between reloads and shows a short note meanwhile.
@@ -125,6 +152,31 @@ of the day (a laptop that sleeps) says so, and while another of your computers i
 **asleep** instead of offline. Nothing warns about it, and the app never waits for it: if it is
 the computer you used last and another one answers first, the app opens on the one that answers.
 It takes two days of running for a computer to know which kind it is.
+
+**Space of the thread history.** rein removes what newer rows replaced from the history as it goes,
+and a history file made by this version gives that space back to the disk a little at a time. An
+older file only reuses it. When at least 512 MB and a quarter of the file are unused, Settings →
+Threads shows **Storage** with **Reclaim space** for that computer. It rebuilds the file without the
+unused part and deletes nothing. New messages wait until it is done, so rein refuses while an agent
+works, and it needs free disk space for about two copies of what the file holds.
+
+**Awake while agents work.** A computer does not go to sleep on its own while an agent works on it:
+a turn runs, or an agent it started in the background does. It may sleep again a minute after the
+last one stops, and while agents only wait for your answer, for a usage limit to reset or for a
+scheduled time. The screen still turns off and locks. Closing a laptop's lid still puts it to
+sleep. The switch is Settings → Threads → Sleep, on by default and separate for each computer
+(ADR-262). On Linux rein asks systemd-logind, so choosing Suspend yourself while an agent works may
+ask you to confirm, and a rein started outside your desktop session (over SSH, on a server) is
+usually refused; the log says so once. Inside WSL rein cannot keep Windows awake: use Windows'
+power settings.
+
+**A damaged file.** If a power cut or an edit leaves one of rein's own lists unreadable (projects,
+forge or Linear accounts, ACP agents, paired devices, the Connect sign-in), rein starts without
+that list and keeps the damaged file beside it as `<name>.corrupt-<time>.json`. The log names it. A
+list that a newer rein wrote and an older one doesn't understand waits as `<name>.unread.json`, and the
+next rein that can read it takes it back, unless you saved a new list meanwhile. If the paired-device
+list can't be read at all (its permissions, a failing disk), rein leaves it alone and accepts no new
+device until you fix that and restart rein.
 
 **Its own clock.** Each computer says what its clock reads when the app connects, and the app
 compares that computer's times on it: a thread's age in the sidebar, and whether a message you

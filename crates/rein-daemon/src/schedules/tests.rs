@@ -134,6 +134,8 @@ fn draft(
         harness: HarnessKind::ClaudeCode,
         agent_id: None,
         model: "fake-model".into(),
+        reasoning_effort: None,
+        fast: None,
         runtime_mode: RuntimeMode::ApprovalRequired,
         prompt: "Review the diff and report.".into(),
         schedule,
@@ -296,6 +298,272 @@ async fn a_fresh_session_task_keeps_the_thread_but_starts_a_new_session() {
     tokio::time::timeout(Duration::from_secs(5), sessions.wait_for(2))
         .await
         .expect("a fresh session should start");
+}
+
+/// t3code #49490: a fresh session ends the live one, so a run waits while the
+/// thread is still waiting on work that session runs.
+#[tokio::test]
+async fn a_fresh_session_run_never_ends_the_last_runs_background_work() {
+    let (harness, sessions) = FakeHarness::new().with_session_count();
+    let (harness, injector) = harness.with_event_injector();
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(harness, clock).await;
+    let task = fixture
+        .service
+        .create(draft(
+            &fixture.workspace_path,
+            every_minute(),
+            ScheduleDestination::FreshSession,
+        ))
+        .await
+        .expect("create");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
+    let thread_id = runs[0].thread_id.clone().expect("thread");
+    assert!(wait_idle(&fixture.manager, &thread_id).await);
+
+    let report = |tasks: Vec<rein_harness::NativeBackgroundTask>| {
+        injector.emit(rein_harness::HarnessEvent::BackgroundWork {
+            tasks,
+            wakeup_at: None,
+            crons: Vec::new(),
+        });
+    };
+    let until_waited_work = async |wanted: bool| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.manager.runs_waited_work(&thread_id).await != wanted {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the background work never changed");
+    };
+    report(vec![rein_harness::NativeBackgroundTask {
+        task_id: "agent_1".into(),
+        kind: rein_protocol::WaitTaskKind::Agent,
+        label: Some("review the diff".into()),
+    }]);
+    until_waited_work(true).await;
+    assert!(
+        !fixture.manager.thread_is_busy(&thread_id).await,
+        "its turn ended; only the background work goes on"
+    );
+
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 2).await;
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Skipped);
+    assert_eq!(runs[0].thread_id.as_ref(), Some(&thread_id));
+    let refused = fixture
+        .manager
+        .send_message_fresh(&thread_id, "again".into(), None)
+        .await
+        .expect_err("refused at the thread too");
+    assert!(refused.to_string().contains("background work"), "{refused}");
+    assert_eq!(sessions.get(), 1, "the session and its work go on");
+
+    report(Vec::new());
+    until_waited_work(false).await;
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 3).await;
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+    tokio::time::timeout(Duration::from_secs(5), sessions.wait_for(2))
+        .await
+        .expect("a fresh session should start");
+}
+
+fn move_to_studio() -> rein_protocol::ComputerMove {
+    rein_protocol::ComputerMove {
+        id: "move_1".into(),
+        computer: HostId::new("studio"),
+        name: "Studio".into(),
+        project_id: "project".into(),
+        phase: rein_protocol::MovePhase::Pending,
+    }
+}
+
+/// t3code #50959: a task whose thread moved to another computer says so once
+/// and is paused, instead of failing at every slot. A move that fails leaves
+/// the task as it was.
+#[tokio::test]
+async fn a_task_whose_thread_departed_is_paused_with_one_failure() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let task = fixture
+        .service
+        .create(draft(
+            &fixture.workspace_path,
+            every_minute(),
+            ScheduleDestination::ContinueThread,
+        ))
+        .await
+        .expect("create");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
+    let thread_id = runs[0].thread_id.clone().expect("thread");
+    assert!(wait_idle(&fixture.manager, &thread_id).await);
+    fixture
+        .manager
+        .set_thread_moves_enabled(true)
+        .await
+        .expect("moves on");
+
+    // On its way: the slot fails, but the thread may still come back.
+    fixture
+        .manager
+        .begin_move(&thread_id, move_to_studio())
+        .await
+        .expect("begin");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 2).await;
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Failed);
+    let live = fixture.service.task(&task.task_id).await.expect("task");
+    assert!(live.enabled && live.next_run_at.is_some(), "{live:?}");
+
+    fixture
+        .manager
+        .set_departure(&thread_id, "move_1", Some(Ok(ThreadId::new("th_there"))))
+        .await
+        .expect("departed");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 3).await;
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Failed);
+    assert_eq!(runs[0].thread_id.as_ref(), Some(&thread_id));
+    assert_eq!(runs[0].detail.as_deref(), Some(THREAD_DEPARTED));
+    let live = fixture.service.task(&task.task_id).await.expect("task");
+    assert!(!live.enabled && live.next_run_at.is_none(), "{live:?}");
+    assert!(
+        !fixture.service.kept_threads().await.contains(&thread_id),
+        "its checkout is no longer held here"
+    );
+
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    assert_eq!(
+        fixture
+            .service
+            .runs(&task.task_id)
+            .await
+            .expect("runs")
+            .len(),
+        3,
+        "no second attempt"
+    );
+
+    // Pointed at new threads, it runs here again.
+    let mut edit = live.draft();
+    edit.destination = ScheduleDestination::NewThread;
+    edit.enabled = true;
+    fixture
+        .service
+        .update(&task.task_id, edit)
+        .await
+        .expect("update");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 4).await;
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+}
+
+/// t3code #30253: a task runs at the effort it names, and one that names none
+/// leaves its thread's own alone.
+#[tokio::test]
+async fn a_task_runs_at_the_effort_it_names() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let mut named = draft(
+        &fixture.workspace_path,
+        every_minute(),
+        ScheduleDestination::ContinueThread,
+    );
+    named.reasoning_effort = Some(" high ".into());
+    named.fast = Some(false);
+    let task = fixture.service.create(named).await.expect("create");
+    let stored = fixture
+        .journal
+        .schedule(&task.task_id)
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(stored.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(stored.fast, Some(false));
+
+    let run = async || {
+        let run = fixture.service.run_now(&task.task_id).await.expect("run");
+        let thread_id = run.thread_id.expect("thread");
+        assert!(wait_idle(&fixture.manager, &thread_id).await);
+        thread_id
+    };
+    let effort_of = async |thread_id: &ThreadId| {
+        fixture
+            .manager
+            .thread_meta(thread_id)
+            .await
+            .expect("meta")
+            .reasoning_effort
+    };
+    let thread_id = run().await;
+    assert_eq!(effort_of(&thread_id).await.as_deref(), Some("high"));
+
+    // The person lowers it on the thread; the task still runs at its own.
+    fixture
+        .manager
+        .set_thread_reasoning_effort(&thread_id, Some("low".into()))
+        .await
+        .expect("low");
+    run().await;
+    assert_eq!(effort_of(&thread_id).await.as_deref(), Some("high"));
+
+    // A client from before the fields edits the name only.
+    let mut edit = task.draft();
+    edit.name = "Renamed".into();
+    edit.reasoning_effort = None;
+    edit.fast = None;
+    let kept = fixture
+        .service
+        .update(&task.task_id, edit.clone())
+        .await
+        .expect("update");
+    assert_eq!(kept.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(kept.fast, Some(false));
+
+    // Cleared by name: the thread's own level stands from now on.
+    edit.reasoning_effort = Some(String::new());
+    let cleared = fixture
+        .service
+        .update(&task.task_id, edit.clone())
+        .await
+        .expect("update");
+    assert_eq!(cleared.reasoning_effort, None);
+    fixture
+        .manager
+        .set_thread_reasoning_effort(&thread_id, Some("low".into()))
+        .await
+        .expect("low");
+    run().await;
+    assert_eq!(effort_of(&thread_id).await.as_deref(), Some("low"));
+
+    // A level belongs to its model: another one does not inherit it.
+    edit.reasoning_effort = Some("high".into());
+    fixture
+        .service
+        .update(&task.task_id, edit.clone())
+        .await
+        .expect("update");
+    edit.reasoning_effort = None;
+    edit.model = "another-model".into();
+    let moved = fixture
+        .service
+        .update(&task.task_id, edit)
+        .await
+        .expect("update");
+    assert_eq!(moved.reasoning_effort, None);
+    assert_eq!(moved.fast, None);
 }
 
 #[tokio::test]
@@ -2644,6 +2912,7 @@ fn idle_thread_meta(
         parked: None,
         pending_rewind: None,
         worktree_identity: None,
+        checkout: None,
         provider_turns: Default::default(),
         queued: Vec::new(),
         claimed: Vec::new(),

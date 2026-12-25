@@ -348,3 +348,109 @@ async fn thread_move_unconfirmed_harness_never_claims_the_thread() {
         .unwrap();
     source.shutdown().await;
 }
+
+/// A pull or a new branch moves files or `HEAD` under whoever works in the
+/// checkout. A thread's own turn does not stop its own new branch.
+#[tokio::test]
+async fn the_git_button_leaves_a_checkout_alone_while_a_turn_runs_in_it() {
+    let workspace = tempfile::tempdir().unwrap();
+    crate::worktrees::git::run(workspace.path(), ["init", "-b", "main"]).unwrap();
+    let host = HostId::new("laptop");
+    let harness = FakeHarness::with_session_scripts(vec![running_script()]);
+    let manager = Arc::new(open_test_manager(harness, host.clone()).await);
+    let naming = || crate::git_actions::RepoNaming {
+        hosts: rein_forge::ForgeHosts::empty(),
+        fork_prs: false,
+        branch_prefix: "rein/".into(),
+    };
+    let mut events = manager.subscribe();
+    let first = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "start"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_running_turn(&mut events).await;
+    assert!(manager.running_workspaces(Some(&first)).await.is_empty());
+
+    let error = crate::git_actions::pull(&manager, &first, None, naming())
+        .await
+        .expect_err("a turn is running in the checkout");
+    assert!(error.to_string().contains("an agent is working"), "{error}");
+    let status = crate::git_actions::create_branch(&manager, &first, "mine".into(), None, naming())
+        .await
+        .expect("the thread's own branch");
+    assert_eq!(status.branch.as_deref(), Some("mine"));
+
+    // Another thread works in a subfolder of the same checkout.
+    let sub = workspace.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let second = manager
+        .create_thread(new_thread(host, &sub, "start"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_running_turn(&mut events).await;
+    for thread in [&first, &second] {
+        let error =
+            crate::git_actions::create_branch(&manager, thread, "other".into(), None, naming())
+                .await
+                .expect_err("the other thread's turn is running");
+        assert!(error.to_string().contains("an agent is working"), "{error}");
+    }
+    manager.shutdown().await;
+}
+
+/// One watched thread, whose watch only the daemon's own calls end.
+struct WatchedThread(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl LinkFactsSource for WatchedThread {
+    async fn link_facts(&self, _thread_id: &ThreadId) -> rein_core::LinkFacts {
+        rein_core::LinkFacts::default()
+    }
+
+    fn is_watched(&self, _thread_id: &ThreadId) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    async fn stop_watching(&self, _thread_id: &ThreadId) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// t3code #50959: a thread that left takes no more messages, so its pull
+/// request watch ends with it. A move that fails keeps the watch.
+#[tokio::test]
+async fn a_departed_thread_is_no_longer_watched() {
+    let workspace = tempfile::tempdir().unwrap();
+    let host = HostId::new("laptop");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let watched = Arc::new(WatchedThread(true.into()));
+    manager.set_link_facts_source(Arc::clone(&watched) as Arc<dyn LinkFactsSource>);
+    let mut events = manager.subscribe();
+    let id = manager
+        .create_thread(new_thread(host, workspace.path(), "start"))
+        .await
+        .unwrap()
+        .thread_id;
+    next_turn_status(&mut events).await;
+    manager.set_thread_moves_enabled(true).await.unwrap();
+
+    manager.begin_move(&id, attempt("a")).await.unwrap();
+    manager
+        .set_departure(&id, "a", Some(Err(MoveFailure::Dirty)))
+        .await
+        .unwrap();
+    assert!(!manager.departed(&id).await);
+    assert!(watched.is_watched(&id));
+
+    manager.begin_move(&id, attempt("b")).await.unwrap();
+    assert!(!manager.departed(&id).await, "it can still come back");
+    manager
+        .set_departure(&id, "b", Some(Ok(ThreadId::new("there"))))
+        .await
+        .unwrap();
+    assert!(manager.departed(&id).await);
+    assert!(!watched.is_watched(&id));
+    manager.shutdown().await;
+}

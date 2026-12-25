@@ -22,6 +22,7 @@ import { moveBlockReason } from "@/features/threads/computerMove";
 import { RestartContinueBar } from "@/features/threads/RestartContinueBar";
 import { AutoResumeCards } from "@/features/usage/AutoResumeCard";
 import { UsageFooter } from "@/features/usage/UsageFooter";
+import { MissingWorktreeBar } from "@/features/worktrees/MissingWorktreeBar";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { canStopTurn, glyphForAgentState } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
@@ -309,7 +310,12 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       {summary.computer_move ? (
         <ComputerMoveBanner id={threadId} move={summary.computer_move} />
       ) : null}
-      {!moveReason ? <Composer summary={summary} /> : null}
+      {!moveReason ? (
+        <>
+          <MissingWorktreeBar summary={summary} readStatus={isPhone} />
+          <Composer summary={summary} />
+        </>
+      ) : null}
     </>
   );
 

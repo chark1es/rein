@@ -230,17 +230,21 @@ impl Inner {
             .clone()
             .expect("checked above");
 
-        // A worktree is removed when its child finishes; the branch is kept
-        // unless the child was stopped. The follow-up runs in the same place.
+        // A clean worktree is removed when its child finishes, one with
+        // uncommitted work stays (ADR-250); the branch is kept unless the
+        // child was stopped before it ever answered. The follow-up runs in the
+        // same place.
         let reattached = match (&previous.repo, &previous.worktree) {
             (Some(repo), Some(dest)) => {
                 let branch = previous.view.branch.clone().ok_or_else(|| {
                     SubagentError::Conflict("the subagent's worktree has no branch".into())
                 })?;
-                if matches!(
-                    previous.view.state,
-                    SubagentState::Cancelled | SubagentState::BudgetExceeded
-                ) {
+                if !previous.answered
+                    && matches!(
+                        previous.view.state,
+                        SubagentState::Cancelled | SubagentState::BudgetExceeded
+                    )
+                {
                     return Err(SubagentError::Conflict(format!(
                         "the subagent was stopped, and its worktree and branch {branch} were \
                          removed with it; spawn a new subagent instead"
@@ -328,6 +332,10 @@ impl Inner {
             record.turns_started = 0;
             record.turns_completed = 0;
             record.cancel_requested = false;
+            record.waiting = false;
+            // The earlier run's work is in the same checkout, or on its
+            // branch: this run's end never discards it.
+            record.answered = true;
             // A new run owes its own news; the last run's is moot.
             record.wake_owed = false;
             // Its end wakes the parent under the calling turn's authority.

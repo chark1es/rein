@@ -125,6 +125,9 @@ device; **Use the device setting** goes back.
 | **Hide all** | No tool calls. The live line still names the tool that is running. |
 | **Zen** | Your prompt and, once the turn ends, the agent's final reply, plus any reply it finished before you steered it. |
 
+Open a call to see its input and output. A command's output reads as it would in a terminal: in its
+own colours, with a progress bar at its last state. Copy and find use the same text without the codes.
+
 Approvals, questions, usage limits and errors always show. The old **Show tool calls** switch
 carries over: Off becomes **Hide all**, On becomes **Show all**.
 

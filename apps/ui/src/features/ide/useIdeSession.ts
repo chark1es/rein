@@ -45,6 +45,8 @@ export type WorkspaceOption = {
   threadTitle: string | null;
   turnId: TurnId | null;
   harness: HarnessKind | null;
+  /** Changes whenever the thread does something; an open diff is read again. */
+  activity?: string | null;
 };
 
 export type SaveState = "idle" | "saving" | "saved";
@@ -254,6 +256,16 @@ export function ideCacheForTests(): IdeWorkspaceCache {
   return IDE_CACHE;
 }
 const projectKey = (host: string, path: string) => `${host}\u0000${path}`;
+const fileKey = (project: string, path: string) => `${project}\u0000${path}`;
+
+/** How long after a change on disk the open diff is read again. */
+export const DIFF_REFRESH_MS = 300;
+
+/** How long a thread is quiet before its activity counts as settled. */
+const ACTIVITY_SETTLE_MS = 600;
+
+/** What a file on disk held when it was last read or written. */
+type DiskBase = { savedContent: string; etag: string | null };
 
 /**
  * Loads and mutates the IDE's daemon state.
@@ -262,7 +274,11 @@ const projectKey = (host: string, path: string) => `${host}\u0000${path}`;
  * real daemon run the same code. The hook owns buffers, watchers, optimistic
  * saves and the two diff scopes; components only render.
  */
-export function useIdeSession(workspace: WorkspaceOption | null) {
+export function useIdeSession(
+  workspace: WorkspaceOption | null,
+  /** The diff pane is on screen; only then does its diff follow the disk. */
+  diffShown = true,
+) {
   const [state, applyState] = useState<IdeState>(initialState);
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -271,7 +287,11 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
   /** Bumped by every new or stopped search: a start answered for an older
    * one is cancelled on arrival (ADR-209). */
   const searchGenerationRef = useRef(0);
-  const savingPathRef = useRef<string | null>(null);
+  /**
+   * The write under way for each file, by workspace and path. It resolves to
+   * what the disk holds afterwards, or to null when the write was refused.
+   */
+  const writesRef = useRef(new Map<string, Promise<DiskBase | null>>());
   const autoOpenedRef = useRef<string | null>(null);
   const loadedKeyRef = useRef<string | null>(null);
   /** The newest diff request; replies for an older counter are dropped. */
@@ -308,6 +328,23 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
     });
   }, []);
 
+  /**
+   * Applies a reply to the workspace it was asked for. The person may have
+   * moved to another one since, where the same path is another file; the
+   * remembered state takes the reply then.
+   */
+  const setStateFor = useCallback(
+    (key: string, next: (current: IdeState) => IdeState) => {
+      if (loadedKeyRef.current === key) {
+        setState(next);
+        return;
+      }
+      const kept = IDE_CACHE.get(key);
+      if (kept) IDE_CACHE.set(key, next(kept));
+    },
+    [setState],
+  );
+
   const patch = useCallback(
     (next: Partial<IdeState>) => {
       setState((current) => ({ ...current, ...next }));
@@ -325,6 +362,7 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
     async (path: string) => {
       const target = workspaceRef.current;
       if (!target) return;
+      const key = projectKey(target.host, target.path);
       try {
         const response = await getClient().request({
           type: "fs_list",
@@ -333,21 +371,21 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
           path,
         });
         if (response.type !== "fs_listing") return;
-        setState((current) => ({
+        setStateFor(key, (current) => ({
           ...current,
           listings: { ...current.listings, [path]: response.listing },
           treeLoading: false,
           treeError: null,
         }));
       } catch (error) {
-        setState((current) => ({
+        setStateFor(key, (current) => ({
           ...current,
           treeLoading: false,
           treeError: toProtoError(error),
         }));
       }
     },
-    [setState],
+    [setStateFor],
   );
 
   // -------------------------------------------------------------------
@@ -359,11 +397,19 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
    * event: when the file still holds what the tab last acknowledged (same etag
    * and text), the event was the editor's own save arriving late, so the buffer,
    * its undo history and its line ending stay as they are.
+   *
+   * Text typed while the read was out is never replaced: the tab says that the
+   * file changed on disk instead. Only a read asked for over unsaved edits
+   * (Reload, Revert file) overwrites them.
    */
   const readInto = useCallback(
     async (path: string, line: number | null = null, activate = true, fromWatcher = false) => {
       const target = workspaceRef.current;
       if (!target) return;
+      const key = projectKey(target.host, target.path);
+      const asked = stateRef.current.tabs.tabs.find((entry) => entry.path === path);
+      const overwrite = !fromWatcher && asked !== undefined && isDirty(asked);
+      const reveal = line === null ? {} : { revealLine: line, revealNonce: Date.now() };
       if (activate) {
         setState((current) => ({
           ...current,
@@ -379,32 +425,46 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
           bytes_base64: false,
         });
         if (response.type !== "fs_file") return;
+        // A save that began meanwhile answers for the file itself.
+        if (fromWatcher && writesRef.current.has(fileKey(key, path))) return;
         const read = response.file;
-        setState((current) => {
+        setStateFor(key, (current) => {
           const tab = current.tabs.tabs.find((entry) => entry.path === path);
-          if (fromWatcher && tab && isSaveConfirmation(tab, read)) {
+          const confirmed = tab !== undefined && isSaveConfirmation(tab, read);
+          if (fromWatcher && confirmed) {
             return { ...current, external: omit(current.external, path) };
+          }
+          if (tab && isDirty(tab) && !overwrite) {
+            return {
+              ...current,
+              external: confirmed
+                ? omit(current.external, path)
+                : { ...current.external, [path]: "modified" },
+              tabs: updateTab(current.tabs, path, reveal),
+            };
           }
           return {
             ...current,
             external: omit(current.external, path),
-            tabs: updateTab(current.tabs, path, {
-              ...fromDisk(read),
-              ...(line === null ? {} : { revealLine: line, revealNonce: Date.now() }),
-            }),
+            tabs: updateTab(current.tabs, path, { ...fromDisk(read), ...reveal }),
           };
         });
-      } catch (error) {
-        setState((current) => ({
-          ...current,
-          tabs: updateTab(current.tabs, path, {
-            loading: false,
-            error: toProtoError(error),
-          }),
-        }));
+      } catch (cause) {
+        const error = toProtoError(cause);
+        setStateFor(key, (current) => {
+          const tab = current.tabs.tabs.find((entry) => entry.path === path);
+          if (tab && isDirty(tab) && !overwrite) {
+            const change = error.code === "not_found" ? "deleted" : "modified";
+            return { ...current, external: { ...current.external, [path]: change } };
+          }
+          return {
+            ...current,
+            tabs: updateTab(current.tabs, path, { loading: false, error }),
+          };
+        });
       }
     },
-    [setState],
+    [setState, setStateFor],
   );
 
   const openFile = useCallback(
@@ -457,63 +517,93 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
     [setState],
   );
 
+  /**
+   * Runs one write to a file after any write to it that is still out, based on
+   * what that one left on disk: two quick saves are two edits of one file, not
+   * a conflict with oneself. A write that was refused (a conflict the person
+   * now decides on) takes the ones behind it with it.
+   */
+  const queueWrite = useCallback(
+    async (
+      file: string,
+      start: DiskBase,
+      write: (base: DiskBase) => Promise<DiskBase | null>,
+    ): Promise<void> => {
+      const before = writesRef.current.get(file);
+      let base = start;
+      const attempt = async () => {
+        if (before) {
+          const landed = await before;
+          if (!landed) return null;
+          base = landed;
+        }
+        return write(base);
+      };
+      const writing = attempt();
+      const settled = writing.catch(() => base);
+      writesRef.current.set(file, settled);
+      try {
+        await writing;
+      } finally {
+        if (writesRef.current.get(file) === settled) writesRef.current.delete(file);
+      }
+    },
+    [],
+  );
+
   const saveTab = useCallback(
     async (path: string) => {
       const target = workspaceRef.current;
       const tab = stateRef.current.tabs.tabs.find((entry) => entry.path === path);
       if (!target || !tab || tab.loading || tab.binary || tab.truncated || tab.error) return;
       if (!isDirty(tab)) return;
+      const key = projectKey(target.host, target.path);
       const content = tab.content;
-      const previousSaved = tab.savedContent;
-      const baseEtag = tab.etag;
-      savingPathRef.current = path;
-      setState((current) => ({
-        ...current,
-        saveState: "saving",
-        tabs: updateTab(current.tabs, path, { savedContent: content }),
-      }));
-      try {
-        const response = await getClient().request({
-          type: "fs_write",
-          host: target.host,
-          workspace: target.path,
-          path,
-          content,
-          base_etag: baseEtag,
-        });
-        if (response.type !== "fs_written") return;
-        const result = response.result;
-        if (result.conflict) {
-          setState((current) => ({
-            ...current,
-            saveState: "idle",
-            tabs: updateTab(current.tabs, path, { savedContent: previousSaved }),
-            conflict: conflictFromWrite(path, content, result.conflict as FsWriteConflict),
-          }));
-          return;
-        }
-        setState((current) => ({
+      await queueWrite(fileKey(key, path), tab, async (base) => {
+        setStateFor(key, (current) => ({
           ...current,
-          saveState: "saved",
-          savedAt: Date.now(),
-          external: omit(current.external, path),
-          tabs: updateTab(current.tabs, path, {
-            savedContent: content,
-            etag: result.etag,
-          }),
+          saveState: "saving",
+          tabs: updateTab(current.tabs, path, { savedContent: content }),
         }));
-      } catch (error) {
-        setState((current) => ({
+        const failed = (current: IdeState): IdeState => ({
           ...current,
           saveState: "idle",
-          tabs: updateTab(current.tabs, path, { savedContent: previousSaved }),
-        }));
-        throw error;
-      } finally {
-        savingPathRef.current = null;
-      }
+          tabs: updateTab(current.tabs, path, { savedContent: base.savedContent }),
+        });
+        try {
+          const response = await getClient().request({
+            type: "fs_write",
+            host: target.host,
+            workspace: target.path,
+            path,
+            content,
+            base_etag: base.etag,
+          });
+          if (response.type !== "fs_written") return null;
+          const result = response.result;
+          if (result.conflict) {
+            const conflict = conflictFromWrite(path, content, result.conflict as FsWriteConflict);
+            setStateFor(key, (current) => ({ ...failed(current), conflict }));
+            return null;
+          }
+          setStateFor(key, (current) => ({
+            ...current,
+            saveState: "saved",
+            savedAt: Date.now(),
+            external: omit(current.external, path),
+            tabs: updateTab(current.tabs, path, {
+              savedContent: content,
+              etag: result.etag,
+            }),
+          }));
+          return { savedContent: content, etag: result.etag };
+        } catch (error) {
+          setStateFor(key, failed);
+          throw error;
+        }
+      });
     },
-    [setState],
+    [queueWrite, setStateFor],
   );
 
   /** Writes `content` over the file the diff showed as "before". */
@@ -522,57 +612,58 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
       const target = workspaceRef.current;
       const tab = stateRef.current.tabs.tabs.find((entry) => entry.path === path);
       if (!target || !tab) return;
-      savingPathRef.current = path;
-      try {
+      const key = projectKey(target.host, target.path);
+      let written = false;
+      await queueWrite(fileKey(key, path), tab, async (base) => {
         const response = await getClient().request({
           type: "fs_write",
           host: target.host,
           workspace: target.path,
           path,
           content,
-          base_etag: tab.etag,
+          base_etag: base.etag,
         });
-        if (response.type !== "fs_written" || response.result.conflict) return;
-        await readInto(path);
-      } finally {
-        savingPathRef.current = null;
-      }
+        if (response.type !== "fs_written" || response.result.conflict) return base;
+        written = true;
+        return { savedContent: content, etag: response.result.etag };
+      });
+      if (written && loadedKeyRef.current === key) await readInto(path);
     },
-    [readInto],
+    [queueWrite, readInto],
   );
 
   const resolveConflictKeepMine = useCallback(async () => {
     const target = workspaceRef.current;
     const conflict = stateRef.current.conflict;
     if (!target || !conflict) return;
-    savingPathRef.current = conflict.path;
-    try {
-      const response = await getClient().request({
-        type: "fs_write",
-        host: target.host,
-        workspace: target.path,
-        path: conflict.path,
-        content: conflict.mine,
-        base_etag: keepMineBaseEtag(conflict),
-      });
-      if (response.type !== "fs_written" || response.result.conflict) return;
-      setState((current) => ({
-        ...current,
-        conflict: null,
-        saveState: "saved",
-        savedAt: Date.now(),
-        tabs: updateTab(current.tabs, conflict.path, {
-          savedContent: conflict.mine,
-          etag: response.result.etag,
-        }),
-      }));
-    } catch (error) {
-      setState((current) => ({ ...current, conflict: null, saveState: "idle" }));
-      throw error;
-    } finally {
-      savingPathRef.current = null;
-    }
-  }, [setState]);
+    const key = projectKey(target.host, target.path);
+    const theirs = { savedContent: conflict.theirs, etag: keepMineBaseEtag(conflict) };
+    await queueWrite(fileKey(key, conflict.path), theirs, async (base) => {
+      try {
+        const response = await getClient().request({
+          type: "fs_write",
+          host: target.host,
+          workspace: target.path,
+          path: conflict.path,
+          content: conflict.mine,
+          base_etag: base.etag,
+        });
+        if (response.type !== "fs_written" || response.result.conflict) return null;
+        const { etag } = response.result;
+        setStateFor(key, (current) => ({
+          ...current,
+          conflict: null,
+          saveState: "saved",
+          savedAt: Date.now(),
+          tabs: updateTab(current.tabs, conflict.path, { savedContent: conflict.mine, etag }),
+        }));
+        return { savedContent: conflict.mine, etag };
+      } catch (error) {
+        setStateFor(key, (current) => ({ ...current, conflict: null, saveState: "idle" }));
+        throw error;
+      }
+    });
+  }, [queueWrite, setStateFor]);
 
   const resolveConflictTakeTheirs = useCallback(() => {
     const conflict = stateRef.current.conflict;
@@ -1171,6 +1262,82 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
     }
   }, [beginDiffRequest, loadBranch, loadCommit]);
 
+  /**
+   * Reads the diff on screen again in place, after its file changed on disk:
+   * no skeleton, the old lines stay until the reply. It takes no request
+   * token of its own, so anything the person picks meanwhile wins and a reply
+   * for the choice before it is dropped. A read that fails keeps what is shown.
+   */
+  const refreshDiff = useCallback(async () => {
+    const target = workspaceRef.current;
+    const { diff, diffPath, diffFiles, diffSource } = stateRef.current;
+    if (!target || !diff || !diffPath) return;
+    const token = diffRequestRef.current;
+    const where = { host: target.host, workspace: target.path };
+    const listed = diffSource === "branch" ? diffFiles?.against : undefined;
+    const [body, list] = await Promise.all([
+      getClient()
+        .request({ type: "fs_diff", ...where, path: diffPath, against: diff.against })
+        .catch(() => null),
+      listed
+        ? getClient()
+            .request({ type: "fs_diff_files", ...where, against: listed })
+            .catch(() => null)
+        : null,
+    ]);
+    if (!diffRequestCurrent(token)) return;
+    setState((current) => ({
+      ...current,
+      ...(body?.type === "fs_diff" ? { diff: body.diff } : {}),
+      ...(list?.type === "fs_diff_files" ? { diffFiles: list.files } : {}),
+    }));
+  }, [diffRequestCurrent, setState]);
+
+  const diffShownRef = useRef(diffShown);
+  diffShownRef.current = diffShown;
+  const diffRefreshRef = useRef<{ timer: number | null; running: boolean }>({
+    timer: null,
+    running: false,
+  });
+  /**
+   * Refreshes the open diff {@link DIFF_REFRESH_MS} from now, once for all the
+   * changes until then, and one read at a time. A commit never changes, so its
+   * diff is left alone; a closed pane reads its diff again when it opens.
+   */
+  const scheduleDiffRefresh = useCallback(() => {
+    const refresh = diffRefreshRef.current;
+    const wanted = () =>
+      diffShownRef.current &&
+      stateRef.current.diffPath !== null &&
+      stateRef.current.diffSource !== "commit";
+    if (refresh.timer !== null || !wanted()) return;
+    refresh.timer = window.setTimeout(() => {
+      refresh.timer = null;
+      if (!wanted()) return;
+      const { diffLoading, filesLoading } = stateRef.current;
+      // A read already out may have started before the change: go after it.
+      if (refresh.running || diffLoading || filesLoading) {
+        scheduleDiffRefresh();
+        return;
+      }
+      refresh.running = true;
+      void refreshDiff().finally(() => {
+        refresh.running = false;
+      });
+    }, DIFF_REFRESH_MS);
+  }, [refreshDiff]);
+  // Another workspace's changes, or none after the pane closed, are not this
+  // diff's.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the workspace is the trigger.
+  useEffect(
+    () => () => {
+      const refresh = diffRefreshRef.current;
+      if (refresh.timer !== null) window.clearTimeout(refresh.timer);
+      refresh.timer = null;
+    },
+    [workspace?.host, workspace?.path],
+  );
+
   // -------------------------------------------------------------------
   // Search
   // -------------------------------------------------------------------
@@ -1471,6 +1638,8 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
           if (response.file.content === null && !response.file.binary && !response.file.truncated) {
             continue;
           }
+          // Another workspace is open by now; this one opens a file on return.
+          if (loadedKeyRef.current !== workspaceKey) return;
           const loaded = fromDisk(response.file);
           setState((current) => ({
             ...current,
@@ -1516,7 +1685,7 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
       const onChange = (path: string, change: FsChangeKind | null) => {
         const tab = stateRef.current.tabs.tabs.find((entry) => entry.path === path);
         if (!tab) return;
-        if (savingPathRef.current === path) return;
+        if (writesRef.current.has(fileKey(loadedKeyRef.current ?? "", path))) return;
         if (isDirty(tab)) {
           // A rescan does not know whether this file changed; its save still
           // checks the etag, so nothing is overwritten unseen.
@@ -1530,7 +1699,8 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
           }));
           return;
         }
-        void readInto(path, null, true, true);
+        // In place: an agent's edit never changes which tab is in front.
+        void readInto(path, null, false, true);
       };
       for (const { path, change } of seen.changes) onChange(path, change);
       // Changes were lost in a burst: re-read every open file not already
@@ -1541,9 +1711,23 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
           if (!named.has(tab.path)) onChange(tab.path, null);
         }
       }
+      const shown = stateRef.current;
+      const compared = [shown.diffPath, shown.diff?.old_path];
+      if (seen.rescan || seen.changes.some(({ path }) => compared.includes(path))) {
+        scheduleDiffRefresh();
+      }
     });
     return off;
-  }, [watchedPath, readInto, setState]);
+  }, [watchedPath, readInto, scheduleDiffRefresh, setState]);
+
+  // The watcher leaves `.git` out, so a commit, which empties an Uncommitted
+  // diff, shows only as thread activity.
+  const activity = workspace?.activity ?? null;
+  useEffect(() => {
+    if (activity === null || stateRef.current.diffSource !== "head") return;
+    const timer = window.setTimeout(scheduleDiffRefresh, ACTIVITY_SETTLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [activity, scheduleDiffRefresh]);
 
   // Leaving the workspace, or closing the IDE, stops its search.
   useEffect(() => {

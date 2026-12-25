@@ -76,6 +76,8 @@
     "terminal": "Terminal",
     "terminalMatches": "Igual que el tema de la app",
     "terminalToggle": "La terminal usa el tema de la app",
+    "terminalScreenReader": "Texto de la terminal para lectores de pantalla",
+    "terminalScreenReaderHint": "Permite que un lector de pantalla lea lo que muestran las terminales en este dispositivo. Ralentiza un poco las salidas largas.",
     "math": "Matemáticas en las respuestas",
     "mathHint": "Compone las fórmulas de las respuestas y de las vistas previas de Markdown en este dispositivo. Desactivado, muestra el TeX tal cual.",
     "language": "Idioma",
@@ -371,6 +373,22 @@
       "continueHint": "Tras una actualización, un fallo o un reinicio del equipo, un turno que rein interrumpió continúa solo cuando su agente puede retomar la conversación. Los demás esperan a que pulses Continuar.",
       "updateDaemon": "Actualiza rein en este equipo para continuar los hilos tras reinicios."
     },
+    "sleep": {
+      "title": "Suspensión",
+      "keepAwake": "Mantener el equipo activo mientras trabajan los agentes",
+      "keepAwakeHint": "El equipo puede volver a suspenderse solo un minuto después de que pare el último agente, o mientras los agentes solo te esperan a ti. La pantalla se sigue apagando y bloqueando, y al cerrar la tapa de un portátil este se suspende igual.",
+      "unavailable": "rein no puede mantener activo {{computers}}: hay que actualizar rein allí, o se ejecuta en WSL, donde decide Windows."
+    },
+    "storage": {
+      "title": "Almacenamiento",
+      "history": "Historial de hilos",
+      "historyOn": "Historial de hilos en {{computer}}",
+      "hint": "El archivo del historial ocupa {{size}}, y {{free}} ya no se usan. rein puede reconstruir el archivo sin esa parte. No se borra ningún hilo ni mensaje. Los mensajes nuevos esperan hasta que termine, así que hazlo cuando no trabaje ningún agente.",
+      "reclaim": "Recuperar espacio",
+      "reclaiming": "Recuperando…",
+      "done": "Listo. El archivo del historial ocupa ahora {{size}}.",
+      "failed": "No ha funcionado, y el historial sigue igual: {{reason}}"
+    },
     "suggestions": {
       "title": "Sugerencias",
       "suggest": "Sugerir la siguiente indicación",
@@ -443,6 +461,9 @@
       "workspace": "Espacio de trabajo",
       "workspaceLabel": "Ruta del espacio de trabajo",
       "harness": "Harness",
+      "effort": "Esfuerzo de razonamiento",
+      "effortUnset": "Sin definir",
+      "effortHint": "Sin definir: un hilo existente conserva su propio nivel y uno nuevo usa el predeterminado del modelo.",
       "prompt": "Prompt",
       "enabled": "Activada",
       "enabledHint": "Una tarea en pausa conserva su historial y su URL.",
@@ -1144,7 +1165,7 @@
       "goneRegistration": "No queda ninguna copia en el disco; se quita su registro.",
       "skipsUnmerged": "Se omiten los cambios sin confirmar o el trabajo sin fusionar.",
       "skipsUncommitted": "Se omiten los cambios sin confirmar.",
-      "threadResume": "Su hilo aún podría reanudarse allí."
+      "threadResume": "Si rein lo creó para un hilo, el próximo mensaje en ese hilo vuelve a extraer la rama."
     },
     "force": {
       "button": "Quitar de todos modos",

@@ -1292,6 +1292,34 @@ describe("stored lifecycle (ADR-056)", () => {
     ]);
   });
 
+  it("undoes a second snooze by restoring the first one", async () => {
+    const monday = "2999-01-04T09:00:00.000Z";
+    seed("thread_resnoozed", { snooze_until: monday, snoozed_until: monday });
+    await snoozeThread("thread_resnoozed", "2999-01-01T01:00:00.000Z");
+    fake.request.mockClear();
+    expect(undoLatestThreadAction()).toBe(true);
+    await vi.waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()).toEqual([{ type: "snooze", thread_id: "thread_resnoozed", until: monday }]);
+  });
+
+  it("undoes a bulk snooze with each thread's own earlier snooze", async () => {
+    const monday = "2999-01-04T09:00:00.000Z";
+    seed("thread_bulk_a", { snooze_until: monday, snoozed_until: monday });
+    seed("thread_bulk_b");
+    await runBulkThreadAction("snooze", ["thread_bulk_a", "thread_bulk_b"], {
+      until: "2999-01-01T01:00:00.000Z",
+    });
+    fake.request.mockClear();
+    expect(undoLatestThreadAction()).toBe(true);
+    await vi.waitFor(() => expect(sent()).toHaveLength(2));
+    expect(sent()).toEqual(
+      expect.arrayContaining([
+        { type: "snooze", thread_id: "thread_bulk_a", until: monday },
+        { type: "snooze", thread_id: "thread_bulk_b", until: null },
+      ]),
+    );
+  });
+
   it("settles a range with one Undo that restores every row", async () => {
     const ids = ["thread_range_a", "thread_range_b", "thread_range_c"];
     seed("thread_range_a", {

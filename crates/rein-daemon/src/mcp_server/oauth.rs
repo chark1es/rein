@@ -423,26 +423,7 @@ impl OAuthStore {
                 Ok(file) => file,
                 Err(error) => {
                     existed = false;
-                    let quarantine = quarantine_path(&path);
-                    // Never log the serde detail: a data error quotes the
-                    // unexpected value, and that value can be a credential.
-                    let kind = match error.classify() {
-                        serde_json::error::Category::Io => "a read failure",
-                        serde_json::error::Category::Syntax => "invalid JSON",
-                        serde_json::error::Category::Data => "an unexpected shape",
-                        serde_json::error::Category::Eof => "a truncated file",
-                    };
-                    tracing::warn!(
-                        kind,
-                        line = error.line(),
-                        column = error.column(),
-                        path = %path.display(),
-                        quarantined = %quarantine.display(),
-                        "the outside-agent grant file is unreadable; starting with no grants"
-                    );
-                    // A best-effort move: if it fails, the empty store still
-                    // starts and the unreadable file stays for inspection.
-                    let _ = std::fs::rename(&path, &quarantine);
+                    crate::atomic_file::set_aside(&path, &error);
                     StoreFile::default()
                 }
             },
@@ -1823,12 +1804,6 @@ fn redirect_with(
         }
     }
     Ok(url.to_string())
-}
-
-/// Where an unreadable store is moved so the daemon can start empty.
-fn quarantine_path(path: &Path) -> PathBuf {
-    let stamp = Utc::now().format("%Y%m%dT%H%M%S");
-    path.with_extension(format!("corrupt-{stamp}.json"))
 }
 
 fn random_hex() -> String {

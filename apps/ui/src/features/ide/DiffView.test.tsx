@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FsDiff, FsDiffFiles, ThreadId } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -9,6 +9,7 @@ import { expectSkeletonLoad } from "@/test/loading";
 
 import { DiffView, LINE_PAGE } from "./DiffView";
 import { addReviewComment, listReviewComments, resetReviewComments } from "./reviewComments";
+import { setHideWhitespace } from "./whitespace";
 
 await ensureNamespaces(["ide"]);
 
@@ -750,6 +751,149 @@ describe("diff review", () => {
       }),
     );
     expect(screen.queryByText(/was old-b.txt/)).toBeNull();
+  });
+});
+
+describe("a diff read again under the person", () => {
+  const lines = () => screen.getByRole("region", { name: "Diff lines" });
+  const row = (name: RegExp) => within(lines()).getByRole("button", { name });
+  const edited = (text: string): FsDiff => ({ ...diff, after: text });
+
+  /** The row right above the element's review row. */
+  function above(element: HTMLElement): string | null | undefined {
+    return element.closest(".q-review-row")?.previousElementSibling?.getAttribute("aria-label");
+  }
+
+  it("keeps the draft, its caret and its lines when lines are inserted above", () => {
+    const { rerender } = render(view());
+    fireEvent.keyDown(row(/Line 2: B/), { key: "Enter" });
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Review comment");
+    expect(document.activeElement).toBe(box);
+    fireEvent.change(box, { target: { value: "Half a tho" } });
+    rerender(view({ diff: edited("new\nnewer\na\nB\n") }));
+    const now = screen.getByLabelText<HTMLTextAreaElement>("Review comment");
+    expect(now).toBe(box);
+    expect(document.activeElement).toBe(box);
+    expect(now.value).toBe("Half a tho");
+    expect(above(now)).toBe("Line 4: B");
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+    expect(listReviewComments(thread)[0]).toMatchObject({
+      startLine: 4,
+      endLine: 4,
+      lines: [{ number: 4, sign: "+", text: "B" }],
+    });
+  });
+
+  it("does not quote other lines after an edit of the same length", () => {
+    const { rerender } = render(view());
+    fireEvent.keyDown(row(/Line 2: B/), { key: "Enter" });
+    fireEvent.change(screen.getByLabelText("Review comment"), { target: { value: "Why B?" } });
+    rerender(view({ diff: edited("a\nC\n") }));
+    // The line is gone: the draft waits below the lines, text and quote intact.
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Review comment");
+    expect(lines().contains(box)).toBe(false);
+    expect(box.value).toBe("Why B?");
+    expect(document.activeElement).toBe(box);
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+    expect(listReviewComments(thread)[0]?.lines).toEqual([{ number: 2, sign: "+", text: "B" }]);
+    expect(within(lines()).queryByText("Why B?")).toBeNull();
+    expect(screen.getByText("1 comment is on lines this diff does not show.")).toBeTruthy();
+  });
+
+  it("moves a saved comment with its line, and hides it when the line is gone", () => {
+    addReviewComment({
+      threadId: thread,
+      path: "a.txt",
+      side: "new",
+      startLine: 2,
+      endLine: 2,
+      lines: [{ number: 2, sign: "+", text: "B" }],
+      text: "Keep the original name.",
+      scope: "head",
+      source: "head",
+      sourceLabel: "HEAD",
+    });
+    const { rerender } = render(view());
+    rerender(view({ diff: edited("new\na\nB\n") }));
+    expect(above(within(lines()).getByText("Keep the original name."))).toBe("Line 3: B");
+    expect(listReviewComments(thread)[0]?.endLine).toBe(3);
+    rerender(view({ diff: edited("new\na\nZ\n") }));
+    expect(within(lines()).queryByText("Keep the original name.")).toBeNull();
+    expect(screen.getByText("Keep the original name.")).toBeTruthy();
+  });
+
+  it("keeps the edit of a saved comment", () => {
+    addReviewComment({
+      threadId: thread,
+      path: "a.txt",
+      side: "new",
+      startLine: 2,
+      endLine: 2,
+      lines: [{ number: 2, sign: "+", text: "B" }],
+      text: "First words.",
+      scope: "head",
+      source: "head",
+      sourceLabel: "HEAD",
+    });
+    const { rerender } = render(view());
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText("Edit review comment"), {
+      target: { value: "Better words" },
+    });
+    rerender(view({ diff: edited("a\nZ\n") }));
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Edit review comment").value).toBe(
+      "Better words",
+    );
+  });
+
+  it("does not move comments by the previous file's lines while the next one loads", () => {
+    addReviewComment({
+      threadId: thread,
+      path: "b.txt",
+      side: "new",
+      startLine: 1,
+      endLine: 1,
+      lines: [{ number: 1, sign: "+", text: "B" }],
+      text: "On the other file.",
+      scope: "head",
+      source: "head",
+      sourceLabel: "HEAD",
+    });
+    render(view({ path: "b.txt", loading: true }));
+    expect(listReviewComments(thread)[0]?.startLine).toBe(1);
+  });
+
+  it("keeps the selection on its line", () => {
+    const { rerender } = render(view());
+    fireEvent.click(row(/Line 2: B/));
+    rerender(view({ diff: edited("new\na\nB\n") }));
+    expect(row(/Line 3: B/).getAttribute("aria-pressed")).toBe("true");
+    rerender(view({ diff: edited("new\na\nZ\n") }));
+    expect(lines().querySelector("[aria-pressed=true]")).toBeNull();
+  });
+});
+
+describe("hiding whitespace changes", () => {
+  afterEach(() => act(() => setHideWhitespace(false)));
+
+  it("draws a reindented line as context and labels the counts", () => {
+    render(view({ diff: { ...diff, before: "if (a)\nb();\nc\n", after: "if (a)\n  b();\nC\n" } }));
+    const bar = screen.getByText("HEAD").closest(".q-diff-bar") as HTMLElement;
+    expect(within(bar).getByText("+2")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Hide whitespace changes" }));
+    expect(within(bar).getByText("+1")).toBeTruthy();
+    expect(within(bar).getByText("whitespace changes hidden")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /^Line 2:/ })).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: "Hide whitespace changes" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+  });
+
+  it("says when only whitespace changed", () => {
+    act(() => setHideWhitespace(true));
+    render(view({ diff: { ...diff, before: "a\nb\n", after: "\ta\nb \n" } }));
+    expect(screen.getByText("Only spaces or tabs changed.")).toBeTruthy();
+    expect(screen.queryByText(/No changes/)).toBeNull();
   });
 });
 

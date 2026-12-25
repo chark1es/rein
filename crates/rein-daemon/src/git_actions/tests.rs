@@ -2753,6 +2753,7 @@ async fn a_burst_of_status_requests_shares_its_git_reads() {
     let naming = || RepoNaming {
         hosts: rein_forge::ForgeHosts::empty(),
         fork_prs: false,
+        branch_prefix: "rein/".into(),
     };
     let root = repo.path().to_path_buf();
     let spawned = || git::spawns_under(&root);
@@ -3502,4 +3503,597 @@ fn working_tree_reads_follow_the_rename_and_submodule_config() {
         porcelain(&["diff", "--relative", "--name-status", "-z"])
     );
     assert_eq!(unpaired, ["long.txt", "moved.txt"]);
+}
+
+/// A status with nothing but the working tree: `git status --porcelain`.
+fn porcelain(repo: &Repo) -> String {
+    let output = repo.try_git(&["status", "--porcelain"]);
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Leaves `a.txt` conflicted by a stash pop, which starts no operation.
+fn stash_pop_conflict(repo: &Repo) {
+    repo.write("a.txt", "stashed\n");
+    repo.git(&["stash"]);
+    repo.write("a.txt", "committed\n");
+    repo.git(&["commit", "-am", "Meanwhile"]);
+    assert!(!repo.try_git(&["stash", "pop"]).status.success());
+    assert!(repo.read("a.txt").contains("<<<<<<<"));
+}
+
+/// `git add` marks a conflicted file resolved whatever it holds, so a
+/// conflict that leaves no operation in progress would be committed with its
+/// markers (t3code #35132).
+#[test]
+fn a_file_with_conflict_markers_is_never_committed() {
+    let repo = Repo::new();
+    stash_pop_conflict(&repo);
+    let head = repo.head();
+    let unmerged = repo.git(&["ls-files", "-u"]);
+    assert_eq!(
+        status_blocking(repo.path()).expect("status").operation,
+        None,
+        "a stash pop is no operation"
+    );
+
+    for paths in [None, Some(vec!["a.txt".to_owned()])] {
+        let error = commit_blocking(repo.path(), "Oops", true, paths.as_deref())
+            .expect_err("the markers are refused");
+        assert!(
+            matches!(&error, GitActionError::Conflict(message) if message.contains("a.txt")),
+            "{error:?}"
+        );
+        assert_eq!(repo.head(), head, "nothing was committed");
+        assert_eq!(repo.git(&["ls-files", "-u"]), unmerged, "still unmerged");
+    }
+
+    repo.write("a.txt", "resolved\n=======\nunderlined\n");
+    commit_blocking(repo.path(), "Resolved", true, None).expect("no markers left");
+    assert_eq!(
+        repo.git(&["show", "HEAD:a.txt"]),
+        "resolved\n=======\nunderlined"
+    );
+}
+
+#[test]
+fn a_squash_merge_conflict_is_refused_for_named_paths_too() {
+    let repo = Repo::new();
+    repo.git(&["switch", "-c", "feature"]);
+    repo.write("a.txt", "feature\n");
+    repo.git(&["commit", "-am", "Feature"]);
+    repo.git(&["switch", "main"]);
+    repo.write("a.txt", "main\n");
+    repo.git(&["commit", "-am", "Main"]);
+    assert!(
+        !repo
+            .try_git(&["merge", "--squash", "feature"])
+            .status
+            .success()
+    );
+    let head = repo.head();
+    let error = commit_blocking(repo.path(), "Squash", false, Some(&["a.txt".to_owned()]))
+        .expect_err("conflict");
+    assert!(matches!(error, GitActionError::Conflict(_)), "{error:?}");
+    assert_eq!(repo.head(), head);
+}
+
+#[test]
+fn conflict_markers_need_both_ends_at_the_start_of_a_line() {
+    let marked = |text: &str| has_conflict_markers(text.as_bytes()).expect("read");
+    assert!(marked("<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n"));
+    assert!(marked("<<<<<<<\r\na\r\n=======\r\nb\r\n>>>>>>>\r\n"));
+    assert!(marked("<<<<<<<<<< ours\nb\n>>>>>>>>>> theirs"));
+    assert!(!marked("Heading\n=======\n"));
+    assert!(!marked("<<<<<<< ours\nno end\n"));
+    assert!(!marked("  <<<<<<< ours\n  >>>>>>> theirs\n"));
+    assert!(!marked("<<<<<<<x\n>>>>>>>x\n"));
+    assert!(!marked("<<<<<< a\n>>>>>> b\n"));
+    assert!(!marked(""));
+    // A marker split across two reads of the file.
+    let mut long = "x".repeat(64 * 1024 - 4);
+    long.push_str("\n<<<<<<< ours\n>>>>>>> theirs\n");
+    assert!(marked(&long));
+}
+
+/// A revert that stopped on a conflict is refused like a merge; one that was
+/// asked not to commit is waiting for exactly this commit.
+#[test]
+fn a_stopped_revert_is_refused_and_a_prepared_one_commits() {
+    let repo = Repo::new();
+    repo.write("a.txt", "second\n");
+    repo.git(&["commit", "-am", "Second"]);
+    repo.write("a.txt", "third\n");
+    repo.git(&["commit", "-am", "Third"]);
+
+    assert!(!repo.try_git(&["revert", "HEAD~1"]).status.success());
+    let error = commit_blocking(repo.path(), "Revert", true, None).expect_err("reverting");
+    assert!(
+        error.to_string().contains("a revert is in progress"),
+        "{error}"
+    );
+    repo.git(&["revert", "--abort"]);
+
+    repo.git(&["revert", "--no-commit", "HEAD"]);
+    commit_blocking(repo.path(), "Take it back", true, None).expect("commit");
+    assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "second");
+}
+
+/// A hook that rejects the commit leaves the index as the person had it:
+/// hunks chosen with `git add -p` stay chosen and untracked files stay
+/// untracked (t3code #48959).
+#[cfg(unix)]
+#[test]
+fn a_rejected_commit_puts_the_index_back() {
+    let repo = Repo::new();
+    repo.write("a.txt", "one\nstaged\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "one\nstaged\nnot staged\n");
+    repo.write("scratch.txt", "notes\n");
+    let before = porcelain(&repo);
+    let head = repo.head();
+    install_hook(&repo, "pre-commit", "echo lint failed >&2; exit 1");
+
+    for paths in [None, Some(vec!["a.txt".to_owned()])] {
+        let error = commit_blocking(repo.path(), "Rejected", true, paths.as_deref())
+            .expect_err("the hook rejects it");
+        assert!(error.to_string().contains("lint failed"), "{error}");
+        assert_eq!(porcelain(&repo), before);
+        assert_eq!(repo.git(&["show", ":a.txt"]), "one\nstaged");
+        assert_eq!(repo.head(), head);
+    }
+    let left: Vec<_> = std::fs::read_dir(repo.path().join(".git"))
+        .expect("git dir")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("index"))
+        .collect();
+    assert_eq!(left, ["index"], "no lock and no private copy is left");
+
+    // Without the hook the same commit takes everything.
+    std::fs::remove_file(repo.path().join(".git/hooks/pre-commit")).expect("remove the hook");
+    commit_blocking(repo.path(), "Accepted", true, None).expect("commit");
+    assert_eq!(porcelain(&repo), "");
+}
+
+/// Another git can stage files between rein's copy of the index and its own
+/// `add`: undoing the `add` keeps them.
+#[test]
+fn staging_that_lands_before_reins_own_is_kept() {
+    let repo = Repo::new();
+    let limit = Duration::from_secs(30);
+    let mut backup = git::IndexBackup::take(repo.path(), limit).expect("backup");
+    repo.write("agent.txt", "staged meanwhile\n");
+    repo.git(&["add", "agent.txt"]);
+    let before = {
+        repo.write("a.txt", "changed\n");
+        porcelain(&repo)
+    };
+
+    backup.before_add();
+    repo.git(&["add", "-A"]);
+    backup.staged();
+    assert_ne!(porcelain(&repo), before);
+    assert_eq!(backup.restore(repo.path(), limit), git::Restore::Restored);
+    assert_eq!(porcelain(&repo), before);
+
+    // Between two of rein's runs it can no longer be told apart.
+    let mut backup = git::IndexBackup::take(repo.path(), limit).expect("backup");
+    backup.before_add();
+    repo.git(&["add", "a.txt"]);
+    backup.staged();
+    repo.write("later.txt", "staged meanwhile\n");
+    repo.git(&["add", "later.txt"]);
+    backup.before_add();
+    assert_eq!(backup.restore(repo.path(), limit), git::Restore::Changed);
+}
+
+/// What a hook staged itself is not rein's to undo.
+#[cfg(unix)]
+#[test]
+fn a_rejected_commit_keeps_what_the_hook_staged() {
+    let repo = Repo::new();
+    repo.write("a.txt", "changed\n");
+    repo.write("generated.txt", "by the hook\n");
+    repo.git(&["add", "a.txt"]);
+    install_hook(
+        &repo,
+        "pre-commit",
+        "echo more >> b.txt; git add b.txt; exit 1",
+    );
+    commit_blocking(repo.path(), "Rejected", true, None).expect_err("the hook rejects it");
+    assert_eq!(repo.git(&["show", ":b.txt"]), "two\nmore");
+    assert!(porcelain(&repo).contains("A  generated.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rejected_first_commit_leaves_no_index() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = Repo { dir };
+    repo.git(&["init", "-b", "main"]);
+    repo.git(&["config", "user.name", "rein test"]);
+    repo.git(&["config", "user.email", "test@example.invalid"]);
+    repo.write("a.txt", "one\n");
+    install_hook(&repo, "pre-commit", "exit 1");
+    commit_blocking(repo.path(), "First", true, None).expect_err("the hook rejects it");
+    assert_eq!(porcelain(&repo), "?? a.txt\n");
+    assert!(!repo.path().join(".git/index").exists());
+}
+
+/// A staged deletion and the old name of a staged rename are in neither the
+/// index nor the working tree, and `git add` refuses a path it cannot match.
+#[test]
+fn a_selection_can_name_a_staged_rename_and_a_staged_deletion() {
+    let repo = Repo::new();
+    repo.write("old.txt", "one\ntwo\nthree\nfour\n");
+    repo.git(&["add", "old.txt"]);
+    repo.git(&["commit", "-m", "Add old"]);
+    repo.git(&["mv", "old.txt", "new.txt"]);
+    repo.git(&["rm", "-q", "b.txt"]);
+    let status = status_blocking(repo.path()).expect("status");
+    assert_eq!(
+        status.staged_renames,
+        vec![GitRename {
+            from: "old.txt".into(),
+            to: "new.txt".into()
+        }]
+    );
+
+    commit_blocking(
+        repo.path(),
+        "Rename",
+        true,
+        Some(&["new.txt".to_owned(), "old.txt".to_owned()]),
+    )
+    .expect("the rename commits");
+    assert_eq!(porcelain(&repo), "D  b.txt\n", "the deletion stays staged");
+    commit_blocking(repo.path(), "Delete", true, Some(&["b.txt".to_owned()]))
+        .expect("the deletion commits");
+    assert_eq!(porcelain(&repo), "");
+}
+
+/// A branch that shares its name with a tag is read by its own name, so it is
+/// pushed, pinned and named correctly (t3code #24258).
+#[tokio::test]
+async fn a_branch_that_shares_its_name_with_a_tag_is_pushed() {
+    let (repo, bare) = repo_with_remote();
+    repo.git(&["switch", "-c", "rel"]);
+    repo.git(&["tag", "rel"]);
+    repo.write("a.txt", "release\n");
+    repo.git(&["commit", "-am", "Release"]);
+    let status = status_blocking(repo.path()).expect("status");
+    assert_eq!(status.branch.as_deref(), Some("rel"));
+    check_target(
+        repo.path(),
+        &GitTarget {
+            branch: "rel".into(),
+            push_remote: Some("origin".into()),
+            push_url: None,
+            base_repo: None,
+        },
+        "pushed",
+    )
+    .expect("the pin names the branch");
+    let result = push_blocking(repo.path(), true).expect("push");
+    assert_eq!(result.branch, "rel");
+    assert_eq!(bare_head(bare.path(), "refs/heads/rel"), repo.head());
+}
+
+/// `log.showSignature` prints each check on stdout, before the subject.
+#[test]
+fn a_signature_check_is_never_part_of_a_subject() {
+    let repo = Repo::new();
+    repo.git(&["config", "log.showSignature", "true"]);
+    repo.git(&["switch", "-c", "feature"]);
+    // An unsigned commit prints nothing; a broken signature does.
+    let tree = repo.git(&["write-tree"]);
+    let parent = repo.head();
+    let raw = format!(
+        "tree {tree}\nparent {parent}\nauthor a <a@example.invalid> 1700000000 +0000\n\
+         committer a <a@example.invalid> 1700000000 +0000\n\
+         gpgsig -----BEGIN SSH SIGNATURE-----\n nonsense\n -----END SSH SIGNATURE-----\n\n\
+         Signed work\n"
+    );
+    std::fs::write(repo.path().join(".git/signed"), raw).expect("commit object");
+    let signed = repo.git(&["hash-object", "-t", "commit", "-w", ".git/signed"]);
+    repo.git(&["reset", "--hard", &signed]);
+
+    let input = pull_request_input_blocking(repo.path(), Some("main")).expect("input");
+    assert_eq!(input.subjects, ["Signed work"]);
+    repo.write("a.txt", "more\n");
+    let subjects = commit_input_blocking(repo.path(), true, None)
+        .expect("input")
+        .recent_subjects;
+    assert_eq!(subjects, ["Signed work", "Initial commit"]);
+}
+
+/// The status a write left behind, when the real one cannot be read.
+#[test]
+fn a_landed_write_describes_itself_without_a_status() {
+    let (repo, _bare) = repo_with_remote();
+    repo.git(&["push", "-u", "origin", "main"]);
+    repo.write("a.txt", "staged\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("new.txt", "untracked\n");
+    let before = status_blocking(repo.path()).expect("status");
+
+    let staged_only = status_after_commit(before.clone(), false, false);
+    assert_eq!(staged_only.staged.count, 0);
+    assert_eq!(staged_only.untracked.count, 1);
+    let committed = status_after_commit(before, true, false);
+    assert!(!committed.is_dirty());
+    assert_eq!(committed.ahead, 1);
+    assert_eq!(committed.push_target.as_ref().expect("target").ahead, 1);
+
+    let pushed = status_after_push(committed, "origin/main", false);
+    assert_eq!(pushed.ahead, 0);
+    assert_eq!(pushed.push_target.expect("target").ahead, 0);
+}
+
+/// Reads after a commit or a push that landed cannot make it a failure: a
+/// chain would stop before the push, and a retry would find nothing to
+/// commit (t3code #32705).
+#[cfg(unix)]
+#[test]
+fn a_status_that_fails_after_the_write_does_not_fail_the_write() {
+    use crate::worktrees::git::network_unix_tests::with_git;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (repo, bare) = repo_with_remote();
+    repo.write("a.txt", "changed\n");
+    let scratch = tempfile::tempdir().expect("scratch");
+    // Once `commit` or `push` has run, the listing every status needs fails.
+    let fake = scratch.path().join("git-wrapper");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *' ls-files --others '*) [ -e '{landed}' ] && exit 9;; esac\n\
+             git \"$@\"\nrc=$?\n\
+             case \" $* \" in *' commit '*|*' push '*) : > '{landed}';; esac\nexit $rc\n",
+            landed = scratch.path().join("landed").display(),
+        ),
+    )
+    .expect("wrapper");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let result = with_git(fake.clone(), || {
+        commit_blocking(repo.path(), "Landed\n\nBody", true, None)
+    })
+    .expect("the commit landed");
+    assert_eq!(result.commit, repo.head());
+    assert_eq!(result.subject, "Landed");
+    assert!(!result.status.is_dirty(), "{:?}", result.status);
+
+    std::fs::remove_file(scratch.path().join("landed")).expect("reset");
+    let result = with_git(fake, || push_blocking(repo.path(), true)).expect("the push landed");
+    assert_eq!(result.remote_branch, "origin/main");
+    assert_eq!(bare_head(bare.path(), "refs/heads/main"), repo.head());
+    let target = result.status.push_target.expect("target");
+    assert!(target.remote_branch_exists);
+    assert_eq!(target.ahead, 0);
+}
+
+/// Pull fast-forwards, and leaves everything else to a person.
+#[test]
+fn a_pull_only_ever_fast_forwards() {
+    let (repo, bare) = repo_with_remote();
+    repo.git(&["push", "-u", "origin", "main"]);
+    pull_blocking(repo.path()).expect("nothing to pull is fine");
+    let remote_head = advance_remote(&bare);
+    assert_eq!(
+        status_blocking(repo.path()).expect("status").behind,
+        0,
+        "git only knows what the last fetch saw"
+    );
+    // A stash would be the surprising way out; unrelated work stays.
+    repo.git(&["config", "merge.autoStash", "true"]);
+    repo.write("b.txt", "being edited\n");
+    pull_blocking(repo.path()).expect("pull");
+    assert_eq!(repo.head(), remote_head);
+    assert_eq!(repo.read("b.txt"), "being edited\n");
+    assert!(!repo.path().join(".git/FETCH_HEAD").exists());
+
+    // A file the pull would overwrite.
+    repo.git(&["reset", "--hard", "HEAD~1"]);
+    repo.write("remote.txt", "mine\n");
+    let behind = repo.head();
+    let error = pull_blocking(repo.path()).expect_err("git refuses to overwrite it");
+    assert!(
+        matches!(&error, GitActionError::Conflict(message) if message.contains("remote.txt")),
+        "{error:?}"
+    );
+    assert_eq!(repo.read("remote.txt"), "mine\n");
+    assert_eq!(repo.head(), behind);
+
+    // A branch that went its own way.
+    std::fs::remove_file(repo.path().join("remote.txt")).expect("remove");
+    repo.write("a.txt", "local\n");
+    repo.git(&["commit", "-am", "Local"]);
+    let local = repo.head();
+    let error = pull_blocking(repo.path()).expect_err("diverged");
+    assert!(error.to_string().contains("diverged"), "{error}");
+    assert_eq!(repo.head(), local);
+}
+
+/// git calls an ignored file expendable and replaces it without a word when
+/// the new commits hold one of that name.
+#[test]
+fn a_pull_never_replaces_an_ignored_file() {
+    let (repo, bare) = repo_with_remote();
+    repo.write(".gitignore", "remote.txt\n");
+    repo.git(&["add", ".gitignore"]);
+    repo.git(&["commit", "-m", "Ignore it"]);
+    repo.git(&["push", "-u", "origin", "main"]);
+    let remote = tempfile::tempdir().expect("clone dir");
+    let clone = Repo { dir: remote };
+    clone.git(&["clone", bare.path().to_str().unwrap(), "."]);
+    clone.git(&["config", "user.name", "Someone Else"]);
+    clone.git(&["config", "user.email", "else@example.invalid"]);
+    clone.git(&["config", "commit.gpgsign", "false"]);
+    clone.write("remote.txt", "theirs\n");
+    clone.git(&["add", "-f", "remote.txt"]);
+    clone.git(&["commit", "-m", "Track it"]);
+    clone.git(&["push", "origin", "main"]);
+
+    repo.write("remote.txt", "my secrets\n");
+    let head = repo.head();
+    let error = pull_blocking(repo.path()).expect_err("git would overwrite it");
+    assert!(
+        matches!(&error, GitActionError::Conflict(message) if message.contains("remote.txt")),
+        "{error:?}"
+    );
+    assert_eq!(repo.read("remote.txt"), "my secrets\n");
+    assert_eq!(repo.head(), head);
+}
+
+/// The fetch behind a status makes "behind" true, and does not ask the remote
+/// again within the interval.
+#[test]
+fn a_due_fetch_counts_what_the_remote_has_and_then_rests() {
+    let (repo, bare) = repo_with_remote();
+    repo.git(&["push", "-u", "origin", "main"]);
+    let behind = || {
+        status_blocking(repo.path())
+            .expect("status")
+            .push_target
+            .expect("target")
+            .behind
+    };
+    advance_remote(&bare);
+    assert_eq!(behind(), 0);
+    fetch_when_due(repo.path());
+    assert_eq!(behind(), 1);
+    assert_eq!(
+        status_blocking(repo.path()).expect("status").behind,
+        1,
+        "against the upstream too"
+    );
+    repo.git(&["update-ref", "-d", "refs/rein/remote/seen/origin%2Fmain"]);
+    fetch_when_due(repo.path());
+    assert_eq!(behind(), 0, "fetched less than a minute ago");
+}
+
+/// `push --force-with-lease` trusts the remote-tracking ref to be what its
+/// caller has seen. A window that gains focus must not move it.
+#[test]
+fn a_status_fetch_leaves_an_agents_lease_alone() {
+    let (repo, bare) = repo_with_remote();
+    repo.git(&["push", "-u", "origin", "main"]);
+    let seen_by_the_agent = repo.head();
+    let theirs = advance_remote(&bare);
+    look_at_branches(repo.path(), "origin", &["main"]).expect("fetch");
+    assert_eq!(
+        repo.git(&["rev-parse", "refs/remotes/origin/main"]),
+        seen_by_the_agent
+    );
+    repo.git(&["commit", "--amend", "-m", "Rewritten"]);
+    let pushed = repo.try_git(&["push", "--force-with-lease", "origin", "main"]);
+    assert!(!pushed.status.success(), "the lease is stale");
+    assert_eq!(bare_head(bare.path(), "refs/heads/main"), theirs);
+
+    // Once git itself has looked, its ref is the one to count.
+    let tracking = "refs/remotes/origin/main".to_owned();
+    assert_ne!(last_seen(repo.path(), tracking.clone()), tracking);
+    repo.git(&["fetch", "-q", "origin"]);
+    assert_eq!(last_seen(repo.path(), tracking.clone()), tracking);
+}
+
+/// What status fetches keep never blocks a later branch name, and goes with
+/// the remote branch.
+#[test]
+fn refs_of_deleted_remote_branches_are_dropped() {
+    let (repo, _bare) = repo_with_remote();
+    let kept = || repo.git(&["for-each-ref", "--format=%(refname)", "refs/rein/"]);
+    repo.git(&["push", "-u", "origin", "main", "main:topic"]);
+    look_at_branches(repo.path(), "origin", &["main", "topic"]).expect("fetch");
+    assert!(kept().contains("origin%2Ftopic"), "{}", kept());
+
+    repo.git(&["push", "origin", "--delete", "topic"]);
+    repo.git(&["push", "origin", "main:topic/two"]);
+    look_at_branches(repo.path(), "origin", &["main", "topic/two"]).expect("fetch");
+    let kept = kept();
+    assert!(kept.contains("origin%2Ftopic%2Ftwo"), "{kept}");
+    assert_eq!(kept.lines().count(), 4, "{kept}");
+}
+
+#[test]
+fn a_failing_remote_is_asked_less_and_less_often() {
+    assert_eq!(fetch_wait(0), Duration::from_secs(60));
+    assert_eq!(fetch_wait(1), Duration::from_secs(120));
+    assert_eq!(fetch_wait(5), fetch_wait(50));
+}
+
+/// A new branch starts at `HEAD` with the index and the files as they were.
+#[test]
+fn a_new_branch_keeps_partial_staging_and_untracked_files() {
+    let (repo, _bare) = repo_with_remote();
+    repo.git(&["push", "-u", "origin", "main"]);
+    repo.write("a.txt", "one\nstaged\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "one\nstaged\nnot staged\n");
+    repo.write("new.txt", "untracked\n");
+    let before = porcelain(&repo);
+    let head = repo.head();
+
+    create_branch_blocking(repo.path(), "rein/widget").expect("create");
+    let status = status_blocking(repo.path()).expect("status");
+    assert_eq!(status.branch.as_deref(), Some("rein/widget"));
+    assert_eq!(status.upstream, None, "it tracks nothing yet");
+    assert_eq!(porcelain(&repo), before);
+    assert_eq!(repo.head(), head);
+
+    for (name, why) in [
+        ("main", "already exists"),
+        ("-x", "not a valid branch name"),
+        ("a..b", "not a valid branch name"),
+        ("@{-1}", "not a valid branch name"),
+        ("", "not a valid branch name"),
+    ] {
+        let error = create_branch_blocking(repo.path(), name).expect_err(name);
+        assert!(error.to_string().contains(why), "{name}: {error}");
+    }
+    repo.git(&["update-ref", "refs/remotes/origin/theirs", "HEAD"]);
+    let error = create_branch_blocking(repo.path(), "theirs").expect_err("on the remote");
+    assert!(error.to_string().contains("origin already has"), "{error}");
+}
+
+#[test]
+fn a_new_branch_in_a_repository_without_commits_moves_head() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = Repo { dir };
+    repo.git(&["init", "-b", "main"]);
+    repo.write("a.txt", "one\n");
+    repo.git(&["add", "a.txt"]);
+    create_branch_blocking(repo.path(), "first").expect("create");
+    assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/first");
+    assert_eq!(porcelain(&repo), "A  a.txt\n");
+}
+
+/// A post-checkout hook that fails does so after git switched.
+#[cfg(unix)]
+#[test]
+fn a_failing_post_checkout_hook_does_not_hide_the_new_branch() {
+    let repo = Repo::new();
+    install_hook(&repo, "post-checkout", "exit 3");
+    create_branch_blocking(repo.path(), "made").expect("the branch was made");
+    assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/made");
+}
+
+#[test]
+fn a_branch_is_suggested_only_on_the_default_branch() {
+    let (repo, _bare) = repo_with_remote();
+    repo.git(&["push", "-u", "origin", "main"]);
+    repo.git(&["branch", "rein/add-a-widget"]);
+    repo.git(&[
+        "update-ref",
+        "refs/remotes/origin/rein/add-a-widget-2",
+        "HEAD",
+    ]);
+    let suggest = || {
+        let status = status_blocking(repo.path()).expect("status");
+        suggest_branch(repo.path(), &status, "rein", "Add a widget!")
+    };
+    assert_eq!(suggest().as_deref(), Some("rein/add-a-widget-3"));
+    repo.git(&["switch", "-c", "feature"]);
+    assert_eq!(suggest(), None);
 }

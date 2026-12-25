@@ -2,7 +2,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Terminal } from "@xterm/xterm";
+import { type ILinkProvider, Terminal } from "@xterm/xterm";
 
 import type { TerminalExit } from "@/gen";
 import {
@@ -20,9 +20,12 @@ import { ReinRequestError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { pushToast } from "@/lib/toast";
 import { leavesTerminal } from "./focus-controls";
+import { controlCode, terminalKeyAction, terminalPlatform } from "./terminal-keys";
 import type { TerminalQueryReply } from "./terminal-reply";
 import { registerTerminalQueryHooks, TerminalQueryTracker } from "./terminal-reply";
-import { currentTerminalTheme } from "./theme";
+import { TERMINAL_UNICODE } from "./terminal-width";
+import { currentTerminalTheme, isDarkTheme } from "./theme";
+import { bindTouchScroll } from "./touch-scroll";
 
 /**
  * `reconnecting`: the connection dropped after the terminal attached; xterm
@@ -49,6 +52,12 @@ export type TerminalStatus = {
 /** The executable and arguments a terminal opens with; `null` is the host default. */
 export type TerminalShellChoice = { path: string; args: string[] };
 
+/** Selected output, and where on the page its last character ends. */
+export type TerminalSelection = { text: string; left: number; bottom: number };
+
+/** Which match find is on, counted from 0 (-1 past the counted ones), of how many. */
+export type TerminalFindResults = { index: number; total: number };
+
 export type TerminalControllerOptions = {
   client: ReinClient;
   threadId: string | null;
@@ -58,9 +67,9 @@ export type TerminalControllerOptions = {
   /** Shell to spawn; omitted or `null` opens the host default. */
   shell?: TerminalShellChoice | null;
   /**
-   * A terminal the daemon already opened (a project action's, ADR-147): the
-   * view attaches to it instead of opening a shell, and leaves it running
-   * when the view goes away; closing its tab closes it.
+   * A terminal that is already running (one this thread left open, or a
+   * project action's, ADR-147): the view attaches to it instead of opening a
+   * shell.
    */
   attachTo?: string | null;
   /** Id of the element that describes xterm's input (the way out of it). */
@@ -72,6 +81,21 @@ export type TerminalControllerOptions = {
   /** A title the program set with an OSC sequence. */
   onTitle?: (title: string) => void;
   onDimensions?: (dimensions: { cols: number; rows: number }) => void;
+  /** The terminal's id, once it is open or attached. */
+  onTerminal?: (terminalId: string) => void;
+  /** A web link in the output was clicked: a printed URL, or an OSC 8 one. */
+  onLink?: (uri: string, event: MouseEvent) => void;
+  /** Links to files in the output. */
+  fileLinks?: (term: Terminal) => ILinkProvider;
+  /** The selection, once it is made and while it is on screen; else `null`. */
+  onSelection?: (selection: TerminalSelection | null) => void;
+  /** The chord for the terminal's own find was pressed. */
+  onFind?: () => void;
+  onFindResults?: (results: TerminalFindResults | null) => void;
+  /** The phone's Ctrl key was used up by a character. */
+  onCtrlUsed?: () => void;
+  /** Keep the output where a screen reader finds it. */
+  screenReader?: boolean;
 };
 
 const RESIZE_DEBOUNCE_MS = 120;
@@ -90,6 +114,8 @@ const PASTE_END_RETRY_MS = 250;
 
 const PASTE_START = "\u001b[200~";
 const PASTE_END = "\u001b[201~";
+/** How long the browser's own paste may take to follow the paste chord. */
+const PASTE_EVENT_WAIT_MS = 150;
 const PASTE_END_BYTES = new TextEncoder().encode(PASTE_END);
 
 /**
@@ -151,27 +177,27 @@ export const PENDING_FRAMES_MAX = 512;
  * screen and the daemon may release more credit.
  */
 /**
- * Live views of borrowed terminals, per client. A connection is one viewer
- * of a terminal however many views show it, so it detaches only when the
- * last one goes.
+ * Live views of terminals, per client. A connection is one viewer of a
+ * terminal however many views show it, so it detaches only when the last one
+ * goes.
  */
-const borrowedViews = new WeakMap<object, Map<string, number>>();
+const liveViews = new WeakMap<object, Map<string, number>>();
 
-function borrowedViewCount(client: object, terminalId: string): number {
-  return borrowedViews.get(client)?.get(terminalId) ?? 0;
+function viewCount(client: object, terminalId: string): number {
+  return liveViews.get(client)?.get(terminalId) ?? 0;
 }
 
-function borrowView(client: object, terminalId: string): void {
-  let views = borrowedViews.get(client);
+function addView(client: object, terminalId: string): void {
+  let views = liveViews.get(client);
   if (!views) {
     views = new Map();
-    borrowedViews.set(client, views);
+    liveViews.set(client, views);
   }
   views.set(terminalId, (views.get(terminalId) ?? 0) + 1);
 }
 
 function releaseView(client: object, terminalId: string): number {
-  const views = borrowedViews.get(client);
+  const views = liveViews.get(client);
   const left = Math.max((views?.get(terminalId) ?? 0) - 1, 0);
   if (left === 0) views?.delete(terminalId);
   else views?.set(terminalId, left);
@@ -181,6 +207,27 @@ function releaseView(client: object, terminalId: string): number {
 function detach(client: TerminalControllerOptions["client"], terminalId: string): void {
   // An older daemon has no detach; its viewer goes when the socket closes.
   void client.request({ type: "terminal_detach", terminal_id: terminalId }).catch(() => undefined);
+}
+
+/** Ends a terminal and whatever runs in it, for every device that views it. */
+export function closeTerminal(
+  client: TerminalControllerOptions["client"],
+  terminalId: string,
+): void {
+  void client.request({ type: "terminal_close", terminal_id: terminalId }).catch(() => undefined);
+}
+
+/** Find's highlights: xterm takes only `#rrggbb`. */
+function findColors() {
+  const dark = isDarkTheme();
+  const match = dark ? "#5c4a1c" : "#f8e2a8";
+  const active = dark ? "#96701a" : "#f0bc4e";
+  return {
+    matchBackground: match,
+    matchOverviewRuler: match,
+    activeMatchBackground: active,
+    activeMatchColorOverviewRuler: active,
+  };
 }
 
 export class TerminalController {
@@ -209,12 +256,20 @@ export class TerminalController {
   private disposed = false;
   /** Opening failed: nothing will apply held frames, so none are held. */
   private failed = false;
-  /** The terminal was opened by someone else; dispose leaves it running. */
-  private borrowed = false;
+  /** The person closed the terminal, so there is no view left to detach. */
+  private closed = false;
   private onStatus: ((status: TerminalStatus) => void) | undefined;
   private onShell: ((shell: string) => void) | undefined;
   private onTitle: ((title: string) => void) | undefined;
   private onDimensions: ((dimensions: { cols: number; rows: number }) => void) | undefined;
+  private onSelection: TerminalControllerOptions["onSelection"];
+  private onFind: TerminalControllerOptions["onFind"];
+  private onFindResults: TerminalControllerOptions["onFindResults"];
+  private onCtrlUsed: TerminalControllerOptions["onCtrlUsed"];
+  /** The phone's Ctrl key waits for the next character. */
+  private ctrlArmed = false;
+  /** A selection was reported and follows the screen until it goes. */
+  private selectionShown = false;
   private status: TerminalStatus = { phase: "opening" };
   /** Answers xterm owes the program since the last data chunk. */
   private readonly queryTracker = new TerminalQueryTracker();
@@ -239,6 +294,10 @@ export class TerminalController {
     this.onShell = options.onShell;
     this.onTitle = options.onTitle;
     this.onDimensions = options.onDimensions;
+    this.onSelection = options.onSelection;
+    this.onFind = options.onFind;
+    this.onFindResults = options.onFindResults;
+    this.onCtrlUsed = options.onCtrlUsed;
 
     if (options.client.getSnapshot().status !== "online") {
       this.emit({
@@ -268,8 +327,15 @@ export class TerminalController {
       rightClickSelectsWord: true,
       theme: currentTerminalTheme(),
       allowTransparency: true,
+      screenReaderMode: options.screenReader ?? false,
+      // OSC 8 links; xterm passes on web addresses only.
+      linkHandler: { activate: (event, uri) => options.onLink?.(uri, event) },
+      // For the Unicode version below and find's highlights.
+      allowProposedApi: true,
     });
     this.term = term;
+    term.unicode.register(TERMINAL_UNICODE);
+    term.unicode.activeVersion = TERMINAL_UNICODE.version;
     term.open(options.element);
     // xterm's input announces how to leave it (ADR-063).
     if (options.inputDescribedBy) {
@@ -287,16 +353,20 @@ export class TerminalController {
       // Canvas renderer is the intentional fallback on GPUs and drivers that
       // refuse a WebGL context; nothing else changes.
     }
-    term.loadAddon(
-      new WebLinksAddon((_event, uri) => {
-        window.open(uri, "_blank", "noopener,noreferrer");
-      }),
-    );
+    term.loadAddon(new WebLinksAddon((event, uri) => options.onLink?.(uri, event)));
+    if (options.fileLinks) this.track(term.registerLinkProvider(options.fileLinks(term)));
     const search = new SearchAddon();
     term.loadAddon(search);
     this.searchAddon = search;
+    this.track(
+      search.onDidChangeResults(({ resultIndex, resultCount }) =>
+        this.onFindResults?.({ index: resultIndex, total: resultCount }),
+      ),
+    );
 
     this.bindInput(term);
+    this.bindSelection(term);
+    this.bindTouch(term, options.element);
     this.bindBinary();
     this.bindTerminalEvents();
     this.bindTheme();
@@ -307,10 +377,8 @@ export class TerminalController {
       const cols = Math.max(term.cols, 2);
       const rows = Math.max(term.rows, 1);
       if (options.attachTo) {
-        // Someone else opened it (a project action): attach only.
-        this.borrowed = true;
         this.terminalId = options.attachTo;
-        borrowView(options.client, options.attachTo);
+        addView(options.client, options.attachTo);
       } else {
         const opened = await options.client.request({
           type: "terminal_open",
@@ -323,20 +391,19 @@ export class TerminalController {
           rows,
         });
         if (this.disposed) {
-          // The view went away while the terminal was being opened: the
-          // daemon's terminal has no viewer to close it later, so close it now.
-          void options.client
-            .request({ type: "terminal_close", terminal_id: opened.terminal.terminal_id })
-            .catch(() => undefined);
+          // The view went away while the terminal was being opened. Nobody
+          // saw or typed in it, so there is nothing to come back to.
+          closeTerminal(options.client, opened.terminal.terminal_id);
           return;
         }
         this.terminalId = opened.terminal.terminal_id;
+        addView(options.client, this.terminalId);
         this.streamId = opened.terminal.stream_id;
         // Frames of another stream were held before this one was known.
         this.pending = this.pending.filter((frame) => frame.streamId === this.streamId);
-        this.onShell?.(opened.terminal.shell);
       }
 
+      options.onTerminal?.(this.terminalId);
       // From here on even the first attach can recover without replacing the shell.
       this.bindConnection(options.client);
       await this.attach(true);
@@ -381,8 +448,35 @@ export class TerminalController {
   paste(text: string): void {
     // xterm silently ignores paste when stdin is disabled.
     if (this.term?.options.disableStdin) this.notSent(false);
-    else if (this.term) this.term.paste(text);
-    else this.send(text);
+    else if (this.term) {
+      // One pasted character is not a key for the armed Ctrl.
+      const armed = this.ctrlArmed;
+      this.ctrlArmed = false;
+      this.term.paste(text);
+      this.ctrlArmed = armed;
+    } else this.send(text);
+  }
+
+  /** Arms or disarms the phone's Ctrl key for the next character typed. */
+  armCtrl(armed: boolean): void {
+    this.ctrlArmed = armed;
+  }
+
+  /** Sends an arrow key as xterm would, in the mode the program asked for. */
+  sendArrow(direction: "A" | "B" | "C" | "D", ctrl: boolean): void {
+    const application = this.term?.modes.applicationCursorKeysMode ?? false;
+    this.send(ctrl ? `\u001b[1;5${direction}` : `\u001b${application ? "O" : "["}${direction}`);
+  }
+
+  /** Typed input, with the armed Ctrl applied to a single character. */
+  private sendTyped(data: string): void {
+    if (!this.ctrlArmed) {
+      this.send(data);
+      return;
+    }
+    this.ctrlArmed = false;
+    this.onCtrlUsed?.();
+    this.send(controlCode(data) ?? data);
   }
 
   /** Sends raw bytes, such as a legacy mouse report, exactly as given. */
@@ -517,12 +611,38 @@ export class TerminalController {
     this.fitNow();
   }
 
-  findNext(query: string): void {
-    if (query) this.searchAddon?.findNext(query);
+  setScreenReader(on: boolean): void {
+    if (this.term) this.term.options.screenReaderMode = on;
+  }
+
+  /** Finds the next match; while the query is being typed, the match may stay. */
+  findNext(query: string, typing = false): void {
+    if (query) {
+      this.searchAddon?.findNext(query, { incremental: typing, decorations: findColors() });
+    } else this.endFind();
   }
 
   findPrevious(query: string): void {
-    if (query) this.searchAddon?.findPrevious(query);
+    if (query) this.searchAddon?.findPrevious(query, { decorations: findColors() });
+  }
+
+  clearSelection(): void {
+    this.term?.clearSelection();
+  }
+
+  /** Takes find's highlights away. */
+  endFind(): void {
+    this.searchAddon?.clearDecorations();
+    this.term?.clearSelection();
+    this.onFindResults?.(null);
+  }
+
+  /** The person closed the terminal: ends it, here and on every other device. */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    // One still opening is closed when the daemon answers.
+    if (this.client && this.terminalId) closeTerminal(this.client, this.terminalId);
   }
 
   dispose(): void {
@@ -546,16 +666,12 @@ export class TerminalController {
     const terminalId = this.terminalId;
     this.term?.dispose();
     this.term = null;
-    // A borrowed terminal outlives its view (a remount re-attaches; its tab
-    // closes it explicitly), but this connection stops viewing it once no
-    // view on it is left, so the daemon can close it when nobody looks and
-    // its old viewport no longer sizes it.
-    if (client && terminalId && this.borrowed) {
-      if (releaseView(client, terminalId) === 0) detach(client, terminalId);
-    } else if (client && terminalId) {
-      void client
-        .request({ type: "terminal_close", terminal_id: terminalId })
-        .catch(() => undefined);
+    // The terminal outlives its view (ADR-258): coming back attaches again,
+    // and only `close` ends it. This connection stops viewing it once no view
+    // on it is left, so its old viewport no longer sizes it and the daemon
+    // can tell that nobody looks.
+    if (client && terminalId && releaseView(client, terminalId) === 0 && !this.closed) {
+      detach(client, terminalId);
     }
   }
 
@@ -578,7 +694,9 @@ export class TerminalController {
         if ((data === "\x1b[I" || data === "\x1b[O") && this.queryTracker.parsingSnapshot()) {
           return;
         }
-        this.send(data, this.queryTracker.takeReply(data));
+        const reply = this.queryTracker.takeReply(data);
+        if (reply === null) this.sendTyped(data);
+        else this.send(data, reply);
       }),
     );
     // Legacy (X10/normal) mouse reports carry bytes past 0x7f that are not
@@ -594,30 +712,144 @@ export class TerminalController {
         if (title.trim()) this.onTitle?.(title.trim());
       }),
     );
+    const platform = terminalPlatform();
     term.attachCustomKeyEventHandler((event) => {
       // The way out of xterm, which keeps Tab and Shift+Tab for the shell:
       // the app's "focus terminal controls" chord, or Shift+Tab while that
       // has no chord.
       if (leavesTerminal(event)) return false;
       if (event.type !== "keydown") return true;
-      const modifier = event.metaKey || event.ctrlKey;
-      const key = event.key.toLowerCase();
-      if (modifier && key === "c" && term.hasSelection()) {
-        const selection = term.getSelection();
-        void navigator.clipboard?.writeText(selection);
-        return false;
+      switch (terminalKeyAction(event, platform, term.hasSelection())) {
+        case "copy":
+          event.preventDefault();
+          this.copySelection(term);
+          return false;
+        case "copyOnce":
+          event.preventDefault();
+          this.copySelection(term);
+          term.clearSelection();
+          return false;
+        case "paste":
+          // Not prevented: the browser's paste event follows, and xterm's own
+          // listener pastes it once, bracketed when the program asked.
+          if (platform !== "apple") this.awaitPaste(term);
+          return false;
+        case "find":
+          event.preventDefault();
+          this.onFind?.();
+          return false;
+        default:
+          return true;
       }
-      if (modifier && key === "v") {
-        void navigator.clipboard
-          ?.readText()
-          .then((text) => {
-            if (text) this.paste(text);
-          })
-          .catch(() => undefined);
-        return false;
-      }
-      return true;
     });
+  }
+
+  private copySelection(term: Terminal): void {
+    const text = term.getSelection();
+    if (!text) return;
+    // A page without the clipboard API (plain http) can still copy through
+    // the browser's own command.
+    const command = () => {
+      const onCopy = (event: ClipboardEvent) => {
+        event.clipboardData?.setData("text/plain", text);
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      };
+      document.addEventListener("copy", onCopy, { capture: true, once: true });
+      document.execCommand("copy");
+      document.removeEventListener("copy", onCopy, { capture: true });
+    };
+    if (navigator.clipboard) void navigator.clipboard.writeText(text).catch(command);
+    else command();
+  }
+
+  /**
+   * Reads the clipboard when no paste event follows the paste chord: some
+   * webviews bind only the platform's first one. Never both, or a pasted
+   * command would run twice.
+   */
+  private awaitPaste(term: Terminal): void {
+    const input = term.textarea;
+    if (!input || !navigator.clipboard) return;
+    const stop = () => {
+      clearTimeout(timer);
+      input.removeEventListener("paste", stop);
+    };
+    const timer = setTimeout(() => {
+      stop();
+      if (this.disposed) return;
+      void navigator.clipboard
+        .readText()
+        .then((text) => {
+          if (text && !this.disposed) this.paste(text);
+        })
+        .catch(() => undefined);
+    }, PASTE_EVENT_WAIT_MS);
+    input.addEventListener("paste", stop);
+  }
+
+  /**
+   * Reports the selection once it is made (xterm says so on mouseup), and
+   * again where it is while the output moves under it.
+   */
+  private bindSelection(term: Terminal): void {
+    if (!this.onSelection) return;
+    const report = () => {
+      const selection = this.selectionOnScreen(term);
+      if (!selection && !this.selectionShown) return;
+      this.selectionShown = selection !== null;
+      this.onSelection?.(selection);
+    };
+    this.track(term.onSelectionChange(report));
+    this.track(
+      term.onRender(() => {
+        if (this.selectionShown) report();
+      }),
+    );
+  }
+
+  private selectionOnScreen(term: Terminal): TerminalSelection | null {
+    const text = term.getSelection();
+    const range = term.getSelectionPosition();
+    const screen = this.element?.querySelector(".xterm-screen")?.getBoundingClientRect();
+    if (!text.trim() || !range || !screen) return null;
+    const row = range.end.y - term.buffer.active.viewportY;
+    if (row < 0 || row >= term.rows) return null;
+    return {
+      text,
+      left: screen.left + (range.end.x * screen.width) / term.cols,
+      bottom: screen.top + ((row + 1) * screen.height) / term.rows,
+    };
+  }
+
+  /**
+   * Scrolls with a finger. A program that tracks the mouse, or fills the
+   * screen and keeps no scrollback, gets the wheel a mouse would send it.
+   */
+  private bindTouch(term: Terminal, element: HTMLElement): void {
+    const lineHeight = () =>
+      (element.querySelector(".xterm-screen")?.clientHeight ?? 0) / Math.max(term.rows, 1);
+    this.disposers.push(
+      bindTouchScroll(element, lineHeight, (lines, at) => {
+        const program =
+          term.modes.mouseTrackingMode !== "none" || term.buffer.active.type === "alternate";
+        if (!program) {
+          term.scrollLines(lines);
+          return;
+        }
+        for (let sent = 0; sent < Math.abs(lines); sent += 1) {
+          term.element?.dispatchEvent(
+            new WheelEvent("wheel", {
+              deltaY: Math.sign(lines),
+              deltaMode: WheelEvent.DOM_DELTA_LINE,
+              bubbles: true,
+              cancelable: true,
+              ...at,
+            }),
+          );
+        }
+      }),
+    );
   }
 
   private bindBinary(): void {
@@ -883,14 +1115,14 @@ export class TerminalController {
       });
       if (generation !== this.attachGeneration) return;
       if (this.disposed) {
-        if (this.borrowed && !borrowedViewCount(client, this.terminalId)) {
+        if (!this.closed && !viewCount(client, this.terminalId)) {
           detach(client, this.terminalId);
         }
         return;
       }
       this.streamId = attached.terminal.stream_id;
       this.tracker = new AckTracker(attached.start_seq);
-      if (this.borrowed) this.onShell?.(attached.terminal.shell);
+      if (initial) this.onShell?.(attached.terminal.shell);
       this.pendingAttach = {
         initial,
         shell: attached.terminal.shell,

@@ -5,7 +5,7 @@
 use rein_protocol::{
     ClientFrame, ClientRequest, GitPushResult, GitThreadStatus, SourceControlModelMode,
     SourceControlModelSetting, TextGenerationSettings, TextGenerationSettingsUpdate,
-    TitleModelMode, TitleModelSetting,
+    TitleModelMode, TitleModelSetting, WorktreeRestore,
 };
 
 fn request(json: &str) -> ClientRequest {
@@ -52,6 +52,19 @@ fn an_older_forge_open_pr_is_not_a_draft() {
     );
     match body {
         ClientRequest::ForgeOpenPr { draft, .. } => assert!(!draft),
+        other => panic!("unexpected request: {other:?}"),
+    }
+}
+
+#[test]
+fn an_older_handoff_names_no_single_review_thread() {
+    let body = request(
+        r#"{"id":1,"body":{"type":"forge_hand_pr_to_agent","account_id":null,"repo":{"forge":"github","base_url":"https://github.com","owner":"acme","repo":"widget"},"number":7,"thread_id":"th_1","target":null}}"#,
+    );
+    match body {
+        ClientRequest::ForgeHandPrToAgent {
+            review_thread_id, ..
+        } => assert_eq!(review_thread_id, None),
         other => panic!("unexpected request: {other:?}"),
     }
 }
@@ -195,4 +208,66 @@ fn a_new_push_reply_keeps_the_key_an_older_client_reads() {
     let older: OlderReply = serde_json::from_value(reply).expect("an older client parses");
     assert_eq!(older.branch, "feature/widget");
     assert_eq!(older.upstream, "origin/feature/widget");
+}
+
+/// A status from a daemon without pull, new branches and file choice reads as
+/// offering none of them, and a newer daemon always says which renames are
+/// staged, so a client can tell "none" from "an older daemon".
+#[test]
+fn a_status_says_whether_the_daemon_can_pull_and_branch() {
+    let mut older = serde_json::to_value(GitThreadStatus::default()).expect("serialize");
+    assert_eq!(older["staged_renames"], serde_json::json!([]));
+    assert!(older.get("can_pull").is_none(), "{older}");
+    assert!(older.get("suggested_branch").is_none(), "{older}");
+    assert!(older.get("missing_worktree").is_none(), "{older}");
+    older
+        .as_object_mut()
+        .expect("an object")
+        .remove("staged_renames");
+    let status: GitThreadStatus = serde_json::from_value(older).expect("an older status parses");
+    assert_eq!(status, GitThreadStatus::default());
+}
+
+#[test]
+fn a_pull_and_a_new_branch_need_no_pinned_target() {
+    match request(r#"{"id":1,"body":{"type":"git_pull","thread_id":"th_1"}}"#) {
+        ClientRequest::GitPull { expect, .. } => assert_eq!(expect, None),
+        other => panic!("unexpected request: {other:?}"),
+    }
+    match request(
+        r#"{"id":1,"body":{"type":"git_create_branch","thread_id":"th_1","name":"rein/x"}}"#,
+    ) {
+        ClientRequest::GitCreateBranch { name, expect, .. } => {
+            assert_eq!(name, "rein/x");
+            assert_eq!(expect, None);
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+}
+
+/// Restoring a worktree names no commit unless its branch is made again, and
+/// each state of a missing worktree reads back as it was sent.
+#[test]
+fn a_missing_worktree_says_how_it_can_come_back() {
+    match request(r#"{"id":1,"body":{"type":"restore_worktree","thread_id":"th_1"}}"#) {
+        ClientRequest::RestoreWorktree { commit, .. } => assert_eq!(commit, None),
+        other => panic!("unexpected request: {other:?}"),
+    }
+    for (restore, wire) in [
+        (WorktreeRestore::Ready, r#"{"state":"ready"}"#),
+        (
+            WorktreeRestore::BranchGone {
+                commit: Some("abc".into()),
+            },
+            r#"{"state":"branch_gone","commit":"abc"}"#,
+        ),
+        (
+            WorktreeRestore::BranchInUse { path: "/p".into() },
+            r#"{"state":"branch_in_use","path":"/p"}"#,
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&restore).expect("serialize"), wire);
+        let read: WorktreeRestore = serde_json::from_str(wire).expect("parse");
+        assert_eq!(read, restore);
+    }
 }

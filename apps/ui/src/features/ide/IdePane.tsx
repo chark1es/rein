@@ -89,6 +89,7 @@ function workspaceFor(thread: ThreadSummary | null, turnId: string | null): Work
     threadTitle: thread.title,
     turnId,
     harness: thread.harness,
+    activity: thread.last_activity,
   };
 }
 
@@ -156,7 +157,8 @@ export function IdePane() {
   );
   const workspace = useMemo(() => workspaceFor(thread, latestTurn), [thread, latestTurn]);
 
-  const session = useIdeSession(workspace);
+  const [panel, setPanel] = useState<"search" | "diff" | null>(null);
+  const session = useIdeSession(workspace, panel === "diff");
   const active = session.active;
   const { state } = session;
   const pendingIdePath = useApp((store) => store.ui.pendingIdePath);
@@ -197,7 +199,6 @@ export function IdePane() {
 
   useEffect(() => () => setIdeActivePath(null), []);
 
-  const [panel, setPanel] = useState<"search" | "diff" | null>(null);
   // Closing the search panel stops its search on the daemon (ADR-209).
   const searchOpen = panel === "search";
   const { stopSearch } = session;
@@ -327,9 +328,8 @@ export function IdePane() {
         setPanel((current) => (current === "search" ? null : "search"));
         return;
       }
-      if (event.key === "Escape") {
-        if (panel) setPanel(null);
-      }
+      // The editor's find panel and an open menu take Escape first.
+      if (event.key === "Escape" && !event.defaultPrevented && panel) setPanel(null);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

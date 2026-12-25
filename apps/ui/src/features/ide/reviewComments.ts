@@ -49,6 +49,9 @@ export type ReviewComment = {
   createdAt: number;
 };
 
+/** The lines a comment is about: where they were, and what they said. */
+export type ReviewQuote = Pick<ReviewComment, "side" | "startLine" | "endLine" | "lines">;
+
 export type ReviewCommentInput = Omit<ReviewComment, "id" | "createdAt">;
 
 export type SelectableLine = {
@@ -105,6 +108,24 @@ export function updateReviewComment(id: string, text: string): void {
   }
 }
 
+/** Stores the new line numbers of comments whose lines moved in their file. */
+export function moveReviewComments(moved: readonly ReviewComment[]): void {
+  if (moved.length === 0) return;
+  const byId = new Map(moved.map((comment) => [comment.id, comment]));
+  for (const [threadId, comments] of byThread) {
+    if (!comments.some((comment) => byId.has(comment.id))) continue;
+    byThread.set(
+      threadId,
+      comments.map((comment) => {
+        const to = byId.get(comment.id);
+        if (!to) return comment;
+        return { ...comment, startLine: to.startLine, endLine: to.endLine, lines: to.lines };
+      }),
+    );
+  }
+  emit();
+}
+
 export function deleteReviewComment(id: string): void {
   for (const [threadId, comments] of byThread) {
     const next = comments.filter((comment) => comment.id !== id);
@@ -142,7 +163,7 @@ export function commentRange(
   lines: SelectableLine[],
   startIndex: number,
   endIndex: number,
-): { side: ReviewSide; startLine: number; endLine: number; lines: QuotedLine[] } | null {
+): ReviewQuote | null {
   if (lines.length === 0) return null;
   const start = Math.max(0, Math.min(startIndex, endIndex));
   const end = Math.min(lines.length - 1, Math.max(startIndex, endIndex));
@@ -164,6 +185,45 @@ export function commentRange(
       text: line.text,
     })),
   };
+}
+
+/**
+ * Where a quote's lines are in a newer version of its side (`lines`, one
+ * entry per line).
+ *
+ * The quote itself when the lines still read the same at their numbers, a copy
+ * with new numbers when they moved (the nearest identical run), or `null` when
+ * they are gone: a comment is never put under lines it does not describe. A
+ * quote of only blank lines or punctuation has twins all over a file, so it
+ * keeps its place or none.
+ */
+export function followQuote<T extends ReviewQuote>(quote: T, lines: readonly string[]): T | null {
+  const quoted = quote.lines.flatMap(({ number, text }) =>
+    number === null ? [] : [{ number, text }],
+  );
+  const matches = (shift: number) =>
+    quoted.every(({ number, text }) => lines[number + shift - 1] === text);
+  if (matches(0)) return quote;
+  if (!quoted.some(({ text }) => /[\p{L}\p{N}]/u.test(text))) return null;
+  for (let distance = 1; distance < lines.length + quote.endLine; distance += 1) {
+    for (const shift of [distance, -distance]) {
+      if (!matches(shift)) continue;
+      return {
+        ...quote,
+        startLine: quote.startLine + shift,
+        endLine: quote.endLine + shift,
+        lines: quote.lines.map((line) =>
+          line.number === null ? line : { ...line, number: line.number + shift },
+        ),
+      };
+    }
+  }
+  return null;
+}
+
+/** The index of a side's line among the drawn ones, or -1 when it is not drawn. */
+export function lineIndex(lines: SelectableLine[], side: ReviewSide, number: number): number {
+  return lines.findIndex((line) => (side === "new" ? line.newLine : line.oldLine) === number);
 }
 
 function lineLabel(comment: Pick<ReviewComment, "startLine" | "endLine">): string {

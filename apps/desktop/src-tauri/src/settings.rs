@@ -14,6 +14,7 @@
 //! window is minimized instead (or, on macOS, hidden to the Dock).
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -103,8 +104,31 @@ fn write_to(path: &Path, settings: ShellSettings) -> Result<(), String> {
     }
     let body = serde_json::to_string_pretty(&settings)
         .map_err(|error| format!("could not encode the shell settings: {error}"))?;
-    fs::write(path, format!("{body}\n"))
+    write_atomic(path, format!("{body}\n").as_bytes())
         .map_err(|error| format!("could not write {}: {error}", path.display()))
+}
+
+/// Writes a small file through a synced temporary file and a rename: a crash
+/// or a power cut leaves the old file or the new one (ADR-262).
+pub(crate) fn write_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let staging = path.with_extension("json.part");
+    let written = (|| {
+        let mut file = fs::File::create(&staging)?;
+        file.write_all(body)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staging, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&staging);
+        return written;
+    }
+    // Make the rename itself durable, not just the bytes it points at.
+    #[cfg(unix)]
+    if let Some(Ok(directory)) = path.parent().map(fs::File::open) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
 }
 
 /// Reads the persisted settings, falling back to "minimize on close".
@@ -180,6 +204,22 @@ mod tests {
         let path = scratch_path();
         write_to(&path, ShellSettings { keep_in_tray: true }).expect("write");
         assert_eq!(read_from(&path), ShellSettings { keep_in_tray: true });
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_choice() {
+        let path = scratch_path();
+        write_to(&path, ShellSettings { keep_in_tray: true }).expect("write");
+        // Nothing can be staged while a folder has the temporary file's name.
+        let staging = path.with_extension("json.part");
+        fs::create_dir(&staging).expect("folder");
+        assert!(write_to(&path, ShellSettings::default()).is_err());
+        assert_eq!(read_from(&path), ShellSettings { keep_in_tray: true });
+        fs::remove_dir(&staging).expect("remove");
+        write_to(&path, ShellSettings::default()).expect("write again");
+        assert_eq!(read_from(&path), ShellSettings::default());
+        assert!(!staging.exists());
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
     }
 

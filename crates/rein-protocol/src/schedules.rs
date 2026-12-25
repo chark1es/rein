@@ -183,6 +183,19 @@ pub struct ScheduleDraft {
     pub agent_id: Option<String>,
     /// Model slug.
     pub model: String,
+    /// Reasoning effort for every run. An empty value means none chosen: a
+    /// thread the task continues keeps its own, and a new one runs the
+    /// harness's default. Absent (an older client) keeps what an edited task
+    /// has while its harness and model stay the same.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+    /// Whether every run asks for the harness's fast tier. Absent keeps what
+    /// an edited task has, as for `reasoning_effort`; none chosen leaves a
+    /// continued thread as it is.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub fast: Option<bool>,
     /// Permission autonomy for every thread the task starts.
     pub runtime_mode: RuntimeMode,
     /// The prompt sent on every run.
@@ -218,6 +231,15 @@ pub struct ScheduleTask {
     pub agent_id: Option<String>,
     /// Model slug.
     pub model: String,
+    /// Reasoning effort for every run, when the task names one. A daemon from
+    /// before it could be chosen does not send the field at all.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+    /// Whether every run asks for the harness's fast tier, when the task says.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub fast: Option<bool>,
     /// Permission autonomy.
     pub runtime_mode: RuntimeMode,
     /// The prompt sent on every run.
@@ -284,6 +306,8 @@ impl ScheduleTask {
             harness: self.harness,
             agent_id: self.agent_id.clone(),
             model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            fast: self.fast,
             runtime_mode: self.runtime_mode,
             prompt: self.prompt.clone(),
             schedule: self.schedule.clone(),
@@ -346,6 +370,26 @@ mod tests {
             serde_json::from_value::<ScheduleSpec>(json).expect("deserialise"),
             cron
         );
+    }
+
+    /// A client from before a task could name its effort sends neither field.
+    #[test]
+    fn a_draft_without_an_effort_or_fast_tier_still_parses() {
+        let draft: ScheduleDraft = serde_json::from_value(serde_json::json!({
+            "name": "Nightly review",
+            "host": "host_1",
+            "workspace_path": "/tmp",
+            "harness": "claude_code",
+            "model": "sonnet",
+            "runtime_mode": "approval_required",
+            "prompt": "Review the diff.",
+            "schedule": {"kind": "daily", "time": "09:00"},
+            "destination": "new_thread",
+            "enabled": true,
+        }))
+        .expect("an older client's draft");
+        assert_eq!(draft.reasoning_effort, None);
+        assert_eq!(draft.fast, None);
     }
 
     #[test]

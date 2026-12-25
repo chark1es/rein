@@ -165,6 +165,8 @@ function BranchPrefixForm({ scoped }: { scoped: ScopedSettings<WorktreeSettingsV
             disabled={saved === null || scoped.saving}
             placeholder={mixed ? "" : "rein/"}
             spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
             onChange={(event) => setDraft(event.target.value)}
           />
           <button
@@ -241,6 +243,8 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
             disabled={value === null || saving}
             placeholder="~/worktrees"
             spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
             onChange={(event) => setTyped(event.target.value)}
           />
           <button

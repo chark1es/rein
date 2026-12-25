@@ -21,6 +21,13 @@ import {
 describe("planThreadUndo", () => {
   it("wakes a snoozed thread", () => {
     expect(planThreadUndo("snooze")).toEqual([{ action: "unsnooze" }]);
+    expect(planThreadUndo("snooze", { snoozedUntil: null })).toEqual([{ action: "unsnooze" }]);
+  });
+
+  it("restores the snooze a second snooze replaced", () => {
+    expect(planThreadUndo("snooze", { snoozedUntil: "2026-01-02T09:00:00.000Z" })).toEqual([
+      { action: "snooze", snoozedUntil: "2026-01-02T09:00:00.000Z" },
+    ]);
   });
 
   it("re-pins an unpinned thread with its key, then restores its snooze", () => {
@@ -101,6 +108,24 @@ describe("executeThreadUndo", () => {
       () => Date.parse("2026-01-01T10:00:00.000Z"),
     );
     expect(ran).toEqual([{ action: "pin" }]);
+  });
+
+  it("wakes the thread when the snooze to restore has run out", async () => {
+    const plan = planThreadUndo("snooze", { snoozedUntil: "2026-01-01T09:00:00.000Z" });
+    const runAt = async (time: string) => {
+      const ran: ThreadUndoStep[] = [];
+      await executeThreadUndo(
+        plan,
+        async (step) => {
+          ran.push(step);
+          return true;
+        },
+        () => Date.parse(time),
+      );
+      return ran;
+    };
+    expect(await runAt("2026-01-01T08:59:59.000Z")).toEqual(plan);
+    expect(await runAt("2026-01-01T09:00:00.000Z")).toEqual([{ action: "unsnooze" }]);
   });
 });
 

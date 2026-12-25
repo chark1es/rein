@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { accountsForRepo, type ForgeApi } from "@/features/forge/store";
+import { noteMissingWorktree } from "@/features/worktrees/missingWorktree";
 import type { ForgePrSummary, ForgeRepoRef, GitPushTarget, GitThreadStatus } from "@/gen";
 
 import { describeError } from "./chain";
@@ -92,7 +93,15 @@ export type GitRepoState = {
   forge: ForgeContext;
   /** Re-reads git status; `withForge` also re-asks the forge. */
   refresh: (withForge?: boolean) => Promise<GitThreadStatus | null>;
+  /**
+   * [`refresh`] for a person who is looking: the forge is asked, and the
+   * remote is fetched behind the status, so "behind" is true.
+   */
+  look: () => Promise<void>;
 };
+
+/** How often one thread asks for a fetch; the daemon paces them too. */
+const FETCH_INTERVAL_MS = 60_000;
 
 /** Waits this long after the thread's last activity before re-reading status. */
 const ACTIVITY_SETTLE_MS = 600;
@@ -123,7 +132,8 @@ function sameKey(key: ForgeKey | null, status: GitThreadStatus | null): boolean 
  * forge is asked again when the branch or push remote changes, when the
  * window regains focus (a request opened or merged in the browser shows when
  * the person comes back), when the menu opens and after every chain; never on
- * a timer.
+ * a timer. The remote is fetched on focus and when the menu opens, behind the
+ * status and at most once a minute.
  */
 export function useGitRepoState({
   threadId,
@@ -168,6 +178,7 @@ export function useGitRepoState({
         if (seq !== statusSeq.current) return next;
         setStatus(next);
         setStatusError(null);
+        noteMissingWorktree(threadId, next.missing_worktree ?? null);
         if (withForge || !sameKey(forgeKey.current, next)) void loadForge(next);
         return next;
       } catch (cause) {
@@ -184,6 +195,22 @@ export function useGitRepoState({
     [git, threadId, loadForge],
   );
 
+  const fetchedAt = useRef(0);
+  const look = useCallback(async () => {
+    const now = await refresh(true);
+    if (!now?.can_pull || Date.now() - fetchedAt.current < FETCH_INTERVAL_MS) return;
+    fetchedAt.current = Date.now();
+    const seq = statusSeq.current;
+    try {
+      const next = await git.fetch(threadId);
+      // A status read since then may have missed the fetch: the next read
+      // shows it. This one could undo what that read found.
+      if (seq === statusSeq.current) setStatus(next);
+    } catch {
+      // Offline, or no credential: the status keeps what git last knew.
+    }
+  }, [git, refresh, threadId]);
+
   // A new thread starts from nothing, so a status from the last one is never shown.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset on thread change only
   useEffect(() => {
@@ -191,6 +218,8 @@ export function useGitRepoState({
     setStatusError(null);
     setForgeAnswer(null);
     forgeKey.current = null;
+    fetchedAt.current = 0;
+    statusSeq.current++;
   }, [threadId]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `activity` is the trigger
@@ -202,12 +231,12 @@ export function useGitRepoState({
 
   useEffect(() => {
     if (!enabled || typeof window === "undefined") return;
-    const onFocus = () => void refresh(true);
+    const onFocus = () => void look();
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [enabled, refresh]);
+  }, [enabled, look]);
 
   const current: ForgeContext =
     forgeAnswer && sameKey(forgeAnswer.key, status) ? forgeAnswer.context : { kind: "loading" };
-  return { status, statusError, forge: current, refresh };
+  return { status, statusError, forge: current, refresh, look };
 }

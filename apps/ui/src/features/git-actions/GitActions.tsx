@@ -1,4 +1,5 @@
 import {
+  ArrowDownToLineIcon,
   ChevronDownIcon,
   CloudUploadIcon,
   ExternalLinkIcon,
@@ -18,6 +19,7 @@ import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { CollapsedLabelTip, Tip } from "@/components/ui/tooltip";
 import { ForgeApi, forgeLabel } from "@/features/forge/store";
 import { notifyThreadLinks } from "@/features/forge/threadLinks";
+import { useMissingWorktree } from "@/features/worktrees/missingWorktree";
 import type { GitThreadStatus, ThreadSummary } from "@/gen";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { getClient, navigate, pushToast } from "@/lib/store/appStore";
@@ -28,6 +30,8 @@ import {
   type ChainDone,
   type ChainOutcome,
   type ChainPhase,
+  chainTarget,
+  describeError,
   NO_MESSAGE,
   runGitChain,
 } from "./chain";
@@ -38,6 +42,7 @@ import {
   forkBaseName,
   type GitChainAction,
   type GitMenuItem,
+  hasChanges,
   isNotARepository,
   type MenuReason,
   pullRequestBase,
@@ -47,11 +52,14 @@ import {
   type QuickLabel,
   resolveQuickAction,
 } from "./logic";
-import { type GitActionsApi, gitActionsApi } from "./store";
+import { clearCommitDraft, editCommitDraft, type GitActionsApi, gitActionsApi } from "./store";
 import { findOpenPullRequest, useGitRepoState } from "./useGitRepoState";
 
 /** A chain and the status and forge answer it was decided from. */
 type Pinned = { action: GitChainAction; status: GitThreadStatus; forge: ForgeContext };
+
+/** What the button shows while it works: a chain's step, or one of its own. */
+type ButtonPhase = ChainPhase | "pulling" | "creating_branch";
 
 /** A failure stays up long enough to read what finished and what did not. */
 const FAILURE_TOAST_MS = 15_000;
@@ -73,6 +81,8 @@ function quickIcon(label: QuickLabel): ReactNode {
     case "commitPush":
     case "push":
       return <CloudUploadIcon className={className} strokeWidth={1.5} aria-hidden />;
+    case "pull":
+      return <ArrowDownToLineIcon className={className} strokeWidth={1.5} aria-hidden />;
     case "viewPr":
       return <ExternalLinkIcon className={className} strokeWidth={1.5} aria-hidden />;
     default:
@@ -90,7 +100,8 @@ function quickIcon(label: QuickLabel): ReactNode {
  * the step, git's or the forge's reason, and what had already finished. The
  * chevron keeps every step on its own. Dialogs appear only off the happy path:
  * generation is off, the repository has no default branch, or a push would go
- * straight to the default branch.
+ * straight to the default branch, which can move the work to a new branch
+ * instead. A clean branch behind its remote offers a fast-forward pull.
  *
  * `showButton` is off on the phone, where the thread menu opens the panel.
  */
@@ -112,21 +123,30 @@ export function GitActions({
   const { t } = useTranslation(["dialogs", "common"]);
   const git = useMemo(() => gitOverride ?? gitActionsApi(), [gitOverride]);
   const threadId = summary.thread_id;
+  // The strip above the composer brings a removed worktree back (ADR-264);
+  // the status is read again when it has.
+  const missing = useMissingWorktree(threadId) !== null;
   const repoState = useGitRepoState({
     threadId,
-    activity: `${summary.last_activity}\u0000${summary.agent_state}`,
+    activity: `${summary.last_activity}\u0000${summary.agent_state}\u0000${missing}`,
     enabled: showButton,
     git,
     forge: forgeApi,
   });
-  const { status, statusError, forge, refresh } = repoState;
+  const { status, statusError, forge, refresh, look } = repoState;
 
-  const [phase, setPhase] = useState<ChainPhase | null>(null);
+  const [phase, setPhase] = useState<ButtonPhase | null>(null);
   const running = useRef(false);
   /** A chain waiting for "push to the default branch?", with the status it was decided from. */
   const [confirming, setConfirming] = useState<Pinned | null>(null);
-  /** The chain the panel continues once the person writes a message. */
-  const [panelChain, setPanelChain] = useState<Pinned | null>(null);
+  /**
+   * The chain the panel continues once the person writes a message, or
+   * mends the commit that failed with `error`.
+   */
+  const [panelChain, setPanelChain] = useState<(Pinned & { error?: string }) | null>(null);
+  /** The thread shown now, for a toast that outlives a switch to another. */
+  const shownThread = useRef(threadId);
+  shownThread.current = threadId;
   const [prDetails, setPrDetails] = useState<{
     status: GitThreadStatus;
     forge: ForgeContext;
@@ -139,8 +159,8 @@ export function GitActions({
       // rein does not run for text). The toast says which.
       generateCommitMessage: (id, includeUnstaged) =>
         git.writeCommitMessage(id, includeUnstaged, null, true),
-      commit: (id, message, includeUnstaged, expect) =>
-        git.commit(id, message, includeUnstaged, null, expect),
+      commit: (id, message, includeUnstaged, expect, paths) =>
+        git.commit(id, message, includeUnstaged, paths ?? null, expect),
       push: (id, setUpstream, expect) => git.push(id, setUpstream, expect),
       generatePullRequest: (id, base, baseRemote) =>
         git.generatePullRequest(id, base, true, baseRemote),
@@ -257,6 +277,7 @@ export function GitActions({
       pinned: GitThreadStatus,
       pinnedForge: ForgeContext,
       outcome: ChainOutcome,
+      written: boolean,
     ) => {
       switch (outcome.kind) {
         case "done":
@@ -264,18 +285,37 @@ export function GitActions({
           return;
         case "failed": {
           const note = finishedNote(outcome.done, outcome.step === "commit" ? null : outcome.step);
+          const error = shown(outcome.error);
           pushToast({
             title: t(`gitButton.failed.${outcome.step}`),
             // One paragraph: git's reason, then what had already finished.
-            description: note ? `${sentence(shown(outcome.error))} ${note}` : shown(outcome.error),
+            description: note ? `${sentence(error)} ${note}` : error,
             variant: "error",
             ttlMs: FAILURE_TOAST_MS,
+            // The message the person wrote is still in the panel's draft.
+            ...(written && outcome.step === "commit"
+              ? {
+                  action: {
+                    label: t("gitButton.editMessage"),
+                    onClick: () => {
+                      if (shownThread.current !== threadId) {
+                        navigate({ kind: "thread", threadId });
+                        return;
+                      }
+                      setPanelChain({ action, status: pinned, forge: pinnedForge, error });
+                      onPanelOpenChange(true);
+                    },
+                  },
+                }
+              : {}),
           });
           return;
         }
         case "needs_message":
           // Nothing ran yet: the panel continues the same chain, from the
-          // same status, once the person writes the message.
+          // same status, once the person writes the message. It commits
+          // everything, as the click asked.
+          editCommitDraft(threadId, { includeUnstaged: true });
           setPanelChain({ action, status: pinned, forge: pinnedForge });
           onPanelOpenChange(true);
           return;
@@ -285,7 +325,7 @@ export function GitActions({
           return;
       }
     },
-    [announce, finishedNote, onPanelOpenChange, shown, t],
+    [announce, finishedNote, onPanelOpenChange, shown, t, threadId],
   );
 
   /**
@@ -300,6 +340,7 @@ export function GitActions({
       options: {
         message?: string;
         includeUnstaged?: boolean;
+        paths?: string[] | null;
         confirmed?: boolean;
         pinned?: GitThreadStatus;
         pinnedForge?: ForgeContext;
@@ -326,11 +367,14 @@ export function GitActions({
             ...(options.includeUnstaged === undefined
               ? {}
               : { includeUnstaged: options.includeUnstaged }),
+            ...(options.paths ? { paths: options.paths } : {}),
           },
           setPhase,
         );
         if (outcome.done.pr || outcome.done.existingPr) notifyThreadLinks(threadId);
-        report(action, pinned, pinnedForge, outcome);
+        // The commit took what the panel's draft was for.
+        if (outcome.done.commit) clearCommitDraft(threadId);
+        report(action, pinned, pinnedForge, outcome, options.message !== undefined);
       } finally {
         running.current = false;
         setPhase(null);
@@ -339,6 +383,65 @@ export function GitActions({
     },
     [deps, forge, refresh, report, status, threadId],
   );
+
+  /** Runs one step that is no chain, with its words on the button. */
+  const runStep = async <T,>(
+    step: "pulling" | "creating_branch",
+    work: () => Promise<T>,
+  ): Promise<T | null> => {
+    if (running.current) return null;
+    running.current = true;
+    setPhase(step);
+    try {
+      return await work();
+    } catch (cause) {
+      pushToast({
+        title: t(step === "pulling" ? "gitButton.failed.pull" : "gitButton.failed.branch"),
+        description: shown(describeError(cause)),
+        variant: "error",
+        ttlMs: FAILURE_TOAST_MS,
+      });
+      return null;
+    } finally {
+      running.current = false;
+      setPhase(null);
+      void refresh(true);
+    }
+  };
+
+  const pull = () => {
+    const target = status && chainTarget(status, "push");
+    if (!target) return;
+    void runStep("pulling", async () => {
+      await git.pull(threadId, target);
+      pushToast({
+        title: t("gitButton.pulled", {
+          branch: target.branch,
+          upstream: `${target.push_remote}/${target.branch}`,
+        }),
+        variant: "success",
+      });
+    });
+  };
+
+  /**
+   * Leaves the default branch for `name` and runs the chain from there. The
+   * chain is pinned to the status of the new branch, so nothing it writes can
+   * reach the branch it left; a branch that could not be made runs nothing.
+   */
+  const continueOnNewBranch = async (pending: Pinned, name: string) => {
+    const target = chainTarget(pending.status, "push");
+    if (!target) return;
+    const created = await runStep("creating_branch", () =>
+      git.createBranch(threadId, name, target),
+    );
+    if (!created) return;
+    void runChain(hasChanges(created) ? "commit_push_pr" : "push_pr", {
+      confirmed: true,
+      pinned: created,
+      pinnedForge: pending.forge,
+    });
+  };
 
   const quick = resolveQuickAction(status, forge, statusError);
   const menuItems = buildMenuItems(status, forge, phase !== null);
@@ -385,6 +488,7 @@ export function GitActions({
     if (phase !== null) return;
     if (quick.kind === "run") void runChain(quick.action);
     else if (quick.kind === "view_pr") void openExternalUrl(quick.url);
+    else if (quick.kind === "pull") pull();
   };
 
   const onMenuItem = (item: GitMenuItem) => {
@@ -393,6 +497,9 @@ export function GitActions({
       case "commit":
         setPanelChain(null);
         onPanelOpenChange(true);
+        return;
+      case "pull":
+        pull();
         return;
       case "push":
         void runChain("push");
@@ -433,8 +540,9 @@ export function GitActions({
       )}
       <Menu
         onOpenChange={(open) => {
-          // The menu is where a person looks for the PR: ask the forge again.
-          if (open) void refresh(true);
+          // The menu is where a person looks for the PR, and for what the
+          // remote has: ask both again.
+          if (open) void look();
         }}
       >
         <MenuTrigger
@@ -451,6 +559,8 @@ export function GitActions({
               icon={
                 item.id === "commit" ? (
                   <GitCommitHorizontalIcon />
+                ) : item.id === "pull" ? (
+                  <ArrowDownToLineIcon />
                 ) : item.id === "push" ? (
                   <CloudUploadIcon />
                 ) : item.id === "view_pr" ? (
@@ -485,7 +595,19 @@ export function GitActions({
       ? (confirmTarget.repo ?? null)
       : null;
 
-  if (!status && isNotARepository(statusError)) return null;
+  // The question can be on screen before the forge has answered; the new
+  // branch is offered as soon as it says a pull request can be opened.
+  const confirmForge = confirming?.forge.kind === "ready" ? confirming.forge : forge;
+  const branchFrom =
+    confirming?.status.suggested_branch && confirmForge.kind === "ready" ? confirmForge : null;
+
+  /** Commits of the default branch that would go along, when known. */
+  const unpushed =
+    confirmTarget && !confirmTarget.counts_unknown && confirmTarget.remote_branch_exists
+      ? confirmTarget.ahead
+      : 0;
+
+  if ((!status && isNotARepository(statusError)) || status?.missing_worktree) return null;
 
   return (
     <>
@@ -505,17 +627,21 @@ export function GitActions({
           ? {
               chain: {
                 label: actionText(CHAIN_LABEL[panelChain.action], panelChain.forge),
-                notice: t("gitButton.needsMessage"),
-                openSettings: () => {
-                  setPanelChain(null);
-                  onPanelOpenChange(false);
-                  navigate({
-                    kind: "placeholder",
-                    surface: "settings",
-                    path: "/settings/source-control",
-                  });
-                },
-                run: (message: string, includeUnstaged: boolean) => {
+                ...(panelChain.error
+                  ? { error: panelChain.error }
+                  : {
+                      notice: t("gitButton.needsMessage"),
+                      openSettings: () => {
+                        setPanelChain(null);
+                        onPanelOpenChange(false);
+                        navigate({
+                          kind: "placeholder",
+                          surface: "settings",
+                          path: "/settings/source-control",
+                        });
+                      },
+                    }),
+                run: (message: string, includeUnstaged: boolean, paths: string[] | null) => {
                   const { action, status: pinned, forge: pinnedForge } = panelChain;
                   setPanelChain(null);
                   onPanelOpenChange(false);
@@ -523,6 +649,7 @@ export function GitActions({
                   void runChain(action, {
                     message,
                     includeUnstaged,
+                    paths,
                     confirmed: true,
                     pinned,
                     pinnedForge,
@@ -563,6 +690,27 @@ export function GitActions({
         }
         cancelLabel={t("common:cancel")}
         continueLabel={t("gitButton.confirm.continue", { branch: confirmBranch })}
+        {...(confirming && branchFrom
+          ? {
+              newBranch: {
+                suggested: confirming.status.suggested_branch ?? "",
+                fieldLabel: t("gitButton.confirm.newBranch"),
+                actionLabel: t("gitButton.confirm.createBranch"),
+                ...(unpushed > 0
+                  ? {
+                      note: t("gitButton.confirm.localCommits", {
+                        branch: confirmBranch,
+                        count: unpushed,
+                      }),
+                    }
+                  : {}),
+                onCreate: (name: string) => {
+                  setConfirming(null);
+                  void continueOnNewBranch({ ...confirming, forge: branchFrom }, name);
+                },
+              },
+            }
+          : {})}
         onCancel={() => setConfirming(null)}
         onContinue={() => {
           const pending = confirming;

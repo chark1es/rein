@@ -390,6 +390,14 @@ pub struct ThreadLifecycleSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub suggest_next_prompt: Option<bool>,
+    /// Keep this computer awake while agents work (ADR-262): the daemon stops
+    /// idle sleep while a turn or a background agent runs. On by default. A
+    /// daemon that predates it, or that cannot do it where it runs (inside
+    /// WSL), omits it, and a client then offers no switch. A save that leaves
+    /// it out keeps the stored value, like `suggest_next_prompt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub keep_awake: Option<bool>,
 }
 
 impl Default for ThreadLifecycleSettings {
@@ -403,6 +411,7 @@ impl Default for ThreadLifecycleSettings {
             thread_groups: Some(false),
             thread_moves: Some(false),
             suggest_next_prompt: Some(true),
+            keep_awake: Some(true),
         }
     }
 }
@@ -448,6 +457,12 @@ impl ThreadLifecycleSettings {
     /// Whether **Suggest next prompt** is on; never stored means on.
     pub fn suggests_next_prompt(&self) -> bool {
         self.suggest_next_prompt.unwrap_or(true)
+    }
+
+    /// Whether the computer is kept awake while agents work; never stored
+    /// means it is.
+    pub fn keeps_awake(&self) -> bool {
+        self.keep_awake.unwrap_or(true)
     }
 }
 

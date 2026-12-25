@@ -449,6 +449,54 @@ describe("MCP import", () => {
     expect(screen.getByText("github")).toBeTruthy();
   });
 
+  it("says what an import does before it is done", async () => {
+    mcp.servers = [{ name: "github" }];
+    mcp.detectMcpImports.mockResolvedValueOnce([
+      scan(
+        "claude_code",
+        [
+          {
+            ...candidate("linear"),
+            notes: { reads: ["A_TOKEN", "B_TOKEN"], missing: ["B_TOKEN"] },
+          },
+        ],
+        [{ ...conflict("github", "npx-b"), notes: { off: true } }],
+      ),
+      {
+        harness: "codex",
+        preview: {
+          harness: "codex",
+          origins: [],
+          candidates: [],
+          conflicts: [],
+          selective: true,
+          skipped: [{ name: "live", origin: "~/.codex/config.toml" }],
+        },
+      },
+    ]);
+    render(<McpImportDialog open onClose={() => undefined} />);
+    const box = await screen.findByRole("checkbox", { name: "Import linear from Claude Code" });
+    const notes = document.getElementById(box.getAttribute("aria-describedby") ?? "");
+    expect(notes?.textContent).toContain("Takes values from environment variables: A_TOKEN");
+    expect(notes?.textContent).toContain("Not set on this computer, so left out: B_TOKEN");
+    const group = screen.getByRole("group", { name: /^Resolution for github from/ });
+    expect(document.getElementById(group.getAttribute("aria-describedby") ?? "")?.textContent).toBe(
+      "Off there, so it is imported off.",
+    );
+    expect(screen.getByText(/does not support WebSocket servers: live$/)).toBeTruthy();
+  });
+
+  it("keeps a server that is off in one harness apart from one that is on", async () => {
+    mcp.detectMcpImports.mockResolvedValueOnce([
+      scan("claude_code", [{ ...candidate("github"), notes: { off: true } }]),
+      scan("codex", [candidate("github")]),
+      scan("opencode", [candidate("github")]),
+    ]);
+    render(<McpImportDialog open onClose={() => undefined} />);
+    await screen.findByRole("checkbox", { name: "Import github from Codex and OpenCode" });
+    expect(boxes("github").map((box) => box.checked)).toEqual([true, false]);
+  });
+
   it("says when nothing new was found", async () => {
     mcp.detectMcpImports.mockResolvedValueOnce([scan("claude_code"), scan("codex")]);
     render(<McpImportDialog open onClose={() => undefined} />);

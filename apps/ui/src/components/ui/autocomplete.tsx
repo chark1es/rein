@@ -11,6 +11,7 @@ import type * as React from "react";
 
 import { fieldClasses } from "@/components/ui/input";
 import { itemRow, popupSurface } from "@/components/ui/menu";
+import { fold } from "@/lib/palette";
 import { cn } from "@/lib/utils";
 
 /**
@@ -69,10 +70,8 @@ function SuggestInput({
       onValueChange={(next) => onValueChange(next)}
       filter={(item, query) => {
         if (exact || !query) return true;
-        const needle = query.trim().toLowerCase();
-        return [item.label, ...(item.keywords ?? [])].some((text) =>
-          text.toLowerCase().includes(needle),
-        );
+        const needle = fold(query.trim());
+        return [item.label, ...(item.keywords ?? [])].some((text) => fold(text).includes(needle));
       }}
       disabled={disabled ?? false}
     >
@@ -82,6 +81,8 @@ function SuggestInput({
           aria-label={aria["aria-label"]}
           placeholder={placeholder}
           spellCheck={false}
+          autoCapitalize="none"
+          autoCorrect="off"
           autoComplete="off"
           onKeyDown={onKeyDown}
           className={cn(

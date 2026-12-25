@@ -63,9 +63,10 @@ const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an asset download may take to establish its connection.
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How many more times a release request is tried after a brief failure: a
-/// 5xx, 429 or 408 answer, or a body that broke off after the headers. No
-/// answer at all (offline, DNS, refused), a stall, any other 4xx and a
-/// checksum mismatch fail at once.
+/// 5xx, 429 or 408 answer, a body that broke off after the headers, or no
+/// answer (offline, DNS, refused) while part of a download is held. No answer
+/// with nothing held is tried once more, so a person who is offline hears it
+/// at once. A stall, any other 4xx and a checksum mismatch are final.
 const RELEASE_RETRIES: u32 = 3;
 /// The wait before the first retry; it doubles each time (2, 4, 8 s).
 const RELEASE_RETRY_BASE: Duration = Duration::from_secs(2);
@@ -133,8 +134,28 @@ enum AttemptError {
     },
     /// The link trickled under the floor: reconnect at once and resume.
     Trickle,
+    /// The server could not be reached, with nothing held yet: worth one more
+    /// try (ADR-261).
+    Unreachable(anyhow::Error),
     /// Trying again would not help.
     Final(anyhow::Error),
+}
+
+/// How a request that got no answer ended. In the middle of a download
+/// (`holds_bytes`) the link was there a moment ago, so it gets the same tries
+/// as a body that broke off (ADR-261).
+fn no_answer(timed_out: bool, error: anyhow::Error, holds_bytes: bool) -> AttemptError {
+    if holds_bytes {
+        AttemptError::Brief {
+            error,
+            what: "the server could not be reached".to_owned(),
+            retry_after: None,
+        }
+    } else if timed_out {
+        AttemptError::Final(error)
+    } else {
+        AttemptError::Unreachable(error)
+    }
 }
 
 /// A status worth retrying: the server or something in front of it failed
@@ -419,6 +440,7 @@ impl ReleaseClient {
     /// ([`RetryPolicy`]).
     async fn get_release(&self, url: &str) -> Result<ReleaseInfo> {
         let mut retry = 0;
+        let mut unreachable = false;
         loop {
             match self.get_release_once(url).await {
                 Ok(release) => return Ok(release),
@@ -435,7 +457,15 @@ impl ReleaseClient {
                     );
                     tokio::time::sleep(wait).await;
                 }
-                Err(AttemptError::Brief { error, .. } | AttemptError::Final(error)) => {
+                Err(AttemptError::Unreachable(_)) if !unreachable => {
+                    unreachable = true;
+                    self.wait_unreachable().await;
+                }
+                Err(
+                    AttemptError::Brief { error, .. }
+                    | AttemptError::Unreachable(error)
+                    | AttemptError::Final(error),
+                ) => {
                     return Err(error);
                 }
                 Err(AttemptError::Trickle) => {
@@ -443,6 +473,16 @@ impl ReleaseClient {
                 }
             }
         }
+    }
+
+    /// The wait before the one retry of a server that could not be reached.
+    async fn wait_unreachable(&self) {
+        let wait = self.retry.wait(0, None);
+        tracing::warn!(
+            wait_ms = wait.as_millis() as u64,
+            "the release server could not be reached; trying once more"
+        );
+        tokio::time::sleep(wait).await;
     }
 
     async fn get_release_once(&self, url: &str) -> Result<ReleaseInfo, AttemptError> {
@@ -453,7 +493,9 @@ impl ReleaseClient {
             .send()
             .await
             .map_err(|error| {
-                AttemptError::Final(anyhow::Error::new(error).context(format!("request {url}")))
+                let timed_out = error.is_timeout();
+                let error = anyhow::Error::new(error).context(format!("request {url}"));
+                no_answer(timed_out, error, false)
             })?;
         let status = response.status();
         let wait = retry_after(response.headers());
@@ -501,7 +543,8 @@ impl ReleaseClient {
     /// A brief failure (a 5xx, 429 or 408, or a body that broke off) is tried
     /// again up to [`RELEASE_RETRIES`] times with a growing wait, resuming
     /// with `Range` from the bytes already received when the server allows
-    /// it. A connection that trickles below [`DOWNLOAD_MIN_BYTES_PER_WINDOW`]
+    /// it. So is a server that cannot be reached once bytes are held: a Wi-Fi
+    /// drop breaks the body off and then fails the next connection. A connection that trickles below [`DOWNLOAD_MIN_BYTES_PER_WINDOW`]
     /// reconnects and resumes too, without using up those retries
     /// (t3code #33896, #52014).
     ///
@@ -517,6 +560,7 @@ impl ReleaseClient {
         let mut partial = Partial::default();
         let mut retry = 0;
         let mut trickles = 0;
+        let mut unreachable = false;
         loop {
             let check_rate = trickles < self.retry.trickle_reconnects;
             match self.download_once(url, &mut partial, check_rate).await {
@@ -543,7 +587,15 @@ impl ReleaseClient {
                     );
                     tokio::time::sleep(wait).await;
                 }
-                Err(AttemptError::Brief { error, .. } | AttemptError::Final(error)) => {
+                Err(AttemptError::Unreachable(_)) if !unreachable => {
+                    unreachable = true;
+                    self.wait_unreachable().await;
+                }
+                Err(
+                    AttemptError::Brief { error, .. }
+                    | AttemptError::Unreachable(error)
+                    | AttemptError::Final(error),
+                ) => {
                     return Err(error);
                 }
             }
@@ -583,7 +635,9 @@ impl ReleaseClient {
             }
         }
         let mut response = request.send().await.map_err(|error| {
-            AttemptError::Final(anyhow::Error::new(error).context(format!("download {url}")))
+            let timed_out = error.is_timeout();
+            let error = anyhow::Error::new(error).context(format!("download {url}"));
+            no_answer(timed_out, error, start > 0)
         })?;
         let status = response.status();
         // Nothing after the held bytes: they are the whole file only when
@@ -4626,6 +4680,89 @@ mod tests {
         assert_eq!(heads.len(), 2, "{heads:?}");
         assert!(heads[1].contains("range: bytes=4-"), "{}", heads[1]);
         assert!(heads[1].contains("if-range: \"v1\""), "{}", heads[1]);
+    }
+
+    /// A Wi-Fi drop: the body breaks off, then nothing answers for a while.
+    /// The held bytes stay and the download goes on from them.
+    #[tokio::test]
+    async fn a_download_survives_a_server_that_is_gone_for_a_moment() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_head(&mut socket).await;
+            socket.write_all(BROKE_OFF_V1).await.unwrap();
+            // The next connection is refused, or closed without an answer.
+            drop(listener);
+            drop(socket);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v1\"\r\n\
+                      Content-Range: bytes 4-9/10\r\nContent-Length: 6\r\n\r\n456789",
+                )
+                .await
+                .unwrap();
+            head
+        });
+        let mut client = quick_client("http://127.0.0.1:9");
+        // Tries at 100, 300 and 700 ms: the first finds nobody.
+        client.retry.base = Duration::from_millis(100);
+        let bytes = client
+            .download(&format!("http://{addr}/archive"))
+            .await
+            .expect("it resumes once the server is back");
+        assert_eq!(bytes, b"0123456789");
+        let head = server.await.unwrap();
+        assert!(head.contains("range: bytes=4-"), "{head}");
+    }
+
+    /// Offline from the start is said after one more try, not after all of
+    /// them.
+    #[tokio::test]
+    async fn a_server_that_was_never_there_is_tried_twice() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut connections = 0;
+            // Closed without a byte: no answer at all.
+            while let Ok(Ok((socket, _))) =
+                tokio::time::timeout(Duration::from_millis(500), listener.accept()).await
+            {
+                connections += 1;
+                drop(socket);
+            }
+            connections
+        });
+        let client = quick_client(&format!("http://{addr}"));
+        assert!(client.latest().await.is_err());
+        assert_eq!(server.await.unwrap(), 2);
+    }
+
+    #[test]
+    fn no_answer_is_brief_only_while_bytes_are_held() {
+        let error = || anyhow::anyhow!("no route");
+        assert!(matches!(
+            no_answer(false, error(), true),
+            AttemptError::Brief { .. }
+        ));
+        assert!(matches!(
+            no_answer(true, error(), true),
+            AttemptError::Brief { .. }
+        ));
+        assert!(matches!(
+            no_answer(false, error(), false),
+            AttemptError::Unreachable(_)
+        ));
+        assert!(matches!(
+            no_answer(true, error(), false),
+            AttemptError::Final(_)
+        ));
     }
 
     /// A server that ignores `Range` sends the whole file again: it is

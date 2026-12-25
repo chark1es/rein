@@ -2,6 +2,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  ERROR_WATCH_SCRIPT,
+  errorWatch,
   FORM_WATCH_SCRIPT,
   lockRuntime,
   lockScript,
@@ -270,6 +272,275 @@ describe("an agent's tab's lock", () => {
     document.body.appendChild(frame);
     expect(run("frameOf", { url: "https://example.com/widget" })).toEqual({ frame: true });
     expect(run("frameOf", { url: "http://localhost:5173/" })).toEqual({ frame: false });
+  });
+});
+
+describe("an agent's hands on a page (ADR-259)", () => {
+  /** The ref of the element named `name` in a fresh snapshot. */
+  const refOf = (name: string): string | undefined =>
+    new RegExp(`"${name}" \\[ref=(e\\d+)\\]`).exec(String(run("snapshot").text))?.[1];
+  const type = (name: string, text: string, submit = false) =>
+    run("type", { ref: refOf(name), text, submit });
+
+  it("lists a list's options and chooses one by its value or its name", () => {
+    document.body.innerHTML = `
+      <select aria-label="Colour">
+        <option value="r">Red</option>
+        <option value="b">  Dark
+          blue </option>
+        <option value="g" disabled>Green</option>
+      </select>`;
+    const list = document.querySelector("select") as HTMLSelectElement;
+    const heard: string[] = [];
+    list.addEventListener("change", () => heard.push(list.value));
+    expect(String(run("snapshot").text)).toMatch(
+      /combobox "Colour" \[ref=e\d+\] value="Red" options: "Red", "Dark blue", …/,
+    );
+    expect(type("Colour", "Dark blue")).toEqual({ ok: true });
+    expect(type("Colour", "r")).toEqual({ ok: true });
+    expect(heard).toEqual(["b", "r"]);
+    // No such option, or one the page does not offer: nothing changes.
+    expect(type("Colour", "Teal")).toEqual({ error: "no_option", options: ["Red", "Dark blue"] });
+    expect(type("Colour", "Green")).toMatchObject({ error: "no_option" });
+    expect(list.value).toBe("r");
+    expect(heard).toHaveLength(2);
+  });
+
+  it("says when a control takes no text or no click", () => {
+    document.body.innerHTML = `
+      <input type="checkbox" aria-label="Agree" value="yes">
+      <input aria-label="Total" value="10" readonly>
+      <input aria-label="Off" disabled>
+      <fieldset disabled><button aria-label="Pay">Pay</button></fieldset>
+      <input type="number" aria-label="Count" value="3">
+      <a href="#x" aria-label="More">More</a>`;
+    const count = document.querySelector("[type=number]") as HTMLInputElement;
+    let clicks = 0;
+    document.querySelector("button")?.addEventListener("click", () => {
+      clicks += 1;
+    });
+    expect(type("Agree", "no")).toEqual({ error: "not_editable" });
+    expect((document.querySelector("[type=checkbox]") as HTMLInputElement).value).toBe("yes");
+    expect(type("Total", "11")).toEqual({ error: "read_only" });
+    expect(type("Off", "x")).toEqual({ error: "disabled" });
+    expect(run("click", { ref: refOf("Pay") })).toEqual({ error: "disabled" });
+    expect(clicks).toBe(0);
+    expect(type("More", "x")).toEqual({ error: "not_editable" });
+    // A value the field would silently drop is refused, and the old one kept.
+    expect(type("Count", "many")).toEqual({ error: "bad_value" });
+    expect(count.value).toBe("3");
+    expect(type("Count", "12")).toEqual({ ok: true });
+    expect(count.value).toBe("12");
+    const text = String(run("snapshot").text);
+    expect(text).toMatch(/"Total" \[ref=e\d+\] value="10" read-only/);
+    expect(text).toMatch(/"Pay" \[ref=e\d+\] disabled/);
+  });
+
+  it("types into a rich editor as an edit it can hear, else by its text", () => {
+    document.body.innerHTML = `<div contenteditable="true" aria-label="Note"><p>old</p></div>`;
+    const editor = document.querySelector("[contenteditable]") as HTMLElement;
+    const page = document as unknown as { execCommand?: (...args: unknown[]) => boolean };
+    const commands: unknown[] = [];
+    page.execCommand = (command, _ui, value) => {
+      commands.push([command, value, String(window.getSelection())]);
+      return true;
+    };
+    try {
+      expect(type("Note", "new")).toEqual({ ok: true });
+      expect(type("Note", "")).toEqual({ ok: true });
+    } finally {
+      delete page.execCommand;
+    }
+    // The whole text was selected; the editor's own elements were left alone.
+    expect(commands).toEqual([
+      ["insertText", "new", "old"],
+      ["delete", "", "old"],
+    ]);
+    expect(editor.innerHTML).toBe("<p>old</p>");
+    // An engine without it: the text itself, as before.
+    expect(type("Note", "plain")).toEqual({ ok: true });
+    expect(editor.textContent).toBe("plain");
+  });
+
+  it("passes its own lock while it edits a rich text field, and only then", () => {
+    lockRuntime(window, document, "n9", "Busy", () => true);
+    document.body.insertAdjacentHTML(
+      "beforeend",
+      `<div contenteditable="true" aria-label="Note">old</div>`,
+    );
+    const editor = document.querySelector("[contenteditable]") as HTMLElement;
+    let heard = 0;
+    editor.addEventListener("beforeinput", () => {
+      heard += 1;
+    });
+    const edit = () =>
+      editor.dispatchEvent(new Event("beforeinput", { bubbles: true, cancelable: true }));
+    const page = document as unknown as { execCommand?: () => boolean };
+    page.execCommand = edit;
+    try {
+      type("Note", "new");
+    } finally {
+      delete page.execCommand;
+    }
+    expect(heard).toBe(1);
+    edit();
+    expect(heard).toBe(1);
+    unlock();
+  });
+
+  it("presses keys, doing what a browser does when the page leaves them alone", () => {
+    document.body.innerHTML = `
+      <form><input aria-label="Query"></form>
+      <button aria-label="Go">Go</button>
+      <input type="checkbox" aria-label="Agree">
+      <dialog open><p>Sure?</p></dialog>`;
+    const keys: string[] = [];
+    for (const kind of ["keydown", "keypress", "keyup"]) {
+      document.addEventListener(kind, (event) => keys.push(event.type), { once: true });
+    }
+    let submitted = 0;
+    document.querySelector("form")?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitted += 1;
+    });
+    let clicks = 0;
+    const go = document.querySelector("button") as HTMLButtonElement;
+    go.addEventListener("click", () => {
+      clicks += 1;
+    });
+    const dialog = document.querySelector("dialog") as HTMLDialogElement;
+    // jsdom has no `close()`.
+    dialog.close = () => dialog.removeAttribute("open");
+
+    expect(run("press", { ref: refOf("Query"), key: "Enter" })).toEqual({ ok: true });
+    expect(keys).toEqual(["keydown", "keypress", "keyup"]);
+    expect(submitted).toBe(1);
+    run("press", { ref: refOf("Go"), key: "Space" });
+    run("press", { ref: refOf("Go"), key: "Enter" });
+    expect(clicks).toBe(2);
+    run("press", { ref: refOf("Agree"), key: "Space" });
+    expect((document.querySelector("[type=checkbox]") as HTMLInputElement).checked).toBe(true);
+    // Without an element it goes to whatever has the keyboard.
+    run("press", { key: "Escape" });
+    expect(dialog.hasAttribute("open")).toBe(false);
+    // A page that takes the key keeps it.
+    go.addEventListener("keydown", (event) => event.preventDefault());
+    run("press", { ref: refOf("Go"), key: "Enter" });
+    expect(clicks).toBe(2);
+    expect(run("press", { ref: "e999", key: "Enter" })).toEqual({ error: "stale" });
+  });
+
+  it("scrolls the page or the box around an element, and says where it is", () => {
+    document.body.innerHTML = `<div id="box" style="overflow-y:auto"><button>In</button></div>`;
+    const sized = (el: Element, client: number, all: number) => {
+      Object.defineProperty(el, "clientHeight", { value: client, configurable: true });
+      Object.defineProperty(el, "scrollHeight", { value: all, configurable: true });
+      el.scrollTo = ((to: ScrollToOptions) => {
+        el.scrollTop = Math.max(0, Math.min(all - client, to.top ?? 0));
+      }) as typeof el.scrollTo;
+    };
+    const page = document.documentElement;
+    const box = document.getElementById("box") as HTMLElement;
+    sized(page, 1000, 5000);
+    sized(box, 100, 300);
+    try {
+      expect(run("scroll", { direction: "down" })).toEqual({ ok: true, at: 850, end: 4000 });
+      expect(run("scroll", { direction: "bottom" })).toMatchObject({ at: 4000 });
+      expect(run("scroll", { ref: refOf("In"), direction: "down" })).toEqual({
+        ok: true,
+        at: 85,
+        end: 200,
+      });
+      expect(page.scrollTop).toBe(4000);
+      expect(run("scroll", { direction: "sideways" })).toEqual({ error: "bad_direction" });
+      expect(run("scroll", { ref: "e999" })).toEqual({ error: "stale" });
+    } finally {
+      page.scrollTop = 0;
+      for (const key of ["clientHeight", "scrollHeight", "scrollTo"])
+        Reflect.deleteProperty(page, key);
+    }
+  });
+
+  it("finds text the page shows, whatever its case, and none it hides", () => {
+    document.body.innerHTML = `
+      <p>All   changes <b>SAVED</b></p>
+      <p style="display:none">Secret</p>
+      <script>var word = "scripted";</script>
+      <div id="host"></div>`;
+    const inner = (document.getElementById("host") as HTMLElement).attachShadow({ mode: "open" });
+    inner.innerHTML = "<p>In the shadow</p>";
+    run("lock", { on: true, label: "Claude Code is using this tab" });
+    const found = (text: string) => run("hasText", { text }).found;
+    expect(found("all changes saved")).toBe(true);
+    expect(found("in the shadow")).toBe(true);
+    for (const text of ["Secret", "scripted", "is using this tab", "", "Unsaved"]) {
+      expect(found(text), text).toBe(false);
+    }
+    run("lock", { on: false });
+  });
+});
+
+describe("the note of a page's errors (ADR-259)", () => {
+  type Noted = Window & { __reinErrors?: unknown };
+  /** A page of its own that counts as the top one, and what its console wrote. */
+  function page() {
+    const target = new EventTarget() as EventTarget & Record<string, unknown>;
+    const written: unknown[][] = [];
+    target.top = target;
+    target.Error = Error;
+    const write = (...args: unknown[]) => written.push(args);
+    target.console = { error: write, warn: write };
+    errorWatch(target);
+    const log = target.__reinErrors as { kind: string; text: string; times: number }[];
+    const send = (kind: string, fields: object) =>
+      target.dispatchEvent(Object.assign(new Event(kind), fields));
+    return { log, send, written, console: target.console as Console };
+  }
+
+  it("is self-contained, and its errors end the snapshot", () => {
+    const source = errorWatch.toString();
+    for (const outside of ["__name", "__spread", "_extends", "import(", "require("]) {
+      expect(source.includes(outside), outside).toBe(false);
+    }
+    const write = console.error;
+    console.error = () => undefined;
+    try {
+      // biome-ignore lint/security/noGlobalEval: the test runs the exact text the shell installs.
+      (globalThis.eval as (source: string) => unknown)(ERROR_WATCH_SCRIPT);
+      console.error("No route\n  matches", { secret: 1 });
+      console.error("No route\n  matches", { secret: 1 });
+    } finally {
+      console.error = write;
+    }
+    expect((window as Noted).__reinErrors).toHaveLength(1);
+    expect(run("snapshot").errors).toEqual([
+      "console.error: No route matches [object Object] (2 times)",
+    ]);
+  });
+
+  it("notes what nobody caught, what did not load, and still writes to the console", () => {
+    const { log, send, written, console: con } = page();
+    send("error", {
+      message: "Uncaught TypeError: x is null",
+      filename: "http://localhost:5173/app.js",
+      lineno: 12,
+    });
+    send("unhandledrejection", { reason: new RangeError("too far") });
+    con.warn("careful", 3, null);
+    expect(log.map((entry) => `${entry.kind}|${entry.text}`)).toEqual([
+      "uncaught|TypeError: x is null (http://localhost:5173/app.js:12)",
+      "unhandled rejection|RangeError: too far",
+      "console.warn|careful 3 null",
+    ]);
+    expect(written).toEqual([["careful", 3, null]]);
+  });
+
+  it("keeps the last fifty, each cut short", () => {
+    const { log, console: con } = page();
+    for (let i = 0; i < 200; i += 1) con.error(`${i} ${"x".repeat(2000)}`);
+    expect(log).toHaveLength(50);
+    expect(log[0]?.text.startsWith("150 ")).toBe(true);
+    expect(log.every((entry) => entry.text.length <= 500)).toBe(true);
   });
 });
 

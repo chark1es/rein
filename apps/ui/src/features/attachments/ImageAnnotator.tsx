@@ -91,7 +91,7 @@ type TextDraft = { at: Point; size: number; value: string };
  */
 export function ImageAnnotator({
   itemKey,
-  original,
+  original: opened,
   initialMarks,
   annotated,
   onClose,
@@ -105,6 +105,9 @@ export function ImageAnnotator({
   onClose: () => void;
 }) {
   const { t } = useTranslation(["composer", "common"]);
+  // Kept as opened: the marks are in this image's pixels, and the chip's file
+  // may be fitted for its upload meanwhile (`imageFit.ts`).
+  const [original] = useState(opened);
   const [history, setHistory] = useState(() => startHistory(initialMarks));
   const [tool, setTool] = useState<AnnotationTool>("pen");
   const [color, setColor] = useState<string>(ANNOTATION_COLORS[0].value);

@@ -311,9 +311,31 @@ impl ThreadManager {
             Some(Ok(thread_id)) => MovePhase::Departed { thread_id },
             Some(Err(reason)) => MovePhase::Failed { reason },
         };
+        let departed = matches!(current.phase, MovePhase::Departed { .. });
         self.write_move(&mut record, Some(current), confirming)
             .await?;
+        drop(record);
+        // Nothing here can take a watch's wake any more: every send is
+        // refused, so the watch would be retried on each poll (ADR-250).
+        if departed && let Some(source) = self.inner.link_facts.get() {
+            source.stop_watching(id).await;
+        }
         Ok(())
+    }
+
+    /// Whether the thread now continues on another computer. One still
+    /// departing does not count: the move can fail and leave it here.
+    pub(crate) async fn departed(&self, id: &ThreadId) -> bool {
+        let Ok(handle) = self.inner.handle(id).await else {
+            return false;
+        };
+        let record = handle.lock().await;
+        record
+            .meta
+            .moves
+            .outgoing
+            .as_ref()
+            .is_some_and(|m| matches!(m.phase, MovePhase::Departed { .. }))
     }
 
     pub(crate) async fn recovering_moves(&self) -> Vec<(ThreadId, ComputerMove)> {
@@ -403,6 +425,11 @@ impl ThreadManager {
         .map_err(|_| MoveFailure::Interrupted)??;
         let thread_id = ThreadId::new_uuid_v7();
         let now = self.now();
+        let checkout = crate::journal::ThreadCheckout {
+            common_dir: identity.common_dir.clone(),
+            branch: request.branch().map(str::to_owned),
+            head: None,
+        };
         let meta = ThreadMeta {
             thread_id: thread_id.clone(),
             parent_thread_id: None,
@@ -430,6 +457,7 @@ impl ThreadManager {
             parked: None,
             pending_rewind: None,
             worktree_identity: Some(identity),
+            checkout: Some(checkout),
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),

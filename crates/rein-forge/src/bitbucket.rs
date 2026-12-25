@@ -35,8 +35,8 @@ use rein_protocol::{
 use serde_json::{Value, json};
 
 use crate::common::{
-    bitbucket_check_status, duration_ms, end_times, finish_checks, optional_text, parse_datetime,
-    parse_optional_datetime, split_message, text, validate_repo,
+    aggregate_review, bitbucket_check_status, duration_ms, end_times, finish_checks, optional_text,
+    parse_datetime, parse_optional_datetime, split_message, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, basic_auth_header};
@@ -472,6 +472,16 @@ impl Forge for BitbucketClient {
         // `q` form, so the server does the filtering and a page maps one to
         // one onto a server page. Nothing is filtered locally, which is what
         // used to repeat rows when a later page re-read earlier results.
+        //
+        // The PR collection omits the reviewers and their votes by default;
+        // the documented partial-response addition asks for them, so a row
+        // can say how its review stands.
+        if !matches!(filter, ForgePrFilter::ByBranch { .. }) {
+            query.push((
+                "fields",
+                "+values.reviewers,+values.participants".to_owned(),
+            ));
+        }
         match filter {
             ForgePrFilter::Open => {}
             ForgePrFilter::Mine => {
@@ -484,10 +494,6 @@ impl Forge for BitbucketClient {
             ForgePrFilter::ReviewRequested => {
                 let uuid = self.filter_uuid().await?;
                 query.push(("q", format!("reviewers.uuid = {}", quote(&uuid))));
-                // The PR collection omits `reviewers` by default; ask for the
-                // documented partial-response addition so the row can show
-                // who was asked even if the server's filter is lenient.
-                query.push(("fields", "+values.reviewers".to_owned()));
             }
             ForgePrFilter::ByBranch { branch, owner } => {
                 crate::common::refuse_fork_head(repo, None, owner.as_deref())?;
@@ -530,7 +536,6 @@ impl Forge for BitbucketClient {
         }
         pr.commits = self.commit_count(repo, number).await.unwrap_or(0);
         pr.reviewers = map_reviewers(&value);
-        pr.summary.review = aggregate_review(&pr.reviewers);
         Ok(pr)
     }
 
@@ -857,7 +862,7 @@ pub(crate) fn map_pr_summary(repo: &ForgeRepoRef, value: &Value) -> Option<Forge
         closed_at,
         web_url: links_html(value).unwrap_or_default(),
         checks: ForgeChecksState::Unknown,
-        review: ForgeReviewState::Pending,
+        review: aggregate_review(&map_reviewers(value)),
         draft: value["draft"].as_bool().unwrap_or(false),
     })
 }
@@ -927,27 +932,6 @@ fn map_reviewers(pr: &Value) -> Vec<ForgeReview> {
         }
     }
     reviews
-}
-
-fn aggregate_review(reviews: &[ForgeReview]) -> ForgeReviewState {
-    if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::ChangesRequested)
-    {
-        ForgeReviewState::ChangesRequested
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Approved)
-    {
-        ForgeReviewState::Approved
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Commented)
-    {
-        ForgeReviewState::Commented
-    } else {
-        ForgeReviewState::Pending
-    }
 }
 
 fn comment_id(value: &Value) -> Option<u64> {

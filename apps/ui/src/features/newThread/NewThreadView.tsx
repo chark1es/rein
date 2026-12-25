@@ -30,9 +30,9 @@ import { FileDropOverlay, useFileDrop } from "@/components/thread/useFileDrop";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
+import { AttachMenu, offersCamera } from "@/features/attachments/AttachMenu";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { newThreadTrayKey } from "@/features/attachments/persistence";
-import { FILE_ACCEPT } from "@/features/attachments/picker";
 import {
   discardAttachmentDrafts,
   useAttachmentDrafts,
@@ -106,6 +106,7 @@ import {
   readPendingDraftStart,
   writePendingDraftStart,
 } from "@/lib/pendingStarts";
+import { useBackLayer } from "@/lib/platform/backStack";
 import {
   MAX_STASHES,
   popStash,
@@ -959,6 +960,7 @@ export function NewThreadView() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open, home]);
+  useBackLayer(open && !home, closeNewThread);
 
   const target = (): string => (chat ? "" : (fixedWorkspace ?? workspace));
   // A saved start is sent again exactly as it was saved, so the draft's
@@ -1855,6 +1857,9 @@ export function NewThreadView() {
       onRetry={attachments.retry}
     />
   );
+  // A plus on the phone, as T3's phone composer has.
+  const AttachIcon = isPhone ? PlusIcon : PaperclipIcon;
+  const attachIcon = <AttachIcon className="q-icon" strokeWidth={1.5} aria-hidden />;
   const composer = (
     <fieldset
       ref={rootRef}
@@ -1874,7 +1879,6 @@ export function NewThreadView() {
         ref={attachments.inputRef}
         type="file"
         multiple
-        accept={FILE_ACCEPT}
         aria-label={t("newThread.attachFiles")}
         className="sr-only"
         tabIndex={-1}
@@ -1910,22 +1914,29 @@ export function NewThreadView() {
           Send on the trailing edge. rein's mention and enhance sit with
           attach, the stash with the model. */}
       <div className="q-comp-f">
-        <Tip label={offline ? t("newThread.reconnectToAttach") : t("newThread.attachTitle")}>
-          <button
-            type="button"
+        {offersCamera() ? (
+          <AttachMenu
+            label={t("newThread.attachFiles")}
             className="q-ibtn"
             disabled={offline || !boundHost}
-            onClick={attachments.openPicker}
-            aria-label={t("newThread.attachFiles")}
+            onFiles={attachments.openPicker}
+            onPhoto={attachments.onInputChange}
           >
-            {/* A plus on the phone, as T3's phone composer has. */}
-            {isPhone ? (
-              <PlusIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-            ) : (
-              <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-            )}
-          </button>
-        </Tip>
+            {attachIcon}
+          </AttachMenu>
+        ) : (
+          <Tip label={offline ? t("newThread.reconnectToAttach") : t("newThread.attachTitle")}>
+            <button
+              type="button"
+              className="q-ibtn"
+              disabled={offline || !boundHost}
+              onClick={attachments.openPicker}
+              aria-label={t("newThread.attachFiles")}
+            >
+              {attachIcon}
+            </button>
+          </Tip>
+        )}
         {isPhone ? null : (
           <Tip label={t("composer:mention")}>
             <button

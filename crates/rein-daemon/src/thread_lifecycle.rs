@@ -27,24 +27,41 @@ pub struct ThreadLifecycleSettingsStore {
     /// `suggest_next_prompt`, readable without waiting: a harness adapter
     /// asks it from its reader task (ADR-143).
     suggest_next_prompt: std::sync::atomic::AtomicBool,
+    /// The file held something this daemon could not read in full: the next
+    /// save copies it aside before it replaces it.
+    keep_aside: std::sync::atomic::AtomicBool,
 }
 
 impl ThreadLifecycleSettingsStore {
-    /// Loads the settings at `path`; a missing or unreadable file means the
-    /// defaults (7 days, settle on merge, don't keep pull requests).
+    /// Loads the settings at `path`; a missing file means the defaults (7
+    /// days, settle on merge, don't keep pull requests).
+    ///
+    /// A file that cannot be read, or holds a value that is not allowed, never
+    /// means the defaults: the person may have chosen **Never**, and settling
+    /// ends watches and guest links. What can still be read of it is kept, and
+    /// nothing settles on its own unless it says so.
     pub async fn load(path: PathBuf) -> Self {
-        let value = match tokio::fs::read(&path).await {
-            Ok(bytes) => serde_json::from_slice::<ThreadLifecycleSettings>(&bytes)
-                .ok()
-                .filter(ThreadLifecycleSettings::is_valid)
-                .unwrap_or_else(|| {
-                    tracing::warn!(path = %path.display(), "thread lifecycle settings unreadable; using defaults");
-                    ThreadLifecycleSettings::default()
-                }),
-            Err(_) => ThreadLifecycleSettings::default(),
+        let (value, unread) = match tokio::fs::read(&path).await {
+            Ok(bytes) => match serde_json::from_slice::<ThreadLifecycleSettings>(&bytes) {
+                Ok(settings) if settings.is_valid() => (settings, None),
+                Ok(_) => (salvage(&bytes), Some("a value is out of range".to_owned())),
+                Err(error) => (salvage(&bytes), Some(error.to_string())),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (ThreadLifecycleSettings::default(), None)
+            }
+            Err(error) => (never_settling(), Some(error.to_string())),
         };
+        if let Some(reason) = &unread {
+            tracing::warn!(
+                path = %path.display(),
+                %reason,
+                "the thread settings could not be read in full; threads settle on their own only where the file still says so"
+            );
+        }
         Self {
             path: Some(path),
+            keep_aside: std::sync::atomic::AtomicBool::new(unread.is_some()),
             suggest_next_prompt: std::sync::atomic::AtomicBool::new(value.suggests_next_prompt()),
             value: RwLock::new(with_stored_defaults(value, None)),
             thread_groups: tokio::sync::broadcast::channel(8).0,
@@ -56,6 +73,7 @@ impl ThreadLifecycleSettingsStore {
     pub fn in_memory(value: ThreadLifecycleSettings) -> Self {
         Self {
             path: None,
+            keep_aside: std::sync::atomic::AtomicBool::new(false),
             suggest_next_prompt: std::sync::atomic::AtomicBool::new(value.suggests_next_prompt()),
             value: RwLock::new(with_stored_defaults(value, None)),
             thread_groups: tokio::sync::broadcast::channel(8).0,
@@ -160,6 +178,16 @@ impl ThreadLifecycleSettingsStore {
                     .await
                     .map_err(|error| error.to_string())?;
             }
+            if self
+                .keep_aside
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let mut aside = path.clone().into_os_string();
+                aside.push(".corrupt");
+                if let Err(error) = tokio::fs::copy(path, &aside).await {
+                    tracing::warn!(path = %path.display(), %error, "the unreadable thread settings could not be kept aside");
+                }
+            }
             // The same save every small settings file uses: a unique temp
             // name, synced, renamed over the old file, and removed on error.
             let target = path.clone();
@@ -188,9 +216,41 @@ impl ThreadLifecycleSettingsStore {
     }
 }
 
+/// The defaults with nothing settling on its own: what settings that cannot
+/// be read stand for.
+fn never_settling() -> ThreadLifecycleSettings {
+    ThreadLifecycleSettings {
+        auto_settle_after_days: None,
+        settle_on_merge: false,
+        ..ThreadLifecycleSettings::default()
+    }
+}
+
+/// Every setting in `bytes` that can still be read and is allowed, over
+/// [`never_settling`], so one bad value does not discard the others.
+fn salvage(bytes: &[u8]) -> ThreadLifecycleSettings {
+    let mut kept = never_settling();
+    let Ok(serde_json::Value::Object(stored)) = serde_json::from_slice(bytes) else {
+        return kept;
+    };
+    for (name, value) in stored {
+        let Ok(serde_json::Value::Object(mut fields)) = serde_json::to_value(&kept) else {
+            break;
+        };
+        fields.insert(name, value);
+        if let Ok(next) = serde_json::from_value::<ThreadLifecycleSettings>(fields.into())
+            && next.is_valid()
+        {
+            kept = next;
+        }
+    }
+    kept
+}
+
 /// `settings` with what it left out filled in: its snooze options and
 /// **Suggest next prompt** are the ones it carries, else `previous`'s, else
-/// the defaults (T3's snooze options; suggestions on), and the Thread groups
+/// the defaults (T3's snooze options; suggestions on), and so is keeping the
+/// computer awake (ADR-262; on), and the Thread groups
 /// switch is its own, else `previous`'s, else off (ADR-145). A stored file
 /// from before any of them has none, and so does a save from an older client.
 fn with_stored_defaults(
@@ -210,6 +270,9 @@ fn with_stored_defaults(
                 .map(ThreadLifecycleSettings::suggests_next_prompt)
                 .unwrap_or(true),
         );
+    }
+    if settings.keep_awake.is_none() {
+        settings.keep_awake = Some(previous.is_none_or(ThreadLifecycleSettings::keeps_awake));
     }
     if settings.thread_moves.is_none() {
         settings.thread_moves = Some(previous.and_then(|s| s.thread_moves) == Some(true));
@@ -359,6 +422,56 @@ mod tests {
             .filter(|name| name != "thread-lifecycle.json")
             .collect();
         assert!(leftovers.is_empty(), "no temp files: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_settings_file_means_the_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = ThreadLifecycleSettingsStore::load(dir.path().join("missing.json")).await;
+        assert_eq!(missing.get().await.auto_settle_after_days, Some(7));
+        assert!(missing.get().await.settle_on_merge);
+
+        let garbage = dir.path().join("garbage.json");
+        std::fs::write(&garbage, b"\0\0{").expect("garbage");
+        let out_of_range = dir.path().join("range.json");
+        std::fs::write(&out_of_range, br#"{"auto_settle_after_days":200}"#).expect("range");
+        // Reading a directory is an I/O error, not a missing file.
+        let unreadable = dir.path().join("directory.json");
+        std::fs::create_dir(&unreadable).expect("directory");
+        for path in [garbage, out_of_range, unreadable] {
+            let loaded = ThreadLifecycleSettingsStore::load(path.clone())
+                .await
+                .get()
+                .await;
+            assert_eq!(loaded.auto_settle_after_days, None, "{}", path.display());
+            assert!(!loaded.settle_on_merge, "{}", path.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn one_bad_setting_keeps_the_others_and_the_file_is_kept_aside() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("thread-lifecycle.json");
+        let stored = br#"{"auto_settle_after_days":3,"settle_on_merge":true,"continue_after_restart":false,"snooze_presets":[{"kind":"after","minutes":0}]}"#;
+        std::fs::write(&path, stored).expect("file");
+        let store = ThreadLifecycleSettingsStore::load(path.clone()).await;
+        let loaded = store.get().await;
+        assert_eq!(loaded.auto_settle_after_days, Some(3));
+        assert!(loaded.settle_on_merge);
+        assert!(!loaded.continue_after_restart);
+        assert_eq!(
+            loaded.snooze_presets,
+            Some(rein_protocol::default_snooze_presets()),
+            "only the bad options fall back"
+        );
+
+        let aside = dir.path().join("thread-lifecycle.json.corrupt");
+        assert!(!aside.exists(), "nothing replaced the file yet");
+        store.set_thread_groups(true).await.expect("save");
+        assert_eq!(std::fs::read(&aside).expect("kept aside"), stored);
+        // The next save has a good file to replace and leaves the copy alone.
+        store.set_thread_groups(false).await.expect("save again");
+        assert_eq!(std::fs::read(&aside).expect("still there"), stored);
     }
 
     #[tokio::test]
@@ -796,6 +909,7 @@ mod tests {
             thread_groups: Some(false),
             thread_moves: Some(false),
             suggest_next_prompt: Some(false),
+            keep_awake: Some(false),
         };
         store.set(never.clone()).await.unwrap();
         assert!(
@@ -827,6 +941,31 @@ mod tests {
         let store = ThreadLifecycleSettingsStore::load(path).await;
         assert_eq!(store.get().await.suggest_next_prompt, Some(true));
         assert!(store.suggest_next_prompt());
+    }
+
+    /// Keeping the computer awake (ADR-262) is on until the person turns it
+    /// off, and a client that predates it never turns it back on.
+    #[tokio::test]
+    async fn an_older_save_keeps_the_computer_free_to_sleep() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thread-lifecycle.json");
+        let older =
+            r#"{"auto_settle_after_days":14,"settle_on_merge":true,"keep_pull_requests":false}"#;
+        std::fs::write(&path, older).unwrap();
+        let store = ThreadLifecycleSettingsStore::load(path.clone()).await;
+        assert_eq!(store.get().await.keep_awake, Some(true));
+        store
+            .set(ThreadLifecycleSettings {
+                keep_awake: Some(false),
+                ..store.get().await
+            })
+            .await
+            .unwrap();
+        let legacy: ThreadLifecycleSettings = serde_json::from_str(older).unwrap();
+        assert_eq!(legacy.keep_awake, None);
+        assert_eq!(store.set(legacy).await.unwrap().keep_awake, Some(false));
+        let reloaded = ThreadLifecycleSettingsStore::load(path).await;
+        assert!(!reloaded.get().await.keeps_awake());
     }
 
     /// A save from a client that predates **Suggest next prompt** leaves it

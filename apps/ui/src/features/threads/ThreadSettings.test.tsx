@@ -52,6 +52,7 @@ import { coerceThreadSettings, getThreadSettings, setGroupByProject } from "./se
 import {
   AutoSettleSettings,
   GroupByProjectSetting,
+  KeepAwakeSettings,
   RestartSettings,
   SidebarThreadSettings,
   SuggestionSettings,
@@ -296,6 +297,29 @@ describe("Settings → Threads → Suggestions", () => {
       fireEvent.click(toggle);
     });
     await waitFor(() => expect(sent().at(-1)?.suggest_next_prompt).toBe(false));
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+  });
+});
+
+describe("Settings → Threads → Sleep", () => {
+  it("offers no switch where the computer cannot be kept awake", async () => {
+    render(<KeepAwakeSettings />);
+    expect(await screen.findByText(/^rein can't keep .+ awake/)).toBeTruthy();
+    expect(screen.queryByRole("switch")).toBeNull();
+  });
+
+  it("shows the computer's switch and saves turning it off", async () => {
+    stored = { ...stored, keep_awake: true };
+    render(<KeepAwakeSettings />);
+    const toggle = await screen.findByRole("switch", {
+      name: "Keep the computer awake while agents work",
+    });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByText(/^rein can't keep/)).toBeNull();
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    await waitFor(() => expect(sent().at(-1)?.keep_awake).toBe(false));
     expect(toggle.getAttribute("aria-checked")).toBe("false");
   });
 });

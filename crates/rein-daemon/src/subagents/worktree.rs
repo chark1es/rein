@@ -2,9 +2,11 @@
 //!
 //! A worktree-isolated child runs in `<data_dir>/subagents/<subagent id>/worktree`
 //! on its own branch. The parent workspace keeps its checkout, so the child can
-//! build and test without fighting the parent's uncommitted work. On settle the
-//! worktree directory is removed but the branch is kept; cancelling removes the
-//! branch too, because nobody asked for that work.
+//! build and test without fighting the parent's uncommitted work. On settle a
+//! worktree directory that holds nothing git would lose is removed and the
+//! branch is kept; any other stays where it is (ADR-250). Stopping a child
+//! before any of its turns completed removes the directory and the branch,
+//! because nobody asked for that work.
 
 use std::path::{Path, PathBuf};
 
@@ -50,8 +52,15 @@ pub fn reattach(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
             )
         })?;
     }
-    // A removed worktree can leave git metadata that refuses the path.
-    let _ = crate::worktrees::git::run_with_timeout(repo, ["worktree", "prune"], GIT_TIMEOUT);
+    // A folder deleted by hand leaves git's record of it, which refuses the
+    // path. Only this child's own goes: another thread's may be what brings
+    // its worktree back (ADR-264).
+    crate::worktrees::drop_missing_registration(repo, dest, false).map_err(|reason| {
+        format!(
+            "git's record of the subagent's removed checkout {} was not dropped: {reason}",
+            dest.display()
+        )
+    })?;
     let mut command = crate::worktrees::git::git_command();
     command
         .arg("-C")
@@ -135,46 +144,42 @@ pub fn verify(data_dir: &Path, repo: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes the child's worktree at `dest`, and its `branch` too when
-/// `delete_branch`.
+/// Removes the child's worktree at `dest`. With `discard`, whatever it holds
+/// goes, and its `branch` too; otherwise git checks once more that it is clean.
 ///
 /// Only a checkout that passes [`verify`] is removed, and only by `git
 /// worktree remove`: if git refuses, the folder is left where it is and the
 /// reason is returned, never deleted some other way. Anything else at that
-/// path is left as it is too. The caller logs what comes back rather than
-/// turning a finished delegation into a failure the user cannot act on.
+/// path is left as it is too. A refusal never turns a finished delegation into
+/// a failure the user cannot act on.
 pub fn remove(
     data_dir: &Path,
     repo: &Path,
     dest: &Path,
     branch: &str,
-    delete_branch: bool,
+    discard: bool,
 ) -> Result<(), String> {
     use crate::worktrees::git::run_with_timeout;
     let verified = verify(data_dir, repo, dest);
-    // Each call has the tracker's per-command deadline, so a wedged checkout
-    // cannot leave finalize (and the subagent) stuck.
+    // Bounded, so a wedged checkout cannot leave finalize (and the subagent)
+    // stuck.
     let removed = match &verified {
-        Ok(()) => run_with_timeout(
-            repo,
-            [
-                std::ffi::OsStr::new("worktree"),
-                std::ffi::OsStr::new("remove"),
-                std::ffi::OsStr::new("--force"),
-                dest.as_os_str(),
-            ],
-            GIT_TIMEOUT,
-        )
-        .map(drop),
+        Ok(()) => crate::worktrees::worktree_remove_within(repo, dest, discard, GIT_TIMEOUT),
         Err(_) => Ok(()),
     };
-    // A worktree directory that was already removed still leaves git metadata;
-    // prune keeps the parent repository's `git worktree list` honest.
-    let _ = run_with_timeout(repo, ["worktree", "prune"], GIT_TIMEOUT);
-    if delete_branch {
+    let gone = std::fs::symlink_metadata(dest).is_err();
+    // A folder that was already gone leaves git's record of it. Only this
+    // child's own is dropped, never another worktree's.
+    if verified.is_err()
+        && gone
+        && let Err(reason) = crate::worktrees::drop_missing_registration(repo, dest, discard)
+    {
+        tracing::warn!(path = %dest.display(), %reason, "left a subagent's worktree registration in place");
+    }
+    if discard {
         let _ = run_with_timeout(repo, ["branch", "-D", branch], GIT_TIMEOUT);
     }
-    if std::fs::symlink_metadata(dest).is_err() {
+    if gone {
         return Ok(());
     }
     let reason = match (verified, removed) {
@@ -183,13 +188,76 @@ pub fn remove(
         (Ok(()), Ok(())) => "git left it in place".to_owned(),
     };
     tracing::warn!(path = %dest.display(), %reason, "left a subagent's folder in place");
-    Err(format!("left {} in place: {reason}", dest.display()))
+    Err(reason)
 }
 
-/// Files changed in a worktree, read from `git status --porcelain`.
+/// What became of a finished child's checkout.
+#[derive(Debug, Default)]
+pub struct Settled {
+    /// The uncommitted files in it, for the parent's result card.
+    pub changes: Vec<SubagentFileChange>,
+    /// Why it was kept, when it was.
+    pub kept: Option<String>,
+}
+
+/// Settles the checkout of a child whose run ended.
 ///
-/// Call this **before** [`remove`]; it is what the parent's result card shows.
-pub fn changes(worktree: &Path) -> Vec<SubagentFileChange> {
+/// `discard` (a child stopped before any of its turns completed) removes the
+/// checkout and its branch whatever they hold. Otherwise the branch stays, and
+/// the checkout goes only when nothing in it can be lost: git says it is
+/// clean, no git operation is unfinished, its commits are on a branch, and
+/// nothing the child started still runs (`in_use`). Git's own refusal to
+/// remove it is the last word.
+pub fn settle(
+    data_dir: &Path,
+    repo: &Path,
+    dest: &Path,
+    branch: &str,
+    discard: bool,
+    in_use: bool,
+) -> Settled {
+    let mut settled = Settled::default();
+    match verify(data_dir, repo, dest) {
+        Ok(()) => {
+            let changes = changes(dest);
+            if !discard {
+                settled.kept = match &changes {
+                    _ if in_use => Some("work it started may still be using it".into()),
+                    Ok(changes) if changes.is_empty() => {
+                        crate::worktrees::verify_holds_no_loose_work(repo, dest)
+                            .err()
+                            .map(|reason| format!("removing it could lose work ({reason})"))
+                    }
+                    Ok(_) => Some("it has uncommitted changes".into()),
+                    Err(error) => Some(format!(
+                        "git could not say whether it has uncommitted changes ({error})"
+                    )),
+                };
+            }
+            settled.changes = changes.unwrap_or_default();
+        }
+        // What is there could not be confirmed as the child's checkout, so
+        // its files were not read either: it stays as it is.
+        Err(reason) if !discard && std::fs::symlink_metadata(dest).is_ok() => {
+            tracing::warn!(worktree = %dest.display(), %reason, "left a subagent's folder in place");
+            return settled;
+        }
+        // Nothing there, or nothing to keep: `remove` checks again and tidies
+        // git's own records.
+        Err(_) => {}
+    }
+    if settled.kept.is_none()
+        && let Err(reason) = remove(data_dir, repo, dest, branch, discard)
+        && !discard
+    {
+        settled.kept = Some(reason);
+    }
+    settled
+}
+
+/// Files changed in a worktree, read from `git status --porcelain`, or why
+/// git could not say.
+pub fn changes(worktree: &Path) -> Result<Vec<SubagentFileChange>, String> {
     use crate::worktrees::git;
     // The same overrides as the clearing checks (including the mode checks for
     // a checkout on another filesystem), so the result card does not
@@ -207,10 +275,8 @@ pub fn changes(worktree: &Path) -> Vec<SubagentFileChange> {
             "--untracked-files=normal",
             "--ignore-submodules=none",
         ]);
-    let Ok(stdout) = git::run_bytes_with_timeout(worktree, args, GIT_TIMEOUT) else {
-        return Vec::new();
-    };
-    parse_porcelain_z(&stdout)
+    git::run_bytes_with_timeout(worktree, args, GIT_TIMEOUT)
+        .map(|stdout| parse_porcelain_z(&stdout))
 }
 
 /// How long each git call here may take.
@@ -470,12 +536,183 @@ mod tests {
             std::fs::write(dest.join("new.txt"), "work").expect("work");
             verify(data.path(), repo.path(), &dest).expect("still the child's checkout");
             assert!(
-                changes(&dest).iter().any(|change| change.path == "new.txt"),
+                changes(&dest)
+                    .expect("git status")
+                    .iter()
+                    .any(|change| change.path == "new.txt"),
                 "{switch:?}"
             );
-            remove(data.path(), repo.path(), &dest, branch, false).expect("removed");
+            remove(data.path(), repo.path(), &dest, branch, true).expect("removed");
             assert!(!dest.exists(), "{switch:?}");
         }
+    }
+
+    /// A clean `git status` is not enough: commits made on a detached `HEAD`
+    /// and an unfinished git operation live only in the checkout.
+    #[test]
+    fn a_clean_checkout_that_still_holds_work_is_kept() {
+        let repo = repo_with_a_commit();
+        let data = tempfile::tempdir().expect("data");
+        let dest = worktree_path(data.path(), ONE).expect("path");
+        let branch = "rein/sa-one";
+        create(repo.path(), &dest, branch).expect("create");
+        let settle = || settle(data.path(), repo.path(), &dest, branch, false, false);
+
+        git(&dest, &["checkout", "-q", "--detach"]);
+        std::fs::write(dest.join("loose.txt"), "work").expect("work");
+        git(&dest, &["add", "loose.txt"]);
+        git(&dest, &["commit", "-q", "-m", "on no branch"]);
+        let kept = settle().kept.expect("kept");
+        assert!(kept.contains("commits on no branch"), "{kept}");
+        assert!(dest.join("loose.txt").exists());
+
+        git(&dest, &["branch", "found"]);
+        git(&dest, &["bisect", "start"]);
+        let kept = settle().kept.expect("kept");
+        assert!(kept.contains("operation in progress"), "{kept}");
+        assert!(dest.join("loose.txt").exists());
+
+        git(&dest, &["bisect", "reset"]);
+        assert!(settle().kept.is_none());
+        assert!(!dest.exists(), "its commit is on a branch now");
+    }
+
+    /// Git refuses what rein's own look missed, and that keeps the checkout.
+    #[test]
+    fn a_checkout_git_refuses_to_remove_is_reported_as_kept() {
+        let repo = repo_with_a_commit();
+        let data = tempfile::tempdir().expect("data");
+        let dest = worktree_path(data.path(), ONE).expect("path");
+        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        std::fs::write(dest.join("late.txt"), "written after the look").expect("work");
+        let refused = remove(data.path(), repo.path(), &dest, "rein/sa-one", false)
+            .expect_err("git finds the file");
+        assert!(refused.contains("git would not remove it"), "{refused}");
+        assert!(dest.join("late.txt").exists());
+
+        std::fs::remove_file(dest.join("late.txt")).expect("clean again");
+        git(
+            repo.path(),
+            &["worktree", "lock", dest.to_str().expect("utf-8")],
+        );
+        let settled = settle(data.path(), repo.path(), &dest, "rein/sa-one", false, false);
+        let kept = settled.kept.expect("the parent is told");
+        assert!(kept.contains("git would not remove it"), "{kept}");
+        assert!(dest.join("a").exists());
+    }
+
+    /// Settling a child and checking its branch out again touch only its own
+    /// registration: another worktree whose folder is away keeps its one.
+    #[test]
+    fn another_worktrees_registration_is_never_dropped() {
+        let repo = repo_with_a_commit();
+        let data = tempfile::tempdir().expect("data");
+        let other = data.path().join("other");
+        create(repo.path(), &other, "feat/other").expect("another thread's worktree");
+        let away = data.path().join("away");
+        std::fs::rename(&other, &away).expect("its folder is away");
+        let listed = |path: &Path| {
+            let path = crate::worktrees::git::norm_listed(path);
+            crate::worktrees::git::registrations(repo.path())
+                .expect("list")
+                .iter()
+                .any(|registration| registration.path == path)
+        };
+        assert!(listed(&other));
+
+        let dest = worktree_path(data.path(), ONE).expect("path");
+        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        assert!(
+            settle(data.path(), repo.path(), &dest, "rein/sa-one", false, false)
+                .kept
+                .is_none()
+        );
+        assert!(!dest.exists());
+        assert!(listed(&other), "after the settle");
+
+        reattach(repo.path(), &dest, "rein/sa-one").expect("again");
+        std::fs::remove_dir_all(&dest).expect("deleted by hand");
+        assert!(listed(&dest));
+        reattach(repo.path(), &dest, "rein/sa-one").expect("its own stale record is dropped");
+        assert!(dest.join("a").exists());
+        assert!(listed(&other), "after the follow-up");
+
+        std::fs::remove_dir_all(&dest).expect("deleted by hand");
+        settle(data.path(), repo.path(), &dest, "rein/sa-one", true, false);
+        assert!(!listed(&dest), "a discarded child leaves no record");
+        assert!(listed(&other), "after a discard");
+    }
+
+    /// Staged work outlives a folder deleted by hand, so a follow-up does not
+    /// throw it away.
+    #[test]
+    fn a_follow_up_leaves_a_registration_that_holds_work() {
+        let repo = repo_with_a_commit();
+        let data = tempfile::tempdir().expect("data");
+        let dest = worktree_path(data.path(), ONE).expect("path");
+        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        std::fs::write(dest.join("staged.txt"), "staged").expect("work");
+        git(&dest, &["add", "staged.txt"]);
+        std::fs::remove_dir_all(&dest).expect("deleted by hand");
+        let refused = reattach(repo.path(), &dest, "rein/sa-one").expect_err("holds staged work");
+        assert!(refused.contains("has staged changes"), "{refused}");
+    }
+
+    /// A finished child's checkout goes only when nothing in it can be lost:
+    /// uncommitted files, a status git cannot read, and work still running in
+    /// it each keep it. A discarded child's goes with its branch either way.
+    #[test]
+    fn a_finished_checkout_goes_only_when_nothing_in_it_can_be_lost() {
+        let repo = repo_with_a_commit();
+        let data = tempfile::tempdir().expect("data");
+        let dest = worktree_path(data.path(), ONE).expect("path");
+        let branch = "rein/sa-one";
+        let settle =
+            |discard, in_use| settle(data.path(), repo.path(), &dest, branch, discard, in_use);
+        let has_branch = || {
+            crate::worktrees::git::run_with_timeout(
+                repo.path(),
+                ["rev-parse", "--verify", "--quiet", branch],
+                GIT_TIMEOUT,
+            )
+            .is_ok()
+        };
+
+        create(repo.path(), &dest, branch).expect("create");
+        std::fs::write(dest.join("new.txt"), "work").expect("work");
+        let dirty = settle(false, false);
+        assert_eq!(dirty.kept.as_deref(), Some("it has uncommitted changes"));
+        assert_eq!(dirty.changes.len(), 1);
+        assert!(dest.join("new.txt").exists());
+
+        git(&dest, &["add", "new.txt"]);
+        git(&dest, &["commit", "-q", "-m", "work"]);
+        assert!(settle(false, true).kept.is_some(), "work still runs in it");
+        assert!(dest.join("new.txt").exists());
+
+        // An index git cannot read: nothing says the checkout is clean.
+        let index = crate::worktrees::git::run_path_with_timeout(
+            &dest,
+            ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            GIT_TIMEOUT,
+        )
+        .expect("index path");
+        let readable = std::fs::read(&index).expect("index");
+        std::fs::write(&index, b"not an index").expect("break the index");
+        assert!(changes(&dest).is_err());
+        assert!(settle(false, false).kept.is_some());
+        assert!(dest.join("new.txt").exists());
+
+        std::fs::write(&index, readable).expect("mend the index");
+        assert!(settle(false, false).kept.is_none());
+        assert!(!dest.exists(), "a clean checkout is removed");
+        assert!(has_branch(), "and its branch is kept");
+
+        reattach(repo.path(), &dest, branch).expect("again");
+        std::fs::write(dest.join("more.txt"), "unwanted").expect("work");
+        assert!(settle(true, true).kept.is_none());
+        assert!(!dest.exists());
+        assert!(!has_branch(), "a discarded child's branch goes too");
     }
 
     /// When git refuses to remove the checkout, the folder stays: nothing

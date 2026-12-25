@@ -76,6 +76,8 @@
     "terminal": "Terminal",
     "terminalMatches": "Matches the app theme",
     "terminalToggle": "Terminal matches the app theme",
+    "terminalScreenReader": "Terminal text for screen readers",
+    "terminalScreenReaderHint": "Lets a screen reader read what terminals print on this device. Slows long output a little.",
     "math": "Math in replies",
     "mathHint": "Typeset formulas in replies and Markdown previews on this device. Off shows the TeX as written.",
     "language": "Language",
@@ -366,6 +368,22 @@
       "continueHint": "After an update, a crash or a reboot, a turn rein cut short continues on its own when its agent can resume the conversation. The others wait for you to press Continue.",
       "updateDaemon": "Update rein on this computer to continue threads after restarts."
     },
+    "sleep": {
+      "title": "Sleep",
+      "keepAwake": "Keep the computer awake while agents work",
+      "keepAwakeHint": "The computer can go to sleep on its own again a minute after the last agent stops, or while agents only wait for you. The screen still turns off and locks, and closing a laptop's lid still puts it to sleep.",
+      "unavailable": "rein can't keep {{computers}} awake: rein there needs an update, or it runs in WSL, where Windows decides."
+    },
+    "storage": {
+      "title": "Storage",
+      "history": "Thread history",
+      "historyOn": "Thread history on {{computer}}",
+      "hint": "The history file takes {{size}}, and {{free}} of it is no longer used. rein can rebuild the file without that part. No thread or message is deleted. New messages wait until it is done, so do it while no agent works.",
+      "reclaim": "Reclaim space",
+      "reclaiming": "Reclaiming…",
+      "done": "Done. The history file now takes {{size}}.",
+      "failed": "That did not work, and the history is unchanged: {{reason}}"
+    },
     "suggestions": {
       "title": "Suggestions",
       "suggest": "Suggest next prompt",
@@ -438,6 +456,9 @@
       "workspace": "Workspace",
       "workspaceLabel": "Workspace path",
       "harness": "Harness",
+      "effort": "Reasoning effort",
+      "effortUnset": "Not set",
+      "effortHint": "Not set: an existing thread keeps its own level, and a new one uses the model's default.",
       "prompt": "Prompt",
       "enabled": "Enabled",
       "enabledHint": "A paused task keeps its history and URL.",
@@ -1132,7 +1153,7 @@
       "goneRegistration": "No checkout remains on disk; its registration is removed.",
       "skipsUnmerged": "Uncommitted changes or unmerged work are skipped.",
       "skipsUncommitted": "Uncommitted changes are skipped.",
-      "threadResume": "Its thread may still be resumed there."
+      "threadResume": "If rein made it for a thread, the next message there checks the branch out again."
     },
     "force": {
       "button": "Remove anyway",

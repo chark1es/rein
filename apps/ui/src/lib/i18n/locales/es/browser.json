@@ -46,6 +46,14 @@
     "failed": "No se pudo capturar la página. Recárgala e inténtalo de nuevo."
   },
   "computerChanged": "Otro ordenador pasó al frente antes de terminar la captura, así que no se añadió nada. Inténtalo de nuevo.",
+  "download": {
+    "saving": "Guardando {{name}}…",
+    "saved": "{{name}} se guardó en Descargas.",
+    "failed": "{{name}} no terminó de descargarse.",
+    "refused": "{{name}} no se guardó. Una página no puede descargar desde una dirección que esta pestaña no puede abrir, ni más de 8 archivos a la vez.",
+    "refusedAgent": "La página intentó descargar {{name}}. Las pestañas de los agentes no guardan archivos.",
+    "show": "Mostrar en la carpeta"
+  },
   "agent": {
     "using": "{{harness}} está usando esta pestaña.",
     "usingUnnamed": "El agente está usando esta pestaña.",

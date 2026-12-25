@@ -228,6 +228,11 @@ export type ApprovalState = {
    */
   status: "pending" | "sending" | "resolved" | "error" | "unclear";
   decision?: ApprovalDecision;
+  /**
+   * It ended with no answer and nobody named as answering: its turn or
+   * session did (ADR-196).
+   */
+  withdrawn?: boolean;
 };
 
 export type ThreadLog = {
@@ -1062,7 +1067,11 @@ function foldInto(draft: Draft, event: Event, at: string): void {
       const log = writable(draft);
       log.approvals = {
         ...log.approvals,
-        [event.approval_id]: { ...log.approvals[event.approval_id], status: "resolved" },
+        [event.approval_id]: {
+          ...log.approvals[event.approval_id],
+          status: "resolved",
+          ...(event.option_id == null && event.by_device == null ? { withdrawn: true } : {}),
+        },
       };
       return;
     }

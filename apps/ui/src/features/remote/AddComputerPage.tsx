@@ -22,6 +22,7 @@ import { DEFAULT_WS_URL } from "@/lib/client/config";
 import { machineSeed } from "@/lib/entities";
 import { machineEnabled } from "@/lib/host-switch";
 import { formatRelativeTime, i18n } from "@/lib/i18n";
+import { useBackLayer } from "@/lib/platform/backStack";
 import { isHostedWeb } from "@/lib/platform/hosted";
 import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import {
@@ -206,6 +207,7 @@ function ScanOverlay() {
       window.removeEventListener("keydown", onKey);
     };
   }, []);
+  useBackLayer(true, () => void cancelScan());
 
   return createPortal(
     <div className="q-scan" role="dialog" aria-modal="true" aria-labelledby={titleId}>

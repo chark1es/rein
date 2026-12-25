@@ -46,7 +46,8 @@ pin on every write all come from that record.
 | clean, commits the remote lacks, a PR is open or not possible | **Push** |
 | clean, pushed, commits ahead of the default branch, no PR | **Create PR** |
 | clean, a PR is open for the branch | **View PR** |
-| a rebase/merge/cherry-pick (named even though it detaches `HEAD`), detached `HEAD`, diverged, behind, no remote, several remotes and none chosen, nothing to do | off, with the reason on hover |
+| clean, behind the remote branch it pushes to, nothing of its own to push | **Pull** |
+| a rebase/merge/cherry-pick (named even though it detaches `HEAD`), detached `HEAD`, diverged, no remote, several remotes and none chosen, nothing to do | off, with the reason on hover |
 | a chain that could open a PR while the forge has not answered yet | off for that moment, *Checking the forge…* |
 
 "Commits the remote lacks" is the push target's `ahead`, or, for a branch that
@@ -223,7 +224,61 @@ Off the happy path, three things hand over to a dialog instead of guessing:
   button (for example **Commit, push & PR**), *Include unstaged changes* on, a
   line saying why, and **Open settings**. Nothing has run yet.
 - **Pushing the default branch.** A chain that would push the default branch
-  (only **Commit & push** or **Push** can) asks first, as T3 Code does.
+  (only **Commit & push** or **Push** can) asks first, as T3 Code does. When a
+  pull request can be opened from here, the question also offers **Create
+  branch & open PR** (see *A new branch from the default branch*).
+
+### A new branch from the default branch
+
+Threads on the project's own checkout usually start on `main`, where a pull
+request has nothing to open from. **Create branch & open PR** in the question
+above switches the workspace to a new branch and runs the rest from there:
+commit (when there is something to commit), push, pull request.
+
+- The name is suggested by the daemon (status `suggested_branch`): the branch
+  prefix from Settings → Worktrees and the thread's title, with a number when
+  the name is taken here or on the push remote. It can be edited; a name git
+  would refuse, or one that is taken, is refused before anything changes.
+- The switch is `git checkout --no-track -b <name>` at `HEAD`, so hunks chosen
+  with `git add -p`, unstaged edits and new files stay exactly as they are. It
+  works before the first commit too.
+- Commits `main` had not pushed go along. The local `main` is not reset: it
+  keeps them, and the question says so.
+- It is refused during a rebase, merge, cherry-pick or revert, on a detached
+  `HEAD`, and while another thread's turn runs in the same checkout, since the
+  agent there would go on on another branch.
+- The chain that follows is pinned to the new branch, so nothing it writes can
+  reach `main`. When the branch cannot be created, nothing runs.
+
+### Pull
+
+**Pull** (`GitPull`) fetches the remote branch the workspace pushes to and
+fast-forwards to it, and does nothing else: no merge commit, no rebase, and no
+stash, whatever `merge.autoStash` says. It is refused, with the reason, when
+the branch has diverged, during an operation, on a detached `HEAD`, and while
+any turn runs in the checkout. Local edits do not stop it unless the new
+commits touch the same files, ignored ones such as `.env.local` included; git
+then refuses and its message is shown. The button offers it for a clean branch,
+the menu also with uncommitted changes.
+
+"Behind" is counted from what was last fetched, so when the window regains
+focus or the git menu opens, the app shows the status at once and asks the
+daemon to fetch behind it (`GitFetch`). The daemon fetches only the branch the
+workspace pushes to and that remote's default branch (no tags, no submodules,
+`FETCH_HEAD` untouched), at most once a minute per branch for every thread and
+window together. A fetch that fails says nothing and doubles the wait, up to 32
+minutes; the status keeps what git last knew.
+
+These fetches never move the remote-tracking refs, because
+`git push --force-with-lease` takes those for what the person or the agent has
+seen. They go to refs of rein's own under `refs/rein/remote/`, which the status
+counts against until a real fetch, a push or Pull moves the remote-tracking ref.
+Your own `git status` therefore still says what git itself last fetched.
+
+A daemon older than these actions does not send `can_pull` or
+`suggested_branch`, and the app then offers neither.
+
+### When the status is read
 
 The status is re-read when the thread's activity changes (after a short
 settle), when the window regains focus, when the chevron menu opens and after
@@ -239,7 +294,8 @@ is no button; the thread menu opens the panel.
 - the checked-out branch, and its upstream when it has one;
 - how many commits the branch is **ahead** of and **behind** its upstream;
 - the exact counts of **staged**, **unstaged** and **untracked** changes, with
-  up to 100 paths in each list (the count stays exact when the list is capped);
+  up to 100 paths in each list (the count stays exact when the list is capped),
+  each with a checkbox (see *Choosing files*);
 - a rebase, merge or cherry-pick that is in progress, which blocks a commit.
 
 ## Commit
@@ -253,9 +309,54 @@ commit:
 - off — the commit records what is already staged;
 - on — tracked changes and new files are staged first.
 
+What you type and choose is kept for the thread, in memory, until a commit
+takes it: closing the panel, opening another thread or a hook that rejects the
+commit does not lose it. When a chain's commit fails with a message you wrote,
+the toast's **Edit message** opens the panel again with that message, git's
+reason and the same chain.
+
+### Choosing files
+
+Every listed path has a checkbox, all on. Taking some out commits only the
+rest, and **Generate** describes only those. A path listed as both staged and
+unstaged is one choice.
+
+- Without **Include unstaged changes** only the staged files are on offer.
+- A commit of chosen files takes each file whole (`git commit --only`), so a
+  file that is only partly staged is marked, and the panel says so when it
+  would be committed.
+- A staged rename commits both its names (status `staged_renames`).
+- When a list is cut at 100 paths, files cannot be chosen: the ones not shown
+  would silently stay behind. The panel says so.
+- Files taken out stay out across a refresh and a failed commit. A file that
+  appears later is in.
+
+### When a commit is refused or fails
+
 A commit is refused, with the reason, when a rebase, merge or cherry-pick is in
 progress (that is named first, even though a rebase also leaves a detached
 `HEAD`), when the workspace has a detached `HEAD`, or when the index is empty.
+A `git revert` that stopped on a conflict or has more commits to go is refused
+the same way (the panel does not name it beforehand); one prepared with
+`git revert --no-commit` commits.
+
+A file whose merge conflict still has its markers is never committed. `git
+add` marks a conflicted file resolved whatever it holds, and a conflict from
+`git stash pop`, `git merge --squash` or `git cherry-pick -n` leaves no operation
+in progress to notice. So before staging, rein reads each unmerged file the
+commit would take, and refuses, naming the files, when one has both a
+`<<<<<<<` and a `>>>>>>>` line. A `=======` line alone is ordinary text.
+
+A commit that fails after rein staged files for it (a hook said no, nothing to
+commit, a lock) puts the index back as it was: hunks you chose stay chosen and
+new files stay untracked. Only rein's own staging is undone. When a hook or a
+terminal staged something meanwhile, the index is left alone, and when another
+git holds the index lock, the error says that the files are still staged.
+
+Once git has made the commit, or accepted the push, nothing after it can turn
+it into a failure: when the new status cannot be read, the answer describes
+the write itself and the next refresh corrects the rest.
+
 Hooks run for the real commit and the real push: rein never passes
 `--no-verify` to them. A hook that fails stops the commit, and its last lines are
 shown in the panel. A slow hook (a test suite, lint-staged) or an LFS clean filter

@@ -4513,6 +4513,15 @@ mod tests {
         );
         // A daemon dying itself is still restarted.
         assert!(service.lines().any(|line| line == "Restart=on-failure"));
+        // One that cannot open its data is not (ADR-263), and an update's
+        // restart still is.
+        let prevented = format!(
+            "RestartPreventExitStatus={} {}",
+            crate::data_compat::DAMAGED_DATA_EXIT_CODE,
+            crate::data_compat::INCOMPATIBLE_DATA_EXIT_CODE
+        );
+        assert!(service.lines().any(|line| line == prevented), "{rendered}");
+        assert!(!lists_restart_code(&prevented));
     }
 
     /// A fake `systemctl` for the OOM-policy heal: `show` answers `show`, and

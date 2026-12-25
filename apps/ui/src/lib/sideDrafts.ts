@@ -1,0 +1,230 @@
+/**
+ * Unsent words that are not a thread's draft: a queued message open for
+ * editing, and the answers typed for an agent's question or plan (ADR-260).
+ *
+ * They follow the drafts' rules (`drafts.ts`): kept on this device per host
+ * and thread, written soon after typing and when the page is hidden, dropped
+ * after 30 days, and held in memory when storage refuses them. Each entry is
+ * its own key, so two windows on different threads never erase each other's.
+ */
+import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "./drafts";
+import { freeSpareBytes } from "./spareBytes";
+
+/** Entries kept per store; the oldest go first. */
+const MAX_ENTRIES = 100;
+
+type Entry<T> = { value: T; updatedAt: number };
+
+export type SideDrafts<T> = {
+  /** The entry, the same object until it changes; null when there is none. */
+  read: (parts: readonly string[]) => T | null;
+  /** Saves the entry; null removes it at once. */
+  write: (parts: readonly string[], value: T | null) => void;
+  /** Every entry whose key starts with `parts`: the rest of its key, and its value. */
+  list: (parts: readonly string[]) => { rest: string[]; value: T }[];
+  subscribe: (listener: () => void) => () => void;
+  /** Writes what is waiting. */
+  flush: () => void;
+};
+
+function browserStorage(): Storage | null {
+  try {
+    return typeof window === "undefined" ? null : (window.localStorage ?? null);
+  } catch {
+    return null;
+  }
+}
+
+/** A store under `prefix`; `parse` refuses a stored value it cannot use. */
+export function createSideDrafts<T>(
+  prefix: string,
+  parse: (value: unknown) => T | null,
+  now: () => number = Date.now,
+): SideDrafts<T> {
+  const entries = new Map<string, Entry<T>>();
+  const pending = new Set<string>();
+  const listeners = new Set<() => void>();
+  let loaded = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const keyOf = (parts: readonly string[]) =>
+    prefix + parts.map((part) => encodeURIComponent(part).replace(/\./g, "%2E")).join(".");
+
+  function parseEntry(raw: string | null): Entry<T> | null {
+    if (!raw) return null;
+    try {
+      const stored = JSON.parse(raw) as { value?: unknown; updatedAt?: unknown };
+      if (typeof stored?.updatedAt !== "number") return null;
+      const value = parse(stored.value);
+      return value === null ? null : { value, updatedAt: stored.updatedAt };
+    } catch {
+      return null;
+    }
+  }
+
+  function removeStored(key: string): void {
+    try {
+      browserStorage()?.removeItem(key);
+    } catch {
+      // The next load drops it by age.
+    }
+  }
+
+  function load(): void {
+    if (loaded) return;
+    loaded = true;
+    const storage = browserStorage();
+    if (!storage) return;
+    try {
+      const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
+      for (const key of keys) {
+        if (!key?.startsWith(prefix)) continue;
+        const entry = parseEntry(storage.getItem(key));
+        if (entry && now() - entry.updatedAt <= DRAFT_MAX_AGE_MS) entries.set(key, entry);
+        else removeStored(key);
+      }
+    } catch {
+      // Unreadable storage: this page keeps what it is given.
+    }
+    dropOldest();
+  }
+
+  function dropOldest(): void {
+    if (entries.size <= MAX_ENTRIES) return;
+    const oldest = [...entries].sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+    for (const [key] of oldest.slice(0, entries.size - MAX_ENTRIES)) {
+      entries.delete(key);
+      pending.delete(key);
+      removeStored(key);
+    }
+  }
+
+  function flush(): void {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    const storage = browserStorage();
+    if (!storage) return;
+    for (const key of [...pending]) {
+      const entry = entries.get(key);
+      if (!entry) continue;
+      const raw = JSON.stringify(entry);
+      try {
+        try {
+          storage.setItem(key, raw);
+        } catch (error) {
+          // Typed words outrank a spare copy of a file the daemon has.
+          if (!freeSpareBytes(storage)) throw error;
+          storage.setItem(key, raw);
+        }
+        pending.delete(key);
+      } catch {
+        // Full or blocked: the next flush tries again.
+      }
+    }
+  }
+
+  function changed(): void {
+    for (const listener of [...listeners]) listener();
+  }
+
+  if (typeof window !== "undefined") {
+    installDraftFlushHandlers(
+      window,
+      () => typeof document !== "undefined" && document.visibilityState === "hidden",
+      flush,
+    );
+    // Another window saved or removed one.
+    window.addEventListener("storage", (event) => {
+      if (!loaded || !event.key?.startsWith(prefix) || pending.has(event.key)) return;
+      const entry = parseEntry(event.newValue);
+      if (entry) entries.set(event.key, entry);
+      else entries.delete(event.key);
+      changed();
+    });
+  }
+
+  return {
+    read(parts) {
+      load();
+      return entries.get(keyOf(parts))?.value ?? null;
+    },
+    write(parts, value) {
+      load();
+      const key = keyOf(parts);
+      if (value === null) {
+        if (!entries.delete(key)) return;
+        pending.delete(key);
+        removeStored(key);
+      } else {
+        entries.set(key, { value, updatedAt: now() });
+        pending.add(key);
+        dropOldest();
+        if (timer !== null) clearTimeout(timer);
+        timer = setTimeout(flush, DRAFT_WRITE_DELAY_MS);
+      }
+      changed();
+    },
+    list(parts) {
+      load();
+      const start = `${keyOf(parts)}.`;
+      return [...entries]
+        .filter(([key]) => key.startsWith(start))
+        .map(([key, entry]) => ({
+          rest: key.slice(start.length).split(".").map(decodeURIComponent),
+          value: entry.value,
+        }));
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    flush,
+  };
+}
+
+/** The suggestions picked for one question (by `optionKey`) and the words typed. */
+export type QuestionAnswer = { picked: string[]; text: string };
+
+/** What was filled in on an approval's card and not sent. */
+export type ApprovalDraft = {
+  answers: QuestionAnswer[];
+  /** What to change in a plan. */
+  feedback: string;
+  /** Skipped or approved here without these words: they are not handed back. */
+  left?: boolean;
+};
+
+/** By host, thread and approval. */
+export const approvalDrafts = createSideDrafts<ApprovalDraft>(
+  "rein.approval-draft.v1.",
+  (value) => {
+    const draft = value as Partial<ApprovalDraft> | null;
+    if (typeof draft?.feedback !== "string" || !Array.isArray(draft.answers)) return null;
+    const valid = draft.answers.every(
+      (answer) =>
+        typeof answer?.text === "string" &&
+        Array.isArray(answer.picked) &&
+        answer.picked.every((key) => typeof key === "string"),
+    );
+    return valid
+      ? {
+          answers: draft.answers,
+          feedback: draft.feedback,
+          ...(draft.left === true ? { left: true } : {}),
+        }
+      : null;
+  },
+);
+
+/** A queued message's edit that was not saved: the message, and both texts. */
+export type QueuedEdit = { messageId: string; originalText: string; text: string };
+
+/** By host and thread: one queued message is open for editing at a time. */
+export const queuedEdits = createSideDrafts<QueuedEdit>("rein.queued-edit.v1.", (value) => {
+  const edit = value as Partial<QueuedEdit> | null;
+  return typeof edit?.messageId === "string" &&
+    typeof edit.originalText === "string" &&
+    typeof edit.text === "string"
+    ? { messageId: edit.messageId, originalText: edit.originalText, text: edit.text }
+    : null;
+});

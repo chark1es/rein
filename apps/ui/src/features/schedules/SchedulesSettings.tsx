@@ -21,6 +21,7 @@ import {
   type HarnessStore,
   useHarnessStoreOf,
 } from "@/features/harnesses/harnessStore";
+import { keptEffort } from "@/features/models/effortChoice";
 import { ModelField, type RemoteModels } from "@/features/models/ModelField";
 import {
   agentNamesNoModels,
@@ -28,7 +29,7 @@ import {
   modelToSend,
   useModelChoice,
 } from "@/features/models/modelChoice";
-import { catalogKey, useModels } from "@/features/models/modelStore";
+import { catalogKey, detectedModel, useModels } from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
 import {
   EachComputer,
@@ -52,7 +53,14 @@ import { i18n } from "@/lib/i18n";
 import { HARNESS_DEFAULT_MODEL } from "@/lib/models";
 import { getState, openThread, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
 import { type MachineKey, scopedThreadId } from "@/lib/store/machines";
-import { MODE_CHOICES } from "@/lib/threadControls";
+import {
+  effortLabel,
+  isDefaultModelChoice,
+  MODE_CHOICES,
+  modelEffortsOf,
+  newThreadFastSupported,
+  threadEffortChoices,
+} from "@/lib/threadControls";
 import {
   createSchedulesStore,
   DESTINATIONS,
@@ -61,6 +69,7 @@ import {
   describeSchedule,
   destinationHint,
   draftOf,
+  effortKnown,
   emptyDraft,
   formatDateTime,
   frontSchedulesStore,
@@ -96,6 +105,9 @@ const ScheduleComputerContext = createContext<{
 } | null>(null);
 
 const NO_PROJECTS: Project[] = [];
+
+/** The effort picker's value for no level; a level is `level:<name>`. */
+const EFFORT_UNSET = "unset";
 
 function useSchedulesStore(): SchedulesStore {
   return useContext(SchedulesStoreContext) ?? frontSchedulesStore;
@@ -554,6 +566,28 @@ function ScheduleEditor({
   const agent = agentId ? agents.find((entry) => entry.id === agentId) : undefined;
   const agentPicksModel =
     agent?.installed === true && agent.models.length === 0 && agentNamesNoModels(catalog);
+  const canSetEffort = schedules.useSchedules((state) => effortKnown(state.tasks));
+  // The levels the chosen model offers. A stored task's own level stays on
+  // offer while it keeps its model, even before (or without) that list.
+  const models = catalog?.models ?? [];
+  const offeredEfforts = threadEffortChoices(
+    draft.harness,
+    undefined,
+    modelEffortsOf(detectedModel(models, model.trim())),
+    isDefaultModelChoice(model, models) ? agent?.efforts : undefined,
+  );
+  const storedEffort = stored === model ? task?.reasoning_effort : null;
+  const efforts =
+    storedEffort && !keptEffort(storedEffort, offeredEfforts)
+      ? [storedEffort, ...offeredEfforts]
+      : offeredEfforts;
+  const effort = keptEffort(draft.reasoning_effort || null, efforts);
+  // Fast belongs to the model: only a thread that ran it can say it has the
+  // tier. A chosen Fast shows without that too, so it can be turned off.
+  const threads = useApp((state) => sliceFor(on?.key ?? null, state)?.threads);
+  const fastOffered =
+    draft.fast === true ||
+    newThreadFastSupported(draft.harness, draft.host, model, Object.values(threads ?? {}));
   const patch = (next: Partial<ScheduleDraft>) => setDraft({ ...draft, ...next });
   const save = async () => {
     // What the person picked is saved as it is. An untouched field keeps a
@@ -570,6 +604,8 @@ function ScheduleEditor({
           : untouched && agentPicksModel
             ? HARNESS_DEFAULT_MODEL
             : modelToSend(model, modelPicked, isNativeList(catalog)),
+      // Empty clears a level the task had; leaving it out would keep it.
+      ...(canSetEffort ? { reasoning_effort: effort ?? "" } : {}),
     };
     const found = validateDraft(current);
     // Choosing a harness that is not installed is refused; a stored task left
@@ -725,14 +761,16 @@ function ScheduleEditor({
                 : []),
             ]}
             onChange={(value) => {
+              // The fast tier was the last harness's.
+              const noFast = draft.fast ? { fast: false } : {};
               if (value.startsWith("acp:")) {
                 const agent = value.slice(4) || (agents[0]?.id ?? null);
                 // The model starts over on the agent's own default (see
                 // `useModelChoice` above).
-                patch({ harness: "acp", agent_id: agent });
+                patch({ harness: "acp", agent_id: agent, ...noFast });
                 return;
               }
-              patch({ harness: value as HarnessKind, agent_id: null });
+              patch({ harness: value as HarnessKind, agent_id: null, ...noFast });
             }}
           />
         </div>
@@ -761,6 +799,50 @@ function ScheduleEditor({
           />
         </div>
       </div>
+
+      {canSetEffort && efforts.length > 0 ? (
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("schedules.editor.effort")}</div>
+            {effort === null ? <div className="s">{t("schedules.editor.effortHint")}</div> : null}
+          </div>
+          <div className="ctl">
+            <ChipSelect<string>
+              label={t("schedules.editor.effort")}
+              value={effort === null ? EFFORT_UNSET : `level:${effort}`}
+              className="w-47.5"
+              options={[
+                { value: EFFORT_UNSET, label: t("schedules.editor.effortUnset") },
+                ...efforts.map((level) => ({
+                  value: `level:${level}`,
+                  label: effortLabel(level),
+                })),
+              ]}
+              onChange={(value) =>
+                patch({
+                  reasoning_effort: value === EFFORT_UNSET ? null : value.slice("level:".length),
+                })
+              }
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {canSetEffort && fastOffered ? (
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("common:fast")}</div>
+            <div className="s">{t("dialogs:newThread.fastHint")}</div>
+          </div>
+          <div className="ctl">
+            <Switch
+              checked={draft.fast === true}
+              aria-label={t("common:fast")}
+              onCheckedChange={() => patch({ fast: draft.fast !== true })}
+            />
+          </div>
+        </div>
+      ) : null}
 
       <div className="q-field">
         <div className="lab">

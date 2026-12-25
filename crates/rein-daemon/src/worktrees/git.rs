@@ -19,7 +19,9 @@ mod repack;
 
 #[cfg(test)]
 pub(crate) use index_refresh::hold_swaps;
-pub(crate) use index_refresh::{ReadIndex, content_changes, refresh_new_checkout, refreshed_index};
+pub(crate) use index_refresh::{
+    IndexBackup, ReadIndex, Restore, content_changes, refresh_new_checkout, refreshed_index,
+};
 pub(crate) use repack::repack_fetched_objects_when_due;
 
 /// Deadline for every git call the observation watcher makes.
@@ -872,6 +874,38 @@ where
     S: AsRef<OsStr>,
 {
     path_output(run_bytes_with_timeout(dir, args, limit)?)
+}
+
+/// `git log` for a caller that parses what it prints. With
+/// `log.showSignature=true` git writes each signature check to stdout before
+/// the commit (t3code #29124), and `i18n.logOutputEncoding` picks bytes the
+/// caller would decode as UTF-8.
+pub(crate) const LOG: [&str; 3] = ["log", "--no-show-signature", "--encoding=UTF-8"];
+
+/// The branch checked out in `dir`, unborn branches included; `None` for a
+/// detached `HEAD`. An error when git could not say (a timeout keeps
+/// [`timed_out`]'s message).
+///
+/// Never `symbolic-ref --short`: beside a tag of the same name that prints
+/// `heads/<branch>`, which is not the branch's name (t3code #24258).
+pub(crate) fn current_branch(dir: &Path, limit: Duration) -> Result<Option<String>, String> {
+    let (status, stdout, stderr) = run_raw(dir, ["symbolic-ref", "--quiet", "HEAD"], limit)?;
+    match status.code() {
+        Some(0) => Ok(branch_of_ref(&String::from_utf8_lossy(&stdout))),
+        // `--quiet` answers a detached `HEAD` with this status alone.
+        Some(1) => Ok(None),
+        _ => Err(failure_message(status, &stderr)),
+    }
+}
+
+/// The branch a full ref names (`refs/heads/main` is `main`), trimmed;
+/// `None` for anything that is not a branch.
+pub(crate) fn branch_of_ref(reference: &str) -> Option<String> {
+    reference
+        .trim()
+        .strip_prefix("refs/heads/")
+        .filter(|branch| !branch.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 /// A path from git's stdout: one trailing newline stripped, UTF-8 required.

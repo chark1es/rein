@@ -685,6 +685,8 @@ struct ManagedState {
     upstream: Option<Arc<dyn Upstream>>,
     status: McpServerStatusKind,
     last_error: Option<String>,
+    /// What the server was set up without (see [`UpstreamManager::note`]).
+    note: Option<String>,
     attempts: u32,
     /// When the live connection finished its handshake.
     connected_at: Option<Instant>,
@@ -923,6 +925,20 @@ impl UpstreamManager {
         parse_tools(&result)
             .map(|(tools, _)| tools)
             .map_err(UpstreamError::Protocol)
+    }
+
+    /// Says what a server was set up without, such as a variable its import
+    /// could not read. Shown as its error until it connects, and kept beside
+    /// the error of a start that fails. Changing the server clears it.
+    pub async fn note(&self, name: &str, note: String) {
+        let Some(entry) = self.get_entry(name).await else {
+            return;
+        };
+        let mut state = entry.state.lock().await;
+        if state.upstream.is_none() {
+            state.last_error = Some(note.clone());
+        }
+        state.note = Some(note);
     }
 
     /// Runtime status, or `Stopped` when configured but never started.
@@ -1167,6 +1183,7 @@ impl Managed {
                 upstream: None,
                 status: McpServerStatusKind::Stopped,
                 last_error: None,
+                note: None,
                 attempts: 0,
                 connected_at: None,
                 proven: false,
@@ -1337,11 +1354,15 @@ impl Managed {
                 Ok(Arc::clone(&connected.upstream))
             }
             Err(error) => {
+                let error = match &state.note {
+                    Some(note) => format!("{error} ({note})"),
+                    None => error.to_string(),
+                };
                 state.attempts = attempts.saturating_add(1);
                 let delay = restart_delay(&manager.limits, state.attempts);
                 state.next_retry = Some(Instant::now() + delay);
                 state.status = McpServerStatusKind::Error;
-                state.last_error = Some(error.to_string());
+                state.last_error = Some(error.clone());
                 let message = if state.attempts >= MAX_BACKGROUND_STARTS {
                     format!(
                         "{error} (stopped retrying after {} failed starts; it is tried again when an agent uses it or its settings change)",

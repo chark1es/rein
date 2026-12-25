@@ -3347,6 +3347,8 @@ fn webhook_task(daemon: &TestDaemon) -> ScheduleDraft {
         harness: HarnessKind::ClaudeCode,
         agent_id: None,
         model: "fake-model".into(),
+        reasoning_effort: None,
+        fast: None,
         runtime_mode: RuntimeMode::ApprovalRequired,
         prompt: "Review {{body.ref}}".into(),
         schedule: ScheduleSpec::Webhook,

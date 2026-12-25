@@ -9,7 +9,7 @@
 //! ```
 //!
 //! [`OpenCodeParser`] accepts raw SSE lines (and bare JSON values, for tests)
-//! and normalises the session, text, tool, permission, usage and execution
+//! and normalises the session, text, tool, permission, form, usage and execution
 //! events into [`HarnessEvent`]. Unknown event types and fields are ignored:
 //! the v2 surface is marked experimental, and the adapter must survive an
 //! added field rather than fail the turn (ADR-005, ADR-023).
@@ -23,6 +23,7 @@ use rein_protocol::{
 };
 use serde_json::{Value, json};
 
+use super::forms::{DeclinedForm, Form, GLOBAL_OWNER};
 use super::limit;
 use crate::tool_summary::{input_summary, one_line};
 use crate::{HarnessEvent, TurnReport};
@@ -115,7 +116,15 @@ pub struct OpenCodeParser {
     confirmed: HashSet<String>,
     /// Every approval id raised so far, so a reconcile never asks twice.
     seen_approvals: HashSet<String>,
-    limit_seen: bool,
+    /// The questions shown and not settled, by form id, the subagents'
+    /// included: how an answer finds its fields again (ADR-252).
+    forms: HashMap<String, Form>,
+    /// Forms rein cannot show, for the event stream to cancel.
+    declined_forms: Vec<DeclinedForm>,
+    /// OpenCode is retrying a request the provider refused for capacity, and
+    /// the reset it named. Only the execution's failure makes it a limit
+    /// (ADR-252): a retry that works must not pause the thread.
+    pending_limit: Option<limit::LimitSignal>,
     /// Paces the proof of life sent for reasoning, which rein does not show
     /// (ADR-201).
     progress: crate::progress::ProgressThrottle,
@@ -184,8 +193,10 @@ impl OpenCodeParser {
             answering: HashSet::new(),
             confirmed: HashSet::new(),
             seen_approvals: HashSet::new(),
+            forms: HashMap::new(),
+            declined_forms: Vec::new(),
             admission: Default::default(),
-            limit_seen: false,
+            pending_limit: None,
             progress: crate::progress::ProgressThrottle::default(),
             windows: HashMap::new(),
             compaction: None,
@@ -241,7 +252,10 @@ impl OpenCodeParser {
         let created = created_ms(value);
         let mut events = Vec::new();
 
-        if let Some(session_id) = data["sessionID"].as_str() {
+        if let Some(session_id) = data["sessionID"]
+            .as_str()
+            .filter(|session| *session != GLOBAL_OWNER)
+        {
             if let Some(event) = self.ensure_session(session_id) {
                 events.push(event);
             }
@@ -387,9 +401,21 @@ impl OpenCodeParser {
         self.seen_approvals.contains(approval_id)
     }
 
-    /// rein answered an approval: it is no longer open here.
+    /// The question an approval id stands for, while it is not settled.
+    pub(super) fn form(&self, approval_id: &str) -> Option<&Form> {
+        self.forms.get(approval_id)
+    }
+
+    /// The forms rein could not show since the last call, to be cancelled.
+    pub(super) fn take_declined_forms(&mut self) -> Vec<DeclinedForm> {
+        std::mem::take(&mut self.declined_forms)
+    }
+
+    /// rein answered an approval, or it was withdrawn: it is no longer open
+    /// here.
     pub(super) fn note_answered(&mut self, approval_id: &str) {
         self.open_approvals.remove(approval_id);
+        self.forms.remove(approval_id);
     }
 
     /// rein is sending its reply to an approval: a `permission.replied` that
@@ -418,12 +444,18 @@ impl OpenCodeParser {
             .open_approvals
             .iter()
             .filter(|id| before.contains(*id) && !listed.contains(*id))
+            // Filed under no session, so no session's list names it.
+            .filter(|id| {
+                self.forms
+                    .get(*id)
+                    .is_none_or(|form| form.session != GLOBAL_OWNER)
+            })
             .cloned()
             .collect();
         gone.sort();
         gone.into_iter()
             .map(|approval_id| {
-                self.open_approvals.remove(&approval_id);
+                self.note_answered(&approval_id);
                 HarnessEvent::ApprovalWithdrawn { approval_id }
             })
             .collect()
@@ -622,7 +654,8 @@ impl OpenCodeParser {
             "session.tool.success" => self.on_tool_finished(data, false),
             "session.tool.failed" => self.on_tool_finished(data, true),
             "permission.asked" => self.on_permission_asked(data),
-            "permission.replied" => {
+            "form.created" => self.on_form_created(&data["form"]),
+            "permission.replied" | "form.replied" | "form.cancelled" => {
                 let mut events = Vec::new();
                 for key in ["requestID", "permissionID", "id"] {
                     if let Some(id) = data[key].as_str() {
@@ -631,6 +664,7 @@ impl OpenCodeParser {
                             // The reply rein is sending landed.
                             self.confirmed.insert(id.to_owned());
                         } else if open {
+                            self.forms.remove(id);
                             // Settled without a reply rein saw go through: one
                             // that timed out but landed, or an answer from
                             // OpenCode's own UI. The card comes down.
@@ -861,10 +895,7 @@ impl OpenCodeParser {
             .map(str::to_string)
             .unwrap_or_else(|| permission_prompt(action, &resources));
         self.state = AgentState::AwaitingApproval;
-        if self.seen_approvals.len() >= SEEN_APPROVAL_LIMIT {
-            self.seen_approvals.clear();
-        }
-        self.seen_approvals.insert(id.to_string());
+        self.note_seen(id);
         let asker = data["sessionID"].as_str();
         if asker.is_none() || asker == self.session_id.as_deref() {
             self.open_approvals.insert(id.to_string());
@@ -896,7 +927,63 @@ impl OpenCodeParser {
         }]
     }
 
+    /// Remembers an ask, so it is raised once.
+    fn note_seen(&mut self, id: &str) {
+        if self.seen_approvals.len() >= SEEN_APPROVAL_LIMIT {
+            self.seen_approvals.clear();
+        }
+        self.seen_approvals.insert(id.to_string());
+    }
+
+    /// OpenCode asks the person a question and waits for the answer
+    /// (ADR-252). A form rein cannot show is never left open: it is queued to
+    /// be cancelled, and the person is told.
+    fn on_form_created(&mut self, form: &Value) -> Vec<HarnessEvent> {
+        let Some(id) = form["id"].as_str() else {
+            return Vec::new();
+        };
+        if self.seen_approvals.contains(id) {
+            return Vec::new();
+        }
+        self.note_seen(id);
+        let shown = match Form::parse(form) {
+            Ok(shown) => shown,
+            Err(reason) => {
+                self.declined_forms.push(DeclinedForm {
+                    session: form["sessionID"].as_str().unwrap_or_default().to_owned(),
+                    id: id.to_owned(),
+                    message: format!(
+                        "The user's app cannot show this question: it asks for {reason}. \
+                         Ask in your reply instead, or continue without an answer."
+                    ),
+                });
+                return vec![HarnessEvent::Notice {
+                    message: format!(
+                        "OpenCode asked for {reason}, which rein cannot show. \
+                         The question was dismissed and the agent told so."
+                    ),
+                }];
+            }
+        };
+        self.state = AgentState::AwaitingApproval;
+        if shown.session == GLOBAL_OWNER || Some(shown.session.as_str()) == self.session_id() {
+            self.open_approvals.insert(id.to_owned());
+        }
+        let asked = HarnessEvent::ApprovalRequested {
+            approval_id: id.to_owned(),
+            kind: ApprovalKind::Question,
+            prompt: shown.prompt(),
+            options: shown.buttons(),
+            native_subagent: None,
+            questions: shown.questions(),
+        };
+        self.forms.insert(id.to_owned(), shown);
+        vec![asked]
+    }
+
     fn on_step_ended(&mut self, data: &Value, created: Option<f64>) -> Vec<HarnessEvent> {
+        // The provider answered: whatever it refused before is over.
+        self.pending_limit = None;
         let usage = step_usage(data, self.duration_ms(created));
         self.merge_turn_usage(&usage);
         if let Some(finish) = data["finish"].as_str() {
@@ -985,23 +1072,25 @@ impl OpenCodeParser {
         };
         let now = Utc::now();
 
-        if let Some(signal) = limit::detect_limit(error, now) {
+        // The retries OpenCode announced ended here. The failure says whether
+        // it was a limit; one that says nothing is the refusal last retried.
+        let pending = self.pending_limit.take();
+        let signal = match &pending {
+            Some(pending) if error.is_null() => Some(pending.clone()),
+            _ => limit::detect_limit(error, now),
+        };
+        if let Some(signal) = signal {
+            // A wait the last retry already sat out is no reset any more.
+            let reset_at = signal
+                .reset_at
+                .or_else(|| pending.and_then(|pending| pending.reset_at))
+                .filter(|reset| *reset > now);
             self.state = AgentState::RateLimited;
             let usage = self.finish_turn(TurnStatus::Failed, created);
-            // A limit is usually announced twice: once by
-            // `session.retry.scheduled` and again when the execution finally
-            // fails. Pause the thread once, and let the failure close the turn.
-            if self.limit_seen {
-                return vec![HarnessEvent::TurnCompleted {
-                    status: TurnStatus::Failed,
-                    usage,
-                }];
-            }
-            self.limit_seen = true;
             return vec![
                 HarnessEvent::LimitHit {
-                    reset_at: signal.reset_at,
-                    auto_resume: signal.reset_at.is_some(),
+                    reset_at,
+                    auto_resume: reset_at.is_some(),
                 },
                 HarnessEvent::TurnCompleted {
                     status: TurnStatus::Failed,
@@ -1049,21 +1138,12 @@ impl OpenCodeParser {
     fn on_retry_scheduled(&mut self, data: &Value) -> Vec<HarnessEvent> {
         let error = &data["error"];
         let now = Utc::now();
-        let reset_at = limit::event_clock(&data["at"])
+        // A capacity refusal OpenCode is retrying is not a limit yet: it often
+        // works seconds later. It is kept for the execution's end.
+        self.pending_limit = limit::detect_limit(error, now);
+        let next = limit::event_clock(&data["at"])
             .or_else(|| limit::retry_after_reset(error, now))
-            .or_else(|| limit::detect_limit(error, now).and_then(|signal| signal.reset_at));
-
-        if let Some(signal) = limit::detect_limit(error, now) {
-            if self.limit_seen {
-                return Vec::new();
-            }
-            self.limit_seen = true;
-            self.state = AgentState::RateLimited;
-            return vec![HarnessEvent::LimitHit {
-                reset_at: reset_at.or(signal.reset_at),
-                auto_resume: true,
-            }];
-        }
+            .or_else(|| self.pending_limit.as_ref()?.reset_at);
 
         self.state = AgentState::Scheduled;
         // OpenCode counts the first request as attempt 1, so its first retry
@@ -1075,7 +1155,7 @@ impl OpenCodeParser {
         vec![opencode_retry(
             error["message"].as_str().or_else(|| error.as_str()),
             attempt,
-            reset_at,
+            next,
             now,
         )]
     }
@@ -1098,18 +1178,7 @@ impl OpenCodeParser {
                     "{message} {}",
                     status["action"]["message"].as_str().unwrap_or_default()
                 );
-                if let Some(signal) = limit::detect_limit(&Value::String(text), now) {
-                    if self.limit_seen {
-                        return Vec::new();
-                    }
-                    self.limit_seen = true;
-                    self.state = AgentState::RateLimited;
-                    let reset_at = limit::event_clock(&status["next"]).or(signal.reset_at);
-                    return vec![HarnessEvent::LimitHit {
-                        reset_at,
-                        auto_resume: true,
-                    }];
-                }
+                self.pending_limit = limit::detect_limit(&Value::String(text), now);
                 self.state = AgentState::Scheduled;
                 let attempt = status["attempt"]
                     .as_u64()
@@ -1163,7 +1232,7 @@ impl OpenCodeParser {
         self.turn_finish = None;
         self.turn_done = false;
         self.turn_error = None;
-        self.limit_seen = false;
+        self.pending_limit = None;
         self.turn_text = false;
         self.text_deltas.clear();
         self.state = AgentState::Thinking;
@@ -1205,8 +1274,20 @@ impl OpenCodeParser {
         self.turn_open = false;
         self.execution_seen = false;
         self.wants_reconcile = false;
-        // No question outlives the execution that asked it.
-        self.open_approvals.clear();
+        self.pending_limit = None;
+        // No question outlives the execution that asked it. A subagent's own
+        // run, and what it asks, can outlive this turn. So does a form filed
+        // under no session: OpenCode still waits for it, and it is kept for
+        // the refusal the daemon sends for a request the turn left open.
+        for id in std::mem::take(&mut self.open_approvals) {
+            if self
+                .forms
+                .get(&id)
+                .is_some_and(|form| form.session != GLOBAL_OWNER)
+            {
+                self.forms.remove(&id);
+            }
+        }
         let duration_ms = self.duration_ms(created).max(self.turn_usage.duration_ms);
         self.turn_usage.duration_ms = duration_ms;
         let usage = self.turn_usage.clone();
@@ -1692,6 +1773,151 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    fn refused(at_ms: i64, error: Value) -> Value {
+        serde_json::json!({ "sessionID": "ses_1", "attempt": 2, "at": at_ms, "error": error })
+    }
+
+    fn limits(events: &[HarnessEvent]) -> Vec<(Option<DateTime<Utc>>, bool)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::LimitHit {
+                    reset_at,
+                    auto_resume,
+                } => Some((*reset_at, *auto_resume)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn retries(events: &[HarnessEvent]) -> usize {
+        events
+            .iter()
+            .filter(|event| matches!(event, HarnessEvent::ProviderRetry { .. }))
+            .count()
+    }
+
+    /// OpenCode retries a 429 by itself: one that works seconds later never
+    /// was a limit, or the finished thread would be resumed for nothing.
+    #[test]
+    fn a_retried_429_that_works_is_no_limit() {
+        let s = serde_json::json!({ "sessionID": "ses_1" });
+        let error = serde_json::json!({ "type": "provider.rate-limit", "message": "Too many requests", "status": 429 });
+        let events = run(&[
+            ("session.execution.started", s.clone()),
+            (
+                "session.retry.scheduled",
+                refused(Utc::now().timestamp_millis() + 2_000, error),
+            ),
+            (
+                "session.status",
+                serde_json::json!({ "sessionID": "ses_1", "status": { "type": "retry", "attempt": 1, "message": "429 Too Many Requests" } }),
+            ),
+            ("session.execution.succeeded", s),
+        ]);
+        assert!(limits(&events).is_empty(), "{events:?}");
+        assert_eq!(retries(&events), 2);
+        assert_eq!(ends(&events), [TurnStatus::Completed]);
+    }
+
+    /// Retries that end in a failure are one limit, with the reset the
+    /// provider named for a failure that names none.
+    #[test]
+    fn a_retried_429_that_fails_is_one_limit_with_its_reset() {
+        let s = serde_json::json!({ "sessionID": "ses_1" });
+        let reset = Utc::now().timestamp() + 3_600;
+        let error = serde_json::json!({ "type": "provider.rate-limit", "message": "slow down", "status": 429,
+            "response": { "body": format!("{{\"resets_at\":{reset}}}") } });
+        for end in [
+            serde_json::json!({ "sessionID": "ses_1", "error": { "type": "provider.rate-limit", "message": "slow down", "status": 429 } }),
+            s.clone(),
+        ] {
+            let events = run(&[
+                ("session.execution.started", s.clone()),
+                (
+                    "session.retry.scheduled",
+                    refused(Utc::now().timestamp_millis() + 2_000, error.clone()),
+                ),
+                ("session.execution.failed", end),
+            ]);
+            let limits = limits(&events);
+            assert_eq!(limits.len(), 1, "{events:?}");
+            assert_eq!(limits[0].0.map(|at| at.timestamp()), Some(reset));
+            assert!(limits[0].1);
+            assert_eq!(ends(&events), [TurnStatus::Failed]);
+        }
+    }
+
+    /// An overloaded service is not the account's limit, and a failure of
+    /// another kind after a refusal is reported as itself.
+    #[test]
+    fn an_overload_or_another_failure_is_no_limit() {
+        let s = serde_json::json!({ "sessionID": "ses_1" });
+        let overloaded = serde_json::json!({ "type": "provider.rate-limit", "message": "overloaded", "status": 429,
+            "response": { "body": "{\"error\":{\"type\":\"overloaded_error\"}}" } });
+        let limited = serde_json::json!({ "type": "provider.rate-limit", "message": "slow down", "status": 429 });
+        let upstream = serde_json::json!({ "type": "provider.internal", "message": "upstream 502", "status": 502 });
+        for (retried, failed) in [(overloaded.clone(), overloaded), (limited, upstream)] {
+            let events = run(&[
+                ("session.execution.started", s.clone()),
+                (
+                    "session.retry.scheduled",
+                    refused(Utc::now().timestamp_millis() + 2_000, retried),
+                ),
+                (
+                    "session.execution.failed",
+                    serde_json::json!({ "sessionID": "ses_1", "error": failed }),
+                ),
+            ]);
+            assert!(limits(&events).is_empty(), "{events:?}");
+            assert_eq!(retries(&events), 1);
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    HarnessEvent::Error {
+                        retryable: true,
+                        ..
+                    }
+                )),
+                "{events:?}"
+            );
+        }
+    }
+
+    /// The turn's end takes its own questions along; a subagent's stay.
+    #[test]
+    fn a_turns_end_drops_only_its_own_questions() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session("ses_own");
+        for (id, session) in [
+            ("frm_own", "ses_own"),
+            ("frm_any", "global"),
+            ("frm_child", "ses_child"),
+        ] {
+            let events = parser.push_value(&serde_json::json!({
+                "type": "form.created",
+                "data": { "form": { "id": id, "sessionID": session, "title": "Questions",
+                    "fields": [{ "key": "q0", "type": "string", "title": "Name" }] } },
+            }));
+            assert!(
+                matches!(&events[..], [HarnessEvent::ApprovalRequested { .. }]),
+                "{events:?}"
+            );
+        }
+        // No session's list names the one filed under none.
+        let before = parser.open_approvals();
+        let gone = parser.withdraw_missing(&before, &HashSet::new());
+        assert!(
+            matches!(&gone[..], [HarnessEvent::ApprovalWithdrawn { approval_id }] if approval_id == "frm_own"),
+            "{gone:?}"
+        );
+        push_at(&mut parser, "session.execution.succeeded", 2_000.0);
+        assert!(parser.open_approvals().is_empty());
+        // Still to be refused: no execution's end cancels it.
+        assert!(parser.form("frm_any").is_some());
+        assert!(parser.form("frm_child").is_some());
     }
 
     /// Reasoning is not shown, but it keeps the turn's request window open

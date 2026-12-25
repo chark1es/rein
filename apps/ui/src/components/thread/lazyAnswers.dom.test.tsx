@@ -33,6 +33,9 @@ function draft(): QuestionDraft & { written: string[] } {
   const answers = [{ picked: [] as string[], text: "" }];
   return {
     written,
+    feedback: "",
+    setFeedback: () => {},
+    leave: () => {},
     questions: [
       {
         id: "q1",
@@ -74,6 +77,9 @@ describe("approval answers without their chunk", () => {
     const onSend = vi.fn();
     const answers = [{ picked: [] as string[], text: "" }];
     const oneTap: QuestionDraft = {
+      feedback: "",
+      setFeedback: () => {},
+      leave: () => {},
       questions: [
         {
           id: "q1",

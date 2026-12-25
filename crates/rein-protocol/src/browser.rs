@@ -73,11 +73,67 @@ pub enum BrowserOp {
         #[serde(default)]
         submit: bool,
     },
+    /// Wait until the page shows some text, or no longer does. Only for an
+    /// app that offered [`BrowserRequest::Host`]'s `page_actions`.
+    WaitFor {
+        /// The tab.
+        tab: String,
+        /// The text, whatever its case.
+        text: String,
+        /// Wait until it is gone instead.
+        gone: bool,
+        /// How long to wait, in milliseconds.
+        timeout_ms: u32,
+    },
+    /// Press one key. Only for an app that offered `page_actions`.
+    Press {
+        /// The tab.
+        tab: String,
+        /// The key: `Enter`, `Escape`, `Space`, `ArrowUp`, `PageDown`, ...
+        key: String,
+        /// The element to press it on, a `ref` from the snapshot; the one
+        /// with the keyboard when left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        element: Option<String>,
+    },
+    /// Scroll an element into view, or by most of a screenful in a
+    /// direction. Only for an app that offered `page_actions`.
+    Scroll {
+        /// The tab.
+        tab: String,
+        /// The element to bring into view, or whose surroundings scroll.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        element: Option<String>,
+        /// Where to scroll.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        direction: Option<BrowserScroll>,
+    },
     /// Close a tab the agent opened.
     Close {
         /// The tab.
         tab: String,
     },
+}
+
+/// Where a [`BrowserOp::Scroll`] goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserScroll {
+    /// Up most of a screenful.
+    Up,
+    /// Down most of a screenful.
+    Down,
+    /// Left most of a screenful.
+    Left,
+    /// Right most of a screenful.
+    Right,
+    /// To the top.
+    Top,
+    /// To the bottom.
+    Bottom,
 }
 
 impl BrowserOp {
@@ -90,8 +146,20 @@ impl BrowserOp {
             | Self::Screenshot { tab }
             | Self::Click { tab, .. }
             | Self::Type { tab, .. }
+            | Self::WaitFor { tab, .. }
+            | Self::Press { tab, .. }
+            | Self::Scroll { tab, .. }
             | Self::Close { tab } => Some(tab),
         }
+    }
+
+    /// Whether only an app that offered [`BrowserRequest::Host`]'s
+    /// `page_actions` answers it; an older one would leave the call waiting.
+    pub fn is_page_action(&self) -> bool {
+        matches!(
+            self,
+            Self::WaitFor { .. } | Self::Press { .. } | Self::Scroll { .. }
+        )
     }
 }
 
@@ -171,6 +239,11 @@ pub enum BrowserRequest {
     Host {
         /// Whether it hosts.
         enabled: bool,
+        /// Whether it answers `wait_for`, `press` and `scroll` (ADR-259). An
+        /// older app omits it (`false`) and is never sent them.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        page_actions: bool,
     },
     /// The answer to a [`crate::ServerFrame::BrowserCall`] this connection
     /// received. Answered with [`crate::ResponseBody::Ack`].
@@ -222,7 +295,11 @@ mod tests {
             PairScope::Admin
         );
         assert_eq!(
-            BrowserRequest::Host { enabled: true }.required_scope(),
+            BrowserRequest::Host {
+                enabled: true,
+                page_actions: true
+            }
+            .required_scope(),
             PairScope::Terminal
         );
         assert_eq!(
@@ -244,6 +321,26 @@ mod tests {
             serde_json::json!({"op": "type", "tab": "abc", "element": "e3", "text": "hi", "submit": false})
         );
         assert_eq!(op.tab(), Some("abc"));
+        assert!(!op.is_page_action());
+        let press: BrowserOp = serde_json::from_value(
+            serde_json::json!({"op": "press", "tab": "abc", "key": "Escape"}),
+        )
+        .unwrap();
+        assert!(press.is_page_action());
+        assert_eq!(
+            serde_json::to_value(&press).unwrap(),
+            serde_json::json!({"op": "press", "tab": "abc", "key": "Escape"})
+        );
+        // An app from before the page actions offers none.
+        let host: BrowserRequest =
+            serde_json::from_value(serde_json::json!({"type": "host", "enabled": true})).unwrap();
+        assert_eq!(
+            host,
+            BrowserRequest::Host {
+                enabled: true,
+                page_actions: false
+            }
+        );
         let ok: BrowserCallResult =
             serde_json::from_value(serde_json::json!({"result": "ok", "tab": "t1"})).unwrap();
         assert!(matches!(ok, BrowserCallResult::Ok { tab: Some(ref t), .. } if t == "t1"));

@@ -31,14 +31,18 @@
     "steer": "Steer",
     "steerHint": "Goes into the running turn now",
     "choiceDefault": "Current default",
-    "choiceHold": "Hold for Queue or Steer"
+    "choiceHold": "Hold for Queue or Steer",
+    "waiting": "Sending when uploads finish"
   },
   "edit": {
     "title": "Editing a queued message",
-    "titleNoSteer": "Editing a queued message · this agent cannot take it mid-turn"
+    "titleNoSteer": "Editing a queued message · this agent cannot take it mid-turn",
+    "stashed": "The message left the queue before you saved it. Your edit is stashed."
   },
   "attach": {
     "label": "Attach files",
+    "files": "Photos and files",
+    "takePhoto": "Take photo",
     "drop": "Drop files to attach",
     "count_one": "{{count, number}} attached",
     "count_other": "{{count, number}} attached"
@@ -278,7 +282,12 @@
     "tooLarge": "This recording is longer than the host can transcribe (25 MB). Record a shorter one.",
     "connectionLost": "The connection dropped before the host transcribed it. Your recording is kept; press the microphone to send it again.",
     "kept": "Your recording is kept for 10 minutes; press the microphone to send it again.",
-    "sendAgain": "Send the recording again"
+    "sendAgain": "Send the recording again",
+    "muted": "The microphone is muted. Unmute it on the device or in the system settings, then try again.",
+    "nothingHeard": "Nothing was heard",
+    "nothingHeardHint": "Check the microphone, then try again.",
+    "limit": "Dictation reached its limit",
+    "limitHint": "What you said so far is being transcribed. Later words were not recorded."
   },
   "suggestion": {
     "use": "Use suggestion",

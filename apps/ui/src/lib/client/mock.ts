@@ -2050,6 +2050,7 @@ function buildMcpImportPreview(existing: McpServerView[], harness: HarnessKind):
           transport: { type: "http", url: "https://mcp.linear.app/mcp", header_keys: [] },
           origin: "~/.codex/config.toml",
           existing: has("linear"),
+          notes: { off: true, reads: ["bearer_token_env_var"], missing: ["bearer_token_env_var"] },
         },
       ],
       conflicts: [],
@@ -2081,6 +2082,7 @@ function buildMcpImportPreview(existing: McpServerView[], harness: HarnessKind):
         transport,
         origin: "~/.claude.json",
         existing: has("figma"),
+        notes: { reads: ["FIGMA_TOKEN"] },
       },
       {
         name: "chrome-devtools",
@@ -2698,6 +2700,7 @@ class MockDaemon {
     settle_on_merge: true,
     keep_pull_requests: false,
     suggest_next_prompt: true,
+    keep_awake: true,
     snooze_presets: [
       { kind: "after", minutes: 60 },
       { kind: "after", minutes: 180 },
@@ -3350,6 +3353,7 @@ class MockDaemon {
           guarded_delete: true,
           guarded_revert: true,
           fs_search_cancel: true,
+          fs_find_files: true,
           ping: true,
           // The demo daemon runs in this tab, on this device's clock.
           daemon_now: new Date().toISOString(),
@@ -3716,6 +3720,7 @@ class MockDaemon {
           // A save that leaves it out (an older client) keeps the stored value.
           suggest_next_prompt:
             body.settings.suggest_next_prompt ?? this.lifecycleSettings.suggest_next_prompt ?? true,
+          keep_awake: body.settings.keep_awake ?? this.lifecycleSettings.keep_awake ?? true,
         };
         this.ok(frame.id, { type: "thread_lifecycle_settings", settings: this.lifecycleSettings });
         // Turning suggestions off takes every offered one down (ADR-143).

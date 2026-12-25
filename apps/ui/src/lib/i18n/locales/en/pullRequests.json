@@ -54,7 +54,6 @@
   "reviewChip": {
     "changes_requested": "Changes requested",
     "approved": "Approved",
-    "pending": "Review requested",
     "commented": "Review comments"
   },
   "mergeable": {
@@ -73,6 +72,7 @@
     "noAccount": "No {{forge}} account matches this repository",
     "title": "Open a pull request from {{branch}}",
     "description": "The daemon pushes the thread branch when needed and opens the request on {{forge}}.",
+    "thread": "Thread",
     "titleField": "Title",
     "titleLabel": "Pull request title",
     "base": "Base branch",
@@ -175,6 +175,7 @@
     "watching": "Watching this pull request",
     "agentThread": "Agent thread",
     "noAgentThread": "Open a thread in this repository to hand reviews to an agent.",
+    "chooseThread": "Choose a thread",
     "handPr": "Hand PR to agent",
     "noAccount": "No account matches this host.",
     "addOne": "Add one"

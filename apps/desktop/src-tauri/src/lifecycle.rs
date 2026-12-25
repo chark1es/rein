@@ -300,6 +300,11 @@ pub const STARTS_PER_WINDOW: usize = 6;
 /// cannot help.
 pub const INCOMPATIBLE_DATA_EXIT_CODE: i32 = 78;
 
+/// The exit code `reind` uses when its thread history (`events.db`) is damaged
+/// (`rein_daemon::data_compat::DAMAGED_DATA_EXIT_CODE`, ADR-263). It leaves
+/// the file as it is, so starting it again cannot help either.
+pub const DAMAGED_DATA_EXIT_CODE: i32 = 65;
+
 /// Why the local daemon cannot run until something changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -307,6 +312,9 @@ pub enum DaemonFailure {
     /// Its data was written by a newer rein: install that version (or a
     /// newer one) again.
     NewerData,
+    /// Its thread history (`events.db`) is damaged: restore it, or move it
+    /// away to start with an empty one.
+    DamagedData,
 }
 
 /// What the shell does after its sidecar exited on its own.
@@ -324,6 +332,7 @@ pub enum AfterExit {
 pub fn after_exit(code: Option<i32>) -> AfterExit {
     match code {
         Some(INCOMPATIBLE_DATA_EXIT_CODE) => AfterExit::Fail(DaemonFailure::NewerData),
+        Some(DAMAGED_DATA_EXIT_CODE) => AfterExit::Fail(DaemonFailure::DamagedData),
         _ => AfterExit::Restart,
     }
 }
@@ -1228,12 +1237,17 @@ mod tests {
     }
 
     #[test]
-    fn only_newer_data_is_a_permanent_exit() {
+    fn only_data_reind_cannot_open_is_a_permanent_exit() {
         assert_eq!(
             after_exit(Some(INCOMPATIBLE_DATA_EXIT_CODE)),
             AfterExit::Fail(DaemonFailure::NewerData)
         );
         assert_eq!(INCOMPATIBLE_DATA_EXIT_CODE, 78);
+        assert_eq!(
+            after_exit(Some(DAMAGED_DATA_EXIT_CODE)),
+            AfterExit::Fail(DaemonFailure::DamagedData)
+        );
+        assert_eq!(DAMAGED_DATA_EXIT_CODE, 65);
         for code in [None, Some(0), Some(1), Some(75), Some(101), Some(-1)] {
             assert_eq!(after_exit(code), AfterExit::Restart, "{code:?}");
         }

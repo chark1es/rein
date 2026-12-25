@@ -607,7 +607,7 @@ impl ConnectClient {
         proof_key: ProofKey,
     ) -> Result<Self> {
         let data_dir = data_dir.into();
-        let credentials = Credentials::load(&data_dir)?;
+        let credentials = Credentials::load_or_set_aside(&data_dir)?;
         let connect_url = credentials
             .as_ref()
             .map(|credentials| credentials.connect_url.clone());

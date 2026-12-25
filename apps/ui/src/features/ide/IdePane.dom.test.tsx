@@ -1568,4 +1568,19 @@ describe("the search panel (ADR-209)", () => {
       ).toEqual(["search-1"]),
     );
   });
+
+  it("leaves an Escape that something inside already took", async () => {
+    await mount();
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true, shiftKey: true });
+    const input = await screen.findByRole("textbox", { name: "Find in workspace" });
+    const take = (event: Event) => event.preventDefault();
+    input.addEventListener("keydown", take);
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: "Find in workspace" })).toBeTruthy();
+    input.removeEventListener("keydown", take);
+    fireEvent.keyDown(input, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("textbox", { name: "Find in workspace" })).toBeNull(),
+    );
+  });
 });

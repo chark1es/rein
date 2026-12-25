@@ -108,7 +108,7 @@ impl Workloads for SystemWorkloads {
 }
 
 /// The probe for this operating system, if there is one.
-fn platform_probe() -> Option<Arc<dyn Probe>> {
+pub(crate) fn platform_probe() -> Option<Arc<dyn Probe>> {
     #[cfg(target_os = "linux")]
     {
         Some(Arc::new(linux::Proc))
@@ -125,6 +125,14 @@ fn platform_probe() -> Option<Arc<dyn Probe>> {
     {
         None
     }
+}
+
+/// Every process on this computer, for telling what a terminal's shell runs
+/// (ADR-258).
+pub(crate) fn process_table() -> std::io::Result<Vec<ProcessRow>> {
+    platform_probe()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Unsupported))?
+        .processes()
 }
 
 /// Whether discovery is on, from the daemon's environment.

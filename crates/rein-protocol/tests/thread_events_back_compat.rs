@@ -154,6 +154,7 @@ fn lifecycle_settings_default_to_seven_days_and_null_means_never() {
             thread_groups: None,
             thread_moves: None,
             suggest_next_prompt: None,
+            keep_awake: None,
             ..Default::default()
         }
     );
@@ -163,6 +164,8 @@ fn lifecycle_settings_default_to_seven_days_and_null_means_never() {
     // A save from before suggested prompts (ADR-143) leaves the switch out;
     // never stored still reads as on.
     assert!(empty.suggests_next_prompt());
+    // The same for keeping the computer awake (ADR-262).
+    assert!(empty.keeps_awake());
 
     let never: rein_protocol::ThreadLifecycleSettings =
         serde_json::from_value(serde_json::json!({ "auto_settle_after_days": null })).unwrap();

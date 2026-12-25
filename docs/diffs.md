@@ -16,7 +16,8 @@ from a previous mode and no list is invented.
 `Branch` shows the work on this branch, not the base's newer commits. The daemon resolves the base
 in this order:
 
-1. the upstream's default branch (`refs/remotes/<remote>/HEAD`);
+1. the default branch (`refs/remotes/<remote>/HEAD`) of the remote the branch tracks
+   (`branch.<name>.remote`), else of `origin`, else of the first remote by name;
 2. that remote's `main`, then `master`;
 3. a local `main`, then a local `master`.
 
@@ -66,6 +67,15 @@ reads the branch and commit lists again. A commit the agent made a moment ago ap
 reload. Refresh keeps the file a list that is still out was started for, as a base or commit change
 does; it never moves the review back to the file from before the load.
 
+## The diff follows the file
+
+While the pane is open, a change on disk to its file reads the diff again about a third of a second
+later, in place: the old lines stay until the new ones arrive, and the scroll position, the
+selection and a comment being written stay too. In Branch, the file list is read again with it. A
+commit changes no file in the working tree, so an Uncommitted diff is also read again when the
+thread goes quiet after doing something. A commit's own diff never changes and is left alone, and
+anything you pick meanwhile wins over the reread.
+
 ## Review comments
 
 Select a line in any diff mode. Shift-click or Shift+Arrow extends the range. Press `Enter` (or
@@ -77,13 +87,17 @@ remembers the scope it was written against — the turn's id, the commit's sha, 
 name — rather than the label printed above the diff. That label is display text for people to read;
 the daemon prints a short one (the trailing characters of a turn's id, a commit's short sha, the
 base's name), and it may repeat or change without moving a comment. The full request is what
-matches. A branch comparison has one key whichever way its base was chosen: asking for the default
+matches. When the file changes, a comment, or the one you are writing, moves with the lines it quotes to
+where the same lines are now, the nearest ones when there are several. When they are gone, it moves to
+the list below the diff with its text and quote. A comment on only a brace or a blank line stays at its
+number or moves to that list, since the same line is found all over a file.
+A branch comparison has one key whichever way its base was chosen: asking for the default
 and picking the branch that default resolved to are both keyed on the resolved name, so a comment
 stays inline when you switch between the two. The source names itself in the comment: `turn
 0192f0c1` for a turn, `branch vs main` for the branch review, `commit 1a2b3c4` for a commit and
 `uncommitted (HEAD)` for the working tree. A comment written during one turn therefore stays with
 that turn and is not drawn on another turn's diff. Comments for the same file but another scope (or
-on lines hidden by collapsed context) are listed below the diff with the source each was written in,
+on lines the diff does not show) are listed below the diff with the source each was written in,
 so nothing is silently moved to a line it never described. Edit or delete one in place. The pane
 header counts the thread's pending comments, so switching files or modes never hides one. Comments
 live in page memory for the thread; a reload clears them, while diff contents are always re-read
@@ -159,6 +173,11 @@ until you press Send. The comments then leave the pane.
   when the turn was listed) stand in only for a file with no text diff to count. A Branch or
   Commits list kept after switching to Uncommitted or Turn lends nothing to that diff: its rename
   and counts are used only while the diff on screen is the comparison the list describes.
+- **Hide whitespace changes** (`¶` in the diff bar, kept per device) compares lines without their
+  spaces and tabs, so a reindented block is context, drawn as it is now. Only those two characters: a
+  no-break space or a byte-order mark still counts, and so does a final newline. A space inside a
+  string is hidden as well. The bar's counts are then of the lines on screen and say so; the file
+  list's counts stay exact. A file with nothing else changed says `Only spaces or tabs changed`.
 - Syntax colour comes from the grammar the editor uses for the file's extension. A file with no
   grammar, or a side over 512 KiB, is shown plain.
 - A long diff mounts its first 2,000 lines, plus 20 lines either side of every commented line and
@@ -205,6 +224,14 @@ The IDE's editor saves only when you save, and only what you typed in that file.
   older text would otherwise overwrite the newer file without a conflict.
 - Opening a search hit or a file reference in a tab with unsaved edits keeps the edits and only
   moves the cursor to that line.
+- A file an agent changes is read again in its tab without bringing that tab to the front. Text you
+  typed meanwhile is never replaced: the bar above the editor says the file changed on disk, with
+  **Reload** and **Keep mine**.
+- Saving twice quickly saves twice: the second save waits for the first and is based on it, so it is
+  never a conflict with yourself.
+- `⌘F` (`Ctrl+F`) finds in the file, and replaces: `↵` or `F3` goes to the next match, `⇧↵` or `⇧F3`
+  to the previous one, `Esc` closes. The panel and its text stay when you switch tabs or an agent
+  changes the file. `⌘⇧F` searches the whole workspace.
 - A file keeps its line endings. The editor shows every line break the same way, and rein puts the
   file's own endings back when it saves: a CRLF file stays CRLF, even after you save it down to one line
 and undo that. A file is not marked unsaved just

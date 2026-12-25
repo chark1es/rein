@@ -4,8 +4,8 @@
 //! kind passed at construction only changes the label and the capability row.
 //! Two differences are handled explicitly:
 //!
-//! - review threads have no resolved flag in the API, so threads are
-//!   reconstructed from a review's comments and reported as unresolved;
+//! - the API has no review threads, so each inline comment is a thread of its
+//!   own, resolved when the server names who resolved it;
 //! - there is no nested reply endpoint, so a reply is posted as a general
 //!   comment and the capability matrix says `nested_replies: false`.
 //!
@@ -26,9 +26,9 @@ use rein_protocol::{
 use serde_json::{Value, json};
 
 use crate::common::{
-    RequiredSyntax, duration_ms, end_times, finish_checks, gitea_check_status, lenient_datetime,
-    map_commit_gh_like, mark_required, optional_text, parse_datetime, parse_optional_datetime,
-    text, validate_repo,
+    RequiredSyntax, aggregate_review, duration_ms, end_times, finish_checks, gitea_check_status,
+    if_readable, latest_verdicts, lenient_datetime, map_commit_gh_like, mark_required,
+    optional_text, parse_datetime, parse_optional_datetime, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, header_u64, next_link};
@@ -402,7 +402,7 @@ impl Forge for GiteaClient {
             .get_all(&format!("{}/reviews", self.pr_url(repo, number)), 3)
             .await;
         if let Ok(reviews) = reviews {
-            pr.reviewers = reviews.iter().filter_map(map_review).collect();
+            pr.reviewers = latest_verdicts(reviews.iter().filter_map(map_review).collect());
             pr.summary.review = aggregate_review(&pr.reviewers);
         }
         Ok(pr)
@@ -487,11 +487,13 @@ impl Forge for GiteaClient {
             .await?;
         let comments = comments.iter().filter_map(map_comment).collect::<Vec<_>>();
         // Read once: the reviews and their comment threads come from the
-        // same list.
-        let review_values = self
-            .get_all(&format!("{}/reviews", self.pr_url(repo, number)), 3)
-            .await
-            .unwrap_or_default();
+        // same list. A failed read is an error, not an empty list: the watch
+        // would take every old comment for a new one after it.
+        let review_values = if_readable(
+            self.get_all(&format!("{}/reviews", self.pr_url(repo, number)), 3)
+                .await,
+        )?
+        .unwrap_or_default();
         let reviews = review_values
             .iter()
             .filter_map(map_review)
@@ -503,18 +505,18 @@ impl Forge for GiteaClient {
                 continue;
             };
             let url = format!("{}/reviews/{review_id}/comments", self.pr_url(repo, number));
-            if let Ok(values) = self.get_all(&url, 2).await
-                && let Some(thread) = map_review_comments_thread(review_id, &values)
-            {
-                threads.push(thread);
-            }
+            let values = if_readable(self.get_all(&url, 2).await)?.unwrap_or_default();
+            threads.extend(values.iter().filter_map(map_review_comment));
         }
-        if threads.is_empty()
-            && let Ok(values) = self
-                .get_all(&format!("{}/comments", self.pr_url(repo, number)), 3)
-                .await
-        {
-            threads = group_comments_into_threads(&values);
+        if threads.is_empty() {
+            let url = format!("{}/comments", self.pr_url(repo, number));
+            let values = if_readable(self.get_all(&url, 3).await)?.unwrap_or_default();
+            threads.extend(
+                values
+                    .iter()
+                    .filter_map(map_review_comment)
+                    .filter(|thread| !thread.path.is_empty()),
+            );
         }
         Ok(ForgeCommentPage {
             repo: repo.clone(),
@@ -887,8 +889,9 @@ fn map_pr_detail(repo: &ForgeRepoRef, value: &Value) -> Result<ForgePullRequest>
         .unwrap_or_default();
     let mergeable = match value["mergeable"].as_bool() {
         Some(true) => ForgeMergeable::Mergeable,
-        Some(false) => ForgeMergeable::Conflicting,
-        None => ForgeMergeable::Unknown,
+        // Also false for a draft and while the server still checks, so it
+        // does not say there are conflicts.
+        Some(false) | None => ForgeMergeable::Unknown,
     };
     Ok(ForgePullRequest {
         summary,
@@ -950,6 +953,8 @@ fn map_comment(value: &Value) -> Option<ForgeComment> {
 
 fn map_review(value: &Value) -> Option<ForgeReview> {
     let state = match value["state"].as_str().unwrap_or_default() {
+        // A dismissed review keeps the state it was submitted with.
+        _ if value["dismissed"].as_bool() == Some(true) => ForgeReviewState::Dismissed,
         "APPROVED" => ForgeReviewState::Approved,
         "REQUEST_CHANGES" => ForgeReviewState::ChangesRequested,
         "COMMENT" => ForgeReviewState::Commented,
@@ -967,81 +972,48 @@ fn map_review(value: &Value) -> Option<ForgeReview> {
     })
 }
 
-fn map_review_comments_thread(review_id: u64, values: &[Value]) -> Option<ForgeReviewThread> {
-    let first = values.first()?;
-    let path = optional_text(first, "path").unwrap_or_default();
-    let line = first["original_position"]
-        .as_u64()
-        .or_else(|| first["position"].as_u64())
-        .map(|line| line as u32);
-    let comments = values
-        .iter()
-        .filter_map(|value| {
-            Some(ForgeReviewComment {
-                comment_id: value["id"].as_u64()?.to_string(),
-                thread_id: Some(review_id.to_string()),
-                author: text(&value["user"], "login"),
-                body: text(value, "body"),
-                created_at: parse_datetime(&value["created_at"], "created_at").ok()?,
-                updated_at: parse_optional_datetime(value.get("updated_at"), "updated_at")
-                    .ok()
-                    .flatten(),
-                web_url: optional_text(value, "html_url"),
-                path: optional_text(value, "path").unwrap_or_else(|| path.clone()),
-                line,
-                side: ForgeDiffSide::Right,
-                in_reply_to: None,
-            })
-        })
-        .collect();
+/// One inline comment as its own thread. A review can comment on many files,
+/// and the API does not say which comments answer each other.
+fn map_review_comment(value: &Value) -> Option<ForgeReviewThread> {
+    let comment_id = value["id"].as_u64()?.to_string();
+    let path = text(value, "path");
+    // `position` is the line in the new file and `original_position` the line
+    // in the old one; the side the comment is not on reads 0.
+    let line_at = |key: &str| {
+        value[key]
+            .as_u64()
+            .and_then(|line| u32::try_from(line).ok())
+            .filter(|line| *line > 0)
+    };
+    let (line, side) = match (line_at("position"), line_at("original_position")) {
+        (Some(line), _) => (Some(line), ForgeDiffSide::Right),
+        (None, Some(line)) => (Some(line), ForgeDiffSide::Left),
+        (None, None) => (None, ForgeDiffSide::Unknown),
+    };
+    let comment = ForgeReviewComment {
+        comment_id: comment_id.clone(),
+        thread_id: Some(comment_id.clone()),
+        author: text(&value["user"], "login"),
+        body: text(value, "body"),
+        created_at: parse_datetime(&value["created_at"], "created_at").ok()?,
+        updated_at: parse_optional_datetime(value.get("updated_at"), "updated_at")
+            .ok()
+            .flatten(),
+        web_url: optional_text(value, "html_url"),
+        path: path.clone(),
+        line,
+        side,
+        in_reply_to: None,
+    };
     Some(ForgeReviewThread {
-        thread_id: review_id.to_string(),
+        thread_id: comment_id,
         path,
         line,
-        side: ForgeDiffSide::Right,
-        resolved: false,
+        side,
+        resolved: value["resolver"].is_object(),
         outdated: false,
-        comments,
+        comments: vec![comment],
     })
-}
-
-fn group_comments_into_threads(values: &[Value]) -> Vec<ForgeReviewThread> {
-    let mut threads = Vec::new();
-    for value in values {
-        let Some(comment_id) = value["id"].as_u64() else {
-            continue;
-        };
-        let path = optional_text(value, "path").unwrap_or_default();
-        if path.is_empty() {
-            continue;
-        }
-        let comment = ForgeReviewComment {
-            comment_id: comment_id.to_string(),
-            thread_id: Some(comment_id.to_string()),
-            author: text(&value["user"], "login"),
-            body: text(value, "body"),
-            created_at: parse_datetime(&value["created_at"], "created_at")
-                .unwrap_or_else(|_| chrono::Utc::now()),
-            updated_at: parse_optional_datetime(value.get("updated_at"), "updated_at")
-                .ok()
-                .flatten(),
-            web_url: optional_text(value, "html_url"),
-            path: path.clone(),
-            line: value["position"].as_u64().map(|line| line as u32),
-            side: ForgeDiffSide::Right,
-            in_reply_to: None,
-        };
-        threads.push(ForgeReviewThread {
-            thread_id: comment_id.to_string(),
-            path,
-            line: comment.line,
-            side: ForgeDiffSide::Right,
-            resolved: false,
-            outdated: false,
-            comments: vec![comment],
-        });
-    }
-    threads
 }
 
 /// Keeps the newest row of each status context.
@@ -1092,26 +1064,5 @@ fn map_status(value: &Value) -> ForgeCheck {
         duration_ms: duration_ms(created_at.as_ref(), updated_at.as_ref()),
         started_at: created_at,
         completed_at: updated_at,
-    }
-}
-
-fn aggregate_review(reviews: &[ForgeReview]) -> ForgeReviewState {
-    if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::ChangesRequested)
-    {
-        ForgeReviewState::ChangesRequested
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Approved)
-    {
-        ForgeReviewState::Approved
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Commented)
-    {
-        ForgeReviewState::Commented
-    } else {
-        ForgeReviewState::Pending
     }
 }

@@ -298,6 +298,9 @@ function SearchField() {
       <SearchIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
       <input
         type="search"
+        spellCheck={false}
+        autoCapitalize="none"
+        autoCorrect="off"
         value={query}
         placeholder={t("search")}
         aria-label={t("search")}

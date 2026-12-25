@@ -199,6 +199,8 @@ Repositories with submodules get them initialised recursively, so the agent
 does not work in an empty-looking folder. A repository whose `.gitmodules`
 names local paths is allowed to use git's `file` transport for that one
 command; repositories with network remotes keep git's stricter default.
+The checkout before it never enters submodules, so `submodule.recurse=true` in
+your git config does not stop a new worktree.
 
 Only one daemon may use a data folder at a time. It takes an operating-system
 lock when it starts, before restoring threads or finishing any worktree
@@ -317,7 +319,52 @@ running until the daemon has finished, and shows what is left.
 
 Deleting or archiving a thread leaves its checkout alone, and the row stays in
 Settings so you can clear it there afterwards. Clear it when its work is done.
-The branch is kept, so commits stay reachable.
+The branch is kept, so commits stay reachable, and the thread can go on later.
+
+## Going on after the worktree was removed
+
+A thread keeps which branch and commit its worktree had: from the start, after
+every turn, and once more just before a clear. When the folder is gone (cleared
+in Settings, `git worktree remove`, or deleted by hand), the next message checks
+the same branch out at the same path before the agent starts. Submodules, the
+project's checkout hook and its `runOnWorktreeCreate` actions run as for a new
+worktree, since what they installed went with the folder; uncommitted changes
+do not come back. A strip above the composer says the worktree is gone, and
+**Restore now** brings it back without a message
+([ADR-264](decisions.md#adr-264-a-thread-whose-worktree-was-removed-gets-it-back-and-nobody-else-loses-anything)).
+
+rein only takes what is free. Otherwise the turn fails and the strip says why:
+
+- **Something is at the path.** rein never writes to a path that exists, not
+  even to an empty folder.
+- **The branch is checked out elsewhere**, the main checkout included. It stays
+  there; switch that checkout to another branch, then send again.
+- **The branch was deleted.** rein does not make it again by itself. When the
+  repository still holds the last commit the thread had, **Recreate branch**
+  makes the branch there. Commits you added to it later from another checkout
+  are not on it.
+- **Git still keeps work from the worktree.** A folder deleted by hand leaves
+  git's registration, which rein drops for this one path. It does not when the
+  registration is locked, or holds staged changes, a rebase or merge in
+  progress, or commits that are on no branch; the message has the command that
+  gives those up.
+- **The folder that held it is missing**, for a location outside rein's data
+  folder: its drive may not be connected.
+- **The worktree was on no branch** (a detached `HEAD`), or rein does not know
+  its branch, as for a thread cleared by an older version with a generated
+  branch name.
+
+In each of these cases **Move to project…** in the thread menu lets the thread go
+on in a project's own folder instead.
+
+This is for worktrees rein made for a thread, and for that thread's forks and
+side chats, which share its folder. A thread you opened in a worktree of your
+own is left as it was, and a subagent's checkout is its supervisor's
+([subagents.md](subagents.md)).
+
+A restore uses the claim, the recovery record and the rollback of a new
+worktree. If the daemon is killed before the files are written, the next start
+removes the half-made checkout and the next message starts over.
 
 ## Remote hosts
 

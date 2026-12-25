@@ -228,3 +228,35 @@ function lcsLength(a: string[], b: string[]): number {
   }
   return row[b.length] ?? 0;
 }
+
+describe("ignoring whitespace", () => {
+  const kinds = (before: string, after: string) =>
+    computeDiff(before, after, { ignoreWhitespace: true }).map((line) => line.kind);
+
+  it.each([
+    ["an indent", "a\nb\n", "a\n\tb\n", ["context", "context"]],
+    ["trailing space", "a  \n", "a\n", ["context"]],
+    ["a space inside a string", 'x = "a b"\n', 'x = "ab"\n', ["context"]],
+    ["a blank line that gained spaces", "\n", "   \n", ["context"]],
+    ["an indent and an edit", "a\nb\n", "  a\nc\n", ["context", "removed", "added"]],
+    ["a no-break space", "a b\n", "a\u00a0b\n", ["removed", "added"]],
+    ["a byte-order mark", "a\n", "\ufeffa\n", ["removed", "added"]],
+    ["a lost final newline", "a\n", "a", ["removed", "added"]],
+  ])("treats %s as text says", (_name, before, after, expected) => {
+    expect(kinds(before, after)).toEqual(expected);
+  });
+
+  it("draws the new side's text with both line numbers", () => {
+    expect(computeDiff("a\nb\n", "new\na\n  b\n", { ignoreWhitespace: true })[2]).toEqual({
+      kind: "context",
+      text: "  b",
+      oldLine: 2,
+      newLine: 3,
+      whitespaceChanged: true,
+    });
+  });
+
+  it("is off unless asked for", () => {
+    expect(computeDiff("a\n", " a\n").map((line) => line.kind)).toEqual(["removed", "added"]);
+  });
+});

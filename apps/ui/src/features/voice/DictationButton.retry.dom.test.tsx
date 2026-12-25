@@ -221,7 +221,7 @@ describe("a dictation the host failed to transcribe", () => {
     expect(mocks.dismissed).toEqual(["toast-1"]);
   });
 
-  it("keeps a finished recording when the connection drops, and drops one still being made", () => {
+  it("keeps a finished recording when the connection drops, and goes on with one being made", () => {
     const view = render(<ThreadComposer thread="a" />);
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
     act(() => mocks.started[0]?.onPhase("transcribing"));
@@ -238,13 +238,79 @@ describe("a dictation the host failed to transcribe", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send the recording again" }));
     expect(mocks.retried[0]?.recording).toBe(recording);
 
-    // Still recording when it drops: discarded, as before.
+    // Still recording when it drops: it goes on, and Stop is what needs the host.
     act(() => mocks.retried[0]?.callbacks.onText(""));
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
     act(() => mocks.started[1]?.onPhase("listening"));
     view.rerender(<ThreadComposer thread="a" disabled />);
-    expect(mocks.sessions[1]?.discard).toHaveBeenCalledTimes(1);
+    expect(mocks.sessions[1]?.discard).not.toHaveBeenCalled();
     expect(mocks.sessions[1]?.suspend).not.toHaveBeenCalled();
+    // Back before Stop: transcribed as if nothing had happened.
+    view.rerender(<ThreadComposer thread="a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Stop and transcribe" }));
+    act(() => mocks.started[1]?.onPhase("transcribing"));
+    expect(mocks.sessions[1]?.suspend).not.toHaveBeenCalled();
+    act(() => mocks.started[1]?.onText("ship it"));
+    expect(screen.getByLabelText<HTMLTextAreaElement>("draft").value).toBe("ship it");
+
+    // Stopped while the host is still away: kept.
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    act(() => mocks.started[2]?.onPhase("listening"));
+    view.rerender(<ThreadComposer thread="a" disabled />);
+    fireEvent.click(screen.getByRole("button", { name: "Stop and transcribe" }));
+    act(() => mocks.started[2]?.onPhase("transcribing"));
+    expect(mocks.sessions[2]?.suspend).toHaveBeenCalledTimes(1);
+  });
+
+  it("says when nothing was heard, and nothing for one that was discarded", () => {
+    render(<ThreadComposer thread="a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    act(() => mocks.started[0]?.onText("  "));
+    expect(mocks.toast).toHaveBeenCalledTimes(1);
+    expect(mocks.toast.mock.calls[0]?.[0]).toMatchObject({ title: "Nothing was heard" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(mocks.sessions[1]?.discard).toHaveBeenCalledTimes(1);
+    expect(mocks.toast).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the screen on while it listens, and lets go however it ends", async () => {
+    const released = vi.fn(async () => undefined);
+    const request = vi.fn(async () => ({ release: released }));
+    Object.defineProperty(navigator, "wakeLock", { configurable: true, value: { request } });
+    try {
+      const view = render(<ThreadComposer thread="a" />);
+      const start = async (index: number) => {
+        fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+        await act(async () => mocks.started[index]?.onPhase("listening"));
+      };
+      await start(0);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(released).not.toHaveBeenCalled();
+      // The system dropped it while the page was hidden.
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(request).toHaveBeenCalledTimes(2);
+      act(() => mocks.started[0]?.onPhase("transcribing"));
+      expect(released).toHaveBeenCalledTimes(1);
+      act(() => mocks.started[0]?.onText("done"));
+
+      await start(1);
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(released).toHaveBeenCalledTimes(2);
+
+      await start(2);
+      act(() => mocks.started[2]?.onFailure({ kind: "muted" }));
+      expect(released).toHaveBeenCalledTimes(3);
+
+      await start(3);
+      view.unmount();
+      expect(released).toHaveBeenCalledTimes(4);
+    } finally {
+      delete (navigator as { wakeLock?: unknown }).wakeLock;
+    }
   });
 
   it("points at Voice settings, keeping nothing, for a settings or size failure", () => {

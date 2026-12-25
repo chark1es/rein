@@ -2,6 +2,7 @@
 import type { HarnessKind } from "./HarnessKind";
 import type { McpImportCandidate } from "./McpImportCandidate";
 import type { McpImportConflict } from "./McpImportConflict";
+import type { McpImportSkipped } from "./McpImportSkipped";
 
 /**
  * Preview returned before anything is written.
@@ -28,4 +29,8 @@ conflicts: Array<McpImportConflict>,
  * Older daemons omit it (read as `false`) and import every candidate,
  * so a client imports a subset from them one name at a time instead.
  */
-selective: boolean, };
+selective: boolean, 
+/**
+ * Entries that cannot be imported. Older daemons omit them.
+ */
+skipped?: Array<McpImportSkipped>, };

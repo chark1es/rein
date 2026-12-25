@@ -361,6 +361,90 @@ describe("scheduled tasks settings", () => {
     expect(saved[0]).toMatchObject({ model: "default", prompt: "Review again." });
   });
 
+  describe("reasoning effort", () => {
+    const catalog: HarnessModelCatalog = {
+      harness: "claude_code",
+      status: "ready",
+      models: [
+        {
+          id: "claude-sonnet",
+          display_name: null,
+          description: null,
+          is_default: true,
+          efforts: ["low", "high"],
+        },
+      ],
+      source: { kind: "harness" },
+      fetched_at: "2026-11-28T00:00:00.000Z",
+      error: null,
+      refreshing: false,
+      revision: 1,
+    };
+
+    /** Opens the editor of `stored`; returns every draft it saves. */
+    async function editTask(stored: ScheduleTask): Promise<ScheduleDraft[]> {
+      resetModelStoreForTests({ catalogs: { claude_code: catalog }, loaded: true });
+      const saved: ScheduleDraft[] = [];
+      setSchedulesRequesterForTests((request) => {
+        if (request.type === "list_schedules") return ok({ type: "schedules", tasks: [stored] });
+        if (request.type === "update_schedule") {
+          saved.push(request.task);
+          return ok({ type: "schedule_task", task: stored });
+        }
+        return ok({ type: "ack" });
+      });
+      render(<SchedulesSettings />);
+      await screen.findByText("Nightly review");
+      await act(async () => {
+        await pickAction("Nightly review", "Edit Nightly review");
+      });
+      return saved;
+    }
+
+    const effortField = () => screen.queryByRole("combobox", { name: /^Reasoning effort/ });
+    const save = () =>
+      act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save task" }));
+      });
+
+    it("saves the level picked from the model's own list", async () => {
+      const saved = await editTask(task({ reasoning_effort: null, fast: null }));
+      expect(effortField()?.textContent).toContain("Not set");
+      fireEvent.click(effortField() as HTMLElement);
+      expect(screen.queryByRole("option", { name: "Medium" })).toBeNull();
+      await act(async () => {
+        fireEvent.click(await screen.findByRole("option", { name: "High" }));
+      });
+      await save();
+      expect(saved[0]?.reasoning_effort).toBe("high");
+    });
+
+    it("keeps a stored level the list does not name, and clears it by name", async () => {
+      const saved = await editTask(task({ reasoning_effort: "max", fast: null }));
+      expect(effortField()?.textContent).toContain("Max");
+      await save();
+      expect(saved[0]?.reasoning_effort).toBe("max");
+
+      await act(async () => {
+        await pickAction("Nightly review", "Edit Nightly review");
+      });
+      fireEvent.click(effortField() as HTMLElement);
+      await act(async () => {
+        fireEvent.click(await screen.findByRole("option", { name: "Not set" }));
+      });
+      await save();
+      // Empty, not absent: an absent level would keep the stored one.
+      expect(saved[1]?.reasoning_effort).toBe("");
+    });
+
+    it("is not offered by a daemon that would drop it", async () => {
+      const saved = await editTask(task());
+      expect(effortField()).toBeNull();
+      await save();
+      expect(saved[0]).not.toHaveProperty("reasoning_effort");
+    });
+  });
+
   it("defaults a new task to the daemon's time zone, not this device's", async () => {
     setSchedulesRequesterForTests((request) =>
       request.type === "list_schedules"

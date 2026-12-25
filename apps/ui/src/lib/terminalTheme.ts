@@ -42,3 +42,40 @@ export function useTerminalMatchesApp(): boolean {
     () => true,
   );
 }
+
+const SCREEN_READER_KEY = "rein.terminalScreenReader";
+
+function readScreenReader(): boolean {
+  try {
+    return window.localStorage.getItem(SCREEN_READER_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+let screenReader = typeof window === "undefined" ? false : readScreenReader();
+
+/**
+ * Whether terminals keep their text where a screen reader finds it. Off by
+ * default: xterm draws on a canvas, and the copy costs work on every line.
+ */
+export function setTerminalScreenReader(next: boolean): void {
+  screenReader = next;
+  try {
+    window.localStorage.setItem(SCREEN_READER_KEY, String(next));
+  } catch {
+    // Non-fatal: the choice still applies for this session.
+  }
+  for (const listener of listeners) listener();
+}
+
+export function useTerminalScreenReader(): boolean {
+  return useSyncExternalStore(
+    (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    () => screenReader,
+    () => false,
+  );
+}

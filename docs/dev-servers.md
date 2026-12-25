@@ -55,6 +55,11 @@ and what you can switch off. The decision records are ADR-158 and ADR-203 in
   agent server listens the session ends as before. A session is kept this way for at most a day
   since its last activity. If the check itself fails, the session is kept for at most two more
   stretches. A terminal's server keeps nothing: terminals live on their own.
+- **A sleep or a network change ends an idle session early** (ADR-251). When the computer slept, a
+  VPN came up or went down, or it joined another network, the agent's open connection to its
+  provider is dead, and your next message would wait minutes on it. rein ends the idle session
+  after 10 seconds instead, and the next message resumes the conversation. The same check comes
+  first, so a session whose server listens is kept. Windows notices neither.
 - **Settling or archiving a thread still ends everything**, servers included, at once, as does
   stopping the agent with a force stop. With `REIN_PORT_DISCOVERY=0` nothing is listed, so idle
   sessions end on the timeout as before.

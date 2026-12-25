@@ -6438,7 +6438,7 @@ fn the_result_card_lists_untracked_files_whatever_the_config() {
     let linked = fixture.add_worktree("wt-result-card", "result-card-branch");
     run(&linked, &["config", "status.showUntrackedFiles", "no"]);
     std::fs::write(linked.join("left-behind.txt"), "child work\n").expect("work");
-    let changes = crate::subagents::worktree::changes(&linked);
+    let changes = crate::subagents::worktree::changes(&linked).expect("git status");
     assert!(
         changes
             .iter()
@@ -6799,6 +6799,8 @@ fn scheduled_draft(path: &Path) -> rein_protocol::ScheduleDraft {
         harness: HarnessKind::ClaudeCode,
         agent_id: None,
         model: "default".into(),
+        reasoning_effort: None,
+        fast: None,
         runtime_mode: RuntimeMode::ApprovalRequired,
         prompt: "Keep working here".into(),
         schedule: rein_protocol::ScheduleSpec::Every {
@@ -7060,5 +7062,70 @@ async fn a_task_disarmed_on_upgrade_releases_its_checkout() {
     assert!(
         !checkout.exists(),
         "a task disarmed on upgrade no longer keeps the checkout"
+    );
+}
+
+/// The clear forgets the worktree's row, so what brings it back for the
+/// thread's next message is written down before the folder goes (ADR-264).
+#[tokio::test]
+async fn a_cleared_thread_worktree_is_recorded_on_its_thread() {
+    let fixture = Fixture::new();
+    let (tracker, threads, _subagents) =
+        managers(&fixture, vec![Arc::new(FakeHarness::new())]).await;
+    threads.set_worktree_creator(Arc::new(super::create::WorktreeCreator::new(
+        fixture.data_dir(),
+        Arc::new(super::settings::WorktreeSettingsStore::in_memory()),
+    )));
+    let created = threads
+        .create_thread(NewThread {
+            thread_id: None,
+            parent_thread_id: None,
+            subagent_id: None,
+            host: HostId::new("host_local"),
+            harness: HarnessKind::ClaudeCode,
+            agent_id: None,
+            workspace_path: fixture.repo.to_string_lossy().into_owned(),
+            model: "default".into(),
+            prompt: "start".into(),
+            attachments: Vec::new(),
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            reasoning_effort: None,
+            fast: false,
+            worktree: Some(rein_protocol::WorktreeRequest::Named("feat/x".into())),
+            start_from_origin: false,
+            chat: false,
+            start_id: None,
+        })
+        .await
+        .expect("create thread");
+    let thread = created.thread_id;
+    for _ in 0..500 {
+        if !threads.turn_in_flight(&thread).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let path = git::norm(Path::new(&created.summary.workspace_path));
+    // The agent moved on to another branch, which nothing has recorded yet.
+    run(&path, &["checkout", "-q", "-b", "feat/y"]);
+    let outcome = tracker
+        .clear(
+            Some(vec![path.to_string_lossy().into_owned()]),
+            false,
+            false,
+        )
+        .await;
+    assert_eq!(outcome.removed.len(), 1, "{outcome:?}");
+    assert!(!path.exists());
+
+    let missing = threads.missing_worktree(&thread).await.expect("missing");
+    assert_eq!(missing.branch.as_deref(), Some("feat/y"));
+    threads
+        .restore_worktree(&thread, None)
+        .await
+        .expect("restore");
+    assert_eq!(
+        git::run(&path, ["symbolic-ref", "HEAD"]).expect("head"),
+        "refs/heads/feat/y"
     );
 }

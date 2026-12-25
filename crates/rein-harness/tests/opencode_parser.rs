@@ -245,6 +245,7 @@ fn api_errors_surface_as_diagnostics() {
 
 #[test]
 fn rate_limits_are_detected_once_with_a_reset_time() {
+    let started = chrono::Utc::now();
     let (parser, events) = replay("rate_limit.sse");
 
     let limits: Vec<_> = events
@@ -258,11 +259,21 @@ fn rate_limits_are_detected_once_with_a_reset_time() {
         })
         .collect();
     assert_eq!(limits.len(), 1, "one limit per turn: {limits:?}");
-    assert_eq!(
-        limits[0].0.map(|at| at.timestamp_millis()),
-        Some(1_794_549_915_000)
+    // The failure's own wait (60 s), not when OpenCode next retried.
+    let wait = limits[0].0.expect("a reset") - started;
+    assert!(
+        (60..=70).contains(&wait.num_seconds()),
+        "the provider's wait: {wait}"
     );
     assert!(limits[0].1);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, HarnessEvent::ProviderRetry { .. }))
+            .count(),
+        1,
+        "the retry itself is shown on the turn"
+    );
     assert!(
         events
             .iter()

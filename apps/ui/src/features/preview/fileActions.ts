@@ -1,6 +1,8 @@
+import { downloadFile, saveFile } from "@/features/attachments/download";
 import type { HostId } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
-import { i18n } from "@/lib/i18n";
+import { formatNumber, i18n } from "@/lib/i18n";
+import { shareFile, shareRoute } from "@/lib/platform/share";
 import { getClient } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 
@@ -40,10 +42,14 @@ export function decodeBase64(value: string): Uint8Array {
   return bytes;
 }
 
+/** The most an older daemon sends of a file, in the one answer it has for it. */
+const ONE_FRAME_KIB = 360;
+
 /**
- * Saves one workspace file to this device. The daemon sends the bytes in one
- * answer, so a file past its read cap is refused with its size rather than
- * cut short.
+ * Saves one workspace file to this device: a download, or the share sheet in
+ * the phone apps, which cannot download. The daemon streams the bytes
+ * (ADR-256); an older one sends them in one answer and refuses a file past its
+ * read cap rather than cutting it short.
  */
 export async function downloadWorkspaceFile(
   host: HostId,
@@ -51,40 +57,47 @@ export async function downloadWorkspaceFile(
   path: string,
 ): Promise<boolean> {
   const name = path.split(/[\\/]/).pop() || path;
-  try {
-    const response = await getClient().request({
-      type: "fs_read",
-      host,
-      workspace,
-      path,
-      bytes_base64: true,
-    });
-    if (response.type !== "fs_file") return false;
-    const file = response.file;
-    if (file.bytes_omitted === "too_large" || file.bytes_base64 === null) {
-      pushToast({
-        title: i18n.t("ide:workspace.downloadTooLarge", { name }),
-        variant: "error",
-      });
-      return false;
-    }
-    const bytes = decodeBase64(file.bytes_base64);
-    const url = URL.createObjectURL(new Blob([bytes as BlobPart]));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = name;
-    link.rel = "noopener";
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 30_000);
-    return true;
-  } catch (cause) {
+  const failed = (description?: string) => {
     pushToast({
       title: i18n.t("ide:workspace.downloadFailed", { name }),
-      description: toProtoError(cause).message,
+      ...(description ? { description } : {}),
       variant: "error",
     });
     return false;
+  };
+  try {
+    const client = getClient();
+    let bytes: Uint8Array;
+    if (client.fsDownload) {
+      ({ bytes } = await downloadFile(client, { host, workspace, path }));
+    } else {
+      const response = await client.request({
+        type: "fs_read",
+        host,
+        workspace,
+        path,
+        bytes_base64: true,
+      });
+      if (response.type !== "fs_file") return false;
+      const { file } = response;
+      if (file.bytes_omitted === "too_large" || file.bytes_base64 === null) {
+        const limit = `${formatNumber(ONE_FRAME_KIB)} KiB`;
+        pushToast({
+          title: i18n.t("ide:workspace.downloadTooLarge", { name, limit }),
+          variant: "error",
+        });
+        return false;
+      }
+      bytes = decodeBase64(file.bytes_base64);
+    }
+    const file = new File([bytes as BlobPart], name);
+    if (shareRoute() === "native") {
+      const shared = await shareFile(file);
+      return shared === "failed" ? failed() : shared === "shared";
+    }
+    saveFile(file, name);
+    return true;
+  } catch (cause) {
+    return failed(toProtoError(cause).message);
   }
 }

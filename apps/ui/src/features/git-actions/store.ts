@@ -1,3 +1,5 @@
+import { useSyncExternalStore } from "react";
+
 import type {
   ClientRequest,
   GitCommitResult,
@@ -37,6 +39,8 @@ export type CommitText = {
 
 /** A commit message can take a model's whole timeout. */
 const GENERATE_TIMEOUT_MS = 40_000;
+/** The daemon gives a fetch a minute; the status read follows it. */
+const FETCH_TIMEOUT_MS = 100_000;
 /** A hook or a remote may take minutes; keep the socket open for it. */
 export const ACTION_TIMEOUT_MS = 200_000;
 
@@ -76,6 +80,50 @@ export class GitActionsApi {
   async status(threadId: string): Promise<GitThreadStatus> {
     const status = await this.call({ type: "git_status", thread_id: threadId }, "git_status");
     return status.status;
+  }
+
+  /**
+   * The status after fetching what it is counted against, when that is due.
+   * Only for a daemon whose status says `can_pull`.
+   */
+  async fetch(threadId: string): Promise<GitThreadStatus> {
+    const response = await this.call({ type: "git_fetch", thread_id: threadId }, "git_status", {
+      timeoutMs: FETCH_TIMEOUT_MS,
+    });
+    return response.status;
+  }
+
+  /** Fast-forwards the branch; checking out its files can take a while. */
+  async pull(threadId: string, expect: GitTarget): Promise<GitThreadStatus> {
+    const response = await this.call(
+      { type: "git_pull", thread_id: threadId, expect },
+      "git_status",
+      { timeoutMs: COMMIT_TIMEOUT_MS },
+    );
+    return response.status;
+  }
+
+  /** Switches the workspace to a new branch at `HEAD`; its files stay as they are. */
+  async createBranch(threadId: string, name: string, expect: GitTarget): Promise<GitThreadStatus> {
+    const response = await this.call(
+      { type: "git_create_branch", thread_id: threadId, name, expect },
+      "git_status",
+      { timeoutMs: COMMIT_TIMEOUT_MS },
+    );
+    return response.status;
+  }
+
+  /**
+   * Checks a removed worktree out again; `commit` makes its deleted branch
+   * again there. Only for a daemon whose status names a `missing_worktree`.
+   */
+  async restoreWorktree(threadId: string, commit: string | null): Promise<GitThreadStatus> {
+    const response = await this.call(
+      { type: "restore_worktree", thread_id: threadId, ...(commit ? { commit } : {}) },
+      "git_status",
+      { timeoutMs: COMMIT_TIMEOUT_MS },
+    );
+    return response.status;
   }
 
   async commit(
@@ -169,6 +217,49 @@ export class GitActionsApi {
     );
     return { title: response.title, body: response.body, fallback: response.fallback === true };
   }
+}
+
+/**
+ * What a person wrote and chose in one thread's panel, kept until a commit
+ * takes it: closing the panel, another thread or a hook that rejects the
+ * commit never loses it. In memory only, like review comments.
+ */
+export type CommitDraft = {
+  message: string;
+  /** `null` until the person decides. */
+  includeUnstaged: boolean | null;
+  /** Paths taken out of the commit; a file that appears later is in it. */
+  excluded: readonly string[];
+};
+
+const NO_DRAFT: CommitDraft = { message: "", includeUnstaged: null, excluded: [] };
+const drafts = new Map<string, CommitDraft>();
+const draftListeners = new Set<() => void>();
+
+function subscribeDrafts(listener: () => void): () => void {
+  draftListeners.add(listener);
+  return () => draftListeners.delete(listener);
+}
+
+function draftsChanged(): void {
+  for (const listener of draftListeners) listener();
+}
+
+/** Changes one thread's draft. */
+export function editCommitDraft(threadId: string, patch: Partial<CommitDraft>): void {
+  drafts.set(threadId, { ...(drafts.get(threadId) ?? NO_DRAFT), ...patch });
+  draftsChanged();
+}
+
+/** Forgets a thread's draft once a commit took it. */
+export function clearCommitDraft(threadId: string): void {
+  if (drafts.delete(threadId)) draftsChanged();
+}
+
+/** One thread's draft, kept current. */
+export function useCommitDraft(threadId: string): CommitDraft {
+  const read = () => drafts.get(threadId) ?? NO_DRAFT;
+  return useSyncExternalStore(subscribeDrafts, read, read);
 }
 
 /** The live client. */

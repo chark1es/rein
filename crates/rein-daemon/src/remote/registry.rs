@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use rein_protocol::{HostId, PairScope, PairingConfirmation};
@@ -326,6 +327,9 @@ enum ConnectGrant {
 pub struct DeviceRegistry {
     entries: RwLock<HashMap<[u8; KEY_LEN], Entry>>,
     path: Option<PathBuf>,
+    /// The file is there and could not be read, though nothing says that it is
+    /// damaged. Nothing is saved over it in this run, unless it is gone by then.
+    unread: AtomicBool,
     /// Scopes the next direct pairing grants.
     pending_direct: Mutex<Option<Vec<PairScope>>>,
     /// Typed-code pairings waiting for a human to compare the SAS.
@@ -358,6 +362,11 @@ impl DeviceRegistry {
     /// A missing file is an empty registry. A corrupt file is *also* an empty
     /// registry, never an open one: every device must pair again.
     ///
+    /// A file that cannot be read (its permissions, a failing disk) may hold
+    /// every pairing still. It is left as it is, and until a start that can
+    /// read it no change can be saved, so no new device is admitted. Once nothing
+    /// is at the path any more there is no list to protect, and saving works.
+    ///
     /// Connect entries load unverified: connect is the authority for them, and
     /// until this run's first snapshot (or peer report) arrives, a device that
     /// was revoked while the daemon was offline must not be admitted. Direct
@@ -365,6 +374,7 @@ impl DeviceRegistry {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let mut entries = HashMap::new();
+        let mut unread = false;
         match read_secret_file(&path) {
             Ok(Some(bytes)) => match serde_json::from_slice::<Vec<Entry>>(&bytes) {
                 Ok(list) => {
@@ -375,18 +385,31 @@ impl DeviceRegistry {
                         }
                     }
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "the device registry is unreadable; devices must pair again")
+                Err(_) => {
+                    crate::atomic_file::set_aside_secret(&path);
+                    tracing::warn!("the device registry is unreadable; devices must pair again")
                 }
             },
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(%error, "could not read the device registry; devices must pair again")
+                // The next change is saved over this file; keep a damaged one.
+                if crate::atomic_file::secret_is_damaged(&error) {
+                    crate::atomic_file::set_aside_secret(&path);
+                    tracing::warn!(%error, "the device registry is damaged; devices must pair again")
+                } else {
+                    unread = true;
+                    tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "could not read the device registry; it is left as it is, and no device can pair until reind starts with it readable"
+                    )
+                }
             }
         }
         let registry = Self {
             entries: RwLock::new(entries),
             path: Some(path),
+            unread: AtomicBool::new(unread),
             pending_direct: Mutex::new(None),
             confirmations: Mutex::new(Vec::new()),
             clock: ClockCell::default(),
@@ -446,6 +469,19 @@ impl DeviceRegistry {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        if self.unread.load(Ordering::Relaxed) {
+            // A list that can be read by now still holds pairings this run does
+            // not know; only a file that is gone leaves nothing to lose.
+            if matches!(read_secret_file(path), Ok(None)) {
+                self.unread.store(false, Ordering::Relaxed);
+            }
+        }
+        if self.unread.load(Ordering::Relaxed) {
+            return Err(PersistError::new(format!(
+                "the device list {} could not be read when reind started, so nothing is saved over it; make it readable and restart reind",
+                path.display()
+            )));
+        }
         let mut list: Vec<&Entry> = entries.values().collect();
         list.sort_by(|a, b| a.key.cmp(&b.key));
         let body = serde_json::to_vec(&list).map_err(|error| {
@@ -1324,6 +1360,64 @@ mod tests {
 
     fn open_registry(path: &Path) -> DeviceRegistry {
         DeviceRegistry::open(path)
+    }
+
+    /// The devices pair again, but what is left of the old list is kept and
+    /// the next pairing is saved.
+    #[test]
+    fn a_damaged_registry_is_set_aside_and_the_next_pairing_is_saved() {
+        for damaged in crate::atomic_file::DAMAGED {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("devices.json");
+            std::fs::write(&path, damaged).expect("damage");
+            let devices = open_registry(&path);
+            assert!(devices.keys().is_empty());
+            assert_eq!(
+                crate::atomic_file::set_aside_in(dir.path()),
+                [damaged.to_vec()]
+            );
+            devices
+                .insert_direct([7u8; KEY_LEN], vec![PairScope::View])
+                .expect("persist");
+            assert_eq!(open_registry(&path).keys(), [[7u8; KEY_LEN]]);
+        }
+    }
+
+    /// A list that only could not be read still holds every pairing: neither a
+    /// new pairing nor a pending revocation may replace it.
+    #[test]
+    fn a_registry_that_could_not_be_read_is_never_saved_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("devices.json");
+        let (kept, revoked) = ([7u8; KEY_LEN], [8u8; KEY_LEN]);
+        let devices = open_registry(&path);
+        for key in [kept, revoked] {
+            devices
+                .insert_direct(key, vec![PairScope::View])
+                .expect("persist");
+        }
+        devices.remember_revocations(&[revoked]);
+        drop(devices);
+        let list = std::fs::read(&path).expect("list");
+
+        // A folder in the key's place fails the read as a bad disk would.
+        let key = dir.path().join("devices.json.key");
+        let hidden = dir.path().join("hidden");
+        std::fs::rename(&key, &hidden).expect("hide the key");
+        std::fs::create_dir(&key).expect("folder");
+        let devices = open_registry(&path);
+        assert!(devices.keys().is_empty());
+        // It would work again, but what this run knows is not the whole list.
+        std::fs::remove_dir(&key).expect("remove");
+        std::fs::rename(&hidden, &key).expect("restore the key");
+        devices
+            .insert_direct([9u8; KEY_LEN], vec![PairScope::View])
+            .expect_err("nothing is saved over the list");
+        assert!(!devices.is_admitted(&[9u8; KEY_LEN]));
+        assert_eq!(std::fs::read(&path).expect("list"), list);
+        assert!(crate::atomic_file::set_aside_in(dir.path()).is_empty());
+
+        assert_eq!(open_registry(&path).keys(), [kept]);
     }
 
     #[test]

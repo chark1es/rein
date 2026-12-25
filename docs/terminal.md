@@ -1,9 +1,32 @@
 # Terminals
 
 A terminal in rein runs on the computer you choose, inside the daemon (`reind`), and every device
-that opens it sees the same shell (ADR-007). Closing the app or losing the connection leaves the
-shell running; a terminal nobody views is closed after a while (an hour while it runs, a minute
-after it exits, ADR-123).
+that opens it sees the same shell (ADR-007).
+
+## How long a terminal lives
+
+Only the **X** on a terminal's tab ends it, on every device at once. Opening another thread, Inbox or
+Settings, reloading or closing the app, and losing the connection all leave it running, with
+whatever runs in it. When you come back to the thread, on this device or another, its running
+terminals are there as tabs, on the one you had in front (after a reload, the newest). A device
+only takes part in a terminal's size once it has shown its tab. Any device paired with terminal
+access can open, type in and close the terminals of a thread.
+
+A terminal nobody views ends by itself (ADR-123, ADR-258):
+
+| The terminal | Closes |
+| --- | --- |
+| runs a command, in the foreground, as a job or detached (`tmux`, `setsid`) | not while the command runs; then as a shell at its prompt |
+| is a shell at its prompt | after an hour; a minute or so once its thread settles |
+| has exited | after a minute (a failed project action: an hour) |
+
+A thread does not settle by itself while a command you typed runs in one of its terminals. Settle it
+yourself and the command keeps running. Project actions don't hold a thread open: `stopOnSettle` says
+what happens to them. Clearing a worktree closes the shells left at their prompt in it; one that runs
+a command, or that is open on a screen, keeps the worktree in use. Quitting `reind` ends every
+terminal.
+
+What runs inside WSL can't be seen from Windows, so a WSL shell follows the hour whatever it runs.
 
 ## Typing and pasting
 
@@ -15,6 +38,42 @@ stuck paste until the program reads it; closing the terminal always works (ADR-2
 
 When several devices view one terminal, a question the program asks the terminal (its size, its
 colours) gets exactly one answer (ADR-192).
+
+### Keys
+
+| | macOS | Windows | Linux |
+| --- | --- | --- | --- |
+| Copy the selection | `⌘C` | `Ctrl+C` or `Ctrl+Shift+C` | `Ctrl+C` or `Ctrl+Shift+C` |
+| Paste | `⌘V` | `Ctrl+V` or `Ctrl+Shift+V` | `Ctrl+Shift+V` |
+| Find in the terminal | `⌘F` | `Ctrl+Shift+F` | `Ctrl+Shift+F` |
+
+Everything else goes to the program. On Windows and Linux, copying with `Ctrl+C` clears the
+selection, so the next `Ctrl+C` interrupts. On a Mac, `Ctrl+C` and `Ctrl+V` are always the shell's,
+and on Linux `Ctrl+V` is. Find searches as you type and shows the match you are on; `Enter` and
+`Shift+Enter` step through them, and `Escape` goes back to the terminal.
+
+On a phone, drag to scroll; in a full-screen program the drag is a mouse wheel. The key row's `Ctrl`
+applies to the next character you type or arrow you tap, so `Ctrl` then `c` interrupts.
+
+## Links and selected text
+
+- A web address opens in your browser. `localhost` means the terminal's computer, so it opens inside
+  rein, like the same link in a message; hold `Ctrl` or `⌘` for your browser instead.
+- `path:line` (also `path(line,column)` and Python's `File "path", line n`) opens the file in the IDE
+  at that line, when the file is in the thread's workspace. Paths are read against the workspace, not
+  the folder you have changed to, and files Git ignores are not linked. The phone has no IDE, so it
+  links no files.
+- Select output and choose **Add to chat** to put it in the thread's draft as a code block.
+
+**Settings → Appearance → Terminal text for screen readers** keeps the output where a screen reader
+can read it. It is off by default because it slows long output.
+
+## On a distant computer
+
+At first the daemon sends a device 8 chunks or 64 KiB of output ahead of what it has drawn. As the
+device's answers show what the link carries, that grows, up to 64 chunks or 1 MiB, so a program that
+redraws often stays about one round trip behind instead of seconds (ADR-258). A slow link keeps the
+small window, so a redraw never waits behind a long queue.
 
 ## Opening a terminal that is already running
 

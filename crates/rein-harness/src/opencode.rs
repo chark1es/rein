@@ -50,8 +50,14 @@
 //!
 //! OpenCode emits `permission.asked`; the adapter answers with
 //! `POST /api/session/{id}/permission/{request}/reply` using `once`, `always`
-//! or `reject`. The session's permission ruleset is set from
-//! [`SessionSpec::runtime_mode`] immediately after creation.
+//! or `reject`. The session's permission rules are set from
+//! [`SessionSpec::runtime_mode`] and the person's own rules before the first
+//! prompt, and again on a mode switch, for the subagents' sessions too
+//! (`permissions`, ADR-252).
+//!
+//! A question (`form.created`) is answered with
+//! `POST /api/session/{id}/form/{form}/reply` or dismissed with
+//! `DELETE /api/session/{id}/form/{form}?message=…` (`forms`, ADR-252).
 //!
 //! # Interrupt and shutdown
 //!
@@ -80,9 +86,11 @@ use crate::{
     SessionSpec, TurnReport, UserInput,
 };
 
+mod forms;
 #[cfg(test)]
 mod instructions_tests;
 mod limit;
+mod permissions;
 mod protocol;
 mod stream;
 mod subagents;
@@ -280,6 +288,13 @@ impl Harness for OpenCodeHarness {
         let shutting_down = Arc::new(AtomicBool::new(false));
         let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (subscribed_tx, subscribed_rx) = tokio::sync::oneshot::channel();
+        let rules = Arc::new(permissions::SessionRules::new(
+            http.clone(),
+            base_url.clone(),
+            password.clone(),
+            spec.workspace.to_string_lossy().into_owned(),
+            events_tx.downgrade(),
+        ));
         let sse_task = stream::EventStream {
             ctx: stream::StreamContext {
                 http: http.clone(),
@@ -287,6 +302,7 @@ impl Harness for OpenCodeHarness {
                 password: password.clone(),
                 parser: parser.clone(),
                 subagents: subagents.clone(),
+                rules: rules.clone(),
                 timing: stream::StreamTiming::default(),
             },
             workload: child.workload(),
@@ -307,7 +323,18 @@ impl Harness for OpenCodeHarness {
             ),
             tokio::time::timeout(SUBSCRIBE_WAIT, subscribed_rx),
         );
-        let channel_applied = match handshake {
+        // The rules last: nothing runs before the first prompt.
+        let opened = match handshake {
+            Ok(applied) => {
+                let session_id = lock(&parser).session_id().map(str::to_owned);
+                rules
+                    .open(&session_id.unwrap_or_default(), spec.runtime_mode)
+                    .await
+                    .map(|()| applied)
+            }
+            Err(error) => Err(error),
+        };
+        let channel_applied = match opened {
             Ok(applied) => applied,
             Err(error) => {
                 shutting_down.store(true, Ordering::SeqCst);
@@ -359,6 +386,8 @@ impl Harness for OpenCodeHarness {
                 .map(|block| block.fp.clone()),
             entry_refresh_off: false,
             channel_applied,
+            rules,
+            runtime_mode: spec.runtime_mode,
         }))
     }
 }
@@ -391,6 +420,10 @@ pub struct OpenCodeSession {
     /// A mid-session PUT failed: the entry is not tried again in this
     /// session, and the daemon's in-message update carries later changes.
     entry_refresh_off: bool,
+    /// The permission rules of the session and its subagents.
+    rules: Arc<permissions::SessionRules>,
+    /// The mode whose rules the session has now.
+    runtime_mode: RuntimeMode,
 }
 
 impl OpenCodeSession {
@@ -618,25 +651,22 @@ impl HarnessSession for OpenCodeSession {
 
     async fn set_runtime_mode(&mut self, mode: RuntimeMode) -> Result<(), HarnessError> {
         self.ensure_open()?;
-        let session_id = self
-            .current_session_id()
-            .ok_or_else(|| HarnessError::Transport {
+        let missed = self
+            .rules
+            .switch(mode, || lock(&self.subagents).children())
+            .await?;
+        // A running subagent that keeps wider rules than the person just asked
+        // for must not go unsaid. `runtime_mode` stays, so a retry is again a
+        // narrowing.
+        if missed > 0 && access(mode) < access(self.runtime_mode) {
+            return Err(HarnessError::Transport {
                 harness: self.kind,
-                message: "opencode session has no server session id".into(),
-            })?;
-        let response = self
-            .http
-            .patch(format!("{}/api/session/{session_id}", self.base_url))
-            .basic_auth("opencode", Some(self.password.as_str()))
-            .timeout(REQUEST_TIMEOUT)
-            .json(&json!({ "permissions": permissions_for(mode) }))
-            .send()
-            .await
-            .map_err(|error| HarnessError::Transport {
-                harness: self.kind,
-                message: format!("opencode permission switch failed: {error}"),
-            })?;
-        ensure_success(response, "permission switch", self.kind).await?;
+                message: format!(
+                    "{missed} running subagent(s) could not be switched and may keep the earlier access; try again or stop them"
+                ),
+            });
+        }
+        self.runtime_mode = mode;
         Ok(())
     }
 
@@ -790,8 +820,64 @@ impl HarnessSession for OpenCodeSession {
         let child = lock(&self.subagents)
             .approval_session(approval_id)
             .map(str::to_owned);
-        let asker = child.clone().unwrap_or(session_id);
-        let reply = permission_decision(decision, option_id);
+        // A question is answered from its form, under the owner it is filed
+        // under (ADR-252).
+        let form = lock(&self.parser).form(approval_id).cloned();
+        let (operation, request) = match &form {
+            Some(form) => (
+                "question reply",
+                match decision {
+                    ApprovalDecision::Approve => {
+                        let answer =
+                            form.answer(option_id)
+                                .map_err(|message| HarnessError::NotSent {
+                                    harness: self.kind,
+                                    message,
+                                })?;
+                        self.http
+                            .post(format!(
+                                "{}/api/session/{}/form/{}/reply",
+                                self.base_url,
+                                path_segment(&form.session),
+                                path_segment(approval_id)
+                            ))
+                            .json(&json!({ "answer": answer }))
+                    }
+                    // Told so, the agent carries on without an answer.
+                    ApprovalDecision::Deny => cancel_form(
+                        &self.http,
+                        &self.base_url,
+                        &form.session,
+                        approval_id,
+                        Some(forms::DISMISSED),
+                    ),
+                    // Without a message the step ends, as Cancel means.
+                    ApprovalDecision::Cancel => {
+                        cancel_form(&self.http, &self.base_url, &form.session, approval_id, None)
+                    }
+                },
+            ),
+            // The turn or the subagent that asked is over, and OpenCode
+            // cancelled its question with it.
+            None if forms::is_form_id(approval_id) => {
+                return Err(HarnessError::Withdrawn {
+                    harness: self.kind,
+                    message: "OpenCode no longer waits for this question".into(),
+                });
+            }
+            None => {
+                let asker = child.as_deref().unwrap_or(&session_id);
+                (
+                    "permission reply",
+                    self.http
+                        .post(format!(
+                            "{}/api/session/{asker}/permission/{approval_id}/reply",
+                            self.base_url
+                        ))
+                        .json(&json!({ "decision": permission_decision(decision, option_id) })),
+                )
+            }
+        };
         // OpenCode confirms a reply on its event stream, which can come before
         // the reply's own response, or instead of one that timed out. While
         // the reply is out, such a confirmation is this reply's.
@@ -800,28 +886,19 @@ impl HarnessSession for OpenCodeSession {
         } else {
             lock(&self.parser).note_answering(approval_id);
         }
-        let sent = self
-            .http
-            .post(format!(
-                "{}/api/session/{asker}/permission/{approval_id}/reply",
-                self.base_url
-            ))
+        let sent = request
             .basic_auth("opencode", Some(&self.password))
             .timeout(CONTROL_TIMEOUT)
-            .json(&json!({ "decision": reply }))
             .send()
             .await;
         let (outcome, in_transit) = match sent {
             Ok(response) => (
-                ensure_success(response, "permission reply", self.kind)
+                ensure_success(response, operation, self.kind)
                     .await
                     .map(|_| ()),
                 false,
             ),
-            Err(error) => (
-                Err(control_send_error(self.kind, "permission reply", &error)),
-                true,
-            ),
+            Err(error) => (Err(control_send_error(self.kind, operation, &error)), true),
         };
         let confirmed = if child.is_some() {
             lock(&self.subagents).finish_answering(approval_id)
@@ -835,7 +912,7 @@ impl HarnessSession for OpenCodeSession {
             Err(_) if in_transit && confirmed => {}
             Err(error) => return Err(error),
         }
-        // OpenCode confirms with `permission.replied`; until then, remember
+        // OpenCode confirms on its event stream; until then, remember
         // which request this was, so only it is retired.
         lock(&self.subagents).note_replied(approval_id);
         lock(&self.parser).note_answered(approval_id);
@@ -1084,17 +1161,33 @@ pub fn build_prompt(text: &str, attachments: &[AttachmentRef]) -> (String, Vec<V
     (text, files)
 }
 
-/// The permission rules OpenCode should apply to a session.
-pub fn permissions_for(mode: RuntimeMode) -> Value {
-    let (shell, edit) = match mode {
-        RuntimeMode::ApprovalRequired | RuntimeMode::Plan => ("ask", "ask"),
-        RuntimeMode::AutoAcceptEdits => ("ask", "allow"),
-        RuntimeMode::FullAccess => ("allow", "allow"),
-    };
-    json!([
-        { "action": "shell", "resource": "*", "effect": shell },
-        { "action": "edit", "resource": "*", "effect": edit },
-    ])
+/// How much a mode's rules let through, to tell a narrowing switch.
+fn access(mode: RuntimeMode) -> u8 {
+    match mode {
+        RuntimeMode::ApprovalRequired | RuntimeMode::Plan => 0,
+        RuntimeMode::AutoAcceptEdits => 1,
+        RuntimeMode::FullAccess => 2,
+    }
+}
+
+/// The request that cancels a form. `message` is what the agent reads as the
+/// question's outcome; without one OpenCode ends the step that asked.
+fn cancel_form(
+    http: &reqwest::Client,
+    base_url: &str,
+    session: &str,
+    form: &str,
+    message: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let request = http.delete(format!(
+        "{base_url}/api/session/{}/form/{}",
+        path_segment(session),
+        path_segment(form)
+    ));
+    match message {
+        Some(message) => request.query(&[("message", message)]),
+        None => request,
+    }
 }
 
 /// Maps an approval decision to an OpenCode permission reply. The "reject"
@@ -1430,19 +1523,6 @@ async fn handshake(
             })?;
         ensure_success(response, "model selection", kind).await?;
     }
-
-    let response = http
-        .patch(format!("{base_url}/api/session/{session_id}"))
-        .basic_auth("opencode", Some(password))
-        .timeout(REQUEST_TIMEOUT)
-        .json(&json!({ "permissions": permissions_for(spec.runtime_mode) }))
-        .send()
-        .await
-        .map_err(|error| HarnessError::Transport {
-            harness: kind,
-            message: format!("opencode permission setup failed: {error}"),
-        })?;
-    ensure_success(response, "permission setup", kind).await?;
 
     if let Some(payload) = mcp_payload(spec) {
         let directory = spec.workspace.to_string_lossy().to_string();
@@ -1920,8 +2000,8 @@ impl SseLines {
 }
 
 /// Feeds one SSE line: the session's own events to its parser, a subagent
-/// session's to the subagent tracker (ADR-156). A subagent's permission still
-/// becomes the card, naming the subagent.
+/// session's to the subagent tracker (ADR-156). A subagent's permission or
+/// question still becomes the card, naming the subagent.
 fn route_line(
     parser: &Arc<Mutex<OpenCodeParser>>,
     subagents: &Arc<Mutex<subagents::OpenCodeSubagentTracker>>,
@@ -1957,8 +2037,14 @@ fn route_value(
             events
         }
         subagents::Route::Child { mut events, asks } => {
+            // A question that went away with its subagent keeps no form.
+            for event in &events {
+                if let HarnessEvent::ApprovalWithdrawn { approval_id } = event {
+                    lock(parser).note_answered(approval_id);
+                }
+            }
             if asks {
-                let session = value["data"]["sessionID"].as_str().unwrap_or_default();
+                let session = subagents::event_session(value).unwrap_or_default();
                 for mut asked in lock(parser).push_value(value) {
                     if let HarnessEvent::ApprovalRequested {
                         approval_id,
@@ -2141,6 +2227,7 @@ mod tests {
     use rein_protocol::AttachmentId;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    use super::permissions::tests::agent_rules;
     use super::*;
 
     fn spec() -> SessionSpec {
@@ -2248,58 +2335,96 @@ mod tests {
         let address = listener.local_addr().expect("the bound address");
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept a request");
-            let mut buffer = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let read = socket.read(&mut chunk).await.expect("read the request");
-                assert!(read > 0, "the request ended before its headers");
-                buffer.extend_from_slice(&chunk[..read]);
-                let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else {
-                    continue;
-                };
-                let headers = String::from_utf8_lossy(&buffer[..end]).to_string();
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().ok())?
-                    })
-                    .unwrap_or(0);
-                while buffer.len() < end + 4 + content_length {
-                    let read = socket.read(&mut chunk).await.expect("read the body");
-                    assert!(read > 0, "the request ended before its body");
-                    buffer.extend_from_slice(&chunk[..read]);
-                }
-                let mut lines = headers.lines();
-                let request_line = lines.next().unwrap_or_default().to_string();
-                let mut parts = request_line.split_whitespace();
-                let method = parts.next().unwrap_or_default().to_string();
-                let path = parts.next().unwrap_or_default().to_string();
-                let authorization = lines.find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("authorization")
-                        .then(|| value.trim().to_string())
-                });
-                if !reply.is_empty() {
-                    socket.write_all(reply).await.expect("answer the request");
-                }
-                let body = String::from_utf8_lossy(&buffer[end + 4..]).to_string();
-                return CapturedRequest {
-                    method,
-                    path,
-                    authorization,
-                    body: serde_json::from_str(&body).unwrap_or(Value::Null),
-                };
+            let request = read_request(&mut socket).await;
+            if !reply.is_empty() {
+                socket.write_all(reply).await.expect("answer the request");
             }
+            request
         });
         (format!("http://{address}"), server)
+    }
+
+    /// Reads one whole request.
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> CapturedRequest {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = socket.read(&mut chunk).await.expect("read the request");
+            assert!(read > 0, "the request ended before its headers");
+            buffer.extend_from_slice(&chunk[..read]);
+            let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&buffer[..end]).to_string();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            while buffer.len() < end + 4 + content_length {
+                let read = socket.read(&mut chunk).await.expect("read the body");
+                assert!(read > 0, "the request ended before its body");
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let mut lines = headers.lines();
+            let request_line = lines.next().unwrap_or_default().to_string();
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_string();
+            let path = parts.next().unwrap_or_default().to_string();
+            let authorization = lines.find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim().to_string())
+            });
+            let body = String::from_utf8_lossy(&buffer[end + 4..]).to_string();
+            return CapturedRequest {
+                method,
+                path,
+                authorization,
+                body: serde_json::from_str(&body).unwrap_or(Value::Null),
+            };
+        }
+    }
+
+    /// Answers every request with `reply(method, path)` and keeps them all.
+    async fn recording_server(
+        reply: impl Fn(&str, &str) -> (u16, Value) + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<CapturedRequest>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let address = listener.local_addr().expect("the bound address");
+        let requests: Arc<Mutex<Vec<CapturedRequest>>> = Arc::default();
+        let kept = requests.clone();
+        let reply = Arc::new(reply);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let kept = kept.clone();
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let request = read_request(&mut socket).await;
+                    let (status, body) = reply(&request.method, &request.path);
+                    lock(&kept).push(request);
+                    let body = body.to_string();
+                    let head = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all((head + &body).as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{address}"), requests)
     }
 
     /// A live session pointed at a fake server, already on a session id.
     fn test_session(base_url: String) -> OpenCodeSession {
         let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
         assert!(lock(&parser).adopt_session("ses_test"));
+        let (rules, _, _) = open_rules(&base_url, RuntimeMode::ApprovalRequired);
         OpenCodeSession {
             native_steer: true,
             completion: None,
@@ -2321,6 +2446,8 @@ mod tests {
             channel_applied: false,
             entry_fp: None,
             entry_refresh_off: false,
+            rules: Arc::new(rules),
+            runtime_mode: RuntimeMode::ApprovalRequired,
         }
     }
 
@@ -2874,29 +3001,472 @@ mod tests {
         );
     }
 
+    /// What OpenCode's plugin list says once the config's rules are loaded.
+    fn plugins_loaded() -> Value {
+        json!({ "data": [
+            { "id": "opencode.agent", "state": { "status": "active" } },
+            { "id": "opencode.config.agent", "state": { "status": "active" } },
+        ] })
+    }
+
+    /// A default agent that is refused `rm`, and a reviewer that is refused
+    /// edits as well.
+    fn agents() -> Value {
+        json!({ "data": [
+            { "id": "build", "permissions": agent_rules(&[("shell", "rm *", "deny")]) },
+            { "id": "reviewer", "permissions": agent_rules(&[
+                ("shell", "rm *", "deny"),
+                ("edit", "*", "deny"),
+            ]) },
+        ] })
+    }
+
+    /// Answers the reads of the agents' rules, everything else with nothing.
+    fn answer_agents(path: &str) -> (u16, Value) {
+        match path.split('?').next().unwrap_or_default() {
+            "/api/plugin" => (200, plugins_loaded()),
+            "/api/agent" => (200, agents()),
+            _ => (200, json!({})),
+        }
+    }
+
+    /// The rules written so far, by session path.
+    fn written(requests: &Arc<Mutex<Vec<CapturedRequest>>>) -> Vec<(String, Vec<Value>)> {
+        lock(requests)
+            .iter()
+            .filter(|request| request.method == "PATCH")
+            .map(|request| {
+                (
+                    request.path.clone(),
+                    request.body["permissions"].as_array().cloned().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn rule(action: &str, resource: &str, effect: &str) -> Value {
+        json!({ "action": action, "resource": resource, "effect": effect })
+    }
+
+    /// Rules for `ses_test`, open in `mode`, whose notices go to the receiver.
+    fn open_rules(
+        base_url: &str,
+        mode: RuntimeMode,
+    ) -> (
+        permissions::SessionRules,
+        mpsc::Sender<HarnessEvent>,
+        mpsc::Receiver<HarnessEvent>,
+    ) {
+        let (tx, rx) = mpsc::channel(8);
+        let rules = permissions::SessionRules::new(
+            reqwest::Client::new(),
+            base_url.to_owned(),
+            "test-password".into(),
+            "/work".into(),
+            tx.downgrade(),
+        )
+        .opened("ses_test", mode);
+        (rules, tx, rx)
+    }
+
     #[tokio::test]
     async fn the_permission_switch_patches_the_sessions_ruleset() {
-        let (base_url, server) = one_request_server().await;
+        let (base_url, requests) = recording_server(|_, path| answer_agents(path)).await;
         let mut session = test_session(base_url);
         session
-            .set_runtime_mode(RuntimeMode::AutoAcceptEdits)
+            .set_runtime_mode(RuntimeMode::FullAccess)
             .await
             .expect("switch the permission mode");
-        let request = server.await.expect("the fake server");
 
-        assert_eq!(request.method, "PATCH");
-        assert_eq!(request.path, "/api/session/ses_test");
         let expected = format!(
             "Basic {}",
             base64::engine::general_purpose::STANDARD
                 .encode(format!("{}:{}", "opencode", "test-password"))
         );
-        assert_eq!(request.authorization.as_deref(), Some(expected.as_str()));
-        assert_eq!(
-            request.body,
-            json!({ "permissions": permissions_for(RuntimeMode::AutoAcceptEdits) }),
-            "the switch sends the new ruleset for this mode, nothing else"
+        assert!(
+            lock(&requests)
+                .iter()
+                .all(|request| request.authorization.as_deref() == Some(expected.as_str()))
         );
+        // What asked is allowed; the person's deny still comes last.
+        assert_eq!(
+            written(&requests),
+            [(
+                "/api/session/ses_test".to_owned(),
+                vec![
+                    rule("read", "*.env", "allow"),
+                    rule("read", "*.env.example", "allow"),
+                    rule("question", "*", "allow"),
+                    rule("shell", "rm *", "deny"),
+                ]
+            )]
+        );
+    }
+
+    /// A starting server lists its built-in agents before the config's rules
+    /// are in them; those would miss what the person denied.
+    #[tokio::test]
+    async fn an_opening_session_waits_for_the_configs_rules() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base_url, requests) = recording_server(move |_, path| {
+            if path.starts_with("/api/plugin") && reads.fetch_add(1, Ordering::SeqCst) < 2 {
+                return (200, json!({ "data": [] }));
+            }
+            match path {
+                "/api/session/ses_test" => (
+                    200,
+                    json!({ "data": { "id": "ses_test", "agent": "reviewer" } }),
+                ),
+                _ => answer_agents(path),
+            }
+        })
+        .await;
+        let (rules, _tx, mut rx) = open_rules(&base_url, RuntimeMode::ApprovalRequired);
+        rules
+            .open("ses_test", RuntimeMode::FullAccess)
+            .await
+            .expect("open");
+        let written = written(&requests);
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            written[0].1.last(),
+            Some(&rule("edit", "*", "deny")),
+            "the session's own agent decides"
+        );
+        assert!(rx.try_recv().is_err(), "nothing to report");
+    }
+
+    /// Rules that cannot be read never widen the access, and it is said.
+    #[tokio::test]
+    async fn unread_rules_leave_full_access_off_and_say_so() {
+        let (base_url, requests) = recording_server(|_, path| {
+            if path.starts_with("/api/agent") {
+                (500, json!({}))
+            } else {
+                answer_agents(path)
+            }
+        })
+        .await;
+        let (rules, _tx, mut rx) = open_rules(&base_url, RuntimeMode::ApprovalRequired);
+        rules
+            .open("ses_test", RuntimeMode::FullAccess)
+            .await
+            .expect("the session still opens");
+        assert_eq!(
+            written(&requests),
+            [("/api/session/ses_test".to_owned(), Vec::new())]
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(HarnessEvent::Notice { message }) if message.contains("Full access is not applied")),
+        );
+    }
+
+    /// A subagent copies its parent's rules, which would undo what the person
+    /// denied that agent alone. What OpenCode added for it stays.
+    #[tokio::test]
+    async fn a_new_subagent_gets_its_own_agents_rules() {
+        let (base_url, requests) = recording_server(|method, path| match (method, path) {
+            ("GET", "/api/session/ses_child") => {
+                let mut copied = vec![
+                    rule("read", "*.env", "allow"),
+                    rule("read", "*.env.example", "allow"),
+                    rule("question", "*", "allow"),
+                    rule("shell", "rm *", "deny"),
+                ];
+                copied.push(rule("agent_output", "*", "allow"));
+                (
+                    200,
+                    json!({ "data": { "id": "ses_child", "agent": "reviewer", "permissions": copied } }),
+                )
+            }
+            _ => answer_agents(path),
+        })
+        .await;
+        let (rules, _tx, mut rx) = open_rules(&base_url, RuntimeMode::ApprovalRequired);
+        rules
+            .switch(RuntimeMode::FullAccess, Vec::new)
+            .await
+            .expect("switch");
+        rules.adopt("ses_child".into()).await;
+        let written = written(&requests);
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[1].0, "/api/session/ses_child");
+        assert_eq!(
+            written[1].1[3..],
+            [
+                rule("shell", "rm *", "deny"),
+                rule("edit", "*", "deny"),
+                rule("agent_output", "*", "allow"),
+            ]
+        );
+        assert!(rx.try_recv().is_err(), "nothing to report");
+    }
+
+    /// A deny added to the config while the thread runs holds from then on.
+    #[tokio::test]
+    async fn a_config_change_rewrites_the_rules() {
+        let edited = Arc::new(AtomicBool::new(false));
+        let now = edited.clone();
+        let (base_url, requests) = recording_server(move |_, path| {
+            if path.starts_with("/api/agent") && now.load(Ordering::SeqCst) {
+                return (
+                    200,
+                    json!({ "data": [{
+                        "id": "build",
+                        "permissions": agent_rules(&[("webfetch", "*", "deny")]),
+                    }] }),
+                );
+            }
+            answer_agents(path)
+        })
+        .await;
+        let (rules, _tx, _rx) = open_rules(&base_url, RuntimeMode::ApprovalRequired);
+        rules
+            .switch(RuntimeMode::FullAccess, Vec::new)
+            .await
+            .expect("switch");
+        rules.refresh(Vec::new()).await;
+        assert_eq!(written(&requests).len(), 1, "nothing changed");
+        edited.store(true, Ordering::SeqCst);
+        rules.refresh(Vec::new()).await;
+        let written = written(&requests);
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[1].1.last(), Some(&rule("webfetch", "*", "deny")));
+    }
+
+    /// Announces `session` as a running subagent.
+    fn start_child(session: &OpenCodeSession, child: &str) {
+        route_value(
+            &session.parser,
+            &session.subagents,
+            &json!({"type":"session.created","data":{"sessionID":child,"parentID":"ses_test"}}),
+        );
+    }
+
+    /// The stream hears of subagents that need rules and of changed agents.
+    #[test]
+    fn rules_news_come_from_the_event_stream() {
+        let session = test_session("http://127.0.0.1:9".into());
+        start_child(&session, "ses_child");
+        let news = lock(&session.subagents).take_rules_news();
+        assert_eq!(news.adopt, ["ses_child"]);
+        assert!(!news.agents_changed);
+        for value in [
+            json!({"type":"session.agent.selected","data":{"sessionID":"ses_child","agent":"plan"}}),
+            json!({"type":"agent.updated","data":{}}),
+        ] {
+            assert!(route_value(&session.parser, &session.subagents, &value).is_empty());
+        }
+        let news = lock(&session.subagents).take_rules_news();
+        assert_eq!(news.adopt, ["ses_child"]);
+        assert!(news.agents_changed);
+        assert!(lock(&session.subagents).take_rules_news().adopt.is_empty());
+    }
+
+    /// A switch reaches a running subagent too, and keeps what that subagent
+    /// was denied beyond the mode.
+    #[tokio::test]
+    async fn the_permission_switch_reaches_a_running_subagent() {
+        let (base_url, requests) = recording_server(|method, path| match (method, path) {
+            ("GET", "/api/session/ses_child") => (
+                200,
+                json!({ "data": { "id": "ses_child", "permissions": [
+                    { "action": "*", "resource": "*", "effect": "allow" },
+                    { "action": "subagent", "resource": "*", "effect": "deny" },
+                ] } }),
+            ),
+            _ => answer_agents(path),
+        })
+        .await;
+        let mut session = test_session(base_url);
+        session.runtime_mode = RuntimeMode::FullAccess;
+        start_child(&session, "ses_child");
+        session
+            .set_runtime_mode(RuntimeMode::ApprovalRequired)
+            .await
+            .expect("switch the permission mode");
+
+        let written = written(&requests);
+        let [(own, rules), (child, child_rules)] = written.as_slice() else {
+            panic!("two sessions are written: {written:?}");
+        };
+        assert_eq!(own, "/api/session/ses_test");
+        assert_eq!(child, "/api/session/ses_child");
+        assert_eq!(
+            rules[..3],
+            [
+                rule("shell", "*", "ask"),
+                rule("edit", "*", "ask"),
+                rule("external_directory", "*", "ask"),
+            ]
+        );
+        assert_eq!(rules.last(), Some(&rule("shell", "rm *", "deny")));
+        let mut expected = rules.clone();
+        expected.push(rule("subagent", "*", "deny"));
+        assert_eq!(child_rules, &expected);
+    }
+
+    /// Narrowing the access fails when a running subagent keeps the wider
+    /// one; widening it does not.
+    #[tokio::test]
+    async fn a_narrowing_that_misses_a_running_subagent_is_reported() {
+        let (base_url, _requests) = recording_server(|_, path| match path {
+            "/api/session/ses_child" => (500, json!({})),
+            _ => answer_agents(path),
+        })
+        .await;
+        let mut session = test_session(base_url);
+        start_child(&session, "ses_child");
+        session
+            .set_runtime_mode(RuntimeMode::FullAccess)
+            .await
+            .expect("a wider mode is not held back");
+        let narrowed = session.set_runtime_mode(RuntimeMode::AutoAcceptEdits).await;
+        assert!(
+            matches!(&narrowed, Err(HarnessError::Transport { message, .. }) if message.contains("1 running subagent")),
+            "{narrowed:?}"
+        );
+        // Asked again, it is still a narrowing.
+        assert!(
+            session
+                .set_runtime_mode(RuntimeMode::AutoAcceptEdits)
+                .await
+                .is_err()
+        );
+    }
+
+    /// Raises a question with one suggestion, asked by `asker`.
+    fn ask_form(session: &OpenCodeSession, asker: &str, id: &str) -> Vec<HarnessEvent> {
+        route_value(
+            &session.parser,
+            &session.subagents,
+            &json!({"type":"form.created","data":{"form":{"id":id,"sessionID":asker,"title":"Questions",
+                "fields":[{"key":"q0","type":"string","title":"Color","description":"Which color?","custom":true,
+                    "options":[{"value":"red-1","label":"Red"}]}]}}}),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_question_is_answered_on_its_form() {
+        let (base_url, server) = one_request_server().await;
+        let mut session = test_session(base_url);
+        let asked = ask_form(&session, "ses_test", "frm_1");
+        assert!(
+            matches!(&asked[..], [HarnessEvent::ApprovalRequested { approval_id, kind, questions, native_subagent: None, .. }]
+                if approval_id == "frm_1"
+                    && *kind == rein_protocol::ApprovalKind::Question
+                    && questions.len() == 1),
+            "{asked:?}"
+        );
+        session
+            .respond_approval("frm_1", ApprovalDecision::Approve, Some("q1.o1"))
+            .await
+            .expect("answer the question");
+        let request = server.await.expect("the fake server");
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/session/ses_test/form/frm_1/reply");
+        assert_eq!(request.body, json!({ "answer": { "q0": "red-1" } }));
+        assert!(lock(&session.parser).form("frm_1").is_none());
+    }
+
+    /// Denying a question tells the agent, so it carries on; Cancel does not,
+    /// which ends the step.
+    #[tokio::test]
+    async fn a_denied_question_is_dismissed_with_a_message() {
+        for (decision, told) in [
+            (ApprovalDecision::Deny, true),
+            (ApprovalDecision::Cancel, false),
+        ] {
+            let (base_url, server) = one_request_server().await;
+            let mut session = test_session(base_url);
+            ask_form(&session, "ses_test", "frm_1");
+            session
+                .respond_approval("frm_1", decision, None)
+                .await
+                .expect("dismiss the question");
+            let request = server.await.expect("the fake server");
+            assert_eq!(request.method, "DELETE");
+            let (path, query) = request
+                .path
+                .split_once('?')
+                .unwrap_or((request.path.as_str(), ""));
+            assert_eq!(path, "/api/session/ses_test/form/frm_1");
+            assert_eq!(
+                query.starts_with("message=The+user+dismissed"),
+                told,
+                "{query}"
+            );
+            assert_eq!(query.is_empty(), !told, "{query}");
+        }
+    }
+
+    /// A question the turn left open is refused by the daemon after the end
+    /// (ADR-196): one filed under no session still is waiting and is
+    /// cancelled, the turn's own went with it.
+    #[tokio::test]
+    async fn a_question_left_open_by_a_settled_turn_is_refused() {
+        let (base_url, server) = one_request_server().await;
+        let mut session = test_session(base_url);
+        ask_form(&session, "ses_test", "frm_own");
+        ask_form(&session, "global", "frm_any");
+        route_value(
+            &session.parser,
+            &session.subagents,
+            &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
+        );
+        let own = session
+            .respond_approval("frm_own", ApprovalDecision::Deny, None)
+            .await;
+        assert!(
+            matches!(own, Err(HarnessError::Withdrawn { .. })),
+            "{own:?}"
+        );
+        session
+            .respond_approval("frm_any", ApprovalDecision::Deny, None)
+            .await
+            .expect("dismiss the question");
+        let request = server.await.expect("the fake server");
+        assert_eq!(request.method, "DELETE");
+        assert!(
+            request
+                .path
+                .starts_with("/api/session/global/form/frm_any?message="),
+            "{}",
+            request.path
+        );
+    }
+
+    /// A subagent's question names it and is answered on its own session; it
+    /// goes away with the subagent.
+    #[tokio::test]
+    async fn a_subagents_question_is_answered_on_its_session() {
+        let (base_url, server) = one_request_server().await;
+        let mut session = test_session(base_url);
+        start_child(&session, "ses_child");
+        let asked = ask_form(&session, "ses_child", "frm_1");
+        assert!(
+            asked.iter().any(|event| matches!(
+                event,
+                HarnessEvent::ApprovalRequested { native_subagent: Some(child), .. } if child == "ses_child"
+            )),
+            "{asked:?}"
+        );
+        ask_form(&session, "ses_child", "frm_2");
+        session
+            .respond_approval("frm_1", ApprovalDecision::Approve, Some("blue"))
+            .await
+            .expect("answer the question");
+        let request = server.await.expect("the fake server");
+        assert_eq!(request.path, "/api/session/ses_child/form/frm_1/reply");
+        assert_eq!(request.body, json!({ "answer": { "q0": "blue" } }));
+
+        let stopped = route_value(
+            &session.parser,
+            &session.subagents,
+            &json!({"type":"session.execution.interrupted","data":{"sessionID":"ses_child"}}),
+        );
+        assert!(withdrawn(&stopped).contains(&"frm_2".to_owned()));
+        assert!(lock(&session.parser).form("frm_2").is_none());
     }
 
     #[tokio::test]
@@ -2943,27 +3513,6 @@ mod tests {
                 },
             })
         );
-    }
-
-    #[test]
-    fn permissions_follow_the_runtime_mode() {
-        let manual = permissions_for(RuntimeMode::ApprovalRequired);
-        assert_eq!(manual[0]["effect"], "ask");
-        assert_eq!(manual[1]["effect"], "ask");
-
-        let edits = permissions_for(RuntimeMode::AutoAcceptEdits);
-        assert_eq!(edits[0]["effect"], "ask");
-        assert_eq!(edits[1]["effect"], "allow");
-
-        let full = permissions_for(RuntimeMode::FullAccess);
-        assert_eq!(full[0]["effect"], "allow");
-        assert_eq!(full[1]["effect"], "allow");
-
-        // OpenCode has no plan mode; the daemon refuses it for this harness, so
-        // the mapping only needs to stay on the safe side.
-        let plan = permissions_for(RuntimeMode::Plan);
-        assert_eq!(plan[0]["effect"], "ask");
-        assert_eq!(plan[1]["effect"], "ask");
     }
 
     #[test]

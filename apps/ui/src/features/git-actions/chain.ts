@@ -55,6 +55,8 @@ export type ChainDeps = {
     message: string,
     includeUnstaged: boolean,
     expect: GitTarget,
+    /** The files to commit; absent commits them all. */
+    paths?: string[],
   ): Promise<GitCommitResult>;
   push(threadId: string, setUpstream: boolean, expect: GitTarget): Promise<GitPushResult>;
   /** `baseRemote` is the remote whose copy of `base` is compared (a fork's main project). */
@@ -101,6 +103,8 @@ export type ChainInput = {
   message?: string;
   /** Stage tracked changes and new files first. The button always does. */
   includeUnstaged?: boolean;
+  /** The files the person chose for `message`; absent commits them all. */
+  paths?: string[];
 };
 
 /** Steps that finished before the chain ended. */
@@ -201,7 +205,9 @@ export async function runGitChain(
     }
     onPhase("committing");
     try {
-      done.commit = await deps.commit(input.threadId, message, includeUnstaged, target);
+      done.commit = input.paths
+        ? await deps.commit(input.threadId, message, includeUnstaged, target, input.paths)
+        : await deps.commit(input.threadId, message, includeUnstaged, target);
     } catch (cause) {
       return { kind: "failed", step: "commit", error: describeError(cause), done };
     }

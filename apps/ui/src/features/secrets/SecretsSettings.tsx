@@ -261,6 +261,8 @@ function ReferenceTest({ client, disabled }: { client: ReinClient; disabled: boo
           value={reference}
           autoComplete="off"
           spellCheck={false}
+          autoCapitalize="none"
+          autoCorrect="off"
           onChange={(event) => {
             setReference(event.target.value);
             setResult(null);

@@ -5,6 +5,8 @@
 //! The main checkout is only read: every git command here runs `-C` against
 //! it, and `git worktree add` never touches its index or working tree.
 
+pub(crate) mod restore;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -155,22 +157,19 @@ fn origin_remote(repo: &Path) -> Result<String, String> {
     if remotes.is_empty() {
         return Err("this repository has no remote to start from".to_owned());
     }
-    let tracked = git::run_with_timeout(
-        repo,
-        ["symbolic-ref", "--quiet", "--short", "HEAD"],
-        step_limit(),
-    )
-    .ok()
-    .and_then(|branch| {
-        git::run_with_timeout(
-            repo,
-            ["config", "--get", &format!("branch.{branch}.remote")],
-            step_limit(),
-        )
+    let tracked = git::current_branch(repo, step_limit())
         .ok()
-    })
-    // A remote of "." tracks another local branch; it is not a remote.
-    .filter(|remote| remotes.contains(&remote.as_str()));
+        .flatten()
+        .and_then(|branch| {
+            git::run_with_timeout(
+                repo,
+                ["config", "--get", &format!("branch.{branch}.remote")],
+                step_limit(),
+            )
+            .ok()
+        })
+        // A remote of "." tracks another local branch; it is not a remote.
+        .filter(|remote| remotes.contains(&remote.as_str()));
     if let Some(remote) = tracked {
         return Ok(remote);
     }
@@ -418,6 +417,27 @@ struct PendingRecord {
     /// Whether the branch this create made is gone (or was never rein's).
     #[serde(default)]
     branch_removed: bool,
+    /// Whether this checks a thread's removed worktree out again (ADR-264).
+    /// The thread owns the path already, so its use proves nothing about the
+    /// checkout being whole.
+    #[serde(default)]
+    restoring: bool,
+}
+
+impl PendingRecord {
+    /// Whether a restore was killed before its checkout was written.
+    ///
+    /// `git worktree add --no-checkout` leaves no index and the checkout
+    /// writes it last, so nobody can have worked there without one.
+    fn restore_unfinished(&self) -> bool {
+        self.restoring
+            && match self.admin.clone().or_else(|| worktree_gitdir(&self.path)) {
+                Some(admin) => !admin.join("index").exists(),
+                None => {
+                    std::fs::read_dir(&self.path).is_ok_and(|mut entries| entries.next().is_none())
+                }
+            }
+    }
 }
 
 /// One record on disk, and the data last read or written for it.
@@ -1120,6 +1140,7 @@ fn pending_dir(data_dir: &Path) -> PathBuf {
 }
 
 /// The intent a create records before it changes anything in git.
+#[allow(clippy::too_many_arguments)]
 fn new_pending_record(
     data_dir: &Path,
     repo: &Path,
@@ -1128,6 +1149,7 @@ fn new_pending_record(
     created_branch: bool,
     head: Option<&str>,
     owner: &str,
+    restoring: bool,
 ) -> Result<PendingRecordFile, String> {
     let dir = pending_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|error| {
@@ -1147,6 +1169,7 @@ fn new_pending_record(
         removing: false,
         checkout_removed: false,
         branch_removed: !created_branch,
+        restoring,
     };
     let record = PendingRecordFile {
         path: dir.join(format!("{}.json", uuid::Uuid::now_v7().simple())),
@@ -1231,11 +1254,20 @@ pub fn sweep_pending(data_dir: &Path, in_use: &[String]) -> Vec<PathBuf> {
         };
         let path = git::norm(&record.path);
         // A thread may have been created just before the crash; it owns the
-        // checkout now, so the record is finished, not swept.
-        if in_use
-            .iter()
-            .any(|used| path == *used || used.starts_with(&path))
+        // checkout now, so the record is finished, not swept. A half-written
+        // restore is swept: the thread's next message starts it over, and an
+        // agent must not find the files that were still missing.
+        if !record.restore_unfinished()
+            && in_use
+                .iter()
+                .any(|used| path == *used || used.starts_with(&path))
         {
+            let _ = std::fs::remove_file(&record_file);
+            continue;
+        }
+        // Killed right after it made the folder: `remove_dir` takes only an
+        // empty one.
+        if record.restoring && std::fs::remove_dir(&record.path).is_ok() {
             let _ = std::fs::remove_file(&record_file);
             continue;
         }
@@ -1371,6 +1403,8 @@ pub struct WorktreeCreator {
     data_dir: PathBuf,
     settings: Arc<WorktreeSettingsStore>,
     pending: Arc<PendingWorktrees>,
+    /// The folders being checked out again (ADR-264).
+    restoring: Arc<restore::Folders>,
     /// Per-project base branch and submodules (ADR-147).
     project_config: Option<Arc<crate::project_config::ProjectConfigStore>>,
 }
@@ -1382,6 +1416,7 @@ impl WorktreeCreator {
             data_dir,
             settings,
             pending: Arc::default(),
+            restoring: Arc::default(),
             project_config: None,
         }
     }
@@ -1816,12 +1851,7 @@ fn create_at(
             }
             // `list_worktrees` names linked checkouts only, so the main
             // checkout's own branch is asked for separately.
-            let main_branch = git::run_with_timeout(
-                &repo,
-                ["symbolic-ref", "--quiet", "--short", "HEAD"],
-                step_limit(),
-            )
-            .ok();
+            let main_branch = git::current_branch(&repo, step_limit()).ok().flatten();
             if main_branch.as_deref() == Some(named) {
                 return Err(format!(
                     "the branch `{named}` is already checked out at {}",
@@ -1875,17 +1905,69 @@ fn create_at(
         created_branch = !branch_exists(&repo, named);
     }
 
-    // What a failed add leaves behind is judged against the state before it:
-    // this attempt owns only a registration and ref that were not there then.
-    let before = git::registrations(&repo).ok();
-    // A new branch starts at the fetched remote commit when the thread starts
-    // from origin; an existing branch is attached as it is.
     if moving && !created_branch {
         if claim.still_ours() {
             let _ = std::fs::remove_dir(&dest);
         }
         return Err("the destination branch is taken".into());
     }
+    add_claimed(
+        Adding {
+            data_dir,
+            repo,
+            dest,
+            branch,
+            created_branch,
+            claim,
+            origin,
+            submodules,
+            moving,
+            restoring: false,
+        },
+        cancel,
+    )
+}
+
+/// A folder this call claimed, and the branch to check out in it.
+struct Adding<'a> {
+    data_dir: &'a Path,
+    repo: PathBuf,
+    dest: PathBuf,
+    branch: String,
+    /// Whether the add makes the branch, so a rollback deletes it.
+    created_branch: bool,
+    claim: Claim,
+    /// Where a branch this makes starts, unless at the main checkout's `HEAD`.
+    origin: Option<&'a OriginBase>,
+    submodules: rein_protocol::WorktreeSubmodules,
+    moving: bool,
+    /// See [`PendingRecord::restoring`].
+    restoring: bool,
+}
+
+/// Registers and checks out the worktree in a claimed folder, or leaves
+/// nothing of it behind.
+fn add_claimed(
+    adding: Adding<'_>,
+    cancel: &crate::process_tree::Cancel,
+) -> Result<CreatedWorktree, String> {
+    let Adding {
+        data_dir,
+        repo,
+        dest,
+        branch,
+        created_branch,
+        claim,
+        origin,
+        submodules,
+        moving,
+        restoring,
+    } = adding;
+    // What a failed add leaves behind is judged against the state before it:
+    // this attempt owns only a registration and ref that were not there then.
+    let before = git::registrations(&repo).ok();
+    // A new branch starts at the fetched remote commit when the thread starts
+    // from origin; an existing branch is attached as it is.
     let start = origin.filter(|_| created_branch);
     let head = match start {
         Some(origin) => Some(origin.commit.clone()),
@@ -1903,6 +1985,7 @@ fn create_at(
         created_branch,
         head.as_deref(),
         &owner,
+        restoring,
     ) {
         Ok(record) => record,
         Err(error) => {
@@ -2205,9 +2288,19 @@ fn init_submodules(
 
 /// `git checkout --quiet <branch>` in the new worktree: the step that runs
 /// the project's post-checkout hook and LFS smudge, as a long write.
+///
+/// Never into submodules: with `submodule.recurse=true` git would enter ones
+/// this worktree does not have yet and fail (t3code #45839). They are checked
+/// out next, in the configured mode ([`init_submodules`]).
 fn checkout(dest: &Path, branch: &str, cancel: &crate::process_tree::Cancel) -> Result<(), String> {
     let mut command = git::command_in(dest);
-    command.args(["checkout", "--quiet", branch]);
+    command.args([
+        "-c",
+        "submodule.recurse=false",
+        "checkout",
+        "--quiet",
+        branch,
+    ]);
     git::run_long_write(&mut command, cancel, LONG_WRITE)
         .and_then(git::into_text)
         .map(|_| ())
@@ -2323,6 +2416,26 @@ fn free_branch_name(
             .all(|worktree| worktree.branch.as_deref() != Some(candidate))
 }
 
+/// A branch name for `title` that none of `branches` takes, for a branch made
+/// in the checkout that is already there (the git button's **Create branch**):
+/// the same prefix and slug a new worktree's branch gets.
+pub(crate) fn suggested_branch(
+    prefix: &str,
+    title: &str,
+    branches: &std::collections::HashSet<&str>,
+) -> Option<String> {
+    let base = format!("{}{}", branch_prefix(prefix), prompt_slug(title));
+    (1..=1000)
+        .map(|suffix| {
+            if suffix == 1 {
+                base.clone()
+            } else {
+                format!("{base}-{suffix}")
+            }
+        })
+        .find(|candidate| free_branch_name(candidate, branches, &[]))
+}
+
 /// Claims `dest` for this call, creating its parent first.
 ///
 /// The claim has two parts, and both last until this call's cleanup is done:
@@ -2348,7 +2461,11 @@ fn claim_dir(location: &Path, project: &str, dest: &Path) -> Result<Option<Claim
             )
         })?;
     }
-    let lock = ClaimLock::acquire(location, project, dest)?;
+    claim_folder(ClaimLock::acquire(location, project, dest)?, dest)
+}
+
+/// The second half of [`claim_dir`]: makes the folder under its lock.
+fn claim_folder(lock: ClaimLock, dest: &Path) -> Result<Option<Claim>, String> {
     match std::fs::create_dir(dest) {
         Ok(()) => {
             let identity = dir_identity(dest);
@@ -3434,6 +3551,58 @@ mod tests {
         assert!(
             created.path.join("sub").join("inner.txt").is_file(),
             "the submodule is checked out in the worktree"
+        );
+    }
+
+    /// With `submodule.recurse=true` a plain checkout enters submodules the
+    /// new worktree does not have yet and fails (t3code #45839).
+    #[test]
+    fn submodule_recursion_in_the_config_does_not_stop_a_new_worktree() {
+        let (repo, _sub) = repo_with_submodule();
+        run(repo.path(), &["config", "submodule.recurse", "true"]);
+        let data = tempfile::tempdir().expect("data");
+        let created = create_blocking(
+            repo.path(),
+            &WorktreeRequest::Generated(true),
+            "with recursion",
+            &settings(None),
+            data.path(),
+            None,
+        )
+        .expect("create");
+        assert!(created.path.join("sub").join("inner.txt").is_file());
+        assert_eq!(
+            git::run(&created.path, ["status", "--porcelain"]).expect("status"),
+            ""
+        );
+    }
+
+    /// A tag named like the main checkout's branch does not hide that the
+    /// branch is checked out there.
+    #[test]
+    fn a_checked_out_branch_that_shares_its_name_with_a_tag_is_still_refused() {
+        let repo = repo();
+        let branch = git::current_branch(repo.path(), Duration::from_secs(10))
+            .expect("branch")
+            .expect("attached");
+        run(repo.path(), &["tag", &branch]);
+        let data = tempfile::tempdir().expect("data");
+        let error = create_blocking(
+            repo.path(),
+            &WorktreeRequest::Named(branch.clone()),
+            "same name",
+            &settings(None),
+            data.path(),
+            None,
+        )
+        .expect_err("already checked out");
+        assert!(
+            error.to_string().contains("is already checked out at"),
+            "{error}"
+        );
+        assert_eq!(
+            crate::fs::git::branch(repo.path()).as_deref(),
+            Some(branch.as_str())
         );
     }
 
@@ -5860,6 +6029,7 @@ exec git "$@"
             removing: false,
             checkout_removed: false,
             branch_removed: false,
+            restoring: false,
         };
         let pending = data.path().join("worktrees-pending");
         std::fs::create_dir_all(&pending).expect("pending dir");
@@ -6211,6 +6381,7 @@ exec git "$@"
             removing: false,
             checkout_removed: true,
             branch_removed: true,
+            restoring: false,
         };
         std::fs::create_dir_all(data.path().join("worktrees-pending")).expect("pending dir");
         write_pending_record(
@@ -6264,6 +6435,7 @@ exec git "$@"
             removing: false,
             checkout_removed: false,
             branch_removed: true,
+            restoring: false,
         };
         std::fs::create_dir_all(data.path().join("worktrees-pending")).expect("pending dir");
         write_pending_record(
@@ -6660,6 +6832,7 @@ exec git "$@"
             true,
             Some(&head),
             "owner-after-marker",
+            false,
         )
         .expect("intent");
         run(

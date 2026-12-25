@@ -12,7 +12,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rein_transport::keys::{read_secret_file, remove_secret_file, write_secret_file};
+use rein_transport::keys::{
+    KeyStoreError, read_secret_file, remove_secret_file, write_secret_file,
+};
 use serde::{Deserialize, Serialize};
 
 /// File name inside the daemon data directory.
@@ -179,6 +181,24 @@ impl Credentials {
         Ok(Some(credentials))
     }
 
+    /// [`Self::load`] for the daemon's start: a file that is damaged is moved
+    /// aside and reads as signed out, so it cannot keep the daemon from
+    /// starting. A file that cannot be read is still an error.
+    pub fn load_or_set_aside(data_dir: &Path) -> Result<Option<Self>> {
+        if let Ok(credentials) = Self::load(data_dir) {
+            return Ok(credentials);
+        }
+        // Read again under the lock: `reind login` may have replaced the file.
+        let _lock = CredentialsLock::acquire(data_dir)?;
+        match Self::load(data_dir) {
+            Err(error) if is_damage(&error) => {
+                crate::atomic_file::set_aside_secret(&data_dir.join(CREDENTIALS_FILE));
+                Ok(None)
+            }
+            loaded => loaded,
+        }
+    }
+
     /// Writes credentials into `data_dir` with private permissions.
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         let _lock = CredentialsLock::acquire(data_dir)?;
@@ -249,6 +269,14 @@ impl Credentials {
     }
 }
 
+/// Whether [`Credentials::load`] failed because of what the file holds.
+fn is_damage(error: &anyhow::Error) -> bool {
+    error.is::<serde_json::Error>()
+        || error
+            .downcast_ref::<KeyStoreError>()
+            .is_some_and(crate::atomic_file::secret_is_damaged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +309,43 @@ mod tests {
         );
         Credentials::remove(dir.path()).unwrap();
         assert!(Credentials::load(dir.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn damaged_credentials_are_set_aside_and_read_as_signed_out() {
+        for damaged in crate::atomic_file::DAMAGED {
+            for file in [
+                CREDENTIALS_FILE.to_owned(),
+                format!("{CREDENTIALS_FILE}.key"),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                credentials().save(dir.path()).unwrap();
+                std::fs::write(dir.path().join(file), damaged).unwrap();
+                assert!(Credentials::load(dir.path()).is_err());
+                assert!(
+                    Credentials::load_or_set_aside(dir.path())
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(crate::atomic_file::set_aside_in(dir.path()).len(), 1);
+                // Signing in again works.
+                credentials().save(dir.path()).unwrap();
+                assert!(Credentials::load(dir.path()).unwrap().is_some());
+            }
+        }
+        // Encrypted correctly, but not a session.
+        let dir = tempfile::tempdir().unwrap();
+        write_secret_file(&dir.path().join(CREDENTIALS_FILE), b"{\"trunc").unwrap();
+        assert!(
+            Credentials::load_or_set_aside(dir.path())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(crate::atomic_file::set_aside_in(dir.path()).len(), 1);
+        // A read failure is no reason to sign the person out.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(CREDENTIALS_FILE)).unwrap();
+        assert!(Credentials::load_or_set_aside(dir.path()).is_err());
     }
 
     #[test]

@@ -392,6 +392,8 @@ impl DaemonBuilder {
         // second process on the same directory must not adopt or clear what
         // the first one owns.
         let data_lock = DataDirLock::acquire(&self.config.data_dir)?;
+        // Whatever a predecessor announced no longer answers (ADR-261).
+        crate::serving::clear(&self.config.data_dir);
         // Agents a crashed predecessor left running end here, before any
         // thread is restored or a cut-short turn continues in the same native
         // session (ADR-117, ADR-202). From here on each agent is recorded.
@@ -446,7 +448,7 @@ impl DaemonBuilder {
             None => Arc::new(
                 SqliteJournal::connect(self.config.event_db_path())
                     .await
-                    .map_err(journal_open_error)?,
+                    .map_err(|error| journal_open_error(error, &self.config.event_db_path()))?,
             ),
         };
         // Guest links share the journal database, so take its pool before the
@@ -504,10 +506,24 @@ impl DaemonBuilder {
                 Some(resolver),
             )
             .await
-            .map_err(|error| anyhow::anyhow!("open thread manager: {error}"))?,
+            .map_err(|error| {
+                // A journal can open and still have a damaged page further in,
+                // which the first read of every thread finds.
+                if crate::data_compat::says_damaged(&error.to_string()) {
+                    damaged_journal(&self.config.event_db_path())
+                } else {
+                    anyhow::anyhow!("open thread manager: {error}")
+                }
+            })?,
         );
 
         let _ = terminals.threads.set(Arc::downgrade(&manager));
+        // Settling winds a thread's idle shells down, and a command running
+        // in one keeps the thread from settling on its own (ADR-258).
+        manager.set_settle_hook(Arc::clone(&terminals) as Arc<dyn crate::threads::SettleHook>);
+        manager.set_thread_terminals(
+            Arc::clone(&terminals) as Arc<dyn crate::threads::ThreadTerminals>
+        );
         manager.set_stall_window(self.config.turn_stall_window());
 
         // Thread worktrees use this machine's location and branch prefix, and
@@ -1182,7 +1198,29 @@ impl DaemonBuilder {
         );
         worktrees.set_schedule_service(Arc::clone(&schedules));
         worktrees.set_settings(Arc::clone(&worktree_settings));
+        worktrees.set_terminals(Arc::clone(&terminals));
         worktrees.start();
+        // A worktree checked out again (ADR-264): its folder may have been
+        // missing when the roots were authorised above, and the clear that
+        // removed it forgot its row.
+        manager.set_worktree_restored({
+            let fs = Arc::clone(&fs);
+            let worktrees = Arc::downgrade(&worktrees);
+            Arc::new(move |thread_id: rein_protocol::ThreadId, path: PathBuf| {
+                if let Err(error) = fs.allow_root(&path) {
+                    tracing::warn!(path = %path.display(), %error, "IDE root not authorised");
+                }
+                let Some(worktrees) = worktrees.upgrade() else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    if let Some(path) = path.to_str() {
+                        worktrees.register_thread_worktree(&thread_id, path).await;
+                    }
+                    worktrees.invalidate_listing();
+                });
+            })
+        });
         schedules.start();
 
         // Durable workflows (ADR-152): definitions in `<data dir>/workflows`,
@@ -1642,30 +1680,6 @@ impl Daemon {
             listeners.push((listener, server::ListenerKind::ExtraBind));
         }
 
-        // The secure transport is the only remote path worth exposing on a
-        // tailnet, so the extra listener shares the primary port. It does not
-        // serve webhook paths: those stay on the loopback and explicit binds.
-        // A bind failure is not fatal: the relay and any LAN address still work.
-        if self.config.tailscale == TailscaleMode::Auto
-            && let Some(ip) = crate::remote::tailscale::tailnet_ip_async().await
-        {
-            let addr = SocketAddr::new(ip, addrs[0].port());
-            if !addrs.contains(&addr) {
-                match TcpListener::bind(addr).await {
-                    Ok(listener) => {
-                        addrs.push(listener.local_addr()?);
-                        listeners.push((listener, server::ListenerKind::Tailnet));
-                        tracing::info!(%addr, "listening on the tailnet address");
-                    }
-                    Err(error) => tracing::warn!(
-                        %addr,
-                        %error,
-                        "could not bind the tailnet address; relay and LAN remain available"
-                    ),
-                }
-            }
-        }
-
         // The hub endpoint is served by a socket this machine can reach as
         // loopback. Derive it from the sockets that really bound rather than
         // assuming the primary is `127.0.0.1`: an IPv6 loopback bind answers on
@@ -1821,6 +1835,10 @@ impl Daemon {
                 self.manager.set_agent_servers(
                     Arc::clone(&service) as Arc<dyn crate::threads::AgentServers>
                 );
+                // It also ends idle sessions a network change cut off
+                // (ADR-251).
+                self.manager
+                    .set_host_network(Arc::new(crate::host_network::SystemNetwork));
                 service
             },
             browser_agent: Arc::clone(&self.browser_agent),
@@ -1911,6 +1929,27 @@ impl Daemon {
             Arc::clone(&self.meter),
             Arc::clone(&self.connect),
         )));
+        // Keeps this computer from idle sleep while its agents work (ADR-262).
+        // Aborting the task at shutdown releases it.
+        if let Some(inhibitor) = crate::keep_awake::system_inhibitor().filter(|_| !cfg!(test)) {
+            remote_tasks.push(tokio::spawn(crate::keep_awake::run(
+                Arc::new(AgentWork(Arc::clone(&self.manager))),
+                inhibitor,
+            )));
+        }
+        // The secure transport is the only remote path worth exposing on a
+        // tailnet, so its listener shares the primary port. It serves no
+        // webhook paths: those stay on the loopback and explicit binds. It
+        // follows Tailscale coming and going, signed in or not.
+        let tailnet = Arc::new(crate::remote::tailnet::TailnetListener::default());
+        if self.config.tailscale == TailscaleMode::Auto {
+            remote_tasks.push(tokio::spawn(Arc::clone(&tailnet).run(
+                Arc::new(crate::remote::tailnet::SystemTailnet),
+                server::ListenerKind::Tailnet.router(state.clone(), addrs[0]),
+                addrs[0].port(),
+                addrs.clone(),
+            )));
+        }
         if let Some(service) = &secure {
             self.relay_dialer.prime(self.connect.is_logged_in());
             remote_tasks.push(tokio::spawn(crate::remote::peers::run_peer_sync(
@@ -1935,6 +1974,7 @@ impl Daemon {
                 state.clone(),
                 Arc::clone(&self.connect),
                 config.clone(),
+                Arc::clone(&tailnet),
                 self.relay_dialer.watch_reconnects(),
             )));
         }
@@ -1946,6 +1986,9 @@ impl Daemon {
                 config.data_dir.clone(),
             )));
         }
+
+        // The desktop app sends its token only to the port named here (ADR-261).
+        crate::serving::announce(&self.config.data_dir, &addrs);
 
         Ok(BoundDaemon {
             _data_lock: self._data_lock,
@@ -2116,6 +2159,9 @@ impl BoundDaemon {
                 manager.continue_restarted_threads().await;
             });
         }
+        // The file that vouches for this daemon's port goes before the port
+        // does: another account could bind it next (ADR-261).
+        let shutdown = crate::serving::withdraw_on(&data_dir, shutdown);
         server::serve_all(routes, shutdown).await?;
         // Clones are stopped first and in the background: their wait is
         // bounded (`SHUTDOWN_CLONE_WAIT`) and runs alongside the rest, so the
@@ -2453,11 +2499,13 @@ async fn publish_presence(
     state: AppState,
     client: Arc<ConnectClient>,
     config: Config,
+    tailnet: Arc<crate::remote::tailnet::TailnetListener>,
     reconnects: tokio::sync::watch::Receiver<u64>,
 ) {
     let port = Arc::new(DaemonAddresses {
         client: Arc::clone(&client),
         config,
+        tailnet,
     });
     let addresses = tokio::spawn(crate::remote::network::republish_addresses(
         port,
@@ -2497,6 +2545,7 @@ impl Drop for AbortOnDrop {
 struct DaemonAddresses {
     client: Arc<ConnectClient>,
     config: Config,
+    tailnet: Arc<crate::remote::tailnet::TailnetListener>,
 }
 
 impl DaemonAddresses {
@@ -2514,16 +2563,19 @@ impl crate::remote::network::AddressPort for DaemonAddresses {
     }
 
     fn fingerprint(&self) -> Vec<String> {
-        crate::remote::network::address_fingerprint(&self.config, self.relay_url().as_deref())
+        crate::remote::network::address_fingerprint(
+            &self.config,
+            self.relay_url().as_deref(),
+            self.tailnet.bound(),
+        )
     }
 
     async fn addresses(&self) -> Vec<String> {
-        // Address discovery may run the tailscale CLI, which blocks.
-        let config = self.config.clone();
-        let relay = self.relay_url();
-        tokio::task::spawn_blocking(move || advertised_addresses(&config, relay.as_deref()))
-            .await
-            .unwrap_or_default()
+        advertised_addresses(
+            &self.config,
+            self.relay_url().as_deref(),
+            self.tailnet.bound(),
+        )
     }
 
     async fn publish(&self, addresses: Vec<String>) -> anyhow::Result<()> {
@@ -2811,17 +2863,31 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The daemon's error for a journal that did not open: typed when a newer
-/// rein wrote it (ADR-220), so `reind` exits with the code the desktop app
-/// does not restart.
-pub(crate) fn journal_open_error(error: crate::journal::JournalError) -> anyhow::Error {
+/// How `reind` names the journal when it cannot open it.
+const JOURNAL_STORE: &str = "The event journal (events.db)";
+
+/// The daemon's error for a journal at `path` that did not open: typed when a
+/// newer rein wrote it (ADR-220) or the file is damaged (ADR-263), so `reind`
+/// exits with a code the desktop app does not restart.
+pub(crate) fn journal_open_error(
+    error: crate::journal::JournalError,
+    path: &std::path::Path,
+) -> anyhow::Error {
     match crate::data_compat::missing_migration(&error) {
         Some(version) => anyhow::Error::new(crate::data_compat::NewerData {
-            store: "The event journal (events.db)",
+            store: JOURNAL_STORE,
             version,
         }),
+        None if crate::data_compat::is_damaged(&error) => damaged_journal(path),
         None => anyhow::anyhow!("open event journal: {error}"),
     }
+}
+
+fn damaged_journal(path: &std::path::Path) -> anyhow::Error {
+    anyhow::Error::new(crate::data_compat::DamagedData {
+        store: JOURNAL_STORE,
+        path: path.to_path_buf(),
+    })
 }
 
 /// The stop signal as `serve` follows it, from before the daemon serves.
@@ -2913,6 +2979,20 @@ struct ManagerAgents(Arc<ThreadManager>);
 impl crate::host_load::AgentSource for ManagerAgents {
     async fn live_agents(&self) -> Vec<crate::host_load::agents::Root> {
         self.0.live_agents().await
+    }
+}
+
+/// The thread manager as what this computer is kept awake for (ADR-262).
+struct AgentWork(Arc<ThreadManager>);
+
+#[async_trait::async_trait]
+impl crate::keep_awake::Work for AgentWork {
+    async fn enabled(&self) -> bool {
+        self.0.thread_lifecycle_settings().await.keeps_awake()
+    }
+
+    async fn working(&self) -> bool {
+        self.0.agents_working().await
     }
 }
 
@@ -3073,6 +3153,39 @@ mod tests {
         assert_eq!(mcp_serving_socket(&[bound("192.168.1.5:47800")]), None);
     }
 
+    /// A power cut can damage several files at once; the daemon still starts
+    /// (ADR-262).
+    #[tokio::test]
+    async fn damaged_data_files_never_stop_the_daemon_from_starting() {
+        for damaged in crate::atomic_file::DAMAGED {
+            let data = tempfile::tempdir().expect("data");
+            for file in [
+                "forge-accounts.json",
+                "forge-hosts.json",
+                "linear-accounts.json",
+                "linear-projects.json",
+                "connect-credentials.json",
+                "devices.json",
+                "projects.json",
+                "acp-agents.json",
+                "mcp-agent-tools.json",
+                "network-access.json",
+            ] {
+                std::fs::write(data.path().join(file), damaged).expect("damage");
+            }
+            let mut config = Config::with_data_dir(data.path());
+            config.tailscale = TailscaleMode::Off;
+            DaemonBuilder::new(config)
+                .without_title_agents()
+                .with_catalog(Arc::new(StaticHarnessCatalog::with(Arc::new(
+                    rein_harness::FakeHarness::new(),
+                ))))
+                .build()
+                .await
+                .expect("the daemon starts");
+        }
+    }
+
     /// The load sampler stops with the daemon (ADR-140): a daemon shut down
     /// on a runtime that keeps running leaves no sampling loop behind.
     #[tokio::test]
@@ -3097,6 +3210,8 @@ mod tests {
             .expect("daemon");
         let bound = daemon.bind().await.expect("bind");
         let load = Arc::clone(&bound.state.host_load);
+        let serving = data.path().join(crate::serving::SERVING_FILE);
+        assert!(serving.exists(), "a bound daemon names its port");
         let (shutdown, rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             bound
@@ -3121,6 +3236,7 @@ mod tests {
         wait_for(true).await;
         let _ = shutdown.send(());
         task.await.expect("serve task").expect("serve");
+        assert!(!serving.exists(), "a stopped one vouches for no port");
         wait_for(false).await;
     }
 
