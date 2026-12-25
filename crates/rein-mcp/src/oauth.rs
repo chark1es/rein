@@ -18,7 +18,8 @@
 //!   is used.
 //! - **Every address a server names is untrusted.** [`checked_url`] and
 //!   [`GuardedResolver`] decide where a request may go, and no redirect is
-//!   followed.
+//!   followed. A proxy carries the request there and proves nothing about it
+//!   ([`Proxies`]).
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -31,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::Utc;
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use rein_protocol::{McpSignIn, McpSignInState};
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, WWW_AUTHENTICATE};
@@ -40,9 +42,9 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use url::{Host, Url, form_urlencoded};
 
-use crate::references::{MIN_LIVE_LEN, redact_values, walk_json};
+use crate::references::{MIN_LIVE_LEN, live_values, redact_values, walk_json};
 use crate::secrets::{SecretError, SecretStore, secret_id};
-use crate::upstream::http::{describe, http_client, read_body, same_origin};
+use crate::upstream::http::{describe, http_client_builder, read_body, same_origin};
 use crate::upstream::{UpstreamError, UpstreamManager};
 
 /// How long one request to a metadata, registration or token endpoint takes.
@@ -94,8 +96,9 @@ enum Reach {
     Loopback,
 }
 
-/// How near `ip` is, or `None` when no server may ever name it: link-local
-/// (where clouds serve a machine's credentials), multicast and unassigned.
+/// How near `ip` is, or `None` when no server may ever name it. After IANA's
+/// special-purpose address registries: what they set aside is private or
+/// refused, and the rest is public only where addresses are given out at all.
 fn reach_of(ip: IpAddr) -> Option<Reach> {
     match ip.to_canonical() {
         IpAddr::V4(ip) => reach_of_v4(ip),
@@ -104,39 +107,54 @@ fn reach_of(ip: IpAddr) -> Option<Reach> {
 }
 
 fn reach_of_v4(ip: Ipv4Addr) -> Option<Reach> {
-    let [a, b, ..] = ip.octets();
-    if a == 0 || a >= 224 || ip.is_link_local() {
-        None
-    } else if ip.is_loopback() {
-        Some(Reach::Loopback)
-    } else if ip.is_private() || (a == 100 && (64..128).contains(&b)) {
-        // 100.64.0.0/10 is carrier NAT, and every tailnet address.
-        Some(Reach::Private)
-    } else {
-        Some(Reach::Public)
+    match ip.octets() {
+        [127, ..] => Some(Reach::Loopback),
+        [10, ..] | [172, 16..=31, ..] | [192, 168, ..] => Some(Reach::Private),
+        // Carrier NAT, and every tailnet address.
+        [100, 64..=127, ..] => Some(Reach::Private),
+        // "This network", and link-local, where clouds serve a machine's
+        // credentials.
+        [0, ..] | [169, 254, ..] => None,
+        // Protocol assignments, the retired 6to4 relays, and documentation.
+        [192, 0, 0 | 2, _] | [192, 88, 99, _] | [198, 51, 100, _] | [203, 0, 113, _] => None,
+        _ if is_benchmark(ip) => None,
+        // Multicast, reserved and broadcast.
+        [224..=255, ..] => None,
+        _ => Some(Reach::Public),
     }
 }
 
+/// 198.18.0.0/15, set aside for testing network devices. In practice VPN and
+/// proxy apps answer every name with an address from it and carry the
+/// connection themselves (Clash, Surge and sing-box call it fake IP).
+fn is_benchmark(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [198, 18 | 19, ..])
+}
+
 fn reach_of_v6(ip: Ipv6Addr) -> Option<Reach> {
-    let segments = ip.segments();
     let embedded = |high: u16, low: u16| {
         let [a, b] = high.to_be_bytes();
         let [c, d] = low.to_be_bytes();
         reach_of_v4(Ipv4Addr::new(a, b, c, d))
     };
-    match segments {
-        _ if ip.is_loopback() => Some(Reach::Loopback),
-        _ if ip.is_unspecified() || ip.is_multicast() => None,
-        // fe80::/10 link-local.
-        [first, ..] if first & 0xffc0 == 0xfe80 => None,
-        // fc00::/7 unique local, fec0::/10 its retired predecessor.
-        [first, ..] if first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfec0 => Some(Reach::Private),
+    match ip.segments() {
+        [0, 0, 0, 0, 0, 0, 0, 1] => Some(Reach::Loopback),
         // Forms that carry an IPv4 address are as near as that one:
-        // IPv4-compatible, NAT64 and 6to4.
-        [0, 0, 0, 0, 0, 0, high, low] => embedded(high, low),
-        [0x64, 0xff9b, 0, 0, 0, 0, high, low] => embedded(high, low),
-        [0x2002, high, low, ..] => embedded(high, low),
-        _ => Some(Reach::Public),
+        // IPv4-compatible (`::` is 0.0.0.0), IPv4-translated, NAT64 and 6to4.
+        [0, 0, 0, 0, 0, 0, high, low]
+        | [0, 0, 0, 0, 0xffff, 0, high, low]
+        | [0x64, 0xff9b, 0, 0, 0, 0, high, low]
+        | [0x2002, high, low, ..] => embedded(high, low),
+        // fc00::/7 unique local, fec0::/10 its retired predecessor.
+        [0xfc00..=0xfdff | 0xfec0..=0xfeff, ..] => Some(Reach::Private),
+        // Protocol assignments (Teredo, which carries an IPv4 address,
+        // benchmarking and ORCHID among them) and documentation.
+        [0x2001, 0..=0x01ff | 0x0db8, ..] | [0x3fff, 0..=0x0fff, ..] => None,
+        // Global unicast. Outside it are link-local, multicast, local-use
+        // NAT64 (64:ff9b:1::/48), discard-only, segment routing, and what
+        // nobody was given.
+        [0x2000..=0x3fff, ..] => Some(Reach::Public),
+        _ => None,
     }
 }
 
@@ -182,6 +200,48 @@ fn checked_url(text: &str, reach: Reach) -> Result<Url, SignInError> {
     }
 }
 
+/// The proxies this computer sends requests through, read the way reqwest
+/// reads them for every other request.
+///
+/// A proxy is a hop the person chose: its own name may lead anywhere, this
+/// computer included. It is never evidence of where a server is.
+struct Proxies(Matcher);
+
+impl Proxies {
+    fn system() -> Self {
+        Self(Matcher::from_system())
+    }
+
+    /// The proxy that carries a request to `url`, if one does.
+    fn carrying(&self, url: &Url) -> Option<Intercept> {
+        self.0.intercept(&url.as_str().parse::<Uri>().ok()?)
+    }
+
+    /// The client `builder` makes for requests to `url`. The proxy is decided
+    /// here and set, so what was checked is what the client does.
+    fn client(
+        &self,
+        builder: reqwest::ClientBuilder,
+        url: &Url,
+    ) -> Result<reqwest::Client, SignInError> {
+        let failed = |error| {
+            SignInError::new(format!(
+                "could not build an HTTP client: {}",
+                describe(error)
+            ))
+        };
+        let mut builder = builder.no_proxy();
+        if let Some(carrier) = self.carrying(url) {
+            let mut proxy = reqwest::Proxy::all(carrier.uri().to_string()).map_err(failed)?;
+            if let Some(auth) = carrier.basic_auth() {
+                proxy = proxy.custom_http_auth(auth.clone());
+            }
+            builder = builder.proxy(proxy);
+        }
+        builder.build().map_err(failed)
+    }
+}
+
 /// A resolver that answers only with addresses `reach` allows. The addresses
 /// checked are the ones connected to, so a name that resolves differently
 /// the second time (DNS rebinding) gains nothing.
@@ -199,7 +259,12 @@ async fn guarded_lookup(
 ) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
     let allowed: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
         .await?
-        .filter(|address| reach_of(address.ip()).is_some_and(|near| near <= reach))
+        .filter(|address| match address.ip().to_canonical() {
+            // A VPN or proxy app stands in for the server, for this name as
+            // for any other. Written as a number it is refused.
+            IpAddr::V4(ip) if is_benchmark(ip) => true,
+            ip => reach_of(ip).is_some_and(|near| near <= reach),
+        })
         .collect();
     if allowed.is_empty() {
         return Err("its name leads to an address in a private network".into());
@@ -207,15 +272,29 @@ async fn guarded_lookup(
     Ok(Box::new(allowed.into_iter()))
 }
 
-/// The client for metadata, registration and token requests: no redirect is
-/// followed, and names resolve through [`GuardedResolver`].
-fn guarded_client(reach: Reach) -> Result<reqwest::Client, SignInError> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::new(GuardedResolver(reach)))
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|error| SignInError::new(format!("could not build an HTTP client: {error}")))
+/// Sends metadata, registration and token requests: no redirect is followed,
+/// and names resolve through [`GuardedResolver`].
+///
+/// Behind a proxy the only name this computer resolves is the proxy's own,
+/// which the server did not choose, so there the ordinary resolver answers.
+/// [`checked_url`] has refused near addresses written as such either way.
+struct Guarded<'a> {
+    reach: Reach,
+    proxies: &'a Proxies,
+}
+
+impl Guarded<'_> {
+    /// The client for one request to `url`. One each, because whether a proxy
+    /// carries it depends on the URL.
+    fn client(&self, url: &Url) -> Result<reqwest::Client, SignInError> {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(REQUEST_TIMEOUT);
+        if self.proxies.carrying(url).is_none() {
+            builder = builder.dns_resolver(Arc::new(GuardedResolver(self.reach)));
+        }
+        self.proxies.client(builder, url)
+    }
 }
 
 /// A host for a message or the sign-in card, with its port when it has one.
@@ -430,21 +509,21 @@ fn covers(resource: &Url, url: &Url) -> bool {
 
 /// One metadata document, or `None` when there is none at that address.
 async fn metadata(
-    client: &reqwest::Client,
+    http: &Guarded<'_>,
     url: &Url,
 ) -> Result<Option<serde_json::Map<String, Value>>, SignInError> {
-    let (status, body) = answer(client.get(url.clone()), url).await?;
+    let (status, body) = answer(http.client(url)?.get(url.clone()), url).await?;
     Ok(body.filter(|_| status == StatusCode::OK))
 }
 
 /// Finds where to sign in to the server at `url` (MCP authorization server
 /// discovery).
 async fn discover(
-    client: &reqwest::Client,
+    http: &Guarded<'_>,
     url: &Url,
     challenge: &Challenge,
-    reach: Reach,
 ) -> Result<Discovery, SignInError> {
+    let reach = http.reach;
     let candidates = match &challenge.metadata {
         Some(named) => vec![checked_url(named, reach)?],
         None => {
@@ -457,7 +536,7 @@ async fn discover(
     };
     let mut document = None;
     for candidate in &candidates {
-        document = metadata(client, candidate).await?;
+        document = metadata(http, candidate).await?;
         if document.is_some() {
             break;
         }
@@ -469,7 +548,7 @@ async fn discover(
         let mut origin = url.clone();
         origin.set_path("/");
         origin.set_query(None);
-        let server = authorization_server(client, &origin, reach, |issuer| {
+        let server = authorization_server(http, &origin, |issuer| {
             issuer.trim_end_matches('/') == origin.as_str().trim_end_matches('/')
         })
         .await?;
@@ -494,8 +573,7 @@ async fn discover(
             SignInError::new("the server's sign-in metadata names no authorization server")
         })?;
     let issuer_url = checked_url(issuer, reach)?;
-    let server =
-        authorization_server(client, &issuer_url, reach, |stated| stated == issuer).await?;
+    let server = authorization_server(http, &issuer_url, |stated| stated == issuer).await?;
     Ok(Discovery {
         server,
         resource: resource.to_owned(),
@@ -510,9 +588,8 @@ async fn discover(
 /// states with the one it was looked up by; a document that states another
 /// is never used.
 async fn authorization_server(
-    client: &reqwest::Client,
+    http: &Guarded<'_>,
     issuer: &Url,
-    reach: Reach,
     is_issuer: impl Fn(&str) -> bool,
 ) -> Result<AuthorizationServer, SignInError> {
     let mut candidates = vec![
@@ -530,12 +607,12 @@ async fn authorization_server(
     }
     let mut mismatch = false;
     for candidate in &candidates {
-        let Some(document) = metadata(client, candidate).await? else {
+        let Some(document) = metadata(http, candidate).await? else {
             continue;
         };
         match document.get("issuer").and_then(Value::as_str) {
             Some(stated) if is_issuer(stated) => {
-                return parse_authorization_server(stated, &document, reach);
+                return parse_authorization_server(stated, &document, http.reach);
             }
             _ => mismatch = true,
         }
@@ -618,7 +695,7 @@ struct Client {
 /// Registers rein with the authorization server (RFC 7591). Each sign-in
 /// registers anew, since the redirect address holds that sign-in's port.
 async fn register(
-    http: &reqwest::Client,
+    http: &Guarded<'_>,
     server: &AuthorizationServer,
     redirect_uri: &str,
     scopes: Option<&str>,
@@ -647,7 +724,11 @@ async fn register(
     if let Some(scopes) = scopes {
         body["scope"] = Value::String(scopes.to_owned());
     }
-    let (status, answer) = answer(http.post(endpoint.clone()).json(&body), endpoint).await?;
+    let (status, answer) = answer(
+        http.client(endpoint)?.post(endpoint.clone()).json(&body),
+        endpoint,
+    )
+    .await?;
     let refused = || {
         SignInError::new(format!(
             "{} refused to register rein (HTTP {status})",
@@ -780,7 +861,13 @@ async fn request_tokens(
 ) -> Result<Tokens, TokenError> {
     let failed = |error: SignInError| TokenError::Failed(error.to_string());
     let url = checked_url(endpoint, reach).map_err(failed)?;
-    let http = guarded_client(reach).map_err(failed)?;
+    let proxies = Proxies::system();
+    let http = Guarded {
+        reach,
+        proxies: &proxies,
+    }
+    .client(&url)
+    .map_err(failed)?;
     let secret = client.secret.as_deref().unwrap_or_default();
     let mut params = params.to_vec();
     let mut request = http
@@ -912,6 +999,19 @@ struct Held {
     pending: Option<Pending>,
 }
 
+impl Held {
+    /// Nothing is held any more, and nothing that began before may bring it
+    /// back.
+    fn no_grant(&mut self) {
+        if let Some(old) = self.grant.take() {
+            self.before = Some(old.access_token);
+        }
+        self.loaded = true;
+        self.unsaved = false;
+        self.generation += 1;
+    }
+}
+
 /// What a request does about its token.
 enum Next {
     Use(Option<String>),
@@ -939,7 +1039,8 @@ pub struct ServerAuth {
 /// What a call that needs the person says, to an agent and on the page.
 fn sign_in_needed(detail: &str) -> UpstreamError {
     UpstreamError::SignIn(format!(
-        "it needs you to sign in: open Settings → MCP servers on the computer it runs on{detail}"
+        "it needs you to sign in: open Settings → Tools → MCP servers on the computer it \
+         runs on{detail}"
     ))
 }
 
@@ -965,18 +1066,19 @@ impl ServerAuth {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Reads the stored grant once. One for another URL is deleted.
+    /// Reads the stored grant once. One for another URL is deleted, and so is
+    /// what a delete cut short left of one.
     fn load(&self, held: &mut Held) -> Result<(), SecretError> {
         if held.loaded {
             return Ok(());
         }
         let stored = read_parts(&*self.secrets, &self.secret_id)?
-            .and_then(|text| serde_json::from_str::<Grant>(&text).ok());
-        let mine = stored.as_ref().is_some_and(|grant| grant.url == self.url);
-        if stored.is_some() && !mine {
+            .and_then(|text| serde_json::from_str::<Grant>(&text).ok())
+            .filter(|grant| grant.url == self.url);
+        if stored.is_none() {
             delete_parts(&*self.secrets, &self.secret_id)?;
         }
-        held.grant = stored.filter(|_| mine);
+        held.grant = stored;
         held.loaded = true;
         Ok(())
     }
@@ -1141,20 +1243,18 @@ impl ServerAuth {
         })
     }
 
+    /// Drops the grant from memory, and from the store as far as that lets
+    /// it: for one that is no use to anyone any more.
     fn drop_grant(&self, held: &mut Held) {
-        if let Some(old) = held.grant.take() {
-            held.before = Some(old.access_token);
-        }
-        held.loaded = true;
-        held.unsaved = false;
-        held.generation += 1;
         if let Err(error) = delete_parts(&*self.secrets, &self.secret_id) {
             tracing::warn!(%error, "could not delete an MCP sign-in");
         }
+        held.no_grant();
     }
 
-    /// Forgets the grant and any sign-in under way. A refresh or an exchange
-    /// that is still running is thrown away when it answers.
+    /// Forgets the grant and any sign-in under way, whatever the store says:
+    /// this server has no use for it. A refresh or an exchange that is still
+    /// running is thrown away when it answers.
     fn forget(&self) {
         let mut held = self.held();
         held.pending = None;
@@ -1162,14 +1262,32 @@ impl ServerAuth {
         self.drop_grant(&mut held);
     }
 
+    /// Deletes the sign-in, the stored one first. When the store refuses,
+    /// nothing changed: a sign-in that would be back after a restart must not
+    /// look gone now.
+    fn delete(&self) -> Result<MutexGuard<'_, Held>, SecretError> {
+        let mut held = self.held();
+        delete_parts(&*self.secrets, &self.secret_id)?;
+        held.pending = None;
+        held.wanted = None;
+        held.no_grant();
+        Ok(held)
+    }
+
     /// Signs out: the person has to sign in again.
-    pub fn sign_out(&self) {
-        self.forget();
-        self.held().needed = true;
+    pub fn sign_out(&self) -> Result<(), SignInError> {
+        let mut held = self.delete().map_err(|error| {
+            SignInError::new(format!(
+                "you are still signed in, because the stored sign-in could not be deleted: {error}"
+            ))
+        })?;
+        held.needed = true;
+        Ok(())
     }
 
     /// The error for a request the server refused with `challenge`, after a
-    /// refresh was tried. `status` and `body` are the server's own words.
+    /// refresh was tried. `body` is what the server wrote, already without
+    /// the values it was sent (`refusal` in the HTTP transport).
     pub(crate) fn refused(
         &self,
         challenge: &Challenge,
@@ -1182,7 +1300,6 @@ impl ServerAuth {
             held.wanted.clone_from(&challenge.scope);
         }
         drop(held);
-        let body: String = self.scrub(body).trim().chars().take(512).collect();
         let colon = if body.is_empty() { "" } else { ": " };
         sign_in_needed(&format!(" (it answered HTTP {status}{colon}{body})"))
     }
@@ -1225,6 +1342,12 @@ impl ServerAuth {
         redact_values(&self.own_tokens(), text).into_owned()
     }
 
+    /// `error` without this server's tokens and any held 1Password value: a
+    /// sign-in's errors name hosts the server chose.
+    fn scrub_error(&self, error: SignInError) -> SignInError {
+        SignInError::new(self.scrub(&live_values().redact(&error.0)))
+    }
+
     /// [`Self::scrub`] for every string in `value`.
     pub(crate) fn scrub_json(&self, value: &mut Value) {
         let secrets = self.own_tokens();
@@ -1255,6 +1378,7 @@ impl ServerAuth {
                     "the server took too long to say where to sign in",
                 ))
             })
+            .map_err(|error| self.scrub_error(error))
     }
 
     async fn begin_inner(
@@ -1270,9 +1394,13 @@ impl ServerAuth {
                 "signing in needs a server with an https:// URL",
             ));
         }
-        let (challenge, reach) = probe(&url).await?;
-        let http = guarded_client(reach)?;
-        let found = discover(&http, &url, &challenge, reach).await?;
+        let proxies = Proxies::system();
+        let (challenge, reach) = probe(&url, &proxies).await?;
+        let http = Guarded {
+            reach,
+            proxies: &proxies,
+        };
+        let found = discover(&http, &url, &challenge).await?;
         let (generation, wanted, had) = {
             let held = self.held();
             (
@@ -1386,6 +1514,7 @@ impl ServerAuth {
         })
         .await
         .unwrap_or_else(|error| Err(SignInError::new(format!("the sign-in failed: {error}"))))
+        .map_err(|error| self.scrub_error(error))
     }
 
     /// Checks an answer against the sign-in that waits for one, and takes it.
@@ -1478,8 +1607,12 @@ impl ServerAuth {
 /// Asks the server for its challenge the way an MCP client without a token
 /// does, and notes how near the address is that answered. The configured
 /// headers are not sent: they may be meant to replace a sign-in.
-async fn probe(url: &Url) -> Result<(Challenge, Reach), SignInError> {
-    let client = http_client().map_err(|error| SignInError::new(error.to_string()))?;
+///
+/// Behind a proxy the address that answered is the proxy's, often on this
+/// computer. It says nothing about the server, whatever the server's name
+/// leads to, so a server with a name then counts as being on the internet.
+async fn probe(url: &Url, proxies: &Proxies) -> Result<(Challenge, Reach), SignInError> {
+    let client = proxies.client(http_client_builder(), url)?;
     let body = crate::jsonrpc::request(1, "initialize", crate::upstream::initialize_params());
     let response = client
         .post(url.clone())
@@ -1495,26 +1628,15 @@ async fn probe(url: &Url) -> Result<(Challenge, Reach), SignInError> {
                 describe(error)
             ))
         })?;
-    let peer = response.remote_addr().map(|address| address.ip());
     let reach = match literal_reach(url) {
         Ok(Some(near)) => near,
-        _ => peer_reach(url, peer).await,
+        _ if proxies.carrying(url).is_some() => Reach::Public,
+        _ => response
+            .remote_addr()
+            .and_then(|address| reach_of(address.ip()))
+            .unwrap_or(Reach::Public),
     };
     Ok((challenge(&response).unwrap_or_default(), reach))
-}
-
-/// How near the server at a named host is, from the address that answered.
-/// It counts only when the name leads there: behind an HTTP proxy the peer is
-/// the proxy, often on this computer, and says nothing about the server.
-async fn peer_reach(url: &Url, peer: Option<IpAddr>) -> Reach {
-    let (Some(host), Some(peer)) = (url.host_str(), peer) else {
-        return Reach::Public;
-    };
-    let named = match tokio::net::lookup_host((host, 0)).await {
-        Ok(mut found) => found.any(|address| address.ip().to_canonical() == peer.to_canonical()),
-        Err(_) => false,
-    };
-    reach_of(peer).filter(|_| named).unwrap_or(Reach::Public)
 }
 
 /// Every scope in `lists`, once each, in order.
@@ -1729,13 +1851,16 @@ fn write_parts(store: &dyn SecretStore, id: &str, text: &str) -> Result<(), Secr
     written
 }
 
+/// Deletes the parts, and last the entry that names them: a store that fails
+/// half way still says what is left to delete.
 fn delete_parts(store: &dyn SecretStore, id: &str) -> Result<(), SecretError> {
-    let parts = part_ids(store, id)?;
-    store.delete(id)?;
-    for part in &parts {
+    if store.get(id)?.is_none() {
+        return Ok(());
+    }
+    for part in &part_ids(store, id)? {
         store.delete(part)?;
     }
-    Ok(())
+    store.delete(id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1764,29 +1889,24 @@ impl SignIns {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The sign-in of the server `server_id` at `url`, for its transport.
-    /// Under another URL it is another server, so what was held is
-    /// forgotten; one with its own `Authorization` header needs none.
-    pub fn for_server(
-        &self,
-        server_id: &str,
-        url: &str,
-        headers: &BTreeMap<String, String>,
-    ) -> Option<Arc<ServerAuth>> {
-        if headers
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case("authorization"))
-        {
-            self.forget(server_id);
-            return None;
-        }
+    /// The sign-in of the server `server_id`, for its transport. `url` is
+    /// where the server is now, or `None` when it is one that does not sign
+    /// in. Whatever is held for anything else is forgotten: under another
+    /// URL it is another server.
+    pub fn for_server(&self, server_id: &str, url: Option<&str>) -> Option<Arc<ServerAuth>> {
         let mut servers = self.servers();
-        if let Some(auth) = servers.get(server_id) {
-            if auth.url == url {
-                return Some(Arc::clone(auth));
-            }
-            auth.forget();
+        match servers.get(server_id) {
+            Some(auth) if Some(auth.url.as_str()) == url => return Some(Arc::clone(auth)),
+            Some(auth) => auth.forget(),
+            // It may have changed while the daemon was off. One with a URL
+            // checks what is stored when it reads it.
+            None if url.is_none() => self.unknown(server_id).forget(),
+            None => {}
         }
+        let Some(url) = url else {
+            servers.remove(server_id);
+            return None;
+        };
         let auth = Arc::new(ServerAuth::new(server_id, url, Arc::clone(&self.secrets)));
         servers.insert(server_id.to_owned(), Arc::clone(&auth));
         Some(auth)
@@ -1797,13 +1917,25 @@ impl SignIns {
         self.servers().get(server_id).cloned()
     }
 
-    /// Forgets a server's sign-in, the stored one included: it was removed,
-    /// or needs none now.
-    pub fn forget(&self, server_id: &str) {
-        let known = self.servers().remove(server_id);
-        known
-            .unwrap_or_else(|| Arc::new(ServerAuth::new(server_id, "", Arc::clone(&self.secrets))))
-            .forget();
+    /// Deletes a server's sign-in, the stored one included, before the server
+    /// is removed or changed into one the sign-in was not made for. When the
+    /// store refuses, the sign-in is as it was, and so must the server be.
+    pub fn delete(&self, server_id: &str) -> Result<(), SignInError> {
+        self.get(server_id)
+            .unwrap_or_else(|| self.unknown(server_id))
+            .delete()
+            .map(drop)
+            .map_err(|error| {
+                SignInError::new(format!(
+                    "nothing was changed, because the server's sign-in could not be deleted: \
+                     {error}"
+                ))
+            })
+    }
+
+    /// A stored sign-in nothing is known about but whose it is.
+    fn unknown(&self, server_id: &str) -> Arc<ServerAuth> {
+        Arc::new(ServerAuth::new(server_id, "", Arc::clone(&self.secrets)))
     }
 }
 

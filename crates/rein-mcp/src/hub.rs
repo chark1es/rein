@@ -117,7 +117,7 @@ impl HubError {
             error @ Self::AppsOff(_) => ProtoError::new(
                 ProtoErrorCode::Conflict,
                 error.to_string(),
-                "Turn them on in Settings → MCP to show this app",
+                "Turn them on in Settings → Tools → MCP servers to show this app",
             ),
             error @ Self::AppGone(_) => ProtoError::new(
                 ProtoErrorCode::Conflict,
@@ -637,6 +637,9 @@ impl McpHub {
             previous.id != record.id || local_identity(previous) != local_identity(record)
         });
         if let Some(previous) = previous {
+            if previous.id != record.id {
+                self.sign_ins.for_server(&previous.id, None);
+            }
             if previous.name != record.name {
                 self.upstreams.remove(&previous.name).await;
             }
@@ -703,12 +706,14 @@ impl McpHub {
     }
 
     async fn remove_record(&self, record: &ServerRecord) -> Result<(), HubError> {
-        self.sign_ins.forget(&record.id);
+        self.sign_ins.delete(&record.id)?;
         for secret in record.transport.secrets() {
             self.secrets.delete(&secret.secret_id)?;
         }
         self.registry.remove_shares_for(&record.id).await?;
         self.registry.remove(&record.id).await?;
+        // Also one that ended while it was being removed.
+        self.sign_ins.for_server(&record.id, None);
         // The apps switch is this computer's choice about this server; it
         // goes with it (one added later has another id, so starts on).
         self.registry
@@ -1164,6 +1169,7 @@ impl McpHub {
             }
         };
         if let Some(previous) = &existing {
+            self.end_sign_in(previous, &record.transport)?;
             self.delete_unreferenced_secrets(previous, &record.transport)?;
         }
         self.registry.put(&record).await?;
@@ -1272,6 +1278,7 @@ impl McpHub {
             created_at: existing.created_at,
             updated_at: Utc::now(),
         };
+        self.end_sign_in(&existing, &record.transport)?;
         // The row is written before any value it stops naming is deleted, so
         // a failed write leaves the server whole.
         self.registry.put(&record).await?;
@@ -1453,6 +1460,17 @@ impl McpHub {
         Ok(())
     }
 
+    /// Deletes the sign-in of `previous` when `next` is not what it was made
+    /// for. Before the row is written: were the store to refuse afterwards,
+    /// the server would have changed and the tokens stayed.
+    fn end_sign_in(&self, previous: &ServerRecord, next: &StoredTransport) -> Result<(), HubError> {
+        let before = sign_in_url(&previous.transport);
+        if before.is_some() && before != sign_in_url(next) {
+            self.sign_ins.delete(&previous.id)?;
+        }
+        Ok(())
+    }
+
     /// Removes one server and its secret values.
     pub async fn remove(&self, name: &str) -> Result<(), HubError> {
         let _edit = self.edit.lock().await;
@@ -1506,7 +1524,7 @@ impl McpHub {
     /// Forgets this computer's sign-in to one server.
     pub async fn sign_out(&self, name: &str) -> Result<McpServerView, HubError> {
         let (name, auth) = self.sign_in_of(name).await?;
-        auth.sign_out();
+        auth.sign_out()?;
         let upstreams = Arc::clone(&self.upstreams);
         tokio::spawn(async move { upstreams.restart_signed(&auth).await });
         self.server(&name).await
@@ -3071,6 +3089,18 @@ pub fn secret_kind(transport: &StoredTransport) -> &'static str {
     }
 }
 
+/// Where a server with this transport signs in (ADR-265), or `None` when it
+/// does not: a local command, or one with its own `Authorization` header.
+fn sign_in_url(transport: &StoredTransport) -> Option<&str> {
+    match transport {
+        StoredTransport::Stdio { .. } => None,
+        StoredTransport::Http { url, headers } | StoredTransport::Sse { url, headers } => headers
+            .iter()
+            .all(|header| !header.name.eq_ignore_ascii_case("authorization"))
+            .then_some(url),
+    }
+}
+
 /// The upstream configuration of `record`, its secret values given by
 /// `resolve` (name to value, for the references it is handed), and its
 /// sign-in from `sign_ins`.
@@ -3079,6 +3109,9 @@ fn config_of(
     resolve: impl Fn(&[StoredSecret]) -> Result<BTreeMap<String, String>, HubError>,
     sign_ins: &SignIns,
 ) -> Result<UpstreamConfig, HubError> {
+    // First, for every transport and also when a value is missing: a sign-in
+    // never outlives the server it was made for.
+    let auth = sign_ins.for_server(&record.id, sign_in_url(&record.transport));
     Ok(match &record.transport {
         StoredTransport::Stdio {
             command,
@@ -3091,22 +3124,16 @@ fn config_of(
             cwd: cwd.clone().map(PathBuf::from),
             env: resolve(env)?,
         },
-        StoredTransport::Http { url, headers } => {
-            let headers = resolve(headers)?;
-            UpstreamConfig::Http {
-                url: url.clone(),
-                auth: sign_ins.for_server(&record.id, url, &headers),
-                headers,
-            }
-        }
-        StoredTransport::Sse { url, headers } => {
-            let headers = resolve(headers)?;
-            UpstreamConfig::Sse {
-                url: url.clone(),
-                auth: sign_ins.for_server(&record.id, url, &headers),
-                headers,
-            }
-        }
+        StoredTransport::Http { url, headers } => UpstreamConfig::Http {
+            url: url.clone(),
+            headers: resolve(headers)?,
+            auth,
+        },
+        StoredTransport::Sse { url, headers } => UpstreamConfig::Sse {
+            url: url.clone(),
+            headers: resolve(headers)?,
+            auth,
+        },
     })
 }
 

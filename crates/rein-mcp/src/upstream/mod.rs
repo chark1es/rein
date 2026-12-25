@@ -317,6 +317,31 @@ impl fmt::Display for UpstreamError {
 impl std::error::Error for UpstreamError {}
 
 impl UpstreamError {
+    /// Changes every text in it, each of which may be a server's own words.
+    /// There is no catch-all on purpose: a new kind has to say here what it
+    /// carries, or a value the server was sent would pass unscrubbed.
+    pub(crate) fn map_text(self, change: &impl Fn(&mut String)) -> Self {
+        let changed = |mut text: String| {
+            change(&mut text);
+            text
+        };
+        match self {
+            Self::Transport(message) => Self::Transport(changed(message)),
+            Self::Protocol(message) => Self::Protocol(changed(message)),
+            Self::Unavailable(message) => Self::Unavailable(changed(message)),
+            Self::SignIn(message) => Self::SignIn(changed(message)),
+            Self::Rpc(mut error) => {
+                change(&mut error.message);
+                if let Some(data) = error.data.as_mut() {
+                    crate::references::walk_json(data, change);
+                }
+                Self::Rpc(error)
+            }
+            Self::Timeout => Self::Timeout,
+            Self::Cancelled => Self::Cancelled,
+        }
+    }
+
     /// Maps to a tool error, preserving JSON-RPC codes.
     pub fn into_tool_error(self) -> ToolError {
         match self {
@@ -570,20 +595,7 @@ where
 /// `error` without any held 1Password value.
 fn scrubbed_error(error: UpstreamError) -> UpstreamError {
     let live = crate::references::live_values();
-    let text = |message: String| live.redact(&message).into_owned();
-    match error {
-        UpstreamError::Transport(message) => UpstreamError::Transport(text(message)),
-        UpstreamError::Protocol(message) => UpstreamError::Protocol(text(message)),
-        UpstreamError::Unavailable(message) => UpstreamError::Unavailable(text(message)),
-        UpstreamError::Rpc(mut error) => {
-            error.message = text(error.message);
-            if let Some(data) = error.data.as_mut() {
-                live.redact_json(data);
-            }
-            UpstreamError::Rpc(error)
-        }
-        other => other,
-    }
+    error.map_text(&|text| *text = live.redact(text).into_owned())
 }
 
 /// An upstream whose 1Password values are held while it lives, and whose

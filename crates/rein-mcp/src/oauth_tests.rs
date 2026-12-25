@@ -222,11 +222,16 @@ async fn fake() -> Arc<Fake> {
 /// A hub with the fake configured as the server `files`, once asked.
 async fn hub(fake: &Fake) -> (Arc<McpHub>, Arc<MemorySecretStore>) {
     let secrets = Arc::new(MemorySecretStore::new());
+    let hub = hub_over(fake, Arc::clone(&secrets) as Arc<dyn SecretStore>).await;
+    (hub, secrets)
+}
+
+async fn hub_over(fake: &Fake, secrets: Arc<dyn SecretStore>) -> Arc<McpHub> {
     let hub = Arc::new(
         McpHub::open(
             HostId::new("host_a"),
             Arc::new(MemoryRegistry::new()),
-            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            secrets,
             UpstreamLimits::default(),
         )
         .await
@@ -244,7 +249,14 @@ async fn hub(fake: &Fake) -> (Arc<McpHub>, Arc<MemorySecretStore>) {
     .await
     .unwrap();
     hub.health_tick().await;
-    (hub, secrets)
+    hub
+}
+
+/// Signs in to `files` the way a person does.
+async fn sign_in(hub: &McpHub, fake: &Fake) -> McpServerView {
+    let sign_in = hub.sign_in("files").await.unwrap();
+    let answer = fake.approve(&sign_in.authorization_url);
+    hub.finish_sign_in("files", answer.as_str()).await.unwrap()
 }
 
 async fn until(hub: &McpHub, ready: impl Fn(&McpServerView) -> bool) -> McpServerView {
@@ -350,7 +362,7 @@ async fn a_browser_on_the_same_computer_finishes_the_sign_in() {
     // Another daemon start reads the stored sign-in.
     let id = view.id.clone();
     let again = SignIns::new(secrets as Arc<dyn SecretStore>)
-        .for_server(&id, &format!("{}/mcp", fake.base()), &BTreeMap::new())
+        .for_server(&id, Some(&format!("{}/mcp", fake.base())))
         .unwrap();
     assert_eq!(again.state(), Some(McpSignInState::SignedIn));
 }
@@ -538,18 +550,20 @@ async fn a_sign_out_wins_over_a_refresh_under_way() {
     while fake.token_requests() == 0 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    auth.sign_out();
+    auth.sign_out().unwrap();
     fake.release.notify_one();
     assert!(call.await.unwrap().is_err());
     assert_eq!(auth.state(), Some(McpSignInState::Needed));
     assert!(secrets.values().is_empty());
 }
 
-/// A store that refuses writes while told to.
+/// A store that refuses writes and deletes while told to.
 #[derive(Default)]
 struct Stuck {
     inner: MemorySecretStore,
     stuck: AtomicBool,
+    /// Deletes it still takes before it refuses.
+    deletes: AtomicU32,
 }
 
 impl SecretStore for Stuck {
@@ -563,6 +577,12 @@ impl SecretStore for Stuck {
         self.inner.get(id)
     }
     fn delete(&self, id: &str) -> Result<(), SecretError> {
+        let left = self.deletes.load(Ordering::SeqCst);
+        if left > 0 {
+            self.deletes.store(left - 1, Ordering::SeqCst);
+        } else if self.stuck.load(Ordering::SeqCst) {
+            return Err(SecretError::Backend("locked".into()));
+        }
         self.inner.delete(id)
     }
     fn backend(&self) -> &'static str {
@@ -594,6 +614,80 @@ async fn rotated_tokens_are_saved_before_they_are_used() {
     assert_eq!(fake.token_requests(), 1);
     let stored = read_parts(&*secrets, &auth.secret_id).unwrap().unwrap();
     assert!(stored.contains("refresh-2-secret"));
+}
+
+#[tokio::test]
+async fn a_sign_out_the_store_refuses_changes_nothing() {
+    let fake = fake().await;
+    let secrets = Arc::new(Stuck::default());
+    let hub = hub_over(&fake, Arc::clone(&secrets) as Arc<dyn SecretStore>).await;
+    let id = sign_in(&hub, &fake).await.id;
+    let url = format!("{}/mcp", fake.base());
+    let after_a_restart = || {
+        SignIns::new(Arc::clone(&secrets) as Arc<dyn SecretStore>)
+            .for_server(&id, Some(&url))
+            .unwrap()
+            .state()
+    };
+
+    secrets.stuck.store(true, Ordering::SeqCst);
+    let error = hub.sign_out("files").await.unwrap_err().to_string();
+    assert!(error.contains("still signed in"), "{error}");
+    let view = hub.server("files").await.unwrap();
+    assert_eq!(view.sign_in, Some(McpSignInState::SignedIn));
+    assert_eq!(after_a_restart(), Some(McpSignInState::SignedIn));
+
+    // Nor is the server removed, or made another one, over tokens that stay.
+    assert!(hub.remove("files").await.is_err());
+    let mut other = McpServerInput {
+        name: "files".into(),
+        transport: McpTransportInput::Stdio {
+            command: "true".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+        },
+        tags: Vec::new(),
+        enabled: McpEnabledMatrix::default(),
+    };
+    assert!(hub.upsert(other.clone()).await.is_err());
+    let kept = hub.server("files").await.unwrap();
+    assert_eq!(kept.transport, view.transport);
+    assert_eq!(kept.sign_in, Some(McpSignInState::SignedIn));
+
+    // One that stops half way still knows what is left.
+    secrets.deletes.store(1, Ordering::SeqCst);
+    assert!(hub.sign_out("files").await.is_err());
+    assert!(!secrets.inner.values().is_empty());
+    secrets.stuck.store(false, Ordering::SeqCst);
+    let view = hub.sign_out("files").await.unwrap();
+    assert_eq!(view.sign_in, Some(McpSignInState::Needed));
+    assert!(secrets.inner.values().is_empty());
+    assert_eq!(after_a_restart(), None);
+
+    // Once the store takes it, the same edits go through.
+    sign_in(&hub, &fake).await;
+    other.name = "files".into();
+    let view = hub.upsert(other).await.unwrap();
+    assert_eq!(view.sign_in, None, "a local command signs in nowhere");
+    assert!(hub.sign_in("files").await.is_err());
+    assert!(secrets.inner.values().is_empty());
+}
+
+#[tokio::test]
+async fn what_a_delete_cut_short_left_is_gone_after_a_restart() {
+    let fake = fake().await;
+    let secrets = Arc::new(Stuck::default());
+    let auth = signed_in(&fake, Arc::clone(&secrets) as Arc<dyn SecretStore>);
+    secrets.stuck.store(true, Ordering::SeqCst);
+    secrets.deletes.store(1, Ordering::SeqCst);
+    assert!(auth.sign_out().is_err());
+    secrets.stuck.store(false, Ordering::SeqCst);
+    let again = SignIns::new(Arc::clone(&secrets) as Arc<dyn SecretStore>)
+        .for_server("srv_1", Some(&auth.url))
+        .unwrap();
+    assert_eq!(again.state(), None);
+    assert!(secrets.inner.values().is_empty());
 }
 
 #[tokio::test]
@@ -688,20 +782,18 @@ async fn a_token_never_follows_a_redirect_to_another_origin() {
 }
 
 #[tokio::test]
-async fn another_url_or_an_authorization_header_forgets_the_sign_in() {
+async fn a_server_the_sign_in_was_not_made_for_forgets_it() {
     let fake = fake().await;
     let url = format!("{}/mcp", fake.base());
-    let none = BTreeMap::new();
-    let header = BTreeMap::from([("authorization".to_owned(), "Bearer mine".to_owned())]);
     let secrets = Arc::new(MemorySecretStore::new());
     let store = || Arc::clone(&secrets) as Arc<dyn SecretStore>;
 
     signed_in(&fake, store());
     let sign_ins = SignIns::new(store());
-    let auth = sign_ins.for_server("srv_1", &url, &none).unwrap();
+    let auth = sign_ins.for_server("srv_1", Some(&url)).unwrap();
     assert_eq!(auth.state(), Some(McpSignInState::SignedIn));
     let moved = sign_ins
-        .for_server("srv_1", "https://other.example/mcp", &none)
+        .for_server("srv_1", Some("https://other.example/mcp"))
         .unwrap();
     assert_eq!(moved.token(None).await, Ok(None));
     assert_eq!(auth.token(None).await, Ok(None));
@@ -710,18 +802,152 @@ async fn another_url_or_an_authorization_header_forgets_the_sign_in() {
     // Also when the URL changed while the daemon was off.
     signed_in(&fake, store());
     let moved = SignIns::new(store())
-        .for_server("srv_1", "https://other.example/mcp", &none)
+        .for_server("srv_1", Some("https://other.example/mcp"))
         .unwrap();
     assert_eq!(moved.token(None).await, Ok(None));
     assert!(secrets.values().is_empty());
 
+    // A local command, or its own `Authorization` header: no sign-in at all.
+    let sign_ins = SignIns::new(store());
     signed_in(&fake, store());
-    assert!(
-        SignIns::new(store())
-            .for_server("srv_1", &url, &header)
-            .is_none()
-    );
+    let auth = sign_ins.for_server("srv_1", Some(&url)).unwrap();
+    assert_eq!(auth.state(), Some(McpSignInState::SignedIn));
+    assert!(sign_ins.for_server("srv_1", None).is_none());
+    assert!(sign_ins.get("srv_1").is_none());
+    assert_eq!(auth.token(None).await, Ok(None));
     assert!(secrets.values().is_empty());
+    signed_in(&fake, store());
+    assert!(SignIns::new(store()).for_server("srv_1", None).is_none());
+    assert!(secrets.values().is_empty());
+}
+
+#[tokio::test]
+async fn a_servers_own_authorization_header_ends_its_sign_in() {
+    let fake = fake().await;
+    let (hub, secrets) = hub(&fake).await;
+    sign_in(&hub, &fake).await;
+    assert!(!secrets.values().is_empty());
+    let view = hub
+        .upsert(McpServerInput {
+            name: "files".into(),
+            transport: McpTransportInput::Http {
+                url: format!("{}/mcp", fake.base()),
+                headers: vec![rein_protocol::McpSecretInput {
+                    name: "AUTHORIZATION".into(),
+                    value: Some("Bearer mine".into()),
+                }],
+            },
+            tags: Vec::new(),
+            enabled: McpEnabledMatrix::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.sign_in, None);
+    assert_eq!(secrets.values(), ["Bearer mine"]);
+}
+
+/// A proxy that answers for every host, and what each request was for.
+async fn proxy() -> (u16, Arc<Mutex<Vec<(String, bool)>>>) {
+    let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    let record = Arc::clone(&seen);
+    let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+        let host = uri.host().unwrap_or_default().to_owned();
+        let known = headers.contains_key("proxy-authorization");
+        record.lock().unwrap().push((host.clone(), known));
+        async move { axum::Json(json!({"host": host})) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (port, seen)
+}
+
+#[tokio::test]
+async fn a_proxy_given_by_name_carries_a_sign_in_and_places_no_server() {
+    let (port, seen) = proxy().await;
+    let proxies = Proxies(
+        Matcher::builder()
+            .all(format!("http://me:word@localhost:{port}"))
+            .no("127.0.0.1")
+            .build(),
+    );
+    let server = Url::parse("http://mcp.test/mcp").unwrap();
+    let (_, reach) = probe(&server, &proxies).await.unwrap();
+    // It was the proxy on this computer that answered, not the server.
+    assert_eq!(reach, Reach::Public);
+    let http = Guarded {
+        reach,
+        proxies: &proxies,
+    };
+    let page = Url::parse("http://auth.test/.well-known/x").unwrap();
+    let document = metadata(&http, &page).await.unwrap().unwrap();
+    assert_eq!(document["host"], "auth.test");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            ("mcp.test".to_owned(), true),
+            ("auth.test".to_owned(), true)
+        ]
+    );
+
+    // Without a proxy the server itself is what answered.
+    let direct = Proxies(Matcher::builder().build());
+    let near = Url::parse(&format!("http://127.0.0.1:{port}/mcp")).unwrap();
+    for proxies in [&direct, &proxies] {
+        let (_, reach) = probe(&near, proxies).await.unwrap();
+        assert_eq!(reach, Reach::Loopback);
+    }
+    // And its names are held to the rule, also one that is the proxy's.
+    let http = Guarded {
+        reach: Reach::Public,
+        proxies: &direct,
+    };
+    let page = Url::parse(&format!("http://localhost:{port}/x")).unwrap();
+    let error = metadata(&http, &page).await.unwrap_err().to_string();
+    assert!(error.contains("private network"), "{error}");
+}
+
+/// A server that refuses with the key it was sent, near the end of what a
+/// message quotes.
+#[tokio::test]
+async fn a_sign_in_error_never_repeats_a_1password_value() {
+    let value = "op-live-value-of-this-test";
+    let app = axum::Router::new().fallback(|headers: HeaderMap| async move {
+        let key = headers["x-api-key"].to_str().unwrap().to_owned();
+        let body = format!("bad key {key} {}{key}", "x".repeat(480));
+        (StatusCode::UNAUTHORIZED, body)
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let guard = live_values()
+        .hold(vec![zeroize::Zeroizing::new(value.to_owned())])
+        .unwrap();
+    let auth = ServerAuth::new("srv_1", &url, Arc::new(MemorySecretStore::new()));
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let connected = crate::upstream::http::connect_streamable(
+        "keyed",
+        &url,
+        &BTreeMap::from([("X-API-Key".to_owned(), value.to_owned())]),
+        Some(Arc::new(auth)),
+        &UpstreamLimits::default(),
+        events,
+    )
+    .await;
+    let error = connected.err().expect("refused");
+    assert!(matches!(error, UpstreamError::SignIn(_)), "{error}");
+    let text = error.to_string();
+    assert!(text.contains("bad key [redacted]"), "{text}");
+    assert!(!text.contains("op-live"), "not even a part of it: {text}");
+
+    // The wrapper every such server gets covers the kind as well.
+    let told = UpstreamError::SignIn(format!("sent {value}"));
+    let told = crate::upstream::held(Err(told), guard).err().unwrap();
+    assert_eq!(told, UpstreamError::SignIn("sent [redacted]".into()));
 }
 
 #[test]
@@ -757,6 +983,112 @@ fn a_server_names_no_address_nearer_than_its_own() {
         "https://0.0.0.0/",
     ] {
         assert!(!allowed(url, Reach::Loopback), "{url}");
+    }
+}
+
+/// One address or more of every range IANA's special-purpose registries
+/// list, and of what lies beside them.
+#[test]
+fn every_special_range_is_classified() {
+    let refused = [
+        "0.0.0.0",
+        "0.1.2.3",
+        "169.254.169.254",
+        "192.0.0.1",
+        "192.0.0.170",
+        "192.0.2.1",
+        "192.88.99.1",
+        "198.18.0.1",
+        "198.19.255.255",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "239.255.255.250",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::ffff:169.254.169.254",
+        "::a9fe:a9fe",
+        "::ffff:0:169.254.169.254",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b:1::1",
+        "100::1",
+        "100:0:0:1::1",
+        "2001::1",
+        "2001:0:7f00:1::1",
+        "2001:2::1",
+        "2001:10::1",
+        "2001:20::1",
+        "2001:1ff::1",
+        "2001:db8::1",
+        "2002:a9fe:a9fe::1",
+        "3fff::1",
+        "3fff:fff::1",
+        "4000::1",
+        "5f00::1",
+        "fe00::1",
+        "fe80::1",
+        "febf::1",
+        "ff02::1",
+    ];
+    let private = [
+        "10.0.0.1",
+        "100.64.0.1",
+        "100.127.255.255",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.0.1",
+        "::ffff:10.0.0.1",
+        "::a00:1",
+        "::ffff:0:10.0.0.1",
+        "64:ff9b::a00:1",
+        "2002:a00:1::1",
+        "fc00::1",
+        "fdff::1",
+        "fec0::1",
+        "feff::1",
+    ];
+    let loopback = [
+        "127.0.0.1",
+        "127.255.255.255",
+        "::1",
+        "::ffff:127.0.0.1",
+        "::7f00:1",
+        "64:ff9b::7f00:1",
+        "2002:7f00:1::1",
+    ];
+    let public = [
+        "1.1.1.1",
+        "9.255.255.255",
+        "11.0.0.1",
+        "100.63.255.255",
+        "100.128.0.1",
+        "128.0.0.1",
+        "169.253.0.1",
+        "172.15.0.1",
+        "172.32.0.1",
+        "192.0.1.1",
+        "192.167.0.1",
+        "198.17.0.1",
+        "198.20.0.1",
+        "223.255.255.255",
+        "64:ff9b::101:101",
+        "2001:200::1",
+        "2001:4860:4860::8888",
+        "2002:101:101::1",
+        "2606:4700::1111",
+        "3ffe::1",
+        "3fff:1000::1",
+    ];
+    for (addresses, expected) in [
+        (&refused[..], None),
+        (&private[..], Some(Reach::Private)),
+        (&loopback[..], Some(Reach::Loopback)),
+        (&public[..], Some(Reach::Public)),
+    ] {
+        for address in addresses {
+            assert_eq!(reach_of(address.parse().unwrap()), expected, "{address}");
+        }
     }
 }
 

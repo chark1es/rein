@@ -30,6 +30,11 @@ use crate::types::ServerCapabilities;
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+/// The most read of an answer that refuses a request, and the characters of
+/// it a message quotes. Much more is read than quoted, so that a token the
+/// server sends back is whole when it is taken out.
+const MAX_REFUSAL_BYTES: usize = 64 * 1024;
+const QUOTED_CHARS: usize = 512;
 const ACCEPT_VALUE: &str = "application/json, text/event-stream";
 /// The most a `notifications/cancelled` sent after a dropped call may take.
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,13 +67,20 @@ fn origin_label(url: &reqwest::Url) -> String {
 }
 
 /// Builds the HTTP client both transports use.
+fn http_client() -> Result<reqwest::Client, UpstreamError> {
+    http_client_builder().build().map_err(|error| {
+        UpstreamError::Transport(format!("could not build an HTTP client: {error}"))
+    })
+}
+
+/// How every request to a configured server is made.
 ///
 /// Every request carries the server's configured headers, and reqwest strips
 /// only `Authorization`, `Cookie` and their proxy kin on a cross-host
 /// redirect: an `X-API-Key` would follow a redirect anywhere. So a redirect is
 /// followed only while it stays on the origin it came from; any other redirect
 /// stops, and [`refuse_redirect`] turns the 3xx into a clear error.
-pub(crate) fn http_client() -> Result<reqwest::Client, UpstreamError> {
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() > MAX_REDIRECTS {
             return attempt.error("too many redirects");
@@ -83,12 +95,7 @@ pub(crate) fn http_client() -> Result<reqwest::Client, UpstreamError> {
             attempt.stop()
         }
     });
-    reqwest::Client::builder()
-        .redirect(policy)
-        .build()
-        .map_err(|error| {
-            UpstreamError::Transport(format!("could not build an HTTP client: {error}"))
-        })
+    reqwest::Client::builder().redirect(policy)
 }
 
 /// A reqwest error for a message, without its URL: reqwest's `Display` appends
@@ -171,26 +178,29 @@ async fn send(
             continue;
         }
         let status = response.status();
-        let body = read_body(response, 4 * 1024, true)
-            .await
-            .unwrap_or_default();
+        let body = refusal(Some(auth), response).await;
         return Err(auth.refused(&challenge, status, &body));
     }
 }
 
+/// What a server wrote with an answer that refuses a request, for a message:
+/// without the values it was sent, which are taken out before it is cut short.
+async fn refusal(auth: Option<&Arc<ServerAuth>>, response: reqwest::Response) -> String {
+    let body = read_body(response, MAX_REFUSAL_BYTES, true)
+        .await
+        .unwrap_or_default();
+    let mut body = crate::references::live_values().redact(&body).into_owned();
+    if let Some(auth) = auth {
+        body = auth.scrub(&body);
+    }
+    body.trim().chars().take(QUOTED_CHARS).collect()
+}
+
 /// `error` without the tokens the server was sent, should it repeat them.
-fn scrub_error(auth: &ServerAuth, error: UpstreamError) -> UpstreamError {
-    match error {
-        UpstreamError::Transport(message) => UpstreamError::Transport(auth.scrub(&message)),
-        UpstreamError::Protocol(message) => UpstreamError::Protocol(auth.scrub(&message)),
-        UpstreamError::Rpc(mut error) => {
-            error.message = auth.scrub(&error.message);
-            if let Some(data) = error.data.as_mut() {
-                auth.scrub_json(data);
-            }
-            UpstreamError::Rpc(error)
-        }
-        other => other,
+fn scrub_error(auth: Option<&Arc<ServerAuth>>, error: UpstreamError) -> UpstreamError {
+    match auth {
+        Some(auth) => error.map_text(&|text| *text = auth.scrub(text)),
+        None => error,
     }
 }
 
@@ -199,12 +209,11 @@ fn scrub_answer(
     auth: Option<&Arc<ServerAuth>>,
     answer: Result<Value, UpstreamError>,
 ) -> Result<Value, UpstreamError> {
-    let Some(auth) = auth else {
-        return answer;
-    };
     answer
         .map(|mut value| {
-            auth.scrub_json(&mut value);
+            if let Some(auth) = auth {
+                auth.scrub_json(&mut value);
+            }
             value
         })
         .map_err(|error| scrub_error(auth, error))
@@ -469,7 +478,8 @@ impl StreamableHttpUpstream {
             request
         })
         .await?;
-        refuse_redirect(&self.name, &response)?;
+        refuse_redirect(&self.name, &response)
+            .map_err(|error| scrub_error(self.auth.as_ref(), error))?;
         let session = response
             .headers()
             .get(SESSION_HEADER)
@@ -508,9 +518,12 @@ impl StreamableHttpUpstream {
         }
         // Returns at the response for `id`; dropping the rest of an event
         // stream the server keeps open closes the connection.
-        let answer = tokio::time::timeout_at(deadline, parse_http_response(response, id))
-            .await
-            .map_err(|_| UpstreamError::Timeout)?;
+        let answer = tokio::time::timeout_at(
+            deadline,
+            parse_http_response(self.auth.as_ref(), response, id),
+        )
+        .await
+        .map_err(|_| UpstreamError::Timeout)?;
         Ok(scrub_answer(self.auth.as_ref(), answer)?)
     }
 
@@ -679,15 +692,16 @@ impl Upstream for StreamableHttpUpstream {
     }
 }
 
-async fn parse_http_response(response: reqwest::Response, id: i64) -> Result<Value, UpstreamError> {
+async fn parse_http_response(
+    auth: Option<&Arc<ServerAuth>>,
+    response: reqwest::Response,
+    id: i64,
+) -> Result<Value, UpstreamError> {
     let status = response.status();
     if !status.is_success() {
-        let body = read_body(response, 4 * 1024, true)
-            .await
-            .unwrap_or_default();
+        let body = refusal(auth, response).await;
         return Err(UpstreamError::Transport(format!(
-            "the upstream answered HTTP {status}: {}",
-            body.chars().take(512).collect::<String>()
+            "the upstream answered HTTP {status}: {body}"
         )));
     }
     let content_type = response
@@ -858,7 +872,8 @@ impl LegacySseUpstream {
             request
         })
         .await?;
-        refuse_redirect(&self.name, &response)?;
+        refuse_redirect(&self.name, &response)
+            .map_err(|error| scrub_error(self.auth.as_ref(), error))?;
         if response.status().is_success() {
             return Ok(());
         }
@@ -985,7 +1000,7 @@ pub async fn connect_legacy_sse(
     let response = tokio::time::timeout(limits.request_timeout, connect)
         .await
         .map_err(|_| UpstreamError::Timeout)??;
-    refuse_redirect(name, &response)?;
+    refuse_redirect(name, &response).map_err(|error| scrub_error(auth.as_ref(), error))?;
     if !response.status().is_success() {
         return Err(UpstreamError::Transport(format!(
             "the SSE endpoint answered HTTP {}",
@@ -1010,7 +1025,8 @@ pub async fn connect_legacy_sse(
         .map_err(|_| UpstreamError::Timeout)?
         .map_err(|_| {
             UpstreamError::Protocol("the SSE stream closed before its endpoint event".into())
-        })??;
+        })?
+        .map_err(|error| scrub_error(auth.as_ref(), error))?;
 
     let upstream = Arc::new_cyclic(|this| LegacySseUpstream {
         this: this.clone(),
