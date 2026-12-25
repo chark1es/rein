@@ -109,6 +109,7 @@ impl ThreadManager {
                 from: meta.created_at.timestamp_millis(),
                 by: noted.timestamp_millis(),
             }),
+            foreign: Some(meta.has_foreign_code()),
             ..Default::default()
         };
         record.meta.checkout = Some(checkout);
