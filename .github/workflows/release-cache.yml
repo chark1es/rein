@@ -188,7 +188,6 @@ jobs:
           CC_aarch64_unknown_linux_gnu: ${{ contains(matrix.target, 'aarch64-unknown-linux') && 'aarch64-linux-gnu-gcc' || '' }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ contains(matrix.target, 'aarch64-unknown-linux') && 'aarch64-linux-gnu-gcc' || '' }}
           CC_x86_64_unknown_linux_musl: ${{ contains(matrix.target, 'musl') && 'musl-gcc' || '' }}
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: ${{ contains(matrix.target, 'musl') && 'musl-gcc' || '' }}
         run: cargo build --release --locked -p rein-daemon --target ${{ matrix.target }}
 
   # The Tauri shell's dependencies, as release.yml's `desktop` job compiles

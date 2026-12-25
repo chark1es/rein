@@ -5,6 +5,11 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- **Installing rein over SSH works on Debian, Ubuntu and other common Linux servers.** The build it
+  copies to Intel and AMD servers could not start on them.
+
 ## 2.9.0 — 2026-12-25
 
 ### Added
