@@ -10150,20 +10150,25 @@ impl ThreadManager {
             instructions: Default::default(),
             moves: Default::default(),
         };
-        meta.worktree_identity =
-            crate::worktrees::git::linked_identity(std::path::Path::new(&meta.workspace_path));
-        // What brings the worktree back should its folder be removed (ADR-264).
-        meta.checkout = worktree_guard
+        if let Some(created) = worktree_guard.0.clone() {
+            // What brings the worktree back should its folder be removed, and what
+            // tells it from another one (ADR-264). Without it there is no thread.
+            let (checkout, identity) = tokio::task::spawn_blocking(move || created.accept())
+                .await
+                .map_err(|error| {
+                    ManagerError::Internal(format!("the worktree check failed: {error}"))
+                })?
+                .map_err(ManagerError::InvalidRequest)?;
+            meta.checkout = Some(checkout);
+            meta.worktree_identity = Some(identity);
+        } else {
+            meta.worktree_identity =
+                crate::worktrees::git::linked_identity(std::path::Path::new(&meta.workspace_path));
+        }
+        let new_worktree = worktree_guard
             .0
             .as_ref()
-            .zip(meta.worktree_identity.as_ref())
-            .map(|(created, identity)| crate::journal::ThreadCheckout {
-                path: meta.workspace_path.clone(),
-                common_dir: identity.common_dir.clone(),
-                branch: Some(created.branch.clone()),
-                owner: created.owner(),
-                ..Default::default()
-            });
+            .and_then(|_| crate::worktrees::create::restore::Target::of(&meta));
         let title_workspace = meta.workspace_path.clone();
 
         let mut record = ThreadRecord {
@@ -10334,10 +10339,6 @@ impl ThreadManager {
         // an adopted thread or a rollback, never a create between the two.
         #[cfg(test)]
         worktree_keep_pause::before_keep(thread_id.as_str()).await;
-        let new_worktree = worktree_guard
-            .0
-            .as_ref()
-            .map(|created| created.path.clone());
         worktree_guard.keep();
         drop(worktree_admission.take());
         if person_started
@@ -10345,8 +10346,9 @@ impl ThreadManager {
             && let Some(hook) = self.inner.worktree_hook.get().cloned()
         {
             let thread_id = thread_id.clone();
+            let inner = Arc::clone(&self.inner);
             tokio::spawn(async move {
-                hook.worktree_created(&thread_id, &worktree).await;
+                inner.run_worktree_setup(hook, &worktree, &thread_id).await;
             });
         }
         if let Some(folder) = chat_folder {
@@ -11673,8 +11675,20 @@ impl ThreadManager {
                     )));
                 }
             };
+            // Finding the changes takes a while, and the files belong into this very
+            // checkout. Nothing is written yet, so putting back is only forgetting.
+            let target = crate::worktrees::create::restore::Target::of(&record.meta);
+            let expected = record.meta.worktree_identity.clone();
+            let folder = std::path::PathBuf::from(&record.meta.workspace_path);
             let (prepared_restore, applied) = match tokio::task::spawn_blocking(move || {
-                let applied = crate::rewind::apply_restore(&prepared_restore);
+                let current =
+                    crate::worktrees::create::restore::identity_now(target.as_ref(), &folder);
+                let applied = if current.is_some() && current == expected {
+                    crate::rewind::apply_restore(&prepared_restore)
+                } else {
+                    crate::rewind::finish_restore(&prepared_restore);
+                    Err("this worktree was moved or replaced meanwhile".to_owned())
+                };
                 (prepared_restore, applied)
             })
             .await
@@ -22171,6 +22185,12 @@ impl Inner {
         let Some(launch) = self.take_launch_permit(&handle, generation).await else {
             return;
         };
+        // That can take long as well, and nothing starts in what came in the
+        // worktree's place since.
+        if !self.worktree_is_there(&handle).await && !self.worktree_ready(&handle, generation).await
+        {
+            return;
+        }
         // A fork's one native attempt is decided when the fork is made, and
         // re-checked here, at its first start: a native fork is a copy of the
         // source's own conversation, so it must still stop at the chosen turn.

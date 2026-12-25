@@ -129,9 +129,23 @@ export const WORKTREE_SKIP_REASONS = {
     "has a git operation in progress",
     "has staged changes",
     "the registration could no longer be located",
+    // What could not be looked at may hold something; the person can still decide.
+    "could not check for nested checkouts",
+    "could not read every worktree registration",
+    "could not read the refs it has of its own",
   ],
-  /** `checkout is no longer on <branch>`: force removes it on the branch it is on now. */
-  forceablePrefixes: ["checkout is no longer on", "contains a bare git repository at"],
+  /**
+   * `checkout is no longer on <branch>`: force removes it on the branch it is on
+   * now. The others name what is inside, which goes with it.
+   */
+  forceablePrefixes: [
+    "checkout is no longer on",
+    "contains a bare git repository at",
+    "contains another worktree at",
+    "contains another git checkout at",
+    "has a ref of its own:",
+    "git timed out",
+  ],
   /**
    * `branch <name> has unmerged commits` and `branch <name> changed during the
    * clear` — the only branch skips force fixes.
@@ -142,14 +156,11 @@ export const WORKTREE_SKIP_REASONS = {
     "in use",
     "not tracked",
     "checkout removed, but branch",
-    "contains another worktree at",
-    "contains another git checkout at",
-    // The daemon requires the nested scan to finish even on a forced clear.
-    "could not check for nested checkouts",
+    "contains a locked worktree at",
+    "contains the repository itself at",
     "is the repository's main worktree",
     "is locked",
     "its repository could not be found",
-    "git timed out",
     "registration left in place",
     // A rename into the trash failed before anything was removed (ADR-208).
     "could not move the checkout aside",
@@ -164,7 +175,6 @@ export const WORKTREE_SKIP_REASONS = {
     "not a registered worktree",
     "is a thread workspace",
     "has an enabled scheduled task",
-    "could not read every worktree registration",
   ],
   /** `branch <name> is a symbolic ref` — the ref is kept, target included. */
   blockedSuffixes: ["is a symbolic ref", "was left in place"],

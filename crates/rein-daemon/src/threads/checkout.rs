@@ -9,8 +9,9 @@
 use rein_protocol::MissingWorktree;
 
 use super::*;
-use crate::worktrees::create::restore::{Look, RestoreError, Restored, Target, checked_out};
+use crate::worktrees::create::restore::{Look, RestoreError, Restored, Target, proven};
 use crate::worktrees::create::{WorktreeCreator, was_made_by_rein};
+use crate::worktrees::ownership::{Minted, minted};
 
 /// Told that a thread's worktree is back at a path, so what forgot the folder
 /// (the IDE roots, Settings → Worktrees) learns it again. Must not wait.
@@ -33,17 +34,10 @@ impl ThreadManager {
             return;
         };
         let path = target.path.clone();
-        let Ok(Some((mut checkout, identity))) = tokio::task::spawn_blocking(move || {
-            // Another checkout's branch is not the one to bring back, and one
-            // in the thread's place is recorded when the thread adopts it.
-            if !target.is_own() {
-                return None;
-            }
-            let identity = crate::worktrees::git::linked_identity(&target.path)?;
-            Some((checked_out(&target.path)?, identity))
-        })
-        .await
-        else {
+        // Another checkout's branch is not the one to bring back, and one in the
+        // thread's place is recorded when the thread adopts it.
+        let read = tokio::task::spawn_blocking(move || target.read_own()).await;
+        let Ok(Some((mut checkout, identity))) = read else {
             return;
         };
         let mut record = handle.lock().await;
@@ -85,7 +79,7 @@ impl ThreadManager {
         };
         let mut record = handle.lock().await;
         let meta = &record.meta;
-        let (Some(request), Some(identity)) = (&meta.worktree, &meta.worktree_identity) else {
+        let Some(request) = &meta.worktree else {
             return;
         };
         if record.closed
@@ -96,15 +90,28 @@ impl ThreadManager {
             return;
         }
         let named = request.branch().map(str::trim).filter(|it| !it.is_empty());
-        let checkout = crate::journal::ThreadCheckout {
-            path: path.to_owned(),
-            common_dir: identity.common_dir.clone(),
-            branch: named.or(branch).map(str::to_owned),
-            minted: Some(crate::worktrees::ownership::Minted {
-                from: meta.created_at.timestamp_millis(),
-                by: noted.timestamp_millis(),
-            }),
-            ..Default::default()
+        let made = Minted {
+            from: meta.created_at.timestamp_millis(),
+            by: noted.timestamp_millis(),
+        };
+        let checkout = match &meta.worktree_identity {
+            Some(identity) => crate::journal::ThreadCheckout {
+                path: path.to_owned(),
+                common_dir: identity.common_dir.clone(),
+                branch: named.or(branch).map(str::to_owned),
+                minted: Some(made),
+                ..Default::default()
+            },
+            // Git did not say in time which repository it was in. The checkout
+            // itself does, while it is there.
+            None => {
+                let at = std::path::PathBuf::from(path);
+                let found = tokio::task::spawn_blocking(move || proven(&at, made)).await;
+                let Ok(Some(checkout)) = found else {
+                    return;
+                };
+                checkout
+            }
         };
         record.meta.checkout = Some(checkout);
         if let Err(error) = self.inner.journal.upsert_thread(&record.meta).await {
@@ -129,16 +136,8 @@ impl ThreadManager {
             let Origin::Recorded(checkout) = self.inner.origin_of(&thread_id).await else {
                 continue;
             };
-            let Ok(handle) = self.inner.handle(&thread_id).await else {
-                continue;
-            };
-            let mut record = handle.lock().await;
-            if record.closed || record.meta.workspace_path != checkout.path {
-                continue;
-            }
-            record.meta.checkout = Some(checkout);
-            if let Err(error) = self.inner.journal.upsert_thread(&record.meta).await {
-                tracing::warn!(%thread_id, %error, "could not record a fork's worktree");
+            if let Ok(handle) = self.inner.handle(&thread_id).await {
+                self.inner.record_origin(&handle, checkout).await;
             }
         }
     }
@@ -197,7 +196,8 @@ impl ThreadManager {
 pub(super) enum Origin {
     /// The one of the thread it was forked from, which rein made for that.
     Recorded(crate::journal::ThreadCheckout),
-    /// Rein made a worktree there once, and nothing says that it was this one.
+    /// Rein made a worktree for it, or there once, and nothing says that it was
+    /// this one.
     Unproven,
     /// Not one rein made for it: the project, a chat's folder, or a checkout
     /// that a person opened.
@@ -210,6 +210,9 @@ impl Inner {
     pub(super) async fn origin_of(&self, thread_id: &ThreadId) -> Origin {
         let mut next = Some(thread_id.clone());
         let mut folder = None;
+        // Whether one of them asked for a worktree. Rein made one then, whatever
+        // else its row lacks.
+        let mut asked = false;
         let mut seen = HashSet::new();
         while let Some(id) = next.take() {
             let Ok(handle) = self.handle(&id).await else {
@@ -228,16 +231,55 @@ impl Inner {
             if meta.chat || meta.subagent_id.is_some() {
                 return Origin::NotReins;
             }
+            asked = meta.worktree.as_ref().is_some_and(|it| it.is_requested());
             match &meta.forked_from {
                 Some(origin) => next = Some(origin.thread_id.clone()),
+                None if asked => break,
                 None => return Origin::NotReins,
             }
         }
-        // The thread it was made from is gone or works elsewhere by now.
-        match folder {
-            Some(folder) if was_made_by_rein(Path::new(&folder)) => Origin::Unproven,
-            _ => Origin::NotReins,
+        // The thread it was made from is gone, works elsewhere by now, or does not
+        // know its worktree either.
+        let Some(folder) = folder else {
+            return Origin::NotReins;
+        };
+        // A fork's id says when it was made. The last create in the folder was
+        // before that, and its checkout is still there: the one it started in.
+        let forked = minted(thread_id.as_str().rsplit('_').next().unwrap_or_default());
+        tokio::task::spawn_blocking(move || {
+            let folder = Path::new(&folder);
+            let found = forked.and_then(|by| proven(folder, Minted { from: 0, by }));
+            match found {
+                Some(checkout) => Origin::Recorded(checkout),
+                None if asked || was_made_by_rein(folder) => Origin::Unproven,
+                None => Origin::NotReins,
+            }
+        })
+        .await
+        .unwrap_or(Origin::Unproven)
+    }
+
+    /// Records the worktree a fork shares ([`Self::origin_of`]).
+    async fn record_origin(&self, handle: &ThreadHandle, checkout: crate::journal::ThreadCheckout) {
+        let mut record = handle.lock().await;
+        if record.closed || record.meta.workspace_path != checkout.path {
+            return;
         }
+        record.meta.checkout = Some(checkout);
+        if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+            let thread_id = &record.meta.thread_id;
+            tracing::warn!(%thread_id, %error, "could not record a fork's worktree");
+        }
+    }
+
+    /// Whether the thread's worktree is there, for one that has any.
+    pub(super) async fn worktree_is_there(&self, handle: &ThreadHandle) -> bool {
+        let Some(target) = Target::of(&handle.lock().await.meta) else {
+            return true;
+        };
+        tokio::task::spawn_blocking(move || !target.is_missing())
+            .await
+            .unwrap_or(false)
     }
 
     /// Makes sure a session starts in the thread's worktree, not in a folder
@@ -280,15 +322,35 @@ impl Inner {
         if target.is_none() {
             // Another thread may be bringing this folder back.
             drop(creator.hold_folder(&path).await);
-            let thread_id = handle.lock().await.meta.thread_id.clone();
-            if !matches!(self.origin_of(&thread_id).await, Origin::Unproven) {
-                return true;
+            let (thread_id, forked) = {
+                let record = handle.lock().await;
+                let meta = &record.meta;
+                (meta.thread_id.clone(), meta.forked_from.is_some())
+            };
+            match self.origin_of(&thread_id).await {
+                Origin::Unproven => {}
+                Origin::Recorded(checkout) => {
+                    self.record_origin(handle, checkout).await;
+                    return true;
+                }
+                Origin::NotReins => return true,
             }
-            let message = format!(
-                "This thread was forked in a worktree rein made for another thread, which left it. rein cannot tell whether {} is still that worktree",
-                path.display()
-            );
-            let hint = "Move this thread to its project to go on there, or fork again from the other thread.";
+            let at = path.display();
+            let (message, hint) = if forked {
+                (
+                    format!(
+                        "This thread was forked in a worktree rein made for another thread, which left it. rein cannot tell whether {at} is still that worktree"
+                    ),
+                    "Move this thread to its project to go on there, or fork again from the other thread.",
+                )
+            } else {
+                (
+                    format!(
+                        "rein made a worktree for this thread, but its record of it is incomplete. rein cannot tell whether {at} is still that worktree"
+                    ),
+                    "Move this thread to its project to go on there. Files you need stay in that folder.",
+                )
+            };
             self.fail_session(
                 handle.clone(),
                 Some(generation),
@@ -351,18 +413,8 @@ impl Inner {
                 return Ok(());
             }
             Look::Found(found) => {
-                let identity = if found.own {
-                    let path = target.path.clone();
-                    tokio::task::spawn_blocking(move || {
-                        crate::worktrees::git::linked_identity(&path)
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                } else {
-                    // The files there are not the ones the thread left.
-                    None
-                };
+                // Otherwise the files there are not the ones the thread left.
+                let identity = found.own.then(|| found.identity());
                 self.update_checkouts(&thread_id, &target, |record| {
                     record.linked_worktree = true;
                     if !found.own {
@@ -436,7 +488,7 @@ impl Inner {
             record.branch = checkout.branch.clone();
             // A fork never had one: its files are not its own to restore.
             if record.meta.worktree_identity.is_some() {
-                record.meta.worktree_identity = identity.clone();
+                record.meta.worktree_identity = Some(identity.clone());
             }
             record.meta.checkout = Some(checkout.clone());
         })
@@ -452,8 +504,7 @@ impl Inner {
             let inner = Arc::clone(self);
             let target = target.recorded(&checkout);
             tokio::spawn(async move {
-                hook.worktree_created(&thread_id, &path).await;
-                if token.is_none() {
+                if !inner.run_worktree_setup(hook, &target, &thread_id).await || token.is_none() {
                     return;
                 }
                 // A daemon killed before this runs the setup again, unless an
@@ -471,6 +522,26 @@ impl Inner {
             });
         }
         Ok(())
+    }
+
+    /// Runs the project's setup in the thread's worktree, unless something else
+    /// is there by now: then it answers `false`, and the setup stays owed.
+    pub(super) async fn run_worktree_setup(
+        &self,
+        hook: Arc<dyn WorktreeHook>,
+        target: &Target,
+        thread_id: &ThreadId,
+    ) -> bool {
+        let own = target.clone();
+        if !tokio::task::spawn_blocking(move || own.is_own())
+            .await
+            .unwrap_or(false)
+        {
+            tracing::warn!(%thread_id, path = %target.path.display(), "no setup ran: something else is in the worktree's place");
+            return false;
+        }
+        hook.worktree_created(thread_id, &target.path).await;
+        true
     }
 
     /// Changes and records every thread whose worktree is `target`: forks and

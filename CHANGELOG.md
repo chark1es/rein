@@ -298,18 +298,24 @@ All notable changes to rein are recorded here. The format follows
 - **A subagent's uncommitted work is no longer deleted.** When a subagent in its own worktree finished
   or failed without committing, its files were removed with the worktree. The worktree now stays, and
   the result says where it is and on which branch, also with commits on no branch or an unfinished rebase
-  or merge. A repository it cloned there keeps the worktree as well, also in a folder git ignores. Clean
+  or merge. A repository it cloned there keeps the worktree as well, also in a folder git ignores, until you
+  remove it in **Settings → Worktrees**. Clean
   worktrees are still removed. Once a subagent has finished a turn, stopping it or a used-up budget no
   longer deletes its branch. While something the subagent started still runs, such as a dev server or a
   background agent, its worktree stays too, also after Stop. Another worktree you put in its place is never
   removed for it.
-- **A worktree rein could not finish setting up is only cleaned up when it holds nothing but what git put
-  there.** A file you or a hook made keeps it, and so does a submodule that was cloned already. The error says
-  where it is and how to remove it.
+- **A new worktree rein could not finish setting up is only cleaned up when git finds nothing in it but what
+  it put there.** A new or changed file, or a submodule that was cloned already, keeps it; a file git ignores
+  does not. The error says where it is, and **Settings → Worktrees** lists it so you can remove it.
 - **Remove anyway removes the worktree you were shown,** never another one that took its place while the
-  dialog was open. After this update, reload an app that is still open before you use it.
-- **A worktree's record in git is not dropped while it holds a submodule's repository,** whose commits may be
-  nowhere else. A thread whose worktree folder you deleted by hand says so and names the command.
+  dialog was open, and a subagent's branch only at the commit you saw. It now also works for a worktree with
+  another repository or worktree inside, such as the clones Swift Package Manager and CMake make. After this
+  update, reload an app that is still open before you use it.
+- **A worktree's record in git is not dropped while it holds a submodule's repository or a ref of its own,**
+  whose commits may be nowhere else. A thread whose worktree folder you deleted by hand says so and how to go
+  on.
+- **A worktree that is swapped for another folder while its checkout hook runs is never taken for the
+  thread's.** The thread says so instead of working there.
 - **"One thread, fresh session" tasks no longer end the last run's background work.** A slot that comes
   due while the thread still waits on a background agent or a build is skipped.
 - **A scheduled task whose thread moved to another computer is paused with one failed run** instead of
