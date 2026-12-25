@@ -268,6 +268,12 @@
   "code": {
     "copy": "复制代码"
   },
+  "diagram": {
+    "label": "图表",
+    "alt": "Mermaid 图表。选择“代码”可阅读其源码。",
+    "view": "显示方式",
+    "code": "代码"
+  },
   "context": {
     "copyBranch": "复制分支名"
   },

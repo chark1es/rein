@@ -7,6 +7,9 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Mermaid diagrams in replies.** A finished `mermaid` block is drawn as its diagram, in light or dark.
+  Diagram and Code switch between the drawing and its source, which stays when a block cannot be
+  drawn (ADR-272).
 - **Browser tabs save downloads.** A file a page sends goes to your Downloads folder, and the tab offers
   to show it. Agents' tabs still refuse downloads, and now say so instead of doing nothing (ADR-259).
 - **Shortcuts work while a browser page has the keyboard.** `⌘L`, `⌘R`, `⌘T` and `⌘W` (Ctrl on Windows)
