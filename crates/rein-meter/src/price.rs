@@ -160,11 +160,15 @@ const LIST_PRICES: &[(&str, u64, u64, u64, u64)] = &[
     ("gemini-3.1-pro-preview", 2_000_000, 12_000_000, 200_000, 2_000_000),
 ];
 
+/// Model id, the first day the price holds, then input, output, cache read and
+/// cache write in micro-dollars per million tokens.
+type PriceChange = (&'static str, (i32, u32, u32), u64, u64, u64, u64);
+
 /// Prices the same pages announce for a later day: model id, the first day
 /// (UTC) it holds, and the columns of [`LIST_PRICES`]. A turn costs what held
 /// when it ran, so the older price stays listed.
 #[rustfmt::skip]
-const PRICE_CHANGES: &[(&str, (i32, u32, u32), u64, u64, u64, u64)] = &[
+const PRICE_CHANGES: &[PriceChange] = &[
     // The introductory half price ends.
     ("gemini-3.8-flash", (2027, 1, 1), 1_500_000, 7_500_000, 150_000, 1_500_000),
     // Gemini 4 cache writes cost 1.25x input.
