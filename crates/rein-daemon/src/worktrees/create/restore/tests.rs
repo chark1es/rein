@@ -150,6 +150,7 @@ fn a_path_that_exists_is_never_written_to() {
     std::fs::create_dir(&fixture.target.path).expect("someone's folder");
     let mine = fixture.target.path.join("mine.txt");
     std::fs::write(&mine, "mine").expect("someone's file");
+    assert!(fixture.target.is_missing(), "a folder is no checkout");
     assert!(matches!(
         fixture.restore(None),
         Err(RestoreError::Refused(_))

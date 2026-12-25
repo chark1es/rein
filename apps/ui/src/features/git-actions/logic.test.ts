@@ -638,12 +638,35 @@ describe("commitSelection", () => {
       paths: ["a.ts", "new.ts", "b.ts", "old.ts"],
       none: false,
       whole: [],
+      replaced: null,
     });
     expect(commitSelection(given, false, ["new.ts"])).toMatchObject({
       paths: ["a.ts"],
       whole: ["a.ts"],
     });
     expect(commitSelection(given, false, ["a.ts", "new.ts"])).toMatchObject({ none: true });
+  });
+
+  it("points out a new file where a chosen rename or deletion took one away", () => {
+    // `old.ts` was renamed away and `gone.ts` deleted, both staged; new files took their paths.
+    const replaced = status({
+      staged: list("a.ts", "new.ts", "gone.ts"),
+      unstaged: list(),
+      untracked: list("gone.ts", "old.ts/index.ts"),
+      staged_renames: [{ from: "old.ts", to: "new.ts" }],
+    });
+    const found = (includeUnstaged: boolean, ...out: string[]) =>
+      commitSelection(replaced, includeUnstaged, out).replaced;
+    expect(found(true, "old.ts/index.ts")).toBe("old.ts/index.ts");
+    // Its box is checked, but the rename brings the path along all the same.
+    expect(found(true, "a.ts")).toBe("old.ts/index.ts");
+    expect(found(true, "new.ts")).toBeNull();
+    // With unstaged changes a deleted path's box is the new file's as well.
+    expect(found(false, "a.ts", "new.ts")).toBe("gone.ts");
+    expect(found(true, "a.ts", "new.ts")).toBeNull();
+    // Everything on offer is a commit of the index or of the whole workspace.
+    expect(found(true)).toBeNull();
+    expect(found(false)).toBeNull();
   });
 
   it("offers no choice when a list was cut short or the daemon is older", () => {

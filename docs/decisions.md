@@ -15831,7 +15831,12 @@ changes". T3 Code fixed both in #23802, #28482, #24604, #42034, #53508 and #4440
   as a terminal would leave it.
 - **Worktree creation.** The checkout and the submodule update are long writes; every other step
   (probes, `git worktree add --no-checkout`, which runs no hook, a rollback's removal) keeps the
-  120 s step limit, and the submodule update's network part keeps the stall limit (ADR-194). Each
+  120 s step limit, and the submodule update's network part keeps the stall limit (ADR-194). Git writes a
+  new worktree's record file by file, and any git that lists worktrees meanwhile dies with `failed to read
+  …/commondir`. So all adds of the daemon, threads', restores' and subagents', take turns per repository
+  (`git::add_worktree`). A turn ends once the record is written, before a subagent's checkout and hook
+  run, and lapses after 10 s, so an add that hangs holds up nobody for longer. A listing or fetch that
+  meets a record an agent's or a person's git is writing is tried again. Each
   create registers a cancel flag with the creator's admission state. Closing admission (shutdown)
   sets every flag, so a shutdown no longer waits for as long as a hook runs; dropping the create's
   future (a start request nobody waits for) sets it too, and a create cancelled after its last long
@@ -19056,10 +19061,14 @@ computer failed at every slot for good.
 6. **A finished checkout is removed only when nothing in it can be lost.** The worktree goes only when
    `git status` answers and is empty, no git operation is unfinished, its commit is on a branch, and
    nothing the child started still runs. `git worktree remove` then runs without `--force`, and its refusal
-   keeps the checkout too. Otherwise it stays with its branch, and the result says where and why: in the
+   keeps the checkout too. Otherwise it stays with its branch, and the result says where and why, and
+   which branch it is on now (the child may have left the one rein made): in the
    error for `failed` and `budget_exceeded`, in the text for the others, so it reaches older parents and
    other computers without a protocol change. rein does not commit for the child (hooks and identity make
    that surprising); `spawn_subagent` tells the parent to ask for it.
+   - **A folder rein cannot confirm as the child's checkout is reported too**, without a branch and with
+     the reason: git ran out of time, or something else is there. Its files are not read, so no changed
+     files are listed, and saying nothing would read as "nothing was written".
    - **Only a child none of whose turns completed is discarded.** `cancelled` and `budget_exceeded` then
      delete the worktree and the branch. Once a turn completed, in this run or an earlier one, its work was
      handed over, and any end takes the path above. The record says so (`answered`, `#[serde(default)]`),
@@ -19321,6 +19330,17 @@ staging.
   git's words. A merge, rebase or stash can stop halfway, which a button cannot finish. Automatic
   pulls are left out. An ignored file in the way refuses it too (`--no-overwrite-ignore`): git would
   replace a `.env.local` without a word.
+- **A pull is bound to what it started on.** The branch and commit are read before the fetch, which can
+  take a minute. After it, before any answer ("nothing to pull" included) and before every try of the
+  merge, both must be the same and no operation may have started; otherwise nothing moves. Two branches
+  can name one commit, so the commit alone proves nothing. The merge names the commit that was compared,
+  not the tracking ref.
+- **A chosen file is never one somebody else put there.** A staged rename commits both its names, so the
+  app sends the old one along. When a new file has that name by now, or is where a chosen deletion took
+  one away, git would record the new file (`commit --only` reads the disk). The app says so and offers
+  neither Commit nor Generate, and the daemon refuses both, for older apps and for a file that appears in
+  between. Recording such a deletion alone would need an index of rein's own, which the hooks would not
+  see (below). Committing the index, or everything, still works.
 - **Neither moves files under an agent.** A pull is refused while any turn runs in the checkout, a new
   branch while another thread's does; workspaces are compared by checkout, not by path. A turn that
   starts between the check and the write is not covered.
@@ -19342,7 +19362,8 @@ staging.
   before and after its `git add`. When the commit fails, HEAD has not moved and the index still stages
   exactly what rein's `add` left, the old one is renamed back under `index.lock` (the swap of ADR-207).
   The index is compared with the kept one right before each `add`, so what another git staged meanwhile
-  is kept too.
+  is kept too. When the staging stays (a hook staged something itself, another git holds the lock), the
+  error says so.
   Committing through a private index was rejected: hooks such as lint-staged read and write the
   repository's index, so they must see the real one. `git reset` was rejected: it cannot restore
   partly staged files.
@@ -19816,7 +19837,11 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   replaced first, unless it runs work the thread waits on.
 - **Same path, same branch, or nothing.** The restore goes through the create's claim, recovery record,
   long-write checkout, submodules and rollback, with three rules of its own:
-  - a path where anything exists, an empty folder included, is refused;
+  - a path where anything exists, an empty folder included, is refused. What stands there counts as the
+    thread's worktree only when git's own files say so: its `.git` names a record in the repository the
+    thread recorded, and that record names this path. The branch does not matter, since agents switch.
+    The strip, **Restore now** and the session start ask the same question; it is a few small reads, no
+    git process, so every status can ask it;
   - a branch checked out in any other worktree, the main checkout included, or held by a rebase or bisect,
     is refused, and the refusal names where;
   - `git worktree add` never gets `--force`, so git checks the same again.
@@ -19847,6 +19872,10 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
 - A worktree folder that a person moved by hand still looks deleted to git, unless git ran in it since. If
   nothing is staged there, a restore drops its registration and the moved copy stops being a worktree; its
   files stay.
+
+- A worktree whose repository was moved, or whose record was pruned, is refused as well: git does not work
+  in it either. Moving the thread to its project gets it going again; `git worktree repair` does once the
+  repository is back where the thread recorded it.
 
 **Rejected.** Keeping the branch only in `worktrees.db` (a clear empties it, and it would not travel with
 the thread's row); recreating a deleted branch without asking; `git worktree add --force`, which accepts a

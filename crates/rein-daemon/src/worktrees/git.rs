@@ -14,9 +14,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
+mod add;
 mod index_refresh;
 mod repack;
 
+pub(crate) use add::{add_worktree, is_checkout_of};
 #[cfg(test)]
 pub(crate) use index_refresh::hold_swaps;
 pub(crate) use index_refresh::{
@@ -1279,6 +1281,7 @@ fn ssh_config_is_default(dir: &Path) -> bool {
 pub(crate) fn fetch_worth_retrying(stderr: &str) -> bool {
     lock_failure(stderr).is_some()
         || fetch_ref_created_meanwhile(stderr)
+        || add::record_half_written(stderr)
         || transfer_dropped(stderr)
 }
 
@@ -3574,16 +3577,23 @@ pub(crate) fn porcelain_z(
     repo: &Path,
     limit: Duration,
 ) -> Result<Option<Vec<Registration>>, String> {
-    let (status, stdout, stderr) = run_raw(repo, ["worktree", "list", "--porcelain", "-z"], limit)?;
-    if status.success() {
-        return Ok(Some(parse_registrations(&stdout)));
-    }
-    let message = failure_message(status, &stderr);
-    if unsupported_porcelain_z(status.code(), &message) {
-        Ok(None)
-    } else {
-        Err(message)
-    }
+    let deadline = Instant::now() + limit;
+    add::past_half_written(|| {
+        let (status, stdout, stderr) = run_raw(
+            repo,
+            ["worktree", "list", "--porcelain", "-z"],
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        if status.success() {
+            return Ok(Some(parse_registrations(&stdout)));
+        }
+        let message = failure_message(status, &stderr);
+        if unsupported_porcelain_z(status.code(), &message) {
+            Ok(None)
+        } else {
+            Err(message)
+        }
+    })
 }
 
 /// Whether a failed `-z` call means the installed git predates 2.36.

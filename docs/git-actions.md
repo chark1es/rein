@@ -258,7 +258,9 @@ stash, whatever `merge.autoStash` says. It is refused, with the reason, when
 the branch has diverged, during an operation, on a detached `HEAD`, and while
 any turn runs in the checkout. Local edits do not stop it unless the new
 commits touch the same files, ignored ones such as `.env.local` included; git
-then refuses and its message is shown. The button offers it for a clean branch,
+then refuses and its message is shown. Nothing moves either when another branch or
+commit is checked out, or an operation started, by the time the fetch is done. The
+button offers it for a clean branch,
 the menu also with uncommitted changes.
 
 "Behind" is counted from what was last fetched, so when the window regains
@@ -326,6 +328,10 @@ unstaged is one choice.
   file that is only partly staged is marked, and the panel says so when it
   would be committed.
 - A staged rename commits both its names (status `staged_renames`).
+- A new file at the old path of a chosen rename, or of a chosen deletion while
+  unstaged changes are off, cannot be left out: git would commit it in place of the
+  deletion. The panel names it and offers neither **Commit** nor **Generate**, and the
+  daemon refuses both. Commit every staged file without unstaged changes, or everything.
 - When a list is cut at 100 paths, files cannot be chosen: the ones not shown
   would silently stay behind. The panel says so.
 - Files taken out stay out across a refresh and a failed commit. A file that
@@ -350,8 +356,12 @@ commit would take, and refuses, naming the files, when one has both a
 A commit that fails after rein staged files for it (a hook said no, nothing to
 commit, a lock) puts the index back as it was: hunks you chose stay chosen and
 new files stay untracked. Only rein's own staging is undone. When a hook or a
-terminal staged something meanwhile, the index is left alone, and when another
-git holds the index lock, the error says that the files are still staged.
+terminal staged something meanwhile, or another git holds the index lock, the
+index is left alone and the error says that the files are still staged.
+
+A message that **Generate** is still writing goes into the panel only while nothing
+newer took its place: typing, a commit and another **Generate** each drop it. Closing
+the panel does not.
 
 Once git has made the commit, or accepted the push, nothing after it can turn
 it into a failure: when the new status cannot be read, the answer describes

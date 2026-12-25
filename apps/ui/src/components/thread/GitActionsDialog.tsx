@@ -32,9 +32,11 @@ import {
 } from "@/features/git-actions/logic";
 import {
   clearCommitDraft,
+  dropCommitMessage,
   editCommitDraft,
   gitActionsApi,
   type PullRequestText,
+  startCommitMessage,
   useCommitDraft,
 } from "@/features/git-actions/store";
 import { loadForgeContext } from "@/features/git-actions/useGitRepoState";
@@ -164,6 +166,8 @@ export function GitActionsDialog({
   /** Generate answered that generation is off in Settings. */
   const [generationOff, setGenerationOff] = useState(false);
   const [prOpen, setPrOpen] = useState(false);
+  /** Counts Generates; one left behind by closing the panel no longer reports here. */
+  const generation = useRef(0);
 
   const api = useMemo(gitActionsApi, []);
   const threadId = summary.thread_id;
@@ -192,37 +196,40 @@ export function GitActionsDialog({
   }, [api, threadId]);
 
   useEffect(() => {
+    generation.current += 1;
+    setGenerating(false);
     if (!open) {
       setError(null);
       setGenerationOff(false);
       setBusy(null);
-      setGenerating(false);
       return;
     }
     void refresh();
   }, [open, refresh]);
 
   const generate = async () => {
+    generation.current += 1;
+    const mine = generation.current;
+    const current = () => generation.current === mine;
+    const write = startCommitMessage(threadId);
     setGenerating(true);
     setError(null);
     setGenerationOff(false);
     try {
       const generated = await api.generateCommitMessage(threadId, stageAll, paths);
-      if (!generated) {
-        // Off never touches what the person typed; it only says why nothing
-        // was written.
-        setGenerationOff(true);
-      } else {
-        editCommitDraft(threadId, { message: generated });
-      }
+      if (generated) write(generated);
+      // Off never touches what the person typed; it only says why nothing
+      // was written.
+      else if (current()) setGenerationOff(true);
     } catch (cause) {
-      setError(describeError(cause));
+      if (current()) setError(describeError(cause));
     } finally {
-      setGenerating(false);
+      if (current()) setGenerating(false);
     }
   };
 
   const commit = async (): Promise<boolean> => {
+    dropCommitMessage(threadId);
     setBusy("commit");
     setError(null);
     try {
@@ -262,6 +269,7 @@ export function GitActionsDialog({
   const commitAndPush = async () => {
     // One busy state for the whole pair: the button that started it says so
     // until both the commit and the push are done.
+    dropCommitMessage(threadId);
     setBusy("both");
     setError(null);
     try {
@@ -290,8 +298,18 @@ export function GitActionsDialog({
   const detached = status !== null && status.branch === null;
   const branch = status ? status.branch : (summary.branch ?? null);
   const canPush = busy === null && !loading && !detached && branch !== null;
+  const replaced = selection?.replaced ?? null;
   const canCommit =
-    message.trim().length > 0 && busy === null && !loading && !detached && !selection?.none;
+    message.trim().length > 0 &&
+    busy === null &&
+    !loading &&
+    !detached &&
+    !selection?.none &&
+    replaced === null;
+  const runChain = () => {
+    dropCommitMessage(threadId);
+    chain?.run(message.trim(), stageAll, paths);
+  };
 
   const choice = (offered: boolean) =>
     status && selection?.selectable
@@ -412,6 +430,11 @@ export function GitActionsDialog({
                 </div>
                 {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
                 {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}
+                {replaced !== null ? (
+                  <p className="q-git-note" role="status">
+                    {t("git.replaced", { path: replaced })}
+                  </p>
+                ) : null}
                 {selection && selection.whole.length > 0 ? (
                   <p className="q-git-note">
                     {t("git.takesWhole", { count: selection.whole.length })}
@@ -427,7 +450,7 @@ export function GitActionsDialog({
                   type="button"
                   className="q-btn ghost"
                   onClick={() => void generate()}
-                  disabled={generating || loading || busy !== null}
+                  disabled={generating || loading || busy !== null || replaced !== null}
                 >
                   <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                   {generating ? t("git.generating") : t("git.generate")}
@@ -445,7 +468,7 @@ export function GitActionsDialog({
                   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
                     event.preventDefault();
                     if (!canCommit) return;
-                    if (chain) chain.run(message.trim(), stageAll, paths);
+                    if (chain) runChain();
                     else void commit();
                   }
                 }}
@@ -502,10 +525,7 @@ export function GitActionsDialog({
               {busy === "push" ? t("git.pushing") : t("git.push")}
             </Button>
             {chain ? (
-              <Button
-                onClick={() => chain.run(message.trim(), stageAll, paths)}
-                disabled={!canCommit}
-              >
+              <Button onClick={runChain} disabled={!canCommit}>
                 <GitCommitHorizontalIcon className="q-icon s14" aria-hidden />
                 {chain.label}
               </Button>

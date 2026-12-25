@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GitThreadStatus, ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -239,6 +239,116 @@ describe("GitActionsDialog", () => {
     fireEvent.click(box("Staged", "src/widget.ts"));
     expect(screen.getByText("Choose at least one file to commit.")).toBeTruthy();
     expect(commit.disabled).toBe(true);
+  });
+
+  it("never commits or describes a new file where a chosen rename took one away", async () => {
+    const status: GitThreadStatus = {
+      ...CHOOSABLE,
+      untracked: { count: 1, paths: ["src/old.ts"], truncated: false },
+    };
+    respond((body) => {
+      if (body.type === "git_status") return { type: "git_status", status };
+      throw new Error(`unexpected ${body.type}`);
+    });
+    renderActions();
+    await screen.findByText("feature/widget");
+    const field = screen.getByLabelText("Commit message");
+    const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
+    fireEvent.change(field, { target: { value: "Rename" } });
+    fireEvent.click(screen.getByLabelText("Include unstaged changes"));
+    expect(button("Commit").disabled).toBe(false);
+
+    fireEvent.click(box("Untracked", "src/old.ts"));
+    expect(screen.getByText(/A new file is at src\/old.ts/)).toBeTruthy();
+    for (const name of ["Commit", "Commit & push", "Generate"]) {
+      expect(button(name).disabled).toBe(true);
+    }
+    fireEvent.keyDown(field, { key: "Enter", ctrlKey: true });
+    expect(request.mock.calls.some(([body]) => body.type !== "git_status")).toBe(false);
+
+    // Without the rename there is nothing to mix up.
+    fireEvent.click(box("Staged", "src/renamed.ts"));
+    expect(screen.queryByText(/A new file is at/)).toBeNull();
+    expect(button("Commit").disabled).toBe(false);
+  });
+
+  describe("a message that is still being generated", () => {
+    /** Answers to Generate, given by hand in the order they were asked for. */
+    let answers: ((message: string) => void)[];
+    const field = () => screen.getByLabelText("Commit message") as HTMLTextAreaElement;
+    const panel = (open: boolean) => (
+      <GitActionsDialog summary={THREAD} open={open} onOpenChange={() => {}} />
+    );
+    const answer = async (index: number, message: string) => {
+      const reply = answers[index];
+      if (!reply) throw new Error(`Generate ${index} was never asked for`);
+      await act(async () => reply(message));
+    };
+
+    beforeEach(() => {
+      answers = [];
+      respond((body) => {
+        if (body.type === "git_status") return { type: "git_status", status: STATUS };
+        if (body.type === "generate_git_commit_message") {
+          return new Promise((resolve) => {
+            answers.push((message) => resolve({ type: "generated_commit_message", message }));
+          });
+        }
+        if (body.type === "git_commit") {
+          return {
+            type: "git_committed",
+            result: { commit: "abc", short_commit: "abc", subject: "Mine", status: STATUS },
+          };
+        }
+        throw new Error(`unexpected ${body.type}`);
+      });
+    });
+
+    const generate = async () => {
+      const asked = answers.length;
+      const button = screen.getByRole("button", { name: "Generate" }) as HTMLButtonElement;
+      await waitFor(() => expect(button.disabled).toBe(false));
+      fireEvent.click(button);
+      await waitFor(() => expect(answers).toHaveLength(asked + 1));
+    };
+
+    it("does not replace what was typed after the panel reopened", async () => {
+      const view = render(panel(true));
+      await screen.findByText("feature/widget");
+      await generate();
+      view.rerender(panel(false));
+      view.rerender(panel(true));
+      fireEvent.change(field(), { target: { value: "Typed since" } });
+      await answer(0, "Late");
+      expect(field().value).toBe("Typed since");
+    });
+
+    it("does not come back after a commit", async () => {
+      render(panel(true));
+      await screen.findByText("feature/widget");
+      fireEvent.change(field(), { target: { value: "Mine" } });
+      await generate();
+      fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+      await waitFor(() => expect(field().value).toBe(""));
+      await answer(0, "Late");
+      expect(field().value).toBe("");
+    });
+
+    it("gives way to a newer one, and still arrives when nothing did", async () => {
+      const view = render(panel(true));
+      await screen.findByText("feature/widget");
+      await generate();
+      view.rerender(panel(false));
+      view.rerender(panel(true));
+      await generate();
+      await answer(0, "First");
+      expect(field().value).toBe("");
+      expect(screen.getByRole("button", { name: "Generating…" })).toBeTruthy();
+      view.rerender(panel(false));
+      await answer(1, "Second");
+      view.rerender(panel(true));
+      expect(field().value).toBe("Second");
+    });
   });
 
   it("offers no choice from a list that leaves files out, or to an older daemon", async () => {

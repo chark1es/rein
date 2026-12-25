@@ -3700,7 +3700,8 @@ fn a_rejected_commit_keeps_what_the_hook_staged() {
         "pre-commit",
         "echo more >> b.txt; git add b.txt; exit 1",
     );
-    commit_blocking(repo.path(), "Rejected", true, None).expect_err("the hook rejects it");
+    let error = commit_blocking(repo.path(), "Rejected", true, None).expect_err("rejected");
+    assert!(error.to_string().contains("are still staged"), "{error}");
     assert_eq!(repo.git(&["show", ":b.txt"]), "two\nmore");
     assert!(porcelain(&repo).contains("A  generated.txt"));
 }
@@ -3750,6 +3751,74 @@ fn a_selection_can_name_a_staged_rename_and_a_staged_deletion() {
     commit_blocking(repo.path(), "Delete", true, Some(&["b.txt".to_owned()]))
         .expect("the deletion commits");
     assert_eq!(porcelain(&repo), "");
+}
+
+/// The app adds the old name of a chosen rename to the selection. What is at
+/// that path by now was never chosen, so it is neither committed nor shown to
+/// a model.
+#[test]
+fn a_new_file_at_a_renamed_files_old_path_is_never_taken_along() {
+    let repo = Repo::new();
+    repo.write("old.txt", "one\ntwo\nthree\nfour\n");
+    repo.git(&["add", "old.txt"]);
+    repo.git(&["commit", "-m", "Add old"]);
+    repo.git(&["mv", "old.txt", "new.txt"]);
+    let head = repo.head();
+    let chosen = ["new.txt".to_owned(), "old.txt".to_owned()];
+
+    for replacement in ["old.txt", "old.txt/inside.txt"] {
+        repo.write(replacement, "private\n");
+        let before = porcelain(&repo);
+        for error in [
+            commit_blocking(repo.path(), "Rename", true, Some(&chosen)).expect_err("commit"),
+            commit_input_blocking(repo.path(), true, Some(&chosen)).expect_err("input"),
+            commit_changes_blocking(repo.path(), true, Some(&chosen)).expect_err("fallback"),
+        ] {
+            assert!(
+                matches!(&error, GitActionError::Conflict(message) if message.contains(replacement)),
+                "{error:?}"
+            );
+        }
+        assert_eq!(repo.head(), head);
+        assert_eq!(porcelain(&repo), before);
+        assert_eq!(repo.read(replacement), "private\n");
+        if replacement != "old.txt" {
+            std::fs::remove_dir_all(repo.path().join("old.txt")).expect("remove");
+        } else {
+            std::fs::remove_file(repo.path().join("old.txt")).expect("remove");
+        }
+    }
+
+    // The way the refusal names: the staged files as they are.
+    repo.write("old.txt", "private\n");
+    commit_blocking(repo.path(), "Rename", false, None).expect("the staged rename");
+    assert_eq!(
+        repo.git(&["ls-tree", "-r", "--name-only", "HEAD"]),
+        "a.txt\nb.txt\nnew.txt"
+    );
+    assert_eq!(porcelain(&repo), "?? old.txt\n");
+    assert_eq!(repo.read("old.txt"), "private\n");
+}
+
+/// Without unstaged changes a chosen deletion means the deletion, which a
+/// commit of chosen paths cannot record while a new file is there. With them,
+/// it means the new file.
+#[test]
+fn a_chosen_deletion_never_commits_the_file_that_replaced_it() {
+    let repo = Repo::new();
+    repo.write("a.txt", "staged\n");
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["rm", "-q", "b.txt"]);
+    repo.write("b.txt", "replaced\n");
+    let head = repo.head();
+    let chosen = ["b.txt".to_owned()];
+    let error = commit_blocking(repo.path(), "Delete", false, Some(&chosen)).expect_err("refused");
+    assert!(matches!(error, GitActionError::Conflict(_)), "{error:?}");
+    assert_eq!(repo.head(), head);
+
+    commit_blocking(repo.path(), "Replace", true, Some(&chosen)).expect("the new file");
+    assert_eq!(repo.git(&["show", "HEAD:b.txt"]), "replaced");
+    assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "one");
 }
 
 /// A branch that shares its name with a tag is read by its own name, so it is
@@ -3878,7 +3947,7 @@ fn a_status_that_fails_after_the_write_does_not_fail_the_write() {
 fn a_pull_only_ever_fast_forwards() {
     let (repo, bare) = repo_with_remote();
     repo.git(&["push", "-u", "origin", "main"]);
-    pull_blocking(repo.path()).expect("nothing to pull is fine");
+    pull_blocking(repo.path(), None).expect("nothing to pull is fine");
     let remote_head = advance_remote(&bare);
     assert_eq!(
         status_blocking(repo.path()).expect("status").behind,
@@ -3888,7 +3957,7 @@ fn a_pull_only_ever_fast_forwards() {
     // A stash would be the surprising way out; unrelated work stays.
     repo.git(&["config", "merge.autoStash", "true"]);
     repo.write("b.txt", "being edited\n");
-    pull_blocking(repo.path()).expect("pull");
+    pull_blocking(repo.path(), None).expect("pull");
     assert_eq!(repo.head(), remote_head);
     assert_eq!(repo.read("b.txt"), "being edited\n");
     assert!(!repo.path().join(".git/FETCH_HEAD").exists());
@@ -3897,7 +3966,7 @@ fn a_pull_only_ever_fast_forwards() {
     repo.git(&["reset", "--hard", "HEAD~1"]);
     repo.write("remote.txt", "mine\n");
     let behind = repo.head();
-    let error = pull_blocking(repo.path()).expect_err("git refuses to overwrite it");
+    let error = pull_blocking(repo.path(), None).expect_err("git refuses to overwrite it");
     assert!(
         matches!(&error, GitActionError::Conflict(message) if message.contains("remote.txt")),
         "{error:?}"
@@ -3910,7 +3979,7 @@ fn a_pull_only_ever_fast_forwards() {
     repo.write("a.txt", "local\n");
     repo.git(&["commit", "-am", "Local"]);
     let local = repo.head();
-    let error = pull_blocking(repo.path()).expect_err("diverged");
+    let error = pull_blocking(repo.path(), None).expect_err("diverged");
     assert!(error.to_string().contains("diverged"), "{error}");
     assert_eq!(repo.head(), local);
 }
@@ -3937,7 +4006,7 @@ fn a_pull_never_replaces_an_ignored_file() {
 
     repo.write("remote.txt", "my secrets\n");
     let head = repo.head();
-    let error = pull_blocking(repo.path()).expect_err("git would overwrite it");
+    let error = pull_blocking(repo.path(), None).expect_err("git would overwrite it");
     assert!(
         matches!(&error, GitActionError::Conflict(message) if message.contains("remote.txt")),
         "{error:?}"

@@ -496,7 +496,9 @@ OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
   A worktree with uncommitted changes stays where it is, and so does one with
   commits on no branch or an unfinished git operation, one git cannot read or
   refuses to remove, and one that work the child started may still be using.
-  The child's result then says where the worktree is and why it was kept; a
+  The child's result then says where the worktree is, which branch it is on now and
+  why it was kept. When rein cannot confirm that the folder is the child's checkout,
+  the result says that instead, and lists no changed files. A
   follow-up works there again, and **Settings → Worktrees** lists it as orphaned,
   to clear by hand. The same holds for a cancel, a Stop or a budget overrun once
   a turn of the child has completed, in this run or an earlier one. Before that,

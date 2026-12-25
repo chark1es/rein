@@ -2006,44 +2006,17 @@ fn add_claimed(
     // written while the registration exists, and only then does the checkout
     // (and its post-checkout hook) run. A kill in that hook leaves both the
     // marker and the record.
-    let add = if let Some(origin) = start {
+    let mut args = vec!["--no-checkout"];
+    if let Some(origin) = start {
         // `--no-track`: the branch is the thread's own, so it must not
         // inherit the remote default branch as its upstream.
-        git::run_with_timeout(
-            &repo,
-            [
-                "worktree",
-                "add",
-                "--no-checkout",
-                "--no-track",
-                "-b",
-                &branch,
-                &dest_text,
-                &origin.commit,
-            ],
-            step_limit(),
-        )
+        args.extend(["--no-track", "-b", &branch, &dest_text, &origin.commit]);
     } else if created_branch {
-        git::run_with_timeout(
-            &repo,
-            [
-                "worktree",
-                "add",
-                "--no-checkout",
-                "-b",
-                &branch,
-                &dest_text,
-            ],
-            step_limit(),
-        )
+        args.extend(["-b", &branch, &dest_text]);
     } else {
-        git::run_with_timeout(
-            &repo,
-            ["worktree", "add", "--no-checkout", &dest_text, &branch],
-            step_limit(),
-        )
-    };
-    if let Err(error) = add {
+        args.extend([dest_text.as_str(), &branch]);
+    }
+    if let Err(error) = git::add_worktree(&repo, &dest, args, step_limit()) {
         // Remove only what this call made: a registration git left behind, the
         // folder it claimed (still the same directory), and a branch it
         // created at the commit it started from. The claim is held throughout,
@@ -4391,6 +4364,97 @@ exec git "$@"
         let hook = repo.join(".git/hooks/post-checkout");
         std::fs::write(&hook, format!("#!/bin/sh\n{body}\n")).expect("hook");
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// Runs `add` on a thread of its own with `git` as the daemon's git.
+    #[cfg(unix)]
+    fn adding<'scope, 'env, T: Send + 'scope>(
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        git: &Path,
+        add: impl FnOnce() -> T + Send + 'scope,
+    ) -> std::thread::ScopedJoinHandle<'scope, T> {
+        let git = git.to_path_buf();
+        scope.spawn(move || git::network_unix_tests::with_git(git, add))
+    }
+
+    /// Git writes a worktree's record in steps, and any git that reads it
+    /// halfway dies. So no two adds of rein's, a thread's or a subagent's,
+    /// are before that point in one repository at once.
+    #[cfg(unix)]
+    #[test]
+    fn worktrees_of_one_repository_are_registered_one_at_a_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = repo();
+        let data = tempfile::tempdir().expect("data");
+        let (busy, both) = (data.path().join("busy"), data.path().join("both"));
+        let slow = data.path().join("git-slow");
+        std::fs::write(
+            &slow,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *' worktree add '*)\n\
+                 mkdir '{busy}' 2>/dev/null || : > '{both}'\nsleep 0.1\nrmdir '{busy}' 2>/dev/null;;\n\
+                 esac\nexec git \"$@\"\n",
+                busy = busy.display(),
+                both = both.display(),
+            ),
+        )
+        .expect("script");
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let settings = settings(None);
+        std::thread::scope(|scope| {
+            let threads = ["one", "two"].map(|branch| {
+                let (repo, data, settings) = (repo.path(), data.path(), &settings);
+                adding(scope, &slow, move || {
+                    let request = WorktreeRequest::Named(branch.into());
+                    create_blocking(repo, &request, "task", settings, data, None).map(drop)
+                })
+            });
+            let subagents = ["three", "four"].map(|branch| {
+                let (repo, dest) = (repo.path(), data.path().join(branch));
+                adding(scope, &slow, move || {
+                    crate::subagents::worktree::create(repo, &dest, branch)
+                })
+            });
+            for add in threads.into_iter().chain(subagents) {
+                add.join().expect("join").expect("added");
+            }
+        });
+        assert!(!both.exists(), "two adds ran at once");
+    }
+
+    /// Only the registration is taken in turns: a checkout that hangs in the
+    /// project's hook holds up no other worktree of the repository.
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_checkout_holds_up_no_other_worktree() {
+        let repo = repo();
+        let data = tempfile::tempdir().expect("data");
+        let (hung, go) = (data.path().join("hung"), data.path().join("go"));
+        post_checkout_hook(
+            repo.path(),
+            &format!(
+                "[ \"$(git symbolic-ref --short HEAD)\" = slow ] || exit 0\necho yes > '{}'\n\
+                 for _ in $(seq 600); do [ -e '{}' ] && exit 0; sleep 0.1; done\nexit 1",
+                hung.display(),
+                go.display()
+            ),
+        );
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(|| {
+                crate::subagents::worktree::create(repo.path(), &data.path().join("slow"), "slow")
+            });
+            wait_for_file(&hung, Duration::from_secs(60));
+            let quick = crate::subagents::worktree::create(
+                repo.path(),
+                &data.path().join("quick"),
+                "quick",
+            );
+            let still_hung = !slow.is_finished();
+            std::fs::write(&go, "").expect("go");
+            quick.expect("the second worktree");
+            assert!(still_hung, "the second waited for the first");
+            slow.join().expect("join").expect("the first worktree");
+        });
     }
 
     /// Waits for a file a hook writes, then reads it.

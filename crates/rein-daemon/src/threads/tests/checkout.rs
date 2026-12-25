@@ -27,13 +27,15 @@ struct Fixture {
     thread_id: ThreadId,
     turn_id: TurnId,
     path: std::path::PathBuf,
+    starts: rein_harness::SessionStarts,
 }
 
 impl Fixture {
     async fn new() -> Self {
         let repo = worktree_repo();
         let data = tempfile::tempdir().expect("data");
-        let manager = open_test_manager(FakeHarness::new(), HostId::new("host_test")).await;
+        let (harness, starts) = FakeHarness::new().with_session_starts();
+        let manager = open_test_manager(harness, HostId::new("host_test")).await;
         manager.set_worktree_creator(Arc::new(crate::worktrees::create::WorktreeCreator::new(
             data.path().to_path_buf(),
             Arc::new(crate::worktrees::settings::WorktreeSettingsStore::in_memory()),
@@ -56,6 +58,7 @@ impl Fixture {
             thread_id: created.thread_id,
             turn_id: created.turn_id,
             path,
+            starts,
         }
     }
 
@@ -142,6 +145,94 @@ async fn a_deleted_branch_fails_the_turn_until_the_person_makes_it_again() {
         .expect("restore");
     assert!(fixture.path.join("work.txt").is_file());
     assert_eq!(fixture.send().await, TurnStatus::Completed);
+    fixture.manager.shutdown().await;
+}
+
+/// Whatever took the removed checkout's place is not the thread's: nothing
+/// runs in it, a request to restore says so, and it is left as it is.
+#[tokio::test]
+async fn a_folder_in_the_worktrees_place_is_never_worked_in() {
+    let mut fixture = Fixture::new().await;
+    fixture.clear();
+    let path = fixture.path.clone();
+    let repo = fixture.repo.path().to_path_buf();
+    let started = fixture.starts.get().len();
+    let sibling = repo.join("sibling");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "sibling",
+            sibling.to_str().expect("path"),
+        ],
+    );
+    type Fill<'a> = &'a dyn Fn(&Path);
+    let fills: [(&str, Fill<'_>); 4] = [
+        ("an empty folder", &|_| {}),
+        ("a build's output", &|path| {
+            std::fs::write(path.join("out.js"), "x").expect("file");
+        }),
+        ("another repository", &|path| git(path, &["init", "-q"])),
+        ("a copy of another worktree", &|path| {
+            std::fs::copy(sibling.join(".git"), path.join(".git")).expect("copy");
+        }),
+    ];
+    for (what, fill) in fills {
+        std::fs::create_dir(&path).expect("folder");
+        fill(&path);
+        let entries = || std::fs::read_dir(&path).expect("folder").count();
+        let before = entries();
+        let missing = fixture
+            .manager
+            .missing_worktree(&fixture.thread_id)
+            .await
+            .unwrap_or_else(|| panic!("{what} passed for the worktree"));
+        assert!(
+            matches!(&missing.restore, WorktreeRestore::Blocked { reason }
+                if reason.contains("something else is at")),
+            "{what}: {missing:?}"
+        );
+        let error = fixture
+            .manager
+            .restore_worktree(&fixture.thread_id, None)
+            .await
+            .expect_err(what);
+        assert!(
+            error.to_string().contains("something else is at"),
+            "{error}"
+        );
+        assert_eq!(fixture.send().await, TurnStatus::Failed, "{what}");
+        assert_eq!(fixture.starts.get().len(), started, "{what}");
+        assert_eq!(entries(), before, "{what}");
+        std::fs::remove_dir_all(&path).expect("remove");
+    }
+    assert_eq!(fixture.send().await, TurnStatus::Completed);
+    assert!(path.join("work.txt").is_file());
+    fixture.manager.shutdown().await;
+}
+
+/// The checkout is the thread's on any branch: one the agent switched to, or
+/// none.
+#[tokio::test]
+async fn a_worktree_on_another_branch_is_still_the_threads() {
+    let mut fixture = Fixture::new().await;
+    for switch in [
+        &["checkout", "-q", "-b", "feat/y"][..],
+        &["checkout", "-q", "--detach"][..],
+    ] {
+        git(&fixture.path, switch);
+        let missing = fixture.manager.missing_worktree(&fixture.thread_id).await;
+        assert_eq!(missing, None, "{switch:?}");
+        fixture
+            .manager
+            .restore_worktree(&fixture.thread_id, None)
+            .await
+            .expect("nothing to do");
+        assert_eq!(fixture.send().await, TurnStatus::Completed, "{switch:?}");
+    }
     fixture.manager.shutdown().await;
 }
 

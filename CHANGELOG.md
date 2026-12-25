@@ -42,7 +42,8 @@ All notable changes to rein are recorded here. The format follows
   git menu or come back to the window, so "behind" is current. That check never changes what an agent's
   `git push --force-with-lease` compares with.
 - **Choose which files to commit.** Each file in the Commit, push and PR panel has a checkbox, and
-  Generate describes only the files you keep.
+  Generate describes only the files you keep. If a new file sits where a renamed or deleted one was, rein
+  says so instead of committing it unasked.
 - **Find any file by name.** `@` in the composer and the filter in the Files tab (`⌘P`) now look
   through the whole workspace, however deep, instead of the first 3,000 files or the folders you had
   open. Needs this version on the computer the files are on.
@@ -204,7 +205,8 @@ All notable changes to rein are recorded here. The format follows
 - **Files with conflict markers are no longer committed.** After a stash, squash or cherry-pick
   conflict, rein names the files still to resolve instead of committing `<<<<<<<` and pushing it.
 - **A commit that a hook rejects leaves your staging as it was.** Hunks chosen with `git add -p`
-  stay chosen and new files stay untracked.
+  stay chosen and new files stay untracked. If the hook staged something itself, rein leaves the staging
+  alone and says so.
 - **A rejected commit keeps the message you wrote.** Edit message on the notice opens the panel
   again, and closing the panel no longer clears it.
 - **A commit or push that went through is no longer reported as failed** when reading the status
@@ -250,7 +252,8 @@ All notable changes to rein are recorded here. The format follows
 - **Images Codex generates appear in the thread**, with a step in the work log while they are made.
 - **A subagent's uncommitted work is no longer deleted.** When a subagent in its own worktree finished
   or failed without committing, its files were removed with the worktree. The worktree now stays, and
-  the result says where it is, also with commits on no branch or an unfinished rebase or merge. Clean
+  the result says where it is and on which branch, also with commits on no branch or an unfinished rebase
+  or merge. Clean
   worktrees are still removed. Once a subagent has finished a turn, stopping it or a used-up budget no
   longer deletes its branch.
 - **"One thread, fresh session" tasks no longer end the last run's background work.** A slot that comes
@@ -282,8 +285,10 @@ All notable changes to rein are recorded here. The format follows
   still read, settles nothing on its own otherwise, and saves a copy of the file before replacing it.
 - **A message to a thread whose worktree is gone says what is in the way** (the branch is checked out
   elsewhere or deleted, something else is at the path, a drive is missing) instead of "is not a
-  directory on this host". rein never writes to a path that exists and never takes a branch from another
-  checkout.
+  directory on this host". rein never writes to a path that exists, never starts an agent in a folder that
+  took the worktree's place, and never takes a branch from another checkout.
+- **Several worktrees started at once in one repository no longer fail** with "failed to read
+  …/commondir".
 
 ## 2.9.0 — 2026-12-25
 

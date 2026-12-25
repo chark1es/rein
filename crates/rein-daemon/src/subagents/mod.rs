@@ -2387,7 +2387,7 @@ impl Inner {
                     state,
                     SubagentState::Cancelled | SubagentState::BudgetExceeded
                 );
-            let place = format!("{} (branch {branch})", worktree.display());
+            let mut place = worktree.display().to_string();
             let (repo, worktree, branch) = (repo.clone(), worktree.clone(), branch.clone());
             let data_dir = self.data_dir.clone();
             // It shells out to git; keep it off the runtime. Only the
@@ -2403,6 +2403,9 @@ impl Inner {
             });
             result.files_changed = settled.changes;
             if let Some(reason) = settled.kept {
+                if let Some(on) = settled.on {
+                    place.push_str(&format!(" ({on})"));
+                }
                 notes.push(format!(
                     "[rein] The subagent's checkout was kept at {place}: {reason}."
                 ));

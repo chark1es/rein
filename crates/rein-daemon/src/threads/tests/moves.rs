@@ -400,6 +400,86 @@ async fn the_git_button_leaves_a_checkout_alone_while_a_turn_runs_in_it() {
     manager.shutdown().await;
 }
 
+/// The fetch of a pull takes as long as the network does. What is checked out
+/// after it may be another branch, even at the same commit, or a merge someone
+/// began; neither is what was asked for.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pull_never_moves_what_was_checked_out_during_its_fetch() {
+    let run = |dir: &Path, args: &[&str]| crate::worktrees::git::run(dir, args).expect("git");
+    let naming = || crate::git_actions::RepoNaming {
+        hosts: rein_forge::ForgeHosts::empty(),
+        fork_prs: false,
+        branch_prefix: "rein/".into(),
+    };
+    for (behind, meanwhile, refusal) in [
+        (true, "git checkout -q main", "changed the branch"),
+        // Nothing to pull is an answer about the branch that was asked for.
+        (false, "git checkout -q main", "changed the branch"),
+        (
+            true,
+            "git commit -q --allow-empty -m new",
+            "changed the branch",
+        ),
+        (
+            false,
+            "git rev-parse HEAD > .git/MERGE_HEAD",
+            "a merge started",
+        ),
+    ] {
+        let workspace = worktree_repo();
+        let dir = workspace.path();
+        let remote = tempfile::tempdir().expect("remote");
+        run(remote.path(), &["init", "-q", "--bare"]);
+        let url = remote.path().to_str().expect("path");
+        run(dir, &["remote", "add", "origin", url]);
+        run(dir, &["checkout", "-q", "-b", "feature"]);
+        if behind {
+            run(dir, &["commit", "-q", "--allow-empty", "-m", "ahead"]);
+        }
+        run(dir, &["push", "-q", "-u", "origin", "feature"]);
+        run(dir, &["reset", "-q", "--hard", "main"]);
+        // Runs on the remote's side of the fetch, whatever it finds there.
+        let server = remote.path().join("serve.sh");
+        std::fs::write(
+            &server,
+            format!(
+                "(cd '{}' && {meanwhile}) || exit 1\nexec git upload-pack \"$@\"\n",
+                dir.display()
+            ),
+        )
+        .expect("script");
+        let serve = format!("sh '{}'", server.display());
+        run(dir, &["config", "remote.origin.uploadpack", &serve]);
+
+        let host = HostId::new("laptop");
+        let manager = Arc::new(open_test_manager(FakeHarness::new(), host.clone()).await);
+        let mut events = manager.subscribe();
+        let id = manager
+            .create_thread(new_thread(host, dir, "start"))
+            .await
+            .expect("thread")
+            .thread_id;
+        next_turn_status(&mut events).await;
+        let main = run(dir, &["rev-parse", "main"]);
+        let expect = rein_protocol::GitTarget {
+            branch: "feature".into(),
+            push_remote: None,
+            push_url: None,
+            base_repo: None,
+        };
+        let error = crate::git_actions::pull(&manager, &id, Some(expect), naming())
+            .await
+            .expect_err(meanwhile);
+        assert!(error.to_string().contains(refusal), "{meanwhile}: {error}");
+        assert_eq!(run(dir, &["rev-parse", "main"]), main, "{meanwhile}");
+        if meanwhile.contains("checkout") {
+            assert_eq!(run(dir, &["rev-parse", "feature"]), main, "{meanwhile}");
+        }
+        manager.shutdown().await;
+    }
+}
+
 /// One watched thread, whose watch only the daemon's own calls end.
 struct WatchedThread(std::sync::atomic::AtomicBool);
 

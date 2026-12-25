@@ -906,6 +906,68 @@ async fn a_finished_worktree_child_keeps_uncommitted_work() {
     daemon.stop().await;
 }
 
+/// What a parent reads once a worktree child on `branch` is done, after
+/// `meanwhile` happened to the child's checkout.
+async fn settled_text(meanwhile: impl FnOnce(&std::path::Path)) -> (String, String) {
+    let repo = git_repo();
+    let (codex, gate) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_completion_gate();
+    let daemon = boot_with_catalog(catalog_with_child(codex)).await;
+    let parent = create_parent(&daemon, repo.path()).await;
+    let child = daemon
+        .subagents
+        .spawn(worktree_request(&parent, "add the retry loop"))
+        .await
+        .expect("child");
+    meanwhile(std::path::Path::new(&child.workspace_path));
+    gate.release();
+    let done = daemon
+        .subagents
+        .wait(&child.subagent_id, Duration::from_secs(10))
+        .await
+        .expect("record");
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+    let text = done.result.expect("result").text;
+    assert!(text.contains(&child.workspace_path), "{text}");
+    daemon.stop().await;
+    (text, child.branch.expect("branch"))
+}
+
+/// The kept files are on the branch the child left its checkout on, which
+/// need not be the one rein made for it.
+#[tokio::test]
+async fn a_kept_checkout_is_reported_on_the_branch_it_is_on() {
+    for (switch, on) in [
+        (
+            &["checkout", "-q", "-b", "feature/x"][..],
+            "(branch feature/x)",
+        ),
+        (&["checkout", "-q", "--detach"][..], "(detached HEAD)"),
+    ] {
+        let (text, made_for_it) = settled_text(|checkout| {
+            assert!(git_ok(checkout, switch));
+            std::fs::write(checkout.join("retry.rs"), "loop {}\n").expect("the child's work");
+        })
+        .await;
+        assert!(text.contains(on), "{text}");
+        assert!(!text.contains(&made_for_it), "{text}");
+    }
+}
+
+/// Files rein could not read may be the child's work all the same, so the
+/// parent hears where they are and why nothing else is said of them.
+#[tokio::test]
+async fn a_checkout_that_cannot_be_confirmed_is_reported() {
+    let (text, made_for_it) = settled_text(|checkout| {
+        std::fs::remove_file(checkout.join(".git")).expect("cut it off");
+        std::fs::write(checkout.join("retry.rs"), "loop {}\n").expect("the child's work");
+    })
+    .await;
+    assert!(text.contains("could not be confirmed"), "{text}");
+    assert!(!text.contains(&format!("(branch {made_for_it})")), "{text}");
+}
+
 /// Waits until `id` has ended its turn and waits for work it started.
 async fn until_waiting(daemon: &TestDaemon, id: &SubagentId) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
