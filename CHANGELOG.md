@@ -232,6 +232,10 @@ All notable changes to rein are recorded here. The format follows
   ACP agent such as Antigravity did nothing, and the agent did the whole job. The message is now not sent.
 - **Files with conflict markers are no longer committed.** After a stash, squash or cherry-pick
   conflict, rein names the files still to resolve instead of committing `<<<<<<<` and pushing it.
+- **A queued message survives an ACP agent that stops at its usage limit.** When the agent was gone
+  before it got the message, the message now waits for the reset instead of failing.
+- **A submodule or nested repository you choose is committed** when `diff.ignoreSubmodules` hides it.
+  rein said there was nothing to commit.
 - **A commit that a hook rejects leaves your staging as it was.** Hunks chosen with `git add -p`
   stay chosen and new files stay untracked. If the hook staged something itself or moved the branch, rein
   leaves the staging alone and says so.

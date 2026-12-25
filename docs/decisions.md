@@ -932,21 +932,23 @@ fixture forces, the completion is published while the transport is still open, s
 apply; the promoted write fails on the dead pipe instead, and the turn is handed back to the queue
 rather than failed. Its prompt never reached the provider, so nothing it collected can be its own,
 and the armed schedule names it and delivers it after the reset. Only the write-failure path may
-requeue without the quiet check for that reason; a promoted turn whose own completion failed on a
-closed transport may go back only when the harness never accepted its prompt. Acceptance means the
-harness accepted the write; for ACP that is a successful flush of the prompt frame, not proof the
-agent read it. Because the prompt may already have been acted on (an edit it never reported), such a
-turn settles as limited with its trace and the person can resend it; it is never run again
-automatically. A Stop that lands while a closed session's write fails settles the turn Interrupted
-with no transport row, exactly as a Stop on a detached session does. A paused prompt with no
-schedule that can be armed (no usage meter, or a ledger that refuses it) is failed honestly instead
-of being parked with no delivery owner. A prompt is saved on the thread row only once a schedule
-really owns it, including the failed-write requeue: the ledger's refusal leaves no orphan prompt for
-a restart to deliver. The `agy-fixture` peer keeps its replies ordinary (a newline terminator, as a
-real peer writes them): `REIN_FIXTURE_LIMIT_EXIT_AFTER_TURN` answers and exits at once with the
-reset on stderr, and `REIN_FIXTURE_LIMIT_EXIT_AFTER_QUEUE` keeps the transport healthy until the
-promoted prompt reaches it, so the promotion-before-the-limit order is fixed by the test, not by the
-machine.
+requeue without the quiet check for that reason, and a write that failed with a usage limit says
+itself whether the prompt was sent (`HarnessError::RateLimited::unsent`): when it may have been, it
+is not requeued; a promoted turn whose own completion failed on a closed transport may go back only
+when the harness never accepted its prompt. Acceptance means the harness accepted the write; for ACP
+that is a successful flush of the prompt frame, not proof the agent read it. Because the prompt may
+already have been acted on (an edit it never reported), such a turn settles as limited with its
+trace and the person can resend it; it is never run again automatically. A Stop that lands while a
+closed session's write fails settles the turn Interrupted with no transport row, exactly as a Stop
+on a detached session does. A paused prompt with no schedule that can be armed (no usage meter, or a
+ledger that refuses it) is failed honestly instead of being parked with no delivery owner. A prompt
+is saved on the thread row only once a schedule really owns it, including the failed-write requeue:
+the ledger's refusal leaves no orphan prompt for a restart to deliver. The `agy-fixture` peer keeps
+its replies ordinary (a newline terminator, as a real peer writes them):
+`REIN_FIXTURE_LIMIT_EXIT_AFTER_TURN` puts the reset on stderr, closes its stdin, answers and exits
+at once, so the promoted write always finds a dead pipe, and `REIN_FIXTURE_LIMIT_EXIT_AFTER_QUEUE`
+keeps the transport healthy until the promoted prompt reaches it, so the promotion-before-the-limit
+order is fixed by the test, not by the machine.
 
 **Addendum: work already done is never replayed, and a pause always owns its prompt.** Three rules
 refine the requeue. First, "produced nothing" is read from a turn-long marker, not from the running
