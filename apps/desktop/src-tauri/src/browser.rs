@@ -300,6 +300,9 @@ pub enum DownloadState {
     Saving,
     Saved,
     Failed,
+    /// A failure was reported that may have been a refused one's instead, and
+    /// nothing since: it may have failed, or still run.
+    Unclear,
     /// An agent's tab, an address the tab may not load, or too many at once.
     Refused,
 }
@@ -404,7 +407,7 @@ fn on_download<R: Runtime>(
     keeps: bool,
     event: tauri::webview::DownloadEvent<'_>,
 ) -> bool {
-    use crate::browser_download::{safe_name, shown};
+    use crate::browser_download::{REFUSAL_ENDS_WITHIN, safe_name, shown};
     use tauri::webview::DownloadEvent;
 
     let browsers = app.state::<Browsers>();
@@ -477,6 +480,26 @@ fn on_download<R: Runtime>(
                 } else {
                     report(DownloadState::Failed, name, None);
                 }
+            } else if !success {
+                // Perhaps not the refused one's: say so if nothing follows.
+                let app = app.clone();
+                let tab = tab.to_owned();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(REFUSAL_ENDS_WITHIN).await;
+                    let now = std::time::Instant::now();
+                    let overdue = app.state::<Browsers>().downloads().overdue(&tab, now);
+                    for path in overdue {
+                        emit(
+                            &app,
+                            TabEvent::Download {
+                                tab: tab.clone(),
+                                state: DownloadState::Unclear,
+                                name: shown(&path),
+                                id: None,
+                            },
+                        );
+                    }
+                });
             }
             true
         }

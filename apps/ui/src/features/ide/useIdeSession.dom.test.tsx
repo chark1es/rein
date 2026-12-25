@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, useState } from "react";
+import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -50,6 +50,8 @@ const state = vi.hoisted(() => ({
   conflicts: [] as string[],
   /** A write must name the text on disk, as the daemon's does. */
   checkEtags: false,
+  /** A read answers with the text from when it was sent, however late it arrives. */
+  readsWhenSent: false,
   /** A file's text on disk, when a test needs more than `<path>\n`. */
   files: {} as Record<string, string>,
   /** Daemon events the hook listens to. */
@@ -80,6 +82,8 @@ vi.mock("@/lib/store/appStore", () => ({
       state.requests.push(request);
       // Numbered when sent, so a held start still answers with its own id.
       const sent = state.requests.filter((entry) => entry.type === request.type).length;
+      const seen =
+        state.readsWhenSent && request.type === "fs_read" ? file(request.path ?? "") : null;
       const held = state.holds.findIndex((hold) => hold.type === request.type);
       if (held >= 0) {
         const heldRequest = state.holds[held];
@@ -95,7 +99,7 @@ vi.mock("@/lib/store/appStore", () => ({
         case "fs_list":
           return { type: "fs_listing", listing: listing(request.path ?? "") };
         case "fs_read":
-          return { type: "fs_file", file: file(request.path ?? "") };
+          return { type: "fs_file", file: seen ?? file(request.path ?? "") };
         case "fs_diff":
           return { type: "fs_diff", diff: diff(request.path ?? "", request.against) };
         case "fs_diff_files":
@@ -274,6 +278,8 @@ function changes(): FsTurnChanges {
 
 let latest: IdeSession | null = null;
 let roots: Root[] = [];
+/** Runs once the hook took another workspace, before its tabs are drawn. */
+let beforeRedraw: (() => void) | null = null;
 let setEpoch: ((updater: (value: number) => number) => void) | null = null;
 
 function Harness() {
@@ -282,6 +288,8 @@ function Harness() {
   latest = useIdeSession(workspace);
   // The hook only re-reads the workspace when the pane renders again.
   void epoch;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the workspace is the trigger.
+  useEffect(() => beforeRedraw?.(), [workspace.path]);
   return null;
 }
 
@@ -357,6 +365,8 @@ beforeEach(() => {
   state.conflicts = [];
   state.loseAnswer = false;
   state.checkEtags = false;
+  state.readsWhenSent = false;
+  beforeRedraw = null;
   state.files = {};
   state.listeners = [];
   state.branches = { branches: ["main", "feature"], default_base: "main" };
@@ -2053,6 +2063,175 @@ describe("watcher batches and searches (ADR-209)", () => {
     });
   });
 
+  describe("a file read for its tab", () => {
+    const content = () => tab("a.ts")?.content;
+
+    /** Has "mine" typed over "one" in a file an agent changed, and says so. */
+    async function changedUnderEdits(): Promise<void> {
+      await openA("one\n");
+      await act(async () => latest?.setTabContent("a.ts", "mine\n"));
+      state.files["a.ts"] = "agent\n";
+      await act(async () => emit(batch([{ path: "a.ts", change: "modified" }], false)));
+      expect(latest?.state.external["a.ts"]).toBe("modified");
+    }
+
+    /** Presses Reload; its read waits for the returned release. */
+    async function reloadHeld(): Promise<{ release: () => void; end: Promise<unknown> }> {
+      const release = holdNext("fs_read");
+      let end: Promise<unknown> = Promise.resolve();
+      await act(async () => {
+        end = (latest?.reload("a.ts") ?? end).catch((error: unknown) => error);
+      });
+      return { release, end };
+    }
+
+    it("replaces only the text Reload was asked to drop", async () => {
+      await changedUnderEdits();
+      const { release, end } = await reloadHeld();
+      await act(async () => latest?.setTabContent("a.ts", "mine, and more\n"));
+      await releaseHold(release);
+      expect(await end).toBe("kept");
+      expect(content()).toBe("mine, and more\n");
+      expect(latest?.state.external["a.ts"]).toBe("modified");
+
+      const again = await reloadHeld();
+      await releaseHold(again.release);
+      expect(await again.end).toBe("reloaded");
+      expect(content()).toBe("agent\n");
+      expect(latest?.state.external).toEqual({});
+    });
+
+    it("keeps the text when Reload cannot read the file", async () => {
+      await changedUnderEdits();
+      failNext("fs_read");
+      await act(async () => {
+        await expect(latest?.reload("a.ts")).rejects.toThrow("offline");
+      });
+      expect(tab("a.ts")).toMatchObject({ content: "mine\n", error: null });
+      expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
+    });
+
+    it("does not show an older text because its answer came late", async () => {
+      state.checkEtags = true;
+      state.readsWhenSent = true;
+      await openA("one\n");
+      const slow = holdNext("fs_read");
+      await act(async () => emit(batch([{ path: "a.ts", change: "modified" }], false)));
+      // A save begins and ends, and its own reread too, before the answer.
+      await act(async () => latest?.setTabContent("a.ts", "two\n"));
+      await act(async () => {
+        expect(await latest?.saveTab("a.ts")).toBe(true);
+      });
+      await act(async () => emit(batch([{ path: "a.ts", change: "modified" }], false)));
+      await flush();
+      const revision = tab("a.ts")?.diskRevision;
+      await releaseHold(slow);
+      expect(content()).toBe("two\n");
+      expect(tab("a.ts")?.diskRevision, "its undo history stays").toBe(revision);
+    });
+
+    it("does not go back to an older read that a later one overtook", async () => {
+      state.readsWhenSent = true;
+      await openA("one\n");
+      const slow = holdNext("fs_read");
+      await act(async () => emit(batch([{ path: "a.ts", change: "modified" }], false)));
+      state.files["a.ts"] = "agent\n";
+      await act(async () => emit(batch([{ path: "a.ts", change: "modified" }], false)));
+      await flush();
+      expect(content()).toBe("agent\n");
+      await releaseHold(slow);
+      expect(content()).toBe("agent\n");
+    });
+
+    it("does not open by itself over a file opened and typed in meanwhile", async () => {
+      state.files["a.ts"] = "one\n";
+      const slow = holdNext("fs_read");
+      await mount();
+      await act(async () => latest?.openFile("a.ts"));
+      await waitFor(() => tab("a.ts")?.loading === false);
+      await act(async () => latest?.setTabContent("a.ts", "typed\n"));
+      await releaseHold(slow);
+      expect(content()).toBe("typed\n");
+    });
+
+    it("goes to the workspace on screen while another one is being shown", async () => {
+      const home = workspace.path;
+      await openA("home\n");
+      await switchWorkspace(`${home}-away`);
+      await waitFor(() => tab("a.ts")?.loading === false);
+      await switchWorkspace(home);
+      state.requests = [];
+      let saved: Promise<boolean> | undefined;
+      beforeRedraw = () => {
+        beforeRedraw = null;
+        latest?.setTabContent("a.ts", "typed at home\n");
+        saved = latest?.saveTab("a.ts");
+      };
+      await switchWorkspace(`${home}-away`);
+      expect(await saved).toBe(false);
+      expect(state.requests.some((request) => request.type === "fs_write")).toBe(false);
+      expect(content()).toBe("home\n");
+      await switchWorkspace(home);
+      expect(content()).toBe("typed at home\n");
+    });
+  });
+
+  describe("an open conflict", () => {
+    async function ask(): Promise<void> {
+      state.checkEtags = true;
+      await openA("one\n");
+      state.files["a.ts"] = "theirs\n";
+      await act(async () => latest?.setTabContent("a.ts", "mine\n"));
+      await act(async () => {
+        expect(await latest?.saveTab("a.ts")).toBe(false);
+      });
+      expect(latest?.state.conflict).toMatchObject({ mine: "mine\n", theirs: "theirs\n" });
+    }
+
+    it("takes theirs only while the file is what it shows", async () => {
+      await ask();
+      state.files["a.ts"] = "theirs again\n";
+      await act(async () => latest?.resolveConflictTakeTheirs());
+      expect(tab("a.ts")?.content).toBe("mine\n");
+      expect(latest?.state.conflict).toMatchObject({ mine: "mine\n", theirs: "theirs again\n" });
+      await act(async () => latest?.resolveConflictTakeTheirs());
+      expect(tab("a.ts")).toMatchObject({
+        content: "theirs again\n",
+        etag: "etag of theirs again\n",
+      });
+      expect(latest?.state.conflict).toBeNull();
+    });
+
+    it("shows what was typed since, which Take theirs does not drop unseen", async () => {
+      await ask();
+      const release = holdNext("fs_read");
+      await act(async () => {
+        void latest?.resolveConflictTakeTheirs();
+      });
+      await act(async () => latest?.setTabContent("a.ts", "mine, and more\n"));
+      await releaseHold(release);
+      expect(tab("a.ts")?.content).toBe("mine, and more\n");
+      expect(latest?.state.conflict).toMatchObject({ mine: "mine, and more\n" });
+      await act(async () => latest?.resolveConflictKeepMine());
+      expect(state.files["a.ts"]).toBe("mine, and more\n");
+      expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
+    });
+
+    it("stays when the file cannot be read, and no reread answers it", async () => {
+      await ask();
+      failNext("fs_read");
+      await act(async () => {
+        await expect(latest?.resolveConflictTakeTheirs()).rejects.toThrow("offline");
+      });
+      // Undone to the text from before, the tab is clean, but still asked about.
+      await act(async () => latest?.setTabContent("a.ts", "one\n"));
+      await act(async () => emit(batch([{ path: "a.ts", change: "modified" }], false)));
+      await flush();
+      expect(tab("a.ts")?.content).toBe("one\n");
+      expect(latest?.state.conflict).toMatchObject({ mine: "one\n", theirs: "theirs\n" });
+    });
+  });
+
   describe("Revert file", () => {
     const shown = (path: string, over: Partial<FsDiff> = {}): FsDiff => ({
       ...diff(path),
@@ -2107,10 +2286,108 @@ describe("watcher batches and searches (ADR-209)", () => {
       await act(async () => latest?.setTabContent("a.ts", "typed meanwhile\n"));
       await releaseHold(release);
       expect(await end).toBe("reverted");
-      expect(tab("a.ts")).toMatchObject({
-        content: "typed meanwhile\n",
-        savedContent: "before\n",
+      // The typed text is an edit of the file from before, and says so.
+      expect(tab("a.ts")).toMatchObject({ content: "typed meanwhile\n", savedContent: "one\n" });
+      expect(latest?.state.external["a.ts"]).toBe("modified");
+    });
+
+    const written = () =>
+      state.requests
+        .filter((request) => request.type === "fs_write")
+        .map((request) => [request.content, request.base_etag]);
+
+    /** Starts a revert of a.ts from "one", and leaves its next `type` waiting. */
+    async function revertHeld(type: string): Promise<{
+      release: () => void;
+      end: Promise<unknown>;
+    }> {
+      const release = holdNext(type);
+      let end: Promise<unknown> = Promise.resolve();
+      await act(async () => {
+        end = (latest?.revertTo(shown("a.ts", { after: "one\n" })) ?? end).catch(
+          (error: unknown) => error,
+        );
       });
+      return { release, end };
+    }
+
+    it.each([
+      ["is on its way", true],
+      ["has landed", false],
+    ])("never undoes a newer save that %s", async (_how, held) => {
+      state.checkEtags = true;
+      state.readsWhenSent = true;
+      await openA("one\n");
+      const { release, end } = await revertHeld("fs_read");
+      await act(async () => latest?.setTabContent("a.ts", "newer\n"));
+      const write = held ? holdNext("fs_write") : null;
+      let saved: Promise<boolean> | undefined;
+      await act(async () => {
+        saved = latest?.saveTab("a.ts");
+      });
+      await flush();
+      await releaseHold(release);
+      if (write) await releaseHold(write);
+      expect(await saved).toBe(true);
+      expect(await end).toBe("changed");
+      expect(written()).toEqual([["newer\n", "etag of one\n"]]);
+      expect(state.files["a.ts"]).toBe("newer\n");
+      expect(tab("a.ts")?.content).toBe("newer\n");
+    });
+
+    it("stops when something was typed while it looked at the file", async () => {
+      await openA("one\n");
+      const { release, end } = await revertHeld("fs_read");
+      await act(async () => latest?.setTabContent("a.ts", "typed\n"));
+      await releaseHold(release);
+      expect(await end).toBe("unsaved");
+      expect(written()).toEqual([]);
+      expect(tab("a.ts")?.content).toBe("typed\n");
+    });
+
+    it("asks before a save that was made while it was written replaces it", async () => {
+      state.checkEtags = true;
+      await openA("one\n");
+      const { release, end } = await revertHeld("fs_write");
+      await act(async () => latest?.setTabContent("a.ts", "typed\n"));
+      let saved: Promise<boolean> | undefined;
+      await act(async () => {
+        saved = latest?.saveTab("a.ts");
+      });
+      await releaseHold(release);
+      expect(await end).toBe("reverted");
+      expect(await saved).toBe(false);
+      expect(state.files["a.ts"]).toBe("before\n");
+      expect(latest?.state.conflict).toMatchObject({ mine: "typed\n", theirs: "before\n" });
+    });
+
+    it("leaves nothing to ask when Save was pressed on the text it replaced", async () => {
+      state.checkEtags = true;
+      await openA("one\n");
+      const { release, end } = await revertHeld("fs_write");
+      await act(async () => {
+        void latest?.saveTab("a.ts");
+      });
+      await releaseHold(release);
+      expect(await end).toBe("reverted");
+      expect(state.files["a.ts"]).toBe("before\n");
+      expect(latest?.state.conflict).toBeNull();
+      expect(tab("a.ts")?.content).toBe("before\n");
+    });
+
+    it("is not taken for an edit of the tab's own when its answer was lost", async () => {
+      state.checkEtags = true;
+      await openA("one\n");
+      state.loseAnswer = true;
+      const { release, end } = await revertHeld("fs_write");
+      await releaseHold(release);
+      expect(await end).toBeInstanceOf(Error);
+      expect(isDirtyTab(tab("a.ts") ?? null), "the disk is not known").toBe(true);
+      await act(async () => {
+        expect(await latest?.saveTab("a.ts")).toBe(false);
+      });
+      expect(state.files["a.ts"]).toBe("before\n");
+      expect(latest?.state.conflict).toMatchObject({ mine: "one\n", theirs: "before\n" });
     });
   });
 

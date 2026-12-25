@@ -17,9 +17,11 @@ use rein_daemon::terminal::{
     EXITED_TERMINAL_GRACE, OUTPUT_RING_CAPACITY, OpenSpec, QueryReply, SHELLS_TTL, ShellDetector,
     TerminalManager, TracingAudit, UNVIEWED_TERMINAL_GRACE, Viewer, run_viewer,
 };
+#[cfg(unix)]
+use rein_protocol::ThreadId;
 use rein_protocol::{
     BINARY_HEADER_LEN, BinaryFrame, BinaryKind, ClientFrame, ClientRequest, DeviceId, DeviceInfo,
-    HostId, ResponseBody, ServerFrame, TerminalId, TerminalInfo, TerminalShell, ThreadId,
+    HostId, ResponseBody, ServerFrame, TerminalId, TerminalInfo, TerminalShell,
     pty_input_reply_seq,
 };
 use tokio::net::TcpStream;

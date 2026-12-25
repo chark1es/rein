@@ -215,6 +215,9 @@ export function IdePane() {
   const [pendingClose, setPendingClose] = useState<IdeTab | null>(null);
   const [closing, setClosing] = useState(false);
   const [resolving, setResolving] = useState(false);
+  // The question names a tab of the workspace it was asked in.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the workspace is the trigger.
+  useEffect(() => setPendingClose(null), [state.workspaceKey]);
 
   // The diff pane follows the editor tab in every mode. A file picked inside
   // the pane (the phone Turn picker, a Branch or Commits row) is the person's
@@ -293,6 +296,30 @@ export function IdePane() {
       void session.openDiff(path, source);
     },
     [diffTabPath, session.openDiff],
+  );
+
+  const reloadFailed = useCallback((path: string, error: unknown) => {
+    pushToast({
+      title: i18n.t("ide:file.reloadFailed", { path }),
+      description: errorWords(toProtoError(error)).message,
+      variant: "error",
+    });
+  }, []);
+
+  /** Reads a file again, and says so when newer text stopped that. */
+  const reload = useCallback(
+    async (path: string) => {
+      try {
+        if ((await session.reload(path)) === "reloaded") return;
+        pushToast({
+          title: i18n.t("ide:file.reloadKept", { path }),
+          description: i18n.t("ide:file.reloadKeptBody"),
+        });
+      } catch (error) {
+        reloadFailed(path, error);
+      }
+    },
+    [reloadFailed, session.reload],
   );
 
   /** Undoes the change on screen, or says why not and shows the file as it is. */
@@ -456,7 +483,7 @@ export function IdePane() {
             type="button"
             className="q-btn secondary"
             style={{ marginTop: 12, height: 26 }}
-            onClick={() => void session.reload(active.path)}
+            onClick={() => void reload(active.path)}
           >
             {t("common:tryAgain")}
           </button>
@@ -757,7 +784,7 @@ export function IdePane() {
             </span>
             <button
               type="button"
-              onClick={() => void session.reload(active.path)}
+              onClick={() => void reload(active.path)}
               className="q-btn ghost"
               style={{ height: 22 }}
             >
@@ -765,11 +792,7 @@ export function IdePane() {
             </button>
             <button
               type="button"
-              onClick={() => {
-                const next = { ...state.external };
-                delete next[active.path];
-                session.patch({ external: next });
-              }}
+              onClick={() => session.keepMine(active.path)}
               className="q-btn ghost"
               style={{ height: 22 }}
             >
@@ -999,8 +1022,14 @@ export function IdePane() {
             </Button>
             <Button
               variant="secondary"
+              disabled={resolving}
               onClick={() => {
-                session.resolveConflictTakeTheirs();
+                const path = state.conflict?.path ?? "";
+                setResolving(true);
+                void session
+                  .resolveConflictTakeTheirs()
+                  .catch((error) => reloadFailed(path, error))
+                  .finally(() => setResolving(false));
               }}
             >
               {state.conflict?.deleted ? t("conflict.leaveDeleted") : t("conflict.takeTheirs")}

@@ -2036,6 +2036,8 @@ fn stage_and_commit(
 
     // The "nothing to commit" answer covers exactly the paths this request
     // names, so a staged change elsewhere neither enables nor blocks it.
+    // Git commits a staged submodule whatever `diff.ignoreSubmodules` hides
+    // from `git diff`, so every check of what is staged asks for them.
     let staged = match paths {
         Some(paths) => {
             let mut staged = Vec::new();
@@ -2045,6 +2047,7 @@ fn stage_and_commit(
                     "diff",
                     "--cached",
                     "--name-only",
+                    "--ignore-submodules=none",
                     "-z",
                     "--relative",
                     "--",
@@ -2310,7 +2313,14 @@ fn refuse_replaced_paths(
 ) -> Result<(), GitActionError> {
     let staged = git_bytes(
         workspace,
-        &["diff", "--cached", "--relative", "--name-status", "-z"],
+        &[
+            "diff",
+            "--cached",
+            "--relative",
+            "--name-status",
+            "--ignore-submodules=none",
+            "-z",
+        ],
         limit,
     )?;
     let mut records = staged
@@ -3961,6 +3971,7 @@ fn staged_outside(
             "--name-only",
             "--no-renames",
             "--no-relative",
+            "--ignore-submodules=none",
             "-z",
         ];
         if let Some(pathspecs) = pathspecs {

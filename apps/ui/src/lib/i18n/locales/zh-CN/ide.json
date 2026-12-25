@@ -22,7 +22,10 @@
     "deletedOnDisk": "此文件已在磁盘上被删除。",
     "changedOnDisk": "你编辑期间，此文件在磁盘上发生了变化。",
     "reload": "重新加载",
-    "keepMine": "保留我的版本"
+    "keepMine": "保留我的版本",
+    "reloadKept": "已保留你在 {{path}} 中新输入的内容",
+    "reloadKeptBody": "你在选择“重新加载”后又输入了内容。再次选择即可一并放弃。",
+    "reloadFailed": "未能重新读取 {{path}}"
   },
   "header": {
     "backToThread": "返回对话",

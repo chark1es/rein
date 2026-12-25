@@ -51,6 +51,8 @@ in the Preview server list everywhere else. A ⌘ or Ctrl click still goes to yo
   It never replaces a file that is there (`report (1).csv`), and its name is made safe first. A page
   can't download from an address its tab may not open, from one it is still downloading, or more than 8
   files at once.
+  When the page asks twice for the same file and one of the two fails, rein may not learn which. After five
+  seconds the tab then says it can't tell whether the file was saved, and the page can try again.
 - **Viewport** (the square, phone, tablet or monitor icon): Fill the panel, Phone (390 × 844), Tablet
   (820 × 1180) or Desktop (1440 × 900). A preset larger than the panel is shrunk with page zoom, so the
   page still lays out at the preset's width.

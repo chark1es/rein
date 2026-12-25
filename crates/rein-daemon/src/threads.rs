@@ -24947,7 +24947,7 @@ impl Inner {
                 // reached the adapter; a timeout or a dead transport after the
                 // write keeps `sending`, so a restart shows the text as
                 // possibly delivered instead of sending it again.
-                if matches!(error, rein_harness::HarnessError::NotSent { .. }) {
+                if error.never_sent() {
                     let mut record = handle.lock().await;
                     if record.mark_promoted_claim(&turn_id, QueuedClaimState::Claimed) {
                         self.save_claim_change(&mut record, "a failed promoted write")
@@ -30777,6 +30777,7 @@ fn steer_failure(error: rein_harness::HarnessError) -> SteerFailure {
         | HarnessError::ResumeGone { .. }
         | HarnessError::Deferred { .. }
         | HarnessError::NotSent { .. }
+        | HarnessError::RateLimited { unsent: true, .. }
         | HarnessError::Withdrawn { .. } => SteerFailure::Declined,
         HarnessError::Transport { .. } | HarnessError::RateLimited { .. } => {
             SteerFailure::Unclear(steer_error(error))
@@ -47340,6 +47341,72 @@ mod tests {
             "the unsure promoted prompt is not the visible row the person decides on"
         );
 
+        manager.shutdown().await;
+    }
+
+    /// A promoted write that found a dead pipe, with the limit on the dead
+    /// agent's stderr: the adapter knows the prompt was never sent, so the
+    /// pause keeps the turn and the reset runs it, once.
+    #[tokio::test]
+    async fn a_promoted_prompt_a_dead_limited_agent_never_got_waits_for_the_reset() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let reset_at = chrono::Utc::now() + chrono::Duration::hours(1);
+        let (harness, sent) = FakeHarness::new()
+            .with_closed_limit_after(2, "usage limit reached", Some(reset_at))
+            .with_limit_unsent()
+            .with_sent_prompts();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        manager.set_meter(Arc::new(
+            rein_meter::MeterHub::in_memory().await.expect("meter"),
+        ));
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        wait_for_idle(&manager, &created.thread_id).await;
+
+        let promoted = promote_a_queued_message(&manager, &mut events, &created.thread_id).await;
+        loop {
+            match next_event(&mut events).await.event {
+                Event::UsageLimitHit { auto_resume, .. } => {
+                    assert!(auto_resume, "the reset holds the turn");
+                    break;
+                }
+                Event::TurnCompleted { status, .. } => panic!("the turn ended {status:?}"),
+                _ => {}
+            }
+        }
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        {
+            let record = handle.lock().await;
+            assert!(record.parks_active_turn(), "the pause keeps the turn");
+            assert!(record.meta.queued.is_empty(), "no unsure row is shown");
+        }
+
+        let before = sent.get().len();
+        manager
+            .resume_now(&created.thread_id)
+            .await
+            .expect("the schedule fires");
+        loop {
+            if let Event::TurnCompleted {
+                turn_id, status, ..
+            } = next_event(&mut events).await.event
+            {
+                assert_eq!((turn_id, status), (promoted, TurnStatus::Completed));
+                break;
+            }
+        }
+        let after = sent.get().split_off(before);
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert!(after[0].contains("queued"), "{after:?}");
         manager.shutdown().await;
     }
 
