@@ -1302,6 +1302,11 @@ pub enum ResponseBody {
         /// Current view.
         server: crate::mcp::McpServerView,
     },
+    /// A sign-in to an MCP server, waiting for the person (ADR-265).
+    McpSignIn {
+        /// The page to open and where it leads back to.
+        sign_in: crate::mcp::McpSignIn,
+    },
     /// Preview of a harness's native MCP configuration.
     McpImportPreview {
         /// Entries and conflicts; nothing was written.
@@ -2470,6 +2475,11 @@ pub enum Event {
         tool_count: u32,
         /// Redacted failure or restart reason.
         message: Option<String>,
+        /// Where the server's sign-in stands, as in
+        /// [`crate::mcp::McpServerView::sign_in`] (ADR-265).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        sign_in: Option<crate::mcp::McpSignInState>,
         /// When the hub observed it.
         at: DateTime<Utc>,
     },

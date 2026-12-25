@@ -501,6 +501,7 @@
     "unreachable": "Inaccesible",
     "sharedFrom": "Compartido desde {{host}}",
     "needsCredential": "Revisar credencial",
+    "signIn": "Falta iniciar sesión",
     "ready": "Correcto",
     "starting": "Iniciando",
     "error": "Error",

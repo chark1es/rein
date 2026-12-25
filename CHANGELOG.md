@@ -7,6 +7,10 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Sign in to MCP servers that need it.** A hosted server that wants a sign-in instead of a token now says
+  Needs sign-in in Settings → Tools → MCP servers. Sign in once there and every agent on that computer can
+  use it; rein renews the sign-in by itself. It works from your phone or another computer too: paste the
+  address your browser ends on. The sign-in stays on the computer that runs the server (ADR-265).
 - **Browser tabs save downloads.** A file a page sends goes to your Downloads folder, and the tab offers
   to show it. Agents' tabs still refuse downloads, and now say so instead of doing nothing (ADR-259).
 - **Shortcuts work while a browser page has the keyboard.** `⌘L`, `⌘R`, `⌘T` and `⌘W` (Ctrl on Windows)

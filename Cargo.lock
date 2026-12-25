@@ -3672,6 +3672,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "url",
  "uuid",
  "x25519-dalek",
  "zeroize",

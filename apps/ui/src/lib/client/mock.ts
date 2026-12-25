@@ -2954,6 +2954,15 @@ class MockDaemon {
     }
     // orion confirmed this new computer; the person has not accepted orion
     // here yet, so its synced server still waits (ADR-136, both sides).
+    if (scenario === "mcp-sign-in") {
+      const linear = this.mcpServers.find((server) => server.name === "linear");
+      if (linear) {
+        linear.status = "error";
+        linear.tool_count = 0;
+        linear.last_error = "it needs you to sign in";
+        linear.sign_in = "needed";
+      }
+    }
     if (scenario === "mcp-accept-computer") {
       this.mcpSyncAsks = [
         {
@@ -6133,6 +6142,43 @@ class MockDaemon {
           return;
         }
         this.ok(id, { type: "ack" });
+        return;
+      }
+      case "sign_in": {
+        const issuer = "auth.linear.test";
+        this.ok(id, {
+          type: "mcp_sign_in",
+          sign_in: {
+            server: request.name,
+            authorization_url: `https://${issuer}/authorize?client_id=rein&state=demo`,
+            host: issuer,
+            redirect_uri: "http://127.0.0.1:41873/callback",
+            expires_at: iso(10 * 60_000),
+          },
+        });
+        return;
+      }
+      case "finish_sign_in":
+      case "sign_out": {
+        const signedIn = request.type === "finish_sign_in";
+        if (signedIn && !request.address.includes("state=demo")) {
+          this.err(
+            id,
+            "invalid_request",
+            "that is not the address of the page your browser ended on. Copy all of it",
+            null,
+          );
+          return;
+        }
+        const server = this.mcpServers.find((entry) => entry.name === request.name);
+        if (!server) {
+          this.err(id, "not_found", `${request.name} is not configured.`, "Refresh the list.");
+          return;
+        }
+        server.sign_in = signedIn ? "signed_in" : "needed";
+        server.status = signedIn ? "ready" : "error";
+        server.last_error = signedIn ? null : "it needs you to sign in";
+        this.ok(id, { type: "mcp_server", server: { ...server } });
         return;
       }
       case "set_enabled": {

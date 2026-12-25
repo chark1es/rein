@@ -486,6 +486,7 @@
     "unreachable": "Unreachable",
     "sharedFrom": "Shared from {{host}}",
     "needsCredential": "Needs credential",
+    "signIn": "Needs sign-in",
     "ready": "Healthy",
     "starting": "Starting",
     "error": "Error",

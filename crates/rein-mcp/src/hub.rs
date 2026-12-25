@@ -15,13 +15,15 @@ use chrono::Utc;
 use rein_protocol::{
     HarnessKind, HostId, McpCaller, McpConflictResolution, McpEnabledMatrix, McpImportPreview,
     McpRequest, McpSecretInput, McpServerInput, McpServerStatusKind, McpServerView, McpSharePolicy,
-    McpToolInfo, McpTransportInput, McpTransportView, ProtoError, ProtoErrorCode,
+    McpSignIn, McpSignInState, McpToolInfo, McpTransportInput, McpTransportView, ProtoError,
+    ProtoErrorCode,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::import::{self, ImportError, ImportedServer, ImportedTransport};
 use crate::names::{self, NameError};
+use crate::oauth::{ServerAuth, SignInError, SignIns};
 use crate::provider::{ProviderRegistry, ToolCallContext, ToolError, ToolProvider};
 use crate::registry::{
     RegistryError, RegistryStore, ServerRecord, ShareRecord, StoredSecret, StoredTransport,
@@ -55,6 +57,9 @@ pub enum HubError {
     /// A tool/provider failed at the protocol level.
     #[error(transparent)]
     Tool(#[from] ToolError),
+    /// A sign-in could not be started or finished (ADR-265).
+    #[error(transparent)]
+    SignIn(#[from] SignInError),
     /// The request was malformed.
     #[error("{0}")]
     Invalid(String),
@@ -139,6 +144,9 @@ impl HubError {
                 error.to_string(),
                 "Check the server's status and retry",
             ),
+            Self::SignIn(error) => {
+                ProtoError::plain(ProtoErrorCode::InvalidRequest, error.to_string())
+            }
             Self::Tool(error) => ProtoError::new(
                 ProtoErrorCode::Internal,
                 error.message,
@@ -186,6 +194,8 @@ pub enum HubEvent {
         tool_count: u32,
         /// Redacted message.
         message: Option<String>,
+        /// Where its sign-in stands (ADR-265).
+        sign_in: Option<McpSignInState>,
         /// When it happened.
         at: chrono::DateTime<Utc>,
     },
@@ -347,6 +357,8 @@ pub struct McpHub {
     local_host: HostId,
     registry: Arc<dyn RegistryStore>,
     secrets: Arc<dyn SecretStore>,
+    /// The sign-ins of the servers that need OAuth (ADR-265).
+    sign_ins: SignIns,
     upstreams: Arc<UpstreamManager>,
     sessions: Arc<McpSessionRegistry>,
     providers: RwLock<ProviderRegistry>,
@@ -385,6 +397,7 @@ impl McpHub {
         let hub = Self {
             local_host,
             registry,
+            sign_ins: SignIns::new(Arc::clone(&secrets)),
             secrets,
             upstreams,
             sessions: Arc::new(McpSessionRegistry::new()),
@@ -433,6 +446,7 @@ impl McpHub {
                 status,
                 tool_count,
                 message,
+                sign_in,
                 at,
             } => {
                 let _ = self.events.send(HubEvent::Status {
@@ -440,6 +454,7 @@ impl McpHub {
                     status,
                     tool_count,
                     message,
+                    sign_in,
                     at,
                 });
             }
@@ -630,22 +645,26 @@ impl McpHub {
             }
         }
         let kind = secret_kind(&record.transport);
-        let config = config_of(record, |stored| {
-            stored
-                .iter()
-                .map(|secret| {
-                    values
-                        .get(&format!("{kind}/{}", secret.name))
-                        .map(|value| (secret.name.clone(), value.clone()))
-                        .ok_or_else(|| {
-                            HubError::Invalid(format!(
-                                "the synced secret for \"{}\" is missing",
-                                secret.name
-                            ))
-                        })
-                })
-                .collect()
-        });
+        let config = config_of(
+            record,
+            |stored| {
+                stored
+                    .iter()
+                    .map(|secret| {
+                        values
+                            .get(&format!("{kind}/{}", secret.name))
+                            .map(|value| (secret.name.clone(), value.clone()))
+                            .ok_or_else(|| {
+                                HubError::Invalid(format!(
+                                    "the synced secret for \"{}\" is missing",
+                                    secret.name
+                                ))
+                            })
+                    })
+                    .collect()
+            },
+            &self.sign_ins,
+        );
         let activated = match config {
             Ok(config) => {
                 self.upstreams
@@ -684,6 +703,7 @@ impl McpHub {
     }
 
     async fn remove_record(&self, record: &ServerRecord) -> Result<(), HubError> {
+        self.sign_ins.forget(&record.id);
         for secret in record.transport.secrets() {
             self.secrets.delete(&secret.secret_id)?;
         }
@@ -825,7 +845,7 @@ impl McpHub {
             }
             Ok(values)
         };
-        config_of(record, resolve).map(Some)
+        config_of(record, resolve, &self.sign_ins).map(Some)
     }
 
     /// Registers a server that lives on another machine, from an owner that
@@ -1015,6 +1035,7 @@ impl McpHub {
                 sync: None,
                 apps_enabled: self.apps_enabled(&name).await,
                 revision: None,
+                sign_in: None,
             });
         }
         if let Some(hook) = self.sync_hook() {
@@ -1046,6 +1067,7 @@ impl McpHub {
             sync: None,
             apps_enabled: self.apps_enabled(&record.name).await,
             revision: Some(record.revision.clone()).filter(|revision| !revision.is_empty()),
+            sign_in: self.sign_ins.get(&record.id).and_then(|auth| auth.state()),
         }
     }
 
@@ -1443,6 +1465,51 @@ impl McpHub {
         self.remove_record(&record).await?;
         self.changed(&record.id).await;
         Ok(())
+    }
+
+    /// The sign-in of the server `name`, for a request about it (ADR-265).
+    async fn sign_in_of(&self, name: &str) -> Result<(String, Arc<ServerAuth>), HubError> {
+        let name = names::normalise_server_name(name);
+        let record = self
+            .registry
+            .get(&name)
+            .await?
+            .ok_or_else(|| HubError::NotFound(name.clone()))?;
+        let auth = self.sign_ins.get(&record.id).ok_or_else(|| {
+            HubError::Invalid(format!(
+                "\"{name}\" does not sign in: it is not an HTTP server, or it has an \
+                 Authorization header"
+            ))
+        })?;
+        Ok((name, auth))
+    }
+
+    /// Starts signing in to one server and returns the page to open
+    /// (ADR-265). The edit lock is not held: finding that page can take
+    /// seconds, and a server changed meanwhile ends the sign-in.
+    pub async fn sign_in(&self, name: &str) -> Result<McpSignIn, HubError> {
+        let (name, auth) = self.sign_in_of(name).await?;
+        Ok(auth.begin(&name, &self.upstreams).await?)
+    }
+
+    /// Finishes a sign-in with the address the person's browser ended on.
+    pub async fn finish_sign_in(
+        &self,
+        name: &str,
+        address: &str,
+    ) -> Result<McpServerView, HubError> {
+        let (name, auth) = self.sign_in_of(name).await?;
+        auth.finish(address, &self.upstreams).await?;
+        self.server(&name).await
+    }
+
+    /// Forgets this computer's sign-in to one server.
+    pub async fn sign_out(&self, name: &str) -> Result<McpServerView, HubError> {
+        let (name, auth) = self.sign_in_of(name).await?;
+        auth.sign_out();
+        let upstreams = Arc::clone(&self.upstreams);
+        tokio::spawn(async move { upstreams.restart_signed(&auth).await });
+        self.server(&name).await
     }
 
     /// Toggles one cell of the enable matrix.
@@ -2900,6 +2967,11 @@ impl McpHub {
             McpRequest::SetAppsEnabled { name, enabled } => Ok(McpReply::Server(
                 self.set_apps_enabled(&name, enabled).await?,
             )),
+            McpRequest::SignIn { name } => Ok(McpReply::SignIn(self.sign_in(&name).await?)),
+            McpRequest::FinishSignIn { name, address } => Ok(McpReply::Server(
+                self.finish_sign_in(&name, &address).await?,
+            )),
+            McpRequest::SignOut { name } => Ok(McpReply::Server(self.sign_out(&name).await?)),
             // An app's requests run under its thread's scope, which only the
             // daemon can build (it knows the thread's harness).
             McpRequest::ReadAppDocument { .. }
@@ -2963,6 +3035,8 @@ pub enum McpReply {
     Call(rein_protocol::McpTestCallResult),
     /// Where MCP sync stands (ADR-136).
     SyncStatus(rein_protocol::McpSyncStatus),
+    /// A sign-in waiting for the person (ADR-265).
+    SignIn(McpSignIn),
     /// The request changed state but returns nothing.
     Ack,
 }
@@ -2998,10 +3072,12 @@ pub fn secret_kind(transport: &StoredTransport) -> &'static str {
 }
 
 /// The upstream configuration of `record`, its secret values given by
-/// `resolve` (name to value, for the references it is handed).
+/// `resolve` (name to value, for the references it is handed), and its
+/// sign-in from `sign_ins`.
 fn config_of(
     record: &ServerRecord,
     resolve: impl Fn(&[StoredSecret]) -> Result<BTreeMap<String, String>, HubError>,
+    sign_ins: &SignIns,
 ) -> Result<UpstreamConfig, HubError> {
     Ok(match &record.transport {
         StoredTransport::Stdio {
@@ -3015,14 +3091,22 @@ fn config_of(
             cwd: cwd.clone().map(PathBuf::from),
             env: resolve(env)?,
         },
-        StoredTransport::Http { url, headers } => UpstreamConfig::Http {
-            url: url.clone(),
-            headers: resolve(headers)?,
-        },
-        StoredTransport::Sse { url, headers } => UpstreamConfig::Sse {
-            url: url.clone(),
-            headers: resolve(headers)?,
-        },
+        StoredTransport::Http { url, headers } => {
+            let headers = resolve(headers)?;
+            UpstreamConfig::Http {
+                url: url.clone(),
+                auth: sign_ins.for_server(&record.id, url, &headers),
+                headers,
+            }
+        }
+        StoredTransport::Sse { url, headers } => {
+            let headers = resolve(headers)?;
+            UpstreamConfig::Sse {
+                url: url.clone(),
+                auth: sign_ins.for_server(&record.id, url, &headers),
+                headers,
+            }
+        }
     })
 }
 

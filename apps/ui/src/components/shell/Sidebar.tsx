@@ -1317,7 +1317,7 @@ export function McpHealthGlyph({ status }: { status: ReturnType<typeof serverSta
   if (status.tone === "danger")
     return <CircleXIcon {...common} aria-label={label} style={{ color: "var(--danger)" }} />;
   if (status.tone === "warn")
-    return status.kind === "needsCredential" ? (
+    return status.kind === "needsCredential" || status.kind === "signIn" ? (
       <KeyRoundIcon {...common} aria-label={label} style={{ color: "var(--warn)" }} />
     ) : (
       <CircleAlertIcon {...common} aria-label={label} style={{ color: "var(--warn)" }} />

@@ -369,6 +369,42 @@ pub struct McpServerView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub revision: Option<String>,
+    /// Where signing in to the server stands on the computer it runs on
+    /// (ADR-265). Absent when it asked for no sign-in, and from an older
+    /// daemon, which knows none of the sign-in requests: a client offers them
+    /// only where this is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sign_in: Option<McpSignInState>,
+}
+
+/// Whether a computer is signed in to an MCP server that needs it (ADR-265).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSignInState {
+    /// The server refused what the computer has; only the person can help.
+    Needed,
+    /// The computer holds a sign-in and renews it by itself.
+    SignedIn,
+}
+
+/// A sign-in waiting for the person ([`McpRequest::SignIn`], ADR-265). It
+/// holds no token: those never leave the computer the server runs on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpSignIn {
+    /// Server name.
+    pub server: String,
+    /// The page to open, in any browser on any device.
+    pub authorization_url: String,
+    /// Its host, to show before it is opened: the server chose it.
+    pub host: String,
+    /// Where the browser is sent after. It is on the daemon's own computer,
+    /// so a browser there finishes the sign-in by itself; anywhere else the
+    /// page does not load, and its address goes into
+    /// [`McpRequest::FinishSignIn`].
+    pub redirect_uri: String,
+    /// When the sign-in stops waiting.
+    pub expires_at: DateTime<Utc>,
 }
 
 fn apps_enabled_default() -> bool {
@@ -920,6 +956,24 @@ pub enum McpRequest {
         expected: McpServerExpected,
         /// The fields it changed.
         patch: McpServerPatch,
+    },
+    /// Start signing in to a server whose view has a `sign_in` (ADR-265).
+    /// Answered with [`McpSignIn`]; one started before for it is over.
+    SignIn {
+        /// Server name.
+        name: String,
+    },
+    /// Finish a sign-in from a browser on another device (ADR-265).
+    FinishSignIn {
+        /// Server name.
+        name: String,
+        /// The whole address of the page the browser ended on.
+        address: String,
+    },
+    /// Forget this computer's sign-in to a server (ADR-265).
+    SignOut {
+        /// Server name.
+        name: String,
     },
 }
 

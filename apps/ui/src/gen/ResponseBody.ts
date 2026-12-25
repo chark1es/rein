@@ -87,6 +87,7 @@ import type { McpAppToolInfo } from "./McpAppToolInfo";
 import type { McpImportPreview } from "./McpImportPreview";
 import type { McpServerView } from "./McpServerView";
 import type { McpShareApproval } from "./McpShareApproval";
+import type { McpSignIn } from "./McpSignIn";
 import type { McpSyncStatus } from "./McpSyncStatus";
 import type { McpTestCallResult } from "./McpTestCallResult";
 import type { McpToolInfo } from "./McpToolInfo";
@@ -1172,7 +1173,11 @@ servers: Array<McpServerView>, } | { "type": "mcp_server",
 /**
  * Current view.
  */
-server: McpServerView, } | { "type": "mcp_import_preview", 
+server: McpServerView, } | { "type": "mcp_sign_in", 
+/**
+ * The page to open and where it leads back to.
+ */
+sign_in: McpSignIn, } | { "type": "mcp_import_preview", 
 /**
  * Entries and conflicts; nothing was written.
  */

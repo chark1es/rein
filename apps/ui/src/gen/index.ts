@@ -318,6 +318,8 @@ export type * from "./McpServerView";
 export type * from "./McpServerWait";
 export type * from "./McpShareApproval";
 export type * from "./McpSharePolicy";
+export type * from "./McpSignIn";
+export type * from "./McpSignInState";
 export type * from "./McpSyncAsk";
 export type * from "./McpSyncConflict";
 export type * from "./McpSyncConflictKind";
