@@ -450,7 +450,7 @@ new run:
 - a worktree child works in its kept checkout, or has its branch checked out
   again when the clean checkout was removed, and the same rule applies when it
   settles (see [Isolation](#isolation)); a child that was stopped or went over budget
-  before any of its turns completed lost its branch, so it is refused. rein reuses or removes the folder only
+  before any of its turns completed lost its branch with its worktree, so it is refused. rein reuses or removes the folder only
   when git has it registered as that child's worktree on its branch; anything
   else at that path is refused and left as it is;
 - a child on another computer is followed up there (`follow_up` on the peer
@@ -502,7 +502,11 @@ OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
   follow-up works there again, and **Settings → Worktrees** lists it as orphaned,
   to clear by hand. The same holds for a cancel, a Stop or a budget overrun once
   a turn of the child has completed, in this run or an earlier one. Before that,
-  they delete the worktree and its branch.
+  they delete the worktree and its branch, unless something still runs there.
+  A Stop or a cancel ends the wait for the child's background work, not always
+  the work itself, so rein looks at what really runs: tasks the harness reports,
+  whether the child marked them or not, commands left running, open terminals,
+  and helpers that share the folder.
   rein never commits for the child, so ask it to commit its work.
 
 There is no automatic merge. A parent that wants the work uses the branch name

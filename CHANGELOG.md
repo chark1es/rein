@@ -58,7 +58,8 @@ All notable changes to rein are recorded here. The format follows
 - **Reclaim space from a large thread history.** rein already removed what it no longer needs from the
   history, but the file never got smaller. When at least 512 MB and a quarter of it are unused,
   Settings → Threads → Storage offers **Reclaim space** for that computer. No thread or message is
-  deleted. New installs give the space back on their own.
+  deleted. New messages wait until it is done; your threads stay readable on every device. New installs
+  give the space back on their own.
 - **Choose the reasoning effort of a scheduled task.** Settings → Scheduled tasks offers the levels the
   task's model has, and Fast where the model has it. Leave the effort at Not set and a thread keeps its
   own level.
@@ -126,7 +127,7 @@ All notable changes to rein are recorded here. The format follows
   `Ctrl+Shift+V`.
 - **Snoozed threads finish quietly.** A finished turn in a snoozed thread no longer notifies your
   computer or your phone. Approvals, questions, failures and limits still do. A phone already told that
-  the turn is working or waiting for you still hears that it finished.
+  the turn is working or waiting for you still hears how it ended, also when rein restarted meanwhile.
 
 ### Fixed
 
@@ -266,7 +267,8 @@ All notable changes to rein are recorded here. The format follows
   the result says where it is and on which branch, also with commits on no branch or an unfinished rebase
   or merge. Clean
   worktrees are still removed. Once a subagent has finished a turn, stopping it or a used-up budget no
-  longer deletes its branch.
+  longer deletes its branch. While something the subagent started still runs, such as a dev server or a
+  background agent, its worktree stays too, also after Stop.
 - **"One thread, fresh session" tasks no longer end the last run's background work.** A slot that comes
   due while the thread still waits on a background agent or a build is skipped.
 - **A scheduled task whose thread moved to another computer is paused with one failed run** instead of

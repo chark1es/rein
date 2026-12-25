@@ -5938,6 +5938,51 @@ mod tests {
         }
     }
 
+    /// While the history is rebuilt a message waits, and the health check, the
+    /// thread list and a new window's subscription do not (ADR-263).
+    #[tokio::test]
+    async fn health_and_lists_answer_while_a_message_waits_for_the_rebuild() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let rebuild = state.manager.hold_writes().await;
+        let mut sent = {
+            let manager = Arc::clone(&state.manager);
+            tokio::spawn(async move {
+                manager
+                    .send_message(&thread_id, "meanwhile".into(), Vec::new())
+                    .await
+            })
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut sent)
+                .await
+                .is_err(),
+            "the message waits"
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let Json(health) = healthz(State(state.clone())).await;
+            assert_eq!(health["threads"], 1);
+            let mut socket = LiveSocket::open(&state).await;
+            socket.send(
+                2,
+                ClientRequest::Subscribe {
+                    topics: vec![Topic::All],
+                    since_seq: None,
+                    accepts_snapshot: false,
+                    thread_ids: None,
+                },
+            );
+            assert!(matches!(
+                socket.reply(2).await,
+                Ok(ResponseBody::Subscribed { .. })
+            ));
+            socket.task.abort();
+        })
+        .await
+        .expect("a reader waited for the rebuild");
+        drop(rebuild);
+        sent.await.expect("send task").expect("accepted after it");
+    }
+
     /// ADR-204: a ping is answered from the reader while the ordered lane
     /// runs a slow request, so a busy daemon never looks dead.
     #[tokio::test]

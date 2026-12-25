@@ -559,6 +559,43 @@ impl LocalServerService {
         )
     }
 
+    /// Whether something may still run in `dir`, the folder of `threads`
+    /// (ADR-250): a command one of their agents left running, or one of their
+    /// terminals. With no process of theirs alive, whether any program works
+    /// in the folder, such as one that outlived its session. `None` when that
+    /// could not be read. This reads the process table itself: turning port
+    /// discovery off does not turn it off.
+    pub(crate) async fn works_in(&self, threads: &[ThreadId], dir: &Path) -> Option<bool> {
+        let mut roots = (self.roots)().await;
+        roots.retain(|root| threads.contains(&root.thread_id));
+        let Some(probe) = self.probe.clone() else {
+            return Some(false);
+        };
+        let workloads = Arc::clone(&self.workloads);
+        let (dir, daemon_pid) = (dir.to_path_buf(), self.daemon_pid);
+        let work = tokio::task::spawn_blocking(move || {
+            if roots.is_empty() {
+                return Ok(crate::worktrees::trash::in_use_by_process(&dir));
+            }
+            any_at_work(&*probe, &*workloads, &roots, daemon_pid)
+        });
+        match tokio::time::timeout(SCAN_TIMEOUT, work).await {
+            Ok(Ok(Ok(works))) => Some(works),
+            Ok(Ok(Err(error))) => {
+                tracing::debug!(%error, "the process table could not be read");
+                None
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "the process scan stopped");
+                None
+            }
+            Err(_) => {
+                tracing::debug!("the process scan took too long");
+                None
+            }
+        }
+    }
+
     /// Stops the server `thread_id` lists on `port` (ADR-203): ownership is
     /// checked again by a fresh scan, the harness and the daemon are never
     /// signalled, and the server's process group gets SIGTERM, then SIGKILL
@@ -748,6 +785,45 @@ impl crate::threads::AgentServers for LocalServerService {
     async fn listening(&self, threads: &[ThreadId]) -> Option<HashSet<ThreadId>> {
         self.agent_listeners(threads).await
     }
+
+    async fn works_in(&self, threads: &[ThreadId], dir: &Path) -> Option<bool> {
+        LocalServerService::works_in(self, threads, dir).await
+    }
+}
+
+/// Whether anything `roots` started, besides the harnesses' own programs,
+/// still runs (see [`scan::at_work`]).
+fn any_at_work(
+    probe: &dyn Probe,
+    workloads: &dyn Workloads,
+    roots: &[Root],
+    daemon_pid: u32,
+) -> std::io::Result<bool> {
+    let processes = probe.processes()?;
+    let leaders: Vec<u32> = roots.iter().map(|root| root.pid).collect();
+    let members = workloads.members(&leaders);
+    let harnesses = scan::harnesses(&processes, roots);
+    let mut owners = scan::owners(&processes, roots, &members, daemon_pid);
+    if workloads.marks() {
+        let agents: HashMap<u32, &Root> = roots
+            .iter()
+            .filter(|root| root.source == LocalServerSource::Agent)
+            .map(|root| (root.pid, root))
+            .collect();
+        for pid in scan::late_strangers(&processes, roots, &owners, daemon_pid) {
+            if let Some(root) = workloads
+                .marked_leader(pid)
+                .and_then(|leader| agents.get(&leader))
+            {
+                owners.insert(pid, (root.thread_id.clone(), root.source.clone()));
+            }
+        }
+    }
+    if owners.is_empty() {
+        return Ok(false);
+    }
+    let commands = probe.commands(&owners.keys().copied().collect());
+    Ok(!scan::at_work(&processes, &harnesses, &owners, &commands).is_empty())
 }
 
 fn scan(
@@ -1611,6 +1687,114 @@ pub(crate) mod tests {
         probe.fail.store(true, Ordering::SeqCst);
         assert_eq!(service.agent_listeners(&threads).await, None);
         service.stop();
+    }
+
+    /// What may still run in a finished subagent's checkout (ADR-250): a
+    /// command its agent left running, whatever group or tree it is in, but
+    /// not the live harness, its MCP servers, or a process that has ended.
+    #[tokio::test]
+    async fn only_what_an_agent_left_running_works_in_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Arc::new(FixedProbe::default());
+        let process = |pid: u32, ppid: u32, name: &str, pgid: u32| ProcessRow {
+            pid,
+            ppid,
+            name: Some(name.into()),
+            pgid: Some(pgid),
+            ..ProcessRow::default()
+        };
+        let idle = vec![
+            process(100, 1, "claude", 100),
+            // Its MCP server, and the browser that one started.
+            process(110, 100, "npx", 100),
+            process(111, 110, "chrome", 111),
+            // An MCP server in a group of its own, as Codex starts them.
+            process(112, 100, "docs-mcp", 112),
+            // A helper of the harness's own.
+            process(113, 100, "caffeinate", 100),
+        ];
+        let commands = |more: &[(u32, &str)]| {
+            [
+                (100, "claude"),
+                (110, "npx @playwright/mcp"),
+                (111, "chrome --headless"),
+                (112, "docs-mcp --stdio"),
+                (113, "caffeinate -i"),
+            ]
+            .iter()
+            .chain(more)
+            .map(|(pid, command)| (*pid, (*command).to_owned()))
+            .collect::<HashMap<u32, String>>()
+        };
+        let workloads = Arc::new(FixedWorkloads::default());
+        let service = service_with_workloads(
+            dir.path(),
+            Arc::clone(&probe),
+            vec![agent_root("t1"), root("t2", 200)],
+            Arc::clone(&workloads),
+        );
+        let t1 = [ThreadId::new("t1")];
+        *probe.processes.lock().unwrap() = idle.clone();
+        *probe.commands.lock().unwrap() = commands(&[]);
+        assert_eq!(service.works_in(&t1, dir.path()).await, Some(false));
+
+        // A command, one in a project named like an MCP server, and one that
+        // was left behind by the shell that started it.
+        for (row, command) in [
+            (process(120, 100, "zsh", 120), "zsh -c 'make'"),
+            (
+                process(120, 100, "bash", 120),
+                "bash -c 'cd /src/x-mcp && make'",
+            ),
+            (process(120, 100, "sh", 100), "sh -c make"),
+        ] {
+            probe.processes.lock().unwrap().push(row);
+            *probe.commands.lock().unwrap() = commands(&[(120, command)]);
+            assert_eq!(
+                service.works_in(&t1, dir.path()).await,
+                Some(true),
+                "{command}"
+            );
+            // The shell of a command that ended, not yet reaped.
+            *probe.commands.lock().unwrap() = commands(&[(120, "(sh)")]);
+            assert_eq!(service.works_in(&t1, dir.path()).await, Some(false));
+            *probe.processes.lock().unwrap() = idle.clone();
+        }
+        probe
+            .processes
+            .lock()
+            .unwrap()
+            .push(process(130, 1, "node", 130));
+        *probe.commands.lock().unwrap() = commands(&[(130, "node server.js")]);
+        assert_eq!(service.works_in(&t1, dir.path()).await, Some(false));
+        *workloads.members.lock().unwrap() = HashMap::from([(100, kernel(&[100, 130]))]);
+        assert_eq!(service.works_in(&t1, dir.path()).await, Some(true));
+
+        // Another thread's work is not this one's.
+        let t2 = [ThreadId::new("t2")];
+        assert_eq!(service.works_in(&t2, dir.path()).await, Some(false));
+        probe.fail.store(true, Ordering::SeqCst);
+        assert_eq!(service.works_in(&t1, dir.path()).await, None);
+    }
+
+    /// A program that outlived its session is found by the folder it works in.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn with_no_session_left_any_program_in_the_folder_counts() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = service_with(data.path(), Arc::default(), Vec::new());
+        let t1 = [ThreadId::new("t1")];
+        assert_eq!(service.works_in(&t1, folder.path()).await, Some(false));
+        let mut left = std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(folder.path())
+            .spawn()
+            .unwrap();
+        let works = service.works_in(&t1, folder.path()).await;
+        left.kill().unwrap();
+        left.wait().unwrap();
+        assert_eq!(works, Some(true));
     }
 
     /// `opencode.cmd` on Windows: the session's process is `cmd.exe`, whose

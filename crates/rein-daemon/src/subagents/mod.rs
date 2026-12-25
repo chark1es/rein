@@ -33,7 +33,7 @@ pub use serve::PeerSubagents;
 use store::{StoredRecord, SubagentStore};
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -80,6 +80,10 @@ const WAIT_SETTLE: Duration = Duration::from_secs(5);
 /// Added to the answer of a run that ended while its work was still going.
 const INTERIM_NOTE: &str = "[rein] This run ended while work it had started was still going, so \
      the answer above may be an interim one.";
+
+/// How long the work of a stopped run may take to end before its checkout is
+/// kept for it (ADR-250). Below the five seconds a cancel waits for the end.
+const STOPPED_WORK_GRACE: Duration = Duration::from_secs(2);
 
 /// Added to the answer of a run that went over budget after it had answered.
 fn over_budget_note(reason: Option<&str>) -> String {
@@ -651,7 +655,8 @@ impl SubagentManager {
     }
 
     /// Cancels a child, interrupting its turn. The worktree and branch of one
-    /// none of whose turns completed are deleted (ADR-250).
+    /// none of whose turns completed are deleted, unless something it started
+    /// still runs there (ADR-250).
     pub async fn cancel(&self, subagent_id: &SubagentId) -> Result<SubagentView, SubagentError> {
         let remote = {
             let records = self.inner.records.lock().await;
@@ -2301,7 +2306,7 @@ impl Inner {
 
     /// Folds a terminal turn into a result and cleans up the workspace.
     async fn finalize(&self, id: &str, status: TurnStatus) {
-        let (view, repo, worktree, parent, run_from, budget_error, cancelled, answered) = {
+        let (view, repo, worktree, parent, run_from, budget_error, cancelled, answered, waiting) = {
             let mut records = self.records.lock().await;
             let Some(record) = records.get_mut(id) else {
                 return;
@@ -2322,12 +2327,21 @@ impl Inner {
                 record.budget_error.clone(),
                 record.cancel_requested,
                 record.answered,
+                record.waiting,
             )
         };
 
         let still_working = match &view.child_thread_id {
             Some(child) => self.work_owed(child).await,
             None => false,
+        };
+        // The person's Stop ended the wait, not the work it was for.
+        let wait_cut_short = match &view.child_thread_id {
+            Some(child) if waiting && !still_working => {
+                self.threads.stopped_by_person(child).await
+                    && self.threads.work_goes_on(child).await
+            }
+            _ => false,
         };
         let run = self
             .run_snapshot(view.child_thread_id.as_ref(), run_from)
@@ -2372,7 +2386,7 @@ impl Inner {
         let mut notes = Vec::new();
         if interim {
             notes.push(over_budget_note(budget_error.as_deref()));
-        } else if still_working && state == SubagentState::Completed {
+        } else if (still_working || wait_cut_short) && state == SubagentState::Completed {
             notes.push(INTERIM_NOTE.to_owned());
         }
         if let Some(repo) = &repo
@@ -2387,6 +2401,10 @@ impl Inner {
                     state,
                     SubagentState::Cancelled | SubagentState::BudgetExceeded
                 );
+            let in_use = still_working
+                || self
+                    .checkout_in_use(worktree, state != SubagentState::Completed)
+                    .await;
             let mut place = worktree.display().to_string();
             let (repo, worktree, branch) = (repo.clone(), worktree.clone(), branch.clone());
             let data_dir = self.data_dir.clone();
@@ -2394,7 +2412,7 @@ impl Inner {
             // child's own checkout is read and removed, on whatever branch
             // the child left it.
             let settled = tokio::task::spawn_blocking(move || {
-                worktree::settle(&data_dir, &repo, &worktree, &branch, discard, still_working)
+                worktree::settle(&data_dir, &repo, &worktree, &branch, discard, in_use)
             })
             .await
             .unwrap_or_else(|error| {
@@ -2496,6 +2514,20 @@ impl Inner {
         // rows) and a peer computer following that child. Nothing else may
         // come along to carry it once the last update has drained.
         self.broadcast(final_view);
+    }
+
+    /// Whether anything may still run in a finished child's checkout. What a
+    /// run that was `stopped` leaves gets [`STOPPED_WORK_GRACE`] to end: its
+    /// harness is only just stopping it.
+    async fn checkout_in_use(&self, checkout: &Path, stopped: bool) -> bool {
+        let deadline = Instant::now() + STOPPED_WORK_GRACE;
+        while self.threads.folder_in_use(checkout).await {
+            if !stopped || Instant::now() >= deadline {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        false
     }
 
     /// The child's answer and usage for its current run (see [`run_result`]).

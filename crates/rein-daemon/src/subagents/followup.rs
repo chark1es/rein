@@ -239,7 +239,9 @@ impl Inner {
                 let branch = previous.view.branch.clone().ok_or_else(|| {
                     SubagentError::Conflict("the subagent's worktree has no branch".into())
                 })?;
+                // Unless something still ran in it then: both were kept.
                 if !previous.answered
+                    && std::fs::symlink_metadata(dest).is_err()
                     && matches!(
                         previous.view.state,
                         SubagentState::Cancelled | SubagentState::BudgetExceeded

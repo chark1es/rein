@@ -1079,11 +1079,20 @@ async fn a_child_waiting_on_its_own_helper_is_not_finished() {
 
 /// A child on a harness that keeps a background agent running after its turn.
 fn child_with_a_background_agent() -> (FakeHarness, rein_harness::EventInjector) {
-    FakeHarness::with_events(vec![
+    child_with_background_work(rein_protocol::WaitTaskKind::Agent, true)
+}
+
+/// A child on a harness that keeps a task of `kind` running, whose turn ends
+/// by itself when it `completes`.
+fn child_with_background_work(
+    kind: rein_protocol::WaitTaskKind,
+    completes: bool,
+) -> (FakeHarness, rein_harness::EventInjector) {
+    let mut events = vec![
         HarnessEvent::BackgroundWork {
             tasks: vec![rein_harness::NativeBackgroundTask {
                 task_id: "agent_bg".into(),
-                kind: rein_protocol::WaitTaskKind::Agent,
+                kind,
                 label: Some("review the diff".into()),
             }],
             wakeup_at: None,
@@ -1092,13 +1101,16 @@ fn child_with_a_background_agent() -> (FakeHarness, rein_harness::EventInjector)
         HarnessEvent::TextDelta {
             text: "started a reviewer".into(),
         },
-        HarnessEvent::TurnCompleted {
+    ];
+    if completes {
+        events.push(HarnessEvent::TurnCompleted {
             status: TurnStatus::Completed,
             usage: Usage::default(),
-        },
-    ])
-    .with_kind(HarnessKind::Codex)
-    .with_event_injector()
+        });
+    }
+    FakeHarness::with_events(events)
+        .with_kind(HarnessKind::Codex)
+        .with_event_injector()
 }
 
 /// t3code #36411: a harness's own background agent ends the child's wait with
@@ -1230,6 +1242,119 @@ async fn cancelling_a_child_that_answered_keeps_its_branch() {
         .await
         .expect("its branch is there to go on with");
     daemon.stop().await;
+}
+
+/// The child's run is over while its work goes on: its checkout stays, clean
+/// as it is, and the parent reads where.
+fn assert_kept_for_its_work(done: &rein_protocol::SubagentView, how: &str) {
+    let checkout = std::path::Path::new(&done.workspace_path);
+    assert!(checkout.join(".git").exists(), "{how}: {done:?}");
+    let text = &done.result.as_ref().expect("result").text;
+    assert!(text.contains(&done.workspace_path), "{how}: {text}");
+    assert!(
+        text.contains("work it started may still be using it"),
+        "{how}: {text}"
+    );
+}
+
+/// A Stop or a cancel ends the wait for a child's background work, not the
+/// work: a harness goes on with it. Its clean checkout stays under it.
+#[tokio::test]
+async fn ending_a_wait_never_removes_the_checkout_under_its_work() {
+    for by_the_person in [true, false] {
+        let repo = git_repo();
+        let (child, _injector) = child_with_a_background_agent();
+        let daemon = boot_with_catalog(catalog_with_child(child)).await;
+        let root = create_parent(&daemon, repo.path()).await;
+        let child = daemon
+            .subagents
+            .spawn(worktree_request(&root, "review"))
+            .await
+            .expect("child");
+        until_waiting(&daemon, &child.subagent_id).await;
+        commit_in(std::path::Path::new(&child.workspace_path), "done.rs");
+        if by_the_person {
+            daemon
+                .manager
+                .interrupt(child.child_thread_id.as_ref().expect("child thread"))
+                .await
+                .expect("the person's Stop");
+        } else {
+            daemon
+                .subagents
+                .cancel(&child.subagent_id)
+                .await
+                .expect("cancel");
+        }
+        let done = daemon
+            .subagents
+            .wait(&child.subagent_id, Duration::from_secs(10))
+            .await
+            .expect("record");
+        if by_the_person {
+            assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+            let text = &done.result.as_ref().expect("result").text;
+            assert!(text.contains("interim"), "its work was not done: {text}");
+            assert_kept_for_its_work(&done, "Stop");
+        } else {
+            assert_eq!(done.state, SubagentState::Cancelled, "{done:?}");
+            assert_kept_for_its_work(&done, "cancel");
+        }
+        daemon.stop().await;
+    }
+}
+
+/// A command the agent left running without marking it holds no wait, and is
+/// still a reason to leave the checkout. So is a child cancelled before it
+/// answered, whose checkout is otherwise thrown away.
+#[tokio::test]
+async fn an_unmarked_command_keeps_the_checkout() {
+    for cancelled in [false, true] {
+        let repo = git_repo();
+        let (child, _injector) =
+            child_with_background_work(rein_protocol::WaitTaskKind::Command, !cancelled);
+        let daemon = boot_with_catalog(catalog_with_child(child)).await;
+        let root = create_parent(&daemon, repo.path()).await;
+        let child = daemon
+            .subagents
+            .spawn(worktree_request(&root, "build"))
+            .await
+            .expect("child");
+        let id = &child.subagent_id;
+        let state = if cancelled {
+            until_streamed(&daemon, child.child_thread_id.as_ref().expect("thread")).await;
+            daemon.subagents.cancel(id).await.expect("cancel");
+            SubagentState::Cancelled
+        } else {
+            SubagentState::Completed
+        };
+        let done = daemon
+            .subagents
+            .wait(id, Duration::from_secs(10))
+            .await
+            .expect("record");
+        assert_eq!(done.state, state, "{done:?}");
+        assert_kept_for_its_work(&done, "unmarked");
+        daemon.stop().await;
+    }
+}
+
+/// Waits until the child's harness has said something, so what it reported
+/// before that is known.
+async fn until_streamed(daemon: &TestDaemon, child: &ThreadId) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let thread = daemon.manager.get_thread(child, 0).await.expect("thread");
+        if thread
+            .events
+            .iter()
+            .any(|wire| matches!(wire.event, Event::MessageDelta { .. }))
+        {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "nothing streamed");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// The turn a wake starts can run over the budget. The answer from before it

@@ -6473,6 +6473,13 @@ impl SqliteJournal {
         self.whole_reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Keeps the one writer connection, as a long job does, until the answer
+    /// drops.
+    #[cfg(test)]
+    pub(crate) async fn hold_writer(&self) -> sqlx::pool::PoolConnection<sqlx::Sqlite> {
+        self.pool.acquire().await.expect("the writer")
+    }
+
     /// The identity a test hook matches against.
     #[cfg(test)]
     pub(crate) fn test_instance(&self) -> u64 {
