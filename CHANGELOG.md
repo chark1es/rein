@@ -72,6 +72,12 @@ All notable changes to rein are recorded here. The format follows
   worktree is gone and offers **Restore now**. When the branch was deleted but its last commit is still in
   the repository, it offers **Recreate branch**.
 
+- **Find on page in the Browser tab.** `⌘F` (`Ctrl+F` on Windows) or the magnifier searches the page as
+  you type; Enter and Shift+Enter, or `⌘G` and `⇧⌘G`, go through the matches. On Windows it also counts
+  them (ADR-271).
+- **Adding a computer over SSH suggests your hosts.** The server field offers the hosts of your
+  `~/.ssh/config`, including the files it includes. You can still type any host (ADR-271).
+
 ### Changed
 
 - **Attach any file from the picker,** not only images, PDFs and text.

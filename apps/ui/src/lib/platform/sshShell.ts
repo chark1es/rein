@@ -111,6 +111,11 @@ export type SshShell = {
   pairAgain(id: string, password?: string): Promise<string>;
   computers(): Promise<SshComputer[]>;
   /**
+   * Hosts the person's `~/.ssh/config` names and this app has not added
+   * (ADR-271). Rejects on a desktop app older than this.
+   */
+  suggestions(): Promise<string[]>;
+  /**
    * Dials a waiting forward now. Without `password` the shell signs in with
    * what it has: the person's keys, or a password it still holds.
    */
@@ -206,6 +211,7 @@ export function sshShell(): SshShell | null {
     pairAgain: (id, password) =>
       shell.invoke<string>("ssh_pair_again", { id, ...passwordArg(password) }),
     computers: () => shell.invoke<SshComputer[]>("ssh_computers"),
+    suggestions: () => shell.invoke<string[]>("ssh_suggestions"),
     reconnect: (id, password) =>
       shell.invoke<void>("ssh_reconnect", { id, ...passwordArg(password) }),
     remove: (id) => shell.invoke<void>("ssh_remove", { id }),

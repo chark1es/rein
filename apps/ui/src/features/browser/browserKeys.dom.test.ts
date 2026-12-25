@@ -60,6 +60,17 @@ describe("the chords taken from a page", () => {
     expect(Object.keys(chords).length).toBeLessThanOrEqual(64);
   });
 
+  it("take find on page's keys only while they do something", () => {
+    expect(pageChords("ready")["mod+f"]).toBe(true);
+    expect(pageChords("ready")["mod+g"]).toBeUndefined();
+    // The next match leaves the keyboard in the page.
+    expect(pageChords("open")).toMatchObject({ "mod+g": false, "mod+shift+g": false });
+    expect(actionOf("mod+f")).toBeNull();
+    expect(actionOf("mod+f", "ready")).toEqual({ pane: "find" });
+    expect(actionOf("mod+shift+g", "ready")).toBeNull();
+    expect(actionOf("mod+shift+g", "open")).toEqual({ pane: "findPrevious" });
+  });
+
   it("follow a rebind, but never onto a key a page needs", () => {
     expect(applyRebind("palette.toggle", "mod+shift+k")).toEqual({ ok: true });
     expect(pageChords()["mod+k"]).toBeUndefined();

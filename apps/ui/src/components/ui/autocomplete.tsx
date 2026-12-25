@@ -43,6 +43,8 @@ type SuggestInputProps = {
   className?: string | undefined;
   inputClassName?: string | undefined;
   onKeyDown?: React.KeyboardEventHandler<HTMLInputElement> | undefined;
+  onBlur?: React.FocusEventHandler<HTMLInputElement> | undefined;
+  "aria-describedby"?: string | undefined;
 };
 
 /**
@@ -61,6 +63,7 @@ function SuggestInput({
   className,
   inputClassName,
   onKeyDown,
+  onBlur,
   ...aria
 }: SuggestInputProps) {
   const exact = suggestions.some((suggestion) => suggestionValue(suggestion) === value.trim());
@@ -79,12 +82,14 @@ function SuggestInput({
         <AutocompleteInput
           id={id}
           aria-label={aria["aria-label"]}
+          aria-describedby={aria["aria-describedby"]}
           placeholder={placeholder}
           spellCheck={false}
           autoCapitalize="none"
           autoCorrect="off"
           autoComplete="off"
           onKeyDown={onKeyDown}
+          onBlur={onBlur}
           className={cn(
             fieldClasses,
             "h-7 ps-2.5 pe-7 phone:h-11 phone:ps-3 phone:pe-10",
@@ -94,12 +99,14 @@ function SuggestInput({
         />
         {/* The chevron sits where a Select trigger's does: inside the border,
             then the field's own end padding. */}
-        <AutocompleteTrigger
-          aria-label={showLabel}
-          className="absolute inset-y-0 end-px inline-flex w-7 items-center justify-end rounded-e-md pe-2.5 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring phone:w-10 phone:pe-3"
-        >
-          <ChevronDownIcon className="size-3.5" aria-hidden="true" />
-        </AutocompleteTrigger>
+        {suggestions.length > 0 ? (
+          <AutocompleteTrigger
+            aria-label={showLabel}
+            className="absolute inset-y-0 end-px inline-flex w-7 items-center justify-end rounded-e-md pe-2.5 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring phone:w-10 phone:pe-3"
+          >
+            <ChevronDownIcon className="size-3.5" aria-hidden="true" />
+          </AutocompleteTrigger>
+        ) : null}
       </div>
       <AutocompleteContent
         sideOffset={4}

@@ -8,6 +8,7 @@
   "back": "戻る",
   "forward": "進む",
   "reload": "再読み込み",
+  "find": "ページ内を検索",
   "address": "アドレス",
   "addressPlaceholder": "localhost:5173 または example.com",
   "frame": "{{title}} のページ",

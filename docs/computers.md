@@ -225,6 +225,12 @@ and leave the username blank. For a custom port, enter an address like `192.0.2.
 Select **Test connection** to check the server first or **Add computer** to install and connect.
 This option is available on desktop only.
 
+The server field suggests the hosts of your `~/.ssh/config` as you type, and the arrow in it lists them
+all. rein only reads that file and the files it `Include`s: it runs nothing and connects nowhere until
+you choose. Patterns such as `Host *.lan`, and computers you already added, are left out. A host inside
+an `Include` under a `Match` other than `Match all` is not suggested either, since only `ssh` can tell
+whether it applies. You can type any other host as before.
+
 - **SSH key (recommended).** rein uses your system SSH client, configuration and agent. Keep
   your private key on this computer and put the public key on the server. If you have a key
   pair and the server accepts passwords, you can run `ssh-copy-id user@host` where available.

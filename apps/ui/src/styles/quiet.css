@@ -12763,12 +12763,18 @@ button.q-upd-notes {
   font-weight: 500;
   color: var(--fg-2);
 }
-.q-ssh-field > .q-ac-input.q-ac-boxed {
+.q-ssh-field > .q-ac-input.q-ac-boxed,
+.q-ssh-server > .q-ac-input.q-ac-boxed {
   width: 100%;
   margin-bottom: 0;
   font-weight: 400;
 }
-.q-ssh-field > .q-ac-input:disabled {
+/* Room for the button that shows the hosts of the SSH config. */
+.q-ssh-server > .q-ac-input.q-ac-boxed:not(:last-child) {
+  padding-inline-end: 36px;
+}
+.q-ssh-field > .q-ac-input:disabled,
+.q-ssh-server > .q-ac-input:disabled {
   opacity: 0.6;
 }
 .q-ssh-field-hint {
