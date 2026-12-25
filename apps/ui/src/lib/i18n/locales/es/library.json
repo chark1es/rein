@@ -50,6 +50,25 @@
       "syncedHint": "Solo sale de este ordenador cifrado para tus otros ordenadores aprobados",
       "notHereYet": "Todavía no está en este ordenador"
     },
+    "signIn": {
+      "title": "Sesión",
+      "needed": "{{name}} necesita que inicies sesión",
+      "start": "Iniciar sesión",
+      "starting": "Buscando la página de inicio de sesión…",
+      "at": "Inicia sesión en <b>{{site}}</b>",
+      "open": "Abrir la página de inicio de sesión",
+      "copy": "Copiar enlace",
+      "paste": "Pegar dirección",
+      "back": "Un navegador en {{host}} termina solo. En otro dispositivo, la última página no se carga: copia su dirección y pégala aquí.",
+      "address": "Dirección de la última página",
+      "finish": "Terminar",
+      "finishing": "Terminando…",
+      "again": "Empezar de nuevo",
+      "signedIn": "Sesión iniciada. Se queda en {{host}}; tus otros ordenadores inician la suya.",
+      "signOut": "Cerrar sesión",
+      "confirmSignOut": "Confirmar cierre de sesión",
+      "signOutFailed": "No se pudo cerrar la sesión de {{name}}."
+    },
     "where": {
       "title": "Dónde se ejecuta",
       "turnOn": "Activar {{name}} para {{harness}} en {{host}}",

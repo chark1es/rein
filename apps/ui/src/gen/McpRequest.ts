@@ -256,4 +256,20 @@ expected: McpServerExpected,
 /**
  * The fields it changed.
  */
-patch: McpServerPatch, };
+patch: McpServerPatch, } | { "type": "sign_in", 
+/**
+ * Server name.
+ */
+name: string, } | { "type": "finish_sign_in", 
+/**
+ * Server name.
+ */
+name: string, 
+/**
+ * The whole address of the page the browser ended on.
+ */
+address: string, } | { "type": "sign_out", 
+/**
+ * Server name.
+ */
+name: string, };

@@ -214,9 +214,9 @@ pub use mcp::{
     McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle, McpImportCandidate,
     McpImportConflict, McpImportNotes, McpImportPreview, McpImportSkipped, McpMachineToggle,
     McpRequest, McpSecretInput, McpServerExpected, McpServerInput, McpServerPatch,
-    McpServerStatusKind, McpServerView, McpShareApproval, McpSharePolicy, McpShareView,
-    McpTestCallResult, McpToolInfo, McpTransportInput, McpTransportView, OutsideAgentLevel,
-    OutsideAgentSettings, OutsideAgentSignIn, OutsideAgentView,
+    McpServerStatusKind, McpServerView, McpShareApproval, McpSharePolicy, McpShareView, McpSignIn,
+    McpSignInState, McpTestCallResult, McpToolInfo, McpTransportInput, McpTransportView,
+    OutsideAgentLevel, OutsideAgentSettings, OutsideAgentSignIn, OutsideAgentView,
 };
 pub use mcp_sync::{
     McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,

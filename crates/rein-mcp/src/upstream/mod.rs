@@ -34,12 +34,13 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use rein_protocol::{HostId, McpServerStatusKind};
+use rein_protocol::{HostId, McpServerStatusKind, McpSignInState};
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::jsonrpc::{self, RpcErrorObject};
+use crate::oauth::ServerAuth;
 use crate::provider::{ProgressUpdate, ToolCallContext, ToolError};
 use crate::types::{
     CallToolResult, PromptDefinition, PromptMessage, ResourceContents, ResourceDefinition,
@@ -188,6 +189,8 @@ pub enum UpstreamConfig {
         url: String,
         /// Resolved headers.
         headers: BTreeMap<String, String>,
+        /// The server's sign-in (ADR-265); `None` when a header replaces it.
+        auth: Option<Arc<ServerAuth>>,
     },
     /// A legacy HTTP+SSE endpoint.
     Sse {
@@ -195,6 +198,8 @@ pub enum UpstreamConfig {
         url: String,
         /// Resolved headers.
         headers: BTreeMap<String, String>,
+        /// The server's sign-in (ADR-265); `None` when a header replaces it.
+        auth: Option<Arc<ServerAuth>>,
     },
     /// A server on another machine, reached through the encrypted transport.
     Remote {
@@ -221,6 +226,19 @@ impl UpstreamConfig {
         matches!(self, Self::Remote { .. })
     }
 
+    /// The server's sign-in, when it can have one (ADR-265).
+    pub fn auth(&self) -> Option<&Arc<ServerAuth>> {
+        match self {
+            Self::Http { auth, .. } | Self::Sse { auth, .. } => auth.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Where that sign-in stands.
+    fn sign_in(&self) -> Option<McpSignInState> {
+        self.auth().and_then(|auth| auth.state())
+    }
+
     /// The machine the server runs on, `None` for this daemon.
     pub fn machine(&self) -> Option<&HostId> {
         match self {
@@ -245,12 +263,12 @@ impl fmt::Debug for UpstreamConfig {
                 .field("cwd", cwd)
                 .field("env", &env.keys().collect::<Vec<_>>())
                 .finish(),
-            Self::Http { url, headers } => formatter
+            Self::Http { url, headers, .. } => formatter
                 .debug_struct("Http")
                 .field("url", url)
                 .field("headers", &headers.keys().collect::<Vec<_>>())
                 .finish(),
-            Self::Sse { url, headers } => formatter
+            Self::Sse { url, headers, .. } => formatter
                 .debug_struct("Sse")
                 .field("url", url)
                 .field("headers", &headers.keys().collect::<Vec<_>>())
@@ -276,6 +294,9 @@ pub enum UpstreamError {
     Cancelled,
     /// The server is not ready and is waiting to retry.
     Unavailable(String),
+    /// The server wants a sign-in only the person can give (ADR-265).
+    /// Trying again changes nothing until they did.
+    SignIn(String),
     /// The server answered with a JSON-RPC error.
     Rpc(RpcErrorObject),
 }
@@ -287,7 +308,7 @@ impl fmt::Display for UpstreamError {
             Self::Protocol(message) => write!(formatter, "protocol error: {message}"),
             Self::Timeout => write!(formatter, "the upstream did not answer in time"),
             Self::Cancelled => write!(formatter, "the call was cancelled"),
-            Self::Unavailable(message) => write!(formatter, "{message}"),
+            Self::Unavailable(message) | Self::SignIn(message) => write!(formatter, "{message}"),
             Self::Rpc(error) => write!(formatter, "{error}"),
         }
     }
@@ -457,14 +478,18 @@ impl UpstreamFactory for DefaultUpstreamFactory {
                     stdio::connect(name, command, args, cwd.as_deref(), &env, limits, events).await;
                 (connected, guard)
             }
-            UpstreamConfig::Http { url, headers } => {
+            UpstreamConfig::Http { url, headers, auth } => {
                 let (headers, guard) = resolve(headers).await?;
-                let connected = http::connect_streamable(name, url, &headers, limits, events).await;
+                let connected =
+                    http::connect_streamable(name, url, &headers, auth.clone(), limits, events)
+                        .await;
                 (connected, guard)
             }
-            UpstreamConfig::Sse { url, headers } => {
+            UpstreamConfig::Sse { url, headers, auth } => {
                 let (headers, guard) = resolve(headers).await?;
-                let connected = http::connect_legacy_sse(name, url, &headers, limits, events).await;
+                let connected =
+                    http::connect_legacy_sse(name, url, &headers, auth.clone(), limits, events)
+                        .await;
                 (connected, guard)
             }
             UpstreamConfig::Remote { machine, tunnel } => {
@@ -629,6 +654,8 @@ pub enum UpstreamEvent {
         tool_count: u32,
         /// Redacted message.
         message: Option<String>,
+        /// Where its sign-in stands (ADR-265).
+        sign_in: Option<McpSignInState>,
         /// When it happened.
         at: chrono::DateTime<Utc>,
     },
@@ -702,6 +729,8 @@ struct ManagedState {
     prompts_loaded: bool,
     capabilities: ServerCapabilities,
     summary: Option<String>,
+    /// Where the sign-in stood in the last status event.
+    told_sign_in: Option<McpSignInState>,
 }
 
 struct Managed {
@@ -1119,6 +1148,7 @@ impl UpstreamManager {
                     };
                 if healthy {
                     entry.mark_proven(&upstream).await;
+                    entry.tell_sign_in(self).await;
                 } else {
                     entry
                         .mark_failure_of(self, &upstream, "the health check failed")
@@ -1127,6 +1157,33 @@ impl UpstreamManager {
                 continue;
             }
             let _ = entry.ensure(self).await;
+        }
+    }
+
+    /// Starts the servers that use `auth` again, after someone signed in or
+    /// out (ADR-265).
+    pub async fn restart_signed(&self, auth: &Arc<ServerAuth>) {
+        let entries: Vec<Arc<Managed>> = self
+            .entries
+            .read()
+            .await
+            .values()
+            .filter(|entry| {
+                entry
+                    .config
+                    .auth()
+                    .is_some_and(|own| Arc::ptr_eq(own, auth))
+            })
+            .cloned()
+            .collect();
+        for entry in entries {
+            entry.reset().await;
+            if entry.ensure(self).await.is_ok() {
+                // Sessions that listed tools while it had none ask again.
+                let _ = self.events.send(UpstreamEvent::ToolsChanged {
+                    server: entry.name.clone(),
+                });
+            }
         }
     }
 
@@ -1196,6 +1253,7 @@ impl Managed {
                 prompts_loaded: false,
                 capabilities: ServerCapabilities::default(),
                 summary: None,
+                told_sign_in: None,
             }),
         }
     }
@@ -1238,8 +1296,44 @@ impl Managed {
             status,
             tool_count,
             message,
+            sign_in: self.config.sign_in(),
             at: Utc::now(),
         });
+    }
+
+    /// Tells clients when the sign-in's state changed while the server ran:
+    /// it can refuse a call long after the connect (ADR-265). The connection
+    /// stays, since a new one would be refused the same way.
+    async fn tell_sign_in(&self, manager: &UpstreamManager) {
+        let now = self.config.sign_in();
+        let mut state = self.state.lock().await;
+        if state.told_sign_in == now {
+            return;
+        }
+        state.told_sign_in = now;
+        let (status, tool_count) = (state.status, state.tools.len() as u32);
+        let message = state.last_error.clone();
+        drop(state);
+        self.emit(manager, status, tool_count, message);
+    }
+
+    /// Puts the server back to before its first start, without a backoff.
+    /// Waits for a start in progress, which ran with the old sign-in.
+    async fn reset(&self) {
+        let _gate = self.connect_gate.lock().await;
+        let mut state = self.state.lock().await;
+        if let Some(upstream) = state.upstream.take() {
+            tokio::spawn(async move { upstream.shutdown().await });
+        }
+        state.status = McpServerStatusKind::Stopped;
+        state.last_error = None;
+        state.attempts = 0;
+        state.connected_at = None;
+        state.proven = false;
+        state.next_retry = None;
+        state.tools_loaded = false;
+        state.resources_loaded = false;
+        state.prompts_loaded = false;
     }
 
     async fn ensure(&self, manager: &UpstreamManager) -> Result<Arc<dyn Upstream>, UpstreamError> {
@@ -1347,11 +1441,33 @@ impl Managed {
                 state.proven = false;
                 state.next_retry = None;
                 state.summary = connected.summary;
+                state.told_sign_in = self.config.sign_in();
                 let tool_count = state.tools.len() as u32;
                 let status = state.status;
                 drop(state);
                 self.emit(manager, status, tool_count, None);
                 Ok(Arc::clone(&connected.upstream))
+            }
+            Err(UpstreamError::SignIn(message)) => {
+                // Only the person can help, so there is no countdown: the
+                // background tick leaves it alone, and an agent that uses it
+                // asks the server again and hears the same.
+                state.attempts = attempts.saturating_add(1).max(MAX_BACKGROUND_STARTS);
+                state.next_retry = None;
+                state.status = McpServerStatusKind::Error;
+                state.last_error = Some(message.clone());
+                state.told_sign_in = self.config.sign_in();
+                drop(state);
+                self.emit(
+                    manager,
+                    McpServerStatusKind::Error,
+                    0,
+                    Some(message.clone()),
+                );
+                Err(UpstreamError::SignIn(format!(
+                    "\"{}\": {message}",
+                    self.name
+                )))
             }
             Err(error) => {
                 let error = match &state.note {
@@ -1518,6 +1634,9 @@ impl Managed {
                         result
                     }
                     Ok(Err(error)) => {
+                        if matches!(error, UpstreamError::SignIn(_)) {
+                            self.tell_sign_in(manager).await;
+                        }
                         if upstream.is_closed() {
                             // The connection is gone (a dead child, a broken
                             // stream): the next use starts a new one. A

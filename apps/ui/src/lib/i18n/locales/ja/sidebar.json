@@ -471,6 +471,7 @@
     "unreachable": "到達できません",
     "sharedFrom": "{{host}} から共有",
     "needsCredential": "認証情報が必要",
+    "signIn": "サインインが必要",
     "ready": "正常",
     "starting": "起動中",
     "error": "エラー",

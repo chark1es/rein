@@ -19919,6 +19919,65 @@ the thread's row); recreating a deleted branch without asking; `git worktree add
 missing registration but also takes a branch another checkout uses; restoring on opening the thread, which
 would check out trees for people who only read.
 
+## ADR-265: rein signs in to MCP servers itself, once per computer, and trusts no address they name
+
+**Status:** Accepted (2026-12-25). Extends ADR-016 (secret store), ADR-037 (MCP secrets) and ADR-231
+(headers stay on the server's origin). Ports t3code #47943, #39921 and #53654, and part of #54955.
+
+**Problem.** An HTTP MCP server could only be given fixed headers. A hosted server that offers nothing but
+OAuth answered 401, and the row said so with no way forward. Claude threads run with
+`--strict-mcp-config`, so a sign-in made inside Claude Code did not help either.
+
+### Decision
+
+- **The hub is the OAuth client**, following the MCP authorization specification of 2026-07-28. One
+  sign-in serves every harness, and no harness, client, event or log sees a token.
+- **One object per server owns its sign-in** (`ServerAuth`), kept by server id across restarts, renames and
+  edits, and bound to the exact URL. Another URL is another server, so the sign-in is deleted. A
+  configured `Authorization` header wins, and such a server has none.
+- **The browser returns to a loopback listener that lives as long as the sign-in**, on a free port of the
+  daemon's computer. From a phone or another computer the person pastes the address the browser ended on.
+  That needs no relay, no account and no public address, works against every authorization server that
+  takes native clients, and gives nobody in between the code. PKCE makes the code useless to whatever
+  answers on that port elsewhere. The page shows nothing from the request.
+- **Each sign-in registers rein again** (dynamic client registration), because the redirect address holds
+  the port and many servers compare it exactly. The registration is stored with the tokens it belongs to.
+- **Addresses may be only as near as the server.** Every URL from a header or a document must be `https`,
+  without a user name, and no nearer than the address the server itself answered from (internet, private
+  network, this computer). The resolver applies the same rule to the addresses it hands to the connection,
+  so a second DNS answer gains nothing. Link-local is always refused, and no redirect is followed. A
+  self-hosted server and its authorization server in the same network still work.
+- **Issuers are compared as strings.** The metadata's issuer must be the one it was looked up by, and the
+  answer's `iss` must be that one, before the code is sent or an error is believed. A missing `iss` is
+  refused when the server says it sends one. Metadata without `S256` stops the sign-in.
+- **A refresh is a task of its own, one at a time per server.** Cancelling the call that waits for it
+  changes nothing. New tokens are saved before use; if the store refuses, they stay in memory and the next
+  call saves them first, so a rotated refresh token is never spent twice or lost. A counter makes a
+  sign-out, a new sign-in or a removed server win over a refresh still running.
+- **A server that needs the person is not retried in the background.** Its status stays `error` with the
+  reason, which older clients show, and the optional `sign_in` field carries the state for newer ones. No
+  new status value and no `hello` flag are needed.
+- **Sign-ins do not sync.** Refresh tokens rotate, so two computers with one sign-in would sign each other
+  out.
+- **No migration.** Everything is in the secret store, cut into entries of 1000 characters, since Windows
+  holds 2560 bytes in one.
+
+### Consequences
+
+- Behind an HTTP proxy the proxy resolves names, so only addresses written as numbers are checked, and the
+  server counts as being on the internet.
+- A person who signs in often leaves several registrations of rein at a service.
+- A crash between a server's answer to a refresh and the save loses that sign-in, and rein asks again.
+
+**Rejected.** A redirect through rein-connect (needs an account and the relay, and puts the code there); a
+`rein://` redirect (refused by many servers, and it would open the app on the wrong computer); holding
+tokens in the process-wide list of live 1Password values (each hourly renewal would mark every older
+transcript as possibly unmasked).
+
+**Left out.** Client ID Metadata Documents, which the specification now prefers, need a public document
+that rein-connect would host; registration works until the specification drops it, at the earliest a year
+after 2026-07-28. Client ids registered by hand, and telling the server to revoke a token on sign-out.
+
 ## ADR-266: A person merges, reviews and starts on a pull request from rein, for the commit they saw
 
 **Status:** Accepted (2026-12-25). Extends ADR-001 and ADR-002 (one forge model), ADR-022 (thread worktrees),

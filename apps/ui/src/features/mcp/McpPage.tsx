@@ -54,6 +54,7 @@ import {
   McpShareDialog,
   McpTools,
 } from "./McpDialogs";
+import { McpSignedIn, McpSignInCard } from "./McpSignIn";
 import {
   McpConfirmMachines,
   McpSyncConflicts,
@@ -456,6 +457,8 @@ function ServerDetails(props: ServerActionProps) {
   const host = owner ? (hosts[owner]?.name ?? owner) : t("mcp.credential.thisHost");
   const env = server.transport.type === "stdio";
   const count = secretNames(server.transport).length;
+  // A shared server signs in on the computer that runs it.
+  const signIn = server.runs_on ? undefined : server.sign_in;
   return (
     <div className="mcp-details">
       {/* Upsert preserves the id. Local configuration writes change updated_at,
@@ -466,7 +469,9 @@ function ServerDetails(props: ServerActionProps) {
           {...props}
         />
       ) : null}
-      {server.last_error && !conflictText(server) ? (
+      {signIn === "needed" ? <McpSignInCard server={server} host={host} /> : null}
+      {/* The card says it better, unless a configured header may be what is wrong. */}
+      {server.last_error && !conflictText(server) && (signIn !== "needed" || count > 0) ? (
         <div className="q-banner err">
           <TriangleAlertIcon className="q-icon s14" aria-hidden />
           {server.last_error}
@@ -499,6 +504,7 @@ function ServerDetails(props: ServerActionProps) {
             )}
           </dd>
         </div>
+        {signIn === "signed_in" ? <McpSignedIn server={server} host={host} /> : null}
         {typeof server.apps_enabled === "boolean" ? (
           <div className="mcp-field">
             <dt>{t("mcp.apps.title")}</dt>
