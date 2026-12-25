@@ -57,7 +57,7 @@ All notable changes to rein are recorded here. The format follows
   commit, on a new branch in its own worktree, and links the two. Your local branches stay as they are,
   and code from a fork runs nothing by itself, also when its worktree is restored, forked or moved to
   another computer, until you choose Run setup in the thread's menu. Until then git runs none of its hooks
-  and filters, and Claude Code, Codex and OpenCode start without the project's own settings, hooks, plugins
+  and filters, your own credential helpers and ssh command run from your home folder, and Claude Code, Codex and OpenCode start without the project's own settings, hooks, plugins
   and MCP servers. Formatters and language servers that would run the fork's own packages are off, too.
   Antigravity and ACP agents cannot leave those out, so they do not start there. A draft you already have
   for the project goes to its stash first (ADR-266).
@@ -195,6 +195,11 @@ All notable changes to rein are recorded here. The format follows
   to run it.
 - **A prompt leaves the box only once its stash is stored.** With the browser's storage full, a stash was
   kept for the window alone and lost with it. Now the prompt stays in the box, with a notice (ADR-270).
+- **A prompt whose start was refused never changes the one you are writing.** With a full stash it was added
+  below your newer text. Now it always waits in the stash, whole: text, files, chips, permission mode and
+  pull request. A notice says when storage is too full to keep it past closing rein (ADR-270).
+- **Files you drop as paths into a new-thread draft are sent with it.** The box showed them, but the start
+  left them out.
 - **Removing an MCP secret that could not be saved says so, and trying again works.** On computers without a
   keychain, a failed write looked done until the next restart brought the value back.
 - **Android's Back closes what is open first.** A sheet, dialog, menu, the terminal or a new-thread draft

@@ -10,11 +10,16 @@
 //!
 //! The mark goes with the registration, like the owner token beside it, so it
 //! outlives the thread, a restart and a lost record.
+//!
+//! Nothing here reads a shell command to find out what it does. One that needs
+//! nothing of the checkout (a credential helper, ssh) runs from the person's
+//! home instead, where a relative path, a script argument or an entry of
+//! `PATH` finds nothing of the fork's. One that works on the checkout's files
+//! is off. A setting that is the name of a program is that name, or it is out.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-use super::held_commands::Place;
 
 /// The file in a registration's admin dir that says its checkout is held.
 const MARK: &str = "rein-held";
@@ -59,10 +64,14 @@ pub(crate) fn registration_of(path: &Path) -> Option<PathBuf> {
 /// Whether `dir` is in a held checkout, also in a repository somebody made or
 /// checked out inside one. A few small reads and no git.
 pub(crate) fn is_held(dir: &Path) -> bool {
-    super::norm(dir)
-        .ancestors()
-        .filter_map(registration_of)
-        .any(|admin| is_marked(&admin))
+    held_root(&super::norm(dir)).is_some()
+}
+
+/// The top folder of the held checkout that `dir` is in.
+fn held_root(dir: &Path) -> Option<&Path> {
+    dir.ancestors()
+        .filter(|folder| registration_of(folder).is_some_and(|admin| is_marked(&admin)))
+        .last()
 }
 
 /// Runs `setup` with the git built on this thread as in any other checkout:
@@ -89,8 +98,8 @@ pub(super) fn guard(command: &mut Command, dir: &Path) {
 /// the way to its registration `admin`.
 pub(super) fn guard_always(command: &mut Command, dir: &Path, admin: Option<&Path>) {
     match environment_through(dir, admin) {
-        Ok(variables) => {
-            command.envs(variables);
+        Ok(held) => {
+            command.envs(held.variables);
         }
         Err(error) => {
             tracing::warn!(%error, dir = %dir.display(), "git is not run in a fork's checkout");
@@ -100,54 +109,75 @@ pub(super) fn guard_always(command: &mut Command, dir: &Path, admin: Option<&Pat
     }
 }
 
+/// What a git in a held checkout is started with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeldEnvironment {
+    pub(crate) variables: Vec<(String, String)>,
+    /// The settings of the person's own that are left out, though they would
+    /// have worked with a full path: for a notice.
+    pub(crate) left_out: Vec<String>,
+}
+
 /// What keeps every git started with it in `dir`, and every git those start,
 /// from running a file of the checkout: no hooks, no filter but Git LFS, and
-/// none of the person's own commands that lead into the checkout.
+/// none of the person's own commands where it could lead into the checkout.
 ///
 /// Git LFS keeps cleaning, so its files do not read as changed, but fetches
 /// nothing: a fork's `.lfsconfig` may name any address. Blocking.
-pub(crate) fn environment(dir: &Path) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn environment(dir: &Path) -> Result<HeldEnvironment, String> {
     environment_through(dir, None)
 }
 
-fn environment_through(dir: &Path, admin: Option<&Path>) -> Result<Vec<(String, String)>, String> {
+fn environment_through(dir: &Path, admin: Option<&Path>) -> Result<HeldEnvironment, String> {
     let mut list = super::plain_command(dir);
     if let Some(admin) = admin {
         list.arg("--git-dir").arg(admin);
     }
     list.args(["-c", BARE, "config", "--null", "--list"]);
     let listed = super::run_command(&mut list, super::observation_timeout())?;
-    let mut config: Vec<(String, String)> = vec![
+    let dir = super::norm(dir);
+    let var = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let place = Place {
+        root: held_root(&dir).unwrap_or(&dir),
+        home: var("HOME").or_else(|| var("USERPROFILE").filter(|_| cfg!(windows))),
+        windows: cfg!(windows),
+    };
+    let own = overrides(&entries(&listed), &place);
+    let forced = [
         pair(super::NO_HOOKS),
         pair("core.fsmonitor=false"),
         pair("core.untrackedCache=false"),
         pair(BARE),
     ];
-    let root = super::norm(dir);
-    let home = |name| std::env::var(name).ok().filter(|home| !home.is_empty());
-    let place = Place {
-        root: &root,
-        home: home("HOME").or_else(|| home("USERPROFILE").filter(|_| cfg!(windows))),
-        var: &|name| std::env::var(name).ok(),
-        windows: cfg!(windows),
-    };
-    config.extend(overrides(&entries(&listed), &place));
-
-    let parameters: Vec<String> = config
-        .iter()
-        .map(|(key, value)| format!("{}={}", quoted(key), quoted(value)))
-        .collect();
+    let config = forced.iter().chain(&own.config);
+    let parameters: Vec<String> = config.map(|(key, value)| parameter(key, value)).collect();
     let mut variables = vec![
         ("GIT_LFS_SKIP_SMUDGE".to_owned(), "1".to_owned()),
         (PARAMETERS.to_owned(), parameters.join(" ")),
     ];
+    // Git takes the first proxy that is set, so no later one can take its place.
+    if own.no_proxy && var("GIT_PROXY_COMMAND").is_none() {
+        variables.push(("GIT_PROXY_COMMAND".to_owned(), String::new()));
+    }
+    // It wins over the setting.
+    if let Some(ssh) = var("GIT_SSH_COMMAND") {
+        variables.push(("GIT_SSH_COMMAND".to_owned(), place.from_home(&ssh)));
+        if let Some(variant) = ssh_variant(&ssh)
+            && var("GIT_SSH_VARIANT").is_none()
+        {
+            variables.push(("GIT_SSH_VARIANT".to_owned(), variant.to_owned()));
+        }
+    }
     // `./node_modules/.bin` in `PATH` would find the fork's own `git-lfs`.
     if let Some(path) = std::env::var_os("PATH")
-        && let Some(path) = absolute_only(&path)
+        && let Some(path) = place.path_elsewhere(&path)
     {
         variables.push(("PATH".to_owned(), path));
     }
-    Ok(variables)
+    Ok(HeldEnvironment {
+        variables,
+        left_out: own.left_out,
+    })
 }
 
 /// The variable in which git hands its `-c` settings to the git it starts. One
@@ -156,9 +186,18 @@ fn environment_through(dir: &Path, admin: Option<&Path>) -> Result<Vec<(String, 
 /// told to drop every name with `KEY` in it.
 const PARAMETERS: &str = "GIT_CONFIG_PARAMETERS";
 
-/// `text` as git quotes it there.
+/// `text` in quotes, for a shell and for [`PARAMETERS`].
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// One setting in [`PARAMETERS`]. Every git reads the first form. A key with a
+/// `=` (an address in it) needs the second, which git has read since 2.31.
+fn parameter(key: &str, value: &str) -> String {
+    if key.contains('=') {
+        return format!("{}={}", quoted(key), quoted(value));
+    }
+    quoted(&format!("{key}={value}"))
 }
 
 /// A bare repository committed as plain files is not taken for the repository
@@ -168,15 +207,6 @@ const BARE: &str = "safe.bareRepository=explicit";
 fn pair(setting: &str) -> (String, String) {
     let (key, value) = setting.split_once('=').unwrap_or((setting, ""));
     (key.to_owned(), value.to_owned())
-}
-
-/// `path` without its relative entries, or `None` when it has none.
-fn absolute_only(path: &std::ffi::OsStr) -> Option<String> {
-    let all: Vec<PathBuf> = std::env::split_paths(path).collect();
-    let kept: Vec<&PathBuf> = all.iter().filter(|entry| entry.is_absolute()).collect();
-    (kept.len() < all.len())
-        .then(|| std::env::join_paths(kept).ok()?.into_string().ok())
-        .flatten()
 }
 
 /// One setting of `git config --null --list`: section and variable in lower
@@ -218,15 +248,43 @@ fn entries(listed: &[u8]) -> Vec<Entry> {
         .collect()
 }
 
-/// The settings that take back what `entries` would run from the checkout.
-fn overrides(entries: &[Entry], place: &Place) -> Vec<(String, String)> {
-    let mut taken = Vec::new();
-    let mut set = |key: String, value: &str| taken.push((key, value.to_owned()));
-    for entry in entries {
+/// What takes the place of the person's own settings.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Overrides {
+    config: Vec<(String, String)>,
+    /// `core.gitProxy` names something that must not run.
+    no_proxy: bool,
+    left_out: Vec<String>,
+}
+
+/// The settings that take back what `entries` would run from the checkout. Of
+/// a setting that is there more than once git takes the last, so that one is
+/// looked at; the credential helpers, the proxies and the pagers are not so.
+fn overrides(entries: &[Entry], place: &Place) -> Overrides {
+    let mut taken = Overrides::default();
+    let is = |entry: &Entry, section: &str, variable: &str| {
+        entry.section == section && entry.variable == variable
+    };
+    let mut seen = HashSet::new();
+    let mut effective: Vec<&Entry> = entries
+        .iter()
+        .rev()
+        .filter(|entry| seen.insert(entry.key(&entry.variable)))
+        .collect();
+    effective.reverse();
+    for entry in effective {
+        let key = || entry.key(&entry.variable);
+        let mut set = |key: String, value: &str| {
+            if !taken.config.iter().any(|(there, _)| *there == key) {
+                taken.config.push((key, value.to_owned()));
+            }
+        };
+        let value = entry.value.as_str();
         match (entry.section.as_str(), entry.variable.as_str()) {
-            // Which files a filter gets is the fork's choice (`.gitattributes`),
-            // so only one that is known runs.
-            ("filter", "clean" | "smudge" | "process") if !is_lfs(&entry.value, place) => {
+            // Commands on the checkout's files, and the pagers. Which files a
+            // filter gets is the fork's choice (`.gitattributes`), so only one
+            // that is known runs.
+            ("filter", "clean" | "smudge" | "process") if !is_lfs(value, place) => {
                 for command in ["clean", "smudge", "process"] {
                     set(entry.key(command), "");
                 }
@@ -234,45 +292,96 @@ fn overrides(entries: &[Entry], place: &Place) -> Vec<(String, String)> {
             }
             // Hooks from the config (git 2.54), which `core.hooksPath` leaves on.
             ("hook", "command") => set(entry.key("enabled"), "false"),
-            ("credential", _) => {}
-            (section, variable) => {
-                let Some(neutral) = neutral(section, variable) else {
-                    continue;
-                };
-                let leads_in = match (section, variable) {
-                    // Git runs these itself, as one program.
-                    ("gpg", "program") | ("core", "askpass") => {
-                        place.program_leads_in(&entry.value)
-                    }
-                    ("core", "gitproxy") => {
-                        let (program, _) = entry
-                            .value
-                            .split_once(" for ")
-                            .unwrap_or((&entry.value, ""));
-                        place.program_leads_in(program)
-                    }
-                    _ => place.shell_leads_in(&entry.value),
-                };
-                if leads_in {
-                    set(entry.key(variable), neutral);
+            ("diff", "command" | "external") => set(key(), PLAIN_DIFF),
+            ("diff", "textconv") if value != "cat" => {
+                set(key(), PLAIN_TEXT);
+                // What it makes is not kept in the place of the real one's.
+                set(entry.key("cachetextconv"), "false");
+            }
+            // `true` is how a person keeps their side of a file.
+            ("merge", "driver") if value != "true" => set(key(), PLAIN_MERGE),
+            ("core", "pager") | ("interactive", "difffilter") => set(key(), "cat"),
+            // Commands that git gives to a shell, and that need nothing here.
+            ("core", "sshcommand") if !value.is_empty() => {
+                set(key(), &place.from_home(value));
+                // Git tells by the first word how to talk to it.
+                if let Some(variant) = ssh_variant(value)
+                    && !entries.iter().any(|entry| is(entry, "ssh", "variant"))
+                {
+                    set("ssh.variant".to_owned(), variant);
                 }
             }
+            ("core", "editor" | "alternaterefscommand")
+            | ("sequence", "editor")
+            | ("trailer", "cmd" | "command")
+                if !value.is_empty() =>
+            {
+                set(key(), &place.from_home(value));
+            }
+            // Git splits this one into words itself.
+            ("gpg", "defaultkeycommand") if !value.is_empty() => {
+                let start = r#"cd "$1" || exit; shift; exec "$@""#;
+                let home = quoted(&place.neutral());
+                set(key(), &format!("sh -c {} sh {home} {value}", quoted(start)));
+            }
+            // The names of programs.
+            ("core", "askpass") if !place.is_program(value) => {
+                set(key(), "");
+                taken.left_out.push("core.askPass".to_owned());
+            }
+            ("gpg", "program") if !place.is_program(value) => {
+                // Not signed is not what the person asked for: it fails.
+                set(key(), "false");
+                taken.left_out.push(key());
+            }
+            // Run by the other side of a connection, or here for a folder.
+            ("remote", "uploadpack" | "receivepack") if !place.is_plain_program(value) => {
+                let own = if entry.variable == "uploadpack" {
+                    "git-upload-pack"
+                } else {
+                    "git-receive-pack"
+                };
+                set(key(), own);
+                taken.left_out.push(key());
+            }
+            _ => {}
         }
     }
-    // Helpers add up, and an empty one forgets those before it.
+    // A pager's `false` leaves the command that an earlier one named.
+    for pager in entries.iter().filter(|entry| entry.section == "pager") {
+        let key = pager.key(&pager.variable);
+        if !is_bool(&pager.value) && !taken.config.iter().any(|(there, _)| *there == key) {
+            taken.config.push((key, "cat".to_owned()));
+        }
+    }
+    // Git takes the first proxy whose domain fits.
+    let proxies = entries.iter().filter(|entry| is(entry, "core", "gitproxy"));
+    taken.no_proxy = proxies
+        .map(|entry| {
+            entry
+                .value
+                .split_once(" for ")
+                .map_or(&*entry.value, |it| it.0)
+        })
+        .any(|proxy| !place.is_program(proxy));
+    if taken.no_proxy {
+        taken.left_out.push("core.gitProxy".to_owned());
+    }
+    // Helpers add up, and an empty one forgets those before it. So the whole
+    // list is said again, in its order.
     let helpers = || {
         entries
             .iter()
-            .filter(|entry| entry.section == "credential" && entry.variable == "helper")
+            .filter(|entry| is(entry, "credential", "helper"))
     };
-    let leads_in = |helper: &Entry| {
-        let command = helper.value.strip_prefix('!').unwrap_or(&helper.value);
-        place.shell_leads_in(command)
-    };
-    if helpers().any(leads_in) {
-        set("credential.helper".to_owned(), "");
-        for helper in helpers().filter(|helper| !leads_in(helper)) {
-            set(helper.key("helper"), &helper.value);
+    if helpers().any(|helper| !helper.value.is_empty()) {
+        taken
+            .config
+            .push(("credential.helper".to_owned(), String::new()));
+        for helper in helpers() {
+            taken
+                .config
+                .push((helper.key("helper"), place.helper(&helper.value)));
         }
     }
     taken
@@ -283,59 +392,208 @@ fn overrides(entries: &[Entry], place: &Place) -> Vec<(String, String)> {
 /// path alone for one with a conflict). An empty value is not "none": git tries to run it.
 const PLAIN_DIFF: &str = r#"f() { [ $# -lt 7 ] || git --no-pager diff --no-index --no-ext-diff -- "$2" "$5" || [ $? = 1 ]; }; f"#;
 
-/// What to put in the place of a setting that names a command git runs, and
-/// that leads into the checkout: git's own default, or a command that fails.
-fn neutral(section: &str, variable: &str) -> Option<&'static str> {
-    Some(match (section, variable) {
-        ("core", "sshcommand") => "ssh",
-        ("core", "pager") | ("diff", "textconv") => "cat",
-        ("core", "askpass" | "gitproxy") => "",
-        ("diff", "command" | "external") => PLAIN_DIFF,
-        ("core", "editor" | "alternaterefscommand")
-        | ("sequence", "editor")
-        | ("gpg", "program" | "defaultkeycommand")
-        | ("merge", "driver")
-        | ("trailer", "cmd" | "command") => "false",
-        ("remote", "uploadpack") => "git-upload-pack",
-        ("remote", "receivepack") => "git-receive-pack",
-        _ => return None,
-    })
+/// The text of a file as it is, and one line for a file that is not text: git
+/// takes whatever comes from such a command for text.
+const PLAIN_TEXT: &str = r#"f() { if [ ! -s "$1" ] || LC_ALL=C grep -qI "" "$1"; then cat "$1"; else echo "binary, $(cksum < "$1")"; fi; }; f"#;
+
+/// Merges a file as git does without a driver.
+const PLAIN_MERGE: &str = "git merge-file --marker-size=%L %A %O %B";
+
+/// Whether git reads the value of a `pager.<command>` as yes or no.
+fn is_bool(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    matches!(
+        value.as_str(),
+        "" | "true" | "false" | "yes" | "no" | "on" | "off"
+    ) || value.parse::<i64>().is_ok()
+}
+
+/// How git talks to the ssh that `command` starts, when it tells from its
+/// first word: git would find another one there. It asks an unknown one.
+fn ssh_variant(command: &str) -> Option<&'static str> {
+    // As git's `split_cmdline` reads it.
+    let mut word = String::new();
+    let mut quote = None;
+    let mut letters = command.trim_start().chars();
+    while let Some(letter) = letters.next() {
+        match (quote, letter) {
+            (Some(open), _) if open == letter => quote = None,
+            (None, '\'' | '"') => quote = Some(letter),
+            (None, _) if letter.is_whitespace() => break,
+            (None | Some('"'), '\\') => word.extend(letters.next()),
+            _ => word.push(letter),
+        }
+    }
+    let name = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    match name.strip_suffix(".exe").unwrap_or(&name) {
+        "ssh" => Some("ssh"),
+        "plink" => Some("plink"),
+        "tortoiseplink" => Some("tortoiseplink"),
+        _ => None,
+    }
 }
 
 /// Whether a filter command is one `git lfs install` writes, wherever the
-/// person's Git LFS is.
+/// person's Git LFS is. Word for word: whatever else it says is not known.
 fn is_lfs(command: &str, place: &Place) -> bool {
-    let Some(words) = place.plain_words(command) else {
-        return false;
-    };
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let arguments = match words.as_slice() {
-        ["git-lfs" | "git-lfs.exe", rest @ ..] | ["git", "lfs", rest @ ..] => rest,
-        [program, rest @ ..]
-            if place.is_elsewhere(program)
-                && matches!(
-                    program.rsplit(['/', '\\']).next(),
-                    Some("git-lfs" | "git-lfs.exe")
-                ) =>
-        {
-            rest
+    let arguments = [
+        " clean -- %f",
+        " smudge -- %f",
+        " smudge --skip -- %f",
+        " filter-process",
+        " filter-process --skip",
+    ];
+    let program = arguments.iter().find_map(|it| command.strip_suffix(it));
+    match program {
+        None => false,
+        Some("git-lfs" | "git-lfs.exe" | "git lfs") => true,
+        Some(path) => unquoted(path).is_some_and(|path| {
+            matches!(
+                path.rsplit(['/', '\\']).next(),
+                Some("git-lfs" | "git-lfs.exe")
+            ) && place.is_elsewhere(&place.expanded(&path))
+        }),
+    }
+}
+
+/// The one word that `text` is to a shell, unless the shell would put
+/// something of its own in it.
+fn unquoted(text: &str) -> Option<String> {
+    let inside = |quote: char| text.strip_prefix(quote)?.strip_suffix(quote);
+    if let Some(text) = inside('\'') {
+        return (!text.contains('\'')).then(|| text.to_owned());
+    }
+    if let Some(text) = inside('"') {
+        return (!text.contains(['"', '$', '`'])).then(|| text.replace(r"\\", r"\"));
+    }
+    let word = text.replace(r"\ ", "\0");
+    let plain = |c: char| c.is_alphanumeric() || "/._-+:~@,%\0".contains(c);
+    word.chars().all(plain).then(|| word.replace('\0', " "))
+}
+
+/// Where a held checkout is, and the person's home.
+struct Place<'a> {
+    root: &'a Path,
+    home: Option<String>,
+    windows: bool,
+}
+
+impl Place<'_> {
+    /// A folder of the person's to run their commands from.
+    fn neutral(&self) -> String {
+        let home = self.home.as_ref().filter(|home| self.is_elsewhere(home));
+        // Git's shell takes both spellings of a path on Windows.
+        home.map_or_else(
+            || "/".to_owned(),
+            |home| {
+                if self.windows {
+                    home.replace('\\', "/")
+                } else {
+                    home.clone()
+                }
+            },
+        )
+    }
+
+    /// `command`, which git gives to a shell, from outside the checkout. What
+    /// git adds to its end still reaches its last command.
+    fn from_home(&self, command: &str) -> String {
+        format!("cd {} || exit; {command}", quoted(&self.neutral()))
+    }
+
+    /// A credential helper that does the same from outside the checkout: a
+    /// command after `!`, a path, or the end of the name of a git command.
+    fn helper(&self, helper: &str) -> String {
+        if helper.is_empty() {
+            return String::new();
         }
-        _ => return false,
-    };
-    matches!(
-        arguments,
-        ["clean" | "smudge", "--", "%f"]
-            | ["smudge", "--skip", "--", "%f"]
-            | ["filter-process"]
-            | ["filter-process", "--skip"]
-    )
+        let command = match helper.strip_prefix('!') {
+            Some(command) => command.to_owned(),
+            None if self.is_absolute(helper) => helper.to_owned(),
+            None => format!("git credential-{helper}"),
+        };
+        format!("!{}", self.from_home(&command))
+    }
+
+    /// Whether a setting that is the name of one program, spaces and all, is
+    /// a name found through `PATH` or a path outside the checkout.
+    fn is_program(&self, program: &str) -> bool {
+        // On Windows `C:gpg` is a path as well, from where that drive is.
+        if program.contains(['/', '\\']) || (self.windows && program.contains(':')) {
+            return self.is_elsewhere(&self.expanded(program));
+        }
+        true
+    }
+
+    /// [`Self::is_program`] for a setting that goes through a shell, as one
+    /// word that means nothing else to it.
+    fn is_plain_program(&self, program: &str) -> bool {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
+        !program.is_empty() && program.chars().all(plain) && self.is_program(program)
+    }
+
+    /// `path` with the home for a `~` at its start.
+    fn expanded(&self, path: &str) -> String {
+        match (path.strip_prefix('~'), &self.home) {
+            (Some(rest), Some(home)) if rest.starts_with(['/', '\\']) => format!("{home}{rest}"),
+            _ => path.to_owned(),
+        }
+    }
+
+    /// The person's `PATH` without what is relative or in the checkout, or
+    /// `None` when there is nothing of that in it.
+    fn path_elsewhere(&self, path: &std::ffi::OsStr) -> Option<String> {
+        let all: Vec<PathBuf> = std::env::split_paths(path).collect();
+        let kept: Vec<&PathBuf> = all
+            .iter()
+            .filter(|entry| entry.is_absolute() && !self.is_inside(&entry.to_string_lossy()))
+            .collect();
+        (kept.len() < all.len())
+            .then(|| std::env::join_paths(kept).ok()?.into_string().ok())
+            .flatten()
+    }
+
+    /// Whether `path` is absolute and outside the checkout.
+    fn is_elsewhere(&self, path: &str) -> bool {
+        self.is_absolute(path) && !self.is_inside(path)
+    }
+
+    fn is_absolute(&self, path: &str) -> bool {
+        let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+        // `C:x` is relative to where that drive is.
+        let rooted = matches!(path.as_bytes(), [_, _, b'/' | b'\\', ..]);
+        path.starts_with('/') || (self.windows && (path.starts_with(r"\\") || (drive && rooted)))
+    }
+
+    fn is_inside(&self, path: &str) -> bool {
+        if !self.windows {
+            return super::norm(Path::new(path)).starts_with(self.root);
+        }
+        let path = windows_path(path);
+        let root = windows_path(&self.root.to_string_lossy());
+        path.strip_prefix(&root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            || path.contains("/../")
+    }
+}
+
+/// A path of Windows in one spelling: `C:\a`, `\\?\C:\a` and `/c/a` are one.
+fn windows_path(path: &str) -> String {
+    let path = path.replace('\\', "/").to_lowercase();
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    match path.as_bytes() {
+        [b'/', letter, b'/', ..] if letter.is_ascii_alphabetic() => {
+            format!("{}:{}", char::from(*letter), &path[2..])
+        }
+        _ => path.trim_end_matches('/').to_owned(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn overridden(config: &[(&str, &str)]) -> Vec<(String, String)> {
+    fn taken(config: &[(&str, &str)]) -> Overrides {
         let listed = config
             .iter()
             .map(|(key, value)| format!("{key}\n{value}\0"))
@@ -343,188 +601,21 @@ mod tests {
         overrides(&entries(listed.as_bytes()), &place(false))
     }
 
+    fn overridden(config: &[(&str, &str)]) -> Vec<(String, String)> {
+        taken(config).config
+    }
+
     /// Where the tables below run: a fork's checkout of somebody at `/home/me`.
     fn place(windows: bool) -> Place<'static> {
-        let home = if windows { r"C:\Users\me" } else { "/home/me" };
+        let (root, home) = if windows {
+            (r"C:\work\fork", r"C:\Users\me")
+        } else {
+            ("/work/fork", "/home/me")
+        };
         Place {
-            root: Path::new(if windows {
-                r"C:\work\fork"
-            } else {
-                "/work/fork"
-            }),
+            root: Path::new(root),
             home: Some(home.to_owned()),
-            var: &|name| match name {
-                "TOOLS" => Some("/opt/my tools".to_owned()),
-                "HERE" => Some("/work/fork/tools".to_owned()),
-                "NEAR" => Some("tools".to_owned()),
-                _ => None,
-            },
             windows,
-        }
-    }
-
-    /// Commands that git gives to a shell.
-    #[test]
-    fn a_shell_command_is_read_as_the_shell_reads_it() {
-        let both = [
-            // The person's own.
-            (false, "ssh"),
-            (false, "ssh -i ~/.ssh/work -o IdentitiesOnly=yes"),
-            (false, r#"ssh -i "$HOME/.ssh/work""#),
-            (false, r#"ssh -i "${HOME}/my keys/work""#),
-            (false, "ssh -i ~/.ssh/node -F /etc/ssh/work"),
-            (false, "ssh -o 'ProxyCommand=ssh -W %h:%p jump'"),
-            (false, "sh -c 'exec ssh'"),
-            (false, "'/opt/my tools/helper' get"),
-            (false, r"/opt/my\ tools/bin/helper --quiet"),
-            (false, r#""$TOOLS/helper" get"#),
-            (
-                false,
-                r#"f() { echo username=me; echo "password=$TOKEN"; }; f"#,
-            ),
-            (
-                false,
-                r#"f() { test "$1" = get && echo "password=$(cat ~/.token)"; }; f"#,
-            ),
-            (false, "python3 ~/bin/helper.py"),
-            (false, "node /opt/helper.js --url=https://git.example/api"),
-            (false, "pass show git/token"),
-            (false, "delta --dark | less -R"),
-            (false, "code --wait"),
-            // The checkout's, or nobody knows.
-            (true, "./ssh"),
-            (true, "tools/ssh -v"),
-            (true, "../ssh"),
-            (true, "/work/fork/ssh"),
-            (true, "'/work/fork/my tools/ssh'"),
-            (true, "\"$HERE/ssh\""),
-            (true, "$NEAR/ssh"),
-            (true, "$NOBODY/ssh"),
-            (true, "$NOBODY"),
-            (true, "$PWD/ssh"),
-            (true, "$(git rev-parse --show-toplevel)/ssh"),
-            (true, "`pwd`/ssh"),
-            (true, "${SSH:-./ssh}"),
-            (true, "ssh -F config"),
-            (true, "ssh -o ProxyCommand=./proxy"),
-            (true, "ssh -o 'ProxyCommand=python proxy.py'"),
-            (true, "sh -c 'exec ./ssh'"),
-            (true, "sh -c \"cd x; . env\""),
-            (true, "bash helper"),
-            (true, "nice -n 5 node helper.js"),
-            (true, "python3 -m helper"),
-            (true, "/usr/bin/env node helper.js"),
-            (true, "npx helper"),
-            (true, "make -s token"),
-            (true, "echo x && tools/helper"),
-            (true, "GIT_SSH=./ssh ssh"),
-            (true, "echo \"$(tools/token)\""),
-            (true, "sed -f script"),
-        ];
-        let on_windows = [
-            (false, r#""C:\Program Files\Git\bin\ssh.exe" -v"#),
-            (false, "'C:/Program Files/OpenSSH/ssh.exe' -i ~/.ssh/work"),
-            (false, r"/c/Program\ Files/Git/usr/bin/ssh.exe"),
-            (true, r#""C:\work\fork\ssh.exe""#),
-            (true, "/c/work/Fork/ssh.exe"),
-            (true, r"'tools\ssh.exe'"),
-            (true, r"'C:\work\other\..\fork\ssh'"),
-        ];
-        let elsewhere = [
-            // Credential Manager in WSL, as its guide writes it.
-            (
-                false,
-                r"/mnt/c/Program\ Files/Git/mingw64/bin/git-credential-manager.exe",
-            ),
-            (
-                false,
-                r#""/mnt/c/Program Files (x86)/helper.exe" --config 'C:/Users/me/a b'"#,
-            ),
-            // No drive here: a folder of that name.
-            (true, "C:/tools/ssh"),
-        ];
-        for (windows, table) in [
-            (false, &both[..]),
-            (false, &elsewhere[..]),
-            (true, &on_windows[..]),
-        ] {
-            for (leads_in, command) in table {
-                assert_eq!(
-                    place(windows).shell_leads_in(command),
-                    *leads_in,
-                    "{command}"
-                );
-            }
-        }
-    }
-
-    /// Settings that are the name of one program.
-    #[test]
-    fn a_program_is_one_path_with_its_spaces() {
-        for (windows, leads_in, program) in [
-            (false, false, "gpg2"),
-            (false, false, "/opt/my tools/gpg"),
-            (false, false, "~/bin/my gpg"),
-            (false, false, "/mnt/c/Program Files (x86)/GnuPG/bin/gpg.exe"),
-            (false, true, "bin/gpg"),
-            (false, true, "/work/fork/my tools/gpg"),
-            (false, true, "$HOME/bin/gpg"),
-            (true, false, r"C:\Program Files (x86)\GnuPG\bin\gpg.exe"),
-            (true, false, "C:/Program Files (x86)/GnuPG/bin/gpg.exe"),
-            (true, false, r"\\wsl.localhost\Debian\usr\bin\gpg"),
-            (true, true, r"c:\Work\fork\gpg.exe"),
-            (true, true, r"tools\gpg.exe"),
-        ] {
-            assert_eq!(
-                place(windows).program_leads_in(program),
-                leads_in,
-                "{program}"
-            );
-        }
-    }
-
-    /// Real git goes on with each value that takes another one's place.
-    #[cfg(unix)]
-    #[test]
-    fn git_runs_with_the_neutral_values() {
-        let repo = tempfile::tempdir().expect("repo");
-        let at = repo.path();
-        let run = |args: &[&str]| super::super::run(at, args).expect("git");
-        run(&["init", "-q", "-b", "main"]);
-        run(&["config", "user.email", "held@example.invalid"]);
-        run(&["config", "user.name", "held test"]);
-        std::fs::write(
-            at.join(".gitattributes"),
-            "*.own diff=own\n*.text diff=text\n",
-        )
-        .expect("file");
-        for name in ["a.txt", "b.own", "c.text"] {
-            std::fs::write(at.join(name), "before\n").expect("file");
-        }
-        run(&["add", "."]);
-        run(&["commit", "-q", "-m", "init"]);
-        for name in ["a.txt", "b.own", "c.text"] {
-            std::fs::write(at.join(name), "after\n").expect("file");
-        }
-        std::fs::write(at.join("d e.txt"), "after\n").expect("file");
-        run(&["add", "-N", "d e.txt"]);
-        for (key, value) in [
-            ("diff.external", "./diff"),
-            ("diff.own.command", "./diff"),
-            ("diff.text.textconv", "./text"),
-            ("core.pager", "./pager"),
-            ("core.askPass", "./ask"),
-        ] {
-            run(&["config", key, value]);
-        }
-        let mut git = super::super::plain_command(at);
-        git.envs(environment(at).expect("environment"));
-        git.args(["--paginate", "diff"]);
-        let shown = super::super::run_command(&mut git, std::time::Duration::from_secs(30));
-        let shown = String::from_utf8(shown.expect("diff")).expect("text");
-        for (what, times) in [("-before", 3), ("+after", 4)] {
-            let lines = shown.lines().filter(|line| *line == what).count();
-            assert_eq!(lines, times, "{shown}");
         }
     }
 
@@ -534,78 +625,102 @@ mod tests {
             .collect()
     }
 
+    /// Settings that are the name of one program.
     #[test]
-    fn the_persons_own_programs_stay() {
-        let own = [
-            ("filter.lfs.clean", "git-lfs clean -- %f"),
-            ("filter.lfs.smudge", "git-lfs smudge -- %f"),
-            ("filter.lfs.process", "git-lfs filter-process"),
-            ("filter.lfs.required", "true"),
-            (
-                "core.sshcommand",
-                "ssh -i ~/.ssh/work -o IdentitiesOnly=yes",
-            ),
-            ("core.pager", "delta"),
-            ("diff.external", "difft"),
-            ("gpg.program", "/usr/bin/gpg2"),
-            ("gpg.x509.program", "/opt/my tools/gpgsm"),
-            ("core.gitproxy", "/opt/proxy for example.org"),
-            ("filter.own-lfs.clean", "/opt/lfs/git-lfs clean -- %f"),
-            ("filter.old-lfs.smudge", "git lfs smudge -- %f"),
-            ("credential.helper", "osxkeychain"),
-            (
-                "credential.https://github.com.helper",
-                "!/usr/bin/gh auth git-credential",
-            ),
-            ("remote.origin.url", "../upstream"),
-        ];
-        assert_eq!(overridden(&own), []);
+    fn a_program_is_a_name_or_a_path_elsewhere() {
+        for (windows, stays, program) in [
+            (false, true, "gpg2"),
+            (false, true, "/opt/my tools/gpg"),
+            (false, true, "~/bin/my gpg"),
+            (false, true, "/mnt/c/Program Files (x86)/GnuPG/bin/gpg.exe"),
+            (false, false, "bin/gpg"),
+            (false, false, "./gpg"),
+            (false, false, "/work/fork/my tools/gpg"),
+            (false, false, "/opt/../work/fork/gpg"),
+            (false, false, "$HOME/bin/gpg"),
+            (false, false, "~you/gpg"),
+            (true, true, "gpg.exe"),
+            (true, true, r"C:\Program Files (x86)\GnuPG\bin\gpg.exe"),
+            (true, true, "C:/Program Files (x86)/GnuPG/bin/gpg.exe"),
+            (true, true, r"\\wsl.localhost\Debian\usr\bin\gpg"),
+            (true, false, r"c:\Work\fork\gpg.exe"),
+            (true, false, r"C:\work\other\..\fork\gpg.exe"),
+            (true, false, r"tools\gpg.exe"),
+            (true, false, "C:gpg.exe"),
+        ] {
+            assert_eq!(place(windows).is_program(program), stays, "{program}");
+        }
     }
 
+    /// The one that does not fit goes, and the person can be told.
     #[test]
-    fn what_leads_into_the_checkout_is_taken_back() {
+    fn a_program_of_the_checkout_is_left_out_by_name() {
+        let own = [
+            ("core.askpass", "/usr/lib/ssh/my askpass"),
+            ("gpg.program", "/usr/bin/gpg2"),
+            ("gpg.x509.program", "~/my tools/gpgsm"),
+            ("gpg.ssh.program", "ssh-keygen"),
+            ("core.gitproxy", "/opt/proxy for example.org"),
+            ("remote.origin.uploadpack", "/opt/git/bin/git-upload-pack"),
+        ];
+        assert_eq!(taken(&own), Overrides::default());
+
+        let theirs = [
+            ("core.askpass", "scripts/ask"),
+            ("gpg.program", "./gpg"),
+            ("gpg.ssh.program", "/work/fork/sign"),
+            ("core.gitproxy", "/opt/proxy for example.org"),
+            ("core.gitproxy", "tools/proxy"),
+            ("remote.origin.uploadpack", "tools/pack"),
+            ("remote.origin.receivepack", "sh -c ./pack"),
+        ];
+        let out = taken(&theirs);
+        assert_eq!(
+            out.config,
+            pairs(&[
+                ("core.askpass", ""),
+                ("gpg.program", "false"),
+                ("gpg.ssh.program", "false"),
+                ("remote.origin.uploadpack", "git-upload-pack"),
+                ("remote.origin.receivepack", "git-receive-pack"),
+            ])
+        );
+        assert!(out.no_proxy);
+        let names = [
+            "core.askPass",
+            "gpg.program",
+            "gpg.ssh.program",
+            "remote.origin.uploadpack",
+            "remote.origin.receivepack",
+            "core.gitProxy",
+        ];
+        assert_eq!(out.left_out, names);
+    }
+
+    /// What works on the checkout's files is off, whatever it says.
+    #[test]
+    fn commands_on_files_and_pagers_are_off() {
         for (key, value, neutral) in [
-            ("core.sshcommand", "./tools/ssh", "ssh"),
-            ("core.sshcommand", "tools/ssh -v", "ssh"),
-            ("core.sshcommand", "/work/fork/ssh", "ssh"),
-            ("core.sshcommand", "sh -c 'exec ./ssh'", "ssh"),
-            ("core.askpass", "scripts/ask", ""),
-            ("diff.image.textconv", "node scripts/exif.js", "cat"),
-            ("diff.external", "../diff.sh", PLAIN_DIFF),
+            ("diff.external", "difft", PLAIN_DIFF),
             ("diff.image.command", "tools/diff", PLAIN_DIFF),
-            ("merge.lock.driver", "npx merge-lock %A", "false"),
-            ("gpg.ssh.program", "bin/sign", "false"),
+            ("merge.lock.driver", "npx merge-lock %A", PLAIN_MERGE),
+            ("core.pager", "delta --dark", "cat"),
+            ("pager.diff", "./tools/pager", "cat"),
+            ("interactive.difffilter", "delta --color-only", "cat"),
         ] {
             assert_eq!(
                 overridden(&[(key, value)]),
                 pairs(&[(key, neutral)]),
-                "{value}"
+                "{key}"
             );
         }
-    }
-
-    #[test]
-    fn a_filter_that_is_not_git_lfs_is_off() {
-        for command in [
-            "./clean.sh",
-            "sed s/a/b/",
-            "/opt/clean",
-            "git-lfs clean -- %f; ./x",
-            "/work/fork/git-lfs clean -- %f",
-            "git-lfs clean -- $(./x)",
-        ] {
-            let config = [
-                ("filter.a.B.clean", command),
-                ("filter.a.B.required", "true"),
-            ];
-            let off = [
-                ("filter.a.B.clean", ""),
-                ("filter.a.B.smudge", ""),
-                ("filter.a.B.process", ""),
-                ("filter.a.B.required", "false"),
-            ];
-            assert_eq!(overridden(&config), pairs(&off), "{command}");
-        }
+        assert_eq!(
+            overridden(&[("diff.image.textconv", "sed -Ef strip.sed")]),
+            pairs(&[
+                ("diff.image.textconv", PLAIN_TEXT),
+                ("diff.image.cachetextconv", "false")
+            ])
+        );
         assert_eq!(
             overridden(&[
                 ("hook.lint.command", "lint"),
@@ -613,65 +728,447 @@ mod tests {
             ]),
             pairs(&[("hook.lint.enabled", "false")])
         );
-    }
-
-    #[test]
-    fn only_the_credential_helper_that_leads_in_goes() {
-        let config = [
-            ("credential.helper", "store"),
-            ("credential.helper", "!./token.sh"),
-            ("credential.https://a.example.helper", "cache"),
+        let harmless = [
+            ("diff.lfs.textconv", "cat"),
+            ("merge.ours.driver", "true"),
+            ("pager.log", "false"),
+            ("pager.diff", "true"),
+            ("remote.origin.url", "../upstream"),
+            ("credential.useHttpPath", "true"),
         ];
-        let kept = [
-            ("credential.helper", ""),
-            ("credential.helper", "store"),
-            ("credential.https://a.example.helper", "cache"),
-        ];
-        assert_eq!(overridden(&config), pairs(&kept));
-    }
-
-    /// Real git reads the settings back, whatever is in them, and refuses to
-    /// run without them.
-    #[test]
-    fn git_takes_the_settings_and_fails_without_them() {
-        let repo = tempfile::tempdir().expect("repo");
-        super::super::run(repo.path(), ["init", "-q"]).expect("init");
-        let config = [
-            ("filter.a=b.clean", "touch it's; cat"),
-            ("core.sshCommand", "./ssh"),
-            ("credential.helper", "!it's $1"),
-            ("credential.helper", "!./token"),
-        ];
-        for (key, value) in config {
-            super::super::run(repo.path(), ["config", "--add", key, value]).expect("config");
-        }
-        let get = |key: &str| {
-            let mut git = super::super::plain_command(repo.path());
-            git.envs(environment(repo.path()).expect("environment"));
-            git.args(["config", "--get-all", key]);
-            super::super::run_command(&mut git, std::time::Duration::from_secs(30))
-        };
-        let get = |key: &str| String::from_utf8(get(key).expect("git")).expect("text");
-        assert_eq!(get("filter.a=b.clean"), "touch it's; cat\n\n");
-        assert_eq!(get("core.sshCommand"), "./ssh\nssh\n");
-        assert!(get("credential.helper").ends_with("\n\n!it's $1\n"));
-        assert!(
-            get("core.hooksPath").trim_end().ends_with(['l', 'L']),
-            "a null device"
+        assert_eq!(taken(&harmless), Overrides::default());
+        // Git keeps the command that an earlier one named.
+        assert_eq!(
+            overridden(&[("pager.diff", "./pager"), ("pager.diff", "true")]),
+            pairs(&[("pager.diff", "cat")])
         );
+    }
 
-        let mut git = super::super::plain_command(repo.path());
-        git.env(PARAMETERS, "the config could not be read")
-            .arg("status");
-        super::super::run_command(&mut git, std::time::Duration::from_secs(30))
-            .expect_err("git does not start");
+    #[test]
+    fn a_filter_that_is_not_git_lfs_is_off() {
+        for (command, stays) in [
+            ("git-lfs clean -- %f", true),
+            ("git lfs smudge -- %f", true),
+            ("git-lfs smudge --skip -- %f", true),
+            ("git-lfs.exe filter-process --skip", true),
+            ("/opt/lfs/git-lfs clean -- %f", true),
+            ("'/opt/my tools/git-lfs' filter-process", true),
+            (r"/opt/my\ tools/git-lfs filter-process", true),
+            ("~/bin/git-lfs clean -- %f", true),
+            ("./clean.sh", false),
+            ("sed s/a/b/", false),
+            ("/opt/clean", false),
+            ("git-lfs clean -- %f; ./x", false),
+            ("./x; git-lfs clean -- %f", false),
+            ("./git-lfs clean -- %f", false),
+            ("/work/fork/git-lfs clean -- %f", false),
+            ("$(./x)/git-lfs clean -- %f", false),
+            ("\"$X/git-lfs\" clean -- %f", false),
+            ("git-lfs clean -- $(./x)", false),
+        ] {
+            let config = [
+                ("filter.a.B.clean", command),
+                ("filter.a.B.required", "true"),
+            ];
+            let off = pairs(&[
+                ("filter.a.B.clean", ""),
+                ("filter.a.B.smudge", ""),
+                ("filter.a.B.process", ""),
+                ("filter.a.B.required", "false"),
+            ]);
+            let expected = if stays { Vec::new() } else { off };
+            assert_eq!(overridden(&config), expected, "{command}");
+        }
+        let windows = place(true);
+        for (command, stays) in [
+            (
+                r#""C:\\Program Files\\Git LFS\\git-lfs.exe" filter-process"#,
+                true,
+            ),
+            (
+                r#""C:/Program Files/Git LFS/git-lfs.exe" filter-process"#,
+                true,
+            ),
+            (r"'C:\work\fork\git-lfs.exe' filter-process", false),
+        ] {
+            assert_eq!(is_lfs(command, &windows), stays, "{command}");
+        }
+    }
+
+    /// Git takes the last value of these, wherever each was set.
+    #[test]
+    fn a_setting_that_another_one_replaced_changes_nothing() {
+        let own = r#"ssh -i "$HOME/.ssh/work""#;
+        let kept = r#"cd '/home/me' || exit; ssh -i "$HOME/.ssh/work""#;
+        let keys = |first, second| [("core.sshcommand", first), ("core.sshcommand", second)];
+        assert_eq!(
+            overridden(&keys("./tools/plink", own)),
+            pairs(&[("core.sshcommand", kept), ("ssh.variant", "ssh")])
+        );
+        assert_eq!(
+            overridden(&keys(own, "./tools/plink")),
+            pairs(&[
+                ("core.sshcommand", "cd '/home/me' || exit; ./tools/plink"),
+                ("ssh.variant", "plink")
+            ])
+        );
+        let signers = |first, second| [("gpg.program", first), ("gpg.program", second)];
+        assert_eq!(taken(&signers("./gpg", "gpg2")), Overrides::default());
+        let out = taken(&signers("gpg2", "./gpg"));
+        assert_eq!(out.config, pairs(&[("gpg.program", "false")]));
+        let lfs = "git-lfs filter-process";
+        let filters = |first, second| [("filter.x.process", first), ("filter.x.process", second)];
+        assert_eq!(overridden(&filters("./x", lfs)), []);
+        assert_eq!(overridden(&filters(lfs, "./x")).len(), 4);
+    }
+
+    /// Every helper is asked, in the order of the config, and an empty one
+    /// forgets those before it.
+    #[test]
+    fn credential_helpers_keep_their_order() {
+        let config = [
+            ("credential.helper", "osxkeychain"),
+            ("credential.https://a.example.helper", ""),
+            (
+                "credential.https://a.example.helper",
+                "!gh auth git-credential",
+            ),
+            ("credential.helper", "/opt/helper --quiet"),
+            ("credential.helper", "store --file=creds"),
+        ];
+        let home = "!cd '/home/me' || exit;";
+        let expected = [
+            ("credential.helper", String::new()),
+            (
+                "credential.helper",
+                format!("{home} git credential-osxkeychain"),
+            ),
+            ("credential.https://a.example.helper", String::new()),
+            (
+                "credential.https://a.example.helper",
+                format!("{home} gh auth git-credential"),
+            ),
+            ("credential.helper", format!("{home} /opt/helper --quiet")),
+            (
+                "credential.helper",
+                format!("{home} git credential-store --file=creds"),
+            ),
+        ]
+        .map(|(key, value)| (key.to_owned(), value));
+        assert_eq!(overridden(&config), expected);
+        assert_eq!(overridden(&[("credential.helper", "")]), []);
+    }
+
+    #[test]
+    fn commands_run_from_home_or_else_from_the_root() {
+        let mut place = place(true);
+        assert_eq!(place.from_home("x"), "cd 'C:/Users/me' || exit; x");
+        assert_eq!(
+            place.helper(r"C:\tools\helper.exe"),
+            r"!cd 'C:/Users/me' || exit; C:\tools\helper.exe"
+        );
+        place.home = Some(r"C:\work\fork\home".to_owned());
+        assert_eq!(place.from_home("x"), "cd '/' || exit; x");
+        place.home = None;
+        assert_eq!(place.from_home("x"), "cd '/' || exit; x");
+        let place = Place {
+            home: Some("/home/o'neill".to_owned()),
+            ..super::tests::place(false)
+        };
+        assert_eq!(place.from_home("x"), r"cd '/home/o'\''neill' || exit; x");
+    }
+
+    #[test]
+    fn the_kind_of_ssh_is_told_as_git_tells_it() {
+        for (command, variant) in [
+            ("ssh", Some("ssh")),
+            ("  ssh -i ~/.ssh/work", Some("ssh")),
+            ("'/opt/my tools/ssh' -v", Some("ssh")),
+            (r"/opt/my\ tools/ssh -v", Some("ssh")),
+            (
+                r#""C:\\Program Files\\PuTTY\\PLINK.EXE" -batch"#,
+                Some("plink"),
+            ),
+            ("C:/putty/TortoisePlink.exe", Some("tortoiseplink")),
+            // Git asks these what they are.
+            ("sshpass -e ssh", None),
+            ("f() { ssh \"$@\"; }; f", None),
+            ("", None),
+        ] {
+            assert_eq!(ssh_variant(command), variant, "{command}");
+        }
+        let set = [("ssh.variant", "simple"), ("core.sshcommand", "ssh")];
+        let command = "cd '/home/me' || exit; ssh";
+        assert_eq!(overridden(&set), pairs(&[("core.sshcommand", command)]));
+    }
+
+    #[test]
+    fn a_setting_is_written_as_the_oldest_git_reads_it() {
+        assert_eq!(
+            parameter("core.pager", "a=b 'c'"),
+            r"'core.pager=a=b '\''c'\'''"
+        );
+        assert_eq!(
+            parameter("credential.https://x/?a=b.helper", ""),
+            "'credential.https://x/?a=b.helper'=''"
+        );
     }
 
     #[cfg(unix)]
-    #[test]
-    fn a_relative_folder_in_path_goes() {
-        let kept = absolute_only("./node_modules/.bin:/usr/bin::/bin".as_ref());
-        assert_eq!(kept.as_deref(), Some("/usr/bin:/bin"));
-        assert_eq!(absolute_only("/usr/bin:/bin".as_ref()), None);
+    mod with_git {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::super::super as git;
+        use super::*;
+
+        fn script(at: &Path, body: &str) {
+            std::fs::create_dir_all(at.parent().expect("parent")).expect("folder");
+            std::fs::write(at, format!("#!/bin/sh\n{body}\n")).expect("script");
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+
+        /// A checkout whose every program would write to `theirs`, and a
+        /// stand-in of the person's own that writes where it runs and what it
+        /// is given to `own`.
+        struct Tried {
+            dir: tempfile::TempDir,
+        }
+
+        impl Tried {
+            fn new() -> Self {
+                let dir = tempfile::tempdir().expect("dir");
+                let tried = Self { dir };
+                for name in ["tool", "tools/tool", "bin/only-here", "script.sh"] {
+                    let log = tried.path("theirs");
+                    let line = format!("echo '{name}' >> '{}'", log.display());
+                    script(&tried.path("fork").join(name), &line);
+                }
+                let line = format!(
+                    "{{ pwd -P; printf '%s\\n' \"$@\"; }} >> '{}'",
+                    tried.path("own").display()
+                );
+                for name in ["stand-in", "plink"] {
+                    script(&tried.path(name), &line);
+                }
+                // Starts what it is told to, as `op run --` does.
+                script(&tried.path("starter"), "exec \"$@\"");
+                tried.run(&["init", "-q", "-b", "main"]);
+                tried.run(&["config", "user.email", "held@example.invalid"]);
+                tried.run(&["config", "user.name", "held test"]);
+                tried
+            }
+
+            fn path(&self, name: &str) -> PathBuf {
+                self.dir.path().join(name)
+            }
+
+            fn run(&self, args: &[&str]) {
+                git::run(&self.path("fork"), args).expect("git");
+            }
+
+            /// Runs git as in a held checkout, with `input`, and answers what
+            /// the stand-in wrote. Nothing of the checkout may have run.
+            fn held(&self, args: &[&str], input: &str) -> Vec<String> {
+                let _ = std::fs::remove_file(self.path("own"));
+                let mut command = git::plain_command(&self.path("fork"));
+                let held = environment(&self.path("fork")).expect("environment");
+                command.envs(held.variables).env("GIT_TERMINAL_PROMPT", "0");
+                command.env_remove("GIT_EDITOR").args(args);
+                command.env_remove("GIT_ASKPASS").env_remove("SSH_ASKPASS");
+                let limit = std::time::Duration::from_secs(30);
+                let input = Some(input.as_bytes());
+                git::run_raw_command_with_input(&mut command, input, limit).expect("git runs");
+                assert!(!self.path("theirs").exists(), "{args:?} ran the fork's");
+                let own = std::fs::read_to_string(self.path("own")).unwrap_or_default();
+                own.lines().map(str::to_owned).collect()
+            }
+
+            fn own(&self, name: &str) -> String {
+                self.path(name).display().to_string()
+            }
+        }
+
+        fn home() -> String {
+            let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+            let home = std::fs::canonicalize(home.unwrap_or_else(|| "/".to_owned()));
+            home.expect("home").display().to_string()
+        }
+
+        const ASK: &str = "protocol=https\nhost=example.org\n\n";
+
+        /// The person's helper is asked from their home, with git's word at
+        /// its end, however the setting names it.
+        #[test]
+        fn a_credential_helper_runs_from_home() {
+            let tried = Tried::new();
+            let own = tried.own("stand-in");
+            for helper in [
+                format!("!{own} one"),
+                format!("!f() {{ '{own}' one \"$@\"; }}; f"),
+                format!("{own} one"),
+                format!("!test -f nothing || '{own}' one"),
+            ] {
+                tried.run(&["config", "credential.helper", &helper]);
+                let ran = tried.held(&["credential", "fill"], ASK);
+                assert_eq!(ran, [&home(), "one", "get"], "{helper}");
+            }
+        }
+
+        /// What would find a file of the fork's in the checkout finds none.
+        #[test]
+        fn no_way_to_name_a_file_of_the_checkout_runs_it() {
+            let tried = Tried::new();
+            let starter = tried.own("starter");
+            for helper in [
+                "!./tool".to_owned(),
+                "!tools/tool --quiet".to_owned(),
+                "!sh script.sh".to_owned(),
+                "!sh -c 'exec ./tool'".to_owned(),
+                "!. ./script.sh".to_owned(),
+                "!PATH=$PATH:bin only-here".to_owned(),
+                "!PATH=\"$HOME/bin:./bin:$PATH\" only-here".to_owned(),
+                format!("!{starter} ./tools/tool"),
+                format!("!{starter} sh script.sh"),
+                "./tool".to_owned(),
+                "x/../../tool".to_owned(),
+            ] {
+                tried.run(&["config", "credential.helper", &helper]);
+                tried.held(&["credential", "fill"], ASK);
+                let ssh = helper.trim_start_matches('!');
+                tried.run(&["config", "core.sshCommand", ssh]);
+                tried.held(&["ls-remote", "ssh://example.invalid/x"], "");
+                tried.run(&["config", "core.askPass", ssh]);
+                tried.held(&["-c", "credential.helper=", "credential", "fill"], ASK);
+                tried.run(&["config", "core.gitProxy", ssh]);
+                tried.held(&["ls-remote", "git://127.0.0.1:1/x"], "");
+            }
+        }
+
+        /// The helpers that a parser of commands took for something else.
+        #[test]
+        fn a_helper_that_reads_and_cuts_still_answers() {
+            let tried = Tried::new();
+            let helper =
+                r#"!f() { echo username=me; echo "password=$(echo a:b | cut -d: -f 2)"; }; f"#;
+            tried.run(&["config", "credential.helper", helper]);
+            let mut command = git::plain_command(&tried.path("fork"));
+            let held = environment(&tried.path("fork")).expect("environment");
+            command.envs(held.variables).args(["credential", "fill"]);
+            let limit = std::time::Duration::from_secs(30);
+            let (_, answer, _) =
+                git::run_raw_command_with_input(&mut command, Some(ASK.as_bytes()), limit)
+                    .expect("git runs");
+            let answer = String::from_utf8(answer).expect("text");
+            assert!(answer.contains("username=me\npassword=b\n"), "{answer}");
+        }
+
+        /// Git adds what to connect to, in the words of that kind of ssh.
+        #[test]
+        fn ssh_runs_from_home_and_git_knows_which_one_it_is() {
+            let tried = Tried::new();
+            for (command, port) in [
+                (format!("{} -v", tried.own("plink")), "-P"),
+                (
+                    format!("f() {{ {} -v \"$@\"; }}; f", tried.own("stand-in")),
+                    "-p",
+                ),
+            ] {
+                tried.run(&["config", "core.sshCommand", &command]);
+                let ran = tried.held(&["ls-remote", "ssh://example.invalid:22/x"], "");
+                assert_eq!(ran[..2], [home(), "-v".to_owned()]);
+                let at = ran.iter().position(|word| word == port).expect("the port");
+                assert_eq!(ran[at + 1], "22");
+                assert_eq!(ran.last().expect("a word"), "git-upload-pack '/x'");
+                assert!(!ran.iter().any(|word| word.contains("fork")), "{ran:?}");
+            }
+        }
+
+        #[test]
+        fn the_editor_gets_the_whole_path() {
+            let tried = Tried::new();
+            tried.run(&[
+                "config",
+                "core.editor",
+                &format!("{} --wait", tried.own("stand-in")),
+            ]);
+            let ran = tried.held(&["commit", "--allow-empty"], "");
+            assert_eq!(ran[..2], [home(), "--wait".to_owned()]);
+            assert!(Path::new(&ran[2]).is_absolute(), "{ran:?}");
+        }
+
+        #[test]
+        fn a_signer_of_the_checkout_does_not_sign() {
+            let tried = Tried::new();
+            tried.run(&["config", "gpg.program", &tried.own("stand-in")]);
+            let sign = ["commit", "-S", "--allow-empty", "-m", "signed"];
+            assert!(!tried.held(&sign, "").is_empty(), "the person's own runs");
+            tried.run(&["config", "gpg.program", "./tool"]);
+            assert_eq!(tried.held(&sign, ""), Vec::<String>::new());
+            git::run(&tried.path("fork"), ["rev-parse", "HEAD"]).expect_err("no commit");
+            let held = environment(&tried.path("fork")).expect("environment");
+            assert_eq!(held.left_out, ["gpg.program"]);
+        }
+
+        /// Real git goes on with each value that takes another one's place.
+        #[test]
+        fn git_shows_and_merges_as_without_the_commands() {
+            let tried = Tried::new();
+            let at = tried.path("fork");
+            let write = |name: &str, text: &[u8]| std::fs::write(at.join(name), text).expect(name);
+            write(
+                ".gitattributes",
+                b"*.own diff=own\n*.text diff=text\n*.bin diff=text\n*.both merge=both\n",
+            );
+            let texts = ["a.txt", "b.own", "c.text"];
+            for name in texts {
+                write(name, b"before\n");
+            }
+            write("d.bin", b"a\0b");
+            write("e.both", b"1\n2\n3\n");
+            for (key, value) in [
+                ("diff.external", "./tool"),
+                ("diff.own.command", "./tool"),
+                ("diff.text.textconv", "./tool"),
+                ("merge.both.driver", "./tool %A"),
+                ("core.pager", "./tool"),
+                ("pager.diff", "./tool"),
+                ("core.askPass", "./tool"),
+            ] {
+                tried.run(&["config", key, value]);
+            }
+            tried.run(&["add", "."]);
+            tried.run(&["commit", "-q", "-m", "init"]);
+            let held = |args: &[&str]| {
+                let mut git = git::plain_command(&at);
+                git.envs(environment(&at).expect("environment").variables);
+                let limit = std::time::Duration::from_secs(30);
+                let shown = git::run_command(git.args(args), limit);
+                assert!(!tried.path("theirs").exists(), "{args:?} ran the fork's");
+                String::from_utf8(shown.expect("git")).expect("text")
+            };
+            tried.run(&["checkout", "-q", "-b", "side"]);
+            write("e.both", b"1\n2\nside\n");
+            tried.run(&["commit", "-qam", "side"]);
+            tried.run(&["checkout", "-q", "main"]);
+            write("e.both", b"main\n2\n3\n");
+            tried.run(&["commit", "-qam", "main"]);
+            held(&["merge", "-q", "--no-edit", "side"]);
+            let merged = std::fs::read_to_string(at.join("e.both")).expect("merged");
+            assert_eq!(merged, "main\n2\nside\n");
+
+            for name in texts {
+                write(name, b"after\n");
+            }
+            write("d.bin", b"a\0c");
+            write("f g.txt", b"after\n");
+            tried.run(&["add", "-N", "f g.txt"]);
+            let shown = held(&["--paginate", "diff"]);
+            for (what, times) in [("-before", 3), ("+after", 4)] {
+                let lines = shown.lines().filter(|line| *line == what).count();
+                assert_eq!(lines, times, "{shown}");
+            }
+            assert!(shown.contains("\n+binary, "), "{shown}");
+            assert!(!shown.contains('\0'), "{shown}");
+        }
     }
 }

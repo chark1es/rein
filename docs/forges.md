@@ -804,7 +804,8 @@ is linked to the thread.
 The pull request is saved with the draft, like its text. It is still there after a reload or when you
 open that project's draft later, and it goes along to another computer, until you start the thread or
 press × beside it. A draft that is already there is never changed: **Work on this PR** puts it in the
-[stash](composer.md#prompt-stash) first, and a draft you move to a computer that has one stays where it was. If rein on the other computer is too old for this, the draft says so and does not start.
+[stash](composer.md#prompt-stash) first (unless it is only the prompt this button wrote), and a draft you move to a
+computer that has one stays where it was. While that draft is starting, the button changes nothing and says so. If rein on the other computer is too old for this, the draft says so and does not start.
 
 The branch does not track the pull request. The agent is told to push to the pull request's own
 branch by name; the git button would push the new branch instead.

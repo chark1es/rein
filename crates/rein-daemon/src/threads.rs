@@ -1308,6 +1308,9 @@ struct Inner {
     memory_boot: String,
     /// Thread worktrees, installed once by the daemon assembly.
     worktrees: std::sync::OnceLock<Arc<crate::worktrees::create::WorktreeCreator>>,
+    /// The person's git settings each thread was told a fork's checkout goes
+    /// without (`tell_left_out`).
+    left_out_told: std::sync::Mutex<std::collections::HashMap<ThreadId, Vec<String>>>,
     /// The rein-managed folder (chats go in its `chats` folder), read at each
     /// chat's start so a change in Settings applies to the next chat.
     /// Installed once by the daemon assembly; without it chats use `~/rein`.
@@ -7915,6 +7918,7 @@ impl ThreadManager {
             stall_window: std::sync::OnceLock::new(),
             memory_boot: uuid::Uuid::now_v7().simple().to_string(),
             worktrees: std::sync::OnceLock::new(),
+            left_out_told: std::sync::Mutex::default(),
             managed_root: std::sync::OnceLock::new(),
             reported_efforts: Arc::new(std::sync::OnceLock::new()),
             learned_windows: std::sync::Mutex::new(HashMap::new()),
@@ -22589,21 +22593,34 @@ impl Inner {
         if !self.worktree_ready(&handle, generation).await {
             return;
         }
-        // An update is replacing this harness's CLI: wait for it rather than
-        // launch a missing or half-written binary (ADR-227). The permit is
-        // held until the process has launched.
-        let Some(launch) = self.take_launch_permit(&handle, generation).await else {
-            return;
+        let mut left_missing = false;
+        let (launch, held) = loop {
+            // An update is replacing this harness's CLI: wait for it rather than
+            // launch a missing or half-written binary (ADR-227). The permit is
+            // held until the process has launched.
+            let Some(launch) = self.take_launch_permit(&handle, generation).await else {
+                return;
+            };
+            // That can take long as well, and nothing starts in what came in the
+            // worktree's place since. Whose code is there is read once it is
+            // there: a stranger's configures and runs nothing by itself (ADR-266).
+            if (left_missing || self.worktree_is_there(&handle).await)
+                && let Ok(held) = self.held_environment(&handle).await
+            {
+                break (launch, held);
+            }
+            // A setup or a checkout can take minutes, and an update of the
+            // harness would wait for the permit all that time.
+            drop(launch);
+            self.folder_is_free(&handle).await;
+            if !self.worktree_ready(&handle, generation).await {
+                return;
+            }
+            // For a turn that is over nothing is checked out: that is handled
+            // where the session is built, below.
+            left_missing = !self.worktree_is_there(&handle).await;
         };
-        // That can take long as well, and nothing starts in what came in the
-        // worktree's place since.
-        if !self.worktree_is_there(&handle).await && !self.worktree_ready(&handle, generation).await
-        {
-            return;
-        }
-        // Whose code is there, once it is there: a stranger's configures and
-        // runs nothing by itself (ADR-266).
-        let held = match self.held_environment(&handle).await {
+        let held = match held {
             Ok(held) => held,
             Err(error) => {
                 let turn = {
@@ -22724,7 +22741,10 @@ impl Inner {
             // and then the next turn gets a session that knows.
             let foreign = held.is_some() || record.meta.works_on_foreign_code();
             let mut env_overrides = std::collections::BTreeMap::new();
-            env_overrides.extend(held.into_iter().flatten());
+            if let Some(held) = held {
+                env_overrides.extend(held.variables);
+                self.tell_left_out(&mut record, &held.left_out).await;
+            }
             let mcp_endpoint = injection.as_ref().map(|session| session.endpoint.clone());
             if let Some(session) = injection {
                 env_overrides.insert(rein_harness::ENV_MCP_AUTH_TOKEN.to_owned(), session.token);

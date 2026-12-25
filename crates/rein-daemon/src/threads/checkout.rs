@@ -17,6 +17,10 @@ use crate::worktrees::ownership::{Minted, minted};
 /// What a person can do when an agent cannot be started on a stranger's code.
 pub(super) const HELD_CODE_HINT: &str = "Pick another agent for this thread, or, if you trust this code, choose Run setup in the menu of the thread that started on the pull request and send the message again";
 
+/// Somebody works on the thread's folder: a setup, a restore or a cleanup.
+#[derive(Debug)]
+pub(super) struct FolderBusy;
+
 /// Told that a thread's worktree is back at a path, so what forgot the folder
 /// (the IDE roots, Settings → Worktrees) learns it again. Must not wait.
 pub type WorktreeRestored = Arc<dyn Fn(ThreadId, std::path::PathBuf) + Send + Sync>;
@@ -520,14 +524,15 @@ impl Inner {
     /// The thread's own worktree is marked first, if it is not yet: a record
     /// can say more than git's (a lost one counts as a stranger's code). Both
     /// are read under the hold on the folder, so a setup that is running ends,
-    /// and is recorded, first.
+    /// and is recorded, first. [`FolderBusy`] while it is: the caller has a
+    /// launch permit, which is not kept for the minutes that can take.
     pub(super) async fn held_environment(
         &self,
         handle: &ThreadHandle,
-    ) -> Result<Option<Vec<(String, String)>>, String> {
+    ) -> Result<Result<Option<git::HeldEnvironment>, String>, FolderBusy> {
         let folder = std::path::PathBuf::from(&handle.read().await.meta.workspace_path);
         let _hold = match self.worktrees.get() {
-            Some(creator) => Some(creator.hold_folder(&folder).await),
+            Some(creator) => Some(creator.try_hold_folder(&folder).ok_or(FolderBusy)?),
             None => None,
         };
         let (folder, foreign, own) = {
@@ -536,7 +541,7 @@ impl Inner {
             let folder = std::path::PathBuf::from(&record.meta.workspace_path);
             (folder, record.meta.has_foreign_code(), own.is_some())
         };
-        tokio::task::spawn_blocking(move || {
+        let environment = tokio::task::spawn_blocking(move || {
             if !foreign && !git::is_held(&folder) {
                 return Ok(None);
             }
@@ -549,8 +554,51 @@ impl Inner {
             git::held_environment(&folder).map(Some)
         })
         .await
-        .map_err(|error| format!("could not look at the checkout: {error}"))?
-        .map_err(|error| format!("could not read this checkout's git config: {error}"))
+        .unwrap_or_else(|error| Err(format!("the look at the checkout failed: {error}")));
+        Ok(environment
+            .map_err(|error| format!("could not read this checkout's git config: {error}")))
+    }
+
+    /// Waits until nobody holds the thread's folder.
+    pub(super) async fn folder_is_free(&self, handle: &ThreadHandle) {
+        if let Some(creator) = self.worktrees.get() {
+            let folder = std::path::PathBuf::from(&handle.read().await.meta.workspace_path);
+            drop(creator.hold_folder(&folder).await);
+        }
+    }
+
+    /// Tells the person, once for each change, which of their own git settings
+    /// a fork's checkout goes without.
+    pub(super) async fn tell_left_out(&self, record: &mut ThreadRecord, left_out: &[String]) {
+        {
+            let mut told = self
+                .left_out_told
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = told.entry(record.meta.thread_id.clone()).or_default();
+            if before == left_out {
+                return;
+            }
+            *before = left_out.to_vec();
+        }
+        if left_out.is_empty() {
+            return;
+        }
+        let row = Event::Error {
+            thread_id: Some(record.meta.thread_id.clone()),
+            message: format!(
+                "Git goes without these settings of yours in this worktree, which has a fork's code: {}",
+                left_out.join(", ")
+            ),
+            hint: Some(
+                "They name a program by a path that can lead into the fork's code. Use its full path, or only its name if it is in your PATH"
+                    .into(),
+            ),
+            retryable: false,
+        };
+        if let Err(error) = self.emit(record, Vec::new(), vec![row]).await {
+            tracing::warn!(%error, "could not tell which git settings are left out");
+        }
     }
 
     /// Restores the thread's worktree at `path` unless it is there, finishes a
@@ -763,7 +811,13 @@ impl Inner {
             held
         })
         .await
-        .map_err(|error| refused(error.explain()))?;
+        .map_err(|error| {
+            tracing::warn!(%thread_id, ?error, "a setup that worked could not be recorded");
+            refused((
+                "The setup of this thread's worktree worked, but rein could not record it, so the code counts as a fork's until then".to_owned(),
+                "Check that the disk has room, then choose Run setup again.".to_owned(),
+            ))
+        })?;
         tracing::info!(%thread_id, path = %path.display(), "a person ran the setup of a fork's checkout");
         if person_started && let Some(hook) = self.worktree_hook.get().cloned() {
             let inner = Arc::clone(self);

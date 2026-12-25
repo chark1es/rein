@@ -16,13 +16,13 @@ use serde_json::Value;
 
 mod add;
 mod held;
-mod held_commands;
 mod index_refresh;
 mod repack;
 
 pub(crate) use add::{CheckoutAt, add_worktree, add_worktree_of, checkout_at, common_of, names};
 pub(crate) use held::{
-    environment as held_environment, hold, is_held, is_marked, registration_of, release, released,
+    HeldEnvironment, environment as held_environment, hold, is_held, is_marked, registration_of,
+    release, released,
 };
 #[cfg(test)]
 pub(crate) use index_refresh::hold_swaps;

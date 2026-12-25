@@ -293,10 +293,14 @@ configures anything by itself
 - **The checkout** runs no git hook, checks out no submodules, downloads no Git LFS files (they stay
   pointers) and runs no `rein.json` setup. `runOnSettle` actions do not run there either.
 - **Git** runs no hook and no filter there, neither for rein, the git button included, nor for the agent. Git
-  LFS is the one filter that stays, and it downloads nothing. Commands in your own git config that point into the
-  checkout, such as an ssh wrapper at `./tools/ssh`, are replaced by git's defaults. Your own programs elsewhere
-  keep working, whatever is in their path. Your own hooks do not run
+  LFS is the one filter that stays, and it downloads nothing. Your own hooks do not run
   either, so a push does not upload new LFS files.
+- **Your own git settings** work as far as they cannot lead into the checkout:
+  - Credential helpers, `core.sshCommand` and your editor run from your home folder. One that is a relative path, such as
+    `./tools/ssh`, finds nothing there.
+  - External diffs, textconv, merge drivers and pagers are off: you see git's plain output.
+  - `gpg.program`, `core.askPass` and `core.gitProxy` need a full path or a bare name in your `PATH`. The thread tells
+    you when one is left out; with a signing program left out, a signed commit fails.
 - **The agent** starts without the project's own configuration: its settings, hooks, permission rules,
   plugins, MCP servers, commands and agents. Yours stays.
 

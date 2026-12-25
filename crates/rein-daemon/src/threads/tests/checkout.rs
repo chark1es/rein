@@ -2226,6 +2226,66 @@ mod pull_request {
         pull.manager.shutdown().await;
     }
 
+    /// A session that is about to start, and finds the folder taken by a setup,
+    /// does not keep an update of its harness waiting meanwhile.
+    #[tokio::test]
+    async fn a_start_that_waits_for_the_folder_gives_its_permit_back() {
+        let mut pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        let fork = pull.manager.fork_thread_as(&id, &pull.turn_id, None).await;
+        let fork = fork.expect("fork").summary.thread_id;
+        let kind = pull.manager.thread_meta(&id).await.expect("meta").harness;
+        let gate = crate::harness_versions::UpdateGate::new();
+        pull.manager.set_update_gate(gate.clone());
+        let creator = Arc::clone(pull.manager.inner.worktrees.get().expect("creator"));
+        let path = pull.path.clone();
+        let sessions = pull.sessions.count();
+        pull.events = pull.manager.subscribe();
+
+        // The start is past its first look at the folder, and waits here.
+        let updating = gate.close(kind);
+        let meanwhile = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let folder = creator.hold_folder(&path).await;
+            drop(updating);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let kept = gate.launching(kind);
+            drop(folder);
+            kept
+        };
+        let (status, kept) = tokio::join!(pull.send(&fork), meanwhile);
+        assert!(!kept, "an update may go first");
+        assert_eq!(status, TurnStatus::Completed);
+        assert_eq!(pull.sessions.count(), sessions + 1);
+        assert!(pull.sessions.last_is_held());
+        pull.manager.shutdown().await;
+    }
+
+    /// A setting of the person's that a fork's checkout goes without is named
+    /// to them, once.
+    #[tokio::test]
+    async fn a_person_is_told_which_setting_is_left_out() {
+        let mut pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        git(&pull.project(), &["config", "gpg.program", "./hooks/sign"]);
+        for told in [1, 0] {
+            // The worktree comes back, with a new session.
+            pull.clear();
+            let mut events = pull.manager.subscribe();
+            assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+            assert!(pull.sessions.last_is_held());
+            let mut rows = 0;
+            while let Ok(event) = events.try_recv() {
+                if let Event::Error { message, .. } = event.event {
+                    assert!(message.contains("gpg.program"), "{message}");
+                    rows += 1;
+                }
+            }
+            assert_eq!(rows, told);
+        }
+        pull.manager.shutdown().await;
+    }
+
     /// Whether there are Git LFS files to fetch could not be read. The setup
     /// is still offered, and the next one does it all.
     #[tokio::test]

@@ -19733,7 +19733,7 @@ screen went too: an answer typed for a question, an edit of a queued message, a 
    may not have arrived. Secret cards never use it. Review comments being written live with the saved ones,
    in memory. Text goes only when it was sent, or when the person gives it up in its own box: a send that
    lands clears what it sent and no more, a generated text fills only fields nobody wrote in since, and an
-   edit displaced by another is stashed. Words added to a thread go straight to its stored draft while no
+   edit displaced by another is stashed, beside a draft and never under it, in a full list too. Words added to a thread go straight to its stored draft while no
    composer shows it (the IDE), or while a queued message is open in the box.
 5. **A recording needs the host only at Stop.** Going offline no longer discards it; stopped while still
    offline, it is kept for Try again. Switching threads still discards. The limit is 20 minutes at about
@@ -20366,11 +20366,15 @@ checkout of something else.
   goes: another layout, a reload, a draft parked under a dialog, the prompt stash, a start in the
   background that was refused, a move to another computer. **Work on this PR** puts it there once, and so
   taking it out lasts.
-- **A prompt and its pull request are one.** Neither is ever put on a draft that has another half, and nothing
-  replaces a draft that is in use, be it only a pull request without words. A draft that moves to a computer with
-  one for that project stays where it was, and says so. **Work on this PR** and a stashed prompt about another
-  pull request put the draft that is there in the stash first, files and chips included. When the stash cannot
-  take it, nothing changes and rein says why. The same pull request at another commit is another one.
+- **A prompt and its pull request are one**, with the files and chips beside them (ADR-270 has the rule for a whole
+  draft). A draft that is there, be it only a pull request without words, is changed by none that arrives.
+  - One that moves to a computer with a draft for that project stays where it was, and says so.
+  - **Work on this PR** and a stashed prompt take the place of the draft that is there, which goes to the stash
+    first, whole. When the stash cannot take it, nothing changes and rein says why. rein's own prompt for
+    another pull request, as the button left it, is replaced without that. While the draft that is there is
+    starting, the button changes nothing and says so.
+  - Of the same pull request at the same commit there is one draft: the button leaves the one that is there.
+    At another commit it is another pull request.
 - **A computer that cannot start on one waits.** Where rein is too old for it, the draft keeps it and Start waits: an
   agent never works in the person's own checkout because the pull request got lost.
 - **A thread starts on a new branch, always.** The daemon fetches the pull request's own ref
@@ -20386,18 +20390,34 @@ checkout of something else.
     fork's; the same goes for a filter or an ssh wrapper that is a script of the project. The checkout is marked
     in git's own record of it (`rein-held`, beside the owner token), before its first file is written. The mark is looked at
     together with the token wherever a create or restore asks what is at the path, and a thread's record
-    takes both from there. Every git
-    `rein-daemon` runs in a folder comes from two constructors, and both look for the mark (`git/held.rs`). There
-    git gets no hooks, no filter but Git LFS (which cleans, but fetches nothing), and none of the person's own
-    commands that lead into the checkout; other commands of theirs stay. A config that cannot be read makes git
-    refuse. The project keys of `rein-memory`, the remotes of `rein-forge` and the skill downloads of
-    `rein-skills` build their own git. They only ask for paths, commits and settings, or clone elsewhere, and
-    run nothing of a checkout. It covers the git button, too: a commit or push there runs no hook.
-  - *Only what the checkout names is taken away.* A command is read as git's shell reads it (`git/held_commands.rs`):
-    quotes, escapes, variables, `~`, and Windows and WSL paths. So a credential helper under `Program Files`
-    stays, and so does an interpreter with a script outside the checkout. What leads in is a relative path, a
-    path in the checkout, a runner such as `npx` or `make`, and what only the shell would know. In its place comes
-    git's own default, or a command that does nothing or fails.
+    takes both from there. The git that
+    looks at, changes or fetches for a thread's checkout comes from two constructors in `worktrees/git.rs`, and both
+    look for the mark (`git/held.rs`). There
+    git gets no hooks, no filter but Git LFS (which cleans, but fetches nothing), and the person's own commands only
+    where they cannot lead into the checkout (next point). A config that cannot be read makes git refuse. It covers
+    the git button, too: a commit or push there runs no hook. Git that is built elsewhere does not look for the
+    mark: `projects.rs` and `projects/clone.rs` (make, clone and recognise a project), the project keys of `rein-memory`, the remotes of
+    `rein-forge` and the skill downloads of `rein-skills`. None of these checks out, commits or fetches in a thread's
+    checkout.
+  - *No command of the person's is read to find out what it does.* What it needs decides (`git/held.rs`):
+    - A credential helper, `core.sshCommand`, an editor, a trailer's command, `gpg.ssh.defaultKeyCommand` and
+      `core.alternateRefsCommand` need nothing of the checkout. They run unchanged, after a `cd` to the person's
+      home (or `/`). There a relative path, a script given to an interpreter, a relative entry of a `PATH` they
+      set and a program that starts another one find nothing of the fork's. Git gives these to a shell and
+      adds its arguments at the end, so the last command still gets them. Helpers are written again as a whole
+      list, each kind (`!command`, a path, the end of a name) as the command git makes of it, and an empty one
+      still forgets those before it. Git tells by the first word how to talk to an ssh, so for `ssh`, `plink` and
+      `tortoiseplink` rein sets `ssh.variant`, unless the person did.
+    - A filter other than Git LFS, `diff.external`, a diff driver's command or textconv, a merge driver, a hook, the
+      file monitor, every pager and `interactive.diffFilter` work on the checkout's files or are not needed. They are
+      off, wherever they point. In their place comes what git does without them. A binary file with a textconv shows
+      as one line. `merge.<name>.driver = true` stays.
+    - `core.askPass`, `gpg.program` and its variants, `core.gitProxy` and a remote's `uploadpack` and `receivepack`
+      name a program. An absolute path outside the checkout stays, and so does a bare name, which is found through
+      the entries of `PATH` that are absolute and outside. Anything else is left out: no prompt, no signature (and so
+      no commit), no proxy, git's own name. A row in the thread says once which settings those are and what to write.
+    - Git takes the last value of a setting that is there more than once, so that one is looked at. The helpers
+      add up, the first proxy that fits wins, and a pager's `false` does not forget the command before it.
   - *The harness does without the project's configuration*: settings, hooks, permission rules, plugins, MCP
     servers, commands, agents and environment. `SessionSpec::foreign` says so for every start, since a thread,
     a fork, a side chat, a subagent, a workflow and a schedule all start their sessions in one place. The person's own
@@ -20489,7 +20509,13 @@ checkout of something else.
 - With a language server plugin off, its skills and commands are missing in that thread, too.
 - The switches are other programs' promises. A new version of a harness that reads more needs a new look.
 
-**Rejected.** Reusing the worktree that already holds a pull request (two threads would write to one checkout);
+- A command of the person's that goes back into the repository by itself, with `git rev-parse --show-toplevel` or
+  `$OLDPWD`, runs what it finds there. That is what they wrote, and it is left alone.
+- In a held checkout a person sees plain diffs and git's own merges, without their pager. A git before 2.31 cannot be
+  told about a credential helper for an address with a `=` in it, and refuses there.
+
+**Rejected.** Reading the person's commands to tell which ones lead into the checkout (three rounds of review each
+found one that did and one that was taken away for nothing); reusing the worktree that already holds a pull request (two threads would write to one checkout);
 checking out the pull request's own branch name (it may exist locally with other commits); a merge button that
 enables auto-merge or a merge queue (both act later, on commits nobody looked at); a confirmation dialog (the
 second click is in the same place and names the effect); agent tools for any of this; guessing a fork from the
@@ -20734,17 +20760,28 @@ not in the app, which trusted only the system's authorities.
   a thread that still hangs to its call. The limit of five waiting shares bounds those: a share that ended
   this way waits for the person like any other.
 - **The inbox lets go last.** The page marks the words done, once, when they are durable elsewhere: the draft
-  (`newThreadDraftKept`) or its stash is in the device's storage, or the daemon took the start with them. Or when
-  the person empties the box. In a full or blocked storage they are on the screen alone, so the inbox keeps its
-  copy until a later save lands.
-- **The receipt goes with the words.** A start in the background empties the box before the daemon answers. Its
-  words then take their receipt along (`takeNewThreadDraftWaits`), so the next task's text does not settle it. A
-  refusal hands it to where the words go: the draft, below newer text, or the stash. Files do the same
-  (`sendAttachmentsAway`). A draft copied to another computer stays where it was, and so does its receipt. When
-  another tab's newer text takes the place of the words, nothing is acknowledged.
-- **A stash that is only in memory is no stash.** `pushStash` answers true when storage has it, and the box keeps
-  the prompt otherwise (this changes ADR-119, which kept it for the window). A prompt brought back leaves the
-  stash only when its draft is stored. Each file is let go once the
+  or its stash is in the device's storage, or the daemon took the start with them. Or when the person empties the
+  box. In a full or blocked storage they are on the screen alone, so the inbox keeps its copy until a later save
+  lands.
+- **A draft is one value** (`features/drafts/slot.ts`): its words, permission mode, pull request with the commit, files
+  and chips, and the receipts of whoever waits for it. Each part keeps its own store. One function says whether a slot
+  has a draft (`isOccupied`), one takes all of it out (`takeDraft`), one puts all of it in (`putDraft`), and one compares
+  what is stored with what should be (`isDraftStored`). A start and its refusal, the stash, a move, **Work on this PR**
+  and a share's words all go through them. A mode picked for a draft of files or chips is kept, too.
+- **Two drafts never mix.** Where one is already, the one that arrives is kept apart, and a notice says where. A
+  refused start in the background goes back to its slot when that is free, wherever the person is by then, and
+  otherwise to that slot's stash. It is not refused there: not by a full list, whose 20 are the person's own
+  limit, and not by a storage that is full or blocked. Then it is in the list for as long as the page is open, the
+  notice says that, and it is stored when storage takes it (at the next stash, or when the page is hidden).
+- **The receipt goes with the draft.** A start in the background empties the box before the daemon answers. The words
+  take their receipt along, so the next task's text does not settle it, and files stay the items they were
+  (`takeFiles`), also through a second start and refusal. The receipt is settled when the daemon accepts, when the stash
+  is stored, or by the draft they are in again. A draft copied to another computer stays where it was, and so do its
+  receipt and its files: an upload is one computer's. When another tab's newer text takes the place of the words,
+  nothing is acknowledged.
+- **A stash that is only in memory is no stash.** For what the person puts aside, `pushStash` answers true when storage has
+  it, and the box keeps the prompt otherwise (this changes ADR-119, which kept it for the window). A prompt brought back
+  leaves the stash only when all of its draft is stored. Each file is let go once the
   tray's own storage holds it (`whenAttachmentKept`: its bytes while small, else its reference
   after the upload). An app killed before that asks again at the next start, for what is left. A share
   nobody placed goes after seven days.

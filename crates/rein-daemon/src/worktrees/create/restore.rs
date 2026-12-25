@@ -627,13 +627,18 @@ pub(super) struct Folders(
 );
 
 impl Folders {
+    fn folder(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let mut folders = lock(&self.0);
+        folders.retain(|_, folder| Arc::strong_count(folder) > 1);
+        Arc::clone(folders.entry(path.to_path_buf()).or_default())
+    }
+
     async fn hold(&self, path: &Path) -> FolderHold {
-        let folder = {
-            let mut folders = lock(&self.0);
-            folders.retain(|_, folder| Arc::strong_count(folder) > 1);
-            Arc::clone(folders.entry(path.to_path_buf()).or_default())
-        };
-        folder.lock_owned().await
+        self.folder(path).lock_owned().await
+    }
+
+    fn try_hold(&self, path: &Path) -> Option<FolderHold> {
+        self.folder(path).try_lock_owned().ok()
     }
 
     /// Whether somebody is checking `path` out again right now.
@@ -651,6 +656,11 @@ impl WorktreeCreator {
     /// it back (ADR-267).
     pub(crate) async fn hold_folder(&self, path: &Path) -> FolderHold {
         self.restoring.hold(path).await
+    }
+
+    /// [`Self::hold_folder`], unless somebody has it.
+    pub(crate) fn try_hold_folder(&self, path: &Path) -> Option<FolderHold> {
+        self.restoring.try_hold(path)
     }
 
     /// How `target` can come back; `None` while its checkout is there.
