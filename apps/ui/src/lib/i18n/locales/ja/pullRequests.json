@@ -88,12 +88,14 @@
     "label": "プルリクエスト",
     "failed": "このプルリクエストを読み込めませんでした",
     "noDetail": "Forge から詳細が返されませんでした。",
+    "notRead": "#{{number}} を読み込み直せなかったため、このページは最新でない可能性があります。",
     "back": "一覧に戻る",
     "breadcrumb": "パンくずリスト",
     "commits_other": "{{count, number}} 件のコミット",
     "openedBy": "{{author}} が作成（{{when}}）",
     "openedByNow": "{{author}} が作成（たった今）",
     "onForge": "{{forge}} の {{repo}}",
+    "stateUnknown": "状態不明",
     "openOn": "{{forge}} で開く"
   },
   "tabs": {
@@ -108,6 +110,7 @@
     "noDescription": "説明はありません。",
     "loading": "コメントを読み込み中…",
     "failed": "コメントを読み込めませんでした",
+    "notRead": "コメントを読み込み直せなかったため、最新のものが表示されていない可能性があります。",
     "sending": "送信中…",
     "line": "{{line}} 行目",
     "resolved": "解決済み",
@@ -183,6 +186,7 @@
   },
   "actions": {
     "loading": "できる操作を読み込んでいます",
+    "reading": "結果を読み込んでいます…",
     "failed": "ここでできる操作を読み込めませんでした。",
     "moved": "このページを開いた後に新しいコミットがプッシュされました。",
     "reload": "表示する",
@@ -215,7 +219,8 @@
     "approving": "承認中…",
     "requestChanges": "変更を依頼",
     "requesting": "依頼中…",
-    "requestNeedsBody": "先に変更してほしい点を書いてください",
+    "requestNeedsBody": "変更をリクエストするには、先に変更してほしい点を書いてください。",
+    "resolveBlocked": "ここでは会話を解決済みにできません。{{reason}}",
     "block": {
       "unsupported": "{{forge}} の API ではできません。",
       "not_permitted": "このアカウントには、このリポジトリでの権限がありません。",
@@ -262,7 +267,7 @@
     "reviewWithoutComment": "レビューは反映されましたが、コメントは投稿されませんでした。",
     "reviewWithoutCommentBody": "本文は入力欄に残っています。コメントとして投稿してください。",
     "actFailed": "#{{number}} は変更されませんでした。",
-    "actUnknown": "#{{number}} の結果を確認できませんでした。現在の状態を表示します。",
+    "actUnknown": "#{{number}} の結果を確認できませんでした。状態を読み込めしだい、ページに表示します。",
     "openThread": "スレッドを開く"
   },
   "linked": {

@@ -20102,6 +20102,14 @@ OAuth answered 401, and the row said so with no way forward. Claude threads run 
   new status value and no `hello` flag are needed.
 - **Sign-ins do not sync.** Refresh tokens rotate, so two computers with one sign-in would sign each other
   out.
+- **The page belongs to one computer.** A synced server has the same id everywhere, so the id does not say
+  whose link or address a card holds. Another computer in front starts the page afresh, open dialogs
+  included. Every request of `features/mcp/store.ts` stays with the client it started on, however many
+  steps it takes, and its answer, or what a refusal puts back, never enters another computer's list.
+- **The card says nothing it does not know.** A sign-in declined in the browser sends the page nothing, so
+  **Start again** is always beside the link. The link goes when it runs out. Starting again that fails keeps
+  the link before, since the daemon still waits for that one. Signing out asks for a second press
+  (ADR-266).
 - **No migration.** Everything is in the secret store, cut into entries of 1000 characters, since Windows
   holds 2560 bytes in one.
 
@@ -20153,9 +20161,15 @@ checkout of something else.
 - **rein never passes over a rule.** The daemon reads the same answer again before a merge and refuses a
   blocked one, because an administrator's token would otherwise merge past GitHub's branch protection. Azure's
   `bypassPolicy` is always sent as false.
-- **A merge takes a second click** in the same place, after a sentence that says what it does. A double click
-  is one click, and any change in between (the head, the method, a new reason) takes the first one back.
-  Closing asks the same way only where it is final (Bitbucket).
+- **A merge takes a second press** in the same place, after a sentence that says what it does. Any change in
+  between (the head, the base, the method, a new reason) takes the first one back. Closing asks the same way
+  only where it is final (Bitbucket).
+- **One second press, for everything that asks in place** (`components/common/twoStep.tsx`): merging, a
+  final close, an MCP sign-out or unshare, and removing an SSH computer. It counts only after 0.6 s without
+  a press, and every press inside that starts the wait again. A click count cannot tell them apart: a
+  keyboard's clicks have none, and iOS sends a double tap as two single ones. A held key presses nothing at
+  all. The sentence fills a live region that was there before, the button names it, and Cancel or Escape
+  gives the focus back to the button. What asks in a dialog keeps doing so.
 - **A person's own act.** Both writes need the `approve` scope from a paired device, and no agent tool offers
   them: an agent that may merge would turn "won't push without approval" into a sentence nobody can rely on.
   Each attempt is one line in `forge-audit.jsonl` with the commit and its outcome: `done`, `refused`,
@@ -20170,8 +20184,23 @@ checkout of something else.
   outcome stays `unknown`, the message says so, and the page reads the pull request again. The pull request
   read after any action is stored on its thread links at once, so a merge settles its threads on the next
   sweep.
+- **The page shows no state it could not confirm.** When an answer is lost, or comes without the pull
+  request, the page reads it again. Until it has, the state reads **State unknown** and no action is offered.
+  The page itself stays, with what is typed on it: a later read replaces what is shown only once it
+  answers, a failed one says so above it, and a reconnect tries again without a press. Such a read never
+  brings a newer head to the screen; only the person's **Show them** does.
+- **A write belongs to its pull request, not to the page** (`features/forge/prWrites.ts`), by computer and
+  account. Leaving the page does not forget a running action, comment, reply, re-run or hand-over, nor
+  allow a second one beside it, and the page that is open when the answer comes shows it. Words being
+  posted are kept on the device until the answer, and come back to the box when it never came (ADR-260).
 - **A review comment that is not posted is a notice.** GitLab, Bitbucket and Azure DevOps take the verdict and
   its text in two requests. When the second fails, the verdict counts, so the text stays in the box.
+- **The pull request is part of the draft**, saved with its text and its permission mode (`lib/drafts.ts`),
+  and there without text, too. It is not state of the view or of what opened it, so it goes where the draft
+  goes: another layout, a reload, a draft parked under a dialog, the prompt stash, a start in the
+  background that was refused, a move to another computer. **Work on this PR** puts it there once, and so
+  taking it out lasts. On a computer whose rein cannot start on one, the draft keeps it and Start waits: an
+  agent never works in the person's own checkout because the pull request got lost.
 - **A thread starts on a new branch, always.** The daemon fetches the pull request's own ref
   (`refs/pull/N/head`, `refs/merge-requests/N/head`, else the source branch) with an explicit refspec into a
   private ref, proves it is the commit the person saw, and makes `<prefix>/pr-N` there, or `pr-N-2` when that
@@ -20192,7 +20221,7 @@ checkout of something else.
 - **Not knowing counts as a fork.** `on_pull_request` is a column of its own beside the record. A thread that
   has it and whose record is missing, cannot be read or does not say is held to the rule, even when the pull
   request was the repository's own. Threads from before these fields never started on a pull request.
-- **Run setup is the way out.** The thread menu offers it while a setup is held back (`setup_held` in the git
+- **Run setup is the way out.** The thread menu, also a row's, offers it while a setup is held back (`setup_held` in the git
   status, whose presence says the daemon serves `SetUpWorktree`), and asks first, since it is somebody
   else's code. It needs the `terminal` scope, as running a project action does. It runs the checkout hook by
   checking `HEAD` out in place, which changes no file and no branch, then the submodules, and then starts the
@@ -20212,6 +20241,7 @@ checkout of something else.
 - A closed GitHub draft now reads as closed, not as a draft, so closing one shows and its threads can settle.
 - After **Run setup** the choice covers what the fork's branch gets later in that worktree, too: rein does not
   look at each commit.
+- Words posted with a lost answer come back to the box though they may have been posted. The person sees both.
 - The rule is about what rein starts by itself. A commit or push from the git button runs the repository's
   hooks as git does, and so do the agent's own commands.
 - Once a fork's thread is deleted, nothing says any more whose code its folder or branch holds.
@@ -20271,7 +20301,8 @@ Since ADR-264 a removal can be undone, except for the files git ignores.
   drive, could only be deleted in place, with no last look and no way back. It stays.
 - **The branch is never deleted**, and nothing is fetched or pushed.
 - **Settings shows both sides**: the last 50 removals, and every worktree the last check kept with its
-  reason. `GetWorktreeCleanup` (View scope) answers it from `worktree-cleanup.json`.
+  reason. `GetWorktreeCleanup` (View scope) answers it from `worktree-cleanup.json`. The page reads it again
+  after the setting changes, and every minute until the first check is in.
 
 ### Consequences
 
@@ -20457,8 +20488,10 @@ not in the app, which trusted only the system's authorities.
   out, and frees its place. It cancels the request and closes the stream to let the thread go, and leaves
   a thread that still hangs to its call. The limit of five waiting shares bounds those: a share that ended
   this way waits for the person like any other.
-- **The inbox lets go last.** The page marks the words done once they are saved in the draft, and each file
-  once the tray's own storage holds it (`whenAttachmentKept`: its bytes while small, else its reference
+- **The inbox lets go last.** The page marks the words done once the draft with them is in the device's
+  storage (`newThreadDraftKept`), or the person sent or emptied it. In a full or blocked storage they are on
+  the screen alone, so the inbox keeps its copy until a later save lands. Each file is let go once the
+  tray's own storage holds it (`whenAttachmentKept`: its bytes while small, else its reference
   after the upload). An app killed before that asks again at the next start, for what is left. A share
   nobody placed goes after seven days.
 - **The person picks where, and presses Start.** The ordinary "New thread in…" chooser opens, with the wait a
@@ -20493,6 +20526,7 @@ It needs no new permission, and Android itself warns when such an authority is i
   profile only the owner can make (docs/mobile.md). The page's side is ready for it. Certificates need
   nothing there: iOS already trusts an installed root once the person turns on full trust for it.
 - Video and audio are not offered: the agents rein drives take pictures and files.
+- An app killed after the words were shown but not stored offers them again at the next start.
 - A share goes to a new thread's draft. Adding to an existing thread is left out until someone asks.
 
 **Rejected.** Handing the page the `content:` address (the grant dies with the activity, and the page would

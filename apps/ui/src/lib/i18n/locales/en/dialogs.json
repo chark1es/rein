@@ -120,7 +120,8 @@
     },
     "pull": {
       "note": "Starts on #{{number}}, {{title}}",
-      "remove": "Start without this pull request"
+      "remove": "Start without this pull request",
+      "unsupported": "rein on this computer is too old to start on a pull request. Update it, or start without #{{number}}."
     },
     "chooser": {
       "title": "New thread in…",

@@ -51,8 +51,8 @@ All notable changes to rein are recorded here. The format follows
 - **Merge, approve and close pull requests from rein**, on the desktop and on the phone. A pull request's
   page can merge it, approve it or request changes, close and reopen it, mark a draft ready and resolve
   review conversations. It offers the merge methods your repository allows, and says in words why
-  something is unavailable. A merge asks for a second click, and nothing happens when new commits
-  arrived since you looked. Agents cannot use any of this (ADR-266).
+  something is unavailable. A merge asks for a second press after a short pause, so a double tap or a held
+  key never merges, and nothing happens when new commits arrived since you looked. Agents cannot use any of this (ADR-266).
 - **Start work on an existing pull request.** **Work on this PR** starts a thread at the pull request's
   commit, on a new branch in its own worktree, and links the two. Your local branches stay as they are,
   and code from a fork runs nothing by itself, also when its worktree is restored, forked or moved to
@@ -223,6 +223,13 @@ All notable changes to rein are recorded here. The format follows
   request, Rename, Switch harness and the phone's approval sheet could carry over to the next thread or
   approval. A commit, push and pull request you started goes on in its own thread, on its own computer,
   and asks there if it needs you.
+- **A comment on its way outlives its page.** Leaving a pull request while a comment, reply or re-run is being
+  sent no longer allows a second one, and words whose answer never came, for example because the app was
+  closed, come back to the box. A dropped connection no longer replaces the page with an error.
+- **MCP servers of two computers do not mix.** A late answer from one computer, or a dialog about its server,
+  no longer reaches the other when you switch between them.
+- **A double tap does not confirm.** Unsharing an MCP server and removing an SSH computer take their second
+  press only after a short pause, like the merge button.
 - **Text pasted from Word, Excel or Pages pastes as text,** not as a picture of it.
 - **Dictation explains silence, and keeps what you said.** It says when nothing was heard or the
   microphone is muted, and keeps the screen on. When the microphone is muted partway, the words before

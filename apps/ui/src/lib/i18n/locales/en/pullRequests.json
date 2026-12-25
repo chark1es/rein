@@ -89,6 +89,7 @@
     "label": "Pull request",
     "failed": "This pull request did not load",
     "noDetail": "The forge returned no detail.",
+    "notRead": "#{{number}} could not be read again, so this page may be out of date.",
     "back": "Back to list",
     "breadcrumb": "Breadcrumb",
     "commits_one": "{{count, number}} commit",
@@ -96,6 +97,7 @@
     "openedBy": "opened by {{author}} {{when}}",
     "openedByNow": "opened by {{author}} now",
     "onForge": "{{repo}} on {{forge}}",
+    "stateUnknown": "State unknown",
     "openOn": "Open on {{forge}}"
   },
   "tabs": {
@@ -110,6 +112,7 @@
     "noDescription": "No description.",
     "loading": "Loading comments…",
     "failed": "Comments did not load",
+    "notRead": "The comments could not be read again, so the newest may be missing.",
     "sending": "sending…",
     "line": "line {{line}}",
     "resolved": "Resolved",
@@ -186,6 +189,7 @@
   },
   "actions": {
     "loading": "Loading what you can do",
+    "reading": "Reading what happened…",
     "failed": "What you can do here did not load.",
     "moved": "New commits were pushed since you opened this page.",
     "reload": "Show them",
@@ -218,7 +222,8 @@
     "approving": "Approving…",
     "requestChanges": "Request changes",
     "requesting": "Requesting…",
-    "requestNeedsBody": "Write what should change first",
+    "requestNeedsBody": "To request changes, write what should change first.",
+    "resolveBlocked": "Conversations cannot be resolved here. {{reason}}",
     "block": {
       "unsupported": "{{forge}} does not offer this through its API.",
       "not_permitted": "This account may not do this in this repository.",
@@ -265,7 +270,7 @@
     "reviewWithoutComment": "Your review counts, but its comment was not posted.",
     "reviewWithoutCommentBody": "The text is still in the box. Post it as a comment.",
     "actFailed": "Nothing changed on #{{number}}.",
-    "actUnknown": "What happened to #{{number}} is not known. The page shows its state now.",
+    "actUnknown": "What happened to #{{number}} is not known. The page shows its state once it can read it.",
     "openThread": "Open thread"
   },
   "linked": {

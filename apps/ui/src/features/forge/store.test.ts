@@ -29,7 +29,6 @@ import {
   parsePullRequestUrl,
   prWebUrl,
   removeComment,
-  replaceComment,
   requiredMark,
   rerunAction,
   reviewChip,
@@ -72,15 +71,6 @@ describe("optimistic comments", () => {
   test("append ignores a duplicate id", () => {
     const once = appendComment([], first);
     expect(appendComment(once, first)).toHaveLength(1);
-  });
-
-  test("replace swaps the temporary entry in place", () => {
-    const temporary = { ...first, comment_id: "tmp_1" };
-    const updated = replaceComment([first, temporary], "tmp_1", {
-      ...first,
-      comment_id: "c2",
-    });
-    expect(updated.map((item) => item.comment_id)).toEqual(["c1", "c2"]);
   });
 
   test("remove drops only the failed id", () => {

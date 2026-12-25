@@ -376,15 +376,6 @@ export function appendComment<T extends { comment_id: string }>(items: T[], item
     : [...items, item];
 }
 
-/** Replaces a temporary id with the daemon's authoritative comment. */
-export function replaceComment<T extends { comment_id: string }>(
-  items: T[],
-  temporaryId: string,
-  item: T,
-): T[] {
-  return items.map((candidate) => (candidate.comment_id === temporaryId ? item : candidate));
-}
-
 /** Removes a failed optimistic comment, or every copy of one id. */
 export function removeComment<T extends { comment_id: string }>(
   items: T[],

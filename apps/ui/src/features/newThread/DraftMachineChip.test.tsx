@@ -114,6 +114,21 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("DraftMachineChip", () => {
+  it("moves the draft with its pull request, words or not (ADR-266)", () => {
+    const pull = {
+      repo: { forge: "github", base_url: "https://github.com", owner: "acme", repo: "api" },
+      number: 7,
+      headSha: "abc1234",
+      title: "Fix the widget",
+    } as const;
+    render(<DraftMachineChip preset={projectDraft} text="" pull={pull} fallback={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "Studio" }));
+    expect(app.openNewThreadOn).toHaveBeenCalledWith(
+      expect.objectContaining({ machine: STUDIO }),
+      expect.objectContaining({ pull }),
+    );
+  });
+
   it("shows the host chip alone while one computer is connected", () => {
     app.state.connected = ["local"];
     render(<DraftMachineChip preset={projectDraft} text="" fallback={<span>host chip</span>} />);

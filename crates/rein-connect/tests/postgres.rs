@@ -2956,6 +2956,7 @@ async fn a_working_update_is_deduped_and_goes_to_android_only() {
     assert_eq!(
         keys,
         vec![
+            "at",
             "body",
             "count",
             // Sent beside `rein_alert` for a 1.x phone app (ADR-066).

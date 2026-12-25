@@ -33,6 +33,8 @@ export function pageFinder(
   tab: string,
   show: (matches: PageMatches | null) => void,
 ): PageFinder {
+  /** The text in the bar, which a page that finished loading is searched for. */
+  let wanted = "";
   /** The text the page is searched for now; empty when it is not. */
   let searched = "";
   /** The page may hold marks of a search, to take off at its end. */
@@ -76,6 +78,11 @@ export function pageFinder(
       // Another page: its matches are not known, and the old search is gone.
       searched = "";
       if (event.kind === "loading") say(null);
+      else if (wanted !== "") {
+        // One asked while it loaded searched a page that was not there yet.
+        waiting = { text: wanted, back: false };
+        void send();
+      }
     } else if (event.kind === "found" && searched !== "") {
       const { current, total } = event;
       const matches = { found: total > 0, count: { current, total } };
@@ -91,6 +98,7 @@ export function pageFinder(
 
   return {
     find: (text, back = false) => {
+      wanted = text;
       waiting = { text, back };
       void send();
     },

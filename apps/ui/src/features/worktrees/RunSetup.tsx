@@ -3,8 +3,12 @@ import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { MenuItem } from "@/components/ui/menu";
+import { gitActionsApi } from "@/features/git-actions/store";
+import { joinSentences } from "@/lib/i18n/sentences";
+import { summaryOf, useApp } from "@/lib/store/appStore";
+import { stableThreadId } from "@/lib/store/machines";
 import { useSetupHeld } from "./missingWorktree";
-import { askToRunSetup, runSetup, useSetupAsked, useSetupRunning } from "./worktreeSetup";
+import { askToRunSetup, runSetup, type SetupAsked, useSetupRunning } from "./worktreeSetup";
 
 /**
  * **Run setup…** in the thread menu, while the thread's worktree holds a
@@ -28,21 +32,28 @@ export function RunSetupItem({ threadId }: { threadId: string }) {
   );
 }
 
-/** The question before it runs: it is somebody else's code. */
-export function RunSetupDialog({ threadId }: { threadId: string }) {
+/**
+ * The question before it runs: it is somebody else's code. The shell mounts
+ * it once, since a thread's row asks as well, with no pane of that thread open.
+ */
+export function RunSetupDialog({ asked }: { asked: SetupAsked }) {
   const { t } = useTranslation("thread");
-  const open = useSetupAsked(threadId);
+  const { threadId, machine } = asked;
+  const title = useApp((state) => summaryOf(stableThreadId(threadId, machine), state)?.title);
   return (
     <ConfirmDialog
-      open={open}
+      open
       tone="default"
       title={t("worktreeSetup.title")}
-      description={t("worktreeSetup.body")}
+      description={joinSentences([
+        title ? t("worktreeSetup.about", { title }) : null,
+        t("worktreeSetup.body"),
+      ])}
       confirmLabel={t("worktreeSetup.run")}
       onOpenChange={(next) => {
         if (!next) askToRunSetup(null);
       }}
-      onConfirm={() => void runSetup(threadId)}
+      onConfirm={() => void runSetup(threadId, gitActionsApi(machine))}
     />
   );
 }

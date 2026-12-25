@@ -6672,6 +6672,20 @@ dl.q-tool-io-in {
 .q-pr-acts .q-pr-why {
   margin: 0;
 }
+/* Over the page, when what it shows could not be read again. */
+.q-pr-stale {
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 16px 32px 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+}
+@media (max-width: 639px) {
+  .q-pr-stale {
+    padding: 12px 16px 0;
+  }
+}
 .q-pr-labels {
   display: flex;
   flex-wrap: wrap;
