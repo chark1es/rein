@@ -1277,7 +1277,7 @@ function IssueDetail({
   const postComment = () =>
     run(async () => {
       if (!comment.trim()) return;
-      draft.write("");
+      const settle = draft.send(comment);
       try {
         if (repo) {
           const posted = await api().commentForgeIssue(row.accountId, repo, number, comment);
@@ -1288,8 +1288,9 @@ function IssueDetail({
             current ? { ...current, comments: [...current.comments, posted] } : current,
           );
         }
+        settle(true);
       } catch (cause) {
-        draft.restore(comment);
+        settle(false);
         throw cause;
       }
     });

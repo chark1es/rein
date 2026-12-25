@@ -14,9 +14,17 @@
   .local/MagicDNS" there. Those are exactly the candidates a phone needs to
   reach a daemon on the LAN or a tailnet, and falling back to the relay because
   the OS vetoed the LAN socket breaks "relay and Tailscale at the same time".
-  The base config therefore permits cleartext for every host; TLS verification
-  for https/wss still uses the system trust anchors. See docs/mobile.md and
-  docs/transport.md.
+  The base config therefore permits cleartext for every host. See
+  docs/mobile.md and docs/transport.md.
+
+  TLS trusts the system's certificate authorities and the ones the person (or
+  their employer) installed on the phone, so a self-hosted rein-connect behind
+  a private CA works as it does in Chrome (ADR-270). The price: whoever holds
+  such a CA's key and sits on the network can read and change traffic to
+  rein-connect, sign-in tokens included. Naming "user" here also turns off
+  Android's certificate transparency checks for every host. Sessions with a
+  computer keep their own Noise keys. The server's address is the person's
+  choice at run time, so a <domain-config> cannot name it.
 
   The debug source set keeps its own permissive config; this file is the one
   release builds ship.
@@ -25,6 +33,7 @@
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
+            <certificates src="user" />
         </trust-anchors>
     </base-config>
 </network-security-config>

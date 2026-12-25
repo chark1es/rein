@@ -133,6 +133,19 @@ export class GitActionsApi {
     return response.status;
   }
 
+  /**
+   * Runs the setup a fork's checkout was made without. Only for a daemon whose
+   * status says `setup_held`.
+   */
+  async setUpWorktree(threadId: string): Promise<GitThreadStatus> {
+    const response = await this.call(
+      { type: "set_up_worktree", thread_id: threadId },
+      "git_status",
+      { timeoutMs: COMMIT_TIMEOUT_MS },
+    );
+    return response.status;
+  }
+
   async commit(
     threadId: string,
     message: string,

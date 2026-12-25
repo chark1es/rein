@@ -513,7 +513,9 @@ OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
   whether the child marked them or not, commands left running, open terminals,
   helpers that share the folder, and any other program that works in it. When
   that cannot be read, the worktree stays.
-  rein never commits for the child, so ask it to commit its work.
+  rein never commits for the child, so ask it to commit its work. When the parent works on
+  [code from a fork](worktrees.md#code-from-a-fork), the child's checkout is held back like its own, and so is
+  the project's agent configuration.
 
 There is no automatic merge. A parent that wants the work uses the branch name
 shown in the subagent view.

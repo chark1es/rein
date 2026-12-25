@@ -228,3 +228,111 @@ async fn a_fresh_session_run_is_refused_while_messages_are_held() {
     assert!(session_is_live(&manager, &thread_id).await);
     manager.shutdown().await;
 }
+
+fn scheduled_run(task: &str, model: &str) -> ScheduledRun {
+    ScheduledRun {
+        task_id: rein_protocol::ScheduleTaskId::new(task),
+        model: model.into(),
+        reasoning_effort: None,
+        fast: None,
+    }
+}
+
+/// A held queue keeps one run per task, with the newer prompt, and neither the
+/// thread nor the messages ahead take the task's model (ADR-268).
+#[tokio::test]
+async fn a_held_queue_keeps_one_run_per_task() {
+    let (manager, thread_id, _sent, _workspace) = stopped_thread(&["one"]).await;
+    let send = async |task: &str, text: &str| {
+        manager
+            .send_scheduled_message(
+                &thread_id,
+                text.to_owned(),
+                None,
+                scheduled_run(task, "task-model"),
+            )
+            .await
+            .expect("scheduled run")
+            .queued_message_id
+            .expect("it waits")
+    };
+    let first = send("sch_a", "nightly").await;
+    assert_eq!(send("sch_a", "nightly, edited").await, first);
+    assert_ne!(send("sch_b", "weekly").await, first);
+    assert_eq!(
+        waiting(&manager, &thread_id).await,
+        ["one", "nightly, edited", "weekly"]
+    );
+    let meta = manager.thread_meta(&thread_id).await.expect("meta");
+    assert_ne!(meta.model, "task-model");
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_scheduled_run_does_not_wait_behind_a_pause_or_a_question() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let manager = open_test_manager(FakeHarness::with_events(running_script()), host.clone()).await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .expect("create");
+    wait_for_running_turn(&mut events).await;
+    let thread_id = created.thread_id;
+    let task = rein_protocol::ScheduleTaskId::new("sch_a");
+    let handle = manager.inner.handle(&thread_id).await.expect("handle");
+    let working = handle.lock().await.state.agent_state;
+
+    for (state, place) in [
+        (working, ScheduledRunPlace::BehindTurn),
+        (AgentState::AwaitingApproval, ScheduledRunPlace::NeedsPerson),
+        (AgentState::RateLimited, ScheduledRunPlace::LimitPaused),
+        (AgentState::Scheduled, ScheduledRunPlace::LimitPaused),
+    ] {
+        handle.lock().await.state.agent_state = state;
+        assert_eq!(
+            manager.scheduled_run_place(&thread_id, &task).await,
+            place,
+            "{state:?}"
+        );
+    }
+    handle.lock().await.state.agent_state = working;
+    manager
+        .note_scheduled_turn(&thread_id, &created.turn_id, &task)
+        .await;
+    assert_eq!(
+        manager.scheduled_run_place(&thread_id, &task).await,
+        ScheduledRunPlace::OwnRun
+    );
+    manager.shutdown().await;
+}
+
+/// A start the journal refuses leaves the thread on the person's settings.
+#[tokio::test]
+async fn a_start_that_is_not_recorded_gives_the_settings_back() {
+    let (manager, thread_id, _sent, _workspace) = stopped_thread(&[]).await;
+    let handle = manager.inner.handle(&thread_id).await.expect("handle");
+    let mut record = handle.lock().await;
+    let before = ThreadSettings::of(&record.meta);
+    let snapshot = record.start_snapshot();
+    let mut run = scheduled_run("sch_a", "task-model");
+    run.reasoning_effort = Some("high".into());
+    run.fast = Some(true);
+    let window = record.context_window;
+    let harness = record.meta.harness;
+    manager
+        .inner
+        .learn_context_window(harness, "task-model", 400_000);
+    let learned = manager.inner.run_window(&record, Some(&run));
+    record.take_run_settings(&run, learned);
+    assert_eq!(record.meta.model, "task-model");
+    assert_eq!(record.context_window, Some(400_000), "the meter has a size");
+    assert_eq!(record.meta.reasoning_effort.as_deref(), Some("high"));
+    assert!(record.meta.fast);
+    record.restore_start(snapshot);
+    assert_eq!(ThreadSettings::of(&record.meta), before);
+    assert_eq!(record.context_window, window);
+    drop(record);
+    manager.shutdown().await;
+}

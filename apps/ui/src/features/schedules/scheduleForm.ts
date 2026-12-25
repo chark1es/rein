@@ -13,6 +13,8 @@ import type {
   ScheduleRun,
   ScheduleSpec,
   ScheduleTask,
+  WebhookFilter,
+  WebhookFilterOp,
 } from "@/gen";
 import { activeLocale, i18n } from "@/lib/i18n";
 
@@ -24,7 +26,8 @@ export type ScheduleField =
   | "model"
   | "prompt"
   | "timezone"
-  | "schedule";
+  | "schedule"
+  | "filters";
 export type ScheduleFormErrors = Partial<Record<ScheduleField, string>>;
 type CronField = "minute" | "hour" | "dayOfMonth" | "month" | "dayOfWeek";
 
@@ -83,6 +86,51 @@ export function placeholderHint(entry: (typeof WEBHOOK_PLACEHOLDERS)[number]): s
     : i18n.t(`settings:schedules.placeholders.${entry.id}`);
 }
 
+/** The most filters the daemon keeps on one task (`MAX_WEBHOOK_FILTERS`). */
+export const MAX_WEBHOOK_FILTERS = 16;
+
+/** The tests a filter can make, in the order the editor offers them. */
+export const WEBHOOK_FILTER_OPS: WebhookFilterOp[] = ["equals", "not_equals", "contains", "exists"];
+
+/** A filter's test in the editor's words. */
+export function filterOpLabel(op: WebhookFilterOp): string {
+  return i18n.t(`settings:schedules.filters.ops.${op}`);
+}
+
+/** The filters as they are saved: a path may be typed like its placeholder, in braces. */
+export function savedFilters(filters: readonly WebhookFilter[]): WebhookFilter[] {
+  return filters.map(({ path, op, value }) => ({
+    path: path
+      .trim()
+      .replace(/^\{\{(.*)\}\}$/, "$1")
+      .trim(),
+    op,
+    value: op === "exists" ? "" : value,
+  }));
+}
+
+/** Why the filters cannot be saved, naming the first row at fault. */
+export function filterProblem(filters: readonly WebhookFilter[]): string | null {
+  const t = i18n.getFixedT(null, "settings", "schedules.validate");
+  for (const [index, { path, op, value }] of filters.entries()) {
+    const row = index + 1;
+    if (!/^(body|headers|query)\../.test(path)) return t("filterPath", { row });
+    if (op !== "exists" && !value.trim()) return t("filterValue", { row });
+  }
+  return null;
+}
+
+/** What the filters of a webhook task have ignored, for the list. */
+export function filteredText(task: ScheduleTask): string | null {
+  const seen = task.webhook_filtered;
+  if (!seen) return null;
+  return i18n.t("settings:schedules.filters.ignored", {
+    count: seen.count,
+    when: formatDateTime(new Date(seen.last_at)),
+    path: seen.path,
+  });
+}
+
 /** A blank draft for a new task. */
 export function emptyDraft(host: string, timezone: string): ScheduleDraft {
   return {
@@ -116,6 +164,7 @@ export function draftOf(task: ScheduleTask): ScheduleDraft {
     runtime_mode: task.runtime_mode,
     prompt: task.prompt,
     schedule: task.schedule,
+    ...(task.webhook_filters === undefined ? {} : { webhook_filters: task.webhook_filters }),
     timezone: task.timezone,
     destination: task.destination,
     enabled: task.enabled,
@@ -229,6 +278,9 @@ export function validateDraft(draft: ScheduleDraft): ScheduleFormErrors {
   } else if (schedule.kind === "cron") {
     const problem = cronProblem(schedule.expression);
     if (problem) errors.schedule = problem;
+  } else if (schedule.kind === "webhook") {
+    const problem = filterProblem(draft.webhook_filters ?? []);
+    if (problem) errors.filters = problem;
   }
   return errors;
 }

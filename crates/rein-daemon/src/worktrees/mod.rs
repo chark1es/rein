@@ -19,6 +19,7 @@
 //! stored. Clearing removes checkouts from disk and, for owned entries, the
 //! `rein/` branch rein created.
 
+pub mod cleanup;
 pub mod create;
 pub(crate) mod git;
 pub(crate) mod ownership;
@@ -135,6 +136,8 @@ struct Inner {
     /// unchanged (ADR-125). The flag says the computation finished; a
     /// timed-out one is never reused.
     listing: Arc<Coalescer<u64, (Vec<TrackedWorktree>, bool)>>,
+    /// The automatic cleanup and what it did (ADR-267).
+    cleanup: cleanup::Cleanup,
 }
 
 /// How long a worktree listing is reused while nothing it reads outside git
@@ -476,6 +479,7 @@ impl WorktreeTracker {
         store: WorktreeStore,
     ) -> Self {
         let subagents_root = git::norm(&data_dir.join("subagents"));
+        let cleanup = cleanup::Cleanup::open(&data_dir);
         Self {
             inner: Arc::new(Inner {
                 threads,
@@ -498,6 +502,7 @@ impl WorktreeTracker {
                 listing: Arc::new(Coalescer::with_reusable(LISTING_TTL, 4, |(_, complete)| {
                     *complete
                 })),
+                cleanup,
             }),
         }
     }
@@ -562,6 +567,11 @@ impl WorktreeTracker {
     pub async fn shutdown(&self) {
         self.inner.closed.store(true, Ordering::Relaxed);
         if let Some(handle) = lock(&self.inner.watcher).take() {
+            handle.abort();
+        }
+        // A removal under way sees the flag and puts its folder back, or the
+        // next start finishes it from its record (ADR-208).
+        if let Some(handle) = lock(&self.inner.cleanup.task).take() {
             handle.abort();
         }
     }
@@ -2156,6 +2166,9 @@ struct Prepared {
     /// Which registration it had then ([`row_identity`]): the one the row was
     /// about.
     identity: Option<String>,
+    /// The automatic cleanup's checks once the checkout is moved aside
+    /// (ADR-267); `None` for a clear a person asked for.
+    last_look: Option<cleanup::LastLook>,
 }
 
 /// The sha `refs/heads/<branch>` points at; `None` when the branch is gone.
@@ -2433,7 +2446,7 @@ pub(crate) fn worktree_remove_within(
         args.push(OsStr::new("--force"));
     }
     args.push(path.as_os_str());
-    git::run_with_timeout(repo, args, limit).map(|_| ())
+    git::run_on_checkout(repo, path, args, limit).map(|_| ())
 }
 
 /// Whether two paths name the same directory entry (without following a final
@@ -2902,7 +2915,11 @@ fn prepare(
     if identity != entry.identity && identity.as_deref() != Some(UNREGISTERED) {
         return Err(NOT_AS_SHOWN.into());
     }
-    Ok(Prepared { was_dir, identity })
+    Ok(Prepared {
+        was_dir,
+        identity,
+        last_look: None,
+    })
 }
 
 /// Removes one entry from disk and settles its owned branch. Blocking.
@@ -2959,10 +2976,17 @@ fn execute(
     // is seen. Only a flip repeats the nested-checkout scan.
     verify_current(entry, &registrations, &common, exists, force, flipped)?;
     let picked = prepared.identity.as_deref();
+    let trash = trash::trash_dir_for(&path, trash_roots);
+    let last_look = prepared.last_look.as_ref();
+    if last_look.is_some() {
+        cleanup::refuse_without_move(exists, trash.as_ref())?;
+    }
     if exists {
         let admin = own_admin_dir(&registrations, &path)?;
-        match trash::trash_dir_for(&path, trash_roots) {
-            Some(trash) => remove_by_moving(&repo, &path, &trash, force, picked, admin)?,
+        match trash {
+            Some(trash) => {
+                remove_by_moving(&repo, &path, &trash, force, picked, admin, last_look)?;
+            }
             None => remove_in_place(&repo, &path, force, picked, admin)?,
         }
     } else {
@@ -3126,7 +3150,8 @@ const NOT_PROVEN: &str = "could not confirm the folder is this worktree's checko
 ///    [`ownership::may_delete`] is asked about it: the registration is still the
 ///    one that was picked, without force there is nothing in it git would call
 ///    work, and no program works inside it (Linux, macOS), which could still
-///    write there. A refusal puts the checkout back and lifts the lock.
+///    write there. A refusal puts the checkout back and lifts the lock. So
+///    does `last_look`, the automatic cleanup's own checks (ADR-267).
 /// 6. The registration is dropped (`--force --force`: the lock is rein's).
 /// 7. The folder is deleted in the background: after a grace period when it
 ///    was checked, and kept instead if anything wrote to it after the check.
@@ -3139,6 +3164,7 @@ fn remove_by_moving(
     force: bool,
     picked: Option<&str>,
     admin: &Path,
+    last_look: Option<&cleanup::LastLook>,
 ) -> Result<(), String> {
     let mut ask = ownership::Delete {
         admin,
@@ -3172,6 +3198,9 @@ fn remove_by_moving(
         trash::MoveAside::Moved => {}
         trash::MoveAside::CrossDevice => {
             aside.abandon();
+            if last_look.is_some() {
+                return Err(cleanup::cannot_move());
+            }
             return remove_in_place(repo, path, force, picked, admin);
         }
         trash::MoveAside::InUse(error) => {
@@ -3216,6 +3245,11 @@ fn remove_by_moving(
     ask.own_lock = true;
     if let Err(refusal) = ownership::may_delete(&ask) {
         return Err(put_back_or_say(aside, path, clear_reason(refusal)));
+    }
+    if let Some(look) = last_look
+        && let Err(reason) = look(admin)
+    {
+        return Err(put_back_or_say(aside, path, reason));
     }
     // Git only drops a registration whose folder is missing or proves to be
     // its own, but nothing new at the old path is ever handed to it.

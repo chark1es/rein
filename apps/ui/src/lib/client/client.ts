@@ -616,48 +616,59 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                     ? Extract<ResponseBody, { type: "thread_switched" }>
                     : T extends "get_worktree_settings" | "set_worktree_settings"
                       ? Extract<ResponseBody, { type: "worktree_settings" }>
-                      : T extends "rewind_plan"
-                        ? Extract<ResponseBody, { type: "rewind_plan" }>
-                        : T extends "get_rewind_settings" | "set_rewind_settings_enabled"
-                          ? Extract<ResponseBody, { type: "rewind_settings" }>
-                          : T extends "get_git_settings" | "set_git_fork_prs_enabled"
-                            ? Extract<ResponseBody, { type: "git_settings" }>
-                            : T extends
-                                  | "get_account_limits_settings"
-                                  | "set_account_limits_settings"
-                              ? Extract<ResponseBody, { type: "account_limits_settings" }>
+                      : T extends "get_worktree_cleanup"
+                        ? Extract<ResponseBody, { type: "worktree_cleanup" }>
+                        : T extends "rewind_plan"
+                          ? Extract<ResponseBody, { type: "rewind_plan" }>
+                          : T extends "get_rewind_settings" | "set_rewind_settings_enabled"
+                            ? Extract<ResponseBody, { type: "rewind_settings" }>
+                            : T extends "get_git_settings" | "set_git_fork_prs_enabled"
+                              ? Extract<ResponseBody, { type: "git_settings" }>
                               : T extends
-                                    | "get_usage_prices"
-                                    | "set_usage_prices"
-                                    | "set_hidden_usage_models"
-                                ? Extract<ResponseBody, { type: "usage_prices" }>
-                                : T extends "set_usage_model_merges"
-                                  ? Extract<ResponseBody, { type: "usage_model_merges" }>
-                                  : T extends
-                                        | "get_agent_alert_settings"
-                                        | "set_agent_alert_settings"
-                                    ? Extract<ResponseBody, { type: "agent_alert_settings" }>
+                                    | "get_account_limits_settings"
+                                    | "set_account_limits_settings"
+                                ? Extract<ResponseBody, { type: "account_limits_settings" }>
+                                : T extends
+                                      | "get_usage_prices"
+                                      | "set_usage_prices"
+                                      | "set_hidden_usage_models"
+                                  ? Extract<ResponseBody, { type: "usage_prices" }>
+                                  : T extends "set_usage_model_merges"
+                                    ? Extract<ResponseBody, { type: "usage_model_merges" }>
                                     : T extends
-                                          | "get_thread_lifecycle_settings"
-                                          | "set_thread_lifecycle_settings"
-                                          | "set_thread_groups_enabled"
-                                      ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
-                                      : T extends "terminal_shells"
-                                        ? Extract<ResponseBody, { type: "terminal_shells" }>
-                                        : T extends "get_relay_status"
-                                          ? Extract<ResponseBody, { type: "relay_status" }>
-                                          : T extends "start_connect_sign_in"
-                                            ? Extract<ResponseBody, { type: "connect_sign_in" }>
-                                            : T extends
-                                                  | "prepare_host_update"
-                                                  | "commit_host_update"
-                                                  | "cancel_host_update"
-                                              ? Extract<ResponseBody, { type: "host_update" }>
-                                              : T extends "enhance_prompt"
-                                                ? Extract<ResponseBody, { type: "prompt_enhanced" }>
-                                                : T extends "set_computer_name"
-                                                  ? Extract<ResponseBody, { type: "computer_name" }>
-                                                  : ResponseOfRest<T>;
+                                          | "get_agent_alert_settings"
+                                          | "set_agent_alert_settings"
+                                      ? Extract<ResponseBody, { type: "agent_alert_settings" }>
+                                      : T extends
+                                            | "get_thread_lifecycle_settings"
+                                            | "set_thread_lifecycle_settings"
+                                            | "set_thread_groups_enabled"
+                                        ? Extract<
+                                            ResponseBody,
+                                            { type: "thread_lifecycle_settings" }
+                                          >
+                                        : T extends "terminal_shells"
+                                          ? Extract<ResponseBody, { type: "terminal_shells" }>
+                                          : T extends "get_relay_status"
+                                            ? Extract<ResponseBody, { type: "relay_status" }>
+                                            : T extends "start_connect_sign_in"
+                                              ? Extract<ResponseBody, { type: "connect_sign_in" }>
+                                              : T extends
+                                                    | "prepare_host_update"
+                                                    | "commit_host_update"
+                                                    | "cancel_host_update"
+                                                ? Extract<ResponseBody, { type: "host_update" }>
+                                                : T extends "enhance_prompt"
+                                                  ? Extract<
+                                                      ResponseBody,
+                                                      { type: "prompt_enhanced" }
+                                                    >
+                                                  : T extends "set_computer_name"
+                                                    ? Extract<
+                                                        ResponseBody,
+                                                        { type: "computer_name" }
+                                                      >
+                                                    : ResponseOfRest<T>;
 
 /**
  * Events that carry no durable position: `seq` is the daemon's current
@@ -1293,8 +1304,12 @@ export class ReinClient {
   private fsSearchCancelSupported = false;
   private fsFindFilesSupported = false;
   private fsDownloadSupported = false;
+  /** Whether a person can act on pull requests from here (`hello.pr_actions`, ADR-266). */
+  private prActionsSupported = false;
   /** Whether the daemon says how much space its history takes (`hello.journal_space`, ADR-263). */
   private journalSpaceSupported = false;
+  /** Whether a webhook task keeps its filters (`hello.schedule_filters`, ADR-268). */
+  private scheduleFiltersSupported = false;
   /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
   private mcpEditsSupported = false;
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
@@ -1750,12 +1765,30 @@ export class ReinClient {
   }
 
   /**
+   * Whether the daemon last reached keeps a webhook task's filters (ADR-268).
+   * `false` before the first hello and for an older daemon, which would drop
+   * them and run the task for every delivery: none are offered there.
+   */
+  get scheduleFilters(): boolean {
+    return this.scheduleFiltersSupported;
+  }
+
+  /**
    * Whether the daemon last reached streams a workspace file (`fs_download`,
    * ADR-256). `false` before the first hello and for an older daemon, which
    * sends only files that fit one frame.
    */
   get fsDownload(): boolean {
     return this.fsDownloadSupported;
+  }
+
+  /**
+   * Whether the daemon last reached merges, reviews and starts work on pull
+   * requests (ADR-266). `false` before the first hello and for an older
+   * daemon, which cannot parse the requests: nothing is offered there.
+   */
+  get prActions(): boolean {
+    return this.prActionsSupported;
   }
 
   /**
@@ -2383,7 +2416,9 @@ export class ReinClient {
       this.fsSearchCancelSupported = hello.fs_search_cancel ?? false;
       this.fsFindFilesSupported = hello.fs_find_files ?? false;
       this.fsDownloadSupported = hello.fs_download ?? false;
+      this.prActionsSupported = hello.pr_actions ?? false;
       this.journalSpaceSupported = hello.journal_space ?? false;
+      this.scheduleFiltersSupported = hello.schedule_filters ?? false;
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;

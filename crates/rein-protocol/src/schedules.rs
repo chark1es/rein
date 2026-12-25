@@ -25,6 +25,58 @@ pub const MAX_WEBHOOK_BODY_BYTES: usize = 64 * 1024;
 /// Webhook deliveries accepted for one task in a rolling minute.
 pub const WEBHOOK_RATE_LIMIT_PER_MINUTE: u32 = 30;
 
+/// The most filters one webhook task may carry.
+pub const MAX_WEBHOOK_FILTERS: usize = 16;
+
+/// The longest filter path, in characters.
+pub const MAX_WEBHOOK_FILTER_PATH_CHARS: usize = 200;
+
+/// The longest text a filter compares with, in characters.
+pub const MAX_WEBHOOK_FILTER_VALUE_CHARS: usize = 500;
+
+/// How a webhook filter tests its value (ADR-268).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookFilterOp {
+    /// The value is exactly this text.
+    Equals,
+    /// The delivery has the value, and it is not this text.
+    NotEquals,
+    /// The text contains this text, or the list has it as an entry.
+    Contains,
+    /// The delivery has the value, whatever it is.
+    Exists,
+}
+
+/// One test a webhook delivery must pass to start a run (ADR-268).
+///
+/// A value the delivery lacks passes no test. Numbers and booleans compare as
+/// their JSON text; an object passes only [`WebhookFilterOp::Exists`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WebhookFilter {
+    /// The value to test, named like a prompt placeholder without its braces:
+    /// `body.action`, `headers.x-github-event` or `query.ref`.
+    pub path: String,
+    /// The test.
+    pub op: WebhookFilterOp,
+    /// The text to compare with; [`WebhookFilterOp::Exists`] ignores it.
+    #[serde(default)]
+    pub value: String,
+}
+
+/// The deliveries a task's filters ignored, since the daemon started or the
+/// filters changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WebhookFiltered {
+    /// How many.
+    #[ts(type = "number")]
+    pub count: u64,
+    /// When the newest one arrived.
+    pub last_at: DateTime<Utc>,
+    /// The path of the filter the newest one did not match.
+    pub path: String,
+}
+
 /// A task's unit for an interval schedule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -141,7 +193,8 @@ pub enum ScheduleDestination {
 pub enum ScheduleRunOutcome {
     /// The thread was started or the message was accepted.
     Started,
-    /// The previous run was still working, so this slot was skipped.
+    /// The previous run was still working or waiting, or the thread was
+    /// paused, so this slot was skipped.
     Skipped,
     /// The run could not start; `detail` says why.
     Failed,
@@ -163,7 +216,8 @@ pub struct ScheduleRun {
     pub thread_id: Option<ThreadId>,
     /// The outcome.
     pub outcome: ScheduleRunOutcome,
-    /// Failure text or the reason a slot was skipped.
+    /// Failure text, the reason a slot was skipped, or that a started run
+    /// waits in its thread's queue.
     pub detail: Option<String>,
 }
 
@@ -202,6 +256,13 @@ pub struct ScheduleDraft {
     pub prompt: String,
     /// When the task runs.
     pub schedule: ScheduleSpec,
+    /// Which webhook deliveries start a run: those every filter matches
+    /// (ADR-268). Absent (an older client) keeps an edited webhook task's
+    /// filters; an empty list clears them. Needs `hello.schedule_filters`: an
+    /// older daemon would ignore them and run for every delivery.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub webhook_filters: Option<Vec<WebhookFilter>>,
     /// IANA time zone name, such as `Europe/Berlin`.
     ///
     /// An empty value means the daemon's own zone, read from `TZ` or the
@@ -246,6 +307,16 @@ pub struct ScheduleTask {
     pub prompt: String,
     /// When the task runs.
     pub schedule: ScheduleSpec,
+    /// Which webhook deliveries start a run; empty for every one. A daemon
+    /// from before filters does not send the field at all.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub webhook_filters: Option<Vec<WebhookFilter>>,
+    /// The deliveries the filters ignored, when there were any. Not announced
+    /// as they arrive: it is as fresh as the last read or change of the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub webhook_filtered: Option<WebhookFiltered>,
     /// IANA time zone name.
     pub timezone: String,
     /// Where runs go.
@@ -311,6 +382,7 @@ impl ScheduleTask {
             runtime_mode: self.runtime_mode,
             prompt: self.prompt.clone(),
             schedule: self.schedule.clone(),
+            webhook_filters: self.webhook_filters.clone(),
             timezone: self.timezone.clone(),
             destination: self.destination,
             enabled: self.enabled,
@@ -390,6 +462,29 @@ mod tests {
         .expect("an older client's draft");
         assert_eq!(draft.reasoning_effort, None);
         assert_eq!(draft.fast, None);
+        // Absent, not empty: an edit from that client keeps the filters.
+        assert_eq!(draft.webhook_filters, None);
+    }
+
+    #[test]
+    fn a_filter_reads_as_the_editor_writes_it() {
+        let filter: WebhookFilter = serde_json::from_value(serde_json::json!({
+            "path": "body.action",
+            "op": "not_equals",
+            "value": "labeled",
+        }))
+        .expect("a filter");
+        assert_eq!(filter.op, WebhookFilterOp::NotEquals);
+        let exists: WebhookFilter =
+            serde_json::from_value(serde_json::json!({"path": "query.ref", "op": "exists"}))
+                .expect("a filter with no text");
+        assert_eq!(exists.value, "");
+        assert!(
+            serde_json::from_value::<WebhookFilter>(
+                serde_json::json!({"path": "body.action", "op": "matches", "value": ".*"})
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -16,6 +16,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { useProjects } from "@/features/projects/store";
 import { closeSideChatAsk, showSideChat, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { sideChatStart, sideQuestion } from "@/features/sideChats/sideChats";
+import { RunSetupDialog } from "@/features/worktrees/RunSetup";
+import { useSetupAsked } from "@/features/worktrees/worktreeSetup";
 import type { Project, ThreadSummary } from "@/gen";
 import { useFormDraft } from "@/hooks/use-form-draft";
 import { sameFolder } from "@/lib/paths";
@@ -41,8 +43,8 @@ export { ProjectActionsItems } from "@/features/projectConfig/ProjectActionsItem
 export { ProjectConfigReviewDialog } from "@/features/projectConfig/ReviewDialog";
 
 /**
- * Mounted once by the shell: Move to project and Ask a side question (ADR-112).
- * Both are opened with a merged-list id, which may name a thread on a
+ * Mounted once by the shell: Move to project and Ask a side question (ADR-112),
+ * and Run setup (ADR-266). The first two are opened with a merged-list id, which may name a thread on a
  * computer that is not in front (ADR-115); each form keeps that id for its
  * request and reads the thread on its own computer.
  */
@@ -50,6 +52,7 @@ export function ThreadExtrasDialogs() {
   const moving = useMovingThread();
   const computer = useComputerMove();
   const asking = useSideChatAsk();
+  const setup = useSetupAsked();
   const movingThread = useApp((state) => (moving ? summaryOf(moving, state) : undefined));
   const askingThread = useApp((state) => (asking ? summaryOf(asking, state) : undefined));
   return (
@@ -61,6 +64,7 @@ export function ThreadExtrasDialogs() {
         <AskSideForm key={asking} id={asking} thread={askingThread} />
       ) : null}
       {computer ? <ComputerMoveDialog key={computer} id={computer} /> : null}
+      {setup ? <RunSetupDialog key={setup.threadId} asked={setup} /> : null}
       <ThreadGroupDialogs />
     </>
   );

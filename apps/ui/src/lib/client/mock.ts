@@ -108,6 +108,7 @@ import type {
   UsageReport,
   UsageSeries,
   UsageTotals,
+  WorktreeCleanupReport,
   WorktreeSettings,
 } from "@/gen";
 import { sameIds, trimModelId } from "@/lib/model-id";
@@ -2790,7 +2791,11 @@ class MockDaemon {
   private acpSpecs = new Map<string, AcpAgentSpec>();
   private harnessUpdating = new Set<HarnessKind>();
   private worktrees: TrackedWorktree[] = mockWorktrees();
-  private worktreeSettings: WorktreeSettings = { location: null, branch_prefix: "rein/" };
+  private worktreeSettings: WorktreeSettings = {
+    location: null,
+    branch_prefix: "rein/",
+    cleanup: { after_days: null },
+  };
   private proxyCatalogs = new Map<string, ProxyModelCatalog>();
   private networkAccess = { enabled: false };
   /** Devices paired directly; seeded so Settings shows a realistic list. */
@@ -2841,7 +2846,11 @@ class MockDaemon {
         this.resumePolicy = { ...this.resumePolicy, failover: false };
         // Its own worktree folder (a path there) and branch prefix, and its
         // own submodule default, so Worktrees and Projects show Mixed too.
-        this.worktreeSettings = { location: "/srv/worktrees", branch_prefix: "orion/" };
+        this.worktreeSettings = {
+          location: "/srv/worktrees",
+          branch_prefix: "orion/",
+          cleanup: { after_days: 14 },
+        };
         this.projectConfig.setDefaults({ submodules: "top_level" });
       }
     }
@@ -2954,6 +2963,15 @@ class MockDaemon {
     }
     // orion confirmed this new computer; the person has not accepted orion
     // here yet, so its synced server still waits (ADR-136, both sides).
+    if (scenario === "mcp-sign-in") {
+      const linear = this.mcpServers.find((server) => server.name === "linear");
+      if (linear) {
+        linear.status = "error";
+        linear.tool_count = 0;
+        linear.last_error = "it needs you to sign in";
+        linear.sign_in = "needed";
+      }
+    }
     if (scenario === "mcp-accept-computer") {
       this.mcpSyncAsks = [
         {
@@ -5554,6 +5572,12 @@ class MockDaemon {
       case "get_worktree_settings":
         this.ok(frame.id, { type: "worktree_settings", settings: this.worktreeSettings });
         return;
+      case "get_worktree_cleanup":
+        this.ok(frame.id, {
+          type: "worktree_cleanup",
+          report: mockCleanupReport(this.worktreeSettings.cleanup?.after_days != null),
+        });
+        return;
       case "set_worktree_settings":
         this.worktreeSettings = body.settings;
         this.ok(frame.id, { type: "worktree_settings", settings: this.worktreeSettings });
@@ -6133,6 +6157,43 @@ class MockDaemon {
           return;
         }
         this.ok(id, { type: "ack" });
+        return;
+      }
+      case "sign_in": {
+        const issuer = "auth.linear.test";
+        this.ok(id, {
+          type: "mcp_sign_in",
+          sign_in: {
+            server: request.name,
+            authorization_url: `https://${issuer}/authorize?client_id=rein&state=demo`,
+            host: issuer,
+            redirect_uri: "http://127.0.0.1:41873/callback",
+            expires_at: iso(10 * 60_000),
+          },
+        });
+        return;
+      }
+      case "finish_sign_in":
+      case "sign_out": {
+        const signedIn = request.type === "finish_sign_in";
+        if (signedIn && !request.address.includes("state=demo")) {
+          this.err(
+            id,
+            "invalid_request",
+            "that is not the address of the page your browser ended on. Copy all of it",
+            null,
+          );
+          return;
+        }
+        const server = this.mcpServers.find((entry) => entry.name === request.name);
+        if (!server) {
+          this.err(id, "not_found", `${request.name} is not configured.`, "Refresh the list.");
+          return;
+        }
+        server.sign_in = signedIn ? "signed_in" : "needed";
+        server.status = signedIn ? "ready" : "error";
+        server.last_error = signedIn ? null : "it needs you to sign in";
+        this.ok(id, { type: "mcp_server", server: { ...server } });
         return;
       }
       case "set_enabled": {
@@ -8413,6 +8474,39 @@ export function clearMockWorktrees(
     else removed.push(path);
   }
   return { removed, skipped };
+}
+
+/** What the automatic cleanup did (ADR-267): nothing yet while it is off. */
+function mockCleanupReport(on: boolean): WorktreeCleanupReport {
+  if (!on) return { checked_at: null, removed: [], kept: [] };
+  const ago = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+  const folder = "/home/you/.local/share/rein/worktrees/api";
+  return {
+    checked_at: ago(3),
+    removed: [
+      {
+        path: `${folder}/rein-fix-login-loop`,
+        branch: "rein/fix-login-loop",
+        title: "Fix the login loop",
+        removed_at: ago(3),
+      },
+    ],
+    kept: [
+      {
+        path: `${folder}/rein-rate-limits`,
+        branch: "rein/rate-limits",
+        title: "Rate limits per key",
+        reason: "not_merged",
+      },
+      {
+        path: `${folder}/rein-search-index`,
+        branch: "rein/search-index",
+        title: "Rebuild the search index",
+        reason: "refused",
+        detail: "has uncommitted changes",
+      },
+    ],
+  };
 }
 
 /** Why a clear leaves this worktree in place, or null when it can go. */

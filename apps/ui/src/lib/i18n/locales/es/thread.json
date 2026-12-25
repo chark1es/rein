@@ -280,6 +280,12 @@
   "code": {
     "copy": "Copiar código"
   },
+  "diagram": {
+    "label": "Diagrama",
+    "alt": "Diagrama de Mermaid. Elige Código para leer su fuente.",
+    "view": "Mostrar como",
+    "code": "Código"
+  },
   "context": {
     "copyBranch": "Copiar nombre de la rama"
   },
@@ -661,6 +667,17 @@
     "recreate": "Volver a crear la rama",
     "restoring": "Restaurando…",
     "move": "Mover a proyecto…"
+  },
+  "worktreeSetup": {
+    "menu": "Ejecutar preparación…",
+    "held": "Sin ejecutar: este código es de un fork",
+    "running": "Ejecutando la preparación…",
+    "title": "¿Ejecutar la preparación de este fork?",
+    "about": "Hilo: {{title}}.",
+    "body": "Este código viene del fork de otra persona. Su hook de checkout, sus submódulos y la preparación de su rein.json se ejecutan en este ordenador, ahora y cada vez que este worktree se vuelva a extraer. Se descargan sus archivos de Git LFS y, desde entonces, git ejecuta aquí sus hooks y filtros. También se activa la configuración de agentes del proyecto: sus ajustes, hooks, reglas de permisos, plugins y servidores MCP pueden ejecutar comandos sin preguntar. También las acciones que se ejecutan al resolver un hilo.",
+    "run": "Ejecutar preparación",
+    "done": "La preparación del fork se ejecutó",
+    "failed": "No se pudo ejecutar la preparación"
   },
   "message": {
     "copy": "Copiar mensaje",

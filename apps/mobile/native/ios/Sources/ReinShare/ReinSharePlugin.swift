@@ -8,11 +8,19 @@ class ShareTextArgs: Decodable {
   let title: String?
 }
 
-/// Hands text to the system share sheet (ADR-118).
+class ShareFileArgs: Decodable {
+  /// A copy in the app's cache folder, written by `share_file.rs`.
+  let path: String
+  /// Android's intent needs it; iOS reads the type from the file.
+  let mime: String
+}
+
+/// Hands text (ADR-118) or a file (ADR-260) to the system share sheet.
 ///
 /// The command surface matches Android's `SharePlugin`: `shareText` takes
-/// `{ text, title? }` and resolves once the sheet has been shown, or rejects
-/// when there is nothing to share or no screen to show it on.
+/// `{ text, title? }`, `shareFile` takes `{ path, mime }`, and both resolve
+/// once the sheet has been shown, or reject when there is nothing to share or
+/// no screen to show it on.
 class ReinSharePlugin: Plugin {
   @objc public func shareText(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(ShareTextArgs.self)
@@ -20,12 +28,25 @@ class ReinSharePlugin: Plugin {
       invoke.reject("there is nothing to share")
       return
     }
+    present([args.text], for: invoke)
+  }
+
+  @objc public func shareFile(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(ShareFileArgs.self)
+    guard FileManager.default.fileExists(atPath: args.path) else {
+      invoke.reject("there is nothing to share")
+      return
+    }
+    present([URL(fileURLWithPath: args.path)], for: invoke)
+  }
+
+  private func present(_ items: [Any], for invoke: Invoke) {
     DispatchQueue.main.async {
       guard let presenter = Self.topViewController(from: self.manager.viewController) else {
         invoke.reject("the share sheet has no screen to open on")
         return
       }
-      let sheet = UIActivityViewController(activityItems: [args.text], applicationActivities: nil)
+      let sheet = UIActivityViewController(activityItems: items, applicationActivities: nil)
       // On iPad the sheet is a popover and needs an anchor: the screen's centre.
       if let popover = sheet.popoverPresentationController {
         popover.sourceView = presenter.view

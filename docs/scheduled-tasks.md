@@ -67,7 +67,9 @@ next run, because the old conversation belongs to a different checkout or
 agent. Switching to **New thread each run** drops the task's link to its old
 thread; the thread itself is not deleted. Before each run into an existing
 thread, the daemon switches the thread to the task's model, and to its
-reasoning effort and fast tier when the task names them. The permission mode
+reasoning effort and fast tier when the task names them. A run that waits
+behind other work switches it only when its own turn starts, so your turn and
+the messages ahead of it run as you sent them. The permission mode
 is never raised: the thread keeps the mode the person last gave it, and the run
 is capped at the task's saved mode, so it runs with the stricter of the two. A
 task saved with Full Access cannot undo a later downgrade to Approval Required,
@@ -129,9 +131,25 @@ stops, a run that is already starting gets two seconds to finish and record
 itself, so a restart never starts the same slot twice; a run admitted but not
 yet starting gives its once slot back, so it runs after the restart.
 
-A task whose previous run is still working, or whose slot is already being
-started, skips its slot and records the skip in the history. For **One thread,
-fresh session** that includes a thread whose turn ended but which still waits
+A **One thread, continuing** task that comes due while you use its thread
+waits: its prompt queues behind the running turn, and the history says
+**Started** and that it was queued. At most one run of a task waits. The slots
+after it are skipped until it starts, and a **Run now** or a wake-up takes its
+place instead of adding a second one, with the task's current prompt. The
+waiting prompt is an ordinary row in the thread's queue: you can edit it, send it
+now or remove it there, and settling the thread removes it. Pausing or deleting
+the task leaves it.
+
+A slot is skipped, and the history says why, when:
+
+- the task's previous run is still working, or a slot is already being started;
+- a run of the task already waits in the thread;
+- the thread waits for your answer to an approval or a question;
+- a usage limit holds the thread: a message sent now would end that pause early.
+
+A task that starts a new thread each run, one that starts a fresh session and a
+webhook task never wait behind a turn; they skip. For **One thread,
+fresh session** a run still working includes a thread whose turn ended but which still waits
 on a background agent, a marked task or a wake-up in its session: the fresh
 session would end that work. A watched pull request does not hold the task. Admission is
 atomic: it rechecks that the task is still enabled, still due and not already
@@ -200,6 +218,50 @@ the run on its own task, so a slow harness never delays the caller. Two
 deliveries that arrive while one is starting start one run; the other is
 recorded as a skip.
 
+### Filters
+
+A sender often posts more than you want: a GitHub `pull_request` hook also fires
+for labels, edits and every push. **Filters** say which deliveries start a run.
+Each names one value, a test and, except for **exists**, a text:
+
+| Value | Test | Text |
+|---|---|---|
+| `headers.x-github-event` | is | `pull_request` |
+| `body.action` | is | `opened` |
+
+A value is named like a placeholder below, without the braces: `body.` and a dotted
+path, `headers.` and a name in any case, or `query.` and a name.
+
+| Test | Matches when |
+|---|---|
+| **is** | the value is exactly this text |
+| **is not** | the value is there and is another text |
+| **contains** | the text has this text somewhere in it, or the list has it as an entry |
+| **exists** | the value is there |
+
+Every filter must match. A value the delivery does not have, or that is `null`,
+matches none of the tests, **is not** included. Numbers and `true` or `false`
+compare as they are written in JSON, upper and lower case differ, and an object
+matches only **exists**. The text is not a pattern. A task has at most 16
+filters, with a path of up to 200 characters and a text of up to 500. A header
+that carries a credential cannot be tested, because rein removes its value first.
+
+A delivery that does not match is answered 202 with `"status": "ignored"`, so the
+sender does not repeat it. It starts nothing, does not hold up a matching one that
+arrives at the same time, does not count toward the 30 a minute, and leaves no
+entry in the history. The list shows how many were ignored since the daemon
+started or the filters changed, and which value the last one failed on; reload it
+to see new ones. The daemon reads at most 300 deliveries a minute for a task with
+filters (429 after that).
+
+If you edit the task while a delivery is arriving, the filters as you saved them decide.
+
+Filters are not a password: anyone with the URL can send a body that matches. A
+computer whose daemon is older than filters does not offer them. If you go back to
+such a daemon, it ignores saved filters and runs the task for every delivery.
+
+### Placeholders
+
 The prompt decides what the agent sees. These placeholders are filled from the
 request:
 
@@ -222,6 +284,8 @@ into the transcript. A value cannot close its own element: `&` and `<` are
 escaped, so an entity-encoded closing tag is inert too. This helps an agent tell a
 delivery from the person's instructions; it does not make the body safe. Anyone
 with the URL can start a run with any content.
+
+### Who can reach a webhook
 
 Which listener answers a webhook is explicit:
 
@@ -252,7 +316,9 @@ and a webhook path is a secret. A listed task never carries the path, and
 `ScheduleEvent` never does either: `RotateScheduleWebhook` and
 `GetScheduleWebhookUrl` answer with a `ScheduleWebhookUrl` body instead. `ScheduleEvent` is a transient frame that carries the current task after
 a create, edit, run, enable/disable or rotation; a reconnecting client re-reads
-the list instead of replaying it. Tasks, secrets and history live in the daemon
+the list instead of replaying it. A draft without `webhook_filters` keeps an edited
+task's filters, so an older client cannot drop them unsaid, and an empty list clears
+them. `hello.schedule_filters` says that the daemon keeps filters at all. Tasks, secrets and history live in the daemon
 journal (`daemon_schedules`, `daemon_schedule_runs`), so they survive a restart.
 
 A webhook task cannot be run with **Run now**; call its URL instead.

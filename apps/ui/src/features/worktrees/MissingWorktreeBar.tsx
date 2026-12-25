@@ -8,8 +8,8 @@ import { openMoveThread, useThreadExtras } from "@/features/threads/extras";
 import type { MissingWorktree, ThreadSummary } from "@/gen";
 import { useApp } from "@/lib/store/appStore";
 import {
-  noteMissingWorktree,
   noteRestore,
+  noteWorktreeStatus,
   restoreAttempt,
   useMissingWorktree,
   useRestoreAttempt,
@@ -51,7 +51,7 @@ export function MissingWorktreeBar({
     git
       .status(threadId)
       .then((status) => {
-        if (current) noteMissingWorktree(threadId, status.missing_worktree ?? null);
+        if (current) noteWorktreeStatus(threadId, status);
       })
       .catch(() => {
         // Offline, or not a repository: there is nothing to say about it here.
@@ -75,13 +75,13 @@ export function MissingWorktreeBar({
     let failure: string | null = null;
     try {
       const status = await git.restoreWorktree(threadId, commit);
-      noteMissingWorktree(threadId, status.missing_worktree ?? null);
+      noteWorktreeStatus(threadId, status);
     } catch (cause) {
       failure = describeError(cause);
       noteRestore(threadId, { restoring: true, error: failure });
       // What stopped it may have changed what the strip offers.
       const status = await git.status(threadId).catch(() => null);
-      if (status) noteMissingWorktree(threadId, status.missing_worktree ?? null);
+      if (status) noteWorktreeStatus(threadId, status);
     } finally {
       noteRestore(threadId, failure === null ? null : { restoring: false, error: failure });
     }

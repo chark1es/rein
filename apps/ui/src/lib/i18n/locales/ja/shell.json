@@ -799,5 +799,14 @@
   "threadLink": {
     "otherComputer": "このスレッドはこのデバイスにありません",
     "otherComputerDescription": "この通知は、このスマートフォンが接続していないコンピュータから届きました。"
+  },
+  "shared": {
+    "pickProject": "共有した内容のプロジェクトを選んでください",
+    "waiting": "共有した内容は保存されています",
+    "waitingBody": "コンピュータに接続すると、プロジェクトを選べます。",
+    "notAdded": "共有した内容は追加されませんでした",
+    "choose": "プロジェクトを選ぶ",
+    "leftOut_other": "共有した {{count, number}} 件を追加できませんでした",
+    "leftOutBody": "rein が一度に受け取れるのは、画像、テキストファイル、PDF、圧縮ファイルを合わせて {{max}} 件まで、1 件あたり {{size}} までです。"
   }
 }

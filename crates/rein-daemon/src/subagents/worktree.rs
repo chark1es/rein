@@ -36,11 +36,11 @@ fn token(dest: &Path) -> Result<&str, String> {
 }
 
 /// Adds the worktree at `dest` as `args` say, and marks it as the child's.
-fn add(repo: &Path, dest: &Path, args: &[&OsStr]) -> Result<(), String> {
+fn add(repo: &Path, dest: &Path, args: &[&OsStr], foreign: bool) -> Result<(), String> {
     // Bounded and run as its own process tree (ADR-125): a checkout that
     // never finishes (a hung filter, a stalled mount) fails the start
     // instead of holding it forever, and leaves no git behind.
-    crate::worktrees::git::add_worktree(repo, dest, args, CREATE_TIMEOUT)?;
+    crate::worktrees::git::add_worktree_of(repo, dest, args, CREATE_TIMEOUT, foreign)?;
     let marked = crate::worktrees::git::checkout_at(dest)
         .zip(token(dest).ok())
         .is_some_and(|(made, token)| ownership::mark(&made.admin, token));
@@ -52,7 +52,10 @@ fn add(repo: &Path, dest: &Path, args: &[&OsStr]) -> Result<(), String> {
 }
 
 /// Creates a worktree at `dest` on a new `branch` from `repo`'s `HEAD`.
-pub fn create(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
+///
+/// When the code there is `foreign`, a stranger's, its checkout runs no hook
+/// (ADR-266).
+pub fn create(repo: &Path, dest: &Path, branch: &str, foreign: bool) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             format!(
@@ -65,13 +68,15 @@ pub fn create(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
         repo,
         dest,
         &["-b".as_ref(), branch.as_ref(), dest.as_os_str()],
+        foreign,
     )
     .map_err(|error| format!("git worktree add failed for {}: {error}", dest.display()))
 }
 
 /// Checks out the existing `branch` at `dest` again, for a follow-up to a
 /// child whose worktree was removed when it finished (its branch was kept).
-pub fn reattach(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
+/// `foreign` is as for [`create`].
+pub fn reattach(repo: &Path, dest: &Path, branch: &str, foreign: bool) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             format!(
@@ -92,7 +97,7 @@ pub fn reattach(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
             at = dest.display()
         )
     })?;
-    add(repo, dest, &[dest.as_os_str(), branch.as_ref()]).map_err(|error| {
+    add(repo, dest, &[dest.as_os_str(), branch.as_ref()], foreign).map_err(|error| {
         format!(
             "could not check out the subagent's branch {branch} again at {}: {error}",
             dest.display()
@@ -564,7 +569,7 @@ mod tests {
         let repo = repo_with_a_commit();
         let data = tempfile::tempdir().expect("data");
         let dest = worktree_path(data.path(), ONE).expect("path");
-        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        create(repo.path(), &dest, "rein/sa-one", false).expect("create");
         verify(data.path(), repo.path(), &dest).expect("the child's own checkout");
 
         let moved = data.path().join("moved");
@@ -592,7 +597,7 @@ mod tests {
         // A repository of its own at the path, which git would not call
         // stale: still not this repository's checkout.
         let other = worktree_path(data.path(), TWO).expect("path");
-        create(repo.path(), &other, "rein/sa-two").expect("create");
+        create(repo.path(), &other, "rein/sa-two", false).expect("create");
         std::fs::rename(&other, data.path().join("moved-two")).expect("move");
         std::fs::create_dir_all(&other).expect("dir");
         git(&other, &["init", "-q"]);
@@ -615,7 +620,7 @@ mod tests {
             let dest = worktree_path(data.path(), ONE).expect("path");
             let at = dest.to_str().expect("utf-8");
             let branch = "rein/sa-one";
-            create(repo.path(), &dest, branch).expect("create");
+            create(repo.path(), &dest, branch, false).expect("create");
             let moved = data.path().join("moved");
             git(
                 repo.path(),
@@ -654,7 +659,7 @@ mod tests {
         let data = tempfile::tempdir().expect("data");
         let dest = worktree_path(data.path(), ONE).expect("path");
         let branch = "rein/sa-one";
-        create(repo.path(), &dest, branch).expect("create");
+        create(repo.path(), &dest, branch, false).expect("create");
         let admin = crate::worktrees::git::checkout_at(&dest)
             .expect("a checkout")
             .admin;
@@ -703,7 +708,7 @@ mod tests {
             ),
         ] {
             let dest = worktree_path(data.path(), id).expect("path");
-            create(repo.path(), &dest, branch).expect("create");
+            create(repo.path(), &dest, branch, false).expect("create");
             git(&dest, switch);
             std::fs::write(dest.join("new.txt"), "work").expect("work");
             verify(data.path(), repo.path(), &dest).expect("still the child's checkout");
@@ -730,7 +735,7 @@ mod tests {
         let data = tempfile::tempdir().expect("data");
         let dest = worktree_path(data.path(), ONE).expect("path");
         let branch = "rein/sa-one";
-        create(repo.path(), &dest, branch).expect("create");
+        create(repo.path(), &dest, branch, false).expect("create");
         let settle = || settle(data.path(), repo.path(), &dest, branch, false, false);
 
         git(&dest, &["checkout", "-q", "--detach"]);
@@ -764,7 +769,7 @@ mod tests {
         let data = tempfile::tempdir().expect("data");
         let dest = worktree_path(data.path(), ONE).expect("path");
         let branch = "rein/sa-one";
-        create(repo.path(), &dest, branch).expect("create");
+        create(repo.path(), &dest, branch, false).expect("create");
         std::fs::create_dir_all(dest.join("scratch/out")).expect("build output");
         let clone = dest.join("scratch/clone");
         let at = clone.to_str().expect("utf-8");
@@ -799,7 +804,7 @@ mod tests {
         let repo = repo_with_a_commit();
         let data = tempfile::tempdir().expect("data");
         let dest = worktree_path(data.path(), ONE).expect("path");
-        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        create(repo.path(), &dest, "rein/sa-one", false).expect("create");
         std::fs::write(dest.join("late.txt"), "written after the look").expect("work");
         let refused = remove(data.path(), repo.path(), &dest, "rein/sa-one", false)
             .expect_err("git finds the file");
@@ -827,7 +832,7 @@ mod tests {
         let repo = repo_with_a_commit();
         let data = tempfile::tempdir().expect("data");
         let other = data.path().join("other");
-        create(repo.path(), &other, "feat/other").expect("another thread's worktree");
+        create(repo.path(), &other, "feat/other", false).expect("another thread's worktree");
         let away = data.path().join("away");
         std::fs::rename(&other, &away).expect("its folder is away");
         let listed = |path: &Path| {
@@ -840,7 +845,7 @@ mod tests {
         assert!(listed(&other));
 
         let dest = worktree_path(data.path(), ONE).expect("path");
-        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        create(repo.path(), &dest, "rein/sa-one", false).expect("create");
         assert!(
             settle(data.path(), repo.path(), &dest, "rein/sa-one", false, false)
                 .kept
@@ -849,10 +854,11 @@ mod tests {
         assert!(!dest.exists());
         assert!(listed(&other), "after the settle");
 
-        reattach(repo.path(), &dest, "rein/sa-one").expect("again");
+        reattach(repo.path(), &dest, "rein/sa-one", false).expect("again");
         std::fs::remove_dir_all(&dest).expect("deleted by hand");
         assert!(listed(&dest));
-        reattach(repo.path(), &dest, "rein/sa-one").expect("its own stale record is dropped");
+        reattach(repo.path(), &dest, "rein/sa-one", false)
+            .expect("its own stale record is dropped");
         assert!(dest.join("a").exists());
         assert!(listed(&other), "after the follow-up");
 
@@ -862,6 +868,32 @@ mod tests {
         assert!(listed(&other), "after a discard");
     }
 
+    /// A stranger's checkout hook does not run for a child either, not even
+    /// when a follow-up checks its branch out again (ADR-266).
+    #[cfg(unix)]
+    #[test]
+    fn a_child_on_a_forks_code_runs_no_hook() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = repo_with_a_commit();
+        std::fs::create_dir(repo.path().join("hooks")).expect("hooks");
+        let hook = repo.path().join("hooks/post-checkout");
+        std::fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").expect("hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        git(repo.path(), &["add", "hooks"]);
+        git(repo.path(), &["commit", "-q", "-m", "hook"]);
+        git(repo.path(), &["config", "core.hooksPath", "hooks"]);
+        let data = tempfile::tempdir().expect("data");
+        for (id, branch, foreign) in [(ONE, "rein/sa-one", true), (TWO, "rein/sa-two", false)] {
+            let dest = worktree_path(data.path(), id).expect("path");
+            create(repo.path(), &dest, branch, foreign).expect("create");
+            assert_eq!(dest.join("hook-ran").exists(), !foreign);
+            std::fs::remove_dir_all(&dest).expect("deleted by hand");
+            reattach(repo.path(), &dest, branch, foreign).expect("again");
+            assert!(dest.join("a").exists());
+            assert_eq!(dest.join("hook-ran").exists(), !foreign);
+        }
+    }
+
     /// Staged work outlives a folder deleted by hand, so a follow-up does not
     /// throw it away.
     #[test]
@@ -869,11 +901,12 @@ mod tests {
         let repo = repo_with_a_commit();
         let data = tempfile::tempdir().expect("data");
         let dest = worktree_path(data.path(), ONE).expect("path");
-        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        create(repo.path(), &dest, "rein/sa-one", false).expect("create");
         std::fs::write(dest.join("staged.txt"), "staged").expect("work");
         git(&dest, &["add", "staged.txt"]);
         std::fs::remove_dir_all(&dest).expect("deleted by hand");
-        let refused = reattach(repo.path(), &dest, "rein/sa-one").expect_err("holds staged work");
+        let refused =
+            reattach(repo.path(), &dest, "rein/sa-one", false).expect_err("holds staged work");
         assert!(refused.contains("has staged changes"), "{refused}");
     }
 
@@ -898,7 +931,7 @@ mod tests {
             .is_ok()
         };
 
-        create(repo.path(), &dest, branch).expect("create");
+        create(repo.path(), &dest, branch, false).expect("create");
         std::fs::write(dest.join("new.txt"), "work").expect("work");
         let dirty = settle(false, false);
         assert_eq!(dirty.kept.as_deref(), Some("it has uncommitted changes"));
@@ -928,7 +961,7 @@ mod tests {
         assert!(!dest.exists(), "a clean checkout is removed");
         assert!(has_branch(), "and its branch is kept");
 
-        reattach(repo.path(), &dest, branch).expect("again");
+        reattach(repo.path(), &dest, branch, false).expect("again");
         std::fs::write(dest.join("more.txt"), "unwanted").expect("work");
         assert!(settle(true, true).kept.is_some(), "work still runs in it");
         assert!(dest.join("more.txt").exists() && has_branch());
@@ -944,7 +977,7 @@ mod tests {
         let repo = repo_with_a_commit();
         let data = tempfile::tempdir().expect("data");
         let dest = worktree_path(data.path(), ONE).expect("path");
-        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        create(repo.path(), &dest, "rein/sa-one", false).expect("create");
         git(
             repo.path(),
             &["worktree", "lock", dest.to_str().expect("utf-8")],
@@ -961,7 +994,7 @@ mod tests {
         let repo = repo_with_a_commit();
         let data = tempfile::tempdir().expect("data");
         let elsewhere = data.path().join("elsewhere").join("worktree");
-        create(repo.path(), &elsewhere, "rein/sa-one").expect("create");
+        create(repo.path(), &elsewhere, "rein/sa-one", false).expect("create");
         assert!(verify(data.path(), repo.path(), &elsewhere).is_err());
         assert!(remove(data.path(), repo.path(), &elsewhere, "rein/sa-one", false).is_err());
         assert!(elsewhere.join("a").exists());
@@ -990,7 +1023,7 @@ mod tests {
             let data = tempfile::tempdir().expect("data");
             let one = worktree_path(data.path(), ONE).expect("path");
             let two = worktree_path(data.path(), TWO).expect("path");
-            create(repo.path(), &two, "rein/sa-two").expect("create");
+            create(repo.path(), &two, "rein/sa-two", false).expect("create");
             if above {
                 symlink(two.parent().unwrap(), one.parent().unwrap()).expect("link");
             } else {
@@ -1033,7 +1066,7 @@ mod tests {
         let linked = data.path().join("linked");
         std::os::unix::fs::symlink(&real, &linked).expect("link");
         let dest = worktree_path(&linked, ONE).expect("path");
-        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        create(repo.path(), &dest, "rein/sa-one", false).expect("create");
         verify(&linked, repo.path(), &dest).expect("the child's");
         remove(&linked, repo.path(), &dest, "rein/sa-one", false).expect("removed");
         assert!(!dest.exists());

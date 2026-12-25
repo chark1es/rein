@@ -22,6 +22,7 @@ import type {
   McpServerView,
   McpShareApproval,
   McpSharePolicy,
+  McpSignIn,
   McpSyncResolution,
   McpSyncStatus,
   McpTestCallResult,
@@ -29,6 +30,7 @@ import type {
   ProtoError,
   ResponseBody,
 } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -128,13 +130,52 @@ export function mcpEditsSupported(): boolean {
   }
 }
 
-async function send(request: McpRequest): Promise<ResponseBody> {
-  if (requester) return requester(request);
-  return getClient().request({ type: "mcp", request });
+/**
+ * Bumped whenever another computer comes to the front (ADR-115): what was
+ * read, or is put back, for the computer before it says nothing about this one.
+ */
+let hubGeneration = 0;
+
+/**
+ * The computer in front as a request starts. All of that request goes there,
+ * however many steps it takes, and nothing it brings back or puts back reaches
+ * the list of another computer that came to the front meanwhile (ADR-265).
+ */
+function thisHub() {
+  const generation = hubGeneration;
+  let app: ReinClient | null = null;
+  try {
+    app = requester ? null : getClient();
+  } catch {
+    // No client yet: `send` says so, where its caller hears it.
+  }
+  const inFront = () => generation === hubGeneration;
+  return {
+    inFront,
+    send: async (
+      request: McpRequest,
+      options: { timeoutMs?: number } = {},
+    ): Promise<ResponseBody> => {
+      if (requester) return requester(request);
+      return (app ?? getClient()).request({ type: "mcp", request }, options);
+    },
+    set: (patch: Partial<McpState>) => {
+      if (inFront()) set(patch);
+    },
+  };
 }
+
+type Hub = ReturnType<typeof thisHub>;
+
+/** The list was asked for, so the next computer's is read as well. */
+let listWanted = false;
+/** The generation a list read is on its way for. */
+let listReading: number | null = null;
 
 export function resetMcpStore(): void {
   state = initialState;
+  listWanted = false;
+  listReading = null;
   for (const listener of listeners) listener();
 }
 
@@ -181,28 +222,26 @@ function replaceServer(server: McpServerView): McpServerView[] {
   );
 }
 
-function fail(action: McpAction, error: unknown): ProtoError {
-  const proto = toProtoError(error);
-  set({ loading: false, refreshing: false, error: proto, errorAction: action });
-  return proto;
-}
-
 /** Lists every server, keeping the previous rows on screen while refreshing. */
 export async function loadMcpServers(options: { force?: boolean } = {}): Promise<void> {
-  if (state.loading || (state.refreshing && !options.force)) return;
-  set({
+  listWanted = true;
+  const generation = hubGeneration;
+  if (listReading === generation && (state.loading || !options.force)) return;
+  listReading = generation;
+  const hub = thisHub();
+  hub.set({
     loading: state.servers.length === 0,
     refreshing: state.servers.length > 0,
     error: null,
     errorAction: null,
   });
   try {
-    const response = await send({ type: "list_servers" });
+    const response = await hub.send({ type: "list_servers" });
     if (response.type !== "mcp_servers") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not the server list.`);
     }
-    set({
+    hub.set({
       servers: sortServers(response.servers),
       loading: false,
       refreshing: false,
@@ -211,7 +250,14 @@ export async function loadMcpServers(options: { force?: boolean } = {}): Promise
       checkedAt: Date.now(),
     });
   } catch (error) {
-    fail("listServers", error);
+    hub.set({
+      loading: false,
+      refreshing: false,
+      error: toProtoError(error),
+      errorAction: "listServers",
+    });
+  } finally {
+    if (listReading === generation) listReading = null;
   }
 }
 
@@ -220,9 +266,10 @@ export async function loadMcpServers(options: { force?: boolean } = {}): Promise
  * error; the page then shows nothing about sync.
  */
 export async function loadMcpSync(): Promise<void> {
+  const hub = thisHub();
   try {
-    const response = await send({ type: "sync_status" });
-    if (response.type === "mcp_sync_status") set({ sync: response.status });
+    const response = await hub.send({ type: "sync_status" });
+    if (response.type === "mcp_sync_status") hub.set({ sync: response.status });
   } catch {
     // Older daemon: no sync to show.
   }
@@ -233,11 +280,12 @@ export async function resolveMcpSync(
   conflictId: string,
   resolution: McpSyncResolution,
 ): Promise<boolean> {
+  const hub = thisHub();
   const key = `${conflictId}:resolve`;
-  set({ pending: { ...state.pending, [key]: true } });
+  hub.set({ pending: { ...state.pending, [key]: true } });
   try {
-    const response = await send({ type: "resolve_sync", conflict_id: conflictId, resolution });
-    if (response.type === "mcp_sync_status") set({ sync: response.status });
+    const response = await hub.send({ type: "resolve_sync", conflict_id: conflictId, resolution });
+    if (response.type === "mcp_sync_status") hub.set({ sync: response.status });
     void loadMcpServers({ force: true });
     return true;
   } catch (error) {
@@ -250,7 +298,7 @@ export async function resolveMcpSync(
     return false;
   } finally {
     const { [key]: _, ...rest } = state.pending;
-    set({ pending: rest });
+    hub.set({ pending: rest });
   }
 }
 
@@ -264,16 +312,17 @@ export async function confirmMcpMachine(
   fingerprint: string,
   trust: boolean,
 ): Promise<boolean> {
+  const hub = thisHub();
   const key = `${deviceId}:confirm`;
-  set({ pending: { ...state.pending, [key]: true } });
+  hub.set({ pending: { ...state.pending, [key]: true } });
   try {
-    const response = await send({
+    const response = await hub.send({
       type: "confirm_sync_machine",
       device_id: deviceId,
       fingerprint,
       send: trust,
     });
-    if (response.type === "mcp_sync_status") set({ sync: response.status });
+    if (response.type === "mcp_sync_status") hub.set({ sync: response.status });
     return true;
   } catch (error) {
     const proto = toProtoError(error);
@@ -285,7 +334,7 @@ export async function confirmMcpMachine(
     return false;
   } finally {
     const { [key]: _, ...rest } = state.pending;
-    set({ pending: rest });
+    hub.set({ pending: rest });
   }
 }
 
@@ -314,23 +363,23 @@ function saveFailedToast(name: string, error: unknown): void {
  * Reads the list again for a save's check, even while a load is running. A
  * list that cannot be read leaves the last one in place.
  */
-async function rereadServers(): Promise<void> {
+async function rereadServers(hub: Hub): Promise<void> {
   try {
-    const response = await send({ type: "list_servers" });
+    const response = await hub.send({ type: "list_servers" });
     if (response.type === "mcp_servers") {
-      set({ servers: sortServers(response.servers), checkedAt: Date.now() });
+      hub.set({ servers: sortServers(response.servers), checkedAt: Date.now() });
     }
   } catch {
     // The daemon's own answer still decides; the list stays as it was.
   }
 }
 
-function withPending<T>(key: string, run: () => Promise<T>): Promise<T> {
-  set({ pending: { ...state.pending, [key]: true } });
+function withPending<T>(hub: Hub, key: string, run: () => Promise<T>): Promise<T> {
+  hub.set({ pending: { ...state.pending, [key]: true } });
   return run().finally(() => {
     const pending = { ...state.pending };
     delete pending[key];
-    set({ pending });
+    hub.set({ pending });
   });
 }
 
@@ -340,27 +389,29 @@ function withPending<T>(key: string, run: () => Promise<T>): Promise<T> {
  * the list just read first.
  */
 export async function createMcpServer(input: McpServerInput): Promise<McpSaveResult> {
-  return withPending(`${input.name}:upsert`, async () => {
+  const hub = thisHub();
+  const edits = mcpEditsSupported();
+  return withPending(hub, `${input.name}:upsert`, async () => {
     const name = normaliseMcpName(input.name);
     try {
-      if (!mcpEditsSupported()) {
-        await rereadServers();
+      if (!edits) {
+        await rereadServers(hub);
         if (state.servers.some((server) => server.name === name)) {
           return { ok: false, reason: "nameTaken" } as const;
         }
       }
-      const response = await send(
-        mcpEditsSupported() ? { type: "create", input } : { type: "upsert", input },
+      const response = await hub.send(
+        edits ? { type: "create", input } : { type: "upsert", input },
       );
       if (response.type !== "mcp_server") {
         // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
         throw new Error(`The daemon answered \`${response.type}\`, not the saved server.`);
       }
-      set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+      hub.set({ servers: replaceServer(response.server), checkedAt: Date.now() });
       return { ok: true, server: response.server } as const;
     } catch (error) {
       if (toProtoError(error).code === "conflict") {
-        void rereadServers();
+        void rereadServers(hub);
         return { ok: false, reason: "nameTaken" } as const;
       }
       saveFailedToast(input.name, error);
@@ -398,10 +449,12 @@ export async function updateMcpServer(
     patch.name !== undefined && normaliseMcpName(patch.name) !== base.name
       ? normaliseMcpName(patch.name)
       : undefined;
-  return withPending(`${base.name}:upsert`, async () => {
+  const hub = thisHub();
+  const edits = mcpEditsSupported();
+  return withPending(hub, `${base.name}:upsert`, async () => {
     try {
-      if (!mcpEditsSupported()) {
-        await rereadServers();
+      if (!edits) {
+        await rereadServers(hub);
         const live = state.servers.find((server) => server.id === base.id);
         if (!live || mcpServerChanged(base, live)) return refusal(base, rename);
         if (rename !== undefined) {
@@ -409,7 +462,7 @@ export async function updateMcpServer(
           throw new ReinRequestError(clientProto("unsupported", "mcpEditsUnsupported"));
         }
         if (!patch.transport) return { ok: true, server: live } as const;
-        const response = await send({
+        const response = await hub.send({
           type: "upsert",
           input: {
             name: live.name,
@@ -422,7 +475,7 @@ export async function updateMcpServer(
           // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
           throw new Error(`The daemon answered \`${response.type}\`, not the saved server.`);
         }
-        set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+        hub.set({ servers: replaceServer(response.server), checkedAt: Date.now() });
         return { ok: true, server: response.server } as const;
       }
       if (rename === undefined && !patch.transport) {
@@ -430,7 +483,7 @@ export async function updateMcpServer(
         const live = state.servers.find((server) => server.id === base.id) ?? base;
         return { ok: true, server: live } as const;
       }
-      const response = await send({
+      const response = await hub.send({
         type: "update",
         id: base.id,
         expected: {
@@ -448,7 +501,7 @@ export async function updateMcpServer(
         throw new Error(`The daemon answered \`${response.type}\`, not the saved server.`);
       }
       const saved = response.server;
-      set({
+      hub.set({
         servers: sortServers([
           ...state.servers.filter((server) => server.id !== saved.id && server.name !== saved.name),
           saved,
@@ -459,7 +512,7 @@ export async function updateMcpServer(
     } catch (error) {
       const code = toProtoError(error).code;
       if (code === "not_found" || code === "conflict") {
-        await rereadServers();
+        await rereadServers(hub);
         // The daemon's answer decides: a server it could not find is gone
         // whatever an older list still shows.
         if (code === "not_found") return { ok: false, reason: "gone" } as const;
@@ -473,17 +526,18 @@ export async function updateMcpServer(
 
 /** Removes a server and its secrets. */
 export async function removeMcpServer(name: string): Promise<boolean> {
+  const hub = thisHub();
   const before = state.servers;
-  set({
+  hub.set({
     servers: state.servers.filter((server) => server.name !== name),
     pending: { ...state.pending, [`${name}:remove`]: true },
   });
   try {
-    await send({ type: "remove", name });
+    await hub.send({ type: "remove", name });
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    set({ servers: before });
+    hub.set({ servers: before });
     pushToast({
       title: i18n.t("shell:mcp.removeFailed", { name }),
       description: joinSentences([proto.message, i18n.t("shell:mcp.stillConfigured"), proto.hint]),
@@ -493,7 +547,7 @@ export async function removeMcpServer(name: string): Promise<boolean> {
   } finally {
     const pending = { ...state.pending };
     delete pending[`${name}:remove`];
-    set({ pending });
+    hub.set({ pending });
   }
 }
 
@@ -530,6 +584,7 @@ export async function setMcpEnabled(
   target: McpToggleTarget,
   enabled: boolean,
 ): Promise<boolean> {
+  const hub = thisHub();
   const current = state.servers.find((server) => server.name === name);
   if (!current) return false;
   const before = current.enabled;
@@ -540,12 +595,12 @@ export async function setMcpEnabled(
       : before;
   const dimension = target.harness ?? target.machine ?? "all";
   const key = `${name}:toggle:${dimension}`;
-  set({
+  hub.set({
     servers: replaceServer({ ...current, enabled: optimistic }),
     pending: { ...state.pending, [key]: true },
   });
   try {
-    const response = await send({
+    const response = await hub.send({
       type: "set_enabled",
       name,
       harness: target.harness ?? null,
@@ -556,11 +611,11 @@ export async function setMcpEnabled(
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not the updated server.`);
     }
-    set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+    hub.set({ servers: replaceServer(response.server), checkedAt: Date.now() });
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    set({ servers: replaceServer({ ...current, enabled: before }) });
+    hub.set({ servers: replaceServer({ ...current, enabled: before }) });
     pushToast({
       title: i18n.t(enabled ? "shell:mcp.turnOnFailed" : "shell:mcp.turnOffFailed", { name }),
       description: joinSentences([proto.message, i18n.t("shell:mcp.switchBack"), proto.hint]),
@@ -570,7 +625,7 @@ export async function setMcpEnabled(
   } finally {
     const pending = { ...state.pending };
     delete pending[key];
-    set({ pending });
+    hub.set({ pending });
   }
 }
 
@@ -579,24 +634,25 @@ export async function setMcpEnabled(
  * switch flips at once and goes back if the daemon refuses.
  */
 export async function setMcpAppsEnabled(name: string, enabled: boolean): Promise<boolean> {
+  const hub = thisHub();
   const current = state.servers.find((server) => server.name === name);
   if (!current) return false;
   const key = `${name}:apps`;
-  set({
+  hub.set({
     servers: replaceServer({ ...current, apps_enabled: enabled }),
     pending: { ...state.pending, [key]: true },
   });
   try {
-    const response = await send({ type: "set_apps_enabled", name, enabled });
+    const response = await hub.send({ type: "set_apps_enabled", name, enabled });
     if (response.type !== "mcp_server") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not the updated server.`);
     }
-    set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+    hub.set({ servers: replaceServer(response.server), checkedAt: Date.now() });
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    set({ servers: replaceServer({ ...current, apps_enabled: current.apps_enabled }) });
+    hub.set({ servers: replaceServer({ ...current, apps_enabled: current.apps_enabled }) });
     pushToast({
       title: await translateNamespace("library", "mcp.apps.failed", { name }),
       description: joinSentences([proto.message, proto.hint]),
@@ -606,7 +662,76 @@ export async function setMcpAppsEnabled(name: string, enabled: boolean): Promise
   } finally {
     const pending = { ...state.pending };
     delete pending[key];
-    set({ pending });
+    hub.set({ pending });
+  }
+}
+
+/**
+ * How long a sign-in request may take: the daemon talks to the server and
+ * its sign-in site for up to 25 seconds before it answers.
+ */
+const SIGN_IN_TIMEOUT_MS = 30_000;
+
+/** What went wrong, in one text for the place that asked. */
+function errorText(error: unknown): string {
+  const proto = toProtoError(error);
+  return joinSentences([proto.message, proto.hint]);
+}
+
+/**
+ * Starts signing in to one server (ADR-265). A failure comes back as words
+ * for the sign-in card, not as a toast: the card is where it is fixed.
+ */
+export async function startMcpSignIn(
+  name: string,
+): Promise<{ ok: true; signIn: McpSignIn } | { ok: false; message: string }> {
+  const hub = thisHub();
+  try {
+    const response = await hub.send({ type: "sign_in", name }, { timeoutMs: SIGN_IN_TIMEOUT_MS });
+    if (response.type !== "mcp_sign_in") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not a sign-in.`);
+    }
+    return { ok: true, signIn: response.sign_in };
+  } catch (error) {
+    return { ok: false, message: errorText(error) };
+  }
+}
+
+/**
+ * Finishes a sign-in with the address a browser on another device ended on.
+ * Answers `null`, or what was wrong with it.
+ */
+export async function finishMcpSignIn(name: string, address: string): Promise<string | null> {
+  const hub = thisHub();
+  try {
+    const response = await hub.send(
+      { type: "finish_sign_in", name, address },
+      { timeoutMs: SIGN_IN_TIMEOUT_MS },
+    );
+    if (response.type === "mcp_server") {
+      hub.set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+    }
+    return null;
+  } catch (error) {
+    return errorText(error);
+  }
+}
+
+/** Forgets this computer's sign-in to one server. */
+export async function signOutMcpServer(name: string): Promise<void> {
+  const hub = thisHub();
+  try {
+    const response = await hub.send({ type: "sign_out", name });
+    if (response.type === "mcp_server") {
+      hub.set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+    }
+  } catch (error) {
+    pushToast({
+      title: await translateNamespace("library", "mcp.signIn.signOutFailed", { name }),
+      description: errorText(error),
+      variant: "error",
+    });
   }
 }
 
@@ -622,10 +747,11 @@ export type McpHarnessScan =
  * reported in its own row instead of a toast, and never hides the others.
  */
 export async function detectMcpImports(workspace: string | null): Promise<McpHarnessScan[]> {
+  const hub = thisHub();
   return Promise.all(
     MCP_HARNESSES.map(async (harness): Promise<McpHarnessScan> => {
       try {
-        const response = await send({ type: "import", harness, workspace });
+        const response = await hub.send({ type: "import", harness, workspace });
         if (response.type !== "mcp_import_preview") {
           // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
           throw new Error(`The daemon answered \`${response.type}\`, not an import preview.`);
@@ -688,8 +814,9 @@ export async function applyMcpImport(
   workspace: string | null,
   names?: string[],
 ): Promise<string[] | null> {
+  const hub = thisHub();
   try {
-    const response = await send({
+    const response = await hub.send({
       type: "apply_import",
       harness,
       workspace,
@@ -701,7 +828,7 @@ export async function applyMcpImport(
     }
     // The reply lists only what this import added, not the whole hub.
     const added = new Map(response.servers.map((server) => [server.name, server]));
-    set({
+    hub.set({
       servers: sortServers([
         ...state.servers.filter((server) => !added.has(server.name)),
         ...added.values(),
@@ -731,10 +858,17 @@ export async function resolveMcpConflict(
   /** "import" when it imports a new server for a daemon without selective import. */
   purpose: "conflict" | "import" = "conflict",
 ): Promise<boolean> {
+  const hub = thisHub();
   try {
-    const response = await send({ type: "resolve_conflict", harness, name, resolution, workspace });
+    const response = await hub.send({
+      type: "resolve_conflict",
+      harness,
+      name,
+      resolution,
+      workspace,
+    });
     if (response.type === "mcp_server") {
-      set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+      hub.set({ servers: replaceServer(response.server), checkedAt: Date.now() });
     } else if (response.type === "ack") {
       await loadMcpServers({ force: true });
     }
@@ -768,13 +902,14 @@ export async function shareMcpServer(
   toMachine: HostId,
   policy: McpSharePolicy,
 ): Promise<boolean> {
+  const hub = thisHub();
   try {
-    const response = await send({ type: "share", name, to_machine: toMachine, policy });
+    const response = await hub.send({ type: "share", name, to_machine: toMachine, policy });
     if (response.type !== "mcp_server") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not the shared server.`);
     }
-    set({ servers: replaceServer(response.server) });
+    hub.set({ servers: replaceServer(response.server) });
     return true;
   } catch (error) {
     const proto = toProtoError(error);
@@ -789,8 +924,9 @@ export async function shareMcpServer(
 
 /** Revokes one machine's grant. */
 export async function unshareMcpServer(name: string, machine: HostId): Promise<boolean> {
+  const hub = thisHub();
   try {
-    await send({ type: "unshare", name, machine });
+    await hub.send({ type: "unshare", name, machine });
     await loadMcpServers({ force: true });
     return true;
   } catch (error) {
@@ -806,13 +942,14 @@ export async function unshareMcpServer(name: string, machine: HostId): Promise<b
 
 /** Lists the tools one server exposes, starting it when needed. */
 export async function loadMcpTools(name: string): Promise<McpToolInfo[]> {
+  const hub = thisHub();
   try {
-    const response = await send({ type: "list_tools", name });
+    const response = await hub.send({ type: "list_tools", name });
     if (response.type !== "mcp_tools") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not the tool list.`);
     }
-    set({ checkedAt: Date.now() });
+    hub.set({ checkedAt: Date.now() });
     return response.tools;
   } catch (error) {
     const proto = toProtoError(error);
@@ -831,13 +968,14 @@ export async function testMcpTool(
   tool: string,
   args: unknown,
 ): Promise<McpTestCallResult | null> {
+  const hub = thisHub();
   try {
-    const response = await send({ type: "test_call", name, tool, arguments: args });
+    const response = await hub.send({ type: "test_call", name, tool, arguments: args });
     if (response.type !== "mcp_call") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not a call result.`);
     }
-    set({ checkedAt: Date.now() });
+    hub.set({ checkedAt: Date.now() });
     return response.result;
   } catch (error) {
     const proto = toProtoError(error);
@@ -850,25 +988,19 @@ export async function testMcpTool(
   }
 }
 
-/**
- * Bumped whenever another computer comes to the front (ADR-115): approvals
- * read, or restored, for the computer before it say nothing about this one.
- */
-let hubGeneration = 0;
-
 /** Re-reads the shared calls waiting for this machine's decision. */
 export async function loadMcpApprovals(): Promise<void> {
-  const generation = hubGeneration;
+  const hub = thisHub();
   try {
-    const response = await send({ type: "pending_approvals" });
-    if (generation !== hubGeneration) return;
+    const response = await hub.send({ type: "pending_approvals" });
+    if (!hub.inFront()) return;
     if (response.type !== "mcp_approvals") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not the pending approvals.`);
     }
-    set({ approvals: sortApprovals(response.approvals) });
+    hub.set({ approvals: sortApprovals(response.approvals) });
   } catch (error) {
-    if (generation !== hubGeneration) return;
+    if (!hub.inFront()) return;
     // The inbox must not block on a nicety; the event stream will repair it.
     const proto = toProtoError(error);
     pushToast({
@@ -890,18 +1022,18 @@ export async function respondMcpApproval(
   decision: "approve" | "deny" | "cancel",
 ): Promise<boolean> {
   const before = state.approvals;
-  const generation = hubGeneration;
-  set({
+  const hub = thisHub();
+  hub.set({
     approvals: state.approvals.filter((approval) => approval.approval_id !== approvalId),
   });
   try {
-    await send({ type: "respond_approval", approval_id: approvalId, decision });
+    await hub.send({ type: "respond_approval", approval_id: approvalId, decision });
     return true;
   } catch (error) {
     const proto = toProtoError(error);
     // Restored only while the same computer is in front: its cards are not
     // another computer's to show.
-    if (generation === hubGeneration) set({ approvals: before });
+    hub.set({ approvals: before });
     pushToast({
       title: i18n.t("shell:mcp.answerFailed"),
       description: joinSentences([proto.message, i18n.t("shell:mcp.callBlocked"), proto.hint]),
@@ -932,17 +1064,18 @@ export function ensureMcpEvents(): void {
     unsubscribeReady = client.onReady(() => {
       void loadMcpApprovals();
       void loadMcpSync();
+      if (listWanted) void loadMcpServers({ force: true });
     });
   };
   attach(getClient());
   // The hub is the computer in front's (ADR-115): another computer coming to
   // the front brings its own servers and approvals, read on its handshake.
-  // The previous computer's approvals (and the needs-you count they make) go
-  // at once, so an answer can never reach the wrong daemon; a computer that
-  // has not answered yet shows none until its handshake reads them.
+  // The previous computer's go at once (with the needs-you count they make),
+  // so nothing pressed there can reach the wrong daemon; a computer that has
+  // not answered yet shows none until its handshake reads them.
   unsubscribeClient = onClientChange((client) => {
     hubGeneration += 1;
-    set({ approvals: [], sync: null });
+    set({ ...initialState, loading: listWanted });
     attach(client);
   });
   if (getState().connection.status === "online") {
@@ -986,12 +1119,14 @@ export function applyMcpEvent(event: Event): void {
   if (event.type === "mcp_server_status") {
     const server = state.servers.find((entry) => entry.name === event.server);
     if (!server) return;
+    const { sign_in: _, ...rest } = server;
     set({
       servers: replaceServer({
-        ...server,
+        ...rest,
         status: event.status,
         tool_count: event.tool_count,
         last_error: event.message,
+        ...(event.sign_in ? { sign_in: event.sign_in } : {}),
       }),
       checkedAt: Date.parse(event.at) || Date.now(),
     });

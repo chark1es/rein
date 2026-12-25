@@ -35,6 +35,21 @@ slash, or `<C:\path with spaces\a.png>`), `file://` URLs, or relative to the thr
 - A web image (`https://…`) is left as it was.
 - Guest links show the agent's text as written; they do not load these images.
 
+## Diagrams
+
+A finished ```` ```mermaid ```` block in a reply is drawn as its diagram, on the desktop, the phone and the
+web app, in the light or dark theme you use (ADR-272). **Diagram** and **Code** in the block's bar switch
+between the drawing and its source, and Copy always copies the source. A wide diagram shrinks to
+about two thirds of its size to fit, then scrolls sideways.
+
+- The source shows while the reply is being written and until the drawing is ready. It stays when the
+  block has an error, is longer than 20,000 characters, takes over five seconds to draw, or comes out
+  larger than 10,000 pixels a side.
+- While find in thread matches a diagram's source, the block shows the source.
+- Links and click actions in a diagram do nothing, and it loads nothing from the network.
+- The same blocks are drawn wherever rein shows Markdown: Markdown previews, side chats, and pull
+  request and issue text. Guest links and the website's demo show the source.
+
 ## Downloads
 
 An uploaded or shown image gets a 256 px thumbnail only when it is at most 12,000 pixels a side, its decoded pixels take at most 192 MiB (an 8000 × 6000 photo from a 48–50 MP phone camera fits) and the whole decode needs at most 384 MiB. That total counts the decoded image, the compressed file where the decoder keeps it whole (JPEG and WebP) and the decoder's working buffers (a progressive JPEG keeps every coefficient until its last scan). All of it is worked out from the file's header and size before any pixel is decoded, and at most two thumbnails are made at once on a computer, so thumbnails never need more than 768 MiB together. An image over those limits is kept as it is; it just has no thumbnail. The copy of an attached image that goes into a message is made under the same limits, one at a time ([composer.md](composer.md), ADR-253).

@@ -3768,7 +3768,8 @@ dl.q-tool-io-in {
 }
 /* The PR comment box: a note under the text's left edge, the action right. */
 .q-pr-comp-f {
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 6px;
   margin: 6px 0 0;
 }
 .q-pr-comp-note {
@@ -6646,6 +6647,44 @@ dl.q-tool-io-in {
 .q-cmt-reply textarea {
   resize: none;
   width: 100%;
+}
+/* What a person can do on a pull request, and why not, in words. */
+.q-pr-acts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+.q-pr-act-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.q-pr-act-row:empty {
+  display: none;
+}
+.q-pr-why {
+  margin: 4px 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-3);
+}
+.q-pr-acts .q-pr-why {
+  margin: 0;
+}
+/* Over the page, when what it shows could not be read again. */
+.q-pr-stale {
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 16px 32px 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+}
+@media (max-width: 639px) {
+  .q-pr-stale {
+    padding: 12px 16px 0;
+  }
 }
 .q-pr-labels {
   display: flex;
@@ -12763,12 +12802,18 @@ button.q-upd-notes {
   font-weight: 500;
   color: var(--fg-2);
 }
-.q-ssh-field > .q-ac-input.q-ac-boxed {
+.q-ssh-field > .q-ac-input.q-ac-boxed,
+.q-ssh-server > .q-ac-input.q-ac-boxed {
   width: 100%;
   margin-bottom: 0;
   font-weight: 400;
 }
-.q-ssh-field > .q-ac-input:disabled {
+/* Room for the button that shows the hosts of the SSH config. */
+.q-ssh-server > .q-ac-input.q-ac-boxed:not(:last-child) {
+  padding-inline-end: 36px;
+}
+.q-ssh-field > .q-ac-input:disabled,
+.q-ssh-server > .q-ac-input:disabled {
   opacity: 0.6;
 }
 .q-ssh-field-hint {

@@ -134,6 +134,11 @@ pub struct ThreadCheckout {
     /// on from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restoring: Option<String>,
+    /// Whether the code came from a fork's pull request, so nothing of it runs
+    /// by itself (ADR-266); `false` once the person ran its setup. `None` when
+    /// it was not recorded: ask [`ThreadMeta::has_foreign_code`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign: Option<bool>,
     /// How far that restore got: its files, the checkout hook and the
     /// submodules are done, and only the project's setup is owed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -142,6 +147,18 @@ pub struct ThreadCheckout {
     /// recorded: it tells which token is this thread's. Gone once that is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minted: Option<crate::worktrees::ownership::Minted>,
+}
+
+impl ThreadCheckout {
+    /// This checkout with whose code it is taken from `known`, which git
+    /// cannot tell.
+    #[must_use]
+    pub fn of_same_code(self, known: Option<&Self>) -> Self {
+        Self {
+            foreign: known.and_then(|known| known.foreign),
+            ..self
+        }
+    }
 }
 
 /// The provider's own id for one delivered prompt.
@@ -311,6 +328,10 @@ pub struct ThreadMeta {
     /// folder. `None` for a folder rein did not make, and for a row older than
     /// the field until its next turn ends or its worktree is cleared.
     pub checkout: Option<ThreadCheckout>,
+    /// The thread started on a pull request, or on code that came from one.
+    /// Kept apart from `checkout`, so that a record that is missing or cannot
+    /// be read counts as a stranger's code ([`Self::has_foreign_code`]).
+    pub on_pull_request: bool,
     /// The provider ids of each delivered prompt, keyed by the thread's turn.
     pub provider_turns: std::collections::BTreeMap<String, ProviderTurnRecord>,
 
@@ -453,6 +474,33 @@ pub struct ContinuedTurn {
 }
 
 impl ThreadMeta {
+    /// Whether the code in the thread's folder is a stranger's: no hook,
+    /// submodule or project setup of it runs until the person asks for it
+    /// (ADR-266). A pull request's thread whose record does not say counts.
+    pub fn has_foreign_code(&self) -> bool {
+        self.checkout
+            .as_ref()
+            .and_then(|checkout| checkout.foreign)
+            .unwrap_or(self.on_pull_request)
+    }
+
+    /// Whether a session or a command in the thread's folder has to do without
+    /// what the code there would configure or run: the thread's record says it
+    /// is a stranger's, or git's record of the checkout does. A few small
+    /// file reads.
+    pub fn works_on_foreign_code(&self) -> bool {
+        self.has_foreign_code()
+            || crate::worktrees::git::is_held(std::path::Path::new(&self.workspace_path))
+    }
+
+    /// The person ran the setup of the code in the thread's folder.
+    pub(crate) fn trust_code(&mut self) {
+        match self.checkout.as_mut() {
+            Some(checkout) => checkout.foreign = Some(false),
+            None => self.on_pull_request = false,
+        }
+    }
+
     /// The original project when this conversation runs in a separate checkout.
     pub(crate) fn project_path(&self) -> Option<String> {
         self.imported
@@ -502,6 +550,7 @@ impl ThreadMeta {
             pending_rewind: None,
             worktree_identity: None,
             checkout: None,
+            on_pull_request: false,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -632,6 +681,31 @@ pub struct StoredQueuedMessage {
     /// checked the run itself. Rows written before this field never do.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replaces_binding: bool,
+    /// The scheduled task whose run this message is (ADR-268), with what the
+    /// task asks its turn to run on. Rows written before this field, and
+    /// every other message, name none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<ScheduledRun>,
+}
+
+/// One run of a scheduled task that continues a thread (ADR-268).
+///
+/// A run can wait behind somebody else's turn and messages, so it names its
+/// task, which keeps to one waiting run, and carries the task's model, effort
+/// and speed: the thread takes them when the run's own turn starts, and the
+/// work ahead of it runs as it was sent.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduledRun {
+    /// The task.
+    pub task_id: ScheduleTaskId,
+    /// The model the run asks for.
+    pub model: String,
+    /// The effort the task names; none leaves the thread's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// The fast tier the task names; none leaves the thread's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
 }
 
 /// One message taken from the queue to steer into a running turn.
@@ -2592,7 +2666,8 @@ impl SqliteJournal {
                 goal_json      TEXT,
                 goal_controls_json TEXT,
                 instructions_json TEXT,
-                checkout_json  TEXT
+                checkout_json  TEXT,
+                on_pull_request INTEGER NOT NULL DEFAULT 0
             )",
         )
         .execute(&self.pool)
@@ -2639,6 +2714,7 @@ impl SqliteJournal {
                 ("goal_controls_json", "TEXT"),
                 ("instructions_json", "TEXT"),
                 ("checkout_json", "TEXT"),
+                ("on_pull_request", "INTEGER NOT NULL DEFAULT 0"),
             ],
         )
         .await?;
@@ -2965,7 +3041,8 @@ impl SqliteJournal {
                 next_run_at    TEXT,
                 created_at     TEXT NOT NULL,
                 updated_at     TEXT NOT NULL,
-                tuning_json    TEXT
+                tuning_json    TEXT,
+                webhook_filters TEXT
             )",
         )
         .execute(&self.pool)
@@ -2976,13 +3053,15 @@ impl SqliteJournal {
         // The spent marker now carries the slot's identity; a database from
         // before that column derives it from the stored schedule on read.
         // A task from before the effort and fast tier names neither (ADR-250);
-        // an older daemon ignores the column (see `ScheduleTuning`).
+        // an older daemon ignores the column (see `ScheduleTuning`). One from
+        // before filters has none (ADR-268).
         self.ensure_columns(
             "daemon_schedules",
             &[
                 ("once_consumed", "INTEGER NOT NULL DEFAULT 0"),
                 ("once_slot", "TEXT"),
                 ("tuning_json", "TEXT"),
+                ("webhook_filters", "TEXT"),
             ],
         )
         .await?;
@@ -3414,6 +3493,7 @@ struct ThreadRowValues {
     goal_controls_json: Option<String>,
     instructions_json: Option<String>,
     checkout_json: Option<String>,
+    on_pull_request: i64,
 }
 
 impl ThreadRowValues {
@@ -3486,6 +3566,7 @@ impl ThreadRowValues {
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?,
+            on_pull_request: i64::from(meta.on_pull_request),
         })
     }
 
@@ -3497,8 +3578,8 @@ impl ThreadRowValues {
         let provider_turns_json: Option<String> = None;
         sqlx::query(
         "INSERT INTO daemon_threads
-            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json, on_pull_request)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
             host = excluded.host,
             harness = excluded.harness,
@@ -3541,7 +3622,8 @@ impl ThreadRowValues {
             goal_json = excluded.goal_json,
             goal_controls_json = excluded.goal_controls_json,
             instructions_json = excluded.instructions_json,
-            checkout_json = excluded.checkout_json",
+            checkout_json = excluded.checkout_json,
+            on_pull_request = excluded.on_pull_request",
         )
         .bind(&self.thread_id)
         .bind(&self.host)
@@ -3587,6 +3669,7 @@ impl ThreadRowValues {
         .bind(&self.goal_controls_json)
         .bind(&self.instructions_json)
         .bind(&self.checkout_json)
+        .bind(self.on_pull_request)
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -4261,7 +4344,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json, on_pull_request
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -4277,10 +4360,15 @@ impl Journal for SqliteJournal {
             let runtime_mode: String = row.try_get("runtime_mode")?;
             let worktree_json: Option<String> = row.try_get("worktree_json")?;
             let workspace_path: String = row.try_get("workspace_path")?;
-            let checkout = row
+            let recorded = row
                 .try_get::<Option<String>, _>("checkout_json")?
-                .and_then(|json| serde_json::from_str::<ThreadCheckout>(&json).ok())
-                .filter(|checkout| checkout.path == workspace_path);
+                .and_then(|json| serde_json::from_str::<ThreadCheckout>(&json).ok());
+            // An older daemon moved the thread out of the folder: a pull
+            // request's code stayed there too (ADR-266).
+            let left = recorded.as_ref().is_some_and(|checkout| {
+                !checkout.path.is_empty() && checkout.path != workspace_path
+            });
+            let checkout = recorded.filter(|checkout| checkout.path == workspace_path);
             let created_at = DateTime::parse_from_rfc3339(&created_at)
                 .map(|value| value.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
@@ -4420,6 +4508,7 @@ impl Journal for SqliteJournal {
                     .and_then(|json| serde_json::from_str(&json).ok())
                     .unwrap_or_default(),
                 checkout,
+                on_pull_request: row.try_get::<i64, _>("on_pull_request")? != 0 && !left,
             });
         }
         // The table's rows are the current ones; an older daemon's map in the
@@ -5854,7 +5943,7 @@ impl Journal for SqliteJournal {
             "SELECT task_id, name, host, workspace_path, harness, agent_id, model,
                     runtime_mode, prompt, schedule_json, timezone, destination, enabled,
                     thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at,
-                    tuning_json
+                    tuning_json, webhook_filters
              FROM daemon_schedules ORDER BY created_at ASC, rowid ASC",
         )
         .fetch_all(&self.pool)
@@ -5876,7 +5965,7 @@ impl Journal for SqliteJournal {
             "SELECT task_id, name, host, workspace_path, harness, agent_id, model,
                     runtime_mode, prompt, schedule_json, timezone, destination, enabled,
                     thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at,
-                    tuning_json
+                    tuning_json, webhook_filters
              FROM daemon_schedules WHERE task_id = ?",
         )
         .bind(task_id.as_str())
@@ -6658,13 +6747,19 @@ async fn upsert_schedule_row(
     let destination = serde_json::to_string(&task.destination)?;
     let destination = destination.trim_matches('"').to_owned();
     let schedule_json = serde_json::to_string(&task.schedule)?;
+    let webhook_filters = task
+        .webhook_filters
+        .as_ref()
+        .filter(|filters| !filters.is_empty())
+        .map(serde_json::to_string)
+        .transpose()?;
     sqlx::query(
         "INSERT INTO daemon_schedules
             (task_id, name, host, workspace_path, harness, agent_id, model,
              runtime_mode, prompt, schedule_json, timezone, destination, enabled,
              thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at,
-             tuning_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             tuning_json, webhook_filters)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(task_id) DO UPDATE SET
             name = excluded.name,
             host = excluded.host,
@@ -6684,7 +6779,8 @@ async fn upsert_schedule_row(
             once_slot = excluded.once_slot,
             next_run_at = excluded.next_run_at,
             updated_at = excluded.updated_at,
-            tuning_json = excluded.tuning_json",
+            tuning_json = excluded.tuning_json,
+            webhook_filters = excluded.webhook_filters",
     )
     .bind(task.task_id.as_str())
     .bind(&task.name)
@@ -6707,6 +6803,7 @@ async fn upsert_schedule_row(
     .bind(task.created_at.to_rfc3339())
     .bind(task.updated_at.to_rfc3339())
     .bind(ScheduleTuning::json_of(task)?)
+    .bind(webhook_filters)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -6759,6 +6856,10 @@ fn schedule_task_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleTask, 
     });
     let once_consumed = once_consumed_slot.is_some();
     let timezone: String = row.try_get("timezone")?;
+    let webhook_filters = match row.try_get::<Option<String>, _>("webhook_filters")? {
+        Some(json) => serde_json::from_str(&json)?,
+        None => Vec::new(),
+    };
     let tuning = row
         .try_get::<Option<String>, _>("tuning_json")?
         .and_then(|json| serde_json::from_str::<ScheduleTuning>(&json).ok());
@@ -6775,6 +6876,8 @@ fn schedule_task_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleTask, 
         runtime_mode: decode_enum(&runtime_mode, "daemon_schedules.runtime_mode")?,
         prompt: row.try_get("prompt")?,
         schedule,
+        webhook_filters: Some(webhook_filters),
+        webhook_filtered: None,
         timezone,
         destination: serde_json::from_str::<ScheduleDestination>(&format!("\"{destination}\""))
             .map_err(|error| {
@@ -7032,6 +7135,7 @@ pub fn thread_meta_json(meta: &ThreadMeta) -> serde_json::Value {
         "pending_rewind": meta.pending_rewind,
         "worktree_identity": meta.worktree_identity,
         "checkout": meta.checkout,
+        "on_pull_request": meta.on_pull_request,
         "provider_turns": meta.provider_turns,
     })
 }
@@ -7126,6 +7230,7 @@ mod tests {
             pending_rewind: None,
             worktree_identity: None,
             checkout: None,
+            on_pull_request: false,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -8907,11 +9012,59 @@ mod tests {
             head: Some("abc".into()),
             owner: Some("019b5c1e7f007a1b8c2d3e4f5a6b7c8d".into()),
             restoring: Some("019b5c1e7f017a1b8c2d3e4f5a6b7c8d".into()),
+            foreign: Some(true),
             whole: true,
             minted: Some(crate::worktrees::ownership::Minted { from: 1, by: 2 }),
         });
+        one.on_pull_request = true;
         journal.upsert_thread(&one).await.unwrap();
         assert_eq!(journal.list_threads().await.unwrap(), vec![one]);
+    }
+
+    /// Only a record that says so lets a pull request's thread run what its
+    /// code brings: one that is missing, unreadable, or from before the field
+    /// does not (ADR-266). Any other thread needs no record.
+    #[tokio::test]
+    async fn a_pull_request_thread_without_a_readable_record_holds_foreign_code() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let mut pull = meta("th_pull");
+        pull.on_pull_request = true;
+        journal.upsert_thread(&pull).await.unwrap();
+        journal.upsert_thread(&meta("th_own")).await.unwrap();
+        let here = pull.workspace_path.as_str();
+        let record = |path: &str, more: &str| {
+            Some(format!(r#"{{"path":"{path}","common_dir":"/g"{more}}}"#))
+        };
+        for (json, foreign) in [
+            (None, true),
+            (Some("{".to_owned()), true),
+            (
+                Some(r#"{"common_dir":"/g","branch":"rein/pr-7"}"#.to_owned()),
+                true,
+            ),
+            (record(here, r#","foreign":"maybe""#), true),
+            (record(here, r#","branch":"rein/pr-7""#), true),
+            (record(here, r#","foreign":true"#), true),
+            (record(here, r#","foreign":false"#), false),
+            // An older daemon moved it to its project, away from that code.
+            (record("/left", r#","foreign":null"#), false),
+        ] {
+            sqlx::query("UPDATE daemon_threads SET checkout_json = ?")
+                .bind(json.as_deref())
+                .execute(&journal.pool)
+                .await
+                .unwrap();
+            for meta in journal.list_threads().await.unwrap() {
+                let expected = match meta.on_pull_request {
+                    true => foreign,
+                    // A fork's checkout is one whoever works in it.
+                    false => json
+                        .as_ref()
+                        .is_some_and(|json| json.contains(r#""foreign":true"#)),
+                };
+                assert_eq!(meta.has_foreign_code(), expected, "{json:?}");
+            }
+        }
     }
 
     /// An older daemon that moves the thread to its project does not know the
@@ -8925,6 +9078,7 @@ mod tests {
             path: one.workspace_path.clone(),
             common_dir: "/code/api/.git".into(),
             branch: Some("feat/x".into()),
+            foreign: None,
             ..ThreadCheckout::default()
         });
         journal.upsert_thread(&one).await.unwrap();
@@ -8967,6 +9121,8 @@ mod tests {
                 count: 1,
                 unit: rein_protocol::IntervalUnit::Hours,
             },
+            webhook_filters: Some(Vec::new()),
+            webhook_filtered: None,
             timezone: "UTC".into(),
             destination: ScheduleDestination::NewThread,
             enabled: true,

@@ -2,25 +2,26 @@
 //!
 //! GitLab's REST v4 has everything the PR view needs: merge requests,
 //! paginated diffs, discussions with resolvable inline notes, and pipelines
-//! with jobs. There is no thread-resolution mutation in the v1 scope, matching
-//! the capability matrix.
+//! with jobs.
 //!
 //! Authentication is a personal access token in `PRIVATE-TOKEN`. GitLab does
 //! not implement RFC 8628 device authorization; see `docs/forges.md`.
 
 use async_trait::async_trait;
 use rein_protocol::{
-    ForgeCapabilities, ForgeCheck, ForgeCheckStatus, ForgeChecks, ForgeChecksState, ForgeComment,
-    ForgeCommentPage, ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff,
-    ForgeFileStatus, ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter,
-    ForgeIssuePage, ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr,
-    ForgePrFilter, ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview,
-    ForgeReviewComment, ForgeReviewState, ForgeReviewThread,
+    ForgeActionBlock, ForgeCapabilities, ForgeCheck, ForgeCheckStatus, ForgeChecks,
+    ForgeChecksState, ForgeComment, ForgeCommentPage, ForgeCommit, ForgeCommits, ForgeDiffPage,
+    ForgeDiffSide, ForgeFileDiff, ForgeFileStatus, ForgeIssue, ForgeIssueComment,
+    ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage, ForgeIssueUpdate, ForgeKind,
+    ForgeLabel, ForgeMergeMethod, ForgeMergeable, ForgeNewPr, ForgePrAction, ForgePrActions,
+    ForgePrFilter, ForgePrNotice, ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef,
+    ForgeReview, ForgeReviewComment, ForgeReviewState, ForgeReviewThread, ForgeReviewVerdict,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
 use url::form_urlencoded;
 
+use crate::actions::{PrFacts, comment_notice, ready_title, refused, same_head};
 use crate::common::{
     aggregate_review, duration_ms, encode_project_path, end_times, finish_checks,
     gitlab_check_status, if_readable, lenient_datetime, optional_deadline, optional_read,
@@ -43,6 +44,14 @@ const JOB_ROWS_MAX: u64 = 5_000;
 /// The most job pages read for a stated total (100 jobs each, the most
 /// GitLab serves per page).
 const JOB_PAGES_MAX: u64 = JOB_ROWS_MAX / 100;
+
+/// The title markers that make a merge request a draft. Servers before 14.8
+/// also take `WIP`.
+const DRAFT_MARKERS: &[&str] = &["Draft:", "[Draft]", "(Draft)", "WIP:", "[WIP]"];
+
+/// GitLab's access level for a developer, who may merge and manage merge
+/// requests unless a branch rule says otherwise.
+const DEVELOPER: u64 = 30;
 
 /// GitLab REST v4 client.
 pub struct GitLabClient {
@@ -512,6 +521,163 @@ impl Forge for GitLabClient {
         Ok(failed)
     }
 
+    async fn pr_actions(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePrActions> {
+        validate_repo(repo)?;
+        let project_url = self.project_url(repo);
+        let approvals_url = format!("{}/approvals", self.mr_url(repo, number));
+        let user_url = format!("{}/user", self.api);
+        let token_url = format!("{}/personal_access_tokens/self", self.api);
+        let (mr, project, approvals, viewer, token) = futures::try_join!(
+            self.fetch_mr(repo, number),
+            self.http.get_json(&project_url),
+            async { if_readable(self.http.get_json(&approvals_url).await) },
+            async { Ok::<_, ForgeError>(self.http.get_json(&user_url).await.ok()) },
+            // Only a personal access token says what it may do.
+            async { Ok::<_, ForgeError>(self.http.get_json(&token_url).await.ok()) },
+        )?;
+        let own = viewer
+            .as_ref()
+            .and_then(|viewer| viewer["id"].as_u64())
+            .is_some_and(|id| mr["author"]["id"].as_u64() == Some(id));
+        let lacks_scope = token
+            .as_ref()
+            .and_then(|token| token["scopes"].as_array())
+            .is_some_and(|scopes| !scopes.iter().any(|scope| scope == "api"));
+        let account = if lacks_scope {
+            Some(ForgeActionBlock::TokenScope)
+        } else if project["archived"].as_bool() == Some(true) {
+            Some(ForgeActionBlock::NotPermitted)
+        } else {
+            None
+        };
+        // A role inherited from a parent group is in neither field; then the
+        // forge's own answer decides.
+        let role = ["project_access", "group_access"]
+            .into_iter()
+            .filter_map(|key| project["permissions"][key]["access_level"].as_u64())
+            .max();
+        let manage = account.or((!own && role.is_some_and(|role| role < DEVELOPER))
+            .then_some(ForgeActionBlock::NotPermitted));
+        let approvals = approvals.unwrap_or(Value::Null);
+        let approve = if approvals["user_has_approved"].as_bool() == Some(true) {
+            Some(ForgeActionBlock::AlreadyApproved)
+        } else if approvals["user_can_approve"].as_bool() == Some(false) {
+            Some(if own {
+                ForgeActionBlock::OwnPullRequest
+            } else {
+                ForgeActionBlock::NotPermitted
+            })
+        } else {
+            None
+        };
+        let may_not_merge = (mr["user"]["can_merge"].as_bool() == Some(false))
+            .then_some(ForgeActionBlock::NotPermitted);
+        let source = mr["source_project_id"].as_u64();
+        PrFacts {
+            repo,
+            number,
+            state: map_mr_summary(repo, &mr)
+                .ok_or_else(|| {
+                    ForgeError::Parse("GitLab returned an incomplete merge request".into())
+                })?
+                .state,
+            draft: mr["draft"].as_bool().unwrap_or(false),
+            head_sha: optional_text(&mr, "sha"),
+            // GitLab names a fork only by id.
+            head_repo: (source != mr["target_project_id"].as_u64())
+                .then(|| source.map_or_else(|| "unknown".to_owned(), |id| format!("project {id}"))),
+            merge_methods: merge_methods(&project),
+            merge: account.or(may_not_merge).or(merge_block(&mr)),
+            approve: account.or(approve),
+            // The REST API has approvals and no way to request changes.
+            request_changes: Some(ForgeActionBlock::Unsupported),
+            manage,
+            resolve_threads: manage,
+        }
+        .finish()
+    }
+
+    async fn act_on_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        head_sha: &str,
+        action: &ForgePrAction,
+    ) -> Result<Option<ForgePrNotice>> {
+        validate_repo(repo)?;
+        let mr = self.fetch_mr(repo, number).await?;
+        same_head(mr["sha"].as_str(), head_sha)?;
+        let url = self.mr_url(repo, number);
+        match action {
+            ForgePrAction::Merge { method } => {
+                let squash = *method == ForgeMergeMethod::Squash;
+                self.http
+                    .put_json(
+                        &format!("{url}/merge"),
+                        &json!({"sha": head_sha, "squash": squash}),
+                    )
+                    .await
+                    .map_err(|error| refused(not_allowed(error)))?;
+            }
+            ForgePrAction::Review {
+                verdict: ForgeReviewVerdict::Approve,
+                body,
+            } => {
+                self.http
+                    .post_json(&format!("{url}/approve"), &json!({"sha": head_sha}))
+                    .await
+                    .map_err(not_allowed)?;
+                if !body.trim().is_empty() {
+                    return Ok(comment_notice(
+                        self.create_comment(repo, number, body.trim()).await,
+                    ));
+                }
+            }
+            ForgePrAction::Review {
+                verdict: ForgeReviewVerdict::RequestChanges,
+                ..
+            } => {
+                return Err(ForgeError::Unsupported(
+                    "GitLab's API cannot request changes; post a comment instead".into(),
+                ));
+            }
+            ForgePrAction::Close => {
+                self.http
+                    .put_json(&url, &json!({"state_event": "close"}))
+                    .await?;
+            }
+            ForgePrAction::Reopen => {
+                self.http
+                    .put_json(&url, &json!({"state_event": "reopen"}))
+                    .await?;
+            }
+            ForgePrAction::MarkReady => {
+                let title = ready_title(&text(&mr, "title"), DRAFT_MARKERS)?;
+                self.http.put_json(&url, &json!({"title": title})).await?;
+            }
+            ForgePrAction::ResolveThread {
+                thread_id,
+                resolved,
+            } => {
+                // The id goes into the path.
+                if thread_id.is_empty()
+                    || !thread_id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                {
+                    return Err(ForgeError::InvalidRequest(format!(
+                        "invalid thread id {thread_id:?}"
+                    )));
+                }
+                self.http
+                    .put_json(
+                        &format!("{url}/discussions/{thread_id}"),
+                        &json!({"resolved": resolved}),
+                    )
+                    .await?;
+            }
+        }
+        Ok(None)
+    }
+
     async fn reply(
         &self,
         repo: &ForgeRepoRef,
@@ -752,6 +918,67 @@ impl GitLabClient {
         let overflow = value["overflow"].as_bool().unwrap_or(false);
         let truncated = overflow || changes.iter().any(change_truncated);
         Ok((value, additions, deletions, files, truncated))
+    }
+}
+
+/// GitLab answers `401` to a merge or an approval the account may not make.
+/// The read right before it proved the token, so it is a permission.
+fn not_allowed(error: ForgeError) -> ForgeError {
+    match error {
+        ForgeError::Unauthorized { forge, message } => ForgeError::Forbidden { forge, message },
+        other => other,
+    }
+}
+
+/// How the project merges, its default first. A squash still lands the way
+/// the project's merge method says.
+fn merge_methods(project: &Value) -> Vec<ForgeMergeMethod> {
+    let plain = match project["merge_method"].as_str() {
+        Some("ff") => ForgeMergeMethod::FastForward,
+        _ => ForgeMergeMethod::Merge,
+    };
+    match project["squash_option"].as_str() {
+        Some("always") => vec![ForgeMergeMethod::Squash],
+        Some("default_on") => vec![ForgeMergeMethod::Squash, plain],
+        Some("default_off") => vec![plain, ForgeMergeMethod::Squash],
+        _ => vec![plain],
+    }
+}
+
+/// What GitLab says stands between an open MR and its merge.
+fn merge_block(mr: &Value) -> Option<ForgeActionBlock> {
+    use ForgeActionBlock::{
+        Behind, Checking, Conflicts, Draft, NotApplicable, NotMergeable, RequiredChecks, Rules,
+    };
+    let Some(status) = mr["detailed_merge_status"].as_str() else {
+        // Before GitLab 15.6.
+        return match mr["merge_status"].as_str() {
+            Some("can_be_merged") => None,
+            Some("cannot_be_merged") => Some(Conflicts),
+            _ => Some(Checking),
+        };
+    };
+    match status {
+        "mergeable" => None,
+        "unchecked" | "checking" | "preparing" | "approvals_syncing" => Some(Checking),
+        "conflict" => Some(Conflicts),
+        "draft_status" => Some(Draft),
+        "need_rebase" => Some(Behind),
+        "not_open" => Some(NotApplicable),
+        "ci_must_pass" | "ci_still_running" | "status_checks_must_pass" => Some(RequiredChecks),
+        "not_approved"
+        | "requested_changes"
+        | "discussions_not_resolved"
+        | "blocked_status"
+        | "merge_request_blocked"
+        | "policies_denied"
+        | "security_policy_violations"
+        | "jira_association_missing"
+        | "locked_paths"
+        | "locked_lfs_files"
+        | "title_regex"
+        | "merge_time" => Some(Rules),
+        _ => Some(NotMergeable),
     }
 }
 

@@ -13,6 +13,7 @@
 import { useEffect } from "react";
 
 import { type ChooserOutcome, onChooserOutcome } from "@/features/newThread/chooserOutcome";
+import { useLatest } from "@/hooks/use-latest";
 import type { ReinClient } from "@/lib/client/client";
 import { hostEnabled } from "@/lib/host-switch";
 import {
@@ -49,6 +50,12 @@ export type CaptureSlot = {
    * placeholder its first render has). Absent means ready.
    */
   ready?: boolean;
+  /**
+   * The New thread draft only: puts words under what its box holds (a share,
+   * ADR-270). Resolves once that draft is stored, or was sent or emptied;
+   * never while storage refuses it.
+   */
+  addText?: (text: string) => Promise<void>;
 };
 
 /** A capture bound to its draft and computer when it started. */
@@ -97,10 +104,15 @@ export function useCaptureSlot(
   active: boolean,
   enabled: boolean,
   reason: string | null,
-  draft: { selection: object | null; ready: boolean } | null = null,
+  draft: {
+    selection: object | null;
+    ready: boolean;
+    addText: (text: string) => Promise<void>;
+  } | null = null,
 ): void {
   const selection = draft?.selection;
   const ready = draft?.ready;
+  const addText = useLatest(draft?.addText);
   useEffect(() => {
     if (!active) return;
     return registerCaptureSlot({
@@ -110,6 +122,7 @@ export function useCaptureSlot(
       reason,
       ...(selection !== undefined ? { selection } : {}),
       ...(ready !== undefined ? { ready } : {}),
+      ...(addText.current ? { addText: async (text: string) => addText.current?.(text) } : {}),
     });
   }, [trayKey, host, active, enabled, reason, selection, ready]);
 }
@@ -155,10 +168,11 @@ export type DraftWait = { slot: CaptureSlot } | { ended: DraftWaitEnd };
 const waits = new Set<(end: DraftWaitEnd) => void>();
 
 /**
- * Opens the project chooser for a capture that found no draft on screen,
- * and waits for the draft the person picks there: that exact selection's
- * slot, once it shows that selection's computer and folder and can take
- * files. Any other slot (the draft's first, disabled render, a thread's
+ * Opens the project chooser for a capture that found no draft on screen, or
+ * for what another app shared into the phone (ADR-270), and waits for the
+ * draft the person picks there: that exact selection's slot, once it shows
+ * that selection's computer and folder and can take files. Any other slot
+ * (the draft's first, disabled render, a thread's
  * composer, another draft) is ignored.
  *
  * The pick is what the chooser says it picked (`chooserOutcome`), never

@@ -10,10 +10,10 @@ use serde_json::json;
 use tokio::task::JoinHandle;
 
 use crate::forge::{ForgeChecksUpdate, ForgeServiceError};
-use crate::server::Connection;
 use crate::server::forward::{
     ForwardConfig, ForwardContext, ForwardFrame, FullPolicy, LagPolicy, forward_loop,
 };
+use crate::server::{AppState, Connection, SessionOrigin, record_audit};
 
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
@@ -34,6 +34,8 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::ForgeListChecks { .. }
             | ClientRequest::ForgeListPrCommits { .. }
             | ClientRequest::ForgeRerunChecks { .. }
+            | ClientRequest::ForgePrActions { .. }
+            | ClientRequest::ForgeActOnPr { .. }
             | ClientRequest::ForgeReply { .. }
             | ClientRequest::ForgeComment { .. }
             | ClientRequest::ForgeOpenPr { .. }
@@ -62,6 +64,71 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::UnlinkIssue { .. }
             | ClientRequest::ListThreadIssues { .. }
     )
+}
+
+/// Whether the request answers from its own task: each is several requests to
+/// the forge, and a merge can take the forge many seconds (ADR-266).
+pub(crate) fn defers_reply(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::ForgePrActions { .. } | ClientRequest::ForgeActOnPr { .. }
+    )
+}
+
+/// Handles one deferred forge request (see [`defers_reply`]).
+pub(crate) async fn handle_deferred(
+    state: &AppState,
+    origin: &SessionOrigin,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    match request {
+        ClientRequest::ForgePrActions {
+            account_id,
+            repo,
+            number,
+        } => state
+            .forge
+            .pr_actions(account_id.as_deref(), &repo, number)
+            .await
+            .map(|actions| ResponseBody::ForgePrActions { actions })
+            .map_err(ForgeServiceError::into_proto),
+        ClientRequest::ForgeActOnPr {
+            account_id,
+            repo,
+            number,
+            head_sha,
+            action,
+        } => {
+            let acted = state
+                .forge
+                .act_on_pr(account_id.as_deref(), &repo, number, &head_sha, &action)
+                .await;
+            // Whatever came of it: a merge whose answer was lost may have
+            // gone through, and only this trail says which device asked.
+            record_audit(
+                state,
+                origin,
+                "forge.act_on_pr",
+                Some("forge_pr"),
+                Some(&format!("{}#{number}", repo.full_name())),
+                json!({
+                    "action": crate::forge::action_name(&action),
+                    "head": head_sha,
+                    "outcome": crate::forge::action_outcome(&acted),
+                }),
+            );
+            let acted = acted.map_err(ForgeServiceError::into_proto)?;
+            if let Some(pr) = &acted.pr {
+                state.pr_links.note_acted(&pr.summary).await;
+                state.manager.sweep_settled_soon();
+            }
+            Ok(ResponseBody::ForgePrActed {
+                pr: acted.pr,
+                notice: acted.notice,
+            })
+        }
+        other => Err(crate::server::not_implemented(&other)),
+    }
 }
 
 /// Handles one forge request.
@@ -672,7 +739,8 @@ pub(super) async fn handle(
                     .map_err(ForgeServiceError::into_proto)
             }
         }
-        other => Err(crate::server::not_implemented(&other)),
+        // The read loop defers these; handling one here is the same work.
+        other => handle_deferred(&conn.state, &conn.origin, other).await,
     }
 }
 
@@ -806,5 +874,88 @@ mod tests {
         let error = read_only_repo(&repo);
         assert_eq!(error.code, ProtoErrorCode::Forbidden);
         assert!(error.message.contains("parent/widget"), "{error:?}");
+    }
+
+    /// A merge whose answer was lost may have gone through, so the trail names
+    /// the device that asked for it, and says how it ended.
+    #[tokio::test]
+    async fn the_remote_trail_names_the_device_whatever_came_of_the_action() {
+        use std::sync::Arc;
+
+        use rein_protocol::{ClientRequest, ForgeMergeMethod, ForgePrAction, HostId};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+
+        use crate::config::Config;
+        use crate::daemon::DaemonBuilder;
+        use crate::remote::{RemoteAudit, SessionOrigin};
+
+        let head = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+        let (server, _forge_dir, service, repo) = crate::forge::tests::service_with_pr(head).await;
+        let data = tempfile::tempdir().expect("daemon dir");
+        let audit_dir = tempfile::tempdir().expect("audit dir");
+        let daemon = DaemonBuilder::new(Config {
+            data_dir: data.path().to_path_buf(),
+            bind: "127.0.0.1:0".parse().expect("bind"),
+            extra_bind: None,
+            log_level: "off".to_owned(),
+            tailscale: crate::remote::TailscaleMode::Off,
+            network_access: None,
+            network_port: 0,
+        })
+        .with_local_host(HostId::new("host_pr_audit"), "pr audit")
+        .without_title_agents()
+        .with_catalog(Arc::new(crate::harnesses::StaticHarnessCatalog::with(
+            Arc::new(rein_harness::FakeHarness::new()),
+        )))
+        .build()
+        .await
+        .expect("build daemon");
+        let bound = daemon.bind().await.expect("bind daemon");
+        let mut state = bound.app_state().clone();
+        state.forge = service;
+        state.remote = Some(Arc::new(RemoteAudit::local(audit_dir.path())));
+        let origin = SessionOrigin::relay(Some("dev_phone".into()), None);
+        let merge = |head_sha: &str| ClientRequest::ForgeActOnPr {
+            account_id: None,
+            repo: repo.clone(),
+            number: 7,
+            head_sha: head_sha.to_owned(),
+            action: ForgePrAction::Merge {
+                method: ForgeMergeMethod::Squash,
+            },
+        };
+
+        super::handle_deferred(&state, &origin, merge(head))
+            .await
+            .expect("merged");
+        let stale = "ffff1111bbbb2222cccc3333dddd4444eeee5555";
+        super::handle_deferred(&state, &origin, merge(stale))
+            .await
+            .expect_err("the head moved");
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(502))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        super::handle_deferred(&state, &origin, merge(head))
+            .await
+            .expect_err("the answer was lost");
+
+        let trail = std::fs::read_to_string(audit_dir.path().join("remote-audit.jsonl"))
+            .expect("remote trail");
+        let entries: Vec<serde_json::Value> = trail
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("entry"))
+            .collect();
+        let outcomes: Vec<_> = entries
+            .iter()
+            .map(|entry| entry["metadata"]["outcome"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(outcomes, ["done", "refused", "unknown"], "{trail}");
+        for entry in &entries {
+            assert_eq!(entry["device_id"], "dev_phone");
+            assert_eq!(entry["target_id"], "acme/widget#7");
+        }
     }
 }

@@ -847,5 +847,16 @@
   "threadLink": {
     "otherComputer": "Este hilo no está en este dispositivo",
     "otherComputerDescription": "El aviso llegó de un equipo al que este teléfono no está conectado."
+  },
+  "shared": {
+    "pickProject": "Elige un proyecto para lo que compartiste",
+    "waiting": "Lo que compartiste está guardado",
+    "waitingBody": "Conéctate a un ordenador para elegirle un proyecto.",
+    "notAdded": "No se añadió lo que compartiste",
+    "choose": "Elegir un proyecto",
+    "leftOut_one": "{{count, number}} elemento compartido no se añadió",
+    "leftOut_many": "{{count, number}} elementos compartidos no se añadieron",
+    "leftOut_other": "{{count, number}} elementos compartidos no se añadieron",
+    "leftOutBody": "rein acepta hasta {{max}} imágenes, archivos de texto, PDF o archivos comprimidos a la vez, de hasta {{size}} cada uno."
   }
 }

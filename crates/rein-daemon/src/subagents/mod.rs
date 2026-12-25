@@ -1258,6 +1258,7 @@ impl Inner {
                 // they run off the async runtime.
                 let workspace_text = parent.workspace_path.clone();
                 let (create_branch, create_dest) = (branch.clone(), dest.clone());
+                let foreign = self.threads.holds_foreign_code(&workspace).await;
                 let repo = tokio::task::spawn_blocking(move || {
                     if !worktree::is_git_repo(&workspace) {
                         return Err(SubagentError::Invalid(format!(
@@ -1272,7 +1273,7 @@ impl Inner {
                     // branches from the parent's HEAD.
                     let repo = crate::worktrees::git::repo_of(&workspace)
                         .unwrap_or_else(|| workspace.clone());
-                    worktree::create(&workspace, &create_dest, &create_branch)
+                    worktree::create(&workspace, &create_dest, &create_branch, foreign)
                         .map_err(SubagentError::Internal)?;
                     Ok(repo)
                 })

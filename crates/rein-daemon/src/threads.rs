@@ -46,8 +46,8 @@ use tokio::task::JoinHandle;
 
 use crate::blobs::{AttachmentResolver, BlobError};
 use crate::journal::{
-    Journal, ParkedAttachment, ParkedPrompt, QueuedClaim, QueuedClaimState, StoredQueuedMessage,
-    ThreadMeta, TitleSource, WireEvent,
+    Journal, ParkedAttachment, ParkedPrompt, QueuedClaim, QueuedClaimState, ScheduledRun,
+    StoredQueuedMessage, ThreadMeta, TitleSource, WireEvent,
 };
 use crate::text_generation::{TextGeneration, TextGenerationError};
 
@@ -934,6 +934,8 @@ struct SendWork {
     /// the append that accepts it, so a refused send leaves the goal as it
     /// was.
     goal: Option<GoalDispatch>,
+    /// The scheduled task's run this send is (ADR-268).
+    scheduled: Option<ScheduledRun>,
 }
 
 /// The goal a goal prompt carries into its send (ADR-144).
@@ -945,6 +947,39 @@ struct GoalDispatch {
     /// pursues this same goal: a held goal's next turn, which a turn that
     /// started meanwhile already drives.
     only_when_idle: bool,
+}
+
+/// What a scheduled run meets in the thread it continues (ADR-268).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScheduledRunPlace {
+    /// Nothing runs: the run starts, or joins a held queue (ADR-251).
+    Free,
+    /// Somebody else's turn runs, and no run of the task waits behind it.
+    BehindTurn,
+    /// The task's own run still works.
+    OwnRun,
+    /// A run of the task already waits.
+    AlreadyWaits,
+    /// The turn waits for the person's answer.
+    NeedsPerson,
+    /// A usage limit holds the thread.
+    LimitPaused,
+}
+
+/// Whether a thread in `state` still has work a new run must not overlap.
+fn works(state: AgentState) -> bool {
+    matches!(
+        state,
+        AgentState::Queued
+            | AgentState::Scheduled
+            | AgentState::Thinking
+            | AgentState::Searching
+            | AgentState::Reading
+            | AgentState::Editing
+            | AgentState::RunningTool
+            | AgentState::AwaitingApproval
+            | AgentState::RateLimited
+    )
 }
 
 /// A thread's running turn and its armed auto-resume, read together.
@@ -1800,12 +1835,16 @@ struct ThreadSettings {
     model: String,
     reasoning_effort: Option<String>,
     fast: bool,
+    /// Whether the code is a stranger's, so that a session runs without the
+    /// project's own configuration (ADR-266).
+    foreign: bool,
 }
 
 impl ThreadSettings {
     /// The settings a thread's record currently holds.
     fn of(meta: &ThreadMeta) -> Self {
         Self {
+            foreign: meta.works_on_foreign_code(),
             runtime_mode: meta.runtime_mode,
             model: meta.model.clone(),
             reasoning_effort: meta.reasoning_effort.clone(),
@@ -2419,6 +2458,9 @@ struct ActiveTurn {
     /// The failure this turn settles with because its provider went silent
     /// for the whole request window (ADR-201). Set once, by the tick.
     stalled: Option<String>,
+    /// The scheduled task whose run this turn is (ADR-268). Memory only: a
+    /// turn that goes on after a restart or a usage limit names none.
+    schedule: Option<rein_protocol::ScheduleTaskId>,
 }
 
 impl ActiveTurn {
@@ -2476,6 +2518,19 @@ struct StartSnapshot {
     peer_bound: Option<WorkGrant>,
     goal: Option<rein_protocol::ThreadGoal>,
     goal_controls: Vec<StoredQueuedMessage>,
+    run_settings: RunSettingsSnapshot,
+}
+
+/// What a scheduled run's own model, effort and speed replace as its turn
+/// starts (ADR-268).
+struct RunSettingsSnapshot {
+    settings: ThreadSettings,
+    reported_model: Option<String>,
+    effort_named: Option<bool>,
+    context_window: Option<u64>,
+    advertised_efforts: Option<Vec<String>>,
+    model_change_pending: bool,
+    level_reconcile: Option<LevelReconcile>,
 }
 
 /// A command for the harness's own goal started as the thread's next turn
@@ -5612,6 +5667,7 @@ impl ThreadRecord {
             failed: false,
             window: watchdog::RequestWindow::default(),
             stalled: None,
+            schedule: None,
         });
         self.last_turn_id = Some(turn_id);
         // The turn that starts now drives a held goal on (ADR-144).
@@ -5667,14 +5723,19 @@ impl ThreadRecord {
     }
 
     /// Starts the turn a queued row becomes, replacing the peer binding first
-    /// when the row is a run the owning computer started.
+    /// when the row is a run the owning computer started. `window` is what
+    /// [`Inner::run_window`] knows for a scheduled run's model.
     fn begin_queued_turn(
         &mut self,
         at: DateTime<Utc>,
         row: &StoredQueuedMessage,
+        window: Option<u64>,
     ) -> Arc<TurnDispatch> {
         if row.replaces_binding {
             self.replace_peer_binding(row.grant.as_ref());
+        }
+        if let Some(run) = &row.scheduled {
+            self.take_run_settings(run, window);
         }
         let dispatch = self.begin_turn_for_work(
             at,
@@ -5684,8 +5745,84 @@ impl ThreadRecord {
         );
         if let Some(active) = self.active.as_mut() {
             active.queue_id = Some(row.message.message_id.clone());
+            active.schedule = row.scheduled.as_ref().map(|run| run.task_id.clone());
         }
         dispatch
+    }
+
+    /// Gives the thread the model, effort and speed a scheduled run asks for,
+    /// as the run's own turn starts (ADR-268).
+    ///
+    /// Only the record changes. The caller's append stores it, and the turn's
+    /// delivery replaces a session that runs something else, as after any
+    /// change a live session did not take. `window` is the context window known
+    /// for the run's model.
+    fn take_run_settings(&mut self, run: &ScheduledRun, window: Option<u64>) {
+        if self.meta.model != run.model {
+            self.meta.model.clone_from(&run.model);
+            self.meta.reported_model = None;
+            self.level_reconcile = None;
+            // As for a model the person picks; the next session reports it.
+            self.context_window = window;
+            if self.meta.harness == HarnessKind::Acp {
+                // Only a session names an ACP model's levels: the saved one
+                // and the live session's list describe the old model.
+                self.meta.reasoning_effort = None;
+                if self.session.live().is_some() {
+                    self.model_change_pending = true;
+                    self.advertised_efforts = None;
+                }
+            }
+        }
+        if let Some(effort) = &run.reasoning_effort
+            && self.meta.reasoning_effort.as_ref() != Some(effort)
+        {
+            self.level_reconcile = None;
+            self.meta.reasoning_effort = Some(effort.clone());
+            self.meta.effort_named = Some(true);
+        }
+        if let Some(fast) = run.fast {
+            self.meta.fast = fast;
+        }
+        // The tier belongs to the model: one known to have none runs without.
+        if self.meta.model_fast.get(&self.meta.model) == Some(&false) {
+            self.meta.fast = false;
+        }
+    }
+
+    /// Where a run of `task_id` waits in the queue. One that may already have
+    /// been delivered does not count: it never starts by itself.
+    fn waiting_run(&self, task_id: &rein_protocol::ScheduleTaskId) -> Option<usize> {
+        self.meta.queued.iter().position(|row| {
+            !row.message.delivery_unknown
+                && row
+                    .scheduled
+                    .as_ref()
+                    .is_some_and(|run| &run.task_id == task_id)
+        })
+    }
+
+    /// Puts `row` at the back of the queue and answers its id. A scheduled
+    /// task keeps one waiting run (ADR-268): a newer one takes the place, and
+    /// the id, of the one that waits.
+    fn queue_at_back(&mut self, mut row: StoredQueuedMessage) -> QueuedMessageId {
+        let waiting = row
+            .scheduled
+            .as_ref()
+            .and_then(|run| self.waiting_run(&run.task_id));
+        match waiting {
+            Some(position) => {
+                let place = &mut self.meta.queued[position];
+                row.message.message_id.clone_from(&place.message.message_id);
+                *place = row;
+                place.message.message_id.clone()
+            }
+            None => {
+                let message_id = row.message.message_id.clone();
+                self.meta.queued.push(row);
+                message_id
+            }
+        }
     }
 
     /// Whether rein pursues the thread's goal itself: active, on rein's loop.
@@ -5745,7 +5882,7 @@ impl ThreadRecord {
         let control = self.meta.goal_controls.remove(0);
         // A command keeps the peer binding exactly as any queued row does
         // (ADR-157): it never carries a binding of its own.
-        let dispatch = self.begin_queued_turn(now, &control);
+        let dispatch = self.begin_queued_turn(now, &control, None);
         // Rein's own next step, as a promotion is: a detached write turns
         // its claim back into the command rather than writing it twice.
         if let Some(active) = self.active.as_mut() {
@@ -6323,6 +6460,15 @@ impl ThreadRecord {
             peer_bound: self.peer_bound.clone(),
             goal: self.meta.goal.clone(),
             goal_controls: self.meta.goal_controls.clone(),
+            run_settings: RunSettingsSnapshot {
+                settings: ThreadSettings::of(&self.meta),
+                reported_model: self.meta.reported_model.clone(),
+                effort_named: self.meta.effort_named,
+                context_window: self.context_window,
+                advertised_efforts: self.advertised_efforts.clone(),
+                model_change_pending: self.model_change_pending,
+                level_reconcile: self.level_reconcile.clone(),
+            },
         }
     }
 
@@ -6346,6 +6492,16 @@ impl ThreadRecord {
         self.peer_bound = snapshot.peer_bound;
         self.meta.goal = snapshot.goal;
         self.meta.goal_controls = snapshot.goal_controls;
+        let run = snapshot.run_settings;
+        self.meta.model = run.settings.model;
+        self.meta.reasoning_effort = run.settings.reasoning_effort;
+        self.meta.fast = run.settings.fast;
+        self.meta.reported_model = run.reported_model;
+        self.meta.effort_named = run.effort_named;
+        self.context_window = run.context_window;
+        self.advertised_efforts = run.advertised_efforts;
+        self.model_change_pending = run.model_change_pending;
+        self.level_reconcile = run.level_reconcile;
     }
 
     /// Allocates the next session generation for a startup.
@@ -6827,7 +6983,10 @@ impl ThreadRecord {
         let above_cap = ceiling.is_some_and(|ceiling| {
             started.runtime_mode.clamped_to(ceiling) != started.runtime_mode
         });
-        if self.waits.runs_waited_work(generation) && !above_cap {
+        // A session that obeys the project's configuration does not go on in
+        // code that turned out to be a stranger's.
+        let not_held = wanted.foreign && !started.foreign;
+        if self.waits.runs_waited_work(generation) && !above_cap && !not_held {
             return StaleSession::KeptForWork;
         }
         StaleSession::Replace(generation)
@@ -8431,6 +8590,12 @@ impl ThreadManager {
         Ok(saved)
     }
 
+    /// Sweeps for auto-settlement on the next tick: a pull request just ended
+    /// from here (ADR-266).
+    pub fn sweep_settled_soon(&self) {
+        self.inner.request_settlement_sweep();
+    }
+
     /// Runs one auto-settle sweep, waits for the pull-request read it
     /// started, and sweeps again when that read asked for it, as the next
     /// tick would.
@@ -9128,7 +9293,8 @@ impl ThreadManager {
     /// worktree runs `rein.json`'s setup, and so the only ones that run its
     /// settle actions (ADR-147). A subagent (shared or isolated), an outside
     /// agent's thread (never given a worktree), a chat and a thread opened in
-    /// a checkout rein did not make give `None`. In memory only: no git probe.
+    /// a checkout rein did not make give `None`, and so does a stranger's code
+    /// (ADR-266). In memory only: no git probe.
     pub async fn settle_actions_workspace(
         &self,
         thread_id: &ThreadId,
@@ -9142,7 +9308,7 @@ impl ThreadManager {
             .as_ref()
             .is_some_and(rein_protocol::WorktreeRequest::is_requested)
             && record.linked_worktree;
-        (person_started && in_new_worktree && !meta.chat)
+        (person_started && in_new_worktree && !meta.chat && !meta.has_foreign_code())
             .then(|| std::path::PathBuf::from(&meta.workspace_path))
     }
 
@@ -9336,19 +9502,7 @@ impl ThreadManager {
         if record.active.is_some() {
             return true;
         }
-        let summary = record.summary(&self.inner.options.settings, self.now());
-        matches!(
-            summary.agent_state,
-            AgentState::Queued
-                | AgentState::Scheduled
-                | AgentState::Thinking
-                | AgentState::Searching
-                | AgentState::Reading
-                | AgentState::Editing
-                | AgentState::RunningTool
-                | AgentState::AwaitingApproval
-                | AgentState::RateLimited
-        )
+        works(record.state.agent_state)
     }
 
     /// Whether a turn runs in the thread, or the resume after a usage limit is
@@ -9880,9 +10034,33 @@ impl ThreadManager {
     /// lift the cap, and a resume after a usage limit keeps it.
     pub async fn create_thread_for_work(
         &self,
+        request: NewThread,
+        ceiling: Option<RuntimeMode>,
+        grant: Option<WorkGrant>,
+    ) -> Result<CreatedThread, ManagerError> {
+        self.create_thread_at(request, ceiling, grant, None).await
+    }
+
+    /// Creates a thread in a new worktree at a pull request's head (ADR-266).
+    ///
+    /// The worktree's branch is always a new one, `pr-<number>` under the
+    /// machine's branch prefix, whatever the request asked for.
+    pub async fn create_thread_on_pull_request(
+        &self,
+        mut request: NewThread,
+        pull: crate::worktrees::create::PullRequestBase,
+    ) -> Result<CreatedThread, ManagerError> {
+        request.worktree = Some(WorktreeRequest::Generated(true));
+        request.start_from_origin = false;
+        self.create_thread_at(request, None, None, Some(pull)).await
+    }
+
+    async fn create_thread_at(
+        &self,
         mut request: NewThread,
         ceiling: Option<RuntimeMode>,
         grant: Option<WorkGrant>,
+        pull: Option<crate::worktrees::create::PullRequestBase>,
     ) -> Result<CreatedThread, ManagerError> {
         request.workspace_path = expand_home(&request.workspace_path);
         request.model = request.model.trim().to_owned();
@@ -10044,9 +10222,34 @@ impl ThreadManager {
         // The admission is held until this call has adopted or rolled back the
         // checkout, so shutdown can wait for that outcome instead of taking it.
         // Only a thread a person started runs `rein.json`'s worktree setup
-        // (ADR-147); a subagent's or an outside agent's never does.
-        let person_started =
-            request.parent_thread_id.is_none() && request.subagent_id.is_none() && grant.is_none();
+        // (ADR-147); a subagent's or an outside agent's never does, and
+        // neither does one on a fork's code (ADR-266).
+        let in_worktree = request
+            .worktree
+            .as_ref()
+            .is_some_and(WorktreeRequest::is_requested);
+        let foreign = match (&pull, &request.parent_thread_id) {
+            (Some(pull), _) => pull.fork,
+            (None, _) if in_worktree => self.starts_on_foreign_code(&request).await,
+            // A subagent works on its parent's code, in a checkout of its own
+            // too, and what it starts works on that. One whose parent is on
+            // another computer, and a thread a person starts, work on what is
+            // in their folder.
+            (None, parent) => {
+                let parent = match parent {
+                    Some(parent) => self.thread_meta(parent).await,
+                    None => None,
+                };
+                let folder = parent.map(|parent| parent.workspace_path);
+                let folder = folder.as_ref().unwrap_or(&request.workspace_path);
+                self.holds_foreign_code(Path::new(folder)).await
+            }
+        };
+        let on_pull_request = foreign || pull.is_some();
+        let runs_setup = request.parent_thread_id.is_none()
+            && request.subagent_id.is_none()
+            && grant.is_none()
+            && !foreign;
         let mut worktree_admission: Option<crate::worktrees::create::CreateAdmission> = None;
         let worktree_guard = if let Some(worktree) = request
             .worktree
@@ -10059,17 +10262,33 @@ impl ThreadManager {
                 ));
             };
             worktree_admission = Some(creator.admit().map_err(ManagerError::Conflict)?);
-            let base = if request.start_from_origin {
-                crate::worktrees::create::WorktreeBase::Origin
-            } else {
-                crate::worktrees::create::WorktreeBase::Head
+            // A generated branch is named after the prompt, or the pull request.
+            let (base, name) = match pull {
+                Some(pull) => {
+                    let name = format!("pr-{}", pull.number);
+                    (
+                        crate::worktrees::create::WorktreeBase::PullRequest(pull),
+                        name,
+                    )
+                }
+                None if request.start_from_origin => (
+                    crate::worktrees::create::WorktreeBase::Origin,
+                    request.prompt.clone(),
+                ),
+                None => (
+                    crate::worktrees::create::WorktreeBase::Head,
+                    request.prompt.clone(),
+                ),
             };
             let created = creator
-                .create_for_thread_from(&request.workspace_path, worktree, &request.prompt, base)
+                .create_for_thread_from(&request.workspace_path, worktree, &name, base, foreign)
                 .await
                 .map_err(|error| match error {
                     crate::worktrees::create::CreateError::OriginUnavailable(message) => {
                         ManagerError::OriginUnavailable(message)
+                    }
+                    crate::worktrees::create::CreateError::HeadMoved(message) => {
+                        ManagerError::Conflict(message)
                     }
                     crate::worktrees::create::CreateError::Failed(message) => {
                         ManagerError::InvalidRequest(message)
@@ -10132,6 +10351,7 @@ impl ThreadManager {
             pending_rewind: None,
             worktree_identity: None,
             checkout: None,
+            on_pull_request: false,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -10162,8 +10382,10 @@ impl ThreadManager {
                 common_dir: identity.common_dir.clone(),
                 branch: Some(created.branch.clone()),
                 owner: created.owner(),
+                foreign: Some(foreign),
                 ..Default::default()
             });
+        meta.on_pull_request = on_pull_request;
         let title_workspace = meta.workspace_path.clone();
 
         let mut record = ThreadRecord {
@@ -10340,7 +10562,7 @@ impl ThreadManager {
             .map(|created| created.path.clone());
         worktree_guard.keep();
         drop(worktree_admission.take());
-        if person_started
+        if runs_setup
             && let Some(worktree) = new_worktree
             && let Some(hook) = self.inner.worktree_hook.get().cloned()
         {
@@ -10440,6 +10662,7 @@ impl ThreadManager {
             pending_rewind: None,
             worktree_identity: None,
             checkout: None,
+            on_pull_request: false,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -10933,6 +11156,7 @@ impl ThreadManager {
             worktree_identity: None,
             checkout: crate::worktrees::create::restore::Target::of(&meta)
                 .map(|target| target.record()),
+            on_pull_request: meta.on_pull_request,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),
@@ -12047,6 +12271,161 @@ impl ThreadManager {
         .await
     }
 
+    /// Sends one run of a scheduled task into the thread it continues
+    /// (ADR-268).
+    ///
+    /// It is an automatic message that names its task and what the task runs
+    /// on. An idle thread takes those settings now, so its live session can
+    /// switch in place. A thread that works, or has messages waiting, takes
+    /// them when this run's turn starts: the turn running now and the messages
+    /// ahead belong to somebody else.
+    pub(crate) async fn send_scheduled_message(
+        &self,
+        thread_id: &ThreadId,
+        text: String,
+        ceiling: Option<RuntimeMode>,
+        run: ScheduledRun,
+    ) -> Result<AcceptedMessage, ManagerError> {
+        let (waits, harness, meta_settings) = {
+            let handle = self.inner.handle(thread_id).await?;
+            let record = handle.read().await;
+            (
+                record.active.is_some() || !record.meta.queued.is_empty(),
+                record.meta.harness,
+                ThreadSettings::of(&record.meta),
+            )
+        };
+        if waits {
+            // Refused now, as the change itself would be, rather than as a
+            // turn that cannot start.
+            check_thread_controls(
+                harness,
+                meta_settings.runtime_mode,
+                run.reasoning_effort.as_deref(),
+                run.fast.unwrap_or(false),
+                &self.reported_efforts(harness, &run.model),
+            )?;
+        } else {
+            self.apply_run_settings(thread_id, &meta_settings, &run)
+                .await?;
+        }
+        self.send_message_with_work(
+            thread_id,
+            text,
+            Vec::new(),
+            SendWork {
+                mode: SendMode::Queue,
+                ceiling,
+                automatic: true,
+                scheduled: Some(run),
+                ..SendWork::default()
+            },
+        )
+        .await
+    }
+
+    /// [`Self::send_message_fresh`] for a run of a scheduled task, on the
+    /// settings the task names.
+    pub(crate) async fn send_scheduled_fresh(
+        &self,
+        thread_id: &ThreadId,
+        text: String,
+        ceiling: Option<RuntimeMode>,
+        run: &ScheduledRun,
+    ) -> Result<AcceptedMessage, ManagerError> {
+        let current = {
+            let handle = self.inner.handle(thread_id).await?;
+            let record = handle.read().await;
+            ThreadSettings::of(&record.meta)
+        };
+        self.apply_run_settings(thread_id, &current, run).await?;
+        self.send_message_fresh(thread_id, text, ceiling).await
+    }
+
+    /// Makes an idle thread's settings match a scheduled run's.
+    ///
+    /// The permission mode is left as the person set it on the thread: the
+    /// run is capped by the task's mode instead (its ceiling), so it runs
+    /// with the stricter of the two and a downgrade made after the task was
+    /// saved always holds. An effort or a fast tier the task does not name
+    /// leaves the thread's own.
+    async fn apply_run_settings(
+        &self,
+        thread_id: &ThreadId,
+        current: &ThreadSettings,
+        run: &ScheduledRun,
+    ) -> Result<(), ManagerError> {
+        let (mut effort, mut fast) = (current.reasoning_effort.clone(), current.fast);
+        if current.model != run.model {
+            // A new model may not keep the level or the tier.
+            let changed = self.set_thread_model(thread_id, run.model.clone()).await?;
+            (effort, fast) = (changed.reasoning_effort, changed.fast);
+        }
+        if let Some(wanted) = &run.reasoning_effort
+            && effort.as_ref() != Some(wanted)
+        {
+            self.set_thread_reasoning_effort(thread_id, Some(wanted.clone()))
+                .await?;
+        }
+        if let Some(wanted) = run.fast
+            && fast != wanted
+        {
+            self.set_thread_fast(thread_id, wanted).await?;
+        }
+        Ok(())
+    }
+
+    /// Notes that `turn_id` is a run of the scheduled task `task_id`, when it
+    /// is still the thread's running turn: the first run of a task that
+    /// creates its thread, or one in a fresh session (ADR-268).
+    pub(crate) async fn note_scheduled_turn(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        task_id: &rein_protocol::ScheduleTaskId,
+    ) {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return;
+        };
+        let mut record = handle.lock().await;
+        if let Some(active) = record.active.as_mut()
+            && &active.turn_id == turn_id
+        {
+            active.schedule = Some(task_id.clone());
+        }
+    }
+
+    /// What a run of the scheduled task `task_id` meets in the thread it
+    /// continues (ADR-268).
+    pub(crate) async fn scheduled_run_place(
+        &self,
+        thread_id: &ThreadId,
+        task_id: &rein_protocol::ScheduleTaskId,
+    ) -> ScheduledRunPlace {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return ScheduledRunPlace::Free;
+        };
+        let record = handle.read().await;
+        let state = record.state.agent_state;
+        // A message sent now would release the pause early.
+        if record.scheduled_limit.is_some()
+            || record.parks_persisted_prompt()
+            || matches!(state, AgentState::Scheduled | AgentState::RateLimited)
+        {
+            return ScheduledRunPlace::LimitPaused;
+        }
+        if state == AgentState::AwaitingApproval {
+            return ScheduledRunPlace::NeedsPerson;
+        }
+        match record.active.as_ref() {
+            Some(active) if active.schedule.as_ref() == Some(task_id) => ScheduledRunPlace::OwnRun,
+            Some(_) if record.waiting_run(task_id).is_some() => ScheduledRunPlace::AlreadyWaits,
+            Some(_) => ScheduledRunPlace::BehindTurn,
+            None if works(state) => ScheduledRunPlace::OwnRun,
+            None => ScheduledRunPlace::Free,
+        }
+    }
+
     /// Appends a guest's message with an item id that names its request.
     ///
     /// The id is the durable proof that the message reached the thread: a
@@ -12309,6 +12688,7 @@ impl ThreadManager {
             restart_of,
             replaces_binding,
             goal,
+            scheduled,
         } = work;
         // The answer this send gives, committed with its accepting append.
         let receipt = |turn_id: &TurnId, queued: Option<&QueuedMessageId>| {
@@ -12460,6 +12840,7 @@ impl ThreadManager {
                             item_id: item_id.clone(),
                             automatic,
                             replaces_binding: false,
+                            scheduled: None,
                         };
                         let claim_index = record.meta.queued.len() as u32;
                         record.meta.claimed.push(QueuedClaim {
@@ -12885,7 +13266,7 @@ impl ThreadManager {
             let released =
                 self.inner
                     .release_armed_limit(&mut record, release_pending, &mut domain);
-            let queued = QueuedMessage {
+            let mut queued = QueuedMessage {
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text,
                 attachments: resolved_attachments,
@@ -12903,6 +13284,7 @@ impl ThreadManager {
                 item_id,
                 automatic,
                 replaces_binding,
+                scheduled,
             };
             match goal.as_ref() {
                 // A goal's prompt replaces any earlier goal prompt and goes
@@ -12917,7 +13299,7 @@ impl ThreadManager {
                     record.meta.queued.insert(0, row);
                 }
                 None if restart.is_some() => record.meta.queued.insert(0, row),
-                None => record.meta.queued.push(row),
+                None => queued.message_id = record.queue_at_back(row),
             }
             record.note_queue_change();
             domain.push(ThreadEvent::MessageReceived { source, at: now });
@@ -13008,6 +13390,7 @@ impl ThreadManager {
                     client_message_id: client_message_id.clone(),
                     replaces_binding,
                     goal,
+                    scheduled,
                     ..SendWork::default()
                 },
             ))
@@ -13078,18 +13461,27 @@ impl ThreadManager {
         {
             let previous_queue = record.meta.queued.clone();
             let previous_state = record.state.clone();
-            let waiting = record.meta.queued.iter().position(|row| {
-                row.automatic
-                    && !row.message.delivery_unknown
-                    && row.message.text == text
-                    && row.message.attachments == resolved_attachments
-            });
+            let waiting = scheduled
+                .as_ref()
+                .and_then(|run| record.waiting_run(&run.task_id))
+                .or_else(|| {
+                    record.meta.queued.iter().position(|row| {
+                        row.automatic
+                            && !row.message.delivery_unknown
+                            && row.message.text == text
+                            && row.message.attachments == resolved_attachments
+                    })
+                });
             let message_id = match waiting {
                 Some(position) => {
-                    // The newer fire's authority is the one that applies.
+                    // The newer fire's authority is the one that applies, and
+                    // so is a task's newer prompt (ADR-268).
                     let row = &mut record.meta.queued[position];
+                    row.message.text = text;
+                    row.message.attachments = resolved_attachments;
                     row.ceiling = ceiling;
                     row.grant = grant;
+                    row.scheduled = scheduled;
                     row.message.message_id.clone()
                 }
                 None => {
@@ -13108,6 +13500,7 @@ impl ThreadManager {
                         item_id,
                         automatic,
                         replaces_binding,
+                        scheduled,
                     });
                     message_id
                 }
@@ -13149,7 +13542,7 @@ impl ThreadManager {
                     .is_some_and(|front| !front.message.delivery_unknown))
         {
             let snapshot = record.start_snapshot();
-            let queued = QueuedMessage {
+            let mut queued = QueuedMessage {
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text,
                 attachments: resolved_attachments,
@@ -13164,6 +13557,7 @@ impl ThreadManager {
                 item_id,
                 automatic,
                 replaces_binding,
+                scheduled,
             };
             let previous_handoff = record.meta.handoff_pending;
             match (goal.as_ref(), continuation) {
@@ -13183,7 +13577,7 @@ impl ThreadManager {
                     }
                     record.meta.queued.insert(0, row);
                 }
-                (None, None) => record.meta.queued.push(row),
+                (None, None) => queued.message_id = record.queue_at_back(row),
             }
             record.note_queue_change();
             let (dispatch, turn_id, item_id, opener) = match record.start_goal_control(now) {
@@ -13201,7 +13595,8 @@ impl ThreadManager {
                     // stopped in that window would lose the message with no
                     // queue row and no delivery record.
                     let claimed_message = front.clone();
-                    let dispatch = record.begin_queued_turn(now, &front);
+                    let window = self.inner.run_window(&record, front.scheduled.as_ref());
+                    let dispatch = record.begin_queued_turn(now, &front, window);
                     // The queue's own message becomes this turn, exactly as a
                     // settlement's promotion does: it is the daemon moving
                     // work it already held, not the new send that happened to
@@ -13309,6 +13704,10 @@ impl ThreadManager {
         if replaces_binding {
             record.replace_peer_binding(grant.as_ref());
         }
+        if let Some(run) = &scheduled {
+            let window = self.inner.run_window(&record, Some(run));
+            record.take_run_settings(run, window);
+        }
         let dispatch = record.begin_turn_for_work(
             now,
             UserInput {
@@ -13318,6 +13717,9 @@ impl ThreadManager {
             ceiling,
             grant,
         );
+        if let Some(active) = record.active.as_mut() {
+            active.schedule = scheduled.as_ref().map(|run| run.task_id.clone());
+        }
         let turn_id = dispatch.turn_id.clone();
         let previous_handoff = record.meta.handoff_pending;
         if let Some((chain, native)) = continuation {
@@ -13359,6 +13761,7 @@ impl ThreadManager {
                 item_id: None,
                 automatic,
                 replaces_binding,
+                scheduled,
             },
             index: claim_index,
             turn_id: turn_id.clone(),
@@ -14214,7 +14617,8 @@ impl ThreadManager {
                 let promoted = record.meta.queued.remove(0);
                 record.note_queue_change();
                 let claimed_message = promoted.clone();
-                let dispatch = record.begin_queued_turn(now, &promoted);
+                let window = self.inner.run_window(&record, promoted.scheduled.as_ref());
+                let dispatch = record.begin_queued_turn(now, &promoted, window);
                 // Send now promotes a message that already waited in the
                 // queue, so the turn is the daemon's own next step like any
                 // other promotion: a detached write must turn its claim into
@@ -20732,6 +21136,11 @@ impl Inner {
             .copied()
     }
 
+    /// The window known for the model a scheduled run brings to the thread.
+    fn run_window(&self, record: &ThreadRecord, run: Option<&ScheduledRun>) -> Option<u64> {
+        self.learned_context_window(record.meta.harness, &run?.model)
+    }
+
     async fn restore(self: &Arc<Self>) -> Result<(), ManagerError> {
         let metas = self
             .journal
@@ -21233,6 +21642,7 @@ impl Inner {
                     failed: false,
                     window: watchdog::RequestWindow::default(),
                     stalled: None,
+                    schedule: None,
                 });
                 record.last_turn_id = Some(parked.turn_id);
                 record.restored_parked = true;
@@ -21615,7 +22025,8 @@ impl Inner {
             let promoted = record.meta.queued.remove(position);
             record.note_queue_change();
             let claimed_message = promoted.clone();
-            let next = record.begin_queued_turn(now, &promoted);
+            let window = self.run_window(record, promoted.scheduled.as_ref());
+            let next = record.begin_queued_turn(now, &promoted, window);
 
             // This turn is the daemon's next step, not a person's Send: if the
             // transport it inherits dies before it runs, it goes back to the
@@ -22165,6 +22576,28 @@ impl Inner {
         if !self.worktree_ready(&handle, generation).await {
             return;
         }
+        // Whose code is there, once it is there: a stranger's configures and
+        // runs nothing by itself (ADR-266).
+        let held = match self.held_environment(&handle).await {
+            Ok(held) => held,
+            Err(error) => {
+                let turn = {
+                    let mut record = handle.lock().await;
+                    let active = record.active.as_ref();
+                    let turn = active.map(|active| Arc::clone(&active.dispatch));
+                    if turn.is_none() && record.session.is_starting(generation) {
+                        record.session = SessionSlot::None;
+                    }
+                    turn
+                };
+                if let Some(turn) = turn {
+                    let hint = Some("Send the message again to retry".to_owned());
+                    self.fail_session(handle, Some(generation), turn, error, hint)
+                        .await;
+                }
+                return;
+            }
+        };
         // An update is replacing this harness's CLI: wait for it rather than
         // launch a missing or half-written binary (ADR-227). The permit is
         // held until the process has launched.
@@ -22268,7 +22701,11 @@ impl Inner {
                 .mcp
                 .get()
                 .and_then(|provider| provider.prepare(harness_kind, &record.meta.thread_id));
+            // Read again under the lock: a person may just have run the setup,
+            // and then the next turn gets a session that knows.
+            let foreign = held.is_some() || record.meta.works_on_foreign_code();
             let mut env_overrides = std::collections::BTreeMap::new();
+            env_overrides.extend(held.into_iter().flatten());
             let mcp_endpoint = injection.as_ref().map(|session| session.endpoint.clone());
             if let Some(session) = injection {
                 env_overrides.insert(rein_harness::ENV_MCP_AUTH_TOKEN.to_owned(), session.token);
@@ -22360,6 +22797,7 @@ impl Inner {
                 .filter(|_| native_fork);
             let mut started_settings = ThreadSettings::of(&record.meta);
             started_settings.runtime_mode = runtime_mode;
+            started_settings.foreign = foreign;
             // Whether the provider conversation carries a level rein named:
             // a fresh one only when it opens with one; a resumed one keeps
             // what earlier sessions recorded (an older row, which named one
@@ -22373,6 +22811,7 @@ impl Inner {
             }
             let effort_named = record.meta.effort_named.unwrap_or(true);
             let spec = SessionSpec {
+                foreign,
                 prompt_suggestions: self.prompt_suggestion_gate(&record),
                 session_instructions: None,
                 stable_instructions: None,
@@ -22580,9 +23019,13 @@ impl Inner {
                     // dead id must not fail the next send too.
                     self.forget_gone_resume(&handle, generation).await;
                 }
-                let hint = reason
-                    .always_applies()
-                    .then(|| "Send the message again to start a fresh session".into());
+                let hint = if matches!(error, rein_harness::HarnessError::HeldCode { .. }) {
+                    Some(checkout::HELD_CODE_HINT.to_owned())
+                } else {
+                    reason
+                        .always_applies()
+                        .then(|| "Send the message again to start a fresh session".into())
+                };
                 self.fail_session(handle, Some(generation), turn, error.to_string(), hint)
                     .await;
                 return;
@@ -28577,6 +29020,7 @@ impl Inner {
                     item_id: None,
                     automatic: true,
                     replaces_binding: false,
+                    scheduled: None,
                 },
             );
             record.note_queue_change();
@@ -30381,6 +30825,7 @@ fn steer_failure(error: rein_harness::HarnessError) -> SteerFailure {
     use rein_harness::HarnessError;
     match &error {
         HarnessError::NotDetected { .. }
+        | HarnessError::HeldCode { .. }
         | HarnessError::Spawn { .. }
         | HarnessError::Protocol { .. }
         | HarnessError::Unsupported { .. }
@@ -34317,6 +34762,7 @@ mod tests {
                     item_id: None,
                     automatic: false,
                     replaces_binding: false,
+                    scheduled: None,
                 });
         }
         let refused = manager
@@ -34346,6 +34792,7 @@ mod tests {
                     item_id: None,
                     automatic: false,
                     replaces_binding: false,
+                    scheduled: None,
                 },
                 index: 0,
                 turn_id: created.turn_id.clone(),
@@ -52472,6 +52919,7 @@ mod tests {
                     item_id: None,
                     automatic: false,
                     replaces_binding: false,
+                    scheduled: None,
                 });
         }
 
@@ -55642,6 +56090,7 @@ mod tests {
                 item_id: None,
                 automatic: false,
                 replaces_binding: false,
+                scheduled: None,
             },
             index: 0,
             turn_id: TurnId::new_uuid_v7(),
@@ -55835,6 +56284,7 @@ mod tests {
                 item_id: None,
                 automatic: false,
                 replaces_binding: false,
+                scheduled: None,
             },
             index: 0,
             turn_id: TurnId::new_uuid_v7(),
@@ -55917,6 +56367,7 @@ mod tests {
                 item_id: None,
                 automatic: false,
                 replaces_binding: false,
+                scheduled: None,
             },
             index: 0,
             turn_id: TurnId::new_uuid_v7(),
@@ -59662,6 +60113,7 @@ mod tests {
                 native_fork: false,
                 native_fork_turn: None,
                 effort_named: false,
+                foreign: false,
             }
         );
         let prompts = prompts.get();
@@ -59728,6 +60180,7 @@ mod tests {
                 native_fork_turn: None,
                 // The source never had a level named, and the fork copies that.
                 effort_named: false,
+                foreign: false,
             }
         );
         // The fork now owns its own conversation: the one native attempt is
@@ -60676,6 +61129,7 @@ mod tests {
                     item_id: None,
                     automatic: false,
                     replaces_binding: false,
+                    scheduled: None,
                 },
                 index: 0,
                 turn_id: second.turn_id.clone(),
@@ -65056,6 +65510,7 @@ mod tests {
             item_id: None,
             automatic: false,
             replaces_binding: false,
+            scheduled: None,
         });
         let refusal = manager
             .switch_thread_harness(&created.thread_id, switch_request(HarnessKind::Codex))

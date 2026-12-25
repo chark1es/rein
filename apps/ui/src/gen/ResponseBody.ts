@@ -37,6 +37,8 @@ import type { ForgeIssue } from "./ForgeIssue";
 import type { ForgeIssueComment } from "./ForgeIssueComment";
 import type { ForgeIssueCommentPage } from "./ForgeIssueCommentPage";
 import type { ForgeIssueSummary } from "./ForgeIssueSummary";
+import type { ForgePrActions } from "./ForgePrActions";
+import type { ForgePrNotice } from "./ForgePrNotice";
 import type { ForgePrSummary } from "./ForgePrSummary";
 import type { ForgePullRequest } from "./ForgePullRequest";
 import type { ForgeRemote } from "./ForgeRemote";
@@ -87,6 +89,7 @@ import type { McpAppToolInfo } from "./McpAppToolInfo";
 import type { McpImportPreview } from "./McpImportPreview";
 import type { McpServerView } from "./McpServerView";
 import type { McpShareApproval } from "./McpShareApproval";
+import type { McpSignIn } from "./McpSignIn";
 import type { McpSyncStatus } from "./McpSyncStatus";
 import type { McpTestCallResult } from "./McpTestCallResult";
 import type { McpToolInfo } from "./McpToolInfo";
@@ -177,6 +180,7 @@ import type { WorkflowDefinition } from "./WorkflowDefinition";
 import type { WorkflowRunDetail } from "./WorkflowRunDetail";
 import type { WorkflowRunSummary } from "./WorkflowRunSummary";
 import type { WorkflowSettingsView } from "./WorkflowSettingsView";
+import type { WorktreeCleanupReport } from "./WorktreeCleanupReport";
 import type { WorktreeSettings } from "./WorktreeSettings";
 
 /**
@@ -484,6 +488,12 @@ fs_download?: boolean,
  */
 journal_space?: boolean, 
 /**
+ * Whether a webhook task keeps `webhook_filters` (ADR-268). An older
+ * daemon omits it and would run the task for every delivery, so a
+ * client offers no filters there.
+ */
+schedule_filters?: boolean, 
+/**
  * The daemon answers [`crate::ClientRequest::Ping`] ahead of
  * running requests (ADR-204). An older daemon omits it, and a
  * client keeps probing with `list_hosts`.
@@ -520,7 +530,13 @@ thread_tail?: boolean,
  * omits it, and a client then never sends `once` or resends any of
  * them.
  */
-idempotent_actions?: boolean, } | { "type": "host_update", 
+idempotent_actions?: boolean, 
+/**
+ * Whether the daemon answers `ForgePrActions`, `ForgeActOnPr` and
+ * `StartOnPullRequest` (ADR-266). An older daemon omits it, and a
+ * client offers none of them.
+ */
+pr_actions?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -1016,7 +1032,19 @@ comment: ForgeComment, } | { "type": "forge_review_comment_posted",
 /**
  * The new review comment.
  */
-comment: ForgeReviewComment, } | { "type": "forge_pr_opened", 
+comment: ForgeReviewComment, } | { "type": "forge_pr_actions", 
+/**
+ * The answer, read now.
+ */
+actions: ForgePrActions, } | { "type": "forge_pr_acted", 
+/**
+ * The pull request after it; `None` when that read failed.
+ */
+pr: ForgePullRequest | null, 
+/**
+ * Something the person should know about it.
+ */
+notice?: ForgePrNotice, } | { "type": "forge_pr_opened", 
 /**
  * The new PR.
  */
@@ -1172,7 +1200,11 @@ servers: Array<McpServerView>, } | { "type": "mcp_server",
 /**
  * Current view.
  */
-server: McpServerView, } | { "type": "mcp_import_preview", 
+server: McpServerView, } | { "type": "mcp_sign_in", 
+/**
+ * The page to open and where it leads back to.
+ */
+sign_in: McpSignIn, } | { "type": "mcp_import_preview", 
 /**
  * Entries and conflicts; nothing was written.
  */
@@ -1524,7 +1556,11 @@ worktrees: Array<TrackedWorktree>, } | { "type": "worktree_settings",
 /**
  * Current settings, as saved.
  */
-settings: WorktreeSettings, } | { "type": "thread_lifecycle_settings", 
+settings: WorktreeSettings, } | { "type": "worktree_cleanup", 
+/**
+ * The latest removals, and what the last check kept.
+ */
+report: WorktreeCleanupReport, } | { "type": "thread_lifecycle_settings", 
 /**
  * Current settings, as saved.
  */

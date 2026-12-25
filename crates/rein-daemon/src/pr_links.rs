@@ -1225,6 +1225,15 @@ impl PrLinkService {
         }
     }
 
+    /// Takes the state of a PR someone just acted on from rein, so its
+    /// threads show it and may settle now, not after the next read (ADR-266).
+    pub async fn note_acted(&self, summary: &ForgePrSummary) {
+        let outcome = PrLinkOutcome::from_summary(summary, Utc::now());
+        self.store_outcome(&summary.repo, summary.number, outcome.as_ref())
+            .await;
+        self.publish_read(summary, None).await;
+    }
+
     /// Drops the auto-settle read schedule of a PR no stored link uses any
     /// more (under any account), so the schedule never outgrows the links.
     async fn forget_state_checks(&self, repo: &ForgeRepoRef, number: u32) {
@@ -3261,6 +3270,44 @@ impl crate::threads::LinkFactsSource for PrLinkService {
             self.settle_unsaved
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+}
+
+/// The worktree cleanup asks which commits are merged (ADR-267). Read from the
+/// forge each time: the cached outcome does not hold the head.
+#[async_trait]
+impl crate::worktrees::cleanup::MergedWork for PrLinkService {
+    async fn merged_heads(&self, thread_id: &ThreadId) -> crate::worktrees::cleanup::MergedHeads {
+        let mut found = crate::worktrees::cleanup::MergedHeads::default();
+        let records = match self.records(thread_id).await {
+            Ok(records) => records,
+            Err(error) => {
+                found.unread = Some(error.to_string());
+                return found;
+            }
+        };
+        for record in records {
+            // Nobody waits for it, so it leaves the rate-limit reserve alone.
+            let read = rein_forge::background(self.source.get_pr(
+                &record.account_id,
+                &record.repo,
+                record.number,
+            ));
+            match read.await {
+                Ok(pull) if pull.summary.state == ForgePrState::Merged => {
+                    found.heads.extend(pull.summary.head_sha);
+                }
+                Ok(pull) if pull.summary.state == ForgePrState::Closed => {}
+                Ok(_) => {
+                    found.open = Some(format!("{}#{}", record.repo.full_name(), record.number));
+                }
+                Err(PrSourceError::RateLimited { .. }) => {
+                    found.unread = Some("the forge's rate limit is reached".into());
+                }
+                Err(error) => found.unread = Some(error.message()),
+            }
+        }
+        found
     }
 }
 
@@ -5834,6 +5881,34 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_merged_pull_request_gives_the_cleanup_its_head() {
+        use crate::worktrees::cleanup::MergedWork as _;
+
+        let (service, source, _sink) = service().await;
+        let thread_id = thread("th_merged_head");
+        assert_eq!(
+            service.merged_heads(&thread_id).await,
+            crate::worktrees::cleanup::MergedHeads::default()
+        );
+        link_at(&service, &thread_id, at(1)).await;
+        source.set(|mock| mock.pr.summary.head_sha = Some("sha-9".into()));
+        for state in [ForgePrState::Open, ForgePrState::Closed] {
+            set_pr(&source, state, Some(at(5)));
+            let found = service.merged_heads(&thread_id).await;
+            assert!(found.heads.is_empty());
+            assert_eq!(found.open.is_some(), state == ForgePrState::Open);
+        }
+        set_pr(&source, ForgePrState::Merged, Some(at(5)));
+        let found = service.merged_heads(&thread_id).await;
+        assert_eq!(found.heads, ["sha-9"]);
+        assert_eq!(found.unread, None);
+        source.set(|mock| mock.error = Some(PrSourceError::Transient("offline".into())));
+        let found = service.merged_heads(&thread_id).await;
+        assert!(found.heads.is_empty());
+        assert_eq!(found.unread.as_deref(), Some("offline"));
+    }
+
+    #[tokio::test]
     async fn settle_reads_keep_to_the_interval_and_back_off_on_failures() {
         let (service, source, _sink) = service().await;
         let thread_id = thread("th_cadence");
@@ -6072,6 +6147,28 @@ pub(crate) mod tests {
             .refresh_pull_requests(&thread_id, at(50) + chrono::TimeDelta::seconds(90), true)
             .await;
         assert_eq!(source.get_pr_calls(), 1, "a read 90 s old is current");
+    }
+
+    /// A merge made from rein is known at once, without another read (ADR-266).
+    #[tokio::test]
+    async fn acting_on_a_pull_request_records_how_it_ended() {
+        let (service, source, _sink) = service().await;
+        let thread_id = thread("th_acted");
+        service
+            .link_known(&thread_id, "acct_1", &repo(), 7)
+            .await
+            .expect("link");
+        assert_eq!(outcome_of(&service, &thread_id).await, None);
+        service
+            .note_acted(&summary(ForgePrState::Merged, "head"))
+            .await;
+        assert_eq!(
+            outcome_of(&service, &thread_id)
+                .await
+                .map(|outcome| outcome.state),
+            Some(PrLinkEnd::Merged)
+        );
+        assert_eq!(source.get_pr_calls(), 0);
     }
 
     /// Stores a link with a cached outcome, as an earlier read left it.

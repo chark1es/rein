@@ -1,12 +1,7 @@
 use super::*;
 
 fn run(dir: &Path, args: &[&str]) {
-    let output = git::git_command()
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("git");
+    let output = git::command_in(dir).args(args).output().expect("git");
     assert!(
         output.status.success(),
         "git {args:?}: {}",
@@ -46,7 +41,7 @@ impl Fixture {
             "",
             &rein_protocol::WorktreeSettings {
                 branch_prefix: "rein/".into(),
-                location: None,
+                ..rein_protocol::WorktreeSettings::default()
             },
             data.path(),
             None,
@@ -66,6 +61,7 @@ impl Fixture {
                 head: checkout.head,
                 owner: checkout.owner,
                 restoring: None,
+                foreign: false,
                 whole: false,
                 minted: None,
             },

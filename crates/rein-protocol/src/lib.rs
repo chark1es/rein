@@ -214,9 +214,9 @@ pub use mcp::{
     McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle, McpImportCandidate,
     McpImportConflict, McpImportNotes, McpImportPreview, McpImportSkipped, McpMachineToggle,
     McpRequest, McpSecretInput, McpServerExpected, McpServerInput, McpServerPatch,
-    McpServerStatusKind, McpServerView, McpShareApproval, McpSharePolicy, McpShareView,
-    McpTestCallResult, McpToolInfo, McpTransportInput, McpTransportView, OutsideAgentLevel,
-    OutsideAgentSettings, OutsideAgentSignIn, OutsideAgentView,
+    McpServerStatusKind, McpServerView, McpShareApproval, McpSharePolicy, McpShareView, McpSignIn,
+    McpSignInState, McpTestCallResult, McpToolInfo, McpTransportInput, McpTransportView,
+    OutsideAgentLevel, OutsideAgentSettings, OutsideAgentSignIn, OutsideAgentView,
 };
 pub use mcp_sync::{
     McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,
@@ -264,9 +264,11 @@ pub use rewind::{
     PendingRewind, RewindMethod, RewindPlan, RewindSettings, RewoundPrompt, SessionRewind,
 };
 pub use schedules::{
-    IntervalUnit, MAX_WEBHOOK_BODY_BYTES, MAX_WEBHOOK_PLACEHOLDERS, ScheduleDestination,
-    ScheduleDraft, ScheduleEvent, ScheduleRun, ScheduleRunOutcome, ScheduleSpec, ScheduleTask,
-    WEBHOOK_RATE_LIMIT_PER_MINUTE, parse_once_date, parse_schedule_time,
+    IntervalUnit, MAX_WEBHOOK_BODY_BYTES, MAX_WEBHOOK_FILTER_PATH_CHARS,
+    MAX_WEBHOOK_FILTER_VALUE_CHARS, MAX_WEBHOOK_FILTERS, MAX_WEBHOOK_PLACEHOLDERS,
+    ScheduleDestination, ScheduleDraft, ScheduleEvent, ScheduleRun, ScheduleRunOutcome,
+    ScheduleSpec, ScheduleTask, WEBHOOK_RATE_LIMIT_PER_MINUTE, WebhookFilter, WebhookFilterOp,
+    WebhookFiltered, parse_once_date, parse_schedule_time,
 };
 pub use secrets::{
     OnePasswordMode, OnePasswordStatus, SecretAnswer, SecretDelivery, SecretReferenceCheck,
@@ -317,8 +319,9 @@ pub use workflows::{
     WorkflowStepRun, WorkflowStepStatus, WorkflowTrigger,
 };
 pub use worktrees::{
-    DEFAULT_BRANCH_PREFIX, SkippedWorktree, TrackedWorktree, WorktreeAccess, WorktreeOrigin,
-    WorktreeSettings, WorktreeStatus,
+    CleanedWorktree, DEFAULT_BRANCH_PREFIX, KeptWorktree, MAX_CLEANUP_DAYS, SkippedWorktree,
+    TrackedWorktree, WorktreeAccess, WorktreeCleanup, WorktreeCleanupReport, WorktreeKept,
+    WorktreeOrigin, WorktreeSettings, WorktreeStatus,
 };
 
 /// Version of the wire protocol implemented by this crate.

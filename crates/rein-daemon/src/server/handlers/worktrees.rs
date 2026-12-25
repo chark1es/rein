@@ -18,6 +18,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
         ClientRequest::ListWorktrees
             | ClientRequest::ClearWorktrees { .. }
             | ClientRequest::GetWorktreeSettings
+            | ClientRequest::GetWorktreeCleanup
             | ClientRequest::SetWorktreeSettings { .. }
     )
 }
@@ -123,6 +124,9 @@ pub(super) async fn handle(
         ClientRequest::GetWorktreeSettings => Ok(ResponseBody::WorktreeSettings {
             settings: conn.state.worktree_settings.get(),
         }),
+        ClientRequest::GetWorktreeCleanup => Ok(ResponseBody::WorktreeCleanup {
+            report: conn.state.worktrees.cleanup_report(),
+        }),
         // The read loop defers these; handling one here is the same work.
         deferred @ (ClientRequest::ListWorktrees
         | ClientRequest::ClearWorktrees { .. }
@@ -221,6 +225,8 @@ fn settings_hint(message: &str) -> &'static str {
         || message.contains("inside the repository")
     {
         "Choose a folder outside the project checkout"
+    } else if message.contains("worktree cleanup") {
+        "Choose a number of days in that range, or turn the cleanup off"
     } else if message.contains("could not be checked") {
         "Repair the repository's git worktree metadata and try again"
     } else {

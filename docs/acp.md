@@ -243,6 +243,9 @@ never has two answers to "which command is this agent".
 
 ## Security
 
+An agent does not start in [a fork's code](worktrees.md#code-from-a-fork) until you choose **Run setup…**: rein
+cannot know what it would read or run there. One with a fixed working directory elsewhere does.
+
 A local ACP agent is third-party code. Adding one is equivalent to running that executable in a
 terminal as the daemon user:
 

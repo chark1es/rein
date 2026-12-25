@@ -43,6 +43,9 @@ pub(crate) struct Target {
     owner: Option<String>,
     /// The token of a restore that began and is not finished.
     restoring: Option<String>,
+    /// The code is a stranger's: it comes back held, without running anything of
+    /// it (ADR-266).
+    pub(crate) foreign: bool,
     /// Whether that restore owes only the project's setup.
     pub(crate) whole: bool,
     /// What stands in for the token in a row without it.
@@ -68,6 +71,7 @@ impl Target {
                 restoring: checkout.restoring.clone(),
                 whole: checkout.whole,
                 minted: checkout.minted,
+                foreign: meta.has_foreign_code(),
             });
         }
         // A row from before the record: the repository is known, and the
@@ -96,6 +100,7 @@ impl Target {
                     by: minted(meta.thread_id.as_str().rsplit('_').next()?)?,
                 })
             }),
+            foreign: meta.has_foreign_code(),
         })
     }
 
@@ -171,6 +176,7 @@ impl Target {
             head: self.head.clone(),
             owner: self.owner.clone(),
             restoring: self.restoring.clone(),
+            foreign: Some(self.foreign),
             whole: self.whole,
             minted: self.minted,
         }
@@ -532,7 +538,9 @@ impl Folders {
 
 impl WorktreeCreator {
     /// Waits until nobody is checking `path` out again, and is the one who may
-    /// until the answer is dropped.
+    /// until the answer is dropped. The automatic cleanup holds it too: a
+    /// thread that starts meanwhile waits, and then finds its folder or brings
+    /// it back (ADR-267).
     pub(crate) async fn hold_folder(&self, path: &Path) -> FolderHold {
         self.restoring.hold(path).await
     }
@@ -660,6 +668,7 @@ impl WorktreeCreator {
             let restored = Restored {
                 checkout: ThreadCheckout {
                     restoring: target.restoring.clone(),
+                    foreign: Some(target.foreign),
                     whole: true,
                     ..checkout
                 },
@@ -711,7 +720,7 @@ fn project_folder(common: &Path) -> PathBuf {
 ///
 /// So the hook is left out on another branch or in the middle of a merge, where
 /// git would refuse or change what they have; and a submodule that was checked
-/// out stays on whatever commit it is on.
+/// out stays on whatever commit it is on. A stranger's code owes nothing: it comes back without either (ADR-266).
 fn finish_blocking(
     target: &Target,
     submodules: impl FnOnce(&Path) -> rein_protocol::WorktreeSubmodules,
@@ -722,6 +731,14 @@ fn finish_blocking(
     }
     let dest = &target.path;
     tracing::info!(path = %dest.display(), "finishing a restore that was cut short");
+    if target.foreign {
+        // Killed before it was, or put there by an older daemon.
+        if let Some(admin) = git::registration_of(dest) {
+            git::hold(&admin).map_err(RestoreError::early)?;
+        }
+        git::refresh_new_checkout(dest, CREATE_TIMEOUT);
+        return Ok(());
+    }
     if let Some((_, found)) = target.present()
         && let Some(branch) = &target.branch
         && git::read_head(&found.admin.join("HEAD")) == git::Head::Branch(branch.clone())
@@ -732,28 +749,38 @@ fn finish_blocking(
         checkout(dest, branch, cancel).map_err(RestoreError::early)?;
     }
     let submodules = submodules(&project_folder(&target.common_dir));
-    if submodules != rein_protocol::WorktreeSubmodules::None && dest.join(".gitmodules").is_file() {
-        let nested = submodules == rein_protocol::WorktreeSubmodules::Recursive;
-        let unmade = unmade_submodules(dest, nested).map_err(RestoreError::early)?;
-        if !unmade.is_empty()
-            && let Some(found) = git::checkout_at(dest)
-        {
-            release_unmade(&found.admin.join("modules"), dest).map_err(RestoreError::early)?;
-        }
-        // Git takes one that has its `.git` for made. It has no other file, so
-        // only there nothing is lost to `--force`.
-        let mut within: std::collections::BTreeMap<(PathBuf, bool), Vec<PathBuf>> =
-            Default::default();
-        for (checkout, name) in unmade {
-            let linked = checkout.join(&name).join(".git").symlink_metadata().is_ok();
-            within.entry((checkout, linked)).or_default().push(name);
-        }
-        for ((checkout, linked), names) in within {
-            init_submodules(&checkout, submodules, &names, linked, cancel)
-                .map_err(RestoreError::early)?;
-        }
-    }
+    init_unmade_submodules(dest, submodules, cancel).map_err(RestoreError::early)?;
     git::refresh_new_checkout(dest, CREATE_TIMEOUT);
+    Ok(())
+}
+
+/// Checks the submodules out that never were in the checkout at `dest`. One
+/// that was stays on whatever commit it is on, which may be somebody's.
+pub(super) fn init_unmade_submodules(
+    dest: &Path,
+    mode: rein_protocol::WorktreeSubmodules,
+    cancel: &crate::process_tree::Cancel,
+) -> Result<(), String> {
+    if mode == rein_protocol::WorktreeSubmodules::None || !dest.join(".gitmodules").is_file() {
+        return Ok(());
+    }
+    let nested = mode == rein_protocol::WorktreeSubmodules::Recursive;
+    let unmade = unmade_submodules(dest, nested)?;
+    if !unmade.is_empty()
+        && let Some(found) = git::checkout_at(dest)
+    {
+        release_unmade(&found.admin.join("modules"), dest)?;
+    }
+    // Git takes one that has its `.git` for made. It has no other file, so
+    // only there nothing is lost to `--force`.
+    let mut within: std::collections::BTreeMap<(PathBuf, bool), Vec<PathBuf>> = Default::default();
+    for (checkout, name) in unmade {
+        let linked = checkout.join(&name).join(".git").symlink_metadata().is_ok();
+        within.entry((checkout, linked)).or_default().push(name);
+    }
+    for ((checkout, linked), names) in within {
+        init_submodules(&checkout, mode, &names, linked, cancel)?;
+    }
     Ok(())
 }
 
@@ -1010,9 +1037,14 @@ fn restore_blocking(
             created_branch: start.is_some(),
             claim,
             origin: start.as_ref(),
-            submodules: submodules(&project_folder(&target.common_dir)),
+            submodules: if target.foreign {
+                rein_protocol::WorktreeSubmodules::None
+            } else {
+                submodules(&project_folder(&target.common_dir))
+            },
             owner: target.restoring.clone().unwrap_or_else(new_token),
             moving: false,
+            foreign: target.foreign,
             restoring: true,
         },
         cancel,

@@ -88,12 +88,14 @@
     "label": "拉取请求",
     "failed": "此拉取请求未能加载",
     "noDetail": "平台未返回详情。",
+    "notRead": "无法重新读取 #{{number}}，此页面可能不是最新的。",
     "back": "返回列表",
     "breadcrumb": "面包屑导航",
     "commits_other": "{{count, number}} 个提交",
     "openedBy": "{{author}} 创建于 {{when}}",
     "openedByNow": "{{author}} 刚刚创建",
     "onForge": "{{forge}} 上的 {{repo}}",
+    "stateUnknown": "状态未知",
     "openOn": "在 {{forge}} 上打开"
   },
   "tabs": {
@@ -108,6 +110,7 @@
     "noDescription": "没有描述。",
     "loading": "正在加载评论…",
     "failed": "评论未能加载",
+    "notRead": "无法重新读取评论，可能缺少最新的评论。",
     "sending": "发送中…",
     "line": "第 {{line}} 行",
     "resolved": "已解决",
@@ -127,7 +130,9 @@
     "posting": "正在发布…",
     "comment": "评论",
     "postsTo": "支持 Markdown · 发布到 {{forge}}",
-    "you": "你"
+    "you": "你",
+    "resolve": "解决",
+    "unresolve": "标为未解决"
   },
   "commits": {
     "loading": "正在加载提交…",
@@ -179,6 +184,66 @@
     "noAccount": "没有与此主机匹配的账户。",
     "addOne": "添加账户"
   },
+  "actions": {
+    "loading": "正在加载可用操作",
+    "reading": "正在读取结果…",
+    "failed": "未能加载此处的可用操作。",
+    "moved": "你打开此页面后又推送了新的提交。",
+    "reload": "查看",
+    "methodLabel": "合并方式",
+    "method": {
+      "merge": "合并",
+      "squash": "压缩并合并",
+      "rebase": "变基并合并",
+      "rebase_merge": "变基后合并",
+      "fast_forward": "快进"
+    },
+    "confirmMerge": "确认合并",
+    "merging": "正在合并…",
+    "confirm": {
+      "merge": "#{{number}} 的所有提交会连同一个合并提交进入 {{base}}。",
+      "squash": "#{{number}} 会作为一个提交进入 {{base}}。",
+      "rebase": "#{{number}} 的所有提交会重新应用到 {{base}} 上。",
+      "rebase_merge": "#{{number}} 的所有提交会重新应用到 {{base}} 上，再用一个合并提交连接。",
+      "fast_forward": "{{base}} 会前进到 #{{number}} 的最新提交。"
+    },
+    "markReady": "可以审查",
+    "markingReady": "正在标记…",
+    "close": "关闭",
+    "confirmClose": "永久关闭",
+    "closing": "正在关闭…",
+    "closeIsFinal": "{{forge}} 无法重新打开已关闭的拉取请求。",
+    "reopen": "重新打开",
+    "reopening": "正在重新打开…",
+    "approve": "批准",
+    "approving": "正在批准…",
+    "requestChanges": "请求更改",
+    "requesting": "正在请求…",
+    "requestNeedsBody": "要请求更改，请先写明需要更改什么。",
+    "resolveBlocked": "无法在这里解决讨论。{{reason}}",
+    "block": {
+      "unsupported": "{{forge}} 的 API 不提供此操作。",
+      "not_permitted": "此账户无权在该仓库中执行此操作。",
+      "token_scope": "此账户的令牌缺少所需权限。请在设置中更换令牌。",
+      "own_pull_request": "{{forge}} 不接受拉取请求创建者自己的审查。",
+      "already_approved": "你已批准此提交。",
+      "draft": "草稿不能合并。",
+      "conflicts": "与 {{base}} 有冲突。",
+      "checking": "{{forge}} 正在检查能否合并。",
+      "required_checks": "有必需的检查尚未通过。",
+      "rules": "{{base}} 的规则仍有要求，例如审查或已解决的对话。",
+      "behind": "需要先用 {{base}} 更新其分支。",
+      "merge_queue": "{{base}} 只能通过合并队列接收更改。",
+      "not_mergeable": "{{forge}} 目前无法合并。可能存在冲突，或仍在检查。",
+      "unknown": "{{forge}} 目前不允许此操作。"
+    }
+  },
+  "start": {
+    "button": "处理此 PR",
+    "hint": "从此提交新建分支，并在独立的 worktree 中开始对话。",
+    "needsProject": "要从这里开始，请先把该仓库的检出添加为项目。",
+    "prompt": "看一下这个拉取请求，告诉我还缺什么。"
+  },
   "toast": {
     "rerunStarted": "正在重新运行失败的检查。",
     "rerunFailed": "无法重新运行检查。",
@@ -190,6 +255,19 @@
     "handed": "已将 #{{number}} 交给 {{title}}。",
     "handedBody": "智能体会带着 PR 上下文开始工作，未经审批不会推送。",
     "handFailed": "未能将 PR 交给智能体。",
+    "acted": {
+      "merge": "已合并 #{{number}}。",
+      "approve": "已批准 #{{number}}。",
+      "request_changes": "已对 #{{number}} 请求更改。",
+      "close": "已关闭 #{{number}}。",
+      "reopen": "已重新打开 #{{number}}。",
+      "mark_ready": "#{{number}} 可以审查了。"
+    },
+    "stillMerging": "{{forge}} 已接受 #{{number}} 的合并，正在完成。",
+    "reviewWithoutComment": "你的审查已生效，但评论未发布。",
+    "reviewWithoutCommentBody": "文字仍在输入框中。请将其作为评论发布。",
+    "actFailed": "#{{number}} 没有任何更改。",
+    "actUnknown": "无法确认 #{{number}} 的结果。页面读取到状态后会显示。",
     "openThread": "打开线程"
   },
   "linked": {

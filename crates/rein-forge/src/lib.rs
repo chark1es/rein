@@ -13,6 +13,7 @@
 
 #![deny(missing_docs)]
 
+mod actions;
 pub mod auth;
 mod azure;
 mod bitbucket;
@@ -35,10 +36,12 @@ use async_trait::async_trait;
 use rein_protocol::{
     ForgeAccount, ForgeCapabilities, ForgeChecks, ForgeComment, ForgeCommentPage, ForgeCommits,
     ForgeCredentialSource, ForgeDiffPage, ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage,
-    ForgeIssueFilter, ForgeIssuePage, ForgeIssueUpdate, ForgeKind, ForgeNewPr, ForgePrFilter,
-    ForgePrSummary, ForgePullRequest, ForgeRepoInfo, ForgeRepoRef, ForgeReviewComment,
+    ForgeIssueFilter, ForgeIssuePage, ForgeIssueUpdate, ForgeKind, ForgeNewPr, ForgePrAction,
+    ForgePrActions, ForgePrFilter, ForgePrNotice, ForgePrSummary, ForgePullRequest, ForgeRepoInfo,
+    ForgeRepoRef, ForgeReviewComment,
 };
 
+pub use actions::{ActedPr, act_on_pr, pr_head_ref, same_head, validate_head};
 pub use azure::AzureDevOpsClient;
 pub use bitbucket::BitbucketClient;
 pub use common::{finish_checks, validate_repo};
@@ -168,6 +171,20 @@ pub trait Forge: Send + Sync {
         number: u32,
         body: &str,
     ) -> Result<ForgeComment>;
+
+    /// What the account can do on a PR now, read fresh.
+    async fn pr_actions(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePrActions>;
+
+    /// Takes one action on a PR whose head is still `head_sha`; a head that
+    /// moved is a [`ForgeError::Conflict`]. Call it through [`act_on_pr`],
+    /// which checks a merge against [`Self::pr_actions`] first.
+    async fn act_on_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        head_sha: &str,
+        action: &ForgePrAction,
+    ) -> Result<Option<ForgePrNotice>>;
 
     /// Opens a pull request whose head branch already exists.
     async fn open_pr(&self, repo: &ForgeRepoRef, request: &ForgeNewPr) -> Result<ForgePullRequest>;
@@ -301,7 +318,9 @@ pub async fn open_pr_idempotent(
         .await
     {
         Ok(pr) => return Ok(pr),
-        Err(error @ (ForgeError::Conflict(_) | ForgeError::Network(_))) => error,
+        Err(
+            error @ (ForgeError::Conflict(_) | ForgeError::Network(_) | ForgeError::Unanswered(_)),
+        ) => error,
         Err(error) => return Err(error),
     };
     // Without the pushed commit nothing proves a listed PR is this one.
@@ -501,10 +520,7 @@ pub fn capabilities(kind: ForgeKind) -> ForgeCapabilities {
         ForgeKind::Bitbucket => ForgeCapabilities {
             device_flow: false,
             review_threads: true,
-            // Resolution is read from the comment when the API reports it;
-            // Bitbucket has a resolve-comment endpoint, but this client does
-            // not call it yet.
-            resolve_threads: false,
+            resolve_threads: true,
             nested_replies: true,
             inline_review_comments: true,
             checks: true,
@@ -518,7 +534,7 @@ pub fn capabilities(kind: ForgeKind) -> ForgeCapabilities {
         ForgeKind::AzureDevOps => ForgeCapabilities {
             device_flow: false,
             review_threads: true,
-            resolve_threads: false,
+            resolve_threads: true,
             nested_replies: true,
             inline_review_comments: true,
             checks: true,
@@ -587,7 +603,8 @@ mod tests {
         assert!(capabilities(ForgeKind::GitLab).pipelines);
         assert!(!capabilities(ForgeKind::Gitea).nested_replies);
         assert!(capabilities(ForgeKind::Bitbucket).nested_replies);
-        assert!(!capabilities(ForgeKind::Bitbucket).resolve_threads);
+        assert!(capabilities(ForgeKind::Bitbucket).resolve_threads);
+        assert!(!capabilities(ForgeKind::Gitea).resolve_threads);
         assert!(capabilities(ForgeKind::AzureDevOps).inline_review_comments);
     }
 

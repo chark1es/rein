@@ -16,6 +16,13 @@ class ActivityRulesTest {
   }
 
   @Test
+  fun aShareIsTakenOnceAndNotAgainWhenTheActivityIsMadeAgain() {
+    assertTrue(ActivityRules.takesLaunchShare(restored = false))
+    // Android made the activity again, with the intent that first opened it.
+    assertFalse(ActivityRules.takesLaunchShare(restored = true))
+  }
+
+  @Test
   fun theCurrentNetworkAtRegistrationWakesNothing() {
     val wake = NetworkWake()
     assertFalse(wake.available("wifi"))

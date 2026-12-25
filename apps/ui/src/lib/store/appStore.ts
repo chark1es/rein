@@ -74,6 +74,7 @@ import { isLegacySummary, isSettled, partitionThreads, withDrop } from "@/lib/in
 import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
+import type { PullRequestStart } from "@/lib/pullStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
 import { composerShown } from "@/lib/shownComposers";
 import { tellComputerNamed } from "@/lib/store/computerNamed";
@@ -1410,8 +1411,16 @@ export type NewThreadTarget = (
   places?: NewThreadPlace[];
   /** The project's key across computers (`SidebarProject.key`), to remember the choice by. */
   project?: string;
-  /** Text typed in the draft before it moved here, shown when this slot is empty. */
+  /**
+   * Text typed in the draft before it moved here, for an empty slot. The view
+   * puts it in the saved draft once (`takeDraftSeed`).
+   */
   carry?: string;
+  /**
+   * **Work on this PR** (ADR-266): put on the slot's saved draft in the same
+   * way. What the thread starts on is what that draft says, never this.
+   */
+  pull?: PullRequestStart;
   /**
    * The computer the draft is for (ADR-134). `openNewThread` always sets it
    * on the draft it opens; a caller may leave it out and let the host say.
@@ -1552,7 +1561,10 @@ export function draftPlaceOf(
  */
 export function openNewThreadOn(
   place: NewThreadPlace,
-  extra: Pick<NewThreadTarget, "places" | "project" | "carry" | "group" | "groupSkipped"> = {},
+  extra: Pick<
+    NewThreadTarget,
+    "places" | "project" | "carry" | "pull" | "group" | "groupSkipped"
+  > = {},
 ): boolean {
   const rest = {
     machine: place.machine,
@@ -1561,6 +1573,7 @@ export function openNewThreadOn(
     ...(extra.places && extra.places.length > 0 ? { places: extra.places } : {}),
     ...(extra.project ? { project: extra.project } : {}),
     ...(extra.carry ? { carry: extra.carry } : {}),
+    ...(extra.pull ? { pull: extra.pull } : {}),
   };
   const opened = openNewThread(
     place.workspace === undefined
@@ -7776,6 +7789,8 @@ export type CreateThreadInput = {
   worktree?: WorktreeRequest | null;
   /** Base a new worktree's branch on the remote's fetched default branch. */
   startFromOrigin?: boolean;
+  /** The pull request to start on, in its own worktree at its head (ADR-266). */
+  pull?: PullRequestStart;
   /** A chat: no project; the daemon makes its folder and ignores `workspacePath`. */
   chat?: boolean;
   /** The thread group the thread starts in (ADR-145, **New thread in group**). */
@@ -8207,26 +8222,36 @@ async function runStart(
 
   for (;;) {
     try {
+      const create: ClientRequest = {
+        type: "create_thread",
+        host: input.host,
+        harness: input.harness,
+        agent_id: input.agentId ?? null,
+        workspace_path: input.workspacePath,
+        model: input.model,
+        prompt: input.prompt,
+        attachments: (input.attachments ?? []).map((attachment) => attachment.id),
+        runtime_mode: input.runtimeMode ?? "approval_required",
+        reasoning_effort: input.reasoningEffort ?? null,
+        fast: input.fast ?? false,
+        worktree: input.worktree ?? null,
+        ...(input.startFromOrigin ? { start_from_origin: true } : {}),
+        ...(input.chat ? { chat: true } : {}),
+        ...(startId ? { start_id: startId } : {}),
+        ...(input.group ? { group: input.group } : {}),
+      };
       const response = await app.request(
-        {
-          type: "create_thread",
-          host: input.host,
-          harness: input.harness,
-          agent_id: input.agentId ?? null,
-          workspace_path: input.workspacePath,
-          model: input.model,
-          prompt: input.prompt,
-          attachments: (input.attachments ?? []).map((attachment) => attachment.id),
-          runtime_mode: input.runtimeMode ?? "approval_required",
-          reasoning_effort: input.reasoningEffort ?? null,
-          fast: input.fast ?? false,
-          worktree: input.worktree ?? null,
-          ...(input.startFromOrigin ? { start_from_origin: true } : {}),
-          ...(input.chat ? { chat: true } : {}),
-          ...(startId ? { start_id: startId } : {}),
-          ...(input.group ? { group: input.group } : {}),
-        },
-        input.worktree ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {},
+        input.pull
+          ? {
+              type: "start_on_pull_request",
+              account_id: null,
+              repo: input.pull.repo,
+              number: input.pull.number,
+              head_sha: input.pull.headSha,
+              thread: create,
+            }
+          : create,
+        input.worktree || input.pull ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {},
       );
       if (response.type === "thread_created") {
         reconcileCreatedThread(key, tempId, response.thread_id, response.summary);

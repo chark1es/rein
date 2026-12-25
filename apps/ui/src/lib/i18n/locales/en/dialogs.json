@@ -118,6 +118,11 @@
       "retry": "Try again",
       "local": "Start from local branch"
     },
+    "pull": {
+      "note": "Starts on #{{number}}, {{title}}",
+      "remove": "Start without this pull request",
+      "unsupported": "rein on this computer is too old to start on a pull request. Update it, or start without #{{number}}."
+    },
     "chooser": {
       "title": "New thread in…",
       "description": "Choose the project for the new thread, start a chat with no project, or add a project.",

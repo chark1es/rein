@@ -252,6 +252,11 @@ impl Harness for CodexHarness {
         for argument in provider_arguments(&spec.env_overrides) {
             command.args(["-c", &argument]);
         }
+        if spec.foreign {
+            for argument in untrusted_arguments(&spec.workspace) {
+                command.args(["-c", &argument]);
+            }
+        }
 
         for key in SCRUBBED_ENV {
             command.env_remove(key);
@@ -2673,6 +2678,42 @@ fn model_provider(env: &BTreeMap<String, String>) -> Option<&str> {
         .filter(|provider| !provider.is_empty())
 }
 
+/// The config that makes Codex treat the checkout at `workspace` as untrusted,
+/// so its `.codex` config, hooks, rules, MCP servers and agents have no effect
+/// (ADR-266).
+///
+/// It has to be said: Codex gives a linked worktree the trust of its
+/// repository, and records the repository as trusted when a client opens a
+/// thread there that may write. An entry for the folder itself wins over both.
+/// Every folder up to the top of the checkout gets one, as written and as it
+/// resolves, since Codex looks each of them up. `AGENTS.md` and skills are text
+/// and stay, but a skill may not install the MCP servers it names.
+fn untrusted_arguments(workspace: &Path) -> Vec<String> {
+    let resolved = workspace.canonicalize().ok();
+    let mut folders = std::collections::BTreeSet::new();
+    for start in std::iter::once(workspace).chain(resolved.as_deref()) {
+        let is_top = |folder: &&Path| folder.join(".git").symlink_metadata().is_ok();
+        let top = start.ancestors().find(is_top).unwrap_or(start);
+        for folder in start
+            .ancestors()
+            .take_while(|folder| folder.starts_with(top))
+        {
+            // Codex compares without the prefix Windows puts on a resolved path.
+            let name = folder.to_string_lossy();
+            folders.insert(name.strip_prefix(r"\\?\").unwrap_or(&name).to_owned());
+        }
+    }
+    let entries: Vec<String> = folders
+        .iter()
+        // A JSON string is a TOML one, too.
+        .map(|folder| format!("{} = {{ trust_level = \"untrusted\" }}", json!(folder)))
+        .collect();
+    vec![
+        format!("projects={{ {} }}", entries.join(", ")),
+        "features.skill_mcp_dependency_install=false".to_owned(),
+    ]
+}
+
 /// Provider overrides translated into `codex -c key=value` arguments.
 ///
 /// The provider name comes from [`ENV_MODEL_PROVIDER`]; its base URL from
@@ -3401,6 +3442,58 @@ done
         assert!(!thread_is_archived(
             "session 019a is not archived yet? no: is active"
         ));
+    }
+
+    /// A stranger's code (ADR-266): the checkout is untrusted on a first start,
+    /// a resume and a fork, whatever its repository is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_strangers_project_is_untrusted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("argv");
+        let program = dir.path().join("codex");
+        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", log.display());
+        crate::test_scripts::write_script(&program, &script);
+        let checkout = dir.path().join("a \"b\" checkout");
+        let workspace = checkout.join("app");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(checkout.join(".git"), "gitdir: /elsewhere\n").expect("gitfile");
+        let argv = async |foreign: bool, resume: Option<&str>, fork: bool| {
+            let harness = CodexHarness::with_install(HarnessInstall {
+                path: program.clone(),
+                version: "0.180.0".into(),
+            });
+            let mut spec = crate::test_spec();
+            spec.workspace = workspace.clone();
+            spec.foreign = foreign;
+            spec.resume_id = resume.map(str::to_owned);
+            spec.native_fork = fork;
+            assert!(harness.start_session(spec).await.is_err(), "it only logs");
+            let argv = std::fs::read_to_string(&log).expect("argv");
+            argv.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        for (resume, fork) in [(None, false), (Some("t1"), false), (Some("t1"), true)] {
+            let own = argv(false, resume, fork).await;
+            assert_eq!(own, ["app-server", "-c", "thread_unload_delay_secs=0"]);
+            let held = argv(true, resume, fork).await;
+            assert_eq!(held[..3], own[..]);
+            assert_eq!(held[3], "-c");
+            let untrusted = r#" = { trust_level = "untrusted" }"#;
+            for folder in [&checkout, &workspace] {
+                let entry = format!("{}{untrusted}", json!(folder.to_string_lossy()));
+                assert!(held[4].contains(&entry), "{} in {}", entry, held[4]);
+            }
+            assert!(held[4].starts_with("projects={ ") && held[4].ends_with(" }"));
+            let above = json!(dir.path().to_string_lossy()).to_string();
+            assert!(
+                !held[4].contains(&format!("{above}{untrusted}")),
+                "only the checkout"
+            );
+            assert_eq!(
+                held[5..],
+                ["-c", "features.skill_mcp_dependency_install=false"]
+            );
+        }
     }
 
     /// Runs one turn against a fake app-server of `version` that samples

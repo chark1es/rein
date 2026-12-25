@@ -25,6 +25,7 @@ mod browser;
 #[cfg(any(target_os = "macos", windows))]
 mod browser_capture;
 mod browser_download;
+mod browser_find;
 mod browser_keys;
 #[cfg(target_os = "macos")]
 mod browser_proxy;
@@ -334,6 +335,7 @@ pub fn run() {
             ssh::ssh_add,
             ssh::ssh_pair_again,
             ssh::ssh_computers,
+            ssh::ssh_suggestions,
             ssh::ssh_reconnect,
             ssh::ssh_remove,
             ssh::ssh_keys,
@@ -347,6 +349,7 @@ pub fn run() {
             browser::browser_reload,
             browser::browser_focus,
             browser::browser_eval,
+            browser::browser_find,
             browser::browser_screenshot,
             browser::browser_keys,
             browser::browser_show_download,

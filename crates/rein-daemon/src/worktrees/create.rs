@@ -6,6 +6,7 @@
 //! it, and `git worktree add` never touches its index or working tree.
 
 pub(crate) mod restore;
+mod setup;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -72,6 +73,8 @@ pub enum CreateError {
     /// branch. Nothing was created; the person can start from the local
     /// branch instead.
     OriginUnavailable(String),
+    /// The pull request's head is no longer the commit the person saw.
+    HeadMoved(String),
     /// Any other failure.
     Failed(String),
 }
@@ -79,7 +82,9 @@ pub enum CreateError {
 impl std::fmt::Display for CreateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::OriginUnavailable(message) | Self::Failed(message) => f.write_str(message),
+            Self::OriginUnavailable(message) | Self::HeadMoved(message) | Self::Failed(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -108,6 +113,25 @@ pub enum WorktreeBase {
     Origin,
     /// The verified commit from a computer move. Always a new branch.
     Moved(String),
+    /// A pull request's head, fetched first (ADR-266). Always a new branch.
+    PullRequest(PullRequestBase),
+}
+
+/// The pull request head a new worktree starts at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullRequestBase {
+    /// Its number, which names the branch.
+    pub number: u32,
+    /// The git remote of the repository it is on.
+    pub remote: String,
+    /// The ref there that names its head ([`rein_forge::pr_head_ref`]).
+    pub head_ref: String,
+    /// The head commit the person saw; Bitbucket abbreviates it.
+    pub commit: String,
+    /// The head is from a fork. Nothing of it runs on checkout: no hook (a
+    /// relative `core.hooksPath` would be the fork's own), no submodule (its
+    /// `.gitmodules` may name any URL) and no project setup.
+    pub fork: bool,
 }
 
 /// The fresh remote commit a branch starts from when it starts from origin.
@@ -132,6 +156,10 @@ pub struct ProjectWorktreeOptions {
     pub base_branch: Option<String>,
     /// How submodules are checked out.
     pub submodules: rein_protocol::WorktreeSubmodules,
+    /// The commit the worktree starts at is a stranger's, whatever the base
+    /// says: the project's checkout is, or the branch was a fork's. Its
+    /// checkout is held to [`PullRequestBase::fork`]'s rule.
+    pub foreign: bool,
 }
 
 impl ProjectWorktreeOptions {
@@ -141,6 +169,7 @@ impl ProjectWorktreeOptions {
         Self {
             base_branch: resolved.base_branch,
             submodules: resolved.submodules,
+            foreign: false,
         }
     }
 }
@@ -295,6 +324,86 @@ pub fn resolve_origin_base_on(repo: &Path, branch: Option<&str>) -> Result<Origi
         branch,
         commit,
     })
+}
+
+/// Fetches a pull request's head and proves it is the commit the person saw.
+///
+/// Answers the commit and the private ref that keeps it until a branch does.
+/// The refspec is explicit, so a clone that fetches only some branches works
+/// too, and each start has a ref of its own: neither a local branch nor a
+/// remote-tracking ref of the same name is read or moved.
+fn fetch_pull_request(
+    repo: &Path,
+    pull: &PullRequestBase,
+) -> Result<(OriginBase, String), CreateError> {
+    // It becomes half of a refspec, and may be a branch name from the forge.
+    let short = pull.head_ref.trim_start_matches("refs/");
+    if !valid_branch(repo, short.trim_start_matches("heads/"))? {
+        return Err(CreateError::Failed(format!(
+            "`{}` is not a ref rein can fetch",
+            pull.head_ref
+        )));
+    }
+    let kept = format!("refs/rein/pull/{}", uuid::Uuid::now_v7().simple());
+    git::run_network_read(
+        repo,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--refmap=",
+            "--",
+            &pull.remote,
+            &format!("+{}:{kept}", pull.head_ref),
+        ],
+        FETCH_TIMEOUT,
+    )
+    .and_then(git::into_text)
+    .map_err(|error| {
+        CreateError::Failed(format!(
+            "could not fetch pull request #{} from the remote `{}`: {}",
+            pull.number,
+            pull.remote,
+            crate::git_actions::redact_url_credentials(&error)
+        ))
+    })?;
+    git::repack_fetched_objects_when_due(repo);
+    let commit = git::run_with_timeout(
+        repo,
+        [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{kept}^{{commit}}"),
+        ],
+        step_limit(),
+    )
+    .map_err(CreateError::Failed);
+    match commit {
+        Ok(commit) if commit.starts_with(&pull.commit.to_ascii_lowercase()) => Ok((
+            OriginBase {
+                remote: pull.remote.clone(),
+                branch: String::new(),
+                commit,
+            },
+            kept,
+        )),
+        other => {
+            drop_ref(repo, &kept);
+            other.and(Err(CreateError::HeadMoved(format!(
+                "pull request #{} has other commits than the ones you looked at; look at them, then try again",
+                pull.number
+            ))))
+        }
+    }
+}
+
+/// Deletes a ref of rein's own; one left behind only keeps its commit.
+fn drop_ref(repo: &Path, name: &str) {
+    if let Err(error) = git::run_with_timeout(repo, ["update-ref", "-d", name], step_limit()) {
+        tracing::debug!(%error, %name, "could not drop a fetched pull request's ref");
+    }
 }
 
 /// One remote branch's fetch, shared by the creates that ask for it at once.
@@ -1319,19 +1428,20 @@ impl WorktreeCreator {
         request: &WorktreeRequest,
         prompt: &str,
     ) -> Result<CreatedWorktree, String> {
-        self.create_for_thread_from(workspace, request, prompt, WorktreeBase::Head)
+        self.create_for_thread_from(workspace, request, prompt, WorktreeBase::Head, false)
             .await
             .map_err(String::from)
     }
 
     /// Creates the requested worktree with its branch starting at `base`, off
-    /// the async runtime.
+    /// the async runtime. See [`ProjectWorktreeOptions::foreign`].
     pub async fn create_for_thread_from(
         &self,
         workspace: &str,
         request: &WorktreeRequest,
         prompt: &str,
         base: WorktreeBase,
+        foreign: bool,
     ) -> Result<CreatedWorktree, CreateError> {
         if lock(&self.pending.admission).closed {
             return Err(CreateError::Failed(
@@ -1350,9 +1460,10 @@ impl WorktreeCreator {
         let cancel = running.cancel.clone();
         // Every probe and `git worktree add` shells out and blocks.
         let mut created = tokio::task::spawn_blocking(move || {
-            let options = project_config
+            let mut options = project_config
                 .map(|store| ProjectWorktreeOptions::resolve(&store, &workspace))
                 .unwrap_or_default();
+            options.foreign = foreign;
             let created = create_blocking_cancellable(
                 &workspace,
                 &request,
@@ -1544,7 +1655,21 @@ pub(crate) fn create_blocking_cancellable(
 ) -> Result<CreatedWorktree, CreateError> {
     let base_branch = options.base_branch.as_deref();
     let moving = matches!(base, WorktreeBase::Moved(_));
+    let foreign = options.foreign || matches!(&base, WorktreeBase::PullRequest(pull) if pull.fork);
+    let mut fetched = None;
     let origin = match base {
+        // Not a repository: reported by the create below, as for `Origin`.
+        WorktreeBase::PullRequest(pull) if workspace.is_dir() && git::is_git_repo(workspace) => {
+            match git::toplevel(workspace) {
+                Some(repo) => {
+                    let (origin, kept) = fetch_pull_request(&repo, &pull)?;
+                    fetched = Some((repo, kept));
+                    Some(origin)
+                }
+                None => None,
+            }
+        }
+        WorktreeBase::PullRequest(_) => None,
         WorktreeBase::Moved(commit) => {
             if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(CreateError::Failed("invalid move commit".into()));
@@ -1595,7 +1720,7 @@ pub(crate) fn create_blocking_cancellable(
         }
         WorktreeBase::Origin => None,
     };
-    create_at(
+    let created = create_at(
         workspace,
         request,
         prompt,
@@ -1603,11 +1728,21 @@ pub(crate) fn create_blocking_cancellable(
         data_dir,
         home,
         origin.as_ref(),
-        options.submodules,
+        if foreign {
+            rein_protocol::WorktreeSubmodules::None
+        } else {
+            options.submodules
+        },
         moving,
+        foreign,
         cancel,
     )
-    .map_err(CreateError::Failed)
+    .map_err(CreateError::Failed);
+    // The new branch keeps the commit now, or nothing needs it.
+    if let Some((repo, kept)) = fetched {
+        drop_ref(&repo, &kept);
+    }
+    created
 }
 
 /// Whether this request makes a new branch (none named, or a valid name
@@ -1661,6 +1796,7 @@ fn create_at(
     origin: Option<&OriginBase>,
     submodules: rein_protocol::WorktreeSubmodules,
     moving: bool,
+    foreign: bool,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<CreatedWorktree, String> {
     if !workspace.is_dir() {
@@ -1797,6 +1933,7 @@ fn create_at(
             submodules,
             owner: restore::new_token(),
             moving,
+            foreign,
             restoring: false,
         },
         cancel,
@@ -1818,6 +1955,8 @@ struct Adding<'a> {
     /// The token to mark the registration with.
     owner: String,
     moving: bool,
+    /// The commit is a fork's: the checkout is held ([`git::hold`]).
+    foreign: bool,
     /// See [`PendingRecord::restoring`].
     restoring: bool,
 }
@@ -1839,6 +1978,7 @@ fn add_claimed(
         submodules,
         owner,
         moving,
+        foreign,
         restoring,
     } = adding;
     // A new branch starts at the fetched remote commit when the thread starts
@@ -1956,15 +2096,24 @@ fn add_claimed(
     // The checkout runs the project's post-checkout hook and LFS smudge, which
     // can legitimately take many minutes on a big repository: it has no
     // deadline but the leak guard, and a cancel ends it (ADR-208).
-    if !moving
-        && let Err(error) = {
-            tracing::info!(
-                path = %dest.display(),
-                "checking out the new worktree (with the project's checkout hook)"
-            );
-            checkout(&dest, &branch, cancel)
+    //
+    // A stranger's code is held from before its first file is there, so git
+    // runs nothing of it then or later (ADR-266).
+    let held = match &registration {
+        Some(admin) if foreign => git::hold(admin),
+        _ => Ok(()),
+    };
+    let populated = held.and_then(|()| {
+        if moving {
+            return Ok(());
         }
-    {
+        tracing::info!(
+            path = %dest.display(),
+            "checking out the new worktree (with the project's checkout hook)"
+        );
+        checkout(&dest, &branch, cancel)
+    });
+    if let Err(error) = populated {
         let created = CreatedWorktree {
             registration,
             owner: Some(owner),
@@ -2141,6 +2290,8 @@ fn init_submodules(
 /// Never into submodules: with `submodule.recurse=true` git would enter ones
 /// this worktree does not have yet and fail (t3code #45839). They are checked
 /// out next, in the configured mode ([`init_submodules`]).
+///
+/// One whose code is held ([`git::hold`]) runs neither.
 fn checkout(dest: &Path, branch: &str, cancel: &crate::process_tree::Cancel) -> Result<(), String> {
     let mut command = git::command_in(dest);
     command.args([
@@ -4356,7 +4507,7 @@ exec git "$@"
             let subagents = ["three", "four"].map(|branch| {
                 let (repo, dest) = (repo.path(), data.path().join(branch));
                 adding(scope, &slow, move || {
-                    crate::subagents::worktree::create(repo, &dest, branch)
+                    crate::subagents::worktree::create(repo, &dest, branch, false)
                 })
             });
             for add in threads.into_iter().chain(subagents) {
@@ -4385,13 +4536,19 @@ exec git "$@"
         );
         std::thread::scope(|scope| {
             let slow = scope.spawn(|| {
-                crate::subagents::worktree::create(repo.path(), &data.path().join("slow"), "slow")
+                crate::subagents::worktree::create(
+                    repo.path(),
+                    &data.path().join("slow"),
+                    "slow",
+                    false,
+                )
             });
             wait_for_file(&hung, Duration::from_secs(60));
             let quick = crate::subagents::worktree::create(
                 repo.path(),
                 &data.path().join("quick"),
                 "quick",
+                false,
             );
             let still_hung = !slow.is_finished();
             std::fs::write(&go, "").expect("go");
@@ -7240,6 +7397,138 @@ exec git "$@"
             Upstream::rev(&created.path, "HEAD"),
             Upstream::rev(&fixture.project, "HEAD")
         );
+    }
+
+    /// `Upstream` with pull request #7, whose head no branch names there and
+    /// the project never fetched. Its commit adds a post-checkout hook where
+    /// the project's `core.hooksPath` looks for one.
+    fn with_pull_request() -> (Upstream, String) {
+        let fixture = Upstream::new();
+        run(&fixture.upstream, &["checkout", "-q", "-b", "alice/fix"]);
+        std::fs::create_dir(fixture.upstream.join("hooks")).expect("hooks");
+        let hook = fixture.upstream.join("hooks/post-checkout");
+        std::fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").expect("hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        run(&fixture.upstream, &["add", "."]);
+        run(&fixture.upstream, &["commit", "-q", "-m", "fix"]);
+        let head = Upstream::rev(&fixture.upstream, "HEAD");
+        run(
+            &fixture.upstream,
+            &["update-ref", "refs/pull/7/head", &head],
+        );
+        run(&fixture.upstream, &["checkout", "-q", "trunk"]);
+        run(&fixture.upstream, &["branch", "-q", "-D", "alice/fix"]);
+        run(&fixture.project, &["config", "core.hooksPath", "hooks"]);
+        (fixture, head)
+    }
+
+    fn start_on_pull_request(
+        fixture: &Upstream,
+        data: &Path,
+        commit: &str,
+        fork: bool,
+    ) -> Result<CreatedWorktree, CreateError> {
+        create_blocking_from(
+            &fixture.project,
+            &WorktreeRequest::Generated(true),
+            "pr-7",
+            &settings(None),
+            data,
+            None,
+            WorktreeBase::PullRequest(PullRequestBase {
+                number: 7,
+                remote: "origin".into(),
+                head_ref: "refs/pull/7/head".into(),
+                commit: commit.into(),
+                fork,
+            }),
+        )
+    }
+
+    fn refs(repo: &Path, prefix: &str) -> String {
+        git::run_with_timeout(
+            repo,
+            ["for-each-ref", "--format=%(refname) %(objectname)", prefix],
+            CREATE_TIMEOUT,
+        )
+        .expect("refs")
+    }
+
+    #[test]
+    fn a_pull_request_starts_on_a_new_branch_and_local_ones_keep_their_commits() {
+        let (fixture, head) = with_pull_request();
+        let data = tempfile::tempdir().expect("data");
+        // A clone that fetches one branch only still gets the pull request.
+        run(
+            &fixture.project,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/trunk:refs/remotes/origin/trunk",
+            ],
+        );
+        // Local work under the request's own branch name and under rein's.
+        let mine = Upstream::rev(&fixture.project, "HEAD");
+        run(&fixture.project, &["branch", "alice/fix"]);
+        run(&fixture.project, &["branch", "rein/pr-7"]);
+        let before = refs(&fixture.project, "refs/heads/alice");
+
+        // Bitbucket names a commit by its first twelve characters.
+        let created =
+            start_on_pull_request(&fixture, data.path(), &head[..12], false).expect("create");
+        assert!(created.created_branch);
+        assert_eq!(
+            created.branch, "rein/pr-7-2",
+            "a taken name is never reused"
+        );
+        assert_eq!(Upstream::rev(&created.path, "HEAD"), head);
+        assert_eq!(Upstream::rev(&fixture.project, "rein/pr-7"), mine);
+        assert_eq!(refs(&fixture.project, "refs/heads/alice"), before);
+        assert_eq!(refs(&fixture.project, "refs/rein/pull"), "");
+
+        let second = start_on_pull_request(&fixture, data.path(), &head, false).expect("again");
+        assert_ne!(second.path, created.path, "each start has its own checkout");
+        assert_eq!(second.branch, "rein/pr-7-3");
+    }
+
+    #[test]
+    fn a_pull_request_that_moved_or_cannot_be_fetched_creates_nothing() {
+        let (fixture, _head) = with_pull_request();
+        let data = tempfile::tempdir().expect("data");
+        let before = refs(&fixture.project, "refs");
+        let seen = Upstream::rev(&fixture.upstream, "trunk");
+        let error = start_on_pull_request(&fixture, data.path(), &seen, false)
+            .expect_err("the head is another commit");
+        assert!(matches!(error, CreateError::HeadMoved(_)), "{error:?}");
+
+        run(&fixture.upstream, &["update-ref", "-d", "refs/pull/7/head"]);
+        let error = start_on_pull_request(&fixture, data.path(), &seen, false)
+            .expect_err("the ref is gone");
+        let CreateError::Failed(message) = error else {
+            panic!("expected Failed, got {error:?}");
+        };
+        assert!(message.contains("pull request #7"), "{message}");
+        assert_eq!(refs(&fixture.project, "refs"), before);
+        assert!(!data.path().join("worktrees").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forks_checkout_runs_no_hook() {
+        let (fixture, head) = with_pull_request();
+        let data = tempfile::tempdir().expect("data");
+        let own = start_on_pull_request(&fixture, data.path(), &head, false).expect("own");
+        assert!(
+            own.path.join("hook-ran").exists(),
+            "a branch of the repository itself checks out as any other"
+        );
+        let fork = start_on_pull_request(&fixture, data.path(), &head, true).expect("fork");
+        assert!(fork.path.join("hooks/post-checkout").exists());
+        assert!(!fork.path.join("hook-ran").exists());
     }
 
     #[test]

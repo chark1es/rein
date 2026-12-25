@@ -15,21 +15,23 @@
 
 use async_trait::async_trait;
 use rein_protocol::{
-    ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment, ForgeCommentPage,
-    ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus,
-    ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage,
-    ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr, ForgePrFilter,
-    ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment,
-    ForgeReviewState, ForgeReviewThread,
+    ForgeActionBlock, ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment,
+    ForgeCommentPage, ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff,
+    ForgeFileStatus, ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter,
+    ForgeIssuePage, ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeMethod, ForgeMergeable,
+    ForgeNewPr, ForgePrAction, ForgePrActions, ForgePrFilter, ForgePrNotice, ForgePrState,
+    ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment,
+    ForgeReviewState, ForgeReviewThread, ForgeReviewVerdict,
 };
 
 use serde_json::{Value, json};
 
+use crate::actions::{PrFacts, approved_head, ready_title, refused, same_head};
 use crate::common::{
-    RequiredSyntax, aggregate_review, duration_ms, end_times, finish_checks, gitea_check_status,
-    if_readable, latest_verdicts, lenient_datetime, map_commit_gh_like, mark_required,
-    optional_deadline, optional_read, optional_text, parse_datetime, parse_optional_datetime, text,
-    validate_repo,
+    RequiredSyntax, aggregate_review, duration_ms, end_times, finish_checks, fork_name,
+    gitea_check_status, if_readable, latest_verdicts, lenient_datetime, map_commit_gh_like,
+    mark_required, optional_deadline, optional_read, optional_text, parse_datetime,
+    parse_optional_datetime, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, header_u64, next_link};
@@ -45,6 +47,24 @@ const STATUS_PAGES_UNCOUNTED: u32 = 6;
 /// job and per attempt), so a large matrix with re-runs passes a few hundred
 /// rows; a longer history is an error rather than a guess.
 const STATUS_ROWS_MAX: u64 = 5_000;
+
+/// The merge styles rein offers: the repository's switch, Gitea's name and
+/// the method.
+const MERGE_STYLES: [(&str, &str, ForgeMergeMethod); 5] = [
+    ("allow_merge_commits", "merge", ForgeMergeMethod::Merge),
+    ("allow_squash_merge", "squash", ForgeMergeMethod::Squash),
+    ("allow_rebase", "rebase", ForgeMergeMethod::Rebase),
+    (
+        "allow_rebase_explicit",
+        "rebase-merge",
+        ForgeMergeMethod::RebaseMerge,
+    ),
+    (
+        "allow_fast_forward_only_merge",
+        "fast-forward-only",
+        ForgeMergeMethod::FastForward,
+    ),
+];
 
 /// Gitea/Forgejo REST v1 client.
 pub struct GiteaClient {
@@ -607,6 +627,133 @@ impl Forge for GiteaClient {
             truncated: more,
             commits,
         })
+    }
+
+    async fn pr_actions(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePrActions> {
+        validate_repo(repo)?;
+        let repo_url = self.repo_url(repo);
+        let reviews_url = format!("{}/reviews", self.pr_url(repo, number));
+        let user_url = format!("{}/user", self.api);
+        let (pr, repository, reviews, viewer) = futures::try_join!(
+            self.fetch_pr(repo, number),
+            self.http.get_json(&repo_url),
+            async { if_readable(self.get_all(&reviews_url, 3).await) },
+            async { Ok::<_, ForgeError>(self.http.get_json(&user_url).await.ok()) },
+        )?;
+        let branch = self
+            .rule_read(&format!(
+                "{repo_url}/branches/{}",
+                urlencode(&text(&pr["base"], "ref"))
+            ))
+            .await?
+            .unwrap_or(Value::Null);
+        let login = viewer.and_then(|viewer| optional_text(&viewer, "login"));
+        let own = login
+            .as_deref()
+            .is_some_and(|login| login.eq_ignore_ascii_case(&text(&pr["user"], "login")));
+        let push = !repository["permissions"].is_object()
+            || ["push", "admin"]
+                .iter()
+                .any(|role| repository["permissions"][role].as_bool() == Some(true));
+        let archived = repository["archived"].as_bool() == Some(true);
+        let unless =
+            |allowed: bool| (archived || !allowed).then_some(ForgeActionBlock::NotPermitted);
+        let mut merge_methods: Vec<_> = MERGE_STYLES
+            .iter()
+            // The newer switches are missing on a server without the style.
+            .filter(|(key, ..)| repository[key].as_bool() == Some(true))
+            .collect();
+        let default = repository["default_merge_style"].as_str();
+        merge_methods.sort_by_key(|(_, name, _)| Some(*name) != default);
+        let review = unless(true).or(own.then_some(ForgeActionBlock::OwnPullRequest));
+        let head_sha = optional_text(&pr["head"], "sha").unwrap_or_default();
+        let reviews = reviews.unwrap_or_default();
+        PrFacts {
+            repo,
+            number,
+            state: map_pr_summary(repo, &pr)
+                .ok_or_else(|| ForgeError::Parse("Gitea returned an incomplete PR".into()))?
+                .state,
+            draft: pr["draft"].as_bool().unwrap_or(false),
+            head_repo: fork_name(repo, &pr["head"]["repo"]),
+            merge_methods: merge_methods
+                .into_iter()
+                .map(|(.., method)| *method)
+                .collect(),
+            merge: unless(push && branch["user_can_merge"].as_bool() != Some(false)).or(
+                // False for conflicts and while the server still checks.
+                (pr["mergeable"].as_bool() == Some(false))
+                    .then_some(ForgeActionBlock::NotMergeable),
+            ),
+            approve: review.or(approved_head(&reviews, login.as_deref(), &head_sha)
+                .then_some(ForgeActionBlock::AlreadyApproved)),
+            request_changes: review,
+            manage: unless(own || push),
+            resolve_threads: Some(ForgeActionBlock::Unsupported),
+            head_sha: Some(head_sha),
+        }
+        .finish()
+    }
+
+    async fn act_on_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        head_sha: &str,
+        action: &ForgePrAction,
+    ) -> Result<Option<ForgePrNotice>> {
+        validate_repo(repo)?;
+        let pr = self.fetch_pr(repo, number).await?;
+        same_head(pr["head"]["sha"].as_str(), head_sha)?;
+        let url = self.pr_url(repo, number);
+        match action {
+            ForgePrAction::Merge { method } => {
+                let style = MERGE_STYLES
+                    .iter()
+                    .find(|(.., known)| known == method)
+                    .map_or("merge", |(_, name, _)| *name);
+                self.http
+                    .post_json(
+                        &format!("{url}/merge"),
+                        &json!({"Do": style, "head_commit_id": head_sha}),
+                    )
+                    .await
+                    .map_err(refused)?;
+            }
+            ForgePrAction::Review { verdict, body } => {
+                let event = match verdict {
+                    ForgeReviewVerdict::Approve => "APPROVED",
+                    ForgeReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+                };
+                self.http
+                    .post_json(
+                        &format!("{url}/reviews"),
+                        &json!({"commit_id": head_sha, "event": event, "body": body.trim()}),
+                    )
+                    .await?;
+            }
+            ForgePrAction::Close => {
+                self.http
+                    .patch_json(&url, &json!({"state": "closed"}))
+                    .await?;
+            }
+            ForgePrAction::Reopen => {
+                self.http
+                    .patch_json(&url, &json!({"state": "open"}))
+                    .await?;
+            }
+            ForgePrAction::MarkReady => {
+                let title = ready_title(&text(&pr, "title"), &["WIP:", "[WIP]"])?;
+                self.http.patch_json(&url, &json!({"title": title})).await?;
+            }
+            ForgePrAction::ResolveThread { .. } => {
+                return Err(ForgeError::Unsupported(format!(
+                    "{}'s API cannot resolve review threads; resolve it on the forge",
+                    self.kind.display_name()
+                )));
+            }
+        }
+        Ok(None)
     }
 
     async fn reply(

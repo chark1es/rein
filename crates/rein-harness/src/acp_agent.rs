@@ -158,6 +158,14 @@ impl Harness for GenericAcpHarness {
             });
         };
         let workspace = agent_workspace(&agent, &spec)?;
+        // rein cannot know what a configured agent reads from the folder it
+        // works in, or how to stop it (ADR-266).
+        if spec.foreign && in_folder(&workspace, &spec.workspace) {
+            return Err(HarnessError::HeldCode {
+                harness: HarnessKind::Acp,
+                agent: agent.name,
+            });
+        }
 
         let mut config = AcpClientConfig::new(&program, &workspace).args(agent.args.clone());
         for (key, value) in &spec.env_overrides {
@@ -206,6 +214,12 @@ impl Harness for GenericAcpHarness {
             }
         }
     }
+}
+
+/// Whether `path` is `folder` or in it, wherever links lead.
+fn in_folder(path: &Path, folder: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    real(path).starts_with(real(folder))
 }
 
 /// The working directory this agent runs in.
@@ -796,6 +810,45 @@ mod tests {
         );
     }
 
+    /// A stranger's code (ADR-266): an agent that works in it is not launched.
+    /// One with a folder of its own elsewhere, and any other thread, is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_strangers_project_starts_no_agent_in_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let marker = dir.path().join("ran");
+        let script = dir.path().join("agent");
+        let body = format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display());
+        crate::test_scripts::write_script(&script, &body);
+        let fixed = |path: &Path| AcpWorkingDir::FixedPath {
+            path: path.display().to_string(),
+        };
+        for (working_dir, foreign, launched) in [
+            (AcpWorkingDir::ThreadWorkspace, true, false),
+            (fixed(workspace.path()), true, false),
+            (fixed(dir.path()), true, true),
+            (AcpWorkingDir::ThreadWorkspace, false, true),
+        ] {
+            let mut agent = spec("demo", &script.display().to_string());
+            agent.working_dir = working_dir.clone();
+            let harness = GenericAcpHarness::new(Arc::new(StaticAcpAgents::new().with(agent)));
+            let mut session = crate::test_spec();
+            session.workspace = workspace.path().to_path_buf();
+            session.agent_id = Some("demo".into());
+            session.foreign = foreign;
+            let error = harness
+                .start_session(session)
+                .await
+                .err()
+                .expect("no agent");
+            let held = matches!(error, HarnessError::HeldCode { .. });
+            assert_eq!(held, !launched, "{working_dir:?} {foreign}: {error}");
+            assert_eq!(marker.exists(), launched, "{working_dir:?} {foreign}");
+            let _ = std::fs::remove_file(&marker);
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_snapshot_wins_over_an_edit_made_before_the_start() {
@@ -832,6 +885,7 @@ mod tests {
         // the stored resume id can never reach the new command.
         source.set(spec("demo", &new_script.display().to_string()));
         let session = SessionSpec {
+            foreign: false,
             session_instructions: None,
             stable_instructions: None,
             prompt_suggestions: None,
@@ -940,6 +994,7 @@ mod tests {
             path: temp.path().display().to_string(),
         };
         let session = SessionSpec {
+            foreign: false,
             session_instructions: None,
             stable_instructions: None,
             prompt_suggestions: None,
@@ -972,6 +1027,7 @@ mod tests {
             path: thread.path().join("missing").display().to_string(),
         };
         let session = SessionSpec {
+            foreign: false,
             session_instructions: None,
             stable_instructions: None,
             prompt_suggestions: None,

@@ -122,6 +122,16 @@ pub const ENV_CLIPROXY_API_KEY: &str = "REIN_CLIPROXY_API_KEY";
 /// still start, but rein cannot scope the hub to a workspace.
 pub const MINIMUM_OPENCODE_VERSION: &str = "2.2.6";
 
+/// Keeps OpenCode (since 2.2.6, [`MINIMUM_OPENCODE_VERSION`]) from reading
+/// anything of the project: `opencode.json`, and `.opencode`, `.claude` and
+/// `.agents` with their plugins, MCP servers, agents, commands and skills, and
+/// `AGENTS.md`. The person's own files are still read (ADR-266). The first
+/// name wins over the second, which is the documented one.
+const NO_PROJECT_CONFIG: [(&str, &str); 2] = [
+    ("OPENCODE_CONFIG_PROJECT_DISABLE", "1"),
+    ("OPENCODE_DISABLE_PROJECT_CONFIG", "1"),
+];
+
 const SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1418,6 +1428,9 @@ async fn launch(install: &HarnessInstall, spec: &SessionSpec) -> Result<Launched
     }
     command.env(SERVER_PASSWORD, &password);
     command.env(ENV_OPENCODE_CONFIG, config_content_for(spec));
+    if spec.foreign {
+        command.envs(NO_PROJECT_CONFIG);
+    }
 
     let mut child = crate::agent_process::spawn(command).map_err(|error| {
         LaunchError::Other(HarnessError::Spawn {
@@ -2299,6 +2312,36 @@ mod tests {
 
     use super::permissions::tests::agent_rules;
     use super::*;
+
+    /// A stranger's code (ADR-266): the server reads no config of the project,
+    /// for a new and a resumed session alike.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_strangers_project_configures_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("env");
+        let program = dir.path().join("opencode");
+        let script = format!("#!/bin/sh\nenv > '{}'\nexit 1\n", log.display());
+        crate::test_scripts::write_script(&program, &script);
+        let install = HarnessInstall {
+            path: program,
+            version: MINIMUM_OPENCODE_VERSION.into(),
+        };
+        for foreign in [false, true] {
+            for resume in [None, Some("ses_1")] {
+                let mut spec = spec();
+                spec.workspace = dir.path().to_path_buf();
+                spec.resume_id = resume.map(str::to_owned);
+                spec.foreign = foreign;
+                assert!(launch(&install, &spec).await.is_err(), "it only logs");
+                let env = std::fs::read_to_string(&log).expect("env");
+                for (name, value) in NO_PROJECT_CONFIG {
+                    let set = env.lines().any(|line| line == format!("{name}={value}"));
+                    assert_eq!(set, foreign, "{name}");
+                }
+            }
+        }
+    }
 
     fn spec() -> SessionSpec {
         crate::test_spec()

@@ -15,14 +15,19 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::Value;
 
 mod add;
+mod held;
 mod index_refresh;
 mod repack;
 
-pub(crate) use add::{CheckoutAt, add_worktree, checkout_at, common_of, names};
+pub(crate) use add::{CheckoutAt, add_worktree, add_worktree_of, checkout_at, common_of, names};
+pub(crate) use held::{
+    environment as held_environment, hold, is_held, registration_of, release, released,
+};
 #[cfg(test)]
 pub(crate) use index_refresh::hold_swaps;
 pub(crate) use index_refresh::{
-    IndexBackup, ReadIndex, Restore, content_changes, refresh_new_checkout, refreshed_index,
+    IndexBackup, NO_HOOKS, ReadIndex, Restore, content_changes, refresh_new_checkout,
+    refreshed_index,
 };
 pub(crate) use repack::repack_fetched_objects_when_due;
 
@@ -469,14 +474,32 @@ const EMPTY_FILE: &str = "/dev/null";
 #[cfg(windows)]
 const EMPTY_FILE: &str = "NUL";
 
+/// A `git -C <dir>` as the daemon runs it. In a checkout of a stranger's code
+/// it runs nothing of that checkout ([`held`], ADR-266), so every git with a
+/// folder is built here or by [`read_command`].
 fn command(dir: &Path) -> Command {
+    let mut command = plain_command(dir);
+    held::guard(&mut command, dir);
+    command
+}
+
+/// [`command`] without the look whether `dir` is held.
+fn plain_command(dir: &Path) -> Command {
     let mut command = git_command();
     command.arg("-C").arg(dir);
     command
 }
 
-/// A `git` command that ignores inherited repository-location variables, for
-/// callers outside this module (thread and subagent worktrees).
+/// [`command`] in `dir` for a git that works on the checkout at `checkout`
+/// (`worktree remove`), which may be held when `dir` is not.
+fn command_on(dir: &Path, checkout: &Path) -> Command {
+    let mut command = command(dir);
+    held::guard(&mut command, checkout);
+    command
+}
+
+/// A `git` command that ignores inherited repository-location variables. It
+/// names no folder: [`command`] does.
 ///
 /// Its stdin is empty unless the caller pipes one: git must never inherit
 /// the daemon's own stdin, which is the desktop app's control channel
@@ -488,7 +511,7 @@ fn command(dir: &Path) -> Command {
 ///
 /// It also carries [`NO_AUTO_MAINTENANCE_CONFIG`]: no daemon fetch, commit or
 /// worktree add starts Git's own `gc --auto` in someone's repository.
-pub(crate) fn git_command() -> Command {
+fn git_command() -> Command {
     let mut command = Command::new(program());
     sanitize(&mut command);
     command
@@ -538,6 +561,7 @@ pub(crate) fn read_command(dir: &Path) -> Command {
         .args(NO_MONITOR_CONFIG)
         .arg("-C")
         .arg(dir);
+    held::guard(&mut command, dir);
     command
 }
 
@@ -699,6 +723,22 @@ where
     }
 }
 
+/// [`run_with_timeout`] in `dir` for a git that works on the checkout at
+/// `checkout` as well, whose code may be held when `dir` is not.
+pub(crate) fn run_on_checkout<I, S>(
+    dir: &Path,
+    checkout: &Path,
+    args: I,
+    limit: Duration,
+) -> Result<String, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let output = run_raw_command(command_on(dir, checkout).args(args), limit)?;
+    into_text(output)
+}
+
 /// [`run_bytes_with_timeout`] with `GIT_INDEX_FILE` pointed at a scratch index.
 ///
 /// The checkpoint capture stages the whole worktree in a copy of the real
@@ -723,7 +763,11 @@ fn run_bytes_with_index_input(
     limit: Duration,
 ) -> Result<Vec<u8>, String> {
     let mut command = command(dir);
-    command.env("GIT_INDEX_FILE", index).args(args);
+    // rein's own copy: `update-index` would run `post-index-change` for it.
+    command
+        .env("GIT_INDEX_FILE", index)
+        .args(["-c", NO_HOOKS])
+        .args(args);
     let (status, stdout, stderr) = run_raw_command_with_input(&mut command, input, limit)?;
     if status.success() {
         Ok(stdout)
@@ -2900,7 +2944,9 @@ pub(crate) fn keep_checkpoint_ref(repo: &Path, name: &str, tree: &str) -> Result
     if !is_object_id(tree) {
         return Err(format!("{tree:?} is not an object id"));
     }
-    run_bytes_with_timeout(repo, ["update-ref", name, tree], OBSERVATION_GIT_TIMEOUT).map(drop)
+    // rein's own ref: no `reference-transaction` hook for it.
+    let args = ["-c", NO_HOOKS, "update-ref", name, tree];
+    run_bytes_with_timeout(repo, args, OBSERVATION_GIT_TIMEOUT).map(drop)
 }
 
 /// The checkpoint refs under `prefix` (one install's folder below
@@ -2947,6 +2993,7 @@ pub(crate) fn drop_checkpoint_refs(
     }
     let mut command = git_command();
     command
+        .args(["-c", NO_HOOKS])
         .arg("--git-dir")
         .arg(git_dir)
         .args(["update-ref", "--stdin"]);
@@ -4260,6 +4307,10 @@ fn admin_command(admin: &Path, worktree: &Path) -> Command {
     let mut work_tree = std::ffi::OsString::from("--work-tree=");
     work_tree.push(worktree);
     let mut command = command(worktree);
+    // Moved aside, the checkout's own link may no longer lead to its record.
+    if held::is_marked(admin) {
+        held::guard_always(&mut command, worktree, Some(admin));
+    }
     command.arg(git_dir).arg(work_tree);
     command
 }

@@ -89,8 +89,27 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    add_worktree_of(repo, dest, args, limit, false)
+}
+
+/// [`add_worktree`]; the checkout of `foreign` code is held, and nothing of it
+/// runs while it is made (ADR-266).
+pub(crate) fn add_worktree_of<I, S>(
+    repo: &Path,
+    dest: &Path,
+    args: I,
+    limit: Duration,
+    foreign: bool,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let common = super::common_dir(repo, limit).unwrap_or_else(|_| super::norm(repo));
     let mut command = super::command(repo);
+    if foreign {
+        super::held::guard_always(&mut command, repo, None);
+    }
     command.args(["worktree", "add"]).args(args);
     let turn = Turn::take(common.clone(), TURN);
     let ended = AtomicBool::new(false);
@@ -104,7 +123,12 @@ where
         let added = super::run_command(&mut command, limit);
         ended.store(true, Ordering::Release);
         added.map(drop)
-    })
+    })?;
+    if foreign {
+        let admin = super::registration_of(dest).ok_or("git did not register the checkout")?;
+        super::hold(&admin)?;
+    }
+    Ok(())
 }
 
 /// A checkout found at a path.

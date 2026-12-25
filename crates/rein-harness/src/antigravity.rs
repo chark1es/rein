@@ -318,6 +318,15 @@ impl Harness for AntigravityHarness {
         &self,
         spec: SessionSpec,
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        // Without a terminal agy runs the hooks and MCP servers in a folder's
+        // `.agents` and never asks whether to trust it (reported for 1.5.20
+        // and 1.5.28), and it has no switch against that (ADR-266).
+        if spec.foreign {
+            return Err(HarnessError::HeldCode {
+                harness: self.kind(),
+                agent: "Antigravity".into(),
+            });
+        }
         // Agy's detection does not tell a slow `--version` apart, so it has
         // no timed-out candidate to fall back to.
         let install =
@@ -585,6 +594,7 @@ mod tests {
 
     pub(super) fn acp_spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
+            foreign: false,
             session_instructions: None,
             stable_instructions: None,
             prompt_suggestions: None,
@@ -1392,6 +1402,31 @@ exit 0"#,
             vec!["acp"],
             "stream-json never launched"
         );
+    }
+
+    /// A stranger's code (ADR-266): nothing is launched, on either transport,
+    /// for a new and a resumed conversation, and the person is told why.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_strangers_project_starts_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let harness = AntigravityHarness::with_install(fake_agy(dir.path(), "exit 0"));
+        for transport in ["auto", "acp", "stream-json"] {
+            for resume in [None, Some("c1")] {
+                let mut spec = acp_spec(workspace.path());
+                spec.foreign = true;
+                spec.resume_id = resume.map(str::to_owned);
+                let env = &mut spec.env_overrides;
+                env.insert(ENV_AGY_TRANSPORT.into(), transport.into());
+                let error = harness.start_session(spec).await.err().expect("refused");
+                assert!(
+                    matches!(&error, HarnessError::HeldCode { agent, .. } if agent == "Antigravity"),
+                    "{error}"
+                );
+            }
+        }
+        assert!(launches(dir.path()).is_empty());
     }
 
     /// An agy without ACP still runs, on the reduced transport, and says so

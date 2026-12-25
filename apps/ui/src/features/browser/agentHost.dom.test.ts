@@ -195,6 +195,7 @@ function nativeBridge({ loads = false }: { loads?: boolean } = {}) {
     focus: async () => undefined,
     call: async () => ({ ok: true }),
     screenshot: async () => new Blob([]),
+    find: async () => null,
     keys: async () => undefined,
     showDownload: async () => undefined,
     close: async (tab) => {

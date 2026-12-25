@@ -5,6 +5,7 @@ use super::*;
 
 fn spec(workspace: &Path, resume_id: Option<&str>) -> SessionSpec {
     SessionSpec {
+        foreign: false,
         session_instructions: None,
         stable_instructions: None,
         prompt_suggestions: None,

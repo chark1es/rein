@@ -88,12 +88,14 @@
     "label": "プルリクエスト",
     "failed": "このプルリクエストを読み込めませんでした",
     "noDetail": "Forge から詳細が返されませんでした。",
+    "notRead": "#{{number}} を読み込み直せなかったため、このページは最新でない可能性があります。",
     "back": "一覧に戻る",
     "breadcrumb": "パンくずリスト",
     "commits_other": "{{count, number}} 件のコミット",
     "openedBy": "{{author}} が作成（{{when}}）",
     "openedByNow": "{{author}} が作成（たった今）",
     "onForge": "{{forge}} の {{repo}}",
+    "stateUnknown": "状態不明",
     "openOn": "{{forge}} で開く"
   },
   "tabs": {
@@ -108,6 +110,7 @@
     "noDescription": "説明はありません。",
     "loading": "コメントを読み込み中…",
     "failed": "コメントを読み込めませんでした",
+    "notRead": "コメントを読み込み直せなかったため、最新のものが表示されていない可能性があります。",
     "sending": "送信中…",
     "line": "{{line}} 行目",
     "resolved": "解決済み",
@@ -127,7 +130,9 @@
     "posting": "投稿中…",
     "comment": "コメント",
     "postsTo": "Markdown 対応 · {{forge}} に投稿",
-    "you": "自分"
+    "you": "自分",
+    "resolve": "解決にする",
+    "unresolve": "未解決に戻す"
   },
   "commits": {
     "loading": "コミットを読み込み中…",
@@ -179,6 +184,66 @@
     "noAccount": "このホストに一致するアカウントがありません。",
     "addOne": "追加する"
   },
+  "actions": {
+    "loading": "できる操作を読み込んでいます",
+    "reading": "結果を読み込んでいます…",
+    "failed": "ここでできる操作を読み込めませんでした。",
+    "moved": "このページを開いた後に新しいコミットがプッシュされました。",
+    "reload": "表示する",
+    "methodLabel": "マージ方法",
+    "method": {
+      "merge": "マージ",
+      "squash": "スカッシュしてマージ",
+      "rebase": "リベースしてマージ",
+      "rebase_merge": "リベース後にマージ",
+      "fast_forward": "早送り"
+    },
+    "confirmMerge": "マージを確定",
+    "merging": "マージ中…",
+    "confirm": {
+      "merge": "#{{number}} のすべてのコミットが、マージコミット付きで {{base}} に入ります。",
+      "squash": "#{{number}} は 1 つのコミットとして {{base}} に入ります。",
+      "rebase": "#{{number}} のすべてのコミットを {{base}} の上に適用し直します。",
+      "rebase_merge": "#{{number}} のすべてのコミットを {{base}} の上に適用し直し、マージコミットでまとめます。",
+      "fast_forward": "{{base}} が #{{number}} の先頭まで進みます。"
+    },
+    "markReady": "レビュー可能にする",
+    "markingReady": "変更中…",
+    "close": "閉じる",
+    "confirmClose": "完全に閉じる",
+    "closing": "閉じています…",
+    "closeIsFinal": "{{forge}} では閉じたプルリクエストを再開できません。",
+    "reopen": "再開",
+    "reopening": "再開中…",
+    "approve": "承認",
+    "approving": "承認中…",
+    "requestChanges": "変更を依頼",
+    "requesting": "依頼中…",
+    "requestNeedsBody": "変更をリクエストするには、先に変更してほしい点を書いてください。",
+    "resolveBlocked": "ここでは会話を解決済みにできません。{{reason}}",
+    "block": {
+      "unsupported": "{{forge}} の API ではできません。",
+      "not_permitted": "このアカウントには、このリポジトリでの権限がありません。",
+      "token_scope": "このアカウントのトークンに必要なスコープがありません。設定でトークンを置き換えてください。",
+      "own_pull_request": "{{forge}} では、プルリクエストを開いた本人はレビューできません。",
+      "already_approved": "このコミットは承認済みです。",
+      "draft": "下書きはマージできません。",
+      "conflicts": "{{base}} と競合しています。",
+      "checking": "{{forge}} がマージできるか確認しています。",
+      "required_checks": "必須のチェックがまだ成功していません。",
+      "rules": "{{base}} のルールで、レビューや会話の解決などがまだ必要です。",
+      "behind": "先にブランチへ {{base}} を取り込む必要があります。",
+      "merge_queue": "{{base}} への変更はマージキュー経由のみです。",
+      "not_mergeable": "{{forge}} は今マージできません。競合があるか、まだ確認中の可能性があります。",
+      "unknown": "{{forge}} では今この操作はできません。"
+    }
+  },
+  "start": {
+    "button": "この PR で作業する",
+    "hint": "このコミットから新しいブランチを作り、専用の worktree でスレッドを開始します。",
+    "needsProject": "ここから始めるには、このリポジトリのチェックアウトをプロジェクトに追加してください。",
+    "prompt": "このプルリクエストを見て、まだ何が必要か教えてください。"
+  },
   "toast": {
     "rerunStarted": "失敗したチェックを再実行しています。",
     "rerunFailed": "チェックを再実行できませんでした。",
@@ -190,6 +255,19 @@
     "handed": "#{{number}} を {{title}} に渡しました。",
     "handedBody": "エージェントは PR のコンテキストを持って開始し、承認なしにプッシュしません。",
     "handFailed": "PR をエージェントに渡せませんでした。",
+    "acted": {
+      "merge": "#{{number}} をマージしました。",
+      "approve": "#{{number}} を承認しました。",
+      "request_changes": "#{{number}} に変更を依頼しました。",
+      "close": "#{{number}} を閉じました。",
+      "reopen": "#{{number}} を再開しました。",
+      "mark_ready": "#{{number}} をレビュー可能にしました。"
+    },
+    "stillMerging": "{{forge}} は #{{number}} のマージを受け付け、処理しています。",
+    "reviewWithoutComment": "レビューは反映されましたが、コメントは投稿されませんでした。",
+    "reviewWithoutCommentBody": "本文は入力欄に残っています。コメントとして投稿してください。",
+    "actFailed": "#{{number}} は変更されませんでした。",
+    "actUnknown": "#{{number}} の結果を確認できませんでした。状態を読み込めしだい、ページに表示します。",
     "openThread": "スレッドを開く"
   },
   "linked": {

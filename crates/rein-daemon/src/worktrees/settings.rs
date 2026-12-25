@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use rein_protocol::WorktreeSettings;
+use rein_protocol::{MAX_CLEANUP_DAYS, WorktreeSettings};
 
 /// A validated `WorktreeSettings`, shared by the protocol edge and the
 /// worktree creator.
@@ -138,7 +138,11 @@ impl WorktreeSettingsStore {
     }
 
     /// Validates and saves new settings, returning what was saved.
-    pub fn set(&self, settings: WorktreeSettings) -> Result<WorktreeSettings, String> {
+    pub fn set(&self, mut settings: WorktreeSettings) -> Result<WorktreeSettings, String> {
+        // An older app does not know the cleanup, so it says nothing about it.
+        if settings.cleanup.is_none() {
+            settings.cleanup = self.get().cleanup;
+        }
         let settings = normalize(settings)?;
         if !self.path.as_os_str().is_empty() {
             write_atomic(&self.path, &settings)?;
@@ -164,6 +168,17 @@ fn normalize(mut settings: WorktreeSettings) -> Result<WorktreeSettings, String>
         }
     };
     validate_prefix(&settings.branch_prefix)?;
+    // Always sent, so a client knows this daemon has the cleanup (ADR-267).
+    let cleanup = settings.cleanup.unwrap_or_default();
+    if cleanup
+        .after_days
+        .is_some_and(|days| !(1..=MAX_CLEANUP_DAYS).contains(&days))
+    {
+        return Err(format!(
+            "the worktree cleanup must wait 1 to {MAX_CLEANUP_DAYS} days"
+        ));
+    }
+    settings.cleanup = Some(cleanup);
     Ok(settings)
 }
 
@@ -265,6 +280,8 @@ fn write_atomic(path: &Path, settings: &WorktreeSettings) -> Result<(), String> 
 
 #[cfg(test)]
 mod tests {
+    use rein_protocol::WorktreeCleanup;
+
     use super::*;
 
     #[test]
@@ -349,6 +366,7 @@ mod tests {
             .set(WorktreeSettings {
                 location: Some("~/worktrees".into()),
                 branch_prefix: String::new(),
+                ..WorktreeSettings::default()
             })
             .expect("set");
         assert_eq!(saved.location.as_deref(), Some("~/worktrees"));
@@ -356,6 +374,39 @@ mod tests {
 
         let reopened = WorktreeSettingsStore::open(dir.path()).expect("reopen");
         assert_eq!(reopened.get(), saved);
+    }
+
+    #[test]
+    fn the_cleanup_is_off_until_chosen_and_an_older_app_does_not_change_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("worktree-settings.json"),
+            r#"{"location":null,"branch_prefix":"rein/"}"#,
+        )
+        .expect("write");
+        let store = WorktreeSettingsStore::open(dir.path()).expect("open");
+        assert_eq!(store.get().cleanup, Some(WorktreeCleanup::default()));
+        assert_eq!(WorktreeCleanup::default().after_days, None);
+
+        let on = Some(WorktreeCleanup {
+            after_days: Some(14),
+        });
+        let days = |after_days| WorktreeSettings {
+            cleanup: Some(WorktreeCleanup {
+                after_days: Some(after_days),
+            }),
+            ..WorktreeSettings::default()
+        };
+        store.set(days(14)).expect("on");
+        for refused in [0, MAX_CLEANUP_DAYS + 1] {
+            assert!(store.set(days(refused)).is_err(), "{refused}");
+        }
+        let old: WorktreeSettings =
+            serde_json::from_str(r#"{"location":null,"branch_prefix":"team/"}"#).expect("old app");
+        assert_eq!(store.set(old).expect("save").cleanup, on);
+        let reopened = WorktreeSettingsStore::open(dir.path()).expect("reopen");
+        assert_eq!(reopened.get().cleanup, on);
+        assert_eq!(reopened.get().branch_prefix, "team/");
     }
 
     #[test]

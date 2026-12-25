@@ -20,6 +20,7 @@ import type { Item } from "./Item";
 import type { McpCaller } from "./McpCaller";
 import type { McpServerStatusKind } from "./McpServerStatusKind";
 import type { McpShareApproval } from "./McpShareApproval";
+import type { McpSignInState } from "./McpSignInState";
 import type { McpSyncStatus } from "./McpSyncStatus";
 import type { MemoryChangeReason } from "./MemoryChangeReason";
 import type { MemoryId } from "./MemoryId";
@@ -461,6 +462,11 @@ tool_count: number,
  * Redacted failure or restart reason.
  */
 message: string | null, 
+/**
+ * Where the server's sign-in stands, as in
+ * [`crate::mcp::McpServerView::sign_in`] (ADR-265).
+ */
+sign_in?: McpSignInState, 
 /**
  * When the hub observed it.
  */

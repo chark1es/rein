@@ -27,6 +27,8 @@ use crate::journal::{Journal, SqliteJournal};
 use crate::subagents::{SubagentManager, SubagentOptions};
 use crate::threads::{NewThread, ThreadManager, ThreadManagerOptions};
 
+mod cleanup;
+
 fn run(dir: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .args(args)
@@ -7295,6 +7297,7 @@ fn scheduled_draft(path: &Path) -> rein_protocol::ScheduleDraft {
             count: 1,
             unit: rein_protocol::IntervalUnit::Hours,
         },
+        webhook_filters: None,
         timezone: "UTC".into(),
         destination: rein_protocol::ScheduleDestination::ContinueThread,
         enabled: true,

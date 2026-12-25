@@ -116,6 +116,7 @@ fn webhook_draft(host: &rein_protocol::HostId, workspace: &std::path::Path) -> S
         runtime_mode: RuntimeMode::ApprovalRequired,
         prompt: "Review {{body.pull_request.html_url}} from {{headers.x-event}}".into(),
         schedule: ScheduleSpec::Webhook,
+        webhook_filters: None,
         timezone: "UTC".into(),
         destination: ScheduleDestination::NewThread,
         enabled: true,
@@ -183,6 +184,38 @@ async fn a_webhook_post_answers_202_and_fills_the_prompt_as_untrusted_data() {
     assert!(prompt.contains("<webhook-data name=\"body.pull_request.html_url\">"));
     assert!(prompt.contains("https://example.test/pr/9"));
     assert!(prompt.contains("<webhook-data name=\"headers.x-event\">pull_request</webhook-data>"));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_post_that_does_not_match_the_filters_is_accepted_and_ignored() {
+    let daemon = boot().await;
+    let mut draft = webhook_draft(&daemon.host, daemon.workspace.path());
+    draft.webhook_filters = Some(vec![rein_protocol::WebhookFilter {
+        path: "headers.x-event".into(),
+        op: rein_protocol::WebhookFilterOp::Equals,
+        value: "pull_request".into(),
+    }]);
+    let task = daemon.schedules.create(draft).await.expect("create");
+    let path = task.webhook_path.clone().expect("path");
+    let client = reqwest::Client::new();
+    let post = async |event: &str| {
+        let response = client
+            .post(format!("http://{}{path}", daemon.addr))
+            .header("x-event", event)
+            .body("{}")
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let answer = response.text().await.expect("answer");
+        serde_json::from_str::<serde_json::Value>(&answer).expect("json")["status"].clone()
+    };
+    assert_eq!(post("push").await, "ignored");
+    assert_eq!(post("pull_request").await, "accepted");
+    let runs = wait_runs(&daemon.schedules, &task.task_id, 1).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
     daemon.stop().await;
 }
 

@@ -911,6 +911,7 @@ impl Inner {
                 let dest = worktree::worktree_path(&self.data_dir, subagent_id.as_str())
                     .map_err(SubagentError::Invalid)?;
                 let (create_branch, create_dest) = (branch.clone(), dest.clone());
+                let foreign = self.threads.holds_foreign_code(&workspace).await;
                 let repo = tokio::task::spawn_blocking(move || {
                     if !worktree::is_git_repo(&workspace) {
                         return Err(SubagentError::Invalid(format!(
@@ -920,7 +921,7 @@ impl Inner {
                     }
                     let repo = crate::worktrees::git::repo_of(&workspace)
                         .unwrap_or_else(|| workspace.clone());
-                    worktree::create(&workspace, &create_dest, &create_branch)
+                    worktree::create(&workspace, &create_dest, &create_branch, foreign)
                         .map_err(SubagentError::Internal)?;
                     Ok(repo)
                 })

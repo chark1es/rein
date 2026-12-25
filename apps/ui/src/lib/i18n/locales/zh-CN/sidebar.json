@@ -471,6 +471,7 @@
     "unreachable": "无法访问",
     "sharedFrom": "由 {{host}} 共享",
     "needsCredential": "需要凭据",
+    "signIn": "需要登录",
     "ready": "正常",
     "starting": "正在启动",
     "error": "出错",
