@@ -3809,6 +3809,8 @@ mod tests {
         let entries: Vec<serde_json::Value> = trail
             .lines()
             .map(|line| serde_json::from_str(line).expect("entry"))
+            // Adding the account is on the trail too.
+            .filter(|entry: &serde_json::Value| entry["number"] == 7)
             .collect();
         assert_eq!(entries.len(), 2, "{trail}");
         assert_eq!(entries[0]["action"], "pr.merge");
