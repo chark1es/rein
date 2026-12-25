@@ -501,13 +501,7 @@ pub async fn pull(
     let workspace = workspace(manager, thread_id).await?;
     refuse_busy_checkout(manager, &workspace, None, "pull again").await?;
     let dir = workspace.clone();
-    blocking(move || {
-        if let Some(expect) = &expect {
-            check_target(&dir, expect, "pulled")?;
-        }
-        pull_blocking(&dir)
-    })
-    .await?;
+    blocking(move || pull_blocking(&dir, expect.as_ref())).await?;
     status_for(manager, thread_id, workspace, naming).await
 }
 
@@ -724,6 +718,9 @@ fn commit_changes_blocking(
     let paths = paths
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
+    if let Some(paths) = &paths {
+        refuse_replaced_paths(workspace, paths, include_unstaged, INPUT_TIMEOUT)?;
+    }
     let base;
     let mut read_index = None;
     let mut args = vec!["--literal-pathspecs"];
@@ -1109,24 +1106,27 @@ fn commit_target(workspace: &Path, budget: &CommitBudget) -> Result<CommitTarget
     })
 }
 
-/// Before a rerun of a commit's `add` or `commit` (ADR-194): the branch and
-/// commit are the ones checked before the first try, and no operation
-/// started meanwhile. Every probe fits in what is left of `budget`.
+/// Before a rerun of a commit's `add` or `commit` (ADR-194), and before
+/// every step of a pull after its fetch: the branch and commit are the ones
+/// checked before the first try, and no operation started meanwhile. Every
+/// probe fits in what is left of `budget`. `action` is what the person can
+/// do again (`commit`, `pull`).
 fn ensure_commit_target(
     workspace: &Path,
     target: &CommitTarget,
     budget: &CommitBudget,
+    action: &str,
 ) -> Result<(), GitActionError> {
     if let Some(operation) = operation_in_progress(workspace, budget.read()?) {
         return Err(GitActionError::Conflict(format!(
-            "a {} started while rein waited for another git; finish or abort it before committing",
+            "a {} started while rein waited; finish or abort it, then {action} again",
             operation.label()
         )));
     }
     if commit_target(workspace, budget)? != *target {
-        return Err(GitActionError::Conflict(
-            "another git process changed the branch while rein waited for it; check the workspace, then commit again".into(),
-        ));
+        return Err(GitActionError::Conflict(format!(
+            "another git process changed the branch while rein waited; check the workspace, then {action} again"
+        )));
     }
     Ok(())
 }
@@ -1751,6 +1751,9 @@ pub(crate) fn commit_blocking(
     let paths = paths
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
+    if let Some(paths) = &paths {
+        refuse_replaced_paths(workspace, paths, include_unstaged, budget.read()?)?;
+    }
     // What a rerun after a held lock must still find (ADR-194).
     let target = commit_target(workspace, &budget)?;
 
@@ -1764,7 +1767,8 @@ pub(crate) fn commit_blocking(
     // Staging goes to the real index before the hooks run, so a commit that
     // fails after it puts the index back as it was.
     let mut backup = None;
-    if include_unstaged || paths.is_some() {
+    let stages = include_unstaged || paths.is_some();
+    if stages {
         refuse_conflict_markers(workspace, paths.as_deref(), &budget)?;
         backup = git::IndexBackup::take(workspace, budget.read()?);
     }
@@ -1778,6 +1782,9 @@ pub(crate) fn commit_blocking(
         budget: &budget,
     };
     if let Err(error) = stage_and_commit(&plan, &mut backup) {
+        if !stages {
+            return Err(error);
+        }
         return Err(undo_staging(workspace, &target, backup.as_ref(), error));
     }
 
@@ -1864,7 +1871,9 @@ fn undo_staging(
     error: GitActionError,
 ) -> GitActionError {
     let Some(backup) = backup else {
-        return error;
+        return error.with_note(
+            "Files rein staged for this commit may still be staged, because the staging before it could not be kept.",
+        );
     };
     // The commit's own budget may be what ran out.
     let budget = CommitBudget {
@@ -1875,7 +1884,10 @@ fn undo_staging(
         return error;
     }
     match backup.restore(workspace, STATUS_TIMEOUT) {
-        git::Restore::Restored | git::Restore::Changed => error,
+        git::Restore::Restored => error,
+        git::Restore::Changed => error.with_note(
+            "The files rein staged for this commit are still staged, because something else (a hook, say) changed what is staged as well.",
+        ),
         git::Restore::Locked => error.with_note(
             "The files rein staged for this commit are still staged, because another git process holds the index lock.",
         ),
@@ -1955,7 +1967,7 @@ fn stage_and_commit(
                 input.as_deref(),
                 git::failed_on_lock,
                 || {
-                    ensure_commit_target(workspace, target, budget)?;
+                    ensure_commit_target(workspace, target, budget, "commit")?;
                     if let Some(backup) = backup.as_mut() {
                         backup.before_add();
                     }
@@ -2042,7 +2054,7 @@ fn stage_and_commit(
     // The lock holder may have staged more of a partially staged file,
     // even when every path is unchanged. `--only` leaves the rest of the index alone.
     let recheck = || {
-        ensure_commit_target(workspace, target, budget)?;
+        ensure_commit_target(workspace, target, budget, "commit")?;
         if paths.is_none() && staged_snapshot(workspace, &prefix, budget)? != staged {
             return Err(GitActionError::Conflict(
                 "another git process changed what is staged while rein waited for it; review the staged changes, then commit again".into(),
@@ -2081,6 +2093,68 @@ fn stage_and_commit(
             "git commit failed: {}",
             tail(&message)
         )));
+    }
+    Ok(())
+}
+
+/// Refuses chosen files among which one is staged as gone while something new
+/// is at its path. Git takes a chosen path as it is on disk, so the commit
+/// would record the new file instead of the staged deletion.
+///
+/// The old name of a staged rename comes along with the new one (the app adds
+/// it), so it is no choice of the file that has that name now. A plain
+/// deletion is only named by who chose the path: with `include_unstaged` that
+/// means the new file.
+fn refuse_replaced_paths(
+    workspace: &Path,
+    paths: &[String],
+    include_unstaged: bool,
+    limit: Duration,
+) -> Result<(), GitActionError> {
+    let staged = git_bytes(
+        workspace,
+        &["diff", "--cached", "--relative", "--name-status", "-z"],
+        limit,
+    )?;
+    let mut records = staged
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty());
+    let mut gone = Vec::new();
+    while let Some(status) = records.next() {
+        let path = records.next().and_then(utf8_path);
+        let renamed_to = match status.first() {
+            Some(b'R' | b'C') => records.next().and_then(utf8_path),
+            _ => None,
+        };
+        let implied = match status.first() {
+            Some(b'D') => false,
+            Some(b'R') => renamed_to.is_some_and(|to| {
+                paths
+                    .iter()
+                    .any(|path| *path == to || to.starts_with(&format!("{path}/")))
+            }),
+            _ => continue,
+        };
+        if let Some(path) = path
+            && (implied || !include_unstaged)
+            && paths.contains(&path)
+        {
+            gone.push(path);
+        }
+    }
+    if gone.is_empty() {
+        return Ok(());
+    }
+    // Asked of git, which knows a rename that only changed a name's case.
+    // Ignored files count: a commit of the path would take one too.
+    for batch in path_batches(Some(&gone)).into_iter().flatten() {
+        let mut args = vec!["--literal-pathspecs", "ls-files", "--others", "-z", "--"];
+        args.extend(batch.iter().map(String::as_str));
+        if let Some(found) = nul_paths(git_bytes(workspace, &args, limit)?).first() {
+            return Err(GitActionError::Conflict(format!(
+                "a new file is at {found}, whose old file is staged as renamed or deleted. A commit of chosen files cannot tell the two apart: commit all staged files without unstaged changes, or commit everything"
+            )));
+        }
     }
     Ok(())
 }
@@ -2903,19 +2977,38 @@ fn fetch_when_due(workspace: &Path) {
 /// off): anything but a clean fast-forward is the person's or the agent's to
 /// sort out. git itself refuses to overwrite local edits, and its words are
 /// passed on.
-fn pull_blocking(workspace: &Path) -> Result<(), GitActionError> {
+///
+/// The branch and commit read first are the ones pulled: a fetch can take a
+/// minute, in which an agent or a person may switch branches, so both are
+/// checked again before any answer and before every write.
+fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), GitActionError> {
+    let budget = CommitBudget::start();
+    let target = commit_target(workspace, &budget)?;
+    if let Some(expect) = expect {
+        check_target(workspace, expect, "pulled")?;
+    }
     let status = status_blocking(workspace)?;
     refuse_in_progress(workspace, &status, "pulling")?;
-    let branch = status.branch.ok_or_else(|| {
-        GitActionError::Conflict(
-            "the workspace has a detached HEAD; check out a branch before pulling".into(),
-        )
-    })?;
+    let branch = target
+        .branch
+        .as_deref()
+        .and_then(git::branch_of_ref)
+        .ok_or_else(|| {
+            GitActionError::Conflict(
+                "the workspace has a detached HEAD; check out a branch before pulling".into(),
+            )
+        })?;
     validate_branch(&branch)?;
     let remote = push_remote(workspace, &branch)?;
     validate_remote(&remote)?;
-    let budget = CommitBudget::start();
-    let target = commit_target(workspace, &budget)?;
+    let unchanged = || {
+        if revert_in_progress(workspace) {
+            return Err(GitActionError::Conflict(
+                "a revert started while rein waited; finish or abort it, then pull again".into(),
+            ));
+        }
+        ensure_commit_target(workspace, &target, &budget, "pull")
+    };
     fetch_branches(workspace, &remote, &[&branch]).map_err(|error| {
         let error = rein_forge::redact(&redact_url_credentials(&error));
         let detail = tail(&error);
@@ -2925,14 +3018,24 @@ fn pull_blocking(workspace: &Path) -> Result<(), GitActionError> {
             GitActionError::Git(format!("git fetch failed: {detail}"))
         }
     })?;
-    let tracking = format!("refs/remotes/{remote}/{branch}");
+    // What is compared is what is merged, whatever moves the ref meanwhile.
+    let theirs = git_text(
+        workspace,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/remotes/{remote}/{branch}^{{commit}}"),
+        ],
+        STATUS_TIMEOUT,
+    )?;
+    let ours = target.head.as_deref().unwrap_or("HEAD");
     let counts = git_text(
         workspace,
         &[
             "rev-list",
             "--left-right",
             "--count",
-            &format!("HEAD...{tracking}"),
+            &format!("{ours}...{theirs}"),
         ],
         STATUS_TIMEOUT,
     )?;
@@ -2941,6 +3044,7 @@ fn pull_blocking(workspace: &Path) -> Result<(), GitActionError> {
             "git could not compare {branch} with {remote}/{branch}"
         ))
     })?;
+    unchanged()?;
     if behind == 0 {
         return Ok(());
     }
@@ -2963,18 +3067,11 @@ fn pull_blocking(workspace: &Path) -> Result<(), GitActionError> {
             // its owner can say that.
             "--no-overwrite-ignore",
             "--quiet",
-            &tracking,
+            &theirs,
         ],
         None,
         git::failed_on_lock,
-        || {
-            if commit_target(workspace, &budget)? != target {
-                return Err(GitActionError::Conflict(
-                    "another git process changed the branch while rein waited for it; check the workspace, then pull again".into(),
-                ));
-            }
-            Ok(())
-        },
+        unchanged,
         &budget,
     )
     .map(drop)
@@ -3795,6 +3892,9 @@ fn commit_input_blocking(
     let paths = paths
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
+    if let Some(paths) = &paths {
+        refuse_replaced_paths(workspace, paths, include_unstaged, INPUT_TIMEOUT)?;
+    }
     let mut args = vec!["--literal-pathspecs"];
     // A named path is committed with `--only`, which records its working-tree
     // content whether or not it was staged. Describe that, not just the index.

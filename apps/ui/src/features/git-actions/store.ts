@@ -234,6 +234,8 @@ export type CommitDraft = {
 
 const NO_DRAFT: CommitDraft = { message: "", includeUnstaged: null, excluded: [] };
 const drafts = new Map<string, CommitDraft>();
+/** The message being written for each thread, while nothing newer took its place. */
+const writing = new Map<string, symbol>();
 const draftListeners = new Set<() => void>();
 
 function subscribeDrafts(listener: () => void): () => void {
@@ -245,15 +247,35 @@ function draftsChanged(): void {
   for (const listener of draftListeners) listener();
 }
 
-/** Changes one thread's draft. */
+/** Changes one thread's draft. A new message is what counts, not one still being written. */
 export function editCommitDraft(threadId: string, patch: Partial<CommitDraft>): void {
+  if (patch.message !== undefined) writing.delete(threadId);
   drafts.set(threadId, { ...(drafts.get(threadId) ?? NO_DRAFT), ...patch });
   draftsChanged();
 }
 
 /** Forgets a thread's draft once a commit took it. */
 export function clearCommitDraft(threadId: string): void {
+  writing.delete(threadId);
   if (drafts.delete(threadId)) draftsChanged();
+}
+
+/**
+ * Starts writing a thread's message for the person. The answer can take a
+ * while and outlive the panel, so what it returns puts the message in the
+ * draft only while nobody typed, committed or asked for another one since.
+ */
+export function startCommitMessage(threadId: string): (message: string) => void {
+  const mine = Symbol(threadId);
+  writing.set(threadId, mine);
+  return (message) => {
+    if (writing.get(threadId) === mine) editCommitDraft(threadId, { message });
+  };
+}
+
+/** Calls off a message still being written: a commit took the draft as it is. */
+export function dropCommitMessage(threadId: string): void {
+  writing.delete(threadId);
 }
 
 /** One thread's draft, kept current. */

@@ -44,7 +44,9 @@ A worktree request fails with a clear message when:
   ignore a new checkout.
 
 The main checkout is only read: rein runs `git worktree add` against it and never
-changes its index or working tree.
+changes its index or working tree. Worktrees of one repository are registered one
+at a time, because git fails when it reads another one's half-written record; their
+checkouts run side by side, and other repositories never wait.
 
 A project can change two things about a new worktree: the branch it starts from and how
 submodules are checked out (`rein.json`'s `worktree` settings, or Settings → Projects), and it can
@@ -335,8 +337,10 @@ do not come back. A strip above the composer says the worktree is gone, and
 
 rein only takes what is free. Otherwise the turn fails and the strip says why:
 
-- **Something is at the path.** rein never writes to a path that exists, not
-  even to an empty folder.
+- **Something else is at the path.** rein never writes to a path that exists, not
+  even to an empty folder, and never starts an agent there. Only a worktree that git
+  has registered at that path for the thread's repository is the thread's, on
+  whatever branch it is.
 - **The branch is checked out elsewhere**, the main checkout included. It stays
   there; switch that checkout to another branch, then send again.
 - **The branch was deleted.** rein does not make it again by itself. When the

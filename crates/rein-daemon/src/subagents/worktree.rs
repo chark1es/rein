@@ -8,6 +8,7 @@
 //! before any of its turns completed removes the directory and the branch,
 //! because nobody asked for that work.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use rein_protocol::SubagentFileChange;
@@ -30,14 +31,8 @@ pub fn create(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
     // Bounded and run as its own process tree (ADR-125): a checkout that
     // never finishes (a hung filter, a stalled mount) fails the start
     // instead of holding it forever, and leaves no git behind.
-    let mut command = crate::worktrees::git::git_command();
-    command
-        .arg("-C")
-        .arg(repo)
-        .args(["worktree", "add", "-b", branch])
-        .arg(dest);
-    crate::worktrees::git::run_command(&mut command, CREATE_TIMEOUT)
-        .map(drop)
+    let args: [&OsStr; 3] = ["-b".as_ref(), branch.as_ref(), dest.as_os_str()];
+    crate::worktrees::git::add_worktree(repo, dest, args, CREATE_TIMEOUT)
         .map_err(|error| format!("git worktree add failed for {}: {error}", dest.display()))
 }
 
@@ -61,21 +56,13 @@ pub fn reattach(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
             dest.display()
         )
     })?;
-    let mut command = crate::worktrees::git::git_command();
-    command
-        .arg("-C")
-        .arg(repo)
-        .args(["worktree", "add"])
-        .arg(dest)
-        .arg(branch);
-    crate::worktrees::git::run_command(&mut command, CREATE_TIMEOUT)
-        .map(drop)
-        .map_err(|error| {
-            format!(
-                "could not check out the subagent's branch {branch} again at {}: {error}",
-                dest.display()
-            )
-        })
+    let args: [&OsStr; 2] = [dest.as_os_str(), branch.as_ref()];
+    crate::worktrees::git::add_worktree(repo, dest, args, CREATE_TIMEOUT).map_err(|error| {
+        format!(
+            "could not check out the subagent's branch {branch} again at {}: {error}",
+            dest.display()
+        )
+    })
 }
 
 /// How long `git worktree add` may take: it checks out every file, so it gets
@@ -198,6 +185,10 @@ pub struct Settled {
     pub changes: Vec<SubagentFileChange>,
     /// Why it was kept, when it was.
     pub kept: Option<String>,
+    /// What a kept checkout has checked out now (`branch x`, `detached HEAD`):
+    /// the child may have left the branch rein made for it. `None` when it
+    /// could not be read, or the folder is not known to be the child's.
+    pub on: Option<String>,
 }
 
 /// Settles the checkout of a child whose run ended.
@@ -237,9 +228,13 @@ pub fn settle(
             settled.changes = changes.unwrap_or_default();
         }
         // What is there could not be confirmed as the child's checkout, so
-        // its files were not read either: it stays as it is.
+        // its files were not read either: it stays as it is, and the parent
+        // hears that they may be there.
         Err(reason) if !discard && std::fs::symlink_metadata(dest).is_ok() => {
             tracing::warn!(worktree = %dest.display(), %reason, "left a subagent's folder in place");
+            settled.kept = Some(format!(
+                "it could not be confirmed as the subagent's checkout, so its files were not read ({reason})"
+            ));
             return settled;
         }
         // Nothing there, or nothing to keep: `remove` checks again and tidies
@@ -251,6 +246,13 @@ pub fn settle(
         && !discard
     {
         settled.kept = Some(reason);
+    }
+    if settled.kept.is_some() && verify(data_dir, repo, dest).is_ok() {
+        settled.on = match crate::worktrees::git::current_branch(dest, GIT_TIMEOUT) {
+            Ok(Some(branch)) => Some(format!("branch {branch}")),
+            Ok(None) => Some("detached HEAD".to_owned()),
+            Err(_) => None,
+        };
     }
     settled
 }
@@ -496,6 +498,10 @@ mod tests {
         }));
         assert!(verify(data.path(), repo.path(), &dest).is_err());
         assert!(remove(data.path(), repo.path(), &dest, "rein/sa-one", false).is_err());
+        let settled = settle(data.path(), repo.path(), &dest, "rein/sa-one", false, false);
+        let kept = settled.kept.expect("the parent is told");
+        assert!(kept.contains("could not be confirmed"), "{kept}");
+        assert_eq!(settled.on, None, "nothing is claimed about a stranger's");
         assert!(
             dest.join("keep.txt").exists(),
             "a stranger's folder is kept"
@@ -522,13 +528,19 @@ mod tests {
     fn a_child_that_switched_branch_keeps_its_checkout() {
         let repo = repo_with_a_commit();
         let data = tempfile::tempdir().expect("data");
-        for (id, branch, switch) in [
+        for (id, branch, switch, on) in [
             (
                 ONE,
                 "rein/sa-one",
                 &["checkout", "-q", "-b", "feature/x"][..],
+                "branch feature/x",
             ),
-            (TWO, "rein/sa-two", &["checkout", "-q", "--detach"][..]),
+            (
+                TWO,
+                "rein/sa-two",
+                &["checkout", "-q", "--detach"][..],
+                "detached HEAD",
+            ),
         ] {
             let dest = worktree_path(data.path(), id).expect("path");
             create(repo.path(), &dest, branch).expect("create");
@@ -542,6 +554,9 @@ mod tests {
                     .any(|change| change.path == "new.txt"),
                 "{switch:?}"
             );
+            let settled = settle(data.path(), repo.path(), &dest, branch, false, false);
+            assert!(settled.kept.is_some(), "{switch:?}");
+            assert_eq!(settled.on.as_deref(), Some(on));
             remove(data.path(), repo.path(), &dest, branch, true).expect("removed");
             assert!(!dest.exists(), "{switch:?}");
         }

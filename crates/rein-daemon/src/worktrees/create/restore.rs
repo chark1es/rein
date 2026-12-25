@@ -64,9 +64,10 @@ impl Target {
         })
     }
 
-    /// Whether there is no folder at the path to work in.
+    /// Whether the thread's checkout is not at its path. Another folder there,
+    /// an empty one or another repository's, is not it; another branch is.
     pub(crate) fn is_missing(&self) -> bool {
-        !self.path.is_dir()
+        !git::is_checkout_of(&self.path, &self.common_dir)
     }
 }
 
@@ -206,6 +207,13 @@ impl Folders {
         };
         folder.lock_owned().await
     }
+
+    /// Whether somebody is checking `path` out again right now.
+    fn held(&self, path: &Path) -> bool {
+        lock(&self.0)
+            .get(path)
+            .is_some_and(|folder| folder.try_lock().is_err())
+    }
 }
 
 impl WorktreeCreator {
@@ -214,18 +222,25 @@ impl WorktreeCreator {
         drop(self.restoring.hold(path).await);
     }
 
-    /// How `target` can come back; `None` while its folder exists.
+    /// How `target` can come back; `None` while its checkout is there.
     pub(crate) async fn missing(&self, target: Target) -> Option<MissingWorktree> {
-        if !target.is_missing() {
+        let path = target.path.clone();
+        let data_dir = self.data_dir.clone();
+        let missing = tokio::task::spawn_blocking(move || {
+            target
+                .is_missing()
+                .then(|| plan(&target, &data_dir).describe(&target))
+        })
+        .await
+        .ok()??;
+        // A restore under way has made the folder but not yet registered it.
+        if path.exists() && self.restoring.held(&path) {
             return None;
         }
-        let data_dir = self.data_dir.clone();
-        tokio::task::spawn_blocking(move || plan(&target, &data_dir).describe(&target))
-            .await
-            .ok()
+        Some(missing)
     }
 
-    /// Checks `target` out again; `Ok(None)` when its folder is there.
+    /// Checks `target` out again; `Ok(None)` when its checkout is there.
     ///
     /// With `commit`, a branch that was deleted is made again at it, if that
     /// is still the commit [`Self::missing`] offers.
@@ -323,7 +338,12 @@ fn read(target: &Target, data_dir: &Path, plan: &mut Plan) -> Result<WorktreeRes
     let common = &target.common_dir;
     match path.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(_) => return Err(format!("something else is at {} now", path.display())),
+        Ok(_) => {
+            return Err(format!(
+                "something else is at {} now, not this thread's checkout",
+                path.display()
+            ));
+        }
         Err(error) => return Err(format!("could not look at {}: {error}", path.display())),
     }
     // Clearing leaves the folder that held the checkout. Without it, a drive

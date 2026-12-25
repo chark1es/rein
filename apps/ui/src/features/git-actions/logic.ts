@@ -569,6 +569,12 @@ export type CommitSelection = {
    * each one whole.
    */
   whole: string[];
+  /**
+   * A new file at the path of a chosen staged rename or deletion. Git takes a
+   * chosen path as it is on disk, so the commit would record this file, which
+   * was not chosen; nothing is described or committed until the choice changes.
+   */
+  replaced: string | null;
 };
 
 /**
@@ -583,7 +589,7 @@ export function commitSelection(
   const { staged, unstaged, untracked, staged_renames: renames } = status;
   const selectable =
     renames !== undefined && !staged.truncated && !unstaged.truncated && !untracked.truncated;
-  const all = { selectable, paths: null, none: false, whole: [] };
+  const all = { selectable, paths: null, none: false, whole: [], replaced: null };
   if (!selectable) return all;
   const offered = new Set([
     ...staged.paths,
@@ -593,16 +599,26 @@ export function commitSelection(
   const chosen = [...offered].filter((path) => !out.has(path));
   if (chosen.length === offered.size) return all;
   const chosenSet = new Set(chosen);
+  const renamedFrom = renames
+    .filter((rename) => chosenSet.has(rename.to))
+    .map((rename) => rename.from);
+  // A deletion that is on offer without unstaged changes is only the deletion;
+  // with them, the one row stands for the new file too.
+  const gone = [
+    ...renamedFrom,
+    ...(includeUnstaged ? [] : staged.paths.filter((path) => chosenSet.has(path))),
+  ];
   return {
     selectable,
-    paths: [
-      ...chosen,
-      ...renames.filter((rename) => chosenSet.has(rename.to)).map((rename) => rename.from),
-    ],
+    paths: [...chosen, ...renamedFrom],
     none: chosen.length === 0,
     whole: includeUnstaged
       ? []
       : unstaged.paths.filter((path) => staged.paths.includes(path) && chosenSet.has(path)),
+    replaced:
+      untracked.paths.find((path) =>
+        gone.some((old) => path === old || path.startsWith(`${old}/`)),
+      ) ?? null,
   };
 }
 
