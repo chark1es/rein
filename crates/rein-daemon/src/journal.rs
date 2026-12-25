@@ -150,12 +150,12 @@ pub struct ThreadCheckout {
 }
 
 impl ThreadCheckout {
-    /// This checkout with whose code it is taken from `known`, which git
-    /// cannot tell.
+    /// This checkout with whose code it is taken from `known`. Without that,
+    /// only a mark of git's can tell that it is a stranger's.
     #[must_use]
     pub fn of_same_code(self, known: Option<&Self>) -> Self {
         Self {
-            foreign: known.and_then(|known| known.foreign),
+            foreign: known.and_then(|known| known.foreign).or(self.foreign),
             ..self
         }
     }

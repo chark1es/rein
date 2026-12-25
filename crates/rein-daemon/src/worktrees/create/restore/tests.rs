@@ -51,7 +51,7 @@ impl Fixture {
         std::fs::write(created.path.join("work.txt"), "work\n").expect("work");
         run(&created.path, &["add", "."]);
         run(&created.path, &["commit", "-q", "-m", "work"]);
-        let checkout = checked_out(&created.path).expect("a linked worktree");
+        let (checkout, _) = checked_out(&created.path).expect("a linked worktree");
         let commit = checkout.head.clone().expect("head");
         Self {
             target: Target {
@@ -289,7 +289,7 @@ fn a_commit_git_cannot_read_is_no_new_record() {
     assert_eq!(failed, None);
 
     run(path, &["checkout", "-q", "--orphan", "fresh"]);
-    let unborn = checked_out(path).expect("git answers");
+    let (unborn, _) = checked_out(path).expect("git answers");
     assert_eq!(unborn.branch.as_deref(), Some("fresh"));
     assert_eq!(unborn.head, None);
 }
@@ -434,15 +434,15 @@ impl Fixture {
     }
 
     fn finish(&self) -> Result<(), RestoreError> {
+        self.finish_with(rein_protocol::WorktreeSubmodules::Recursive)
+    }
+
+    fn finish_with(&self, mode: rein_protocol::WorktreeSubmodules) -> Result<(), RestoreError> {
         let target = Target {
             restoring: self.target.owner.clone(),
             ..self.target.clone()
         };
-        finish_blocking(
-            &target,
-            |_| rein_protocol::WorktreeSubmodules::Recursive,
-            &crate::process_tree::Cancel::new(),
-        )
+        finish_blocking(&target, |_| mode, &crate::process_tree::Cancel::new())
     }
 }
 
@@ -530,4 +530,117 @@ fn only_submodules_never_checked_out_are_finished() {
         assert_eq!(edited, "mine\n", "{left}");
         assert_eq!(read(&made, &["rev-parse", "HEAD"]), head, "{left}");
     }
+}
+
+/// A ref that only the worktree has goes with git's record of it, so a message
+/// sent after the folder was deleted by hand does not take it along.
+#[test]
+fn a_registration_with_a_ref_of_its_own_is_left_alone() {
+    let fixture = Fixture::new();
+    let path = &fixture.target.path;
+    run(path, &["checkout", "-q", "--detach"]);
+    run(path, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+    let commit = read(path, &["rev-parse", "HEAD"]);
+    run(path, &["update-ref", "refs/worktree/keep", "HEAD"]);
+    run(path, &["checkout", "-q", "feat/x"]);
+    let admin = fixture.admin();
+    std::fs::remove_dir_all(path).expect("deleted by hand");
+
+    let reason = fixture.blocked();
+    assert!(reason.contains("refs/worktree/keep"), "{reason}");
+    fixture.restore(None).expect_err("it is kept");
+    let git_dir = format!("--git-dir={}", admin.display());
+    let kept = [git_dir.as_str(), "rev-parse", "refs/worktree/keep"];
+    assert_eq!(read(fixture.repo.path(), &kept), commit);
+
+    run(fixture.repo.path(), &[kept[0], "update-ref", "-d", kept[2]]);
+    fixture.restore(None).expect("nothing is left in it").keep();
+    fixture.assert_back();
+}
+
+/// Git writes the link and the repository of a submodule when its clone begins.
+/// Killed there, every later git takes it for cloned and fails. The next message
+/// clones it again.
+#[test]
+fn a_submodule_killed_during_its_clone_is_cloned_again() {
+    let library = Fixture::new();
+    for folder_gone in [false, true] {
+        let fixture = Fixture::new();
+        fixture.add_submodules(library.repo.path(), &["vendor/lib"]);
+        let path = &fixture.target.path;
+        let inside = path.join("vendor/lib");
+        let repository = fixture.admin().join("modules/vendor/lib");
+        // As git 2.56 leaves it, killed while it fetches.
+        std::fs::remove_dir_all(&repository).expect("remove");
+        let half = tempfile::tempdir().expect("half");
+        run(half.path(), &["init", "-q", "--bare", "."]);
+        std::fs::rename(half.path(), &repository).expect("half cloned");
+        std::fs::write(repository.join("HEAD"), "ref: refs/heads/.invalid\n").expect("HEAD");
+        std::fs::remove_file(inside.join("a.txt")).expect("no files yet");
+        if folder_gone {
+            std::fs::remove_dir_all(&inside).expect("remove");
+        }
+        fixture
+            .finish()
+            .unwrap_or_else(|error| panic!("folder gone {folder_gone}: {error:?}"));
+        assert!(inside.join("a.txt").is_file(), "folder gone {folder_gone}");
+        assert_eq!(read(&inside, &["status", "--porcelain"]), "");
+    }
+}
+
+/// With only the repository's own submodules to check out, the ones inside them
+/// are none of the restore's.
+#[test]
+fn a_restore_touches_nothing_in_the_submodules_it_does_not_make() {
+    let inner = Fixture::new();
+    let library = Fixture::new();
+    library.add_submodules(inner.repo.path(), &["inner"]);
+    let library_repo = library.target.path.clone();
+    let fixture = Fixture::new();
+    fixture.add_submodules(&library_repo, &["made", "unmade"]);
+    let path = &fixture.target.path;
+    let allow = "protocol.file.allow=always";
+    let update = ["-c", allow, "submodule", "--quiet", "update", "--init"];
+    run(&path.join("made"), &update);
+    let modules = fixture.admin().join("modules");
+    let nested = modules.join("made/modules/inner");
+    std::fs::rename(nested.join("index"), nested.join("index.lock")).expect("a candidate index");
+    let before = std::fs::read(nested.join("index.lock")).expect("lock");
+    std::fs::remove_dir_all(modules.join("unmade")).expect("never cloned");
+    std::fs::remove_dir_all(path.join("unmade")).expect("remove");
+
+    fixture
+        .finish_with(rein_protocol::WorktreeSubmodules::TopLevel)
+        .expect("finish");
+    assert!(path.join("unmade/a.txt").is_file());
+    let after = std::fs::read(nested.join("index.lock")).expect("still there");
+    assert_eq!(after, before);
+}
+
+/// Whose a new worktree is does not depend on git's answer in time, only on what
+/// rein wrote into it: the thread gets its record without the commit.
+#[cfg(unix)]
+#[test]
+fn a_new_worktree_is_the_threads_when_git_does_not_answer() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    fixture.clear();
+    let created = fixture.restore(None).expect("restore");
+    let (whole, identity) = created.accept().expect("its own");
+    assert_eq!(whole.head.as_ref(), Some(&fixture.commit));
+    let dir = tempfile::tempdir().expect("script");
+    let failing = dir.path().join("git");
+    std::fs::write(&failing, "#!/bin/sh\nexit 128\n").expect("script");
+    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let unread = git::network_unix_tests::with_git(failing, || created.accept());
+    let (checkout, same) = unread.expect("its own");
+    assert_eq!(same, identity);
+    assert_eq!(checkout.owner, created.owner());
+    assert_eq!(
+        checkout,
+        ThreadCheckout {
+            head: None,
+            ..whole
+        }
+    );
 }

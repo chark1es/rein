@@ -76,7 +76,7 @@ branch instead of racing for its remote-tracking ref. If another create holds
 `.git/config.lock` during submodule registration, rein tries again shortly.
 If a submodule checkout fails, the thread doesn't start, so the agent never
 finds an empty submodule. rein removes the new worktree, unless a submodule was
-cloned already: then it stays, and the error has the command that removes it.
+cloned already: then it stays, and you can remove it in **Settings → Worktrees**.
 
 ### Slow checkouts
 
@@ -270,12 +270,19 @@ looks the same. So recovery uses it only for a checkout without a single file, o
 when the destination is gone or empty; a branch is deleted only when it is
 unregistered, not checked out, and still at the commit the create started from.
 
-Recovery deletes only what rein's create wrote. A checkout goes when every file in it
-is as git checked it out, no other repository or cloned submodule is in it, nothing
-works in it and git holds no lock on it.
-Otherwise it stays, with its branch and its record: move your files out, and the
-next start finishes. The same goes for a create that fails, for example in your
-checkout hook; its error says where the folder is and what is in it.
+Recovery deletes only what rein's create wrote. A checkout goes when every file git
+knows of is as git checked it out, no other repository or cloned submodule is in it,
+nothing works in it and git holds no lock on it. A file git ignores, such as one your
+checkout hook wrote, does not keep a new worktree, which nobody was told of yet. It does
+keep one that rein was checking out again for a thread.
+Otherwise the checkout stays, with its branch and its record, and is listed in
+**Settings → Worktrees**, where you can remove it. Or move your files out, and the next
+start finishes; a submodule that was cloned keeps it until you remove it. The same goes
+for a create that fails, for example in your checkout hook; its error says where the
+folder is and what is in it.
+
+If something else is put in the new worktree's place while the hook or a submodule's
+clone runs, the thread doesn't start, and rein leaves what is there alone.
 
 ## Code from a fork
 
@@ -354,10 +361,15 @@ dropped, so nothing else can drop it meanwhile. A checkout a program is still
 working in (a terminal, an agent, a dev server) is reported as in use and
 nothing is touched. Without **Remove anyway**, git's own checks (uncommitted or
 untracked files) run again on the moved folder, with a look for what git does not
-mention: a submodule's repository, a clone in an ignored folder, files git was
-told to skip. A refusal puts it back.
+mention: a submodule's repository, a clone in an ignored folder, a ref only this
+worktree has (`refs/worktree/…`), files git was told to skip. A refusal puts it back
+and says what it found.
 
-**Remove anyway** removes the worktree you were shown. If another one is at that
+**Remove anyway** removes the worktree you were shown with everything in it, also a clone
+your build tool made or another worktree inside. Only three things still stop it: a
+program that works there, a lock (on it or on a worktree inside), and the repository
+itself inside it. The branch a subagent worked on goes only while it is at the commit
+you were shown. If another one is at that
 path by the time you confirm, it stays, and rein asks you to look again. An app
 from before this version can't say which one it showed, so its **Remove anyway**
 is refused until you reload it.

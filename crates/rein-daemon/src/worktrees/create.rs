@@ -496,6 +496,8 @@ pub struct CreatedWorktree {
     /// The files a move from another computer writes into it (ADR-176), which
     /// may go with it.
     written: Option<crate::thread_move_git::Snapshot>,
+    /// The code there is a stranger's, and held (ADR-266).
+    foreign: bool,
 }
 
 /// One create that has not been adopted by a thread yet.
@@ -534,6 +536,13 @@ struct PendingRecord {
     /// checkout being whole.
     #[serde(default)]
     restoring: bool,
+    /// Whether the cleanup left the checkout where it is, for Settings to list:
+    /// nothing else knows of it ([`left_behind`]).
+    #[serde(default)]
+    left: bool,
+    /// Whether it is a subagent's that never started (ADR-250), not a thread's.
+    #[serde(default)]
+    child: bool,
 }
 
 impl PendingRecord {
@@ -557,6 +566,19 @@ impl PendingRecord {
 struct PendingRecordFile {
     path: PathBuf,
     data: PendingRecord,
+}
+
+impl PendingRecordFile {
+    /// See [`PendingRecord::left`].
+    fn save_left(&self) {
+        let data = PendingRecord {
+            left: true,
+            ..self.data.clone()
+        };
+        if let Err(error) = write_pending_record(&self.path, &data) {
+            tracing::warn!(%error, path = %self.data.path.display(), "could not note a worktree that was left");
+        }
+    }
 }
 
 /// Creates whose thread does not exist yet, shared with the creator so a
@@ -747,6 +769,29 @@ impl CreatedWorktree {
         self.retire();
     }
 
+    /// What the thread this was made for records of it: whose it is does not
+    /// depend on whether git answers in time. An error says that something else
+    /// is at the path by now. Blocking.
+    pub(crate) fn accept(
+        &self,
+    ) -> Result<
+        (
+            crate::journal::ThreadCheckout,
+            crate::journal::WorktreeIdentity,
+        ),
+        String,
+    > {
+        restore::accepted(
+            &self.path,
+            self.owner.as_deref().unwrap_or_default(),
+            crate::journal::ThreadCheckout {
+                branch: Some(self.branch.clone()),
+                foreign: Some(self.foreign),
+                ..Default::default()
+            },
+        )
+    }
+
     /// Notes the files a move is about to write into the checkout.
     pub(crate) fn writes(&mut self, snapshot: crate::thread_move_git::Snapshot) {
         self.written = Some(snapshot);
@@ -801,7 +846,7 @@ impl CreatedWorktree {
     fn rollback_and_say(&self) -> String {
         match self.rollback_with(true).left {
             Some(why) => format!(
-                ". What is at {at} was left there: {why}. To give it up, run `git worktree remove --force {at}` in the repository",
+                ". What is at {at} was left there: {why}. To give it up, remove it in Settings → Worktrees, or run `git worktree remove --force {at}` in the repository",
                 at = self.path.display()
             ),
             None => String::new(),
@@ -833,6 +878,7 @@ impl CreatedWorktree {
                     path = %self.path.display(),
                     "could not claim the worktree folder; leaving it in place"
                 );
+                self.save_left();
                 return Cleanup::NONE;
             }
         };
@@ -898,6 +944,9 @@ impl CreatedWorktree {
                 path = %self.path.display(),
                 "left an unfinished worktree in place: {refusal}"
             );
+            if !matches!(refusal, Refusal::NotTheirs(_)) {
+                self.save_left();
+            }
             return Cleanup {
                 left: Some(refusal.to_string()),
                 ..Cleanup::NONE
@@ -1038,6 +1087,13 @@ impl CreatedWorktree {
         }
     }
 
+    /// Notes that the checkout stays, for Settings to list.
+    fn save_left(&self) {
+        if let Some(record) = &self.record {
+            record.save_left();
+        }
+    }
+
     /// Marks the checkout's removal before `git worktree remove` runs, and
     /// records the admin dir it is about to remove.
     ///
@@ -1172,6 +1228,8 @@ fn new_pending_record(
         checkout_removed: false,
         branch_removed: !created_branch,
         restoring,
+        left: false,
+        child: false,
     };
     let record = PendingRecordFile {
         path: dir.join(format!("{}.json", uuid::Uuid::now_v7().simple())),
@@ -1180,6 +1238,73 @@ fn new_pending_record(
     write_pending_record(&record.path, &record.data)
         .map_err(|error| format!("could not record the worktree creation intent: {error}"))?;
     Ok(record)
+}
+
+/// Notes the checkout of a subagent that never started and could not be cleaned
+/// up. No record of the subagent is left to list it by.
+pub(crate) fn note_left_child(
+    data_dir: &Path,
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    owner: &str,
+) {
+    match new_pending_record(data_dir, repo, path, branch, false, None, owner, false) {
+        Ok(mut record) => {
+            record.data.child = true;
+            record.save_left();
+        }
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "could not note a worktree that was left");
+        }
+    }
+}
+
+/// The worktrees whose cleanup left them where they are and that no thread or
+/// subagent has, for Settings to list with a way to remove them. The start that
+/// finds nothing in them any more finishes the cleanup itself ([`sweep_pending`]).
+/// Blocking.
+pub(crate) fn left_behind(data_dir: &Path) -> Vec<super::store::StoredWorktree> {
+    let mut left = Vec::new();
+    for entry in std::fs::read_dir(pending_dir(data_dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let file = entry.path();
+        if file.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Some(record) = std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PendingRecord>(&bytes).ok())
+            // A restored one is its thread's.
+            .filter(|record| record.left && !record.restoring)
+        else {
+            continue;
+        };
+        let since = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map_or_else(|_| chrono::Utc::now(), chrono::DateTime::from);
+        let repo = git::repo_of(&record.repo).unwrap_or(record.repo);
+        left.push(super::store::StoredWorktree {
+            path: git::norm_listed(&record.path)
+                .to_string_lossy()
+                .into_owned(),
+            repo: repo.to_string_lossy().into_owned(),
+            branch: Some(record.branch),
+            origin: if record.child {
+                rein_protocol::WorktreeOrigin::Subagent
+            } else {
+                rein_protocol::WorktreeOrigin::Thread
+            },
+            first_seen: since,
+            last_seen: since,
+            accesses: Vec::new(),
+        });
+    }
+    left
 }
 
 /// Writes one recovery record atomically: a synced temporary file in the same
@@ -1256,6 +1381,23 @@ pub fn sweep_pending(data_dir: &Path, in_use: &[String]) -> Vec<PathBuf> {
             continue;
         };
         let path = git::norm(&record.path);
+        if record.child {
+            let gone = crate::subagents::worktree::remove(
+                data_dir,
+                &record.repo,
+                &record.path,
+                &record.branch,
+                false,
+                &|| ownership::in_use(&record.path),
+            );
+            if matches!(gone, Ok(()) | Err(Refusal::NotTheirs(_))) {
+                let _ = std::fs::remove_file(&record_file);
+            }
+            if gone.is_ok() {
+                swept.push(record.path);
+            }
+            continue;
+        }
         // A thread may have been created just before the crash; it owns the
         // checkout now, so the record is finished, not swept. A half-written
         // restore is swept: the thread's next message starts it over, and an
@@ -1292,6 +1434,7 @@ pub fn sweep_pending(data_dir: &Path, in_use: &[String]) -> Vec<PathBuf> {
             }),
             pending: None,
             written: None,
+            foreign: git::is_held(&record.path),
         };
         if created.rollback_with(false).did_work {
             swept.push(record.path);
@@ -1482,10 +1625,10 @@ impl WorktreeCreator {
             // Cancelled after the last long step: nobody will adopt this
             // checkout, so it is rolled back now rather than at the next start.
             if cancel.is_cancelled() {
-                created.rollback();
-                return Err(CreateError::Failed(
-                    "the worktree setup was cancelled; nothing was kept".to_owned(),
-                ));
+                let left = created.rollback_and_say();
+                return Err(CreateError::Failed(format!(
+                    "the worktree setup was cancelled{left}"
+                )));
             }
             Ok(created)
         })
@@ -2049,20 +2192,24 @@ fn add_claimed(
         );
         if cleaned {
             let _ = std::fs::remove_file(&record.path);
+        } else {
+            record.save_left();
         }
         drop(claim);
         return Err(format!(
-            "could not create the worktree at {}: {error}",
-            dest.display()
+            "could not create the worktree at {}: {error}{}",
+            dest.display(),
+            still_listed(&dest)
         ));
     }
 
     #[cfg(test)]
     test_hooks::killed(&dest, "registered")?;
     let registration = worktree_gitdir(&dest);
+    // Git wrote no index yet, so one that has it is somebody's.
     let marked = registration
         .as_deref()
-        .is_some_and(|admin| ownership::mark(admin, &owner));
+        .is_some_and(|admin| !ownership::has_index(admin) && ownership::mark(admin, &owner));
     if !marked {
         let cleaned = clean_failed_add(
             &repo,
@@ -2074,11 +2221,14 @@ fn add_claimed(
         );
         if cleaned {
             let _ = std::fs::remove_file(&record.path);
+        } else {
+            record.save_left();
         }
         drop(claim);
         return Err(format!(
-            "could not prove ownership of the worktree at {}; nothing was kept",
-            dest.display()
+            "could not prove ownership of the worktree at {}{}",
+            dest.display(),
+            still_listed(&dest)
         ));
     }
     let mut record = record;
@@ -2092,6 +2242,23 @@ fn add_claimed(
     }
     #[cfg(test)]
     test_hooks::killed(&dest, "marked")?;
+    let created = CreatedWorktree {
+        registration,
+        owner: Some(owner.clone()),
+        head,
+        record: Some(record),
+        pending: None,
+        written: None,
+        path: dest.clone(),
+        repo,
+        branch: branch.clone(),
+        created_branch,
+        foreign,
+    };
+    // Each step below runs the project's code or a clone, for as long as that
+    // takes. What is at the path afterwards may be somebody's: no further step is
+    // done in that, and it is left as it is.
+    let still_there = || ownership::made_at(&dest, &owner, foreign).map(drop);
     // Populate the working tree now that ownership is durable. A failing
     // checkout is rolled back through the same verified registration.
     // A move populates this private checkout from the working snapshot
@@ -2103,7 +2270,7 @@ fn add_claimed(
     //
     // A stranger's code is held from before its first file is there, so git
     // runs nothing of it then or later (ADR-266).
-    let held = match &registration {
+    let held = match &created.registration {
         Some(admin) if foreign => git::hold(admin),
         _ => Ok(()),
     };
@@ -2118,29 +2285,22 @@ fn add_claimed(
         checkout(&dest, &branch, cancel)
     });
     if let Err(error) = populated {
-        let created = CreatedWorktree {
-            registration,
-            owner: Some(owner),
-            head: head.clone(),
-            record: Some(record),
-            pending: None,
-            written: None,
-            path: dest,
-            repo,
-            branch,
-            created_branch,
-        };
         // The claim cannot be held while `rollback` takes it again.
         drop(claim);
         let left = created.rollback_and_say();
         return Err(format!(
             "could not create the worktree at {}: its checkout failed: {error}{left}",
-            created.path.display()
+            dest.display()
         ));
     }
 
     #[cfg(test)]
     test_hooks::killed(&dest, "checked out")?;
+    if let Err(error) = still_there() {
+        drop(claim);
+        created.rollback();
+        return Err(error);
+    }
     // New worktrees start without submodule contents. A repository that
     // declares them gets a full recursive checkout, so the agent does not run
     // against empty folders that look like real ones.
@@ -2152,24 +2312,17 @@ fn add_claimed(
             init_submodules(&dest, submodules, &[], false, cancel)
         }
     {
-        let created = CreatedWorktree {
-            registration,
-            owner: Some(owner),
-            head: head.clone(),
-            record: Some(record),
-            pending: None,
-            written: None,
-            path: dest,
-            repo,
-            branch,
-            created_branch,
-        };
         // The claim cannot be held while `rollback` takes it again.
         drop(claim);
         let left = created.rollback_and_say();
         return Err(format!(
             "the worktree was created but its submodules could not be initialised: {error}{left}"
         ));
+    }
+    if let Err(error) = still_there() {
+        drop(claim);
+        created.rollback();
+        return Err(error);
     }
 
     // The checkout wrote the index in the same second as most files, so git
@@ -2183,18 +2336,16 @@ fn add_claimed(
     #[cfg(test)]
     test_hooks::killed(&dest, "whole")?;
     drop(claim);
-    Ok(CreatedWorktree {
-        registration,
-        owner: Some(owner),
-        head,
-        record: Some(record),
-        pending: None,
-        written: None,
-        path: dest,
-        repo,
-        branch,
-        created_branch,
-    })
+    Ok(created)
+}
+
+/// What to add to an error when the cleanup after it left the checkout at `dest`.
+pub(crate) fn still_listed(dest: &Path) -> &'static str {
+    if git::checkout_at(dest).is_some() {
+        ". It was left there: remove it in Settings → Worktrees"
+    } else {
+        ""
+    }
 }
 
 /// Best-effort cleanup after `git worktree add` failed.
@@ -3061,8 +3212,27 @@ pub(crate) mod test_hooks {
         super::lock(&KILLED).push((dest, step));
     }
 
+    type Meanwhile = Box<dyn FnOnce() + Send>;
+    static MEANWHILE: Mutex<Vec<(PathBuf, &'static str, Meanwhile)>> = Mutex::new(Vec::new());
+
+    /// Has somebody do `what` when the next create or restore in `dest` comes to
+    /// `step`, which then goes on.
+    pub(crate) fn meanwhile(dest: PathBuf, step: &'static str, what: Meanwhile) {
+        super::lock(&MEANWHILE).push((dest, step, what));
+    }
+
     /// Whether [`kill_at`] stops `dest` here.
     pub(super) fn killed(dest: &std::path::Path, step: &str) -> Result<(), String> {
+        let what = {
+            let mut waiting = super::lock(&MEANWHILE);
+            let index = waiting
+                .iter()
+                .position(|(path, at, _)| path == dest && *at == step);
+            index.map(|index| waiting.remove(index).2)
+        };
+        if let Some(what) = what {
+            what();
+        }
         let mut killed = super::lock(&KILLED);
         let Some(index) = killed
             .iter()
@@ -3744,6 +3914,140 @@ exec git "$@"
             !branch_exists(repo.path(), branch),
             "the rest goes at a start"
         );
+    }
+
+    /// A submodule below a folder whose clone fails leaves nothing but folders, so
+    /// the create leaves nothing either.
+    #[test]
+    fn a_submodule_that_was_never_cloned_leaves_no_checkout() {
+        let (repo, sub) = repo_with_submodule();
+        let url = sub.path().to_str().expect("path").to_owned();
+        let add = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+        ];
+        run(repo.path(), &[&add[..], &[&url, "vendor/lib"]].concat());
+        run(repo.path(), &["commit", "-q", "-m", "below a folder"]);
+        sub.close().expect("cannot be reached");
+        let data = tempfile::tempdir().expect("data");
+        let error = create_blocking(
+            repo.path(),
+            &WorktreeRequest::Named("no-clone".into()),
+            "",
+            &settings(None),
+            data.path(),
+            None,
+        )
+        .expect_err("the clone fails");
+        assert!(error.contains("submodules could not be"), "{error}");
+        assert!(!error.contains("was left there"), "{error}");
+        assert!(!branch_exists(repo.path(), "no-clone"));
+        let dest = checkout_path(
+            &data.path().join("worktrees"),
+            &project_name(repo.path()),
+            "no-clone",
+        );
+        assert!(!dest.exists());
+        assert!(left_behind(data.path()).is_empty());
+    }
+
+    /// Somebody else's checkout, or a folder, that takes the place of a new
+    /// worktree while its hook runs is not taken for it: the create fails, and
+    /// both are left as they are.
+    #[test]
+    fn what_takes_a_new_worktrees_place_is_not_taken_for_it() {
+        for plain in [false, true] {
+            let repo = repo();
+            let data = tempfile::tempdir().expect("data");
+            let dest = checkout_path(
+                &data.path().join("worktrees"),
+                &project_name(repo.path()),
+                "swapped",
+            );
+            let away = git::norm(data.path()).join("away");
+            let swap = {
+                let (repo, dest, away) = (repo.path().to_owned(), dest.clone(), away.clone());
+                move || {
+                    let [at, to] = [&dest, &away].map(|path| path.to_str().expect("path"));
+                    run(&repo, &["worktree", "move", at, to]);
+                    if plain {
+                        std::fs::create_dir(&dest).expect("folder");
+                    } else {
+                        run(&repo, &["worktree", "add", "-q", "-b", "theirs", at]);
+                    }
+                    std::fs::write(dest.join("mine.txt"), "mine").expect("file");
+                }
+            };
+            test_hooks::meanwhile(dest.clone(), "checked out", Box::new(swap));
+            let error = create_blocking(
+                repo.path(),
+                &WorktreeRequest::Named("swapped".into()),
+                "",
+                &settings(None),
+                data.path(),
+                None,
+            )
+            .expect_err("not its own");
+            assert!(error.contains("took the place"), "plain {plain}: {error}");
+            assert!(dest.join("mine.txt").is_file(), "plain {plain}");
+            assert!(away.join(".git").is_file(), "plain {plain}");
+            assert!(branch_exists(repo.path(), "swapped"), "plain {plain}");
+            assert!(left_behind(data.path()).is_empty(), "plain {plain}");
+        }
+    }
+
+    /// A new checkout of a stranger's code is only taken for that while the mark
+    /// that holds it is there, and says so in what the thread records (ADR-266).
+    #[test]
+    fn a_strangers_checkout_is_accepted_with_its_mark_alone() {
+        for lost in [false, true] {
+            let repo = repo();
+            let data = tempfile::tempdir().expect("data");
+            let dest = checkout_path(
+                &data.path().join("worktrees"),
+                &project_name(repo.path()),
+                "theirs",
+            );
+            let options = ProjectWorktreeOptions {
+                foreign: true,
+                ..Default::default()
+            };
+            if lost {
+                let (at, dest) = (dest.clone(), dest.clone());
+                let release = move || {
+                    let admin = git::registration_of(&dest).expect("registration");
+                    git::release(&admin).expect("release");
+                };
+                test_hooks::meanwhile(at, "checked out", Box::new(release));
+            }
+            let created = create_blocking_with(
+                repo.path(),
+                &WorktreeRequest::Named("theirs".into()),
+                "",
+                &settings(None),
+                data.path(),
+                None,
+                WorktreeBase::Head,
+                &options,
+            );
+            if lost {
+                let error = String::from(created.expect_err("no mark"));
+                assert!(error.contains("lost the mark"), "{error}");
+                assert!(!dest.exists(), "nothing is in it, so it is cleaned up");
+                continue;
+            }
+            let created = created.expect("create");
+            let (checkout, _) = created.accept().expect("its own");
+            assert_eq!(checkout.foreign, Some(true));
+            assert_eq!(checkout.owner, created.owner());
+            let admin = git::registration_of(&dest).expect("registration");
+            git::release(&admin).expect("release");
+            let error = created.accept().expect_err("no mark");
+            assert!(error.contains("lost the mark"), "{error}");
+        }
     }
 
     #[test]
@@ -6199,6 +6503,8 @@ exec git "$@"
             checkout_removed: false,
             branch_removed: false,
             restoring: false,
+            left: false,
+            child: false,
         };
         let pending = data.path().join("worktrees-pending");
         std::fs::create_dir_all(&pending).expect("pending dir");
@@ -6551,6 +6857,8 @@ exec git "$@"
             checkout_removed: true,
             branch_removed: true,
             restoring: false,
+            left: false,
+            child: false,
         };
         std::fs::create_dir_all(data.path().join("worktrees-pending")).expect("pending dir");
         write_pending_record(
@@ -6605,6 +6913,8 @@ exec git "$@"
             checkout_removed: false,
             branch_removed: true,
             restoring: false,
+            left: false,
+            child: false,
         };
         std::fs::create_dir_all(data.path().join("worktrees-pending")).expect("pending dir");
         write_pending_record(

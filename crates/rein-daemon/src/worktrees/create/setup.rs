@@ -54,8 +54,22 @@ impl WorktreeCreator {
             }
             let path = target.path;
             // Nothing to release would leave it held with no way out of it.
-            let admin = git::registration_of(&path)
+            let begun = git::checkout_at(&path)
                 .ok_or("could not read which repository the checkout belongs to")?;
+            let identity = ownership::identity(&begun.admin);
+            let still_there = || {
+                let now = git::checkout_at(&path);
+                if identity.is_some()
+                    && now.as_ref() == Some(&begun)
+                    && ownership::identity(&begun.admin) == identity
+                {
+                    return Ok(());
+                }
+                Err(
+                    "something else took the place of the worktree meanwhile, and was left as it is"
+                        .to_owned(),
+                )
+            };
             let submodules = match project_config {
                 Some(store) => {
                     let project = git::find_repo_of(&path, step_limit())?;
@@ -66,8 +80,8 @@ impl WorktreeCreator {
             };
             // The mark goes last: a setup that fails, or is killed, leaves the
             // code held.
-            git::released(|| run_setup(&path, submodules, &cancel))?;
-            git::release(&admin)?;
+            git::released(|| run_setup(&path, submodules, &still_there, &cancel))?;
+            git::release(&begun.admin)?;
             Ok((true, folder))
         })
         .await
@@ -77,15 +91,20 @@ impl WorktreeCreator {
     }
 }
 
-/// [`WorktreeCreator::set_up`] as a blocking call.
+/// Does the steps of [`WorktreeCreator::set_up`]. After each one `still_there` is
+/// asked whether `path` is that checkout yet: nothing is done in another one.
 fn run_setup(
     path: &Path,
     submodules: rein_protocol::WorktreeSubmodules,
+    still_there: &dyn Fn() -> Result<(), String>,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<(), String> {
     run_checkout_hook(path, cancel)?;
-    restore::init_unmade_submodules(path, submodules, cancel)?;
-    fetch_lfs_files(path, cancel)
+    still_there()?;
+    restore::init_unmade_submodules(path, submodules, still_there, cancel)?;
+    still_there()?;
+    fetch_lfs_files(path, cancel)?;
+    still_there()
 }
 
 /// Runs the post-checkout hook as a checkout of `HEAD` would, without one: a
@@ -182,6 +201,7 @@ mod tests {
         run_setup(
             repo,
             rein_protocol::WorktreeSubmodules::Recursive,
+            &|| Ok(()),
             &crate::process_tree::Cancel::new(),
         )
     }

@@ -263,19 +263,16 @@ impl ThreadManager {
             self.inner.origin_of(id).await,
             super::checkout::Origin::Unproven
         );
+        // What stands in a removed worktree's place is not this thread's to
+        // send (ADR-264).
+        if unproven || !self.inner.worktree_is_there(&handle).await {
+            return Err(MoveFailure::Repository);
+        }
         let record = handle.lock().await;
         if !record.can_depart() || !record.move_closed() {
             return Err(MoveFailure::Busy);
         }
         let meta = &record.meta;
-        // What stands in a removed worktree's place is not this thread's to
-        // send (ADR-264).
-        if unproven
-            || crate::worktrees::create::restore::Target::of(meta)
-                .is_some_and(|target| target.is_missing())
-        {
-            return Err(MoveFailure::Repository);
-        }
         let messages = self
             .inner
             .journaled_history(id)
@@ -304,6 +301,18 @@ impl ThreadManager {
                 on_pull_request: meta.on_pull_request,
             },
         ))
+    }
+
+    /// Whether the files that were just read for a move are the thread's: reading
+    /// them takes minutes, and something else can be in the folder since.
+    pub(crate) async fn check_moved_files(&self, id: &ThreadId) -> Result<(), MoveFailure> {
+        let handle = self.inner.handle(id).await;
+        let handle = handle.map_err(|_| MoveFailure::Interrupted)?;
+        if self.inner.worktree_is_there(&handle).await {
+            Ok(())
+        } else {
+            Err(MoveFailure::Repository)
+        }
     }
 
     /// A confirming source can be released only by a definitive receipt
@@ -436,26 +445,21 @@ impl ThreadManager {
             .await
             .map_err(|_| MoveFailure::Git)?;
         let path = created.path.clone();
-        let owner = created.owner();
         created.writes(snapshot.clone());
+        let made = created.clone();
         let guard = WorktreeRollback(Some(created));
         let workspace_path = path.to_str().ok_or(MoveFailure::Git)?.to_owned();
-        let identity = tokio::task::spawn_blocking(move || {
+        let (checkout, identity) = tokio::task::spawn_blocking(move || {
+            // Nothing is written into another checkout that took its place, and
+            // the thread does not get one either.
+            made.accept().map_err(|_| MoveFailure::Git)?;
             snapshot.restore(&path)?;
-            crate::worktrees::git::linked_identity(&path).ok_or(MoveFailure::Git)
+            made.accept().map_err(|_| MoveFailure::Git)
         })
         .await
         .map_err(|_| MoveFailure::Interrupted)??;
         let thread_id = ThreadId::new_uuid_v7();
         let now = self.now();
-        let checkout = crate::journal::ThreadCheckout {
-            path: workspace_path.clone(),
-            common_dir: identity.common_dir.clone(),
-            branch: request.branch().map(str::to_owned),
-            owner,
-            foreign: Some(conversation.foreign),
-            ..Default::default()
-        };
         let meta = ThreadMeta {
             thread_id: thread_id.clone(),
             parent_thread_id: None,

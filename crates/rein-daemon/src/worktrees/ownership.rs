@@ -126,6 +126,33 @@ pub(crate) fn minted(id: &str) -> Option<i64> {
         .checked_add(i64::from(nanos / 1_000_000))
 }
 
+/// The checkout at `path`, when it is still the one that rein wrote `token` for.
+///
+/// **What every create and restore asks after each step of git's**: a hook or a
+/// clone takes minutes, and somebody can put another checkout, or a plain
+/// folder, at the path meanwhile. Nothing is done in that one, and nothing about
+/// it recorded.
+///
+/// With `foreign` its code is a stranger's, and the mark that holds it back is
+/// looked at together with the token (ADR-266).
+pub(crate) fn made_at(path: &Path, token: &str, foreign: bool) -> Result<git::CheckoutAt, String> {
+    let found = git::checkout_at(path)
+        .filter(|found| token_of(&found.admin).as_deref() == Some(token))
+        .ok_or_else(|| {
+            format!(
+                "something else took the place of the worktree at {} while it was made, and was left as it is",
+                path.display()
+            )
+        })?;
+    if foreign && !git::is_marked(&found.admin) {
+        return Err(format!(
+            "the worktree at {} lost the mark that holds a fork's code back while it was made",
+            path.display()
+        ));
+    }
+    Ok(found)
+}
+
 /// Whoever says a checkout is theirs, with what rein recorded for them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Claimant<'a> {
@@ -303,18 +330,15 @@ pub(crate) fn may_delete(ask: &Delete<'_>) -> Result<bool, Refusal> {
 /// has it registered, and `folder` where its files are; `None` when they are
 /// gone, and only the registration `admin` is to go.
 ///
-/// A sign is a submodule's repository, which goes with the registration even
-/// when the submodule's folder is gone already; a file git was told not to look
-/// at; any other repository or worktree inside, in an ignored folder too; and
-/// whatever could not be read, or not in time.
+/// A sign is what only the registration holds ([`registration_sign`]); a file git
+/// was told not to look at; any other repository or worktree inside, in an ignored
+/// folder too; and whatever could not be read, or not in time.
 fn no_sign(admin: &Path, path: &Path, folder: Option<&Path>) -> Result<(), Refusal> {
     let sign = |reason: String| Refusal::Holds {
         reason,
         files: Vec::new(),
     };
-    if keeps_submodules(admin) {
-        return Err(sign(SUBMODULES.to_owned()));
-    }
+    registration_sign(admin).map_err(sign)?;
     let Some(folder) = folder else {
         return Ok(());
     };
@@ -348,13 +372,114 @@ fn no_sign(admin: &Path, path: &Path, folder: Option<&Path>) -> Result<(), Refus
     }
 }
 
+/// Why the registration `admin` is not dropped, with its folder or without:
+/// something is in it that git keeps nowhere else and that `git worktree remove`
+/// takes along without a word. ADR-264 lists the rest of what is only there, and
+/// why it may go.
+pub(crate) fn registration_sign(admin: &Path) -> Result<(), String> {
+    if keeps_submodules(admin) {
+        return Err(SUBMODULES.to_owned());
+    }
+    match private_ref(admin) {
+        Ok(None) => Ok(()),
+        Ok(Some(name)) => Err(format!("{PRIVATE_REF} {name}")),
+        Err(error) if git::timed_out(&error) => Err(error),
+        Err(error) => {
+            tracing::debug!(%error, admin = %admin.display(), "could not read a worktree's own refs");
+            Err("could not read the refs it has of its own".to_owned())
+        }
+    }
+}
+
+/// How the reason for a [`private_ref`] begins.
+const PRIVATE_REF: &str = "has a ref of its own:";
+
+/// The refs git itself writes for each worktree: where `HEAD` is and was, what was
+/// fetched, and an operation, which has a check of its own ([`OPERATION_STATE`]).
+const GITS_OWN_REFS: [&str; 11] = [
+    "HEAD",
+    "ORIG_HEAD",
+    "FETCH_HEAD",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "REBASE_HEAD",
+    "BISECT_HEAD",
+    "BISECT_EXPECTED_REV",
+    "AUTO_MERGE",
+    "NOTES_MERGE_REF",
+];
+
+/// A ref that only the worktree `admin` has, and that somebody made or git keeps
+/// work under: `refs/worktree`, `refs/bisect` and `refs/rewritten` are not shared
+/// (git-worktree, "Refs"), and neither is a name like `WIP_HEAD` directly in the
+/// git dir, nor the autostash of a merge.
+fn private_ref(admin: &Path) -> Result<Option<String>, String> {
+    let mut args = vec!["--git-dir=.", "for-each-ref", "--format=%(refname)"];
+    let table = !is_gone(&admin.join("reftable"));
+    if table {
+        // There, no file tells of the ones directly in the git dir. Every git that
+        // knows the format has this option.
+        args.push("--include-root-refs");
+    } else {
+        args.extend(["refs/worktree", "refs/bisect", "refs/rewritten"]);
+    }
+    let (out, warned) = git::run_capture_with_timeout(admin, args, LIMIT)?;
+    if !warned.is_empty() {
+        return Err(warned);
+    }
+    let mut names: Vec<String> = out.lines().map(str::to_owned).collect();
+    if !table {
+        for entry in std::fs::read_dir(admin).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            names.extend(entry.file_name().into_string());
+        }
+    }
+    Ok(names.into_iter().find(|name| {
+        ["refs/worktree/", "refs/bisect/", "refs/rewritten/"]
+            .iter()
+            .any(|own| name.starts_with(own))
+            || ["MERGE_AUTOSTASH", "NOTES_MERGE_PARTIAL"].contains(&name.as_str())
+            || (!name.contains('/')
+                && name.ends_with("_HEAD")
+                && !GITS_OWN_REFS.contains(&name.as_str()))
+    }))
+}
+
 /// Whether the registration `admin` holds the repository of a submodule. Its
 /// commits may be nowhere else.
-pub(crate) fn keeps_submodules(admin: &Path) -> bool {
-    match std::fs::read_dir(admin.join("modules")) {
-        Ok(mut entries) => entries.next().is_some(),
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+///
+/// The folders above a repository alone are none: git makes those of
+/// `vendor/lib` before it clones, and leaves `vendor` when the clone fails.
+fn keeps_submodules(admin: &Path) -> bool {
+    fn holds(dir: &Path) -> std::io::Result<bool> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir()
+                || entry.file_name() == "objects"
+                || holds(&entry.path())?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
+    holds(&admin.join("modules"))
+        .unwrap_or_else(|error| error.kind() != std::io::ErrorKind::NotFound)
+}
+
+/// Removes the folders that a failed clone leaves in the registration `admin`,
+/// which git takes for submodules. Only empty ones go.
+pub(crate) fn drop_empty_modules(admin: &Path) {
+    fn drop_empty(dir: &Path) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                drop_empty(&entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(dir);
+    }
+    drop_empty(&admin.join("modules"));
 }
 
 /// The refusal of a checkout that git could not look at.
@@ -507,9 +632,7 @@ pub(crate) fn remove(ask: &Removal<'_>) -> Result<(), Refusal> {
         }
         return drop_registration(&found.common, &git::norm_listed(path)).map_err(Refusal::Failed);
     }
-    // Git takes the folder a failed clone leaves for a submodule. This takes only
-    // an empty one.
-    let _ = std::fs::remove_dir(found.admin.join("modules"));
+    drop_empty_modules(&found.admin);
     worktree_remove_within(&found.common, path, !plain, REMOVE_LIMIT)
         .map_err(|error| Refusal::Failed(format!("git would not remove it: {error}")))
 }
@@ -565,7 +688,7 @@ pub(crate) fn forget(
             no_sign(admin, path, None)?;
         }
         if !is_gone(path) {
-            return Err(Refusal::Failed("its folder is there again".to_owned()));
+            return Err(Refusal::Failed(FOLDER_IS_BACK.to_owned()));
         }
         Ok(())
     };
@@ -589,6 +712,9 @@ pub(crate) fn forget(
         }
     })
 }
+
+/// Why a registration is not dropped whose folder came back.
+pub(crate) const FOLDER_IS_BACK: &str = "its folder is there again";
 
 /// Whether nothing at all is at `path`, for sure.
 fn is_gone(path: &Path) -> bool {
@@ -707,7 +833,20 @@ fn holds_nothing(admin: &Path, folder: &Path, unfinished: Option<bool>) -> Resul
         });
     }
 
-    if let git::Head::Detached(commit) = git::read_head(&admin.join("HEAD"))
+    let detached = if is_gone(&admin.join("reftable")) {
+        match git::read_head(&admin.join("HEAD")) {
+            git::Head::Detached(commit) => Some(commit),
+            _ => None,
+        }
+    } else {
+        // There, the file `HEAD` is the same for every worktree.
+        let format = "--format=%(objectname) %(symref)";
+        let head =
+            read(&["for-each-ref", "--include-root-refs", format, "HEAD"]).map_err(unknown)?;
+        let head = String::from_utf8_lossy(&head).trim_end().to_owned();
+        (!head.is_empty() && !head.contains(' ')).then_some(head)
+    };
+    if let Some(commit) = detached
         && let Some(common) = git::common_of(admin)
         && !any_ref_contains(&common, &commit).map_err(unknown)?
     {
@@ -756,42 +895,131 @@ pub(crate) fn unmade_submodules(
     Ok(unmade)
 }
 
-/// Removes the index lock of a git that was killed while it checked a submodule
-/// out, which would stop every later one, from the repositories in `modules`
-/// that never were checked out. Not one that a running git may hold: nobody has
-/// it open, and nothing runs in the checkout `folder`, where that git would.
-pub(crate) fn release_unmade(modules: &Path, folder: &Path) -> Result<(), String> {
-    let unread = |error: std::io::Error| format!("could not read {}: {error}", modules.display());
-    let entries = match std::fs::read_dir(modules) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        entries => entries.map_err(unread)?,
+/// Clears away what a git that was killed left of the submodule `name` of the
+/// checkout `folder`, one of the [`unmade_submodules`], so that the next git can
+/// make it: the lock on an index it never wrote, or a clone it never finished,
+/// which no git goes on with. `root` is the checkout all of it is in.
+///
+/// Nothing of any other submodule, and nothing while a git that runs may be at
+/// work there: nobody has the lock open, and nothing runs in `root`, where that
+/// git would.
+pub(crate) fn release_unmade(folder: &Path, name: &Path, root: &Path) -> Result<(), String> {
+    let inside = folder.join(name);
+    let gitfile = inside.join(".git");
+    let Some(own) = git::gitfile_target(&folder.join(".git")) else {
+        return Ok(());
     };
-    for entry in entries {
-        let entry = entry.map_err(unread)?;
-        if !entry.file_type().map_err(unread)?.is_dir() {
-            continue;
+    let modules = git::norm(&own.join("modules"));
+    let linked = git::gitfile_target(&gitfile);
+    let repository = match &linked {
+        Some(repository) => Some(repository.clone()),
+        None => submodule_name(folder, name)?.map(|name| modules.join(name)),
+    };
+    // Only where git puts the ones of this checkout.
+    let Some(repository) =
+        repository.filter(|found| *found != modules && found.starts_with(&modules))
+    else {
+        return Ok(());
+    };
+    if is_gone(&repository) {
+        // The link alone keeps git from cloning it.
+        if linked.is_some() && only_gitfile(&inside) {
+            std::fs::remove_file(&gitfile)
+                .map_err(|error| format!("could not remove {}: {error}", gitfile.display()))?;
         }
-        let admin = entry.path();
-        if is_gone(&admin.join("HEAD")) {
-            // A submodule's name may have folders in it.
-            release_unmade(&admin, folder)?;
-            continue;
-        }
-        let lock = admin.join("index.lock");
-        if !has_index(&admin) && !is_gone(&lock) {
-            if in_use(&lock) || in_use(folder) {
-                return Err(format!(
-                    "git may still be at work on a submodule: {} is there, and a program is open in {}. Close it",
-                    lock.display(),
-                    folder.display()
-                ));
-            }
-            std::fs::remove_file(&lock)
-                .map_err(|error| format!("could not remove {}: {error}", lock.display()))?;
-        }
-        release_unmade(&admin.join("modules"), folder)?;
+        return Ok(());
     }
-    Ok(())
+    if has_index(&repository) {
+        return Ok(());
+    }
+    let lock = repository.join("index.lock");
+    let cloned = is_cloned(&repository)?;
+    if cloned && is_gone(&lock) {
+        return Ok(());
+    }
+    if (!is_gone(&lock) && in_use(&lock)) || in_use(root) {
+        return Err(format!(
+            "git may still be at work on the submodule {}, and a program is open in {}. Close it",
+            inside.display(),
+            root.display()
+        ));
+    }
+    if cloned {
+        return std::fs::remove_file(&lock)
+            .map_err(|error| format!("could not remove {}: {error}", lock.display()));
+    }
+    // A clone makes refs only for what it fetched. Anything else is somebody's.
+    let (refs, warned) = git::run_capture_with_timeout(
+        &repository,
+        [
+            "--git-dir=.",
+            "--work-tree=.",
+            "for-each-ref",
+            "--format=%(refname)",
+        ],
+        LIMIT,
+    )?;
+    let fetched = |name: &str| name.starts_with("refs/remotes/") || name.starts_with("refs/tags/");
+    if !warned.is_empty() || !refs.lines().all(fetched) {
+        return Err(format!(
+            "the clone of the submodule {at} was cut short, and its repository has branches. Take what you need from {repository} and remove it, and the folder {at}",
+            at = inside.display(),
+            repository = repository.display()
+        ));
+    }
+    if linked.is_some() {
+        std::fs::remove_file(&gitfile)
+            .map_err(|error| format!("could not remove {}: {error}", gitfile.display()))?;
+    }
+    std::fs::remove_dir_all(&repository)
+        .map_err(|error| format!("could not remove {}: {error}", repository.display()))
+}
+
+/// Whether the clone that made `repository` came to its end: `HEAD` names no
+/// commit until then.
+fn is_cloned(repository: &Path) -> Result<bool, String> {
+    // Its own config names a folder that may be gone.
+    let git_dir = ["--git-dir=.", "--work-tree=."];
+    let args = git_dir
+        .into_iter()
+        .chain(["rev-parse", "--verify", "--quiet", "HEAD"]);
+    match git::run_with_timeout(repository, args, LIMIT) {
+        Ok(_) => Ok(true),
+        Err(error) if git::timed_out(&error) => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The name `folder`'s `.gitmodules` gives the submodule at `path`, which is what
+/// git calls its repository. `None` when it names none, or not a plain one.
+fn submodule_name(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String> {
+    if is_gone(&folder.join(".gitmodules")) {
+        return Ok(None);
+    }
+    let args = [
+        "config",
+        "-z",
+        "--file",
+        ".gitmodules",
+        "--get-regexp",
+        r"^submodule\..*\.path$",
+    ];
+    let out = match git::run_bytes_with_timeout(folder, args, LIMIT) {
+        Ok(out) => out,
+        Err(error) if git::timed_out(&error) => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    let name = out.split(|byte| *byte == 0).find_map(|record| {
+        // `submodule.<name>.path\n<path>`
+        let end = record.iter().position(|byte| *byte == b'\n')?;
+        (git::path_from_bytes(&record[end + 1..]) == path).then_some(())?;
+        let name = record[..end].strip_prefix(b"submodule.")?;
+        Some(git::path_from_bytes(name.strip_suffix(b".path")?))
+    });
+    Ok(name.filter(|name| {
+        name.components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    }))
 }
 
 #[cfg(test)]

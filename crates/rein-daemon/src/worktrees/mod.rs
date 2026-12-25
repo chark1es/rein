@@ -762,9 +762,7 @@ impl WorktreeTracker {
             let path = entry.path.clone();
             let identity = entry.identity.clone();
             let is_the_one_shown = match seen.get(&path) {
-                Some(shown) => {
-                    identity.as_ref() == Some(shown) || identity.as_deref() == Some(UNREGISTERED)
-                }
+                Some(shown) => is_as_shown(identity.as_deref(), shown),
                 None => !force,
             };
             if !is_the_one_shown {
@@ -1173,13 +1171,21 @@ impl Inner {
                 last_activity: summary.last_activity,
             });
         }
-        let stored = match self.store.load().await {
+        let mut stored = match self.store.load().await {
             Ok(stored) => stored,
             Err(error) => {
                 tracing::warn!(%error, "could not load worktree observations");
                 Vec::new()
             }
         };
+        // What a failed or killed create left, which has no thread or subagent.
+        let data_dir = self.data_dir.clone();
+        let left = tokio::task::spawn_blocking(move || create::left_behind(&data_dir)).await;
+        for left in left.unwrap_or_default() {
+            if stored.iter().all(|known| known.path != left.path) {
+                stored.push(left);
+            }
+        }
         ListInput {
             subagents,
             parent_workspaces,
@@ -1538,6 +1544,50 @@ fn row_identity(snapshot: &git::RegistrationSnapshot, path: &Path) -> Option<Str
     }
 }
 
+/// The branch that a clear of `entry` deletes with it: one rein made.
+fn owned_branch(entry: &TrackedWorktree) -> Option<&str> {
+    entry.branch.as_deref().filter(|name| {
+        entry.owned && rein_protocol::legacy::has_managed_branch_prefix(name, "rein/")
+    })
+}
+
+/// The [`TrackedWorktree::identity`] of a row with a branch that goes with it:
+/// the `registration` the row is about, and the full ref in this repository with
+/// the commit it was at (`None` when it is gone). The commits a person gives up
+/// are the ones that branch had when they saw it.
+fn with_tip(registration: &str, repo: &Path, branch: &str, tip: Option<&str>) -> String {
+    let mut hash = blake3::Hasher::new();
+    for text in [
+        git::norm(repo).as_os_str().as_encoded_bytes(),
+        format!("refs/heads/{branch}").as_bytes(),
+        tip.unwrap_or_default().as_bytes(),
+    ] {
+        hash.update(&text.len().to_le_bytes());
+        hash.update(text);
+    }
+    format!("{registration}/{}", hash.finalize().to_hex())
+}
+
+/// What [`with_tip`] says of a branch: its commit, or that git could not tell.
+fn shown_tip(read: &Result<Option<String>, String>) -> Option<String> {
+    read.clone().unwrap_or_else(|_| Some("unknown".to_owned()))
+}
+
+/// The part of an identity that is about the registration.
+fn registration_part(identity: Option<&str>) -> Option<&str> {
+    identity.and_then(|identity| identity.split('/').next())
+}
+
+/// Whether a row with the identity `now` is still about what a person was
+/// `shown`: the same registration, or none any more, and the branch as it was.
+fn is_as_shown(now: Option<&str>, shown: &str) -> bool {
+    let Some(now) = now else {
+        return false;
+    };
+    let rest = |identity: &str| identity.split_once('/').map(|(_, rest)| rest.to_owned());
+    now == shown || (registration_part(Some(now)) == Some(UNREGISTERED) && rest(now) == rest(shown))
+}
+
 /// Whether `path` still has its own registration in `repo`.
 ///
 /// `Some(true)` / `Some(false)` once the repository's snapshot was read;
@@ -1787,10 +1837,13 @@ pub(crate) fn compute_listing(
         // listed, so it is never re-canonicalised (through a symlink that
         // replaced the checkout, say) into some other path.
         let path = PathBuf::from(&stored.path);
-        // A row under rein's own subagent worktrees is derived live, and a row
-        // whose repository itself is gone can never be cleared through git:
-        // forget both (the store only; nothing on disk is touched).
-        if path.starts_with(&input.subagents_root) || !Path::new(&stored.repo).is_dir() {
+        // A row of a subagent's worktree is derived live, unless the subagent
+        // never started, and a row whose repository itself is gone can never be
+        // cleared through git: forget both (the store only; nothing on disk is
+        // touched).
+        let derived = path.starts_with(&input.subagents_root)
+            && (stored.origin != WorktreeOrigin::Subagent || index.contains_key(&path));
+        if derived || !Path::new(&stored.repo).is_dir() {
             gone.push(stored.path.clone());
             continue;
         }
@@ -1862,7 +1915,7 @@ pub(crate) fn compute_listing(
                     },
                     exists,
                     dirty: None,
-                    owned: false,
+                    owned: stored.origin == WorktreeOrigin::Subagent,
                     subagent_id: None,
                     task: None,
                     accessed_by: accesses,
@@ -1874,13 +1927,28 @@ pub(crate) fn compute_listing(
         }
     }
 
+    let mut tip_lists: HashMap<PathBuf, Option<HashMap<String, String>>> = HashMap::new();
     for entry in &mut entries {
         // First: a checkout that takes this one's place while the row is read is
         // not the one with this identity.
         if !entry.repo.is_empty() {
             let repo = Path::new(&entry.repo);
             entry.identity = listed_registrations(repo, &mut registration_lists, &commons)
-                .and_then(|snapshot| row_identity(snapshot, Path::new(&entry.path)));
+                .and_then(|snapshot| row_identity(snapshot, Path::new(&entry.path)))
+                .map(|registration| {
+                    let Some(branch) = owned_branch(entry) else {
+                        return registration;
+                    };
+                    let tips = tip_lists
+                        .entry(repo.to_path_buf())
+                        .or_insert_with(|| git::rein_branch_tips(repo).ok());
+                    // A broken ref beside it says nothing about this one.
+                    let tip = match tips {
+                        Some(tips) => tips.get(branch).cloned(),
+                        None => shown_tip(&branch_tip(repo, branch)),
+                    };
+                    with_tip(&registration, repo, branch, tip.as_deref())
+                });
         }
         entry.exists = is_real_dir(Path::new(&entry.path));
         entry.dirty = if with_dirty && entry.exists {
@@ -2059,22 +2127,58 @@ fn verify_no_operation(snapshot: &git::RegistrationSnapshot, path: &Path) -> Res
 /// Containment is a decision by absence (no registration lies inside), so a
 /// snapshot that is not complete refuses: the unreadable registration may be
 /// the nested one, or this checkout's own.
-fn verify_registered(snapshot: &git::RegistrationSnapshot, path: &Path) -> Result<(), String> {
-    if !snapshot.complete {
+///
+/// With `force` a person gives up what is inside, too, once they were told that
+/// something is. Two things are never given up with it: a worktree inside that
+/// somebody locked, and the repository itself.
+fn verify_registered(
+    snapshot: &git::RegistrationSnapshot,
+    path: &Path,
+    repo: &Path,
+    common: &Path,
+    force: bool,
+) -> Result<(), String> {
+    if !snapshot.complete && !force {
         return Err(INCOMPLETE_SNAPSHOT.into());
     }
     // `git worktree remove` acts on whatever registration git resolves the
     // path to; only exactly this path's own registration may be removed.
     if exact_registration(snapshot, path).is_none() {
-        return Err(NOT_REGISTERED.into());
+        return Err(if snapshot.complete {
+            NOT_REGISTERED.into()
+        } else {
+            INCOMPLETE_SNAPSHOT.into()
+        });
+    }
+    let main = git::norm(repo);
+    for at in [main.as_path(), common] {
+        if at != path && at.starts_with(path) {
+            return Err(format!(
+                "contains the repository itself at {}; move that out first",
+                at.display()
+            ));
+        }
+    }
+    let mut inside = contained_worktrees(snapshot, path);
+    if force {
+        // A lock is somebody's word that it is still needed.
+        return match inside.find(|inner| inner.locked) {
+            Some(inner) => Err(format!(
+                "contains a locked worktree at {at}; run `git worktree unlock {at}` in the repository first",
+                at = inner.path.display()
+            )),
+            None => Ok(()),
+        };
     }
     // `git worktree remove` would leave a nested registration pointing into a
-    // directory that no longer exists, or delete another repository's clone
-    // outright; neither is ever forceable.
-    if let Some(inner) = contained_worktree(snapshot, path) {
-        return Err(format!("contains another worktree at {}", inner.display()));
+    // directory that no longer exists.
+    match inside.next() {
+        Some(inner) => Err(format!(
+            "contains another worktree at {}",
+            inner.path.display()
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// A missing checkout's own registration, from one snapshot.
@@ -2092,12 +2196,14 @@ fn own_registration<'a>(
     }
 }
 
-/// Another registered worktree nested inside `path`, from one snapshot.
-fn contained_worktree(registrations: &[git::Registration], path: &Path) -> Option<PathBuf> {
-    registrations
-        .iter()
-        .find(|registration| registration.path != path && registration.path.starts_with(path))
-        .map(|registration| registration.path.clone())
+/// The other registered worktrees nested inside `path`, from one snapshot.
+fn contained_worktrees<'a>(
+    registrations: &'a [git::Registration],
+    path: &'a Path,
+) -> impl Iterator<Item = &'a git::Registration> {
+    registrations.iter().filter(move |registration| {
+        registration.path != path && registration.path.starts_with(path)
+    })
 }
 
 /// The registration for exactly `path`, from one snapshot.
@@ -2144,8 +2250,11 @@ fn recreated(entry: &TrackedWorktree, exists: bool) -> bool {
 
 /// An owned branch and the way preflight verified it.
 enum BranchDelete {
-    /// Delete only while the ref still points at this sha.
+    /// Delete only while the ref still points at this sha, and it is merged.
     Verified { sha: String },
+    /// Delete only while the ref still points at this sha, which is the one the
+    /// person gave up.
+    GivenUp { sha: String },
     /// The ref is symbolic; leave it, and its target, alone.
     Symbolic,
 }
@@ -2320,7 +2429,7 @@ fn verify_missing_registration(
 /// The reason for an owned checkout whose selected row had no directory and no
 /// branch left, but whose directory exists at prepare or execute (never
 /// forceable).
-const RECREATED: &str = "the checkout was recreated during the clear";
+const RECREATED: &str = "the checkout was recreated during the clear; reload this page, look at it again, then remove it";
 
 /// The reason for a path that may hold another checkout than the one a person
 /// was shown (never forceable: they have to look again first). Also what a
@@ -2469,8 +2578,7 @@ fn same_entry(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The reason a nested-checkout scan could not finish (not forceable: the scan
-/// must finish even for a forced clear).
+/// The reason a nested-checkout scan could not finish (forceable).
 const NESTED_SCAN_UNKNOWN: &str = "could not check for nested checkouts";
 
 #[cfg(test)]
@@ -2647,11 +2755,10 @@ const HIDDEN_FILES: &str = "has files hidden from git status";
 
 /// The checks for the checkout's state as it is now. Blocking.
 ///
-/// An existing checkout must be registered at exactly its path and hold no
-/// registered worktree (both from `snapshot`, which must be complete; see
-/// [`verify_registered`]), and, when `thorough`, no
-/// nested checkout of any
-/// repository. Without force it must still be on its listed branch with no
+/// An existing checkout must be registered at exactly its path. Without force it
+/// must hold no registered worktree (both from `snapshot`, which must be
+/// complete; see [`verify_registered`]), and, when `thorough`, no nested checkout
+/// of any repository; and it must still be on its listed branch with no
 /// unreachable detached work and no file git hides from `status`
 /// (assume-unchanged or skip-worktree). For a missing checkout, a partial
 /// snapshot without its registration is refused (see [`own_registration`]);
@@ -2678,8 +2785,10 @@ fn verify_current(
     let path = PathBuf::from(&entry.path);
     let repo = PathBuf::from(&entry.repo);
     if exists {
-        verify_registered(snapshot, &path)?;
-        if thorough && let Some(nested) = nested_checkout(&path, Some(common), nested_scan_limit())?
+        verify_registered(snapshot, &path, &repo, common, force)?;
+        if thorough
+            && !force
+            && let Some(nested) = nested_checkout(&path, Some(common), nested_scan_limit())?
         {
             return Err(format!(
                 "contains another git checkout at {}",
@@ -2829,15 +2938,15 @@ fn preflight(
     let exists = checkout_at(&path)?;
     // One snapshot answers the exact-registration check, the nested-worktree
     // check and the missing checkout's own registration.
-    let (_, registrations) = snapshot(&repo, commons)?;
+    let (common, registrations) = snapshot(&repo, commons)?;
     // Git would happily remove a checkout that holds another worktree, leaving
     // the nested registration pointing into a directory that no longer exists.
-    // That checkout is never removed, with or without force. Only an existing
+    // Only a person who read that it does may give both up. Only an existing
     // checkout can hold a nested one: when the selected directory is gone there
     // is no working tree to protect, and dropping its own registration must
     // leave the nested registration alone.
     if exists {
-        verify_registered(&registrations, &path)?;
+        verify_registered(&registrations, &path, &repo, &common, force)?;
     } else {
         own_registration(&registrations, &path)?;
     }
@@ -2878,12 +2987,24 @@ fn preflight(
             // deletes the admin dir, index included.
             verify_nothing_staged(&registrations, &path, registration)?;
         }
-        if entry.owned
-            && let Some(name) = &entry.branch
-            && rein_protocol::legacy::has_managed_branch_prefix(name, "rein/")
-        {
+        if let Some(name) = owned_branch(entry) {
             branch = verified_branch(&repo, name)?;
         }
+    } else if let Some(name) = owned_branch(entry) {
+        branch = if branch_is_symbolic(&repo, name)? {
+            Some(BranchDelete::Symbolic)
+        } else {
+            let tip = branch_tip(&repo, name);
+            let registration = registration_part(entry.identity.as_deref())
+                .ok_or_else(|| NOT_AS_SHOWN.to_owned())?;
+            let now = with_tip(registration, &repo, name, shown_tip(&tip).as_deref());
+            if entry.identity.as_deref() != Some(now.as_str()) {
+                return Err(NOT_AS_SHOWN.into());
+            }
+            // One that cannot be read stays, and does not keep the checkout.
+            tip.unwrap_or_default()
+                .map(|sha| BranchDelete::GivenUp { sha })
+        };
     }
     Ok(Preflight { branch })
 }
@@ -2912,7 +3033,9 @@ fn prepare(
     }
     verify_current(entry, &registrations, &common, was_dir, force, true)?;
     let identity = row_identity(&registrations, Path::new(&entry.path));
-    if identity != entry.identity && identity.as_deref() != Some(UNREGISTERED) {
+    if identity.as_deref() != registration_part(entry.identity.as_deref())
+        && identity.as_deref() != Some(UNREGISTERED)
+    {
         return Err(NOT_AS_SHOWN.into());
     }
     Ok(Prepared {
@@ -2982,12 +3105,31 @@ fn execute(
         cleanup::refuse_without_move(exists, trash.as_ref())?;
     }
     if exists {
+        // Worktrees inside go with their folders; only one whose folder is away
+        // just now keeps its registration.
+        let inside: Vec<(PathBuf, String)> = contained_worktrees(&registrations, &path)
+            .filter(|inner| force && is_real_dir(&inner.path))
+            .filter_map(|inner| {
+                Some((
+                    inner.path.clone(),
+                    row_identity(&registrations, &inner.path)?,
+                ))
+            })
+            .collect();
         let admin = own_admin_dir(&registrations, &path)?;
         match trash {
             Some(trash) => {
                 remove_by_moving(&repo, &path, &trash, force, picked, admin, last_look)?;
             }
             None => remove_in_place(&repo, &path, force, picked, admin)?,
+        }
+        for (at, identity) in inside {
+            let is_it =
+                |admin: &Path, _: bool| ownership::identity(admin).as_deref() == Some(&*identity);
+            let dropped = ownership::forget(&common, &at, &is_it, content(force), &|_| Ok(()));
+            if let Err(refusal) = dropped {
+                tracing::warn!(path = %at.display(), "left the registration of a worktree that went with the one around it: {refusal}");
+            }
         }
     } else {
         // The directory is already gone (the supervisor removed it, or the user
@@ -3002,10 +3144,7 @@ fn execute(
             .map_err(clear_reason)?;
     }
     let mut branch_failure = None;
-    if entry.owned
-        && let Some(branch) = &entry.branch
-        && rein_protocol::legacy::has_managed_branch_prefix(branch, "rein/")
-    {
+    if let Some(branch) = owned_branch(entry) {
         // The checkout is gone (or was never there), so every failure from
         // here on is a left-behind branch, timeouts included.
         let exists = match branch_tip(&repo, branch) {
@@ -3017,7 +3156,7 @@ fn execute(
             }
         };
         if exists {
-            branch_failure = delete_owned_branch(&repo, branch, plan, force, commons)?;
+            branch_failure = delete_owned_branch(&repo, branch, plan, commons)?;
         }
     }
     if let Some(subagent_id) = &entry.subagent_id {
@@ -3072,6 +3211,7 @@ fn clear_reason(refusal: ownership::Refusal) -> String {
         }
         Refusal::Locked => LOCKED.to_owned(),
         Refusal::InUse => IN_USE_BY_PROGRAM.to_owned(),
+        Refusal::Failed(reason) if reason == ownership::FOLDER_IS_BACK => RECREATED.to_owned(),
         Refusal::Holds { reason, .. } | Refusal::Failed(reason) => reason,
     }
 }
@@ -3100,6 +3240,7 @@ fn remove_in_place(
         own_lock: false,
     })
     .map_err(clear_reason)?;
+    ownership::drop_empty_modules(admin);
     let Err(error) = worktree_remove(repo, path, force) else {
         return Ok(());
     };
@@ -3129,7 +3270,7 @@ const SUBMODULES: &str = "contains submodules";
 
 /// The reason for a checkout whose folder could not be proven to be its
 /// registration's own (blocked: nothing moved).
-const NOT_PROVEN: &str = "could not confirm the folder is this worktree's checkout";
+const NOT_PROVEN: &str = "could not confirm the folder is this worktree's checkout; reload this page, or move or delete the folder yourself";
 
 /// Removes an existing checkout by moving it into `trash` first (ADR-208,
 /// t3code #53508). Blocking.
@@ -3370,27 +3511,16 @@ fn locked_worktree(error: &str) -> bool {
 /// from a fresh registration snapshot: occupancy (refused when the snapshot is
 /// not complete, since then no holder proves nothing, or when a registration
 /// other than a bare main one has an unknown `HEAD`), an in-progress rebase or
-/// bisect, and the verified sha's ancestry in `HEAD`. A forced clear keeps
-/// git's own `branch -D`. `Err` is a forceable skip; `Ok(Some(reason))` is a
+/// bisect, and the verified sha's ancestry in `HEAD`. A forced clear checks all
+/// but the last, and deletes only the commit the person saw
+/// ([`BranchDelete::GivenUp`]). `Err` is a forceable skip; `Ok(Some(reason))` is a
 /// branch left in place that force cannot fix.
 fn delete_owned_branch(
     repo: &Path,
     branch: &str,
     plan: &Preflight,
-    force: bool,
     commons: &git::CommonDirs,
 ) -> Result<Option<String>, String> {
-    if force {
-        // Forced clears keep git's own command; it still refuses a branch
-        // checked out in any worktree.
-        return match git::run_with_timeout(repo, ["branch", "-D", branch], CLEAR_GIT_TIMEOUT) {
-            Ok(_) => Ok(None),
-            Err(error) => {
-                tracing::warn!(%error, %branch, "could not delete the subagent branch");
-                Ok(Some(branch_delete_failure(branch, &error)))
-            }
-        };
-    }
     // The checkout just went away, so a fresh snapshot no longer contains its
     // registration but does show any worktree that took the branch over.
     let (common, registrations) = match snapshot(repo, commons) {
@@ -3404,7 +3534,8 @@ fn delete_owned_branch(
             "checkout removed, but branch {branch} was left in place"
         ))),
         Some(BranchDelete::Symbolic) => Ok(Some(format!("branch {branch} is a symbolic ref"))),
-        Some(BranchDelete::Verified { sha }) => {
+        Some(BranchDelete::Verified { sha } | BranchDelete::GivenUp { sha }) => {
+            let given_up = matches!(plan.branch, Some(BranchDelete::GivenUp { .. }));
             if let Some(holder) = registrations
                 .iter()
                 .find(|registration| registration.branch() == Some(branch))
@@ -3444,12 +3575,14 @@ fn delete_owned_branch(
             // The repository's HEAD can move behind an ordinary clear. If the
             // verified tip is no longer an ancestor, the branch gained work
             // that only force may discard.
-            match branch_is_merged(repo, sha) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(format!("branch {branch} has unmerged commits"));
+            if !given_up {
+                match branch_is_merged(repo, sha) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(format!("branch {branch} has unmerged commits"));
+                    }
+                    Err(error) => return Ok(Some(branch_delete_failure(branch, &error))),
                 }
-                Err(error) => return Ok(Some(branch_delete_failure(branch, &error))),
             }
             #[cfg(test)]
             if let Some(hook) = BEFORE_UPDATE_REF.with(|hook| hook.borrow_mut().take()) {

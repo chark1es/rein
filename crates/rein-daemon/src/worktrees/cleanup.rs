@@ -470,7 +470,7 @@ impl Inner {
             .ok()
             .flatten();
         let first = there.first().map_or("", |summary| summary.title.as_str());
-        let Some(found) = found else {
+        let Some((found, _)) = found else {
             return Err(Keep::new(WorktreeKept::NotRestorable, first));
         };
         let mut targets = Vec::new();
