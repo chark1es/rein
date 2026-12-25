@@ -214,6 +214,11 @@ pub struct PushDeviceRow {
     /// Times the provider refused this token for the app since it last took
     /// an alert (ADR-219).
     pub token_strikes: i32,
+    /// Whether it is alerted when a turn completes (ADR-269).
+    pub finished: bool,
+    /// Whether its build handles the quiet frame that removes one thread's
+    /// notification (ADR-269).
+    pub clears: bool,
 }
 
 /// One alert claimed from the push outbox (ADR-219), with the registration it
@@ -256,6 +261,12 @@ pub struct NewPushRow {
     pub id: Uuid,
     /// The registration it goes to.
     pub push_device_id: Uuid,
+    /// This copy's APNs collapse id, or empty.
+    pub thread_key: String,
+    /// The transitions this copy is for: the alert's own or, for a phone that
+    /// muted finished turns, its failures or the one finish it clears the
+    /// thread's notification for (ADR-269).
+    pub members: Vec<PushAlertMember>,
     /// The alert's fields, sealed for this row.
     pub sealed: SealedSecret,
 }
@@ -265,19 +276,34 @@ pub struct NewPushRow {
 pub struct NewPushAlert<'a> {
     /// Owner.
     pub user_id: Uuid,
-    /// The alert's APNs collapse id, or empty.
-    pub thread_key: &'a str,
     /// `attention`, `finished`, `working` or `device`.
     pub kind: &'a str,
     /// The transitions it announces; empty for a sign-in.
     pub members: &'a [PushAlertMember],
     /// When the relay stops trying.
     pub expires_at: DateTime<Utc>,
-    /// One row per registration.
+    /// One row per registration it goes to; one that muted finished turns can
+    /// have several (ADR-269).
     pub rows: Vec<NewPushRow>,
     /// The relay process writing it, which clears the finish it marked
     /// pending for these threads (see [`Store::claim_push_transition`]).
     pub relay: Option<Uuid>,
+}
+
+/// Transitions as the outbox's three array columns: thread ids, transition ids
+/// and computers.
+fn member_columns(members: &[PushAlertMember]) -> (Vec<&str>, Vec<&str>, Vec<Option<Uuid>>) {
+    (
+        members
+            .iter()
+            .map(|member| member.thread_id.as_str())
+            .collect(),
+        members
+            .iter()
+            .map(|member| member.transition.as_str())
+            .collect(),
+        members.iter().map(|member| member.machine_id).collect(),
+    )
 }
 
 /// Whether outbox row `o` still announces something (ADR-219): it names no
@@ -2163,6 +2189,10 @@ impl Store {
     /// on another row is that install's stale binding and is removed first.
     /// The upsert is keyed by `(user_id, device_id)`: registering again
     /// replaces the token instead of creating a second deliverable row.
+    /// `finished` is whether the phone is alerted when a turn completes
+    /// and `clears` whether its build can remove a thread's notification
+    /// quietly (ADR-269).
+    #[allow(clippy::too_many_arguments)]
     pub async fn register_push_device(
         &self,
         user_id: Uuid,
@@ -2171,6 +2201,8 @@ impl Store {
         platform: &str,
         package_name: Option<&str>,
         app_version: Option<&str>,
+        finished: bool,
+        clears: bool,
     ) -> Result<PushDeviceRow> {
         if device_id.trim().is_empty() || token.trim().is_empty() {
             return Err(AppError::bad_request(
@@ -2197,13 +2229,14 @@ impl Store {
         .await?;
         let row = sqlx::query_as::<_, PushDeviceRow>(
             "INSERT INTO push_devices
-             (id, user_id, device_id, token, platform, package_name, app_version)
-             VALUES ($1,$2,$3,$4,$5,$6,$7)
+             (id, user_id, device_id, token, platform, package_name, app_version, finished,
+              clears)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
              ON CONFLICT (user_id, device_id) DO UPDATE SET
-                 token = $4, platform = $5, package_name = $6, app_version = $7, updated_at = now(),
-                 token_strikes = 0, first_strike_at = NULL, dead_at = NULL
+                 token = $4, platform = $5, package_name = $6, app_version = $7, finished = $8,
+                 clears = $9, updated_at = now(), token_strikes = 0, first_strike_at = NULL, dead_at = NULL
              RETURNING id, user_id, device_id, token, platform, package_name, app_version,
-                       created_at, updated_at, token_strikes",
+                       created_at, updated_at, token_strikes, finished, clears",
         )
         .bind(Uuid::now_v7())
         .bind(user_id)
@@ -2212,6 +2245,8 @@ impl Store {
         .bind(platform)
         .bind(package_name)
         .bind(app_version)
+        .bind(finished)
+        .bind(clears)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -2259,7 +2294,8 @@ impl Store {
     pub async fn push_devices(&self, user_id: Uuid) -> Result<Vec<PushDeviceRow>> {
         Ok(sqlx::query_as::<_, PushDeviceRow>(
             "SELECT p.id, p.user_id, p.device_id, p.token, p.platform, p.package_name,
-                    p.app_version, p.created_at, p.updated_at, p.token_strikes
+                    p.app_version, p.created_at, p.updated_at, p.token_strikes, p.finished,
+                    p.clears
              FROM push_devices p
              JOIN devices d ON d.id::text = p.device_id
              WHERE p.user_id = $1 AND d.revoked_at IS NULL AND p.dead_at IS NULL
@@ -2281,7 +2317,7 @@ impl Store {
     ) -> Result<Option<PushDeviceRow>> {
         Ok(sqlx::query_as::<_, PushDeviceRow>(
             "SELECT id, user_id, device_id, token, platform, package_name, app_version,
-                    created_at, updated_at, token_strikes
+                    created_at, updated_at, token_strikes, finished, clears
              FROM push_devices WHERE user_id = $1 AND device_id = $2 AND dead_at IS NULL",
         )
         .bind(user_id)
@@ -2397,21 +2433,7 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        let thread_ids: Vec<&str> = alert
-            .members
-            .iter()
-            .map(|member| member.thread_id.as_str())
-            .collect();
-        let transitions: Vec<&str> = alert
-            .members
-            .iter()
-            .map(|member| member.transition.as_str())
-            .collect();
-        let machine_ids: Vec<Option<Uuid>> = alert
-            .members
-            .iter()
-            .map(|member| member.machine_id)
-            .collect();
+        let (thread_ids, transitions, _) = member_columns(alert.members);
         if let Some(relay) = alert.relay
             && !alert.members.is_empty()
         {
@@ -2463,6 +2485,7 @@ impl Store {
         }
         let mut ids = Vec::with_capacity(alert.rows.len());
         for row in &alert.rows {
+            let (row_threads, row_transitions, row_machines) = member_columns(&row.members);
             let inserted = sqlx::query(
                 "INSERT INTO push_outbox
                  (id, user_id, push_device_id, thread_key, kind, thread_ids, transitions,
@@ -2473,11 +2496,11 @@ impl Store {
             .bind(row.id)
             .bind(alert.user_id)
             .bind(row.push_device_id)
-            .bind(alert.thread_key)
+            .bind(&row.thread_key)
             .bind(alert.kind)
-            .bind(&thread_ids)
-            .bind(&transitions)
-            .bind(&machine_ids)
+            .bind(&row_threads)
+            .bind(&row_transitions)
+            .bind(&row_machines)
             .bind(&row.sealed.dek_nonce)
             .bind(&row.sealed.wrapped_dek)
             .bind(&row.sealed.nonce)
@@ -2596,7 +2619,7 @@ impl Store {
                        o.nonce, o.ciphertext, o.attempts, o.expires_at,
                        p.id AS p_id, p.user_id AS p_user_id, p.device_id, p.token, p.platform,
                        p.package_name, p.app_version, p.created_at, p.updated_at,
-                       p.token_strikes"
+                       p.token_strikes, p.finished, p.clears"
         ))
         .bind(scope)
         .bind(platforms)
@@ -2630,6 +2653,8 @@ impl Store {
                     created_at: row.try_get("created_at")?,
                     updated_at: row.try_get("updated_at")?,
                     token_strikes: row.try_get("token_strikes")?,
+                    finished: row.try_get("finished")?,
+                    clears: row.try_get("clears")?,
                 },
             });
         }

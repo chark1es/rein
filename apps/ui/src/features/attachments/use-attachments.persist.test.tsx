@@ -219,6 +219,34 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     await waitFor(() => expect(requested("begin_upload")).toBe(1), SLOW);
   });
 
+  it("says a file is kept once a reload could not lose it", async () => {
+    await load();
+    const waits: Record<string, boolean> = {};
+    const add = (name: string, size: number) => {
+      const file = new File([new Uint8Array(size)], name, { type: "text/plain" });
+      const [key = ""] = hook.addAttachmentFiles(TRAY, [file], clientNumbered(0) as never);
+      waits[name] = false;
+      void hook.whenAttachmentKept(TRAY, key).then(() => {
+        waits[name] = true;
+      });
+      return key;
+    };
+    // Small: storage has its bytes while the upload runs.
+    add("small.txt", 4);
+    // Too large for that, and the upload never ends here.
+    const large = add("large.txt", 900 * 1024);
+    await waitFor(() => expect(waits["small.txt"]).toBe(true), SLOW);
+    expect(waits["large.txt"]).toBe(false);
+    hook.discardAttachmentDrafts(TRAY, [large]);
+    await waitFor(() => expect(waits["large.txt"]).toBe(true), SLOW);
+
+    // Uploaded: its reference is stored.
+    daemon.commitAs = ID;
+    add("sent.txt", 900 * 1024);
+    await waitFor(() => expect(waits["sent.txt"]).toBe(true), SLOW);
+    expect(stored(TRAY)?.some((item) => item.blob?.id === ID)).toBe(true);
+  });
+
   it("uploads, names and stores what an image was readied into", async () => {
     vi.stubGlobal("createImageBitmap", async () => ({ width: 8, height: 8, close: () => {} }));
     const context = vi

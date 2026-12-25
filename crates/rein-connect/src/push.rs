@@ -208,16 +208,38 @@ pub struct PushMessage<'a> {
     pub data: BTreeMap<String, String>,
 }
 
+/// The `rein_alert` value of the frame that removes one thread's notification
+/// from an Android phone instead of showing one (ADR-269).
+pub const CLEAR_ALERT: &str = "clear";
+
+/// Whether `data` is that frame.
+pub fn is_clear(data: &BTreeMap<String, String>) -> bool {
+    data.get(rein_protocol::legacy::ALERT_FIELD)
+        .is_some_and(|marker| marker == CLEAR_ALERT)
+}
+
 impl PushMessage<'_> {
     /// The FCM HTTP v1 message body (ADR-051).
+    ///
+    /// A clear shows nothing, so it goes at normal priority: Android demotes
+    /// an app whose high-priority messages show nothing, which would delay its
+    /// approvals. A sleeping phone then gets it when it next wakes, so FCM
+    /// holds it for an hour. Late is safe: the phone compares it with what the
+    /// thread's notification shows. Not longer, because FCM drops everything it
+    /// holds for a phone, approvals too, once that is 100 messages (ADR-269).
     fn fcm_body(&self) -> serde_json::Value {
+        let (priority, ttl) = if is_clear(&self.data) {
+            ("NORMAL", "3600s")
+        } else {
+            ("HIGH", "300s")
+        };
         let mut body = serde_json::json!({
             "message": {
                 "token": self.token,
                 "data": self.data,
                 "android": {
-                    "priority": "HIGH",
-                    "ttl": "300s",
+                    "priority": priority,
+                    "ttl": ttl,
                 }
             }
         });
@@ -761,6 +783,22 @@ mod tests {
         assert!(body["message"].get("apns").is_none());
         // The display text is composed by the phone, not the server: a data
         // message has no notification block.
+        assert!(body["message"].get("notification").is_none());
+        assert_eq!(body["message"]["android"]["priority"], "HIGH");
+        assert_eq!(body["message"]["android"]["ttl"], "300s");
+    }
+
+    #[test]
+    fn a_clear_waits_for_a_sleeping_phone_instead_of_waking_it() {
+        let mut clear = message(PushPlatform::Android);
+        clear.data = BTreeMap::from([
+            ("rein_alert".to_string(), CLEAR_ALERT.to_string()),
+            ("thread_id".to_string(), "th_one".to_string()),
+            ("at".to_string(), "1".to_string()),
+        ]);
+        let body = clear.fcm_body();
+        assert_eq!(body["message"]["android"]["priority"], "NORMAL");
+        assert_eq!(body["message"]["android"]["ttl"], "3600s");
         assert!(body["message"].get("notification").is_none());
     }
 

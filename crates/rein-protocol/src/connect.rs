@@ -1617,6 +1617,20 @@ pub struct PushDeviceRegistration {
     /// App version, for diagnostics only.
     #[serde(default)]
     pub app_version: Option<String>,
+    /// Whether this phone wants an alert when a turn completes (ADR-269).
+    ///
+    /// `false` mutes only those: approvals, questions, failures and limits
+    /// always alert. Older clients omit it; unset means yes.
+    #[serde(default)]
+    pub finished: Option<bool>,
+    /// Whether this phone's build handles the quiet frame that removes one
+    /// thread's notification (ADR-269).
+    ///
+    /// The native shell says so, not the interface, which can be newer than
+    /// the shell it runs in. Older clients omit it; unset means no, and the
+    /// relay never sends the frame.
+    #[serde(default)]
+    pub clears: Option<bool>,
 }
 
 /// What this relay can do about push, and how many devices this account has.
@@ -1643,6 +1657,20 @@ pub struct ConnectPushStatus {
     /// client falls back to `configured` (the Android answer).
     #[serde(default)]
     pub platform_configured: Option<bool>,
+    /// Whether the caller's own device is alerted when a turn completes
+    /// (ADR-269); `true` for one that is not registered.
+    ///
+    /// Older relays omit it: they cannot mute those alerts, so unset means
+    /// every alert arrives whatever the phone asked for.
+    #[serde(default)]
+    pub finished: Option<bool>,
+    /// Whether a muted finish removes the thread's notification from the
+    /// caller's own device (ADR-269): the relay can send that frame and the
+    /// device registered a build that handles it.
+    ///
+    /// Older relays omit it; unset means the notification stays.
+    #[serde(default)]
+    pub clears: Option<bool>,
 }
 
 #[cfg(test)]
@@ -1650,6 +1678,26 @@ mod tests {
     use chrono::TimeZone as _;
 
     use super::*;
+
+    #[test]
+    fn finished_alerts_are_unset_from_an_older_phone_or_relay() {
+        let phone: PushDeviceRegistration = serde_json::from_value(serde_json::json!({
+            "device_id": "d1",
+            "token": "t",
+        }))
+        .expect("an older phone's registration still parses");
+        assert_eq!(phone.finished, None);
+        assert_eq!(phone.clears, None);
+        let relay: ConnectPushStatus = serde_json::from_value(serde_json::json!({
+            "configured": true,
+            "devices": 1,
+            "registered": true,
+            "platform_configured": true,
+        }))
+        .expect("an older relay's status still parses");
+        assert_eq!(relay.finished, None);
+        assert_eq!(relay.clears, None);
+    }
 
     #[test]
     fn account_trust_is_absent_from_older_relays_and_omitted_when_false() {

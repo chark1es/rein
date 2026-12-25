@@ -19918,3 +19918,137 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
 the thread's row); recreating a deleted branch without asking; `git worktree add --force`, which accepts a
 missing registration but also takes a branch another checkout uses; restoring on opening the thread, which
 would check out trees for people who only read.
+
+## ADR-269: A phone can mute finished turns and keep every other alert
+
+**Status:** Accepted (2026-12-25). Extends ADR-051 and ADR-052 (phone alerts), ADR-053 (Live Updates),
+ADR-219 (the outbox) and ADR-221 (registration). Ports the idea of t3code #53147.
+
+**Problem.** A phone had one switch for all alerts. Somebody running many threads took a buzz for every
+finished turn or missed approvals. Android puts all alerts in one channel, so the system cannot split them
+either.
+
+### Decision
+
+- **The choice is the phone's and the relay applies it.** `PushDeviceRegistration.finished` is optional,
+  and unset means yes. It is stored in `push_devices.finished` (migration 0023, default true). The daemon
+  does not change: it reports a transition once, for all phones.
+- **Only `completed` is muted.** Failures, limits, approvals, questions, sign-ins and Android's `working`
+  frame always go.
+- **A mixed group is split for a muted phone.** Finishes and failures that land together are one "N agents
+  finished" alert. A muted phone gets an alert built from the failures alone. Each phone's outbox row
+  therefore carries its own thread key and transitions, and all rows of an alert are still written in the
+  transaction that marks the transitions delivered.
+- **The choice is checked again before a send**, beside the sign-in check. A waiting finish is dropped when
+  the phone muted finishes since. The sealed alert's own state decides, so the outbox needs no new column;
+  a group that holds a failure has the state `failed` and goes.
+- **A muted finish clears the thread's notification on Android.** The phone gets a clear in place of the
+  finish: a data message with the thread, its computer and the time of the finish, and no title, project or
+  words. The phone removes the thread's notification without a sound and shows nothing. A muted group sends
+  one clear per finished thread.
+- **Only a build that asked gets one.** An older build would show the frame as an alert. The native shell
+  reports `clears` and the registration carries it (`PushDeviceRegistration.clears`, unset means no; stored
+  in `push_devices.clears`, migration 0024). The interface cannot answer for the shell, because an update
+  can put a newer interface in an older one. The relay checks again before each send. Other phones keep the
+  entry until the app next receives that computer's thread list, as after a Stop, and the settings page
+  says so there (`ConnectPushStatus.clears`).
+- **A clear never removes something newer.** Single alerts now carry `at`, the daemon's time of the
+  transition, and the phone keeps it inside the notification. A clear removes only an older Working, Needs
+  approval, question or limit of the same thread on the same computer. A turn that started again stays. So
+  does an unread failure, which is news of its own, and an entry with no time, from an older relay.
+- **In the outbox a clear is the finish** (ADR-219): same kind, transition, expiry and retries, written in
+  the same transaction and sent before the next turn's start. A finish muted while it waits becomes a clear.
+- **FCM gets it at normal priority and holds it for an hour**, where an alert is high priority with 5
+  minutes. Android demotes an app whose high-priority messages show nothing, which would delay approvals. A
+  sleeping phone gets the clear when it next wakes, and the time check makes late safe. Longer would risk
+  FCM's limit of 100 waiting messages, past which it drops them all.
+- **An iPhone needs none.** Its Live Activity is drawn by the app from the thread list; the relay never
+  updates it, so muting leaves nothing behind there. An answered "Needs approval" can stay in Notification
+  Centre. Removing it takes a background push, which the app does not declare, which iOS may delay or drop,
+  and which it does not deliver to an app the person closed.
+- **`ConnectPushStatus.finished` says the relay can do this.** An older relay omits it. The switch then
+  shows on, is disabled and names the reason, because every alert does arrive.
+- **The choice is part of the registration's fingerprint** (ADR-221), so a change is sent at once, and one
+  that failed is sent on the next visit.
+
+### Consequences
+
+- The clear needs the new store build and a relay with migration 0024. Without both, "Working" stays until
+  the app is next open, and an answered "Needs approval" stays in the tray.
+- A clear can be lost: FCM timed out, the phone was unreachable for over an hour, or the computer's clock
+  was set back during the turn. The entry then stays until the app is open, as before.
+- A relay from before this version that shares the database still sends every alert, and no clears.
+
+**Rejected.** Sending the finish and letting the phone hide it (installed builds would show it, and iOS
+shows an alert without asking the app); withholding `working` from a muted phone (it would lose Live Updates
+altogether); a separate Android channel (needs a store build and does nothing for an iPhone); muting in the
+daemon (its setting covers all phones); a second alert for muted phones in its own transaction (a failure
+between the two would mark the transition delivered with one phone never told).
+
+## ADR-270: Android shares land in a draft through a private inbox, and the app trusts CAs the person installed
+
+**Status:** Accepted (2026-12-25). Extends ADR-154 (the chooser wait), ADR-221 (replayed intents) and ADR-260 (the
+share sheet); amends the mobile note of ADR-010. Ports t3code #4021, #47252 and #25730. The owner approved
+the certificate change.
+
+**Problem.** A screenshot, link or log on the phone could not be sent to rein from another app. And a
+self-hosted rein-connect behind a private certificate authority worked in Chrome on an Android phone, but
+not in the app, which trusted only the system's authorities.
+
+### Decision: shares
+
+- **Everything in the intent is the other app's word.** Any app can send one, and can skip the manifest's
+  type filters by naming the activity. `ShareRules` therefore checks again: at most 10 files, 50 MiB each and
+  100 MiB in the inbox, five shares waiting, 256 Ki characters of text, and images, text, PDFs, archives and
+  plain data only. Sizes are counted while copying, never believed. Names are for display; files are
+  stored under numbers chosen here.
+- **Only another app's `content:` address is read.** `file:` and rein's own providers would hand rein its own
+  private files, because the read happens with rein's rights. The authority is compared without its
+  user-id prefix, and the system is asked who owns the provider. rein also leaves itself out of its own
+  share sheet.
+- **Copied at once, off the main thread, into `no_backup/share-inbox`.** The read grant ends with the
+  activity. A share is written as `<id>.part` and renamed when whole. One cut short by a kill keeps its
+  words and says its files are missing. Two copy threads and a two-minute limit keep an app that never
+  answers from stopping the next share.
+- **The inbox lets go last.** The page marks the words done once they are saved in the draft, and each file
+  once the tray's own storage holds it (`whenAttachmentKept`: its bytes while small, else its reference
+  after the upload). An app killed before that asks again at the next start, for what is left. A share
+  nobody placed goes after seven days.
+- **The person picks where, and presses Start.** The ordinary "New thread in…" chooser opens, with the wait a
+  window capture uses. The words go under what the draft holds. Nothing is sent. Closing the chooser
+  offers it again for ten seconds, then drops the share.
+- **A replay is not a share.** A launch from Recents (ADR-221) and an activity Android made again both carry
+  the intent that first opened the app, so a share is taken only from a fresh launch or `onNewIntent`.
+
+### Decision: certificates
+
+The release network config lists `user` beside `system`. The trade-off, plainly:
+
+- Whoever holds the key of an authority installed on the phone (an employer, a school, a debugging proxy,
+  someone who talked the person into installing one) and sits on its network path can read and change the
+  app's HTTPS to rein-connect, **sign-in tokens included**.
+- They can then do what ADR-097 says whoever controls the relay can: use the account, and give the phone
+  another key for one of its computers. Sessions stay end-to-end encrypted between the keys the two
+  sides hold. A computer paired directly (`reind pair --direct`) is not affected: its key came from
+  the QR code and rein-connect is not involved.
+- Naming `user` also turns off Android's certificate transparency check, on by default from Android 17, for
+  every host. A certificate wrongly issued by a public authority is no longer refused for that reason.
+- Interface updates are not affected. They use compiled-in roots and are signed (ADR-120).
+
+It needs no new permission, and Android itself warns when such an authority is installed. A
+`<domain-config>` cannot narrow it: the person types the server's address at run time.
+
+### Consequences
+
+- The native files change the phone's OTA fingerprint: both need a store build. An older shell has no inbox
+  and the page asks it nothing.
+- **iPhone is the next step for shares.** It needs a share extension target, an App Group and a provisioning
+  profile only the owner can make (docs/mobile.md). The page's side is ready for it. Certificates need
+  nothing there: iOS already trusts an installed root once the person turns on full trust for it.
+- Video and audio are not offered: the agents rein drives take pictures and files.
+- A share goes to a new thread's draft. Adding to an existing thread is left out until someone asks.
+
+**Rejected.** Handing the page the `content:` address (the grant dies with the activity, and the page would
+read it with rein's rights); keeping shares in the cache folder, which Android may empty; putting text
+straight into the last draft; forcing certificate transparency on, which refuses exactly the private
+certificates this is for; a switch in the app, since the config is fixed at build time.

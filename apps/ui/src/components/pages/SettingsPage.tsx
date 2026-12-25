@@ -40,12 +40,14 @@ import {
 } from "@/features/notifications/channel";
 import {
   type DeviceAlertsState,
+  deviceFinishedAlertsEnabled,
   deviceLiveUpdatesEnabled,
   deviceLiveUpdatesSupported,
   deviceLiveUpdatesUsable,
   disableDeviceAlerts,
   enableDeviceAlerts,
   readDeviceAlerts,
+  setDeviceFinishedAlerts,
   setDeviceLiveUpdates,
 } from "@/features/notifications/devicePush";
 import {
@@ -689,6 +691,7 @@ function NotificationsForm() {
   const [device, setDevice] = useState<DeviceAlertsState | null>(null);
   const [deviceBusy, setDeviceBusy] = useState(false);
   const [liveUpdates, setLiveUpdates] = useState(deviceLiveUpdatesEnabled);
+  const [finishedAlerts, setFinishedAlerts] = useState(deviceFinishedAlertsEnabled);
   const alertsShell = deviceAlertsShell();
   const liveShell = deviceLiveUpdatesSupported();
   const [glance, setGlance] = useState<GlanceSupport | null>(null);
@@ -781,6 +784,17 @@ function NotificationsForm() {
     void setDeviceLiveUpdates(next);
   };
 
+  const changeFinishedAlerts = async (next: boolean) => {
+    if (deviceBusy) return;
+    setFinishedAlerts(next);
+    setDeviceBusy(true);
+    try {
+      setDevice(await setDeviceFinishedAlerts(next));
+    } finally {
+      setDeviceBusy(false);
+    }
+  };
+
   const changeDeviceAlerts = async (next: boolean) => {
     if (deviceBusy) return;
     setDeviceBusy(true);
@@ -799,6 +813,10 @@ function NotificationsForm() {
     ? NOTIFICATION_ROWS
     : NOTIFICATION_ROWS.filter((row) => row !== "hostOffline");
   const availabilityNote = deviceAvailabilityNote(device);
+  const deviceOn = device?.enabled === true && device.permission === "granted";
+  // A Connect server that cannot mute them sends every finished turn.
+  const relayTooOldToMute = device?.canMuteFinished === false;
+  const finishedShown = finishedAlerts || relayTooOldToMute;
 
   return (
     <div className="q-form">
@@ -899,13 +917,33 @@ function NotificationsForm() {
               </div>
               <div className="ctl">
                 <Toggle
-                  checked={device?.enabled === true && device?.permission === "granted"}
+                  checked={deviceOn}
                   label={t("notifications.deviceNotifications")}
                   disabled={!deviceToggleUsable(device, signedIn, deviceBusy)}
                   onChange={(next) => void changeDeviceAlerts(next)}
                 />
               </div>
             </div>
+            {deviceOn ? (
+              <div className="q-field">
+                <div className="lab">
+                  <div className="t">{t("notifications.finishedAlerts")}</div>
+                  <div className="s">
+                    {relayTooOldToMute
+                      ? t("notifications.finishedAlertsRelayTooOld")
+                      : t("notifications.finishedAlertsHint")}
+                  </div>
+                </div>
+                <div className="ctl">
+                  <Toggle
+                    checked={finishedShown}
+                    label={t("notifications.finishedAlertsLabel")}
+                    disabled={device.canMuteFinished !== true || deviceBusy}
+                    onChange={(next) => void changeFinishedAlerts(next)}
+                  />
+                </div>
+              </div>
+            ) : null}
             {liveShell ? (
               <div className="q-field">
                 <div className="lab">
@@ -941,6 +979,13 @@ function NotificationsForm() {
                   />
                 </div>
               </div>
+            ) : null}
+            {liveShell &&
+            deviceOn &&
+            liveUpdates &&
+            !finishedShown &&
+            device.clearsMuted === false ? (
+              <p className="q-field-note q-muted">{t("notifications.finishedAlertsLive")}</p>
             ) : null}
             {liveShell && !deviceLiveUpdatesUsable(device) ? (
               <p className="q-field-note q-muted">{t("notifications.liveUpdatesNeedDevice")}</p>
