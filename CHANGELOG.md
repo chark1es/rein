@@ -91,7 +91,8 @@ All notable changes to rein are recorded here. The format follows
   haven't installed yet is not downloaded again after a relaunch. `reind update` also keeps going when
   the network drops for a moment.
 - **News about a watched pull request waits for the agent's turn to end.** It then arrives as one
-  message about the current state. Before, each change queued a turn of its own.
+  message about the current state, also after a restart or when the agent watches the pull request
+  again. Before, each change queued a turn of its own.
 - **Text from a pull request reaches the agent marked as other people's words.** Titles, comments and
   check names are quoted, so a comment cannot pass for your instructions.
 - **A bot's comment is news when the bot rewrites it.** "Review in progress" notices no longer start
@@ -200,6 +201,8 @@ All notable changes to rein are recorded here. The format follows
 - **The Pull requests page no longer uses threads of other projects.** It could hand a pull request
   to an agent in another repository, and push that thread's branch to the wrong remote.
 - **"Review requested" no longer shows on every pull request.**
+- **A failed read no longer brings back an old approval as new** on Bitbucket and Azure DevOps, and on
+  Azure DevOps a second conversation started by the same person is no longer missed.
 - **Requested changes no longer stay after the same reviewer approves**, on GitHub, Gitea and Forgejo.
 - **A known merge conflict is not announced again each time the base branch moves.**
 - **Gitea and Forgejo:** drafts no longer read as having conflicts, inline comments keep their own
@@ -208,7 +211,12 @@ All notable changes to rein are recorded here. The format follows
 - **A half-written pull request or issue comment stays** when you look at something else, and so does
   text you type while the last comment is being posted. Saving an
   issue's title no longer discards an unsaved description.
-- **GitHub issue lists are no longer nearly empty** in repositories with many pull requests.
+- **GitHub issue lists are no longer nearly empty** in repositories with many pull requests. When GitHub
+  refuses the search they need, the list says so instead of looking complete.
+- **A slow forge no longer holds back what it already answered.** Pull requests and issues open without
+  reviewers, line counts or linked pull requests when those take more than 3 seconds.
+- **Stop works while a message is still being prepared.** Pressing it while photos were made ready for an
+  ACP agent such as Antigravity did nothing, and the agent did the whole job. The message is now not sent.
 - **Files with conflict markers are no longer committed.** After a stash, squash or cherry-pick
   conflict, rein names the files still to resolve instead of committing `<<<<<<<` and pushing it.
 - **A commit that a hook rejects leaves your staging as it was.** Hunks chosen with `git add -p`
@@ -242,9 +250,9 @@ All notable changes to rein are recorded here. The format follows
   what you can do. It never changes or moves the damaged file.
 - **Codex turns on GPT-6 models show a cost.** New turns are priced; turns already recorded without a
   cost stay that way unless you set a price for the model.
-- **Imported MCP servers arrive as you had them.** A server you had turned off stays off on this
-  computer, WebSocket servers are no longer offered as HTTP, and tokens and headers your Codex, Claude
-  Code or OpenCode settings take from environment variables come along. If a variable is not set,
+- **Imported MCP servers arrive as you had them.** A server you had turned off, also in Claude Code's
+  `/mcp`, stays off on this computer, WebSocket servers are no longer offered as HTTP, and tokens and
+  headers your Codex, Claude Code or OpenCode settings take from environment variables come along. If a variable is not set,
   the server says which one. The import list shows all of this before you import, and names the
   WebSocket servers it leaves out. Import also finds servers Claude Code keeps for one project and settings
   moved with `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
@@ -254,7 +262,8 @@ All notable changes to rein are recorded here. The format follows
 - **A short provider retry no longer pauses a thread.** A 429 that OpenCode gets past by itself, or a
   Codex account reaching 100% on a turn that still finishes, no longer marks the thread as
   rate-limited or sends an extra "continue" later. An overloaded service or an empty balance no
-  longer reads as a usage limit in OpenCode.
+  longer reads as a usage limit in OpenCode. A reset time that has already passed no longer resumes a
+  Codex thread at once.
 - **Codex says which files it wants to change.** The approval names them, on the phone and in
   notifications too, for its subagents as well.
 - **Changing an OpenCode thread's permission mode reaches its subagents.** If a running one could not

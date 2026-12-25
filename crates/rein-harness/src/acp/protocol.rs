@@ -1631,19 +1631,11 @@ pub(crate) fn u64_field(value: &Value, names: &[&str]) -> u64 {
         .unwrap_or(0)
 }
 
-/// Trims and bounds a tool output for its row; `None` when it is blank.
+/// Trims and bounds a tool output for its row; `None` when it is blank. An
+/// update need not say what kind of tool it is for, so each is cut as a
+/// command's output.
 fn preview(text: &str) -> Option<String> {
-    let text = text.trim();
-    (!text.is_empty()).then(|| truncate(text, 2_000))
-}
-
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut truncated: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    truncated.push('…');
-    truncated
+    (!text.trim().is_empty()).then(|| crate::command_output::preview(text, None))
 }
 
 #[cfg(test)]

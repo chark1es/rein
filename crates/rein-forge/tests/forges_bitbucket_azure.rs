@@ -1487,7 +1487,10 @@ async fn azure_reads_pull_requests_diff_threads_and_checks() {
     assert_eq!(thread.side, ForgeDiffSide::Right);
     assert!(!thread.resolved);
     assert_eq!(thread.comments.len(), 2);
-    assert_eq!(thread.comments[1].in_reply_to.as_deref(), Some("1"));
+    // Azure starts each thread's comments at 1.
+    assert_eq!(comments.comments[0].comment_id, "102:1");
+    assert_eq!(thread.comments[0].comment_id, "101:1");
+    assert_eq!(thread.comments[1].in_reply_to.as_deref(), Some("101:1"));
 
     let checks = client.list_checks(&repo, 7).await.unwrap();
     assert_eq!(checks.head_sha, AZ_HEAD);
@@ -1687,6 +1690,10 @@ async fn azure_rejects_a_malformed_comment_id() {
         "0",
         "2147483648",
         "99999999999999999999",
+        // A comment of another thread.
+        "102:1",
+        "101:",
+        "101:1:1",
     ] {
         let error = client
             .reply(&repo, 7, Some("101"), comment_id, "Fixed.")
@@ -1808,6 +1815,38 @@ async fn azure_missing_change_entries_are_unknown_not_empty() {
     let diff = client.get_diff(&repo, 7, 1, 10).await.unwrap();
     assert!(diff.files.is_empty());
     assert!(!diff.has_more);
+}
+
+/// The reviewers come from the pull request itself. A read of it that fails
+/// must not look like "nobody reviewed": the next good one would make every
+/// old approval new to a watch.
+#[tokio::test]
+async fn a_failed_reviewer_read_fails_the_comment_read() {
+    for (status, readable) in [(502, false), (403, true)] {
+        let server = MockServer::start().await;
+        for (at, response) in [
+            ("/pullrequests/(7|42)$", ResponseTemplate::new(status)),
+            (
+                "/(threads|comments)$",
+                ResponseTemplate::new(200).set_body_json(json!({"value": [], "values": []})),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path_regex(at))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+        let azure = AzureDevOpsClient::new(&format!("{}/acme", server.uri()), "pat", 120).unwrap();
+        let page = azure.list_comments(&azure_repo(&server.uri()), 7).await;
+        assert_eq!(page.is_ok(), readable, "Azure, HTTP {status}: {page:?}");
+
+        let bitbucket = BitbucketClient::new(&server.uri(), "token", None, 120).unwrap();
+        let page = bitbucket
+            .list_comments(&bitbucket_repo(&server.uri()), 42)
+            .await;
+        assert_eq!(page.is_ok(), readable, "Bitbucket, HTTP {status}: {page:?}");
+    }
 }
 
 #[tokio::test]
@@ -1962,7 +2001,7 @@ async fn azure_writes_replies_comments_and_pull_requests() {
             "lastUpdatedDate": "2024-05-01T12:00:00.000Z",
             "commentType": "text"
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -1998,16 +2037,19 @@ async fn azure_writes_replies_comments_and_pull_requests() {
 
     let client = AzureDevOpsClient::new(&format!("{}/acme", server.uri()), "pat", 120).unwrap();
     let repo = azure_repo(&server.uri());
-    let reply = client
-        .reply(&repo, 7, Some("101"), "1", "Fixed.")
-        .await
-        .unwrap();
-    assert_eq!(reply.comment_id, "5");
-    assert_eq!(reply.thread_id.as_deref(), Some("101"));
-    assert_eq!(reply.in_reply_to.as_deref(), Some("1"));
+    // An id as rein lists it now, and one an open app still holds.
+    for parent in ["101:1", "1"] {
+        let reply = client
+            .reply(&repo, 7, Some("101"), parent, "Fixed.")
+            .await
+            .unwrap();
+        assert_eq!(reply.comment_id, "101:5");
+        assert_eq!(reply.thread_id.as_deref(), Some("101"));
+        assert_eq!(reply.in_reply_to.as_deref(), Some("101:1"));
+    }
 
     let comment = client.create_comment(&repo, 7, "Thanks!").await.unwrap();
-    assert_eq!(comment.comment_id, "6");
+    assert_eq!(comment.comment_id, "104:6");
     assert_eq!(comment.body, "Thanks!");
 
     let opened = client

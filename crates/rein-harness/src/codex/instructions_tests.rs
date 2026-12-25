@@ -618,6 +618,59 @@ async fn a_value_registered_before_a_refusal_keeps_the_block_out_of_the_re_send(
     run.finish().await;
 }
 
+/// A Stop pressed while Codex refuses the field: nothing runs, so the turn is
+/// not asked for again.
+#[tokio::test]
+async fn a_stop_during_the_refusal_keeps_the_turn_from_being_sent_again() {
+    let fake = Fake {
+        refuse: true,
+        ..Fake::default()
+    };
+    let mut run = Run::start(
+        fake,
+        "0.179.0",
+        Some(block("<rein_core>x</rein_core>")),
+        false,
+    )
+    .await;
+    let stop = run.session.interrupt_handle().expect("a handle");
+    // The block is checked for the refused frame, then again for the re-send.
+    let calls = AtomicUsize::new(0);
+    run.session
+        .guard_instructions(InstructionGuard::new(move |_| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                futures::executor::block_on(stop.interrupt()).expect("stop");
+            }
+            false
+        }));
+    let error = run
+        .session
+        .send(UserInput {
+            text: "hello".into(),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect_err("stopped before the re-send");
+    assert!(
+        matches!(error, crate::HarnessError::NotSent { .. }),
+        "{error:?}"
+    );
+    assert_eq!(run.frames("turn/start").len(), 1);
+    // The Stop is spent: the next prompt runs to its end.
+    let next = run.turn("again").await;
+    assert!(
+        next.iter().any(|event| matches!(
+            event,
+            HarnessEvent::TurnCompleted {
+                status: rein_protocol::TurnStatus::Completed,
+                ..
+            }
+        )),
+        "{next:?}"
+    );
+    run.finish().await;
+}
+
 /// Council A A5: a changed set is only staged. A `/compact` carries no set,
 /// so nothing reports it; the next plain turn carries it and only that
 /// turn's acceptance reports the delivery the daemon records.

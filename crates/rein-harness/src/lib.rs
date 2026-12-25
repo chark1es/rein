@@ -35,6 +35,7 @@ mod antigravity;
 mod attachments;
 mod claude_code;
 mod codex;
+mod command_output;
 pub mod commands;
 mod context;
 pub use context::is_context_overflow;
@@ -55,6 +56,7 @@ pub mod prompt_suggestions;
 pub mod registry;
 pub mod setup;
 pub mod stats;
+mod stop_gate;
 #[cfg(test)]
 mod test_scripts;
 mod tool_summary;

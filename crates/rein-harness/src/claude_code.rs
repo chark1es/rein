@@ -631,6 +631,7 @@ impl Harness for ClaudeCodeHarness {
             shutting_down,
             deliberate_shutdown,
             interrupt_requested,
+            stop_gate: Arc::default(),
             stderr: stderr_ring,
             shared,
             mcp_config,
@@ -662,6 +663,7 @@ pub struct ClaudeCodeSession {
     shutting_down: Arc<AtomicBool>,
     deliberate_shutdown: Arc<AtomicBool>,
     interrupt_requested: Arc<AtomicBool>,
+    stop_gate: Arc<StopGate>,
     stderr: StderrRing,
     shared: Arc<Mutex<SharedState>>,
     mcp_config: Option<tempfile::NamedTempFile>,
@@ -1058,7 +1060,7 @@ impl ClaudeCodeSession {
                 message: "session is shut down".into(),
             });
         }
-        self.interrupt_requested.store(false, Ordering::SeqCst);
+        self.stop_gate.prepare(&self.interrupt_requested);
         self.restore_thread_mode().await;
 
         let mut attachments = input.attachments;
@@ -1073,14 +1075,27 @@ impl ClaudeCodeSession {
             .filter(|id| !id.trim().is_empty())
             .map(|_| fresh_message_uuid());
         let frame = user_frame(input.text, attachments, prompt_uuid.clone()).await?;
-        // Checked after the last wait before the write: a Stop during any of
-        // them must keep the prompt from Claude.
-        if self.interrupt_requested.load(Ordering::SeqCst) {
-            return Err(HarnessError::NotSent {
-                harness: self.kind,
-                message: "stopped before sending the prompt".into(),
-            });
-        }
+        // After the last wait before the write: a Stop during any of them
+        // must keep the prompt from Claude.
+        let (stop_gate, stopped) = (self.stop_gate.clone(), self.interrupt_requested.clone());
+        let kind = self.kind;
+        stop_gate
+            .write(&stopped, self.write_prompt(frame, prompt_uuid))
+            .await
+            .unwrap_or_else(|| {
+                Err(HarnessError::NotSent {
+                    harness: kind,
+                    message: "stopped before sending the prompt".into(),
+                })
+            })
+    }
+
+    /// Records a prompt and queues its frame.
+    async fn write_prompt(
+        &mut self,
+        frame: Vec<u8>,
+        prompt_uuid: Option<String>,
+    ) -> Result<(), HarnessError> {
         self.first_send = false;
         // The last kept chain entry is the boundary a truncating resume cuts
         // at. It is the previous turn's assistant reply, or the previous prompt
@@ -1169,7 +1184,18 @@ impl HarnessSession for ClaudeCodeSession {
             }
             state.admission.begin(id.clone(), steer_id.to_owned());
         }
-        match self.write_frame(bytes).await {
+        let (stop_gate, stopped) = (self.stop_gate.clone(), self.interrupt_requested.clone());
+        let kind = self.kind;
+        let written = stop_gate
+            .write(&stopped, self.write_frame(bytes))
+            .await
+            .unwrap_or_else(|| {
+                Err(HarnessError::NotSent {
+                    harness: kind,
+                    message: "stopped before sending the steer".into(),
+                })
+            });
+        match written {
             Ok(()) => Ok(crate::SteerWrite::Pending),
             Err(error) => {
                 let held = {
@@ -1234,15 +1260,19 @@ impl HarnessSession for ClaudeCodeSession {
         let kind = self.kind;
         let sender = self.stdin_tx.as_ref()?.downgrade();
         let interrupt_requested = self.interrupt_requested.clone();
+        let stop_gate = self.stop_gate.clone();
         let shared = self.shared.clone();
         let completion = self.completion.clone();
         Some(crate::InterruptHandle::new(move || {
             let interrupt_requested = interrupt_requested.clone();
+            let stop_gate = stop_gate.clone();
             let sender = sender.upgrade();
             let shared = shared.clone();
             let completion = completion.as_ref().and_then(|tx| tx.upgrade());
             async move {
-                interrupt_requested.store(true, Ordering::SeqCst);
+                // Sent to Claude either way: it can be running a turn it
+                // began by itself while rein's prompt is prepared.
+                stop_gate.stop(&interrupt_requested);
                 // The turn already ended and only a steer kept its result.
                 // A Stop drops what Claude has not read yet (T3 marks it
                 // cancelled), so the held result settles the turn now
@@ -3430,6 +3460,7 @@ done
             shutting_down: Arc::new(AtomicBool::new(false)),
             deliberate_shutdown: Arc::new(AtomicBool::new(false)),
             interrupt_requested: Arc::new(AtomicBool::new(false)),
+            stop_gate: Arc::default(),
             stderr: StderrRing::new(),
             shared: Arc::new(Mutex::new(SharedState::new())),
             mcp_config: None,
@@ -3459,6 +3490,41 @@ done
             matches!(error, HarnessError::NotSent { .. }),
             "a frame the writer never accepted is not an uncertain transport failure: {error:?}"
         );
+        session.shutdown().await.expect("shutdown");
+    }
+
+    /// A Stop while the prompt's images are read keeps it from Claude, and
+    /// the start attachments stay for the next prompt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_while_attachments_are_prepared_writes_no_prompt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let slow = dir.path().join("photo.png");
+        crate::test_scripts::hold_reader(&slow);
+        let (stdin_tx, mut stdin) = mpsc::channel(8);
+        let mut session = closed_session();
+        session.stdin_tx = Some(stdin_tx);
+        session.first_send = true;
+        let stop = session.interrupt_handle().expect("a handle");
+        let mut send = session.send(UserInput {
+            text: "hello".into(),
+            attachments: vec![AttachmentRef {
+                id: "blob-1".to_string().into(),
+                path: slow.clone(),
+                media_type: "image/png".into(),
+            }],
+        });
+        assert!(futures::poll!(send.as_mut()).is_pending());
+        stop.interrupt().await.expect("stop");
+        let release = crate::test_scripts::let_go(&slow);
+        let error = send.await.expect_err("stopped before the write");
+        assert!(matches!(error, HarnessError::NotSent { .. }), "{error:?}");
+        release.join().expect("release");
+        assert!(session.first_send);
+        assert!(!lock(&session.shared).prompt_open);
+        let frame = stdin.try_recv().expect("the interrupt");
+        assert!(String::from_utf8_lossy(&frame).contains("interrupt"));
+        assert!(stdin.try_recv().is_err(), "no prompt was written");
         session.shutdown().await.expect("shutdown");
     }
 

@@ -83,6 +83,16 @@ const PR_STATE_MAX_BACKOFF: chrono::TimeDelta = chrono::TimeDelta::hours(6);
 const SHELL_LINK_WINDOW: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 /// Shell calls remembered so none links twice.
 const SHELL_LINKS_KEPT: usize = 256;
+/// The waits before a PR opened from a shell is read again. The call names it
+/// only once, and a forge can need a moment to show a new PR.
+#[cfg(not(test))]
+const SHELL_LINK_RETRIES: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+];
+#[cfg(test)]
+const SHELL_LINK_RETRIES: [Duration; 3] = [Duration::from_millis(50); 3];
 
 /// One durable thread → pull request link.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,6 +396,10 @@ pub struct StoredPrWatch {
     pub grant: Option<WatchGrant>,
     /// When the watch started (or last restarted).
     pub watched_at: chrono::DateTime<chrono::Utc>,
+    /// What the watcher had been told, as JSON, while news still waits for
+    /// its thread. `None` when nothing waits: the first read after a restart
+    /// is then the baseline.
+    pub told: Option<String>,
 }
 
 /// The outside grant that asked for a watched PR's turn.
@@ -642,9 +656,14 @@ pub enum WatchStart {
         /// The PR already conflicts with its base.
         conflicting: bool,
     },
-    /// The PR is watched, but its first read failed or waits out a rate
-    /// limit. The next good read becomes the baseline.
-    Unread(String),
+    /// The PR is watched, but this read failed or waits out a rate limit.
+    Unread {
+        /// Why it could not be read.
+        reason: String,
+        /// The thread already watched it, so the next good read is compared
+        /// with what it was told last. A new watch starts at that read.
+        known: bool,
+    },
     /// The PR has already merged or closed, so nothing is watched.
     Ended(PrLinkEnd),
 }
@@ -676,9 +695,14 @@ impl WatchStart {
                 };
                 return format!("{pull} is already {end}, so it is not watched.");
             }
-            Self::Unread(reason) => {
+            Self::Unread { reason, known } => {
+                let missed = if *known {
+                    "What changed since the last message still comes."
+                } else {
+                    "What changes before the next good read is not reported."
+                };
                 return format!(
-                    "Watching {pull}; a change starts a turn in this thread. Its state could not be read yet ({reason}). What changes before the next good read is not reported."
+                    "Watching {pull}; a change starts a turn in this thread. Its state could not be read yet ({reason}). {missed}"
                 );
             }
             Self::Watching {
@@ -888,19 +912,29 @@ impl PrLinkService {
     }
 
     /// Links pull requests the agent opened from its shell. Only one an
-    /// account can read is linked.
+    /// account can read is linked; a read that fails is tried again.
     async fn link_opened_pulls(&self, thread_id: &ThreadId, opened: Vec<(ForgeRepoRef, u32)>) {
         if self.sink.is_subagent(thread_id).await {
             return;
         }
         for (repo, number) in opened {
-            if let Err(error) = self.link(thread_id, None, &repo, number).await {
+            let mut waits = SHELL_LINK_RETRIES.iter();
+            while let Err(error) = self.link(thread_id, None, &repo, number).await {
+                let wait = match error {
+                    PrLinkError::Forge(_) | PrLinkError::Journal(_) => waits.next(),
+                    _ => None,
+                };
                 tracing::debug!(
                     %error,
                     repo = %repo.full_name(),
                     pr = number,
+                    again = wait.is_some(),
                     "could not link a pull request opened from the shell"
                 );
+                let Some(wait) = wait else {
+                    break;
+                };
+                tokio::time::sleep(*wait).await;
             }
         }
     }
@@ -932,9 +966,10 @@ impl PrLinkService {
     /// Reloads every watch the journal holds.
     ///
     /// A watch outlives the daemon, and so does its grant: a restart neither
-    /// drops the watch nor restores it with a wider ceiling. Baselines are not
-    /// stored, so the first read after a restart becomes the new baseline
-    /// instead of replaying changes that happened while rein was closed.
+    /// drops the watch nor restores it with a wider ceiling. A baseline is
+    /// stored only while news waits for the thread, and that news comes after
+    /// the restart. Otherwise the first read becomes the new baseline instead
+    /// of replaying changes that happened while rein was closed.
     pub async fn restore_watches(&self) {
         let rows = match self.journal.pr_watches().await {
             Ok(rows) => rows,
@@ -958,10 +993,23 @@ impl PrLinkService {
                     number: row.number,
                 };
                 let generation = watches.allocate_generation();
+                let seen = row
+                    .told
+                    .as_deref()
+                    .and_then(|told| match serde_json::from_str::<Seen>(told) {
+                        Ok(seen) => Some(seen),
+                        Err(error) => {
+                            tracing::warn!(%error, pr = key.number, "could not read what a PR watch was told");
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
                 watches.prs.entry(key).or_default().watchers.insert(
                     row.thread_id.as_str().to_owned(),
                     ThreadWatch {
                         generation,
+                        held: seen.baseline.is_some(),
+                        seen,
                         grant: row.grant,
                         ..ThreadWatch::default()
                     },
@@ -1000,6 +1048,9 @@ impl PrLinkService {
                             number: key.number,
                             grant: watch.grant.clone(),
                             watched_at: now,
+                            told: watch
+                                .owed()
+                                .and_then(|seen| serde_json::to_string(seen).ok()),
                         })
                 })
                 .collect()
@@ -1519,13 +1570,16 @@ impl PrLinkService {
     }
 
     /// Starts watching a linked PR and takes the baseline snapshot now.
+    ///
+    /// The person asks here, so the agent hears nothing of the answer: a
+    /// thread that already watched the PR keeps everything it was not told.
     pub async fn watch(
         &self,
         thread_id: &ThreadId,
         repo: &ForgeRepoRef,
         number: u32,
     ) -> Result<(), PrLinkError> {
-        self.watch_with_grant(thread_id, repo, number, None)
+        self.watch_for(thread_id, repo, number, None, false)
             .await
             .map(|_| ())
     }
@@ -1534,7 +1588,8 @@ impl PrLinkService {
     ///
     /// The grant and its ceiling are kept on the watcher: every wake it causes
     /// re-checks the grant and starts its turn at no more than this ceiling.
-    /// The answer says what the watch starts from.
+    /// The answer says what the watch starts from, and it is the agent that
+    /// reads it: checks, conflicts and the PR's state are told that way.
     pub async fn watch_with_grant(
         &self,
         thread_id: &ThreadId,
@@ -1542,19 +1597,31 @@ impl PrLinkService {
         number: u32,
         grant: Option<WatchGrant>,
     ) -> Result<WatchStart, PrLinkError> {
-        let outcome = self
-            .watch_with_grant_unpersisted(thread_id, repo, number, grant)
-            .await;
-        self.persist_watches().await;
-        outcome
+        self.watch_for(thread_id, repo, number, grant, true).await
     }
 
-    async fn watch_with_grant_unpersisted(
+    async fn watch_for(
         &self,
         thread_id: &ThreadId,
         repo: &ForgeRepoRef,
         number: u32,
         grant: Option<WatchGrant>,
+        tells_agent: bool,
+    ) -> Result<WatchStart, PrLinkError> {
+        let outcome = self
+            .watch_unpersisted(thread_id, repo, number, grant, tells_agent)
+            .await;
+        self.persist_watches().await;
+        outcome
+    }
+
+    async fn watch_unpersisted(
+        &self,
+        thread_id: &ThreadId,
+        repo: &ForgeRepoRef,
+        number: u32,
+        grant: Option<WatchGrant>,
+        tells_agent: bool,
     ) -> Result<WatchStart, PrLinkError> {
         let record = self
             .journal
@@ -1586,7 +1653,7 @@ impl PrLinkService {
             }
             _ => {}
         }
-        let generation = {
+        let (generation, known) = {
             let mut watches = self.lock_watches();
             let fresh = watches.allocate_generation();
             let watched = watches.prs.entry(key.clone()).or_default();
@@ -1598,86 +1665,48 @@ impl PrLinkService {
                     ..ThreadWatch::default()
                 });
             watch.generation = fresh;
+            watch.failed_reads = 0;
             // A re-watch never widens a watch. The caller's turn names its own
             // grant when it has one (a wake carries the watch's grant forward);
             // a caller with none (the person) leaves the existing grant in
             // place, so a wake turn that lost the triple cannot clear it.
-            watch.grant = grant.clone().or_else(|| watch.grant.clone());
-            watch.generation
+            watch.grant = grant.or_else(|| watch.grant.clone());
+            (watch.generation, watch.seen.baseline.is_some())
         };
         drop(hold);
 
         // A rate limit belongs to the account and the PR, so the watch must
         // not spend three requests while the poller is waiting out the pause.
-        // The first poll after the pause takes the baseline instead.
+        // The first poll after the pause takes the baseline instead, or tells
+        // a thread that watched before what changed since its last message.
         if self.paused(&key) {
-            let mut watches = self.lock_watches();
-            let fresh = watches.allocate_generation();
-            if let Some(watch) = watches
-                .prs
-                .get_mut(&key)
-                .and_then(|watched| watched.watchers.get_mut(thread_id.as_str()))
-            {
-                watch.seen = Seen::default();
-                watch.failed_reads = 0;
-                watch.generation = fresh;
-                watch.grant = grant.clone().or_else(|| watch.grant.clone());
-            }
             tracing::debug!(
                 repo = %repo.full_name(),
                 pr = number,
                 "PR watch waits out a rate-limit pause before its first read"
             );
-            return Ok(WatchStart::Unread(
-                "the forge's rate limit is used up".into(),
-            ));
+            return Ok(WatchStart::Unread {
+                reason: "the forge's rate limit is used up".into(),
+                known,
+            });
         }
 
         // The first read is this watcher's baseline: events that happened
-        // before it started watching are not news. Other watchers keep their
-        // own baseline, and a pause the poller recorded survives this
-        // watcher's arrival. A transient failure leaves the watch running;
-        // its first successful read becomes the baseline.
+        // before it started watching are not news. A thread that watched
+        // already keeps what it was not told ([`ThreadWatch::watch_again`]).
+        // Other watchers keep their own baseline, and a pause the poller
+        // recorded survives this watcher's arrival. A transient failure
+        // leaves the watch running; the next successful read decides.
         let read = self.read_full(&record.account_id, repo, number).await;
         let start = match &read {
             Ok(snapshot) => WatchStart::of(snapshot),
-            Err(error) => WatchStart::Unread(error.message()),
+            Err(error) => WatchStart::Unread {
+                reason: error.message(),
+                known,
+            },
         };
+        let viewer = self.source.account_login(&record.account_id);
         match read {
-            Ok(snapshot)
-                if matches!(
-                    snapshot.summary.state,
-                    ForgePrState::Merged | ForgePrState::Closed
-                ) =>
-            {
-                // A merged or closed PR will never change in a way the watch
-                // reports, so there is nothing to watch: end it now rather
-                // than polling it forever. Unless a poll applied a newer
-                // state while this read was in flight — an undelivered merge
-                // wake may be waiting to retry, and this read must not delete
-                // the watcher that will deliver it.
-                let current = {
-                    let watches = self.lock_watches();
-                    watches
-                        .prs
-                        .get(&key)
-                        .and_then(|watched| watched.watchers.get(thread_id.as_str()))
-                        .map(|watch| watch.generation)
-                };
-                match current {
-                    Some(current) if current == generation => {
-                        self.remove_watch(&key, thread_id);
-                    }
-                    Some(_) => {
-                        tracing::debug!(
-                            repo = %repo.full_name(),
-                            pr = number,
-                            "discarding a terminal PR watch read a poll overtook"
-                        );
-                    }
-                    None => {}
-                }
-            }
             Ok(snapshot) => {
                 let mut watches = self.lock_watches();
                 let WatchRegistry {
@@ -1694,7 +1723,8 @@ impl PrLinkService {
                         // A poll applied a fresher snapshot while this read
                         // was in flight. Writing this one would move the
                         // baseline backwards and make the next poll report
-                        // the same change again.
+                        // the same change again, or delete the watcher that
+                        // still has to deliver a merge.
                         tracing::debug!(
                             repo = %repo.full_name(),
                             pr = number,
@@ -1702,9 +1732,18 @@ impl PrLinkService {
                         );
                         return Ok(start);
                     }
-                    watch.seen = Seen::starting_at(snapshot);
-                    watch.failed_reads = 0;
                     watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
+                    // A merged or closed PR will never change in a way the
+                    // watch reports: it ends now rather than being polled
+                    // forever, unless the agent still has to hear something.
+                    let ended = is_over(&snapshot);
+                    let owes = watch.watch_again(snapshot, viewer.as_deref(), tells_agent);
+                    if ended && !owes {
+                        watched.watchers.remove(thread_id.as_str());
+                        if watched.watchers.is_empty() {
+                            prs.remove(&key);
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -2040,7 +2079,6 @@ impl PrLinkService {
                 message,
                 ends_watch,
                 generation,
-                previous,
                 grant,
             } = wake;
             match self.sink.wake(&thread_id, message, grant).await {
@@ -2064,6 +2102,9 @@ impl PrLinkService {
                         "ending a PR watch whose grant was revoked"
                     );
                     self.remove_watch_if(key, &thread_id, generation);
+                    // One that was watched again meanwhile stays, with
+                    // another grant, and has not been told this.
+                    self.restore_failed_wake(key, &thread_id, generation);
                 }
                 Err(WakeError::Retry(error)) => {
                     // The agent never saw these events. Keep the previous
@@ -2074,7 +2115,7 @@ impl PrLinkService {
                         %error,
                         "PR watch wake failed; retrying on the next poll"
                     );
-                    self.restore_failed_wake(key, &thread_id, generation, previous);
+                    self.restore_failed_wake(key, &thread_id, generation);
                 }
             }
         }
@@ -2150,6 +2191,7 @@ impl PrLinkService {
         else {
             return;
         };
+        watch.take_delivering(generation);
         if watch.generation == generation {
             watch.failed_wakes = 0;
         }
@@ -2161,13 +2203,7 @@ impl PrLinkService {
     /// events. A wake that never reached the thread leaves the previous
     /// snapshot in place, so the next poll sees the same change and tries
     /// again. Retries are bounded like failed reads.
-    fn restore_failed_wake(
-        &self,
-        key: &PrKey,
-        thread_id: &ThreadId,
-        generation: u64,
-        previous: Seen,
-    ) {
+    fn restore_failed_wake(&self, key: &PrKey, thread_id: &ThreadId, generation: u64) {
         let mut watches = self.lock_watches();
         let WatchRegistry {
             prs,
@@ -2179,18 +2215,21 @@ impl PrLinkService {
         let Some(watch) = watched.watchers.get_mut(thread_id.as_str()) else {
             return;
         };
-        if watch.generation != generation {
-            // The thread re-watched while this wake was being delivered. Its
-            // new baseline is fresher than the snapshot this poll was about,
-            // so there is nothing to restore or retry for that watcher.
-            tracing::debug!(
-                thread = %thread_id,
-                pr = key.number,
-                "discarding a failed PR wake a re-watch overtook"
-            );
-            return;
+        // A thread that watched again meanwhile still has not heard this, and
+        // its answer moved the kept state along. A watcher that replaced the
+        // one this wake was for has nothing to put back.
+        match watch.take_delivering(generation) {
+            Some(previous) => watch.seen = previous,
+            None if watch.generation != generation => {
+                tracing::debug!(
+                    thread = %thread_id,
+                    pr = key.number,
+                    "discarding a failed PR wake a new watch overtook"
+                );
+                return;
+            }
+            None => {}
         }
-        watch.seen = previous;
         watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
         watch.failed_wakes += 1;
         if watch.failed_wakes >= MAX_FAILED_WAKES {
@@ -2247,7 +2286,6 @@ impl PrLinkService {
                     ),
                     ends_watch: true,
                     generation: watch.generation,
-                    previous: watch.seen.clone(),
                     grant: watch.grant.clone(),
                 })
             })
@@ -2329,7 +2367,11 @@ struct WatchedPr {
 struct ThreadWatch {
     /// What this watcher knows, and so what is not news to it.
     seen: Seen,
-    /// The thread was busy at the last poll, so its news still waits.
+    /// The wake on its way to the thread, by its generation, and what the
+    /// watcher knew before it. That comes back when the wake is not delivered.
+    delivering: Option<(u64, Seen)>,
+    /// The thread was busy at the last poll, or watched the PR again with
+    /// something untold, so its news still waits.
     held: bool,
     failed_reads: u32,
     /// Consecutive wakes that never reached the thread.
@@ -2342,9 +2384,58 @@ struct ThreadWatch {
     grant: Option<WatchGrant>,
 }
 
+impl ThreadWatch {
+    /// Applies the read of a watch request, and says whether the agent still
+    /// has something to hear.
+    ///
+    /// A first watch starts at `snapshot`. Watching again drops nothing that
+    /// waits: only what the answer tells the agent (`tells_agent`) counts as
+    /// told, and that leaves reviews and comments.
+    fn watch_again(
+        &mut self,
+        snapshot: PrSnapshot,
+        viewer: Option<&str>,
+        tells_agent: bool,
+    ) -> bool {
+        if self.seen.baseline.is_none() {
+            self.seen = Seen::starting_at(snapshot);
+            return false;
+        }
+        if !tells_agent {
+            // The next read works out whether there was any.
+            self.held = true;
+            return true;
+        }
+        if let Some((_, previous)) = &mut self.delivering {
+            previous.answered(&snapshot);
+        }
+        self.seen.answered(&snapshot);
+        self.held = self.seen.baseline.as_ref().is_some_and(|baseline| {
+            !events_between(baseline, &snapshot, viewer, false, false).is_empty()
+        });
+        self.held || self.delivering.is_some()
+    }
+
+    /// What the watcher was told, while something is still owed to it.
+    fn owed(&self) -> Option<&Seen> {
+        match &self.delivering {
+            Some((_, previous)) => Some(previous),
+            None => (self.held || self.failed_wakes > 0).then_some(&self.seen),
+        }
+        .filter(|seen| seen.baseline.is_some())
+    }
+
+    /// Takes back the state kept for the wake of `generation`.
+    fn take_delivering(&mut self, generation: u64) -> Option<Seen> {
+        self.delivering
+            .take_if(|(wake, _)| *wake == generation)
+            .map(|(_, previous)| previous)
+    }
+}
+
 /// Everything one watcher has been told. It moves as a whole: a wake that
 /// was not delivered puts all of it back.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Seen {
     /// This watcher's last successful read. `None` until its first read
     /// succeeds, so a watcher added while the poll is in flight starts from
@@ -2367,10 +2458,22 @@ impl Seen {
             baseline: Some(snapshot),
         }
     }
+
+    /// The agent read the answer to a watch request: it knows the checks, the
+    /// conflict and the state in `snapshot`, but no new review or comment.
+    fn answered(&mut self, snapshot: &PrSnapshot) {
+        let Some(told) = self.baseline.take() else {
+            return;
+        };
+        *self = Self::starting_at(PrSnapshot {
+            comments: told.comments,
+            ..snapshot.clone()
+        });
+    }
 }
 
 /// The checks of one commit that passed.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PassedChecks {
     head: String,
     names: BTreeSet<String>,
@@ -2384,9 +2487,6 @@ struct Wake {
     /// whole `send_message`, and a re-watch in that window creates a watcher
     /// this wake must not end or touch.
     generation: u64,
-    /// What the watcher knew before this poll, kept so a failed wake can be
-    /// retried by the next poll.
-    previous: Seen,
     /// The grant the watching thread holds for this work.
     grant: Option<WatchGrant>,
 }
@@ -2417,10 +2517,7 @@ impl WatchedPr {
         busy: &HashSet<String>,
         next_generation: &AtomicU64,
     ) -> Vec<Wake> {
-        let terminal = matches!(
-            snapshot.summary.state,
-            ForgePrState::Merged | ForgePrState::Closed
-        );
+        let terminal = is_over(&snapshot);
 
         let mut wakes = Vec::new();
         let mut ended = Vec::new();
@@ -2439,6 +2536,11 @@ impl WatchedPr {
                 continue;
             }
             watch.failed_reads = 0;
+            // The last wake is still on its way. Should it fail, the next
+            // read has to see everything since before it.
+            if watch.delivering.is_some() {
+                continue;
+            }
             watch.held = !terminal && watch.seen.baseline.is_some() && busy.contains(thread);
             if watch.held {
                 continue;
@@ -2505,12 +2607,12 @@ impl WatchedPr {
             // A comment-only cap is not applied here: the watcher stays until
             // the wake is delivered, so a failed final wake is retried like a
             // terminal one. `deliver` removes it after a delivered wake.
+            watch.delivering = Some((watch.generation, previous));
             wakes.push(Wake {
                 thread_id: ThreadId::new(thread.clone()),
                 message,
                 ends_watch: terminal || comment_only_wakes >= MAX_COMMENT_ONLY_WAKES,
                 generation: watch.generation,
-                previous,
                 grant: watch.grant.clone(),
             });
         }
@@ -2526,8 +2628,16 @@ impl WatchedPr {
     }
 }
 
+/// Whether the PR merged or closed, so nothing more is reported about it.
+fn is_over(snapshot: &PrSnapshot) -> bool {
+    matches!(
+        snapshot.summary.state,
+        ForgePrState::Merged | ForgePrState::Closed
+    )
+}
+
 /// The state a watch compares against.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PrSnapshot {
     summary: ForgePrSummary,
     mergeable: ForgeMergeable,
@@ -4459,6 +4569,165 @@ mod tests {
         assert!(news(&service, &sink).await.is_empty());
     }
 
+    fn alice_commented(source: &MockSource) {
+        source.set(|state| {
+            state.comments = comments(vec![comment("c1", "alice", "Use a map")], Vec::new());
+        });
+    }
+
+    /// An agent watches again from inside its turn. The answer tells it about
+    /// the checks, so only the comment that was held is left to say.
+    #[tokio::test]
+    async fn watching_again_during_a_turn_keeps_the_comments_it_was_not_told() {
+        use ForgeCheckStatus::Failure;
+        let (service, source, sink) = service().await;
+        let thread_id = thread("th_busy_rewatch");
+        watched(&service, &sink, &thread_id).await;
+        sink.set_busy(&thread_id, true);
+        alice_commented(&source);
+        set_checks(
+            &source,
+            "sha-1",
+            vec![check("build", Failure, Some(true), Some(3))],
+        );
+        assert!(news(&service, &sink).await.is_empty());
+
+        // Twice, and once more while the forge does not answer.
+        for error in [None, None, Some(PrSourceError::Transient("offline".into()))] {
+            source.set(|state| state.error = error);
+            service
+                .watch_with_grant(&thread_id, &repo(), 7, None)
+                .await
+                .expect("re-watch");
+        }
+        source.set(|state| state.error = None);
+        assert!(service.holds_news(&thread_id));
+
+        sink.set_busy(&thread_id, false);
+        service.poll_held(&thread_id).await;
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].1.contains("alice commented"), "{wakes:?}");
+        assert!(!wakes[0].1.contains("Checks failed"), "{wakes:?}");
+        assert!(news(&service, &sink).await.is_empty());
+    }
+
+    /// The person's own request answers the person: the agent has heard
+    /// nothing, so all of its news stays.
+    #[tokio::test]
+    async fn the_person_watching_again_keeps_all_held_news() {
+        use ForgeCheckStatus::Failure;
+        let (service, source, sink) = service().await;
+        let thread_id = thread("th_person_rewatch");
+        watched(&service, &sink, &thread_id).await;
+        sink.set_busy(&thread_id, true);
+        alice_commented(&source);
+        set_checks(
+            &source,
+            "sha-1",
+            vec![check("build", Failure, Some(true), Some(3))],
+        );
+        assert!(news(&service, &sink).await.is_empty());
+        service.watch(&thread_id, &repo(), 7).await.expect("watch");
+
+        sink.set_busy(&thread_id, false);
+        service.poll_held(&thread_id).await;
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].1.contains("alice commented"), "{wakes:?}");
+        assert!(wakes[0].1.contains("Checks failed"), "{wakes:?}");
+    }
+
+    /// The answer says the PR merged, which ends a watch, but not that
+    /// someone commented before.
+    #[tokio::test]
+    async fn watching_a_merged_pr_again_still_tells_the_held_comment() {
+        let (service, source, sink) = service().await;
+        let thread_id = thread("th_merged_rewatch");
+        watched(&service, &sink, &thread_id).await;
+        sink.set_busy(&thread_id, true);
+        alice_commented(&source);
+        assert!(news(&service, &sink).await.is_empty());
+        source.set(|state| {
+            state.pr = detail(ForgePrState::Merged, "sha-1", ForgeMergeable::Mergeable);
+        });
+        let start = service
+            .watch_with_grant(&thread_id, &repo(), 7, None)
+            .await
+            .expect("re-watch");
+        assert!(!start.is_watching());
+
+        sink.set_busy(&thread_id, false);
+        service.poll_held(&thread_id).await;
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].1.contains("alice commented"), "{wakes:?}");
+        assert!(!service.is_watched(&thread_id));
+    }
+
+    /// The wake with the comment fails after the thread watched again.
+    #[tokio::test]
+    async fn a_failed_wake_survives_watching_again() {
+        let (service, source, sink) = service().await;
+        let thread_id = thread("th_failed_wake_kept");
+        watched(&service, &sink, &thread_id).await;
+        alice_commented(&source);
+        let (started, release) = sink.gate_next_wake();
+        sink.fail_next_wakes(1);
+        let service_for_poll = Arc::clone(&service);
+        let poll = tokio::spawn(async move { service_for_poll.poll_once().await });
+        started.await.expect("the wake is waiting");
+        service
+            .watch_with_grant(&thread_id, &repo(), 7, None)
+            .await
+            .expect("re-watch");
+        // A poll meanwhile does not take the comment as told either.
+        service.poll_once().await;
+        release.send(()).expect("release the wake");
+        poll.await.expect("poll finished");
+        assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
+
+        let told = news(&service, &sink).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("alice commented"), "{told:?}");
+        assert!(news(&service, &sink).await.is_empty());
+    }
+
+    /// Only news that waits is stored: a restart brings it, and says nothing
+    /// of what a thread without any missed while rein was closed.
+    #[tokio::test]
+    async fn held_news_survives_a_restart() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("journal.db");
+        let (busy, idle) = (thread("th_restart_busy"), thread("th_restart_idle"));
+        {
+            let journal: Arc<dyn Journal> =
+                Arc::new(SqliteJournal::connect(&path).await.expect("journal"));
+            let (service, source, sink) = service_with_journal(journal);
+            watched(&service, &sink, &busy).await;
+            watched(&service, &sink, &idle).await;
+            sink.set_busy(&busy, true);
+            alice_commented(&source);
+            service.poll_once().await;
+            assert_eq!(sink.wakes().len(), 1, "{:?}", sink.wakes());
+        }
+
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::connect(&path).await.expect("reopen journal"));
+        let (service, source, sink) = service_with_journal(journal);
+        sink.add(&busy);
+        sink.add(&idle);
+        alice_commented(&source);
+        service.restore_watches().await;
+        service.poll_once().await;
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert_eq!(wakes[0].0, busy.as_str());
+        assert!(wakes[0].1.contains("alice commented"), "{wakes:?}");
+        service.poll_once().await;
+        assert_eq!(sink.wakes().len(), 1);
+    }
+
     #[tokio::test]
     async fn a_merge_reaches_a_busy_thread_at_once() {
         let (service, source, sink) = service().await;
@@ -4525,6 +4794,38 @@ mod tests {
         let opened = service.opened_from_shell(&child, &call("t2", now));
         service.link_opened_pulls(&child, opened).await;
         assert!(service.records(&child).await.expect("links").is_empty());
+    }
+
+    /// The call names its pull request once, so a read that fails right then
+    /// must not lose the link.
+    #[tokio::test]
+    async fn a_failed_read_does_not_lose_a_pull_request_opened_from_the_shell() {
+        let (service, source, sink) = service().await;
+        let thread_id = thread("th_shell_retry");
+        sink.add(&thread_id);
+        source.set(|state| state.error = Some(PrSourceError::Transient("offline".into())));
+        let linking = {
+            let (service, thread_id) = (Arc::clone(&service), thread_id.clone());
+            tokio::spawn(async move {
+                service
+                    .link_opened_pulls(&thread_id, vec![(repo(), 7)])
+                    .await;
+            })
+        };
+        while source.get_pr_calls() < 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        source.set(|state| state.error = None);
+        linking.await.expect("linked");
+        assert_eq!(service.records(&thread_id).await.expect("links").len(), 1);
+
+        // One that stays unreadable ends.
+        source.set(|state| state.error = Some(PrSourceError::Permanent("no such PR".into())));
+        source.reset_calls();
+        service
+            .link_opened_pulls(&thread_id, vec![(repo(), 8)])
+            .await;
+        assert_eq!(source.get_pr_calls(), 1 + SHELL_LINK_RETRIES.len());
     }
 
     #[tokio::test]
@@ -4958,9 +5259,12 @@ mod tests {
             );
         });
 
-        // The first thread watches again before the poll. Its fresh baseline
-        // starts now, but the second thread still has not seen the failure.
-        service.watch(&first, &repo(), 7).await.expect("re-watch");
+        // The first thread's agent watches again before the poll. The answer
+        // tells it about the failure; the second thread still has not seen it.
+        service
+            .watch_with_grant(&first, &repo(), 7, None)
+            .await
+            .expect("re-watch");
         service.poll_once().await;
 
         let wakes = sink.wakes();
@@ -6612,7 +6916,7 @@ mod tests {
             );
         });
         service
-            .watch(&thread_id, &repo(), 7)
+            .watch_with_grant(&thread_id, &repo(), 7, None)
             .await
             .expect("re-watch");
 
@@ -6766,8 +7070,9 @@ mod tests {
             "a watch must not read checks while the PR is paused"
         );
 
-        // The first poll after the pause takes the baseline, so a change that
-        // happened before it is not replayed as news.
+        // The first poll after the pause takes the new watch's baseline, so a
+        // change that happened before it is not replayed there as news. The
+        // thread that watched before still has not heard of it.
         service.clear_pause(&repo(), 7);
         source.set(|state| {
             state.checks = checks(
@@ -6781,7 +7086,9 @@ mod tests {
             );
         });
         service.poll_once().await;
-        assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert_eq!(wakes[0].0, "th_pause_watch_a");
 
         // A failure that happens after that baseline is news for each watch.
         source.set(|state| {
@@ -6796,9 +7103,9 @@ mod tests {
             );
         });
         service.poll_once().await;
-        assert_eq!(sink.wakes().len(), 2, "{:?}", sink.wakes());
+        assert_eq!(sink.wakes().len(), 3, "{:?}", sink.wakes());
         service.poll_once().await;
-        assert_eq!(sink.wakes().len(), 2);
+        assert_eq!(sink.wakes().len(), 3);
     }
 
     #[tokio::test]

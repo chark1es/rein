@@ -66,6 +66,22 @@ pub fn parse_reset_time(value: &Value, now: DateTime<Utc>) -> Option<DateTime<Ut
     }
 }
 
+/// A limit a snapshot said was reached, until one says that it no longer is.
+#[derive(Debug)]
+pub(super) struct Reached {
+    /// The snapshot's `limitId`; an account can have several limits.
+    pub limit: Value,
+    pub reset_at: Option<DateTime<Utc>>,
+}
+
+/// Whether a snapshot that hit no limit shows room in a window. One without
+/// any window says nothing.
+pub(super) fn rate_limit_free(params: &Value) -> bool {
+    ["primary", "secondary"]
+        .iter()
+        .any(|key| params["rateLimits"][*key]["usedPercent"].is_number())
+}
+
 /// Returns the reset time when a rate-limit snapshot says the account is out.
 ///
 /// `None` means the snapshot is an ordinary utilisation update and must not

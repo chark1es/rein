@@ -270,6 +270,7 @@ impl EventStream {
         let mut deadline = tokio::time::Instant::now() + silence;
         // Subscribed first, then read: anything newer than the reads arrives
         // on this stream.
+        self.ctx.read_rules();
         let mut pending: Option<Reconcile> =
             Some(Box::pin(reconcile(self.ctx.clone(), Duration::ZERO)));
         loop {
@@ -595,24 +596,21 @@ impl StreamContext {
     /// Keeps the permission rules in step with OpenCode's agents and with the
     /// subagents that start, beside the stream.
     fn follow_rules(&self) {
-        let (news, children) = {
-            let mut tracker = lock(&self.subagents);
-            let news = tracker.take_rules_news();
-            let children = if news.agents_changed {
-                tracker.children()
-            } else {
-                Vec::new()
-            };
-            (news, children)
-        };
+        let news = lock(&self.subagents).take_rules_news();
         if news.agents_changed {
-            let rules = self.rules.clone();
-            tokio::spawn(async move { rules.refresh(children).await });
+            self.read_rules();
         }
         for child in news.adopt {
             let rules = self.rules.clone();
             tokio::spawn(async move { rules.adopt(child).await });
         }
+    }
+
+    /// Reads the agents' rules again, beside the stream.
+    fn read_rules(&self) {
+        let children = lock(&self.subagents).children();
+        let rules = self.rules.clone();
+        tokio::spawn(async move { rules.refresh(children).await });
     }
 
     async fn decline_form(&self, form: &DeclinedForm) {
@@ -852,6 +850,16 @@ mod tests {
 
     /// [`follow`] with its own timing.
     fn follow_with(url: &str, since: Option<i64>, timing: StreamTiming) -> Running {
+        follow_ruled(url, since, timing, |rules| rules)
+    }
+
+    /// [`follow_with`], its permission rules set up by `rules`.
+    fn follow_ruled(
+        url: &str,
+        since: Option<i64>,
+        timing: StreamTiming,
+        rules: impl FnOnce(SessionRules) -> SessionRules,
+    ) -> Running {
         let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
         lock(&parser).adopt_session(OWN);
         if let Some(since) = since {
@@ -866,13 +874,13 @@ mod tests {
                 password: "pw".into(),
                 parser: parser.clone(),
                 subagents: Arc::default(),
-                rules: Arc::new(SessionRules::new(
+                rules: Arc::new(rules(SessionRules::new(
                     reqwest::Client::new(),
                     url.to_owned(),
                     "pw".into(),
                     "/work".into(),
                     events_tx.downgrade(),
-                )),
+                ))),
                 timing,
             },
             workload: Weak::new(),
@@ -953,6 +961,47 @@ mod tests {
 
     fn is_end(event: &HarnessEvent) -> bool {
         matches!(event, HarnessEvent::TurnCompleted { .. })
+    }
+
+    /// A config edit while the stream was down sent an `agent.updated` nobody
+    /// got: the new stream reads the rules again.
+    #[tokio::test]
+    async fn a_reconnect_reads_the_permission_rules_again() {
+        let fake = fake(Arc::new(|path, nth| match path {
+            "/api/event" => Reply::Events {
+                events: vec![connected()],
+                hold: nth > 1,
+            },
+            "/api/plugin" => Reply::Json(
+                200,
+                json!({ "data": [{ "id": "opencode.config.agent", "state": { "status": "active" } }] }),
+            ),
+            "/api/agent" => {
+                let effect = if nth == 1 { "ask" } else { "deny" };
+                Reply::Json(
+                    200,
+                    json!({ "data": [{ "id": "build", "permissions": [
+                        { "action": "*", "resource": "*", "effect": "allow" },
+                        { "action": "shell", "resource": "rm *", "effect": effect },
+                    ] }] }),
+                )
+            }
+            _ => Reply::Json(200, json!({ "data": [] })),
+        }))
+        .await;
+        let _running = follow_ruled(&fake.url, None, timing(), |rules| {
+            rules.opened(OWN, rein_protocol::RuntimeMode::FullAccess)
+        });
+        let session = format!("/api/session/{OWN}");
+        let written = || lock(&fake.log).iter().filter(|at| **at == session).count();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while written() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the changed rules are written");
+        assert!(fake.count("/api/event") >= 2);
     }
 
     /// t3code #39134: the end OpenCode sent while the stream was down is

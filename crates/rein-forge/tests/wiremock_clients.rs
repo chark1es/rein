@@ -360,6 +360,97 @@ async fn github_list_survives_a_refused_row_query() {
     server.verify().await;
 }
 
+/// The rows are known once REST answered. A GraphQL quota that is used up, or
+/// a slow answer, must not hold them back until the app gives up.
+#[tokio::test]
+async fn github_list_does_not_wait_for_a_slow_row_query() {
+    let rows = json!({"data": {"repository": {}}});
+    let reset = (chrono::Utc::now().timestamp() + 50).to_string();
+    for (response, reads) in [
+        (
+            json_body(rows.clone())
+                .insert_header("x-ratelimit-resource", "graphql")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", reset.as_str()),
+            // The first read learns that the quota is gone.
+            2,
+        ),
+        (
+            json_body(rows).set_delay(std::time::Duration::from_secs(20)),
+            1,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/repos/acme/widget/pulls"))
+            .respond_with(json_body(json!([github_pr_summary()])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/graphql"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+        for _ in 0..reads {
+            let started = std::time::Instant::now();
+            let page = client
+                .list_prs(
+                    &repo(ForgeKind::GitHub, &server.uri()),
+                    &ForgePrFilter::Open,
+                    1,
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.prs.len(), 1);
+            assert!(started.elapsed() < std::time::Duration::from_secs(8));
+        }
+        server.verify().await;
+    }
+}
+
+/// The same for what the detail adds to a pull request already read.
+#[tokio::test]
+async fn github_detail_does_not_wait_for_slow_reviews() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls/42"))
+        .respond_with(json_body(github_pr_detail()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls/42/reviews"))
+        .respond_with(json_body(json!([])).set_delay(std::time::Duration::from_secs(20)))
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let started = std::time::Instant::now();
+    let pr = client
+        .get_pr(&repo(ForgeKind::GitHub, &server.uri()), 42)
+        .await
+        .unwrap();
+    assert_eq!(pr.summary.number, 42);
+    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+}
+
+/// A 200 that is no list says nothing about the comments.
+#[tokio::test]
+async fn a_github_answer_that_is_no_list_fails_the_comment_read() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(json_body(json!({"message": "try again"})))
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let error = client
+        .list_comments(&repo(ForgeKind::GitHub, &server.uri()), 42)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ForgeError::Parse(_)), "{error:?}");
+}
+
 /// A reviewer who asked for changes and then approved is one approving
 /// reviewer in the detail; the comment page keeps both reviews.
 #[tokio::test]
@@ -1127,6 +1218,40 @@ async fn a_failed_gitea_review_read_fails_the_comment_read() {
             .await;
         assert_eq!(page.is_ok(), readable, "HTTP {status}: {page:?}");
     }
+}
+
+/// A later page that is refused leaves the list incomplete. Only the first
+/// page can say that this token has no such list.
+#[tokio::test]
+async fn a_refused_later_gitea_page_fails_the_comment_read() {
+    let server = MockServer::start().await;
+    let reviews = "/api/v1/repos/acme/widget/pulls/5/reviews";
+    let next = format!("<{}{reviews}?limit=50&page=2>; rel=\"next\"", server.uri());
+    for (at, page, response) in [
+        ("/issues/5/comments$", "1", json_body(json!([]))),
+        (
+            "/pulls/5/reviews$",
+            "1",
+            json_body(json!([{"id": 11, "user": {"login": "bob"}, "state": "APPROVED", "submitted_at": "2024-05-01T11:00:00Z"}]))
+                .insert_header("link", next.as_str()),
+        ),
+        ("/pulls/5/reviews$", "2", ResponseTemplate::new(403)),
+        ("/reviews/11/comments$", "1", json_body(json!([]))),
+        ("/pulls/5/comments$", "1", json_body(json!([]))),
+    ] {
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(at))
+            .and(wiremock::matchers::query_param("page", page))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+    let client = GiteaClient::new(ForgeKind::Gitea, &server.uri(), "token", 120).unwrap();
+    let error = client
+        .list_comments(&repo(ForgeKind::Gitea, &server.uri()), 5)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ForgeError::Parse(_)), "{error:?}");
 }
 
 /// The same for GitLab's approvals, which the watch compares as reviews.

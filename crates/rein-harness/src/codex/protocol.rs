@@ -62,7 +62,7 @@ pub struct CodexParser {
     /// The account ran out by its last snapshot, and when it says capacity
     /// returns. Only a turn that then fails on a limit uses it (ADR-252): the
     /// request that reached 100% still answers, and credits can carry on.
-    pending_limit: Option<Option<DateTime<Utc>>>,
+    pending_limit: Option<limit::Reached>,
     error_seen: bool,
     /// Paces the proof of life sent for reasoning, which rein does not show
     /// (ADR-201).
@@ -526,8 +526,21 @@ impl CodexParser {
     /// the thread: the turn may still complete, and only its failure says
     /// otherwise.
     fn on_rate_limits(&mut self, params: &Value) {
+        let id = &params["rateLimits"]["limitId"];
         if let Some(reset_at) = limit::rate_limit_hit(params, Utc::now()) {
-            self.pending_limit = Some(reset_at);
+            self.pending_limit = Some(limit::Reached {
+                limit: id.clone(),
+                reset_at,
+            });
+        } else if limit::rate_limit_free(params)
+            && self
+                .pending_limit
+                .as_ref()
+                .is_some_and(|reached| reached.limit == *id)
+        {
+            // The window it named is over; its clock says nothing about the
+            // next refusal.
+            self.pending_limit = None;
         }
     }
 
@@ -570,8 +583,16 @@ impl CodexParser {
             }
             self.limit_seen = true;
             self.state = AgentState::RateLimited;
-            // The snapshot's clock is structured, the message's is prose.
-            let reset_at = self.pending_limit.flatten().or(signal.reset_at);
+            // The snapshot's clock is structured, the message's is prose. A
+            // time that has passed is no reset any more: a resume at it would
+            // run at once into the same limit.
+            let now = Utc::now();
+            let reset_at = self
+                .pending_limit
+                .as_ref()
+                .and_then(|reached| reached.reset_at)
+                .filter(|reset| *reset > now)
+                .or(signal.reset_at.filter(|reset| *reset > now));
             return vec![HarnessEvent::LimitHit {
                 reset_at,
                 auto_resume: reset_at.is_some(),
@@ -722,7 +743,7 @@ impl CodexParser {
             item["aggregatedOutput"]
                 .as_str()
                 .filter(|output| !output.trim().is_empty())
-                .map(|output| command_preview(output.trim()))
+                .map(|output| crate::command_output::preview(output, None))
         } else {
             None
         };
@@ -1712,23 +1733,6 @@ fn value_preview(value: &Value) -> String {
     }
 }
 
-/// Keep the verdict at the end of long test runs. Redact before slicing so
-/// a token whose prefix falls outside the preview cannot leak its suffix.
-/// The daemon also applies its live-value redactor before selecting activity.
-fn command_preview(text: &str) -> String {
-    let text = rein_forge::redact(text);
-    if text.chars().nth(OUTPUT_PREVIEW_CHARS).is_none() {
-        return text;
-    }
-    const TAIL: usize = 512;
-    let mut preview: String = text.chars().take(OUTPUT_PREVIEW_CHARS - TAIL - 1).collect();
-    preview.push('…');
-    if let Some((start, _)) = text.char_indices().rev().nth(TAIL - 1) {
-        preview.push_str(&text[start..]);
-    }
-    preview
-}
-
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
@@ -2486,7 +2490,7 @@ mod session_tests {
 
     fn exhausted() -> Value {
         json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
-            "primary":{"usedPercent":100,"resetsAt":1_794_805_200},"rateLimitReachedType":"primary"}}})
+            "primary":{"usedPercent":100,"resetsAt":4_102_444_800},"rateLimitReachedType":"primary"}}})
     }
 
     fn limits(events: &[HarnessEvent]) -> Vec<Option<i64>> {
@@ -2510,7 +2514,7 @@ mod session_tests {
             (end("completed", Value::Null), vec![]),
             (end("interrupted", Value::Null), vec![]),
             (end("failed", json!({"message":"upstream failure"})), vec![]),
-            (end("failed", limited.clone()), vec![Some(1_794_805_200)]),
+            (end("failed", limited.clone()), vec![Some(4_102_444_800)]),
         ] {
             let mut parser = CodexParser::new();
             assert!(parser.push_value(&exhausted()).is_empty());
@@ -2520,6 +2524,61 @@ mod session_tests {
             let later = parser.push_value(&json!({"method":"turn/completed","params":{
                 "turn":{"id":"u","status":"failed","error":limited}}}));
             assert_eq!(limits(&later), [None], "{end}");
+        }
+    }
+
+    /// Credits carried the turn past a full window. What it names is over by
+    /// the time they run out: a resume then would run into the same refusal.
+    #[test]
+    fn a_reset_that_is_over_never_beats_the_failures_own() {
+        let snapshot = |limit: &str, primary: Value| {
+            json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
+                "limitId":limit,"primary":primary}}})
+        };
+        let full = |reset: i64| json!({"usedPercent":100,"resetsAt":reset});
+        let future = 4_102_444_800;
+        for (snapshots, message, expected) in [
+            // The clock has passed.
+            (
+                vec![snapshot("codex", full(1_700_000_000))],
+                "resets at 2099-11-13T15:00:00Z",
+                Some(4_098_265_200),
+            ),
+            (
+                vec![snapshot("codex", full(1_700_000_000))],
+                "try later",
+                None,
+            ),
+            (vec![], "resets at 2020-11-13T15:00:00Z", None),
+            // The window has room again.
+            (
+                vec![
+                    snapshot("codex", full(future)),
+                    snapshot("codex", json!({"usedPercent":3,"resetsAt":future})),
+                ],
+                "try later",
+                None,
+            ),
+            // Another limit's room, or an update without a window, says
+            // nothing about it.
+            (
+                vec![
+                    snapshot("codex", full(future)),
+                    snapshot("image", json!({"usedPercent":3})),
+                    snapshot("codex", Value::Null),
+                ],
+                "try later",
+                Some(future),
+            ),
+        ] {
+            let mut parser = CodexParser::new();
+            for snapshot in &snapshots {
+                parser.push_value(snapshot);
+            }
+            let events = parser.push_value(&json!({"method":"turn/completed","params":{"turn":{
+                "id":"t","status":"failed",
+                "error":{"message":message,"codexErrorInfo":"usageLimitExceeded"}}}}));
+            assert_eq!(limits(&events), [expected], "{snapshots:?} {message}");
         }
     }
 
