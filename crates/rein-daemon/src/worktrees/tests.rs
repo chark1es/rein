@@ -229,6 +229,117 @@ async fn managers(
     (tracker, threads, subagents)
 }
 
+/// An update from 2.9.1, which recorded neither the branch, when rein made up
+/// its name, nor the token of a thread's worktree. The thread that worked in it
+/// goes on, also on a branch its agent switched to, and with a repository that
+/// was moved and repaired since. All the evidence there is stands in the files
+/// 2.9.1 wrote: the thread's row, the token, the claim, and `worktrees.db`.
+#[tokio::test]
+async fn a_thread_goes_on_in_its_worktree_after_an_update() {
+    for moved in [false, true] {
+        let fixture = Fixture::new();
+        let data = fixture.data_dir();
+        std::fs::create_dir_all(&data).expect("data");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let harness: Arc<dyn Harness> = Arc::new(FakeHarness::new());
+        let catalog = Arc::new(StaticHarnessCatalog::with(harness));
+        let settings = super::settings::WorktreeSettingsStore::in_memory();
+        let creator = Arc::new(super::create::WorktreeCreator::new(
+            data.clone(),
+            Arc::new(settings),
+        ));
+        let open = async || {
+            let threads = ThreadManager::open(
+                Arc::clone(&journal),
+                Arc::clone(&catalog) as Arc<dyn crate::harnesses::HarnessCatalog>,
+                HostId::new("host_local"),
+                ThreadManagerOptions::default(),
+                None,
+            )
+            .await
+            .expect("thread manager");
+            threads.set_worktree_creator(Arc::clone(&creator));
+            Arc::new(threads)
+        };
+        let threads = open().await;
+        let request = Some(WorktreeRequest::Generated(true));
+        let id = start_thread_in(&threads, &fixture.repo, "go", request).await;
+        wait_until_idle(&threads, &id).await;
+        let mut meta = threads.thread_meta(&id).await.expect("meta");
+        let path = PathBuf::from(&meta.workspace_path);
+        let store = super::WorktreeStore::connect(data.join("worktrees.db"))
+            .await
+            .expect("store");
+        store
+            .record(
+                &meta.workspace_path,
+                fixture.repo.to_str().expect("path"),
+                Some("rein/go"),
+                WorktreeOrigin::Thread,
+                id.as_str(),
+                None,
+                Utc::now(),
+            )
+            .await
+            .expect("record");
+        drop(store);
+        threads.shutdown().await;
+        meta.checkout = None;
+        journal.upsert_thread(&meta).await.expect("row");
+
+        run(&path, &["checkout", "-q", "-b", "agent/branch"]);
+        let mut repo = fixture.repo.clone();
+        if moved {
+            repo = fixture.repo.with_file_name("moved");
+            std::fs::rename(&fixture.repo, &repo).expect("move");
+            run(&repo, &["worktree", "repair", path.to_str().expect("path")]);
+        }
+
+        let threads = open().await;
+        let subagents = Arc::new(
+            SubagentManager::in_memory(
+                Arc::clone(&threads),
+                Arc::clone(&catalog) as Arc<dyn crate::harnesses::HarnessCatalog>,
+                data.clone(),
+                SubagentOptions::default(),
+            )
+            .await
+            .expect("subagent manager"),
+        );
+        let _tracker = WorktreeTracker::open(Arc::clone(&threads), subagents, data)
+            .await
+            .expect("tracker");
+        assert_eq!(threads.missing_worktree(&id).await, None, "moved {moved}");
+        threads.restore_worktree(&id, None).await.expect("goes on");
+        let meta = threads.thread_meta(&id).await.expect("meta");
+        let checkout = meta.checkout.expect("recorded");
+        assert!(checkout.owner.is_some(), "moved {moved}");
+        assert_eq!(
+            checkout.common_dir,
+            repo.join(".git").display().to_string(),
+            "moved {moved}"
+        );
+        assert_eq!(
+            meta.worktree_identity,
+            git::linked_identity(&path),
+            "moved {moved}"
+        );
+        threads.shutdown().await;
+    }
+}
+
+async fn wait_until_idle(threads: &ThreadManager, thread_id: &ThreadId) {
+    for _ in 0..500 {
+        let summary = threads.thread_summary(thread_id).await.expect("thread");
+        if summary.active_turn_id.is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the turn never ended");
+}
+
 async fn start_thread(threads: &ThreadManager, workspace: &Path, prompt: &str) -> ThreadId {
     start_thread_in(threads, workspace, prompt, None).await
 }
@@ -2299,6 +2410,113 @@ fn a_program_working_in_the_checkout_refuses_the_clear() {
         assert!(registered(&fixture.repo, &linked));
         assert!(!locked(&fixture.repo, &linked));
     }
+}
+
+/// Another worktree that took the place of the one a person picked, between
+/// the look at it and the removal, is not removed for it, forced or not.
+#[test]
+fn a_worktree_that_took_the_picked_ones_place_is_not_cleared() {
+    for force in [false, true] {
+        for in_place in [false, true] {
+            let case = format!("force {force}, in place {in_place}");
+            let fixture = Fixture::new();
+            let linked = fixture.add_worktree("wt-picked", "picked");
+            let admin = git::checkout_at(&linked).expect("a checkout").admin;
+            assert!(super::ownership::mark(&admin, "picked"));
+            let target = entry(&linked, &fixture.repo, Some("picked"), false);
+            let commons = git::CommonDirs::default();
+            let plan = preflight(&target, force, &commons).expect("preflight");
+            let prepared = prepare(&target, force, &commons).expect("prepare");
+            let at = linked.to_str().expect("path");
+            run(&fixture.repo, &["worktree", "remove", at]);
+            run(&fixture.repo, &["worktree", "add", "-q", at, "picked"]);
+            let roots = if in_place {
+                Vec::new()
+            } else {
+                fixture_trash_roots(&fixture.data_dir())
+            };
+            let outcome = execute(
+                &target,
+                force,
+                &fixture.data_dir(),
+                &roots,
+                &plan,
+                &prepared,
+                &commons,
+            );
+            let reason = outcome.expect_err(&case);
+            assert!(reason.contains("could not confirm"), "{case}: {reason}");
+            assert!(linked.join("README.md").is_file(), "{case}");
+            assert!(registered(&fixture.repo, &linked), "{case}");
+        }
+    }
+}
+
+/// A checkout outside rein's folders is removed in place, which is no reason to
+/// take it from a program that works in it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_checkout_removed_in_place_is_not_taken_from_a_program() {
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("wt-busy", "busy");
+    let target = entry(&linked, &fixture.repo, Some("busy"), false);
+    let commons = git::CommonDirs::default();
+    let plan = preflight(&target, true, &commons).expect("preflight");
+    let prepared = prepare(&target, true, &commons).expect("prepare");
+    let clear = || {
+        execute(
+            &target,
+            true,
+            &fixture.data_dir(),
+            &[],
+            &plan,
+            &prepared,
+            &commons,
+        )
+    };
+    let mut program = std::process::Command::new("sleep")
+        .arg("60")
+        .current_dir(&linked)
+        .spawn()
+        .expect("sleep");
+    let refused = clear();
+    program.kill().expect("kill");
+    program.wait().expect("wait");
+    assert!(
+        refused
+            .expect_err("in use")
+            .contains("in use by another program")
+    );
+    assert!(linked.join("README.md").is_file());
+    assert!(matches!(clear(), Ok(ClearOne::Removed)));
+    assert!(!linked.exists());
+}
+
+/// **Remove anyway** gives up what was in the checkout then, not what a
+/// program writes into it after the last look.
+#[test]
+fn a_write_after_a_forced_clear_is_kept_in_the_trash() {
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("wt-forced", "forced-branch");
+    std::fs::write(linked.join("given-up.txt"), "x").expect("file");
+    let target = entry(&linked, &fixture.repo, Some("forced-branch"), false);
+    AFTER_CLEAN_CHECK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|moved: &Path| {
+            std::fs::write(moved.join("late.txt"), "late").expect("file");
+        }));
+    });
+    let outcome = clear_one(&target, true, &fixture.data_dir());
+    AFTER_CLEAN_CHECK.with(|hook| hook.borrow_mut().take());
+    assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+    let entries = trash_entries(fixture.root.path());
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let record = entries[0].with_extension("json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&record).is_ok_and(|text| text.contains("\"kept\"")) {
+        assert!(std::time::Instant::now() < deadline, "never kept");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(entries[0].join("late.txt").is_file());
 }
 
 /// A write that reaches the moved checkout after its last clean check (a

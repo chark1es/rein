@@ -276,7 +276,8 @@ struct Record {
     phase: Phase,
     /// When the last check before the drop began (nanoseconds since the
     /// Unix epoch, on the trash's own filesystem clock); `None` for a forced
-    /// clear, which deletes whatever is there.
+    /// clear by an older daemon, or of a tree that cannot be read whole, which
+    /// deletes whatever is there.
     #[serde(default)]
     checked_at: Option<u64>,
     /// Every folder's entries in the checkout, its own folder included, as
@@ -431,17 +432,22 @@ impl Aside {
     }
 
     /// Records that the registration is gone, so the checkout may be
-    /// deleted, and deletes it on its own thread: when the clear checked it
-    /// (`checked`), at the end of [`DELETE_GRACE`] (a deadline the record
-    /// keeps, so a restart waits for it too), keeping it instead if anything
-    /// wrote to it since. A failure is logged and left for the next start.
-    pub(crate) fn finish(mut self, checked: bool) -> Option<std::thread::JoinHandle<()>> {
-        let due = if checked {
-            SystemTime::now() + DELETE_GRACE
+    /// deleted, and deletes it on its own thread, keeping it instead if
+    /// anything wrote to it since the last check: at the end of
+    /// [`DELETE_GRACE`] (a deadline the record keeps, so a restart waits for it
+    /// too), or at once with `now`, when a person gave up what it held. A
+    /// failure is logged and left for the next start.
+    pub(crate) fn finish(mut self, now: bool) -> Option<std::thread::JoinHandle<()>> {
+        let due = if now {
+            SystemTime::now()
         } else {
-            UNIX_EPOCH
+            SystemTime::now() + DELETE_GRACE
         };
-        if let Err(error) = self.mark_dropped(checked.then_some(due)) {
+        if now && self.record.listing.is_none() {
+            // A folder in it cannot be read. That was given up, too.
+            self.record.checked_at = None;
+        }
+        if let Err(error) = self.mark_dropped(due) {
             // Still `Moving` on disk: a later sweep keeps it (its admin dir
             // is gone), which leaks the folder but loses nothing.
             tracing::warn!(%error, "could not record a dropped worktree registration");
@@ -457,13 +463,9 @@ impl Aside {
         spawn_deletes("worktree-trash", vec![pending], SystemTime::now)
     }
 
-    /// Records the registration as dropped: deleted at `delete_after` when
-    /// the clear checked it, at once (no check) when it is `None`.
-    fn mark_dropped(&mut self, delete_after: Option<SystemTime>) -> io::Result<()> {
-        if delete_after.is_none() {
-            self.record.checked_at = None;
-        }
-        self.record.delete_after = delete_after.and_then(epoch_nanos);
+    /// Records the registration as dropped, to be deleted at `delete_after`.
+    fn mark_dropped(&mut self, delete_after: SystemTime) -> io::Result<()> {
+        self.record.delete_after = epoch_nanos(delete_after);
         self.record.phase = Phase::Dropped;
         self.save()
     }
@@ -570,20 +572,24 @@ fn load_record(path: &Path) -> Option<Record> {
 /// a person set is never touched.
 fn unlock_if_ours(admin: &Path) {
     let locked = admin.join("locked");
-    if git::read_bounded(&locked)
-        .is_some_and(|reason| link_target(&reason) == LOCK_REASON.as_bytes())
-    {
+    if is_own_lock(&locked) {
         let _ = std::fs::remove_file(locked);
     }
+}
+
+/// Whether the lock file `locked` is the one a clear puts there.
+pub(crate) fn is_own_lock(locked: &Path) -> bool {
+    git::read_bounded(locked).is_some_and(|reason| link_target(&reason) == LOCK_REASON.as_bytes())
 }
 
 /// Deletes a recorded entry whose registration is gone, unless something
 /// wrote to it after its last check or a program still has it open; then
 /// the record says so and the entry is kept.
 fn delete_entry(moved: &Path, record_path: &Path, mut record: Record) {
-    if let Some(checked_at) = record.checked_at()
-        && (changed_since(moved, checked_at, record.listing.as_deref()) || in_use_by_process(moved))
-    {
+    let changed = record
+        .checked_at()
+        .is_some_and(|at| changed_since(moved, at, record.listing.as_deref()));
+    if changed || in_use_by_process(moved) {
         record.phase = Phase::Kept;
         let _ = save_record(record_path, &record);
         tracing::warn!(
@@ -596,11 +602,16 @@ fn delete_entry(moved: &Path, record_path: &Path, mut record: Record) {
         Ok(()) => {
             let _ = std::fs::remove_file(record_path);
         }
-        Err(error) => tracing::warn!(
-            %error,
-            path = %moved.display(),
-            "could not delete a removed worktree; the next start tries again"
-        ),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %moved.display(),
+                "could not delete a removed worktree; the next start tries again"
+            );
+            // What is left of it passed the check, and does not look like it.
+            record.checked_at = None;
+            let _ = save_record(record_path, &record);
+        }
     }
 }
 
@@ -680,23 +691,53 @@ fn identity_bytes(meta: &std::fs::Metadata) -> Vec<u8> {
         .collect()
 }
 
-/// Whether a running program (other than this daemon) has its working
-/// directory, or on Linux an open file, inside `dir`: a terminal, an agent,
-/// a dev server that could still write there. Linux reads `/proc`, macOS
-/// asks for each process's working directory; Windows needs no look, since
-/// renaming a folder a program works in fails there already.
-#[cfg(target_os = "linux")]
+/// Whether a running program (other than this daemon) works in `dir`
+/// ([`processes_in`]). A process table that cannot be read says yes: something
+/// may.
 pub(crate) fn in_use_by_process(dir: &Path) -> bool {
-    let Ok(dir) = std::fs::canonicalize(dir) else {
-        return false;
-    };
+    #[cfg(windows)]
+    if held_open(dir) {
+        return true;
+    }
+    match processes_in(dir) {
+        Ok(found) => !found.is_empty(),
+        Err(error) => {
+            tracing::warn!(%error, folder = %dir.display(), "could not look for programs in a folder; taking it to be in use");
+            true
+        }
+    }
+}
+
+/// Whether a program works in `dir` on Windows: it holds the folder in a way
+/// that lets nobody delete it.
+#[cfg(windows)]
+fn held_open(dir: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_SHARE_ALL: u32 = 0x7;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .is_err()
+}
+
+/// The running programs, other than this daemon, that have their working
+/// directory, or on Linux an open file, inside `dir`: a terminal, an agent, a
+/// dev server that could still write there. Linux reads `/proc`, macOS asks
+/// for each process's working directory. A process of somebody else's that the
+/// system does not show is left out.
+#[cfg(target_os = "linux")]
+pub(crate) fn processes_in(dir: &Path) -> io::Result<Vec<u32>> {
+    let dir = std::fs::canonicalize(dir)?;
     let me = std::process::id();
-    let Ok(processes) = std::fs::read_dir("/proc") else {
-        return false;
-    };
     let inside =
         |link: &Path| std::fs::read_link(link).is_ok_and(|target| target.starts_with(&dir));
-    for process in processes.flatten() {
+    let mut found = Vec::new();
+    for process in std::fs::read_dir("/proc")? {
+        let process = process?;
         let Some(pid) = process
             .file_name()
             .to_str()
@@ -708,46 +749,45 @@ pub(crate) fn in_use_by_process(dir: &Path) -> bool {
             continue;
         }
         let base = process.path();
-        if inside(&base.join("cwd")) {
-            return true;
-        }
-        if let Ok(fds) = std::fs::read_dir(base.join("fd"))
-            && fds.flatten().any(|fd| inside(&fd.path()))
+        if inside(&base.join("cwd"))
+            || std::fs::read_dir(base.join("fd"))
+                .is_ok_and(|fds| fds.flatten().any(|fd| inside(&fd.path())))
         {
-            return true;
+            found.push(pid);
         }
     }
-    false
+    Ok(found)
 }
 
-/// See the Linux [`in_use_by_process`]: working directories only.
+/// See the Linux [`processes_in`]: working directories only.
 #[cfg(target_os = "macos")]
-pub(crate) fn in_use_by_process(dir: &Path) -> bool {
+pub(crate) fn processes_in(dir: &Path) -> io::Result<Vec<u32>> {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(dir) = std::fs::canonicalize(dir) else {
-        return false;
-    };
+    let dir = std::fs::canonicalize(dir)?;
     // SAFETY: a null buffer only asks for the count.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let Ok(count) = usize::try_from(count) else {
-        return false;
+    let count = match usize::try_from(count) {
+        Ok(count) if count > 0 => count,
+        _ => return Err(io::Error::last_os_error()),
     };
     let mut pids: Vec<libc::pid_t> = vec![0; count + 64];
-    let Ok(bytes) = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())) else {
-        return false;
-    };
+    let bytes =
+        libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())).map_err(io::Error::other)?;
     // SAFETY: the buffer is `bytes` long and holds pid_t values.
-    let found = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-    let Ok(found) = usize::try_from(found) else {
-        return false;
+    let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    let listed = match usize::try_from(listed) {
+        Ok(listed) if listed > 0 => listed,
+        _ => return Err(io::Error::last_os_error()),
     };
-    let me = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+    let me = std::process::id();
     let size = std::mem::size_of::<libc::proc_vnodepathinfo>();
-    let Ok(wanted) = libc::c_int::try_from(size) else {
-        return false;
-    };
-    for &pid in pids.iter().take(found.min(pids.len())) {
-        if pid <= 0 || pid == me {
+    let wanted = libc::c_int::try_from(size).map_err(io::Error::other)?;
+    let mut found = Vec::new();
+    for &pid in pids.iter().take(listed.min(pids.len())) {
+        let Ok(id) = u32::try_from(pid) else {
+            continue;
+        };
+        if id == 0 || id == me {
             continue;
         }
         // SAFETY: an all-zero proc_vnodepathinfo is a valid out-parameter.
@@ -774,17 +814,18 @@ pub(crate) fn in_use_by_process(dir: &Path) -> bool {
         };
         let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
         if Path::new(std::ffi::OsStr::from_bytes(&raw[..end])).starts_with(&dir) {
-            return true;
+            found.push(id);
         }
     }
-    false
+    Ok(found)
 }
 
-/// See the Linux [`in_use_by_process`]: a rename already fails on Windows
-/// while a program works in the folder, and other systems are not asked.
+/// See the Linux [`processes_in`]. Windows does not say which programs work in
+/// a folder, only that one does ([`in_use_by_process`]); no other system is
+/// asked.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn in_use_by_process(_dir: &Path) -> bool {
-    false
+pub(crate) fn processes_in(_dir: &Path) -> io::Result<Vec<u32>> {
+    Ok(Vec::new())
 }
 
 /// Finishes what a stopped daemon left in each root's trash, acting only on
@@ -884,8 +925,7 @@ fn settle_interrupted(moved: &Path, record_path: &Path, record: &Record) {
     let registration_ours = || {
         git::read_bounded_following(&record.admin.join("gitdir")).as_deref()
             == Some(record.backlink.as_bytes())
-            && git::read_bounded(&record.admin.join("locked"))
-                .is_some_and(|reason| link_target(&reason) == LOCK_REASON.as_bytes())
+            && is_own_lock(&record.admin.join("locked"))
     };
     match entry_at(moved) {
         Entry::Missing => {
@@ -1373,7 +1413,7 @@ mod tests {
         clean.stamp().expect("stamp");
         let clean_moved = clean.moved();
         clean
-            .finish(true)
+            .finish(false)
             .expect("delete thread")
             .join()
             .expect("deleted");
@@ -1388,7 +1428,7 @@ mod tests {
         let record = written.record_path();
         std::fs::write(moved.join("late.txt"), "written after the check").expect("late");
         written
-            .finish(true)
+            .finish(false)
             .expect("delete thread")
             .join()
             .expect("finished");
@@ -1444,7 +1484,7 @@ mod tests {
                 "{case}: the rename kept its old time"
             );
             aside
-                .finish(true)
+                .finish(false)
                 .expect("delete thread")
                 .join()
                 .expect("finished");
@@ -1472,7 +1512,7 @@ mod tests {
         aside.stamp().expect("stamp");
         let cleared = SystemTime::now();
         let deadline = cleared + Duration::from_secs(5 * 60);
-        aside.mark_dropped(Some(deadline)).expect("dropped");
+        aside.mark_dropped(deadline).expect("dropped");
         let (moved, record) = (aside.moved(), aside.record_path());
         // The daemon stops before its own delete runs.
         drop(aside);

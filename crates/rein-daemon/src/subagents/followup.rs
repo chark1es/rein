@@ -253,9 +253,9 @@ impl Inner {
                     )));
                 }
                 // Only the folder rein keeps this child's checkout in, and only
-                // when that folder is still the checkout of its repository
-                // (whatever branch the child left it on); anything else there
-                // is refused and left alone.
+                // when that folder is still the child's checkout (whatever
+                // branch the child left it on); anything else there is refused
+                // and left alone.
                 let expected = worktree::worktree_path(&self.data_dir, subagent_id.as_str())
                     .map_err(SubagentError::Conflict)?;
                 let (repo, dest, data_dir) = (repo.clone(), dest.clone(), self.data_dir.clone());
@@ -271,12 +271,13 @@ impl Inner {
                     if std::fs::symlink_metadata(&dest).is_err() {
                         return worktree::reattach(&repo, &dest, &branch, foreign).map(|()| true);
                     }
-                    worktree::verify(&data_dir, &repo, &dest)
+                    worktree::take(&data_dir, &repo, &dest, &branch)
                         .map(|()| false)
                         .map_err(|reason| {
                             format!(
                                 "{} is not the subagent's checkout of {} ({reason}), so it was \
-                                 left as it is; move it away and follow up again",
+                                 left as it is; check out {branch} there if it is, or move it \
+                                 away, and follow up again",
                                 dest.display(),
                                 repo.display()
                             )
@@ -390,7 +391,7 @@ impl Inner {
             {
                 let data_dir = self.data_dir.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = worktree::remove(&data_dir, &repo, &dest, &branch, false);
+                    worktree::abandon(&data_dir, &repo, &dest, &branch, false);
                 })
                 .await;
             }

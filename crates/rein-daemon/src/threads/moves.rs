@@ -420,7 +420,7 @@ impl ThreadManager {
         let creator = self.inner.worktrees.get().ok_or(MoveFailure::Git)?;
         let _admission = creator.admit().map_err(|_| MoveFailure::Interrupted)?;
         let request = rein_protocol::WorktreeRequest::Named(snapshot.branch.clone());
-        let created = creator
+        let mut created = creator
             .create_for_thread_from(
                 project,
                 &request,
@@ -432,6 +432,7 @@ impl ThreadManager {
             .map_err(|_| MoveFailure::Git)?;
         let path = created.path.clone();
         let owner = created.owner();
+        created.writes(snapshot.clone());
         let guard = WorktreeRollback(Some(created));
         let workspace_path = path.to_str().ok_or(MoveFailure::Git)?.to_owned();
         let identity = tokio::task::spawn_blocking(move || {
@@ -446,10 +447,9 @@ impl ThreadManager {
             path: workspace_path.clone(),
             common_dir: identity.common_dir.clone(),
             branch: request.branch().map(str::to_owned),
-            head: None,
             owner,
-            restoring: None,
             foreign: Some(conversation.foreign),
+            ..Default::default()
         };
         let meta = ThreadMeta {
             thread_id: thread_id.clone(),

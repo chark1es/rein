@@ -51,9 +51,7 @@ fn run_setup(
     cancel: &crate::process_tree::Cancel,
 ) -> Result<(), String> {
     run_checkout_hook(path, cancel)?;
-    if submodules != rein_protocol::WorktreeSubmodules::None && path.join(".gitmodules").is_file() {
-        init_submodules(path, submodules, cancel)?;
-    }
+    restore::init_unmade_submodules(path, submodules, cancel)?;
     fetch_lfs_files(path, cancel)
 }
 

@@ -85,6 +85,20 @@ const INTERIM_NOTE: &str = "[rein] This run ended while work it had started was 
 /// kept for it (ADR-250). Below the five seconds a cancel waits for the end.
 const STOPPED_WORK_GRACE: Duration = Duration::from_secs(2);
 
+/// Whether anything may still run in a finished child's checkout. What a run
+/// that was `stopped` leaves gets [`STOPPED_WORK_GRACE`] to end: its harness is
+/// only just stopping it.
+async fn checkout_in_use(threads: &ThreadManager, checkout: &Path, stopped: bool) -> bool {
+    let deadline = Instant::now() + STOPPED_WORK_GRACE;
+    while threads.folder_in_use(checkout).await {
+        if !stopped || Instant::now() >= deadline {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    false
+}
+
 /// Added to the answer of a run that went over budget after it had answered.
 fn over_budget_note(reason: Option<&str>) -> String {
     format!(
@@ -1394,7 +1408,7 @@ impl Inner {
                     // Shells out to git; keep it off the runtime.
                     let data_dir = self.data_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = worktree::remove(&data_dir, &repo, &worktree, &branch, true);
+                        worktree::abandon(&data_dir, &repo, &worktree, &branch, true);
                     })
                     .await;
                 }
@@ -2402,10 +2416,15 @@ impl Inner {
                     state,
                     SubagentState::Cancelled | SubagentState::BudgetExceeded
                 );
-            let in_use = still_working
-                || self
-                    .checkout_in_use(worktree, state != SubagentState::Completed)
-                    .await;
+            let threads = Arc::clone(&self.threads);
+            let folder = worktree.clone();
+            let stopped = state != SubagentState::Completed;
+            let runtime = tokio::runtime::Handle::current();
+            // Asked right before the checkout would go, from the thread that
+            // removes it.
+            let running = move || {
+                still_working || runtime.block_on(checkout_in_use(&threads, &folder, stopped))
+            };
             let mut place = worktree.display().to_string();
             let (repo, worktree, branch) = (repo.clone(), worktree.clone(), branch.clone());
             let data_dir = self.data_dir.clone();
@@ -2413,7 +2432,7 @@ impl Inner {
             // child's own checkout is read and removed, on whatever branch
             // the child left it.
             let settled = tokio::task::spawn_blocking(move || {
-                worktree::settle(&data_dir, &repo, &worktree, &branch, discard, in_use)
+                worktree::settle(&data_dir, &repo, &worktree, &branch, discard, &running)
             })
             .await
             .unwrap_or_else(|error| {
@@ -2515,20 +2534,6 @@ impl Inner {
         // rows) and a peer computer following that child. Nothing else may
         // come along to carry it once the last update has drained.
         self.broadcast(final_view);
-    }
-
-    /// Whether anything may still run in a finished child's checkout. What a
-    /// run that was `stopped` leaves gets [`STOPPED_WORK_GRACE`] to end: its
-    /// harness is only just stopping it.
-    async fn checkout_in_use(&self, checkout: &Path, stopped: bool) -> bool {
-        let deadline = Instant::now() + STOPPED_WORK_GRACE;
-        while self.threads.folder_in_use(checkout).await {
-            if !stopped || Instant::now() >= deadline {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        false
     }
 
     /// The child's answer and usage for its current run (see [`run_result`]).

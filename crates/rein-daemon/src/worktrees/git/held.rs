@@ -92,8 +92,8 @@ pub(super) fn guard_always(command: &mut Command, dir: &Path, admin: Option<&Pat
         }
         Err(error) => {
             tracing::warn!(%error, dir = %dir.display(), "git is not run in a fork's checkout");
-            // Git refuses to start on a count that is no number.
-            command.env("GIT_CONFIG_COUNT", "the config could not be read");
+            // Git refuses to start on what it cannot parse.
+            command.env(PARAMETERS, "the config could not be read");
         }
     }
 }
@@ -123,14 +123,14 @@ fn environment_through(dir: &Path, admin: Option<&Path>) -> Result<Vec<(String, 
     ];
     config.extend(overrides(&entries(&listed), &super::norm(dir)));
 
+    let parameters: Vec<String> = config
+        .iter()
+        .map(|(key, value)| format!("{}={}", quoted(key), quoted(value)))
+        .collect();
     let mut variables = vec![
         ("GIT_LFS_SKIP_SMUDGE".to_owned(), "1".to_owned()),
-        ("GIT_CONFIG_COUNT".to_owned(), config.len().to_string()),
+        (PARAMETERS.to_owned(), parameters.join(" ")),
     ];
-    for (at, (key, value)) in config.into_iter().enumerate() {
-        variables.push((format!("GIT_CONFIG_KEY_{at}"), key));
-        variables.push((format!("GIT_CONFIG_VALUE_{at}"), value));
-    }
     // `./node_modules/.bin` in `PATH` would find the fork's own `git-lfs`.
     if let Some(path) = std::env::var_os("PATH")
         && let Some(path) = absolute_only(&path)
@@ -138,6 +138,17 @@ fn environment_through(dir: &Path, admin: Option<&Path>) -> Result<Vec<(String, 
         variables.push(("PATH".to_owned(), path));
     }
     Ok(variables)
+}
+
+/// The variable in which git hands its `-c` settings to the git it starts. One
+/// variable goes through whole or not at all, where an agent's shell may leave
+/// out the `GIT_CONFIG_KEY_n` that `GIT_CONFIG_COUNT` counts on: Codex can be
+/// told to drop every name with `KEY` in it.
+const PARAMETERS: &str = "GIT_CONFIG_PARAMETERS";
+
+/// `text` as git quotes it there.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// A bare repository committed as plain files is not taken for the repository
@@ -443,6 +454,43 @@ mod tests {
             ("credential.https://a.example.helper", "cache"),
         ];
         assert_eq!(overridden(&config), pairs(&kept));
+    }
+
+    /// Real git reads the settings back, whatever is in them, and refuses to
+    /// run without them.
+    #[test]
+    fn git_takes_the_settings_and_fails_without_them() {
+        let repo = tempfile::tempdir().expect("repo");
+        super::super::run(repo.path(), ["init", "-q"]).expect("init");
+        let config = [
+            ("filter.a=b.clean", "touch it's; cat"),
+            ("core.sshCommand", "./ssh"),
+            ("credential.helper", "!it's $1"),
+            ("credential.helper", "!./token"),
+        ];
+        for (key, value) in config {
+            super::super::run(repo.path(), ["config", "--add", key, value]).expect("config");
+        }
+        let get = |key: &str| {
+            let mut git = super::super::plain_command(repo.path());
+            git.envs(environment(repo.path()).expect("environment"));
+            git.args(["config", "--get-all", key]);
+            super::super::run_command(&mut git, std::time::Duration::from_secs(30))
+        };
+        let get = |key: &str| String::from_utf8(get(key).expect("git")).expect("text");
+        assert_eq!(get("filter.a=b.clean"), "touch it's; cat\n\n");
+        assert_eq!(get("core.sshCommand"), "./ssh\nssh\n");
+        assert!(get("credential.helper").ends_with("\n\n!it's $1\n"));
+        assert!(
+            get("core.hooksPath").trim_end().ends_with(['l', 'L']),
+            "a null device"
+        );
+
+        let mut git = super::super::plain_command(repo.path());
+        git.env(PARAMETERS, "the config could not be read")
+            .arg("status");
+        super::super::run_command(&mut git, std::time::Duration::from_secs(30))
+            .expect_err("git does not start");
     }
 
     #[cfg(unix)]

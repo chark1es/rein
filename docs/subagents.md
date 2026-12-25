@@ -450,9 +450,10 @@ new run:
 - a worktree child works in its kept checkout, or has its branch checked out
   again when the clean checkout was removed, and the same rule applies when it
   settles (see [Isolation](#isolation)); a child that was stopped or went over budget
-  before any of its turns completed lost its branch with its worktree, so it is refused. rein reuses or removes the folder only
-  when git has it registered as that child's worktree on its branch; anything
-  else at that path is refused and left as it is;
+  before any of its turns completed lost its branch with its worktree, so it is refused. rein goes on in
+  the folder only when it is the child's own worktree, known by a mark rein
+  left in git's record of it, or another one on the child's branch, and removes
+  only the child's own; anything else at that path is refused and left as it is;
 - a child on another computer is followed up there (`follow_up` on the peer
   route), by that computer's daemon and policy; while the computer is out of
   reach the follow-up is refused and the record reads as before;
@@ -506,7 +507,8 @@ OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
   A Stop or a cancel ends the wait for the child's background work, not always
   the work itself, so rein looks at what really runs: tasks the harness reports,
   whether the child marked them or not, commands left running, open terminals,
-  and helpers that share the folder.
+  helpers that share the folder, and any other program that works in it. When
+  that cannot be read, the worktree stays.
   rein never commits for the child, so ask it to commit its work. When the parent works on
   [code from a fork](worktrees.md#code-from-a-fork), the child's checkout is held back like its own, and so is
   the project's agent configuration.

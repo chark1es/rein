@@ -272,10 +272,11 @@ impl super::Probe for IpHelper {
     fn commands(
         &self,
         pids: &std::collections::HashSet<u32>,
-    ) -> std::collections::HashMap<u32, String> {
-        pids.iter()
+    ) -> std::io::Result<std::collections::HashMap<u32, String>> {
+        Ok(pids
+            .iter()
             .filter_map(|&pid| Some((pid, imp::command_line(pid)?)))
-            .collect()
+            .collect())
     }
 }
 

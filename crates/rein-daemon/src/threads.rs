@@ -6967,10 +6967,11 @@ impl ThreadRecord {
             wanted.runtime_mode = wanted.runtime_mode.clamped_to(ceiling);
         }
         if started == &wanted {
-            // The folder it runs in was removed: a fresh session gets the
-            // worktree checked out again first (ADR-264).
+            // The folder it runs in was removed, or is only just back: a fresh
+            // session gets the worktree checked out again first, and ends that
+            // (ADR-264).
             let folder_gone = crate::worktrees::create::restore::Target::of(&self.meta)
-                .is_some_and(|target| !target.is_own());
+                .is_some_and(|target| !target.is_settled());
             if folder_gone && !self.waits.runs_waited_work(generation) {
                 return StaleSession::Replace(generation);
             }
@@ -10377,10 +10378,9 @@ impl ThreadManager {
                 path: meta.workspace_path.clone(),
                 common_dir: identity.common_dir.clone(),
                 branch: Some(created.branch.clone()),
-                head: None,
                 owner: created.owner(),
-                restoring: None,
                 foreign: Some(foreign),
+                ..Default::default()
             });
         meta.on_pull_request = on_pull_request;
         let title_workspace = meta.workspace_path.clone();

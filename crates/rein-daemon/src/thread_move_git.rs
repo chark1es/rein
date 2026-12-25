@@ -339,6 +339,7 @@ pub(crate) fn pack(dir: &Path, repo: &str) -> Result<(String, Vec<u8>), Failure>
     ))
 }
 
+#[derive(Clone, Debug)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct Snapshot {
     pub head: String,
@@ -434,6 +435,34 @@ impl Snapshot {
         run(dir, &["read-tree", &self.staged])?;
         Ok(())
     }
+
+    /// Puts `dir` back to its commit, if it holds what [`Self::restore`] wrote
+    /// there and nothing else. What it holds is still on the computer the
+    /// thread did not leave.
+    pub fn take_back(&self, dir: &Path) {
+        let as_written = || {
+            run(
+                dir,
+                &["diff-index", "--cached", "--quiet", &self.staged, "--"],
+            )
+            .ok()?;
+            let written = run(
+                dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("{}^{{tree}}", self.working),
+                ],
+            );
+            let deadline = std::time::Instant::now() + LIMIT;
+            let now = git::checkpoint_commit_within(dir, deadline).ok()??;
+            (now.ignored.is_empty() && written.ok()? == now.tree).then_some(())
+        };
+        if as_written().is_some() {
+            let _ = run(dir, &["read-tree", "--reset", &self.working])
+                .and_then(|_| run(dir, &["read-tree", "--reset", "-u", &self.head]));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -498,7 +527,7 @@ mod tests {
         assert_eq!(branch, "feature/transfer");
         assert_eq!(run(&a, &["show", ":old"]).unwrap(), "staged");
         let snapshot = unpack(&b, REPO, &branch, &bytes).unwrap();
-        let created = create_blocking_from(
+        let mut created = create_blocking_from(
             &b,
             &rein_protocol::WorktreeRequest::Named(snapshot.branch.clone()),
             "",
@@ -508,6 +537,7 @@ mod tests {
             WorktreeBase::Moved(snapshot.head.clone()),
         )
         .unwrap();
+        created.writes(snapshot.clone());
         snapshot.restore(&created.path).unwrap();
         let dest = &created.path;
         assert_eq!(run(dest, &["show", "HEAD:old"]).unwrap(), "unpushed");

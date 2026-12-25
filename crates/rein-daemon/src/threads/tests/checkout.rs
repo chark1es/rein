@@ -43,9 +43,19 @@ impl Fixture {
 
     /// With the worktrees in the data folder `root`, which `data` holds.
     async fn in_data(data: tempfile::TempDir, root: std::path::PathBuf) -> Self {
+        let journal = SqliteJournal::in_memory().await.expect("journal");
+        Self::with_journal(data, root, Arc::new(journal)).await
+    }
+
+    async fn with_journal(
+        data: tempfile::TempDir,
+        root: std::path::PathBuf,
+        journal: Arc<dyn Journal>,
+    ) -> Self {
         let repo = worktree_repo();
         let (harness, starts) = FakeHarness::new().with_session_starts();
-        let manager = open_test_manager(harness, HostId::new("host_test")).await;
+        let host = HostId::new("host_test");
+        let manager = open_test_manager_with_journal(harness, host, journal).await;
         let creator = Arc::new(crate::worktrees::create::WorktreeCreator::new(
             root.clone(),
             Arc::new(crate::worktrees::settings::WorktreeSettingsStore::in_memory()),
@@ -82,14 +92,41 @@ impl Fixture {
         assert!(!self.path.exists());
     }
 
-    /// Leaves the thread's row as a version before the record wrote it.
+    /// Leaves the thread's row as a version before the record wrote it, and
+    /// nothing else of when its worktree was made.
     async fn forget_checkout(&self) {
-        let handle = self.manager.inner.handle(&self.thread_id).await;
+        self.forget_checkout_of(&self.thread_id).await;
+    }
+
+    async fn forget_checkout_of(&self, thread_id: &ThreadId) {
+        let handle = self.manager.inner.handle(thread_id).await;
         handle.expect("thread").lock().await.meta.checkout = None;
+    }
+
+    /// What a start after the update makes of a thread's older row: an older
+    /// version noted the new worktree for Settings right after it made it.
+    async fn update_older_row(&self, thread_id: &ThreadId, noted: DateTime<Utc>) {
+        self.forget_checkout_of(thread_id).await;
+        let path = self.meta(thread_id).await.workspace_path;
+        self.manager
+            .note_minted(thread_id, &path, noted, None)
+            .await;
     }
 
     async fn meta(&self, thread_id: &ThreadId) -> ThreadMeta {
         self.manager.thread_meta(thread_id).await.expect("meta")
+    }
+
+    /// Moves the repository and connects the worktree to it again.
+    fn move_repository(&mut self) {
+        let elsewhere = tempfile::tempdir().expect("elsewhere");
+        for entry in std::fs::read_dir(self.repo.path()).expect("read") {
+            let entry = entry.expect("entry");
+            std::fs::rename(entry.path(), elsewhere.path().join(entry.file_name())).expect("move");
+        }
+        self.repo = elsewhere;
+        let path = self.path.to_str().expect("path");
+        git(self.repo.path(), &["worktree", "repair", path]);
     }
 
     /// Waits until nothing of a restore is left to do.
@@ -493,39 +530,185 @@ async fn a_checkout_made_again_by_hand_is_adopted() {
 }
 
 /// Two branches can have one folder name. The thread that had the folder first
-/// takes nothing from the one there now, and bringing one's worktree back does
-/// not rewrite the other's record.
+/// takes nothing from the one there now, with or without its folder, and
+/// bringing one's worktree back does not rewrite the other's record. That holds
+/// for rows from an older version as well, however soon one came after the
+/// other: git reuses the name of the registration, and the claim of the folder
+/// is the later one's.
 #[tokio::test]
 async fn threads_that_had_the_same_path_keep_their_own_branches() {
-    let mut fixture = Fixture::new().await;
-    fixture.clear();
-    let mut request = new_thread(HostId::new("host_test"), fixture.repo.path(), "start");
-    request.worktree = Some(rein_protocol::WorktreeRequest::Named("feat-x".into()));
-    let other = fixture.manager.create_thread(request).await.expect("other");
-    assert_eq!(
-        next_turn_status(&mut fixture.events).await,
-        TurnStatus::Completed
-    );
-    assert_eq!(Path::new(&other.summary.workspace_path), fixture.path);
-    assert!(fixture.blocked().await.contains("something else is at"));
-    assert_eq!(fixture.send().await, TurnStatus::Failed);
+    for older in ["none", "without a time", "with its time"] {
+        let mut fixture = Fixture::new().await;
+        let first = fixture.thread_id.clone();
+        let noted = Utc::now();
+        match older {
+            "none" => {}
+            "without a time" => fixture.forget_checkout().await,
+            _ => fixture.update_older_row(&first, noted).await,
+        }
+        fixture.clear();
+        let mut request = new_thread(HostId::new("host_test"), fixture.repo.path(), "start");
+        request.worktree = Some(rein_protocol::WorktreeRequest::Named("feat-x".into()));
+        let other = fixture.manager.create_thread(request).await.expect("other");
+        assert_eq!(
+            next_turn_status(&mut fixture.events).await,
+            TurnStatus::Completed
+        );
+        assert_eq!(
+            Path::new(&other.summary.workspace_path),
+            fixture.path,
+            "{older}"
+        );
+        let theirs = fixture.meta(&other.thread_id).await;
+        let registered = fixture.registered();
+        for folder_gone in [false, true] {
+            let case = format!("{older}, folder gone {folder_gone}");
+            let away = fixture.path.with_extension("away");
+            if folder_gone {
+                std::fs::rename(&fixture.path, &away).expect("away");
+            }
+            let expected = if folder_gone {
+                "another worktree on branch `feat-x`"
+            } else {
+                "something else is at"
+            };
+            let reason = fixture.blocked().await;
+            assert!(reason.contains(expected), "{case}: {reason}");
+            fixture.manager.note_checkout(&first).await;
+            assert_eq!(fixture.send().await, TurnStatus::Failed, "{case}");
+            if folder_gone {
+                std::fs::rename(&away, &fixture.path).expect("back");
+            }
+            assert_eq!(fixture.registered(), registered, "{case}");
+            let after = fixture.meta(&other.thread_id).await;
+            assert_eq!(after.checkout, theirs.checkout, "{case}");
+            assert_eq!(after.worktree_identity, theirs.worktree_identity, "{case}");
+            assert_eq!(
+                fixture.manager.missing_worktree(&other.thread_id).await,
+                None,
+                "{case}"
+            );
+        }
 
-    fixture.clear();
-    assert_eq!(fixture.send().await, TurnStatus::Completed);
-    let own = fixture.meta(&fixture.thread_id).await.checkout;
-    assert_eq!(own.expect("record").branch.as_deref(), Some("feat/x"));
-    let theirs = fixture.meta(&other.thread_id).await.checkout;
-    assert_eq!(theirs.expect("record").branch.as_deref(), Some("feat-x"));
-    let missing = fixture.manager.missing_worktree(&other.thread_id).await;
-    assert!(matches!(
-        missing.expect("missing").restore,
-        WorktreeRestore::Blocked { .. }
-    ));
+        fixture.clear();
+        assert_eq!(fixture.send().await, TurnStatus::Completed, "{older}");
+        let own = fixture.meta(&first).await.checkout;
+        assert_eq!(own.expect("record").branch.as_deref(), Some("feat/x"));
+        let theirs = fixture.meta(&other.thread_id).await.checkout;
+        assert_eq!(theirs.expect("record").branch.as_deref(), Some("feat-x"));
+        let missing = fixture.manager.missing_worktree(&other.thread_id).await;
+        assert!(matches!(
+            missing.expect("missing").restore,
+            WorktreeRestore::Blocked { .. }
+        ));
+        fixture.manager.shutdown().await;
+    }
+}
+
+/// A thread that worked before the update goes on after it, whatever it did to
+/// its worktree since: it is on another branch or none, its branch was never
+/// recorded, or its repository was moved and repaired. Its files stay its own,
+/// so its turns can still be rewound.
+#[tokio::test]
+async fn a_thread_from_an_older_version_goes_on_in_its_worktree() {
+    for (moved, switch) in [
+        (false, &["checkout", "-q", "feat/x"][..]),
+        (false, &["checkout", "-q", "-b", "feat/y"][..]),
+        (false, &["checkout", "-q", "--detach"][..]),
+        (true, &["checkout", "-q", "-b", "feat/y"][..]),
+    ] {
+        let case = format!("moved {moved}, {switch:?}");
+        let mut fixture = Fixture::new().await;
+        let id = fixture.thread_id.clone();
+        git(&fixture.path, switch);
+        fixture.update_older_row(&id, Utc::now()).await;
+        {
+            let handle = fixture.manager.inner.handle(&id).await.expect("thread");
+            let mut record = handle.lock().await;
+            record.meta.worktree = Some(rein_protocol::WorktreeRequest::Generated(true));
+            record.meta.checkout.as_mut().expect("noted").branch = None;
+        }
+        if moved {
+            fixture.move_repository();
+        }
+        let missing = fixture.manager.missing_worktree(&id).await;
+        assert_eq!(missing, None, "{case}");
+        // What a session start does; the update ended the one from before.
+        let start = fixture.manager.restore_worktree(&id, None).await;
+        start.expect(&case);
+        let meta = fixture.meta(&id).await;
+        let checkout = meta.checkout.expect("record");
+        assert!(
+            checkout.owner.is_some() && checkout.minted.is_none(),
+            "{case}"
+        );
+        assert_eq!(
+            meta.worktree_identity,
+            crate::worktrees::git::linked_identity(&fixture.path),
+            "{case}"
+        );
+        assert_eq!(fixture.send().await, TurnStatus::Completed, "{case}");
+        fixture.manager.note_checkout(&id).await;
+        let branch = fixture.meta(&id).await.checkout.expect("record").branch;
+        assert_eq!(
+            branch,
+            crate::worktrees::git::current_branch(&fixture.path, Duration::from_secs(30))
+                .expect("branch"),
+            "{case}"
+        );
+        if branch.is_some() {
+            fixture.clear();
+            assert_eq!(fixture.send().await, TurnStatus::Completed, "{case}");
+        }
+        fixture.manager.shutdown().await;
+    }
+}
+
+/// A thread an older version moved here from another computer is as old as it
+/// was there, and was never noted for Settings. Its id is from right after its
+/// worktree was made, which tells it from a later create in the folder.
+#[tokio::test]
+async fn an_older_row_of_a_moved_thread_knows_its_worktree_by_its_id() {
+    use crate::worktrees::create::restore::Target;
+    let fixture = Fixture::new().await;
+    git(&fixture.path, &["checkout", "-q", "-b", "feat/y"]);
+    let mut meta = fixture.meta(&fixture.thread_id).await;
+    meta.checkout = None;
+    meta.created_at -= chrono::TimeDelta::days(30);
+    meta.moves.project = Some(fixture.repo.path().display().to_string());
+    let own = |meta: &ThreadMeta| Target::of(meta).expect("a worktree").is_own();
+    assert!(!own(&meta), "its worktree came after this id");
+    meta.thread_id = ThreadId::new_uuid_v7();
+    assert!(own(&meta));
     fixture.manager.shutdown().await;
 }
 
-/// A data folder that was behind a link all along: rows from before the record
-/// go on there, on any branch, and come back after a clear.
+/// `git worktree repair` connects a worktree again after its repository was
+/// moved. The token went with the registration, so the thread goes on, and its
+/// worktree comes back from the repository's new place after a clear.
+#[tokio::test]
+async fn a_worktree_whose_repository_was_moved_and_repaired_is_still_the_threads() {
+    let mut fixture = Fixture::new().await;
+    let id = fixture.thread_id.clone();
+    fixture.move_repository();
+    assert_eq!(fixture.manager.missing_worktree(&id).await, None);
+    assert_eq!(fixture.send().await, TurnStatus::Completed);
+    // As the watcher does after every turn.
+    fixture.manager.note_checkout(&id).await;
+    let meta = fixture.meta(&id).await;
+    let now = crate::worktrees::git::linked_identity(&fixture.path).expect("identity");
+    assert_eq!(meta.checkout.expect("record").common_dir, now.common_dir);
+    assert_eq!(meta.worktree_identity, Some(now), "its files are its own");
+
+    fixture.clear();
+    assert_eq!(fixture.send().await, TurnStatus::Completed);
+    assert!(fixture.path.join("work.txt").is_file());
+    fixture.manager.shutdown().await;
+}
+
+/// A data folder that was behind a link all along: git names the checkout by
+/// where the link leads. An older row goes on there by when it was made. One
+/// that nothing says that of is refused, and says what to do.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_worktrees_folder_that_always_was_a_link_works_for_older_rows() {
@@ -535,15 +718,19 @@ async fn a_worktrees_folder_that_always_was_a_link_works_for_older_rows() {
     std::fs::create_dir(&real).expect("real");
     std::os::unix::fs::symlink(&real, &root).expect("link");
     let mut fixture = Fixture::in_data(data, root).await;
+    let id = fixture.thread_id.clone();
     git(&fixture.path, &["checkout", "-q", "-b", "feat/y"]);
     fixture.forget_checkout().await;
-    let missing = fixture.manager.missing_worktree(&fixture.thread_id).await;
+    assert!(fixture.blocked().await.contains("something else is at"));
+
+    fixture.update_older_row(&id, Utc::now()).await;
+    let missing = fixture.manager.missing_worktree(&id).await;
     assert_eq!(missing, None);
     assert_eq!(fixture.send().await, TurnStatus::Completed);
-    fixture.manager.note_checkout(&fixture.thread_id).await;
+    fixture.manager.note_checkout(&id).await;
     fixture.clear();
     assert_eq!(fixture.send().await, TurnStatus::Completed);
-    let checkout = fixture.meta(&fixture.thread_id).await.checkout;
+    let checkout = fixture.meta(&id).await.checkout;
     assert_eq!(checkout.expect("record").branch.as_deref(), Some("feat/y"));
     fixture.manager.shutdown().await;
 }
@@ -654,6 +841,17 @@ impl Setups {
     fn count(&self) -> usize {
         self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// Waits for the setup that runs beside an agent's turn.
+    async fn reach(&self, count: usize) {
+        for _ in 0..500 {
+            if self.count() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.count(), count);
+    }
 }
 
 #[async_trait::async_trait]
@@ -715,53 +913,255 @@ async fn a_restore_killed_at_any_step_is_finished_by_the_next_message() {
             assert!(path.join("work.txt").is_file(), "{case}");
             assert!(path.join("library/README.md").is_file(), "{case}");
             fixture.finished().await;
-            assert_eq!(setups.count(), 1, "{case}");
+            setups.reach(1).await;
             fixture.manager.shutdown().await;
         }
     }
 }
 
-/// A daemon killed before the project's setup ended runs it again, and leaves
-/// what a person did in the checkout meanwhile as it is.
+/// What somebody put into a checkout after the restore was killed is not the
+/// restore's to delete, nor is one git has locked: the turn fails and says what
+/// is there. Moved out or unlocked, the next message goes on. With a file git
+/// itself wrote, only its content tells.
 #[tokio::test]
-async fn a_restore_killed_before_its_setup_ended_runs_it_again() {
-    let fixture = Fixture::new().await;
+async fn a_half_made_checkout_somebody_wrote_to_stays() {
+    type Change<'a> = &'a dyn Fn(&Fixture);
+    let changes: [(&str, &str, Change<'_>, Change<'_>); 3] = [
+        (
+            "a new file",
+            "notes.md",
+            &|fixture| std::fs::write(fixture.path.join("notes.md"), "mine").expect("save"),
+            &|fixture| std::fs::remove_file(fixture.path.join("notes.md")).expect("move out"),
+        ),
+        (
+            "an edited file of a partial checkout",
+            "work.txt",
+            &|fixture| {
+                std::fs::write(fixture.path.join("README.md"), "hello\n").expect("as git did");
+                std::fs::write(fixture.path.join("work.txt"), "mine").expect("save");
+            },
+            &|fixture| std::fs::remove_file(fixture.path.join("work.txt")).expect("move out"),
+        ),
+        (
+            "a lock",
+            "git worktree unlock",
+            &|fixture| {
+                let at = fixture.path.to_str().expect("path");
+                git(fixture.repo.path(), &["worktree", "lock", at]);
+            },
+            &|fixture| {
+                let at = fixture.path.to_str().expect("path");
+                git(fixture.repo.path(), &["worktree", "unlock", at]);
+            },
+        ),
+    ];
+    for step in ["registered", "marked"] {
+        for swept in [false, true] {
+            for (what, named, change, undo) in &changes {
+                let case = format!("killed at `{step}`, swept {swept}, {what}");
+                let mut fixture = Fixture::new().await;
+                fixture.clear();
+                crate::worktrees::create::test_hooks::kill_at(fixture.path.clone(), step);
+                assert_eq!(fixture.send().await, TurnStatus::Failed, "{case}");
+                change(&fixture);
+                let path = fixture.path.clone();
+                let files = || -> std::collections::BTreeMap<_, _> {
+                    std::fs::read_dir(&path)
+                        .expect("read")
+                        .map(|entry| {
+                            let path = entry.expect("entry").path();
+                            let text = std::fs::read(&path).expect("read");
+                            (path, text)
+                        })
+                        .collect()
+                };
+                let before = files();
+                let registered = fixture.registered();
+                if swept {
+                    let in_use = [fixture.path.display().to_string()];
+                    let gone = crate::worktrees::create::sweep_pending(&fixture.root, &in_use);
+                    assert!(gone.is_empty(), "{case}");
+                }
+                let error = fixture
+                    .manager
+                    .restore_worktree(&fixture.thread_id, None)
+                    .await
+                    .expect_err(&case)
+                    .to_string();
+                assert!(error.contains(named), "{case}: {error}");
+                assert!(error.contains("was cut short"), "{case}: {error}");
+                assert_eq!(files(), before, "{case}");
+                assert_eq!(fixture.registered(), registered, "{case}");
+                assert_eq!(fixture.send().await, TurnStatus::Failed, "{case}");
+                assert_eq!(files(), before, "{case}");
+
+                undo(&fixture);
+                if step == "registered" {
+                    // Git had written nothing yet, so this was somebody's too.
+                    let _ = std::fs::remove_file(fixture.path.join("README.md"));
+                }
+                assert_eq!(fixture.send().await, TurnStatus::Completed, "{case}");
+                let text = std::fs::read_to_string(fixture.path.join("work.txt"));
+                assert_eq!(text.expect("whole"), "work\n", "{case}");
+                fixture.manager.shutdown().await;
+            }
+        }
+    }
+}
+
+/// A daemon killed before the project's setup ended runs it again only while no
+/// agent was let into the checkout. After that nothing is repeated in it: not
+/// the setup, and no submodule goes back to the commit it was pinned to.
+#[tokio::test]
+async fn nothing_is_repeated_in_a_checkout_an_agent_was_let_into() {
+    let library = worktree_repo();
+    let url = library.path().to_str().expect("path").to_owned();
+    let mut fixture = Fixture::new().await;
+    let allow = "protocol.file.allow=always";
+    git(
+        &fixture.path,
+        &["-c", allow, "submodule", "--quiet", "add", &url, "library"],
+    );
+    git(&fixture.path, &["commit", "-q", "-m", "library"]);
+    fixture.manager.note_checkout(&fixture.thread_id).await;
     let setups = Arc::new(Setups::default());
     fixture
         .manager
         .set_worktree_hook(Arc::clone(&setups) as Arc<dyn WorktreeHook>);
     fixture.clear();
-    let restore = async || {
+    let restore = async |fixture: &Fixture| {
         fixture
             .manager
             .restore_worktree(&fixture.thread_id, None)
             .await
             .expect("restore");
-        fixture.finished().await;
     };
-    restore().await;
+    restore(&fixture).await;
+    fixture.finished().await;
     assert_eq!(setups.count(), 1);
 
-    // As the row was while the setup ran.
-    let handle = fixture.manager.inner.handle(&fixture.thread_id).await;
-    let handle = handle.expect("thread");
-    {
+    // As the row was while the setup ran, with a daemon that knows of none.
+    let interrupted = async |fixture: &Fixture, whole: bool| {
+        let handle = fixture.manager.inner.handle(&fixture.thread_id).await;
+        let handle = handle.expect("thread");
         let mut record = handle.lock().await;
         let checkout = record.meta.checkout.as_mut().expect("record");
         checkout.restoring = checkout.owner.clone();
-    }
-    fixture.creator.forget_setups();
+        checkout.whole = whole;
+        drop(record);
+        fixture.creator.forget_setups();
+    };
+    let inside = fixture.path.join("library");
+    git(&inside, &["config", "user.email", "agent@rein.invalid"]);
+    git(&inside, &["config", "user.name", "agent"]);
+    let commit = |message: &str| {
+        git(&inside, &["commit", "-q", "--allow-empty", "-m", message]);
+        crate::worktrees::git::run(&inside, ["rev-parse", "HEAD"]).expect("HEAD")
+    };
+
+    // A person who asked for it and worked there: only the setup is run again,
+    // or what was never checked out if it did not get that far.
     git(&fixture.path, &["checkout", "-q", "-b", "mine"]);
     std::fs::write(fixture.path.join("work.txt"), "mine\n").expect("edit");
-    restore().await;
-    assert_eq!(setups.count(), 2);
+    let mut expected = 1;
+    for whole in [true, false] {
+        let made = commit("a person's");
+        interrupted(&fixture, whole).await;
+        restore(&fixture).await;
+        fixture.finished().await;
+        expected += 1;
+        assert_eq!(setups.count(), expected, "whole {whole}");
+        let head = crate::worktrees::git::run(&inside, ["rev-parse", "HEAD"]);
+        assert_eq!(head.expect("HEAD"), made, "whole {whole}");
+    }
     let text = std::fs::read_to_string(fixture.path.join("work.txt")).expect("read");
     assert_eq!(text, "mine\n");
     let checkout = fixture.meta(&fixture.thread_id).await.checkout;
     assert_eq!(checkout.expect("record").branch.as_deref(), Some("mine"));
+    restore(&fixture).await;
+    assert_eq!(setups.count(), expected, "nothing is left to do");
 
-    restore().await;
-    assert_eq!(setups.count(), 2, "nothing is left to do");
+    // An agent let in while the setup ran: nothing is left to repeat.
+    interrupted(&fixture, true).await;
+    assert_eq!(fixture.send().await, TurnStatus::Completed);
+    // It was owed until then.
+    setups.reach(expected + 1).await;
+    let made = commit("the agent's");
+    fixture.creator.forget_setups();
+    let checkout = fixture.meta(&fixture.thread_id).await.checkout;
+    assert_eq!(checkout.expect("record").restoring, None);
+    assert_eq!(fixture.send().await, TurnStatus::Completed);
+    restore(&fixture).await;
+    assert_eq!(setups.count(), expected + 1);
+    let head = crate::worktrees::git::run(&inside, ["rev-parse", "HEAD"]);
+    assert_eq!(head.expect("HEAD"), made);
+    fixture.manager.shutdown().await;
+}
+
+/// A record that cannot be written stops a restore with nothing changed: only
+/// git's registration names the branch that was switched to in a terminal, and
+/// the restore would drop it. Killed right after that drop, the daemon that
+/// starts next knows the branch from the journal alone.
+#[tokio::test]
+async fn a_restore_begins_only_once_its_record_is_on_disk() {
+    let dir = tempfile::tempdir().expect("dir");
+    let journal = async || {
+        let journal = SqliteJournal::connect(dir.path().join("events.db")).await;
+        Arc::new(journal.expect("journal")) as Arc<dyn Journal>
+    };
+    let data = tempfile::tempdir().expect("data");
+    let root = crate::worktrees::git::norm(data.path());
+    let fixture = Fixture::with_journal(data, root, journal().await).await;
+    git(&fixture.path, &["checkout", "-q", "-b", "feat/y"]);
+    let away = dir.path().join("away");
+    std::fs::rename(&fixture.path, &away).expect("the folder is gone");
+    let registered = fixture.registered();
+    let before = fixture.meta(&fixture.thread_id).await;
+
+    fixture.manager.fail_append_after(0, "the disk is full");
+    let error = fixture
+        .manager
+        .restore_worktree(&fixture.thread_id, None)
+        .await
+        .expect_err("not recorded");
+    assert!(error.to_string().contains("the disk is full"), "{error}");
+    assert_eq!(fixture.registered(), registered);
+    assert!(!fixture.path.exists());
+    let after = fixture.meta(&fixture.thread_id).await;
+    assert_eq!(after.checkout, before.checkout, "as it is on disk");
+
+    // The next try is not held up by it.
+    let step = "registration dropped";
+    crate::worktrees::create::test_hooks::kill_at(fixture.path.clone(), step);
+    // A killed daemon writes nothing after the first record, either.
+    fixture.manager.fail_append_after(1, "killed");
+    fixture
+        .manager
+        .restore_worktree(&fixture.thread_id, None)
+        .await
+        .expect_err("killed");
+    assert!(
+        !fixture.registered().contains("feat/y"),
+        "nothing else has it"
+    );
+
+    // The process is gone; only the file is left.
+    let (id, path, creator) = (
+        fixture.thread_id.clone(),
+        fixture.path.clone(),
+        Arc::clone(&fixture.creator),
+    );
+    let second = open_test_manager_with_journal(
+        FakeHarness::new(),
+        HostId::new("host_test"),
+        journal().await,
+    )
+    .await;
+    second.set_worktree_creator(creator);
+    second.restore_worktree(&id, None).await.expect("restore");
+    let head = crate::worktrees::git::run(&path, ["symbolic-ref", "HEAD"]);
+    assert_eq!(head.expect("HEAD"), "refs/heads/feat/y");
+    second.shutdown().await;
     fixture.manager.shutdown().await;
 }
 
@@ -909,7 +1309,7 @@ mod pull_request {
         fn last_is_held(&self) -> bool {
             let told = self.0.get().last().expect("a session").foreign;
             let env = self.1.get().last().expect("a session").env.clone();
-            assert_eq!(env.contains_key("GIT_CONFIG_COUNT"), told);
+            assert_eq!(env.contains_key("GIT_CONFIG_PARAMETERS"), told);
             assert_eq!(env.contains_key("GIT_LFS_SKIP_SMUDGE"), told);
             told
         }
@@ -1226,14 +1626,32 @@ mod pull_request {
         let handle = pull.manager.inner.handle(&id).await.expect("thread");
         handle.lock().await.meta.checkout = None;
         assert_eq!(pull.manager.settle_actions_workspace(&id).await, None);
-        // Git's registration still names the branch.
+        // Nothing proves that what git still has registered is the thread's.
         std::fs::remove_dir_all(&pull.path).expect("deleted by hand");
+        assert_eq!(pull.send(&id).await, TurnStatus::Failed);
+        assert!(!pull.path.exists());
+        // As for a row from before the record, the time it was made does.
+        let path = pull.path.to_str().expect("path").to_owned();
+        pull.manager
+            .note_minted(&id, &path, chrono::Utc::now(), Some("rein/pr-7"))
+            .await;
         assert_eq!(pull.send(&id).await, TurnStatus::Completed);
         assert_eq!(pull.ran().await, NOTHING);
+        assert!(pull.sessions.last_is_held());
         // The next look at the folder does not make it the project's own.
         handle.lock().await.meta.checkout = None;
+        pull.manager
+            .note_minted(&id, &path, chrono::Utc::now(), Some("rein/pr-7"))
+            .await;
         pull.manager.note_checkout(&id).await;
-        assert!(handle.lock().await.meta.checkout.is_some());
+        let owner = handle
+            .lock()
+            .await
+            .meta
+            .checkout
+            .clone()
+            .and_then(|it| it.owner);
+        assert!(owner.is_some(), "it was looked at");
         assert!(pull.foreign(&id).await);
         pull.manager.shutdown().await;
     }

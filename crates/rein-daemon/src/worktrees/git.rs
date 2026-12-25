@@ -19,7 +19,7 @@ mod held;
 mod index_refresh;
 mod repack;
 
-pub(crate) use add::{add_worktree, add_worktree_of, checkout_at, names};
+pub(crate) use add::{CheckoutAt, add_worktree, add_worktree_of, checkout_at, common_of, names};
 pub(crate) use held::{
     environment as held_environment, hold, is_held, registration_of, release, released,
 };
@@ -3403,6 +3403,13 @@ static PORCELAIN_Z: AtomicU8 = AtomicU8::new(PORCELAIN_Z_UNKNOWN);
 /// of the process. Either way the admin entries are enumerated once, and the
 /// snapshot carries the checkout→admin dir mapping built from them (see
 /// [`AdminDirs`]). Bounded by `limit` overall.
+///
+/// A worktree another git is adding (or removing) right now can make one read
+/// incomplete: its record is written file by file, and git's own list and the
+/// look at the records are two moments. Every reader of registrations comes
+/// through here, so it is read again for half a second at most, and only
+/// while that is what the gap looks like ([`being_written`]). A record that
+/// stays unreadable leaves the snapshot incomplete, as ever.
 pub fn registrations_in(
     repo: &Path,
     common: &Path,
@@ -3410,11 +3417,58 @@ pub fn registrations_in(
     commons: &CommonDirs,
 ) -> Result<RegistrationSnapshot, String> {
     let deadline = Instant::now() + limit;
+    let mut tries = 1;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let read = registrations_once(repo, common, left, limit, commons)?;
+        if read.gaps.is_empty()
+            || tries >= add::RECORD_TRIES
+            || Instant::now() + add::RECORD_PAUSE >= deadline
+            || !(add::registering(common) || read.gaps.iter().any(|admin| being_written(admin)))
+        {
+            return Ok(read.snapshot);
+        }
+        tries += 1;
+        std::thread::sleep(add::RECORD_PAUSE);
+    }
+}
+
+/// How long ago a record can have changed and still be one that is being
+/// written: git needs moments, a loaded computer a little more.
+const RECORD_FRESH: Duration = Duration::from_secs(5);
+
+/// Whether the record `admin`, which one read could not account for, changed
+/// just now or is gone since.
+fn being_written(admin: &Path) -> bool {
+    match admin.symlink_metadata().and_then(|meta| meta.modified()) {
+        // A time ahead of the clock is a write of this moment, too.
+        Ok(at) => at.elapsed().map_or(true, |age| age < RECORD_FRESH),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// One read of the registrations.
+struct RegistrationsRead {
+    snapshot: RegistrationSnapshot,
+    /// The records that keep the snapshot from being complete, where a record
+    /// is what does.
+    gaps: Vec<PathBuf>,
+}
+
+/// One try of [`registrations_in`], with `left` of its `limit`.
+fn registrations_once(
+    repo: &Path,
+    common: &Path,
+    left: Duration,
+    limit: Duration,
+    commons: &CommonDirs,
+) -> Result<RegistrationsRead, String> {
+    let deadline = Instant::now() + left;
     if forced_metadata_fallback() || PORCELAIN_Z.load(Ordering::Relaxed) == PORCELAIN_Z_UNSUPPORTED
     {
         return metadata_registrations(common, deadline, limit, commons);
     }
-    match porcelain_z(repo, limit)? {
+    match porcelain_z(repo, left)? {
         // Git exits 0 even when it skipped an admin entry it could not read,
         // so the answer is complete only if it represents every admin entry.
         Some(registrations) => {
@@ -3422,10 +3476,17 @@ pub fn registrations_in(
             let scan = admin_entries(common, deadline);
             let complete =
                 represents_every_admin_entry(scan.as_ref().ok(), &registrations, deadline);
-            Ok(RegistrationSnapshot {
-                registrations,
-                complete,
-                admins: admin_dirs(scan, limit),
+            let gaps = match &scan {
+                Ok(scan) if !complete => scan.gaps(&registrations),
+                _ => Vec::new(),
+            };
+            Ok(RegistrationsRead {
+                snapshot: RegistrationSnapshot {
+                    registrations,
+                    complete,
+                    admins: admin_dirs(scan, limit),
+                },
+                gaps,
             })
         }
         None => {
@@ -3513,8 +3574,26 @@ struct AdminScan {
     entries: Vec<AdminEntry>,
     /// Whether every admin entry could be read (false after a timeout too).
     complete: bool,
+    /// The admin entries that could not be read.
+    unread: Vec<PathBuf>,
     /// Whether the deadline cut the enumeration short.
     timed_out: bool,
+}
+
+impl AdminScan {
+    /// The records `registrations` does not account for.
+    fn gaps(&self, registrations: &[Registration]) -> Vec<PathBuf> {
+        let listed: HashSet<&Path> = registrations
+            .iter()
+            .map(|registration| registration.path.as_path())
+            .collect();
+        let unlisted = self
+            .entries
+            .iter()
+            .filter(|entry| !listed.contains(entry.listed.as_path()))
+            .map(|entry| entry.admin.clone());
+        self.unread.iter().cloned().chain(unlisted).collect()
+    }
 }
 
 /// The checkout a registration's `gitdir` target names, as git derives it:
@@ -3552,17 +3631,19 @@ fn admin_entries(common: &Path, deadline: Instant) -> Result<AdminScan, String> 
             return Ok(AdminScan {
                 entries: found,
                 complete: true,
+                unread: Vec::new(),
                 timed_out: false,
             });
         }
         Err(error) => return Err(format!("could not read {}: {error}", admin_root.display())),
     };
-    let mut complete = true;
+    let mut unread = Vec::new();
     for entry in entries {
         if Instant::now() >= deadline {
             return Ok(AdminScan {
                 entries: found,
                 complete: false,
+                unread,
                 timed_out: true,
             });
         }
@@ -3575,7 +3656,7 @@ fn admin_entries(common: &Path, deadline: Instant) -> Result<AdminScan, String> 
             Ok(meta) if meta.is_file() => continue,
             // A symlink, a FIFO, or an entry that vanished mid-read: unknown.
             _ => {
-                complete = false;
+                unread.push(admin);
                 continue;
             }
         }
@@ -3585,7 +3666,7 @@ fn admin_entries(common: &Path, deadline: Instant) -> Result<AdminScan, String> 
             // No `gitdir` at all: git cannot list it either.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
-                complete = false;
+                unread.push(admin);
                 continue;
             }
         }
@@ -3593,12 +3674,12 @@ fn admin_entries(common: &Path, deadline: Instant) -> Result<AdminScan, String> 
         // regular file of at most 4 KiB is never followed, and its
         // registration is unknown.
         let Some(bytes) = read_bounded_following(&gitdir_file) else {
-            complete = false;
+            unread.push(admin);
             continue;
         };
         let gitdir = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
         if gitdir.is_empty() {
-            complete = false;
+            unread.push(admin);
             continue;
         }
         // Relative `gitdir` files (newer git's `worktree.useRelativePaths`)
@@ -3613,7 +3694,8 @@ fn admin_entries(common: &Path, deadline: Instant) -> Result<AdminScan, String> 
     }
     Ok(AdminScan {
         entries: found,
-        complete,
+        complete: unread.is_empty(),
+        unread,
         timed_out: false,
     })
 }
@@ -3666,6 +3748,7 @@ pub(crate) fn registrations_from_metadata(
     let deadline = Instant::now() + limit;
     let common = common_dir(repo, limit)?;
     metadata_registrations(&common, deadline, limit, &CommonDirs::default())
+        .map(|read| read.snapshot)
 }
 
 /// Every registration, read from git's metadata rather than parsed output.
@@ -3705,7 +3788,7 @@ fn metadata_registrations(
     deadline: Instant,
     limit: Duration,
     commons: &CommonDirs,
-) -> Result<RegistrationSnapshot, String> {
+) -> Result<RegistrationsRead, String> {
     let left = || deadline.saturating_duration_since(Instant::now());
     let mut registrations = Vec::new();
     let mut main_known = true;
@@ -3759,10 +3842,13 @@ fn metadata_registrations(
             bare: false,
         });
     }
-    Ok(RegistrationSnapshot {
-        registrations,
-        complete,
-        admins: admin_dirs(Ok(scan), limit),
+    Ok(RegistrationsRead {
+        gaps: scan.unread.clone(),
+        snapshot: RegistrationSnapshot {
+            registrations,
+            complete,
+            admins: admin_dirs(Ok(scan), limit),
+        },
     })
 }
 
@@ -3996,16 +4082,21 @@ pub fn gitfile_target(file: &Path) -> Option<PathBuf> {
 pub fn hidden_file(worktree: &Path, limit: Duration) -> Result<Option<PathBuf>, String> {
     let args = SAFETY_CONFIG.into_iter().chain(["ls-files", "-v", "-z"]);
     let out = run_bytes_with_timeout(worktree, args, limit)?;
+    Ok(hidden_in(&out, worktree))
+}
+
+/// The file [`hidden_file`] looks for, from `ls-files -v -z` output.
+pub(crate) fn hidden_in(out: &[u8], worktree: &Path) -> Option<PathBuf> {
     for record in out.split(|byte| *byte == 0) {
         let [tag, b' ', name @ ..] = record else {
             continue;
         };
         let file = worktree.join(path_from_bytes(name));
         if tag.is_ascii_lowercase() || (*tag == b'S' && file.symlink_metadata().is_ok()) {
-            return Ok(Some(file));
+            return Some(file);
         }
     }
-    Ok(None)
+    None
 }
 
 /// Whether the index in the linked registration's admin dir `admin` matches
@@ -4193,41 +4284,47 @@ fn admin_command(admin: &Path, worktree: &Path) -> Command {
     command
 }
 
-/// [`status`] for a checkout reached through its admin dir
-/// ([`admin_command`]).
-pub fn status_through(admin: &Path, worktree: &Path, limit: Duration) -> Result<String, String> {
+/// Runs a git read on the checkout at `worktree` through its admin dir
+/// ([`admin_command`]) with [`SAFETY_CONFIG`], and with `index` in place of the
+/// checkout's own when one is given.
+pub(crate) fn run_through(
+    admin: &Path,
+    worktree: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    limit: Duration,
+) -> Result<Vec<u8>, String> {
     let mut command = admin_command(admin, worktree);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     command
         .args(SAFETY_CONFIG)
         .args(mode_config_for(worktree, admin))
-        .args([
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ]);
+        .args(args);
     let (status, stdout, stderr) = run_raw_command(&mut command, limit)?;
     if status.success() {
-        Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+        Ok(stdout)
     } else {
         Err(failure_message(status, &stderr))
     }
 }
 
-/// [`gitlinks`] for a checkout reached through its admin dir
-/// ([`admin_command`]).
-pub fn gitlinks_through(
-    admin: &Path,
-    worktree: &Path,
-    limit: Duration,
-) -> Result<HashSet<PathBuf>, String> {
-    let mut command = admin_command(admin, worktree);
-    command.args(["ls-files", "-s", "-z"]);
-    let (status, stdout, stderr) = run_raw_command(&mut command, limit)?;
-    if !status.success() {
-        return Err(failure_message(status, &stderr));
-    }
-    Ok(parse_gitlinks(&stdout))
+/// The submodules in `ls-files -s -z` output: each one's path in the checkout
+/// and the commit the index pins it to.
+pub(crate) fn pinned_submodules(out: &[u8]) -> Vec<(PathBuf, String)> {
+    out.split(|byte| *byte == 0)
+        .filter_map(|record| {
+            // `<mode> <object> <stage>\t<path>`
+            let tab = record.iter().position(|byte| *byte == b'\t')?;
+            let pinned = record[..tab].strip_prefix(b"160000 ")?;
+            let pinned = pinned.split(|byte| *byte == b' ').next()?;
+            Some((
+                path_from_bytes(&record[tab + 1..]),
+                String::from_utf8_lossy(pinned).into_owned(),
+            ))
+        })
+        .collect()
 }
 
 /// The gitlink paths in `ls-files -s -z` output.

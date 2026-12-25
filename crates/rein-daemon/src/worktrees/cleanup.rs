@@ -30,8 +30,9 @@ use rein_protocol::{
     WorktreeKept,
 };
 
+use super::create::WorktreeCreator;
 use super::create::restore::{Target, checked_out};
-use super::create::{WorktreeCreator, registration_owner};
+use super::ownership;
 use super::*;
 
 /// How often the setting and the time of the last check are looked at.
@@ -464,7 +465,7 @@ impl Inner {
         there: &[ThreadSummary],
     ) -> Result<Work, Keep> {
         let path = folder.recorded.clone();
-        let found = tokio::task::spawn_blocking(move || checked_out(&path, None))
+        let found = tokio::task::spawn_blocking(move || checked_out(&path))
             .await
             .ok()
             .flatten();
@@ -708,7 +709,7 @@ impl Inner {
                     hook();
                 }
             }
-            if registration_owner(admin).as_ref() != Some(&work.owner)
+            if ownership::token_of(admin).as_ref() != Some(&work.owner)
                 || git::read_head(&admin.join("HEAD")) != git::Head::Branch(work.branch.clone())
                 || branch_tip(&repo, &work.branch)?.as_deref() != Some(work.head.as_str())
             {
