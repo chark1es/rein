@@ -273,6 +273,23 @@ pub fn is_waiting(summary: &ThreadSummary) -> bool {
     summary.active_turn_id.is_none() && summary.lifecycle.working && !summary.waits.is_empty()
 }
 
+/// How the last turn of a thread that runs none ended, as far as its state
+/// still says so. A turn toward a goal that goes on is no end (ADR-144), and a
+/// limit that resumes on its own is none either.
+fn ended(summary: &ThreadSummary) -> Option<AgentAlertState> {
+    use rein_protocol::{AgentState, GoalStatus};
+    let goes_on = summary
+        .goal
+        .as_ref()
+        .is_some_and(|goal| goal.status == GoalStatus::Active);
+    match summary.agent_state {
+        AgentState::Done if !goes_on => Some(AgentAlertState::Completed),
+        AgentState::Error => Some(AgentAlertState::Failed),
+        AgentState::RateLimited => limit_alert(false),
+        _ => None,
+    }
+}
+
 /// Whether a thread with no turn running still waits on the person: a
 /// subagent's card or approval it shows outlives its turns (ADR-151), and
 /// the daemon's one model of open waits keeps its hand up.
@@ -704,6 +721,7 @@ impl AgentAlertService {
             if summary.active_turn_id.is_some() {
                 continue;
             }
+            let ended = ended(&summary);
             match manager.restart_continues(&thread_id).await {
                 Some(true) if !waited => done = false,
                 Some(_) => {
@@ -712,7 +730,9 @@ impl AgentAlertService {
                             .await;
                     }
                 }
-                None if finish_owed => {
+                // A finish that was owed, or one the relay never took: what
+                // waited for it was only in the old process's memory.
+                None if finish_owed || ended == Some(AgentAlertState::Completed) => {
                     // From here on it is this process's to release.
                     self.published
                         .lock()
@@ -722,7 +742,13 @@ impl AgentAlertService {
                         .deferred_finish = true;
                     self.release_deferred_finish(&summary).await;
                 }
-                None => {}
+                None => {
+                    if let Some(state) = ended
+                        && let Some(thread) = self.alertable_thread(&thread_id, false).await
+                    {
+                        self.publish(&thread, state, Utc::now()).await;
+                    }
+                }
             }
         }
         done
@@ -2624,6 +2650,81 @@ mod tests {
         );
     }
 
+    /// An end the relay never took was only in the old process's memory. The
+    /// thread still says how it ended, so the phone hears it after a restart,
+    /// once; a new turn, or the person's Stop, decides otherwise.
+    #[tokio::test]
+    async fn an_end_the_relay_never_took_is_sent_after_a_restart() {
+        let told = [AgentAlertState::Working, AgentAlertState::Completed];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (thread, relay) = shown_working(dir.path()).await;
+        let service = started_on(dir.path(), &thread, &relay);
+        relay.disconnect();
+        observe(&service, completion(TurnStatus::Completed)).await;
+        assert_eq!(service.held().await, 1, "waits for the relay");
+
+        // Still offline: it waits in this process now.
+        let service = started_on(dir.path(), &thread, &relay);
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert_eq!(relay.states().await, [AgentAlertState::Working]);
+
+        // And once more, with the relay back.
+        relay.reconnect();
+        let service = started_on(dir.path(), &thread, &relay);
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert_eq!(relay.states().await, told);
+        let service = started_on(dir.path(), &thread, &relay);
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert_eq!(relay.states().await, told, "once");
+    }
+
+    /// A finish released after its wait is owed until the relay took it.
+    #[tokio::test]
+    async fn a_released_finish_survives_a_second_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (thread, relay) = shown_working(dir.path()).await;
+        let service = started_on(dir.path(), &thread, &relay);
+        thread
+            .waiting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        observe(&service, completion(TurnStatus::Completed)).await;
+        thread
+            .waiting
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        relay.disconnect();
+        let service = started_on(dir.path(), &thread, &relay);
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert_eq!(service.held().await, 1, "released, and not taken");
+        relay.reconnect();
+        let service = started_on(dir.path(), &thread, &relay);
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert_eq!(
+            relay.states().await,
+            [AgentAlertState::Working, AgentAlertState::Completed]
+        );
+    }
+
+    #[test]
+    fn only_a_turn_that_is_over_has_an_end() {
+        let ends = |state| {
+            let mut thread = finished_summary();
+            thread.agent_state = state;
+            ended(&thread)
+        };
+        use rein_protocol::AgentState;
+        assert_eq!(ends(AgentState::Done), Some(AgentAlertState::Completed));
+        assert_eq!(ends(AgentState::Error), Some(AgentAlertState::Failed));
+        assert_eq!(ends(AgentState::RateLimited), Some(AgentAlertState::Limit));
+        for state in [
+            AgentState::Idle,
+            AgentState::Scheduled,
+            AgentState::AwaitingApproval,
+        ] {
+            assert_eq!(ends(state), None, "{state:?}");
+        }
+    }
+
     async fn snoozable_service(
         publisher: Arc<impl ActivityPublisher + 'static>,
     ) -> (Arc<AgentAlertService>, Arc<Snoozable>) {
@@ -3086,6 +3187,10 @@ mod tests {
         fn reconnect(&self) {
             self.up.store(true, std::sync::atomic::Ordering::SeqCst);
             self.reconnects.send_modify(|generation| *generation += 1);
+        }
+
+        fn disconnect(&self) {
+            self.up.store(false, std::sync::atomic::Ordering::SeqCst);
         }
 
         async fn states(&self) -> Vec<AgentAlertState> {

@@ -23,8 +23,8 @@ const LOOK: Duration = Duration::from_millis(5);
 
 /// How often, and how far apart, a read that met a half-written record of
 /// somebody else's add is tried again.
-const RECORD_TRIES: u32 = 25;
-const RECORD_PAUSE: Duration = Duration::from_millis(20);
+pub(super) const RECORD_TRIES: u32 = 25;
+pub(super) const RECORD_PAUSE: Duration = Duration::from_millis(20);
 
 /// Who is registering a worktree in each common dir, and until when the
 /// others wait for it.
@@ -112,32 +112,41 @@ where
 pub(crate) struct CheckoutAt {
     /// The checkout's record in the repository.
     pub(crate) admin: PathBuf,
+    /// The repository's common dir, where the record is now: a repository that
+    /// was moved and repaired is at another place than when it was recorded.
+    pub(crate) common: PathBuf,
     /// Whether the record names the path as it is written. Otherwise it names
     /// where the path's folders lead: a link or junction is among them, which
     /// may have been put there since, and lead to another checkout.
     pub(crate) in_place: bool,
 }
 
-/// The linked checkout at `path` that the repository with the common dir
-/// `common` has registered there, on whatever branch.
+/// The linked checkout at `path` that a repository has registered there, on
+/// whatever branch. Whose it is, [`crate::worktrees::ownership`] says.
 ///
 /// Read from git's own files, which must name each other: the checkout's
 /// `.git` its record, and the record both the repository and `path`. So
-/// neither a folder inside another checkout, nor a copy of one, nor another
-/// repository counts. `path` itself must be the folder: a link or junction
-/// there is another checkout's folder under this name, or could be. No git
-/// runs, so a status can ask.
-pub(crate) fn checkout_at(path: &Path, common: &Path) -> Option<CheckoutAt> {
+/// neither a folder inside another checkout nor a copy of one counts. `path`
+/// itself must be the folder: a link or junction there is another checkout's
+/// folder under this name, or could be. No git runs, so a status can ask.
+pub(crate) fn checkout_at(path: &Path) -> Option<CheckoutAt> {
     if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
         return None;
     }
     let gitfile = path.join(".git");
     let admin = super::gitfile_target(&gitfile)?;
-    if super::norm(&named_by(&admin, "commondir")?) != super::norm(common) {
-        return None;
-    }
+    let common = common_of(&admin)?;
     let in_place = names(&admin, path)?;
-    Some(CheckoutAt { admin, in_place })
+    Some(CheckoutAt {
+        admin,
+        common,
+        in_place,
+    })
+}
+
+/// The common dir of the repository that the record `admin` is in.
+pub(crate) fn common_of(admin: &Path) -> Option<PathBuf> {
+    Some(super::norm(&named_by(admin, "commondir")?))
 }
 
 /// The path a file of the record `admin` holds.
@@ -162,9 +171,17 @@ pub(crate) fn names(admin: &Path, path: &Path) -> Option<bool> {
     (super::norm_listed(registered.parent()?) == location).then(|| location == path)
 }
 
-/// Whether [`checkout_at`] finds a checkout at `path`.
+/// Whether [`checkout_at`] finds a checkout of the repository `common` at
+/// `path`.
 fn is_checkout_of(path: &Path, common: &Path) -> bool {
-    checkout_at(path, common).is_some()
+    checkout_at(path).is_some_and(|found| found.common == super::norm(common))
+}
+
+/// Whether one of rein's own adds is registering a worktree in `common`.
+pub(super) fn registering(common: &Path) -> bool {
+    turns()
+        .get(common)
+        .is_some_and(|(_, until)| Instant::now() < *until)
 }
 
 /// Whether git gave up on the half-written record of a worktree being added
@@ -252,6 +269,48 @@ mod tests {
         });
     }
 
+    /// One read that meets a record between two of git's writes, or lists the
+    /// worktrees just before one is there, is not the answer. A record that
+    /// stays unreadable is, at once, and never counts as no record.
+    #[test]
+    fn a_snapshot_waits_out_a_record_being_written() {
+        let repo = repo();
+        let admin = repo.path().join(".git/worktrees/half");
+        std::fs::create_dir_all(&admin).expect("admin");
+        std::fs::write(admin.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        std::fs::write(admin.join("commondir"), "../..\n").expect("commondir");
+        std::fs::write(admin.join("gitdir"), "").expect("gitdir");
+        let list = || super::super::registrations(repo.path()).expect("list");
+        let from_metadata = || {
+            super::super::registrations_from_metadata(repo.path(), Duration::from_secs(30))
+                .expect("list")
+        };
+        assert!(!list().complete, "it stays half written");
+        assert!(!from_metadata().complete);
+        let read = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(60));
+                std::fs::write(admin.join("gitdir"), "/nowhere/half/.git\n").expect("gitdir");
+            });
+            list()
+        });
+        assert!(read.complete, "written meanwhile");
+        let half = Path::new("/nowhere/half");
+        assert!(read.iter().any(|found| found.path == half));
+
+        // One that broke long ago does not hold up every read.
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::write(admin.join("gitdir"), "").expect("gitdir");
+        std::fs::File::open(&admin)
+            .and_then(|dir| dir.set_modified(long_ago))
+            .expect("age");
+        let started = Instant::now();
+        for _ in 0..5 {
+            assert!(!list().complete);
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     #[test]
     fn only_a_registered_checkout_of_the_repository_counts() {
         let repo = repo();
@@ -285,7 +344,6 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let repo = repo();
-        let common = repo.path().join(".git");
         let dir = tempfile::tempdir().expect("dir");
         let dir = dir.path().canonicalize().expect("dir");
         let limit = Duration::from_secs(30);
@@ -294,7 +352,7 @@ mod tests {
         let linked = real.join("one");
         let path = linked.to_str().expect("path");
         add_worktree(repo.path(), &linked, ["-b", "one", path], limit).expect("add");
-        let in_place = |path: &Path| checkout_at(path, &common).map(|found| found.in_place);
+        let in_place = |path: &Path| checkout_at(path).map(|found| found.in_place);
         assert_eq!(in_place(&linked), Some(true));
 
         for (name, target) in [
@@ -303,12 +361,12 @@ mod tests {
         ] {
             let link = dir.join(name);
             symlink(target, &link).expect("link");
-            assert_eq!(checkout_at(&link, &common), None, "{name}");
+            assert_eq!(checkout_at(&link), None, "{name}");
         }
         symlink(&real, dir.join("above")).expect("link");
         let through = dir.join("above").join("one");
         assert_eq!(in_place(&through), Some(false));
-        let admin = checkout_at(&linked, &common).expect("found").admin;
+        let admin = checkout_at(&linked).expect("found").admin;
         assert_eq!(names(&admin, &linked), Some(true));
         assert_eq!(names(&admin, &through), Some(false));
         assert_eq!(names(&admin, &dir), None);

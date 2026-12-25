@@ -260,16 +260,16 @@ It never acts on a path it has not checked in this way, and it never prunes
 registrations it did not make.
 
 The claim token has a limit of its own. It says which create last used the
-folder, but it cannot tell a checkout a person later made on the same branch at
-the same path apart from the interrupted create's checkout: both leave the same
-branch at the same path while the claim still names that create. Recovery uses
-the token when the registration carries no owner marker (and then also requires
-the branch and path to match the record), or when there is no registration at
-all and the destination is gone or empty; in every case a branch is deleted only
-when it is unregistered, not checked out, and still at the commit the create
-started from. That combination is still indistinguishable from a person's own
-checkout on the same branch. The confusion lasts only while the folder's claim still names
-that create; the next create for the folder rewrites it.
+folder, but not who made a checkout there: a person's own one on the same branch
+looks the same. So recovery uses it only for a checkout without a single file, or
+when the destination is gone or empty; a branch is deleted only when it is
+unregistered, not checked out, and still at the commit the create started from.
+
+Recovery deletes only what rein's create wrote. A checkout goes when every file in it
+is as git checked it out, nothing works in it and git holds no lock on it.
+Otherwise it stays, with its branch and its record: move your files out, and the
+next start finishes. The same goes for a create that fails, for example in your
+checkout hook; its error says where the folder is and what is in it.
 
 ## Tracking and clearing
 
@@ -301,8 +301,8 @@ nothing is touched. Without **Remove anyway**, git's own checks (uncommitted or
 untracked files, a populated submodule) run again on the moved folder, and a
 refusal puts it back.
 
-The moved folder is deleted in the background five minutes later, with no
-time limit. If anything was written into it after its last check, rein keeps it
+The moved folder is deleted in the background five minutes later, or at once
+after **Remove anyway**, with no time limit. If anything was written into it after its last check, rein keeps it
 in `.rein-trash` instead; look there before you delete it yourself. That
 includes a file renamed or moved into any of its folders, the top one too, even
 when the file keeps an older modification time. What a stopped daemon left in
@@ -342,7 +342,8 @@ rein only takes what is free. Otherwise the turn fails and the strip says why:
   made for the thread is the thread's, on whatever branch it is; rein knows it by a
   mark in git's own record of it. Another worktree is not, even one of the same
   name that a link leads to. The folder that holds your worktrees may be a link, or
-  move to another disk behind one. If you check the thread's branch out again at
+  move to another disk behind one, and you may move the repository: run
+  `git worktree repair` there and the thread goes on. If you check the thread's branch out again at
   that path yourself, the thread goes on there; only the files of its earlier turns
   can no longer be rewound.
 - **Git has another worktree registered there** whose folder is missing too. rein
@@ -374,10 +375,13 @@ own is left as it was, and a subagent's checkout is its supervisor's
 ([subagents.md](subagents.md)).
 
 A restore uses the claim, the recovery record and the rollback of a new
-worktree. If the daemon is killed before the files are whole, the half-made
-checkout goes and the next message starts over, on the same branch. If it is killed
-later, the checkout stays with what you did in it since, and the next message runs
-what was still missing: the checkout hook, the submodules and the setup actions.
+worktree. If the daemon is killed before the files are whole, the next message
+clears the half-made checkout and starts over, on the same branch. If you saved a
+file there meanwhile, or locked the worktree, it stays, and the message says what
+to move out or unlock first. If the daemon is killed later, the checkout stays with
+what you did in it since, and the next message does what was still missing: the
+checkout hook, submodules that were never checked out, and the setup actions. Once
+an agent has worked there, nothing is run again.
 
 ## Remote hosts
 

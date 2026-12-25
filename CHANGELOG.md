@@ -74,7 +74,9 @@ All notable changes to rein are recorded here. The format follows
   same folder, with its submodules and the project's setup actions. A strip above the composer says the
   worktree is gone and offers **Restore now**. When the branch was deleted but its last commit is still in
   the repository, it offers **Recreate branch**. rein never takes another worktree for the thread's, and a
-  restore that a crash or a power cut interrupts is finished by the next message.
+  restore that a crash interrupts is finished by the next message, without touching what you or an agent did
+  there since. Threads from older versions go on in their worktrees, also after you moved the repository and
+  ran `git worktree repair`.
 
 ### Changed
 
@@ -292,7 +294,10 @@ All notable changes to rein are recorded here. The format follows
   or merge. Clean
   worktrees are still removed. Once a subagent has finished a turn, stopping it or a used-up budget no
   longer deletes its branch. While something the subagent started still runs, such as a dev server or a
-  background agent, its worktree stays too, also after Stop.
+  background agent, its worktree stays too, also after Stop. Another worktree you put in its place is never
+  removed for it.
+- **A worktree rein could not finish setting up is only cleaned up when it holds nothing but what git put
+  there.** A file you or a hook made keeps it, and the error says where it is.
 - **"One thread, fresh session" tasks no longer end the last run's background work.** A slot that comes
   due while the thread still waits on a background agent or a build is skipped.
 - **A scheduled task whose thread moved to another computer is paused with one failed run** instead of

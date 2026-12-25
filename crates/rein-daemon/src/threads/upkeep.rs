@@ -3,7 +3,6 @@
 //! start reads of a thread the last daemon left running.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rein_core::StoreSpace;
@@ -428,9 +427,18 @@ impl ThreadManager {
         }
         if !self.inner.reclaim.running.swap(true, Ordering::SeqCst) {
             self.inner.note_reclaim(None);
-            let inner = Arc::clone(&self.inner);
+            let manager = self.clone();
             tokio::spawn(async move {
+                let inner = &manager.inner;
                 let closed = inner.write_gate.close().await;
+                // A turn may have started since the look above. From here on
+                // none can: whoever starts one passes the gate first.
+                if manager.agents_working().await {
+                    drop(closed);
+                    inner.note_reclaim(Some("an agent started working".into()));
+                    inner.reclaim.running.store(false, Ordering::SeqCst);
+                    return;
+                }
                 let started = std::time::Instant::now();
                 match inner.journal.reclaim_space().await {
                     Ok(()) => tracing::info!(
