@@ -11,9 +11,9 @@
 //! daemon-side materialised path used for harness delivery; clients render from
 //! [`Attachment::id`] and never treat the path as a URL.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::ids::AttachmentId;
 

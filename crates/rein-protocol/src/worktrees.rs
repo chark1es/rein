@@ -5,9 +5,9 @@
 //! daemon knows about each one so Settings can show what is in use, what is
 //! settled, and let the owner clear the leftovers.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::ids::{SubagentId, ThreadId};
 

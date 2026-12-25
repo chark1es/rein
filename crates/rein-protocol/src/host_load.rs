@@ -11,9 +11,9 @@
 //! machine is not a loaded one: the levels move only well past ordinary work,
 //! and with hysteresis, so a warning does not come and go.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::common::HarnessKind;
 use crate::ids::ThreadId;

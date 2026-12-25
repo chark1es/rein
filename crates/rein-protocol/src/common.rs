@@ -1,9 +1,9 @@
 //! Shared value types used by both requests and events.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use ts_rs::TS;
 
 use crate::ids::{DeviceId, HostId, SubagentId, ThreadId, TurnId};
 use crate::rewind::RewindMethod;

@@ -6,9 +6,9 @@
 //! event, so it lives beside [`crate::HarnessKind`] rather than in
 //! `rein-harness`'s normalized event vocabulary.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::HarnessKind;
 use crate::proxy::ProxyProfileId;

@@ -3,8 +3,14 @@ members = ["crates/*"]
 exclude = ["apps/desktop/src-tauri", "apps/mobile/src-tauri"]
 resolver = "3"
 
+# Third-party code runs optimised in debug and test builds: unoptimised RSA and
+# SQLite took a third of the integration tests' time. It compiles once and is
+# cached; rein's own crates stay unoptimised, so rebuilding them is as fast.
+[profile.dev.package."*"]
+opt-level = 1
+
 [workspace.package]
-version = "2.8.1"
+version = "2.9.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -26,6 +32,7 @@ rein-shell-env = { path = "crates/rein-shell-env" }
 rein-proxy = { path = "crates/rein-proxy" }
 rein-skills = { path = "crates/rein-skills" }
 rein-transport = { path = "crates/rein-transport" }
+rein-ts-noop = { path = "crates/rein-ts-noop" }
 rein-vault = { path = "crates/rein-vault" }
 rein-vt = { path = "crates/rein-vt" }
 

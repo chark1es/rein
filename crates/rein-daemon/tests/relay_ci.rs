@@ -8,7 +8,7 @@
 //! Postgres schema, the daemon's own relay connector and registry, the real
 //! Noise transport and the shipping multipath client.
 //!
-//! Ignored by default because they need Postgres. The `connect-postgres` CI job
+//! Ignored by default because they need Postgres. The `rust-test-integration` CI job
 //! sets `REIN_TEST_DATABASE_URL` and runs this binary with `--ignored
 //! --test-threads=1`; the OrbitID suite stays the full end-to-end run
 //! (`scripts/test-remote.sh`).
@@ -60,7 +60,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 fn database_url() -> String {
     rein_protocol::legacy::env_var("REIN_TEST_DATABASE_URL").expect(
-        "REIN_TEST_DATABASE_URL must be set; run this in the connect-postgres CI job or \
+        "REIN_TEST_DATABASE_URL must be set; run this in the rust-test-integration CI job or \
          ./scripts/test-connect.sh",
     )
 }
@@ -779,7 +779,7 @@ fn http_server(url: String) -> McpServerInput {
 
 /// Relay-only MCP sharing, dispatch and revocation between two daemons.
 #[tokio::test]
-#[ignore = "requires REIN_TEST_DATABASE_URL (run in the connect-postgres CI job)"]
+#[ignore = "requires REIN_TEST_DATABASE_URL (run in the rust-test-integration CI job)"]
 async fn relay_only_mcp_sharing_and_revocation() {
     let relay = RelayServer::start().await;
     // One account: sharing and peer discovery are per-user.
@@ -1008,7 +1008,7 @@ async fn relay_only_mcp_sharing_and_revocation() {
 /// The phone is a JSON-only relay client (one from before ADR-211): the relay
 /// transcodes the daemon's binary data frames for it.
 #[tokio::test]
-#[ignore = "requires REIN_TEST_DATABASE_URL (run in the connect-postgres CI job)"]
+#[ignore = "requires REIN_TEST_DATABASE_URL (run in the rust-test-integration CI job)"]
 async fn relay_pairing_waits_for_host_sas_confirmation() {
     relay_pairing_case(false).await;
 }
@@ -1016,7 +1016,7 @@ async fn relay_pairing_waits_for_host_sas_confirmation() {
 /// The same pairing with a phone that asks for binary data frames, so both
 /// ends of the relay carry them (ADR-211).
 #[tokio::test]
-#[ignore = "requires REIN_TEST_DATABASE_URL (run in the connect-postgres CI job)"]
+#[ignore = "requires REIN_TEST_DATABASE_URL (run in the rust-test-integration CI job)"]
 async fn relay_pairing_over_binary_data_frames() {
     relay_pairing_case(true).await;
 }
@@ -1312,7 +1312,7 @@ async fn boot_sharing_daemon(
 }
 
 #[tokio::test]
-#[ignore = "requires REIN_TEST_DATABASE_URL (run in the connect-postgres CI job)"]
+#[ignore = "requires REIN_TEST_DATABASE_URL (run in the rust-test-integration CI job)"]
 async fn a_connect_guest_link_binds_the_first_browser_and_refuses_the_second() {
     let relay = RelayServer::start().await;
     let subject = format!("relay-ci-guest-{}", uuid::Uuid::now_v7());

@@ -7,7 +7,9 @@
 # The build is a normal Rust workspace build. Migrations are embedded by
 # `sqlx::migrate!` at compile time, so the runtime image carries no source tree.
 
-FROM rust:bookworm AS builder
+# The slim image: the full one adds 240 MB of development packages this build
+# does not use, to every download and to CI's layer cache.
+FROM rust:slim-bookworm AS builder
 
 WORKDIR /src
 
@@ -43,6 +45,7 @@ COPY crates/rein-skills/Cargo.toml crates/rein-skills/Cargo.toml
 COPY crates/rein-test-fixtures/Cargo.toml crates/rein-test-fixtures/Cargo.toml
 COPY crates/rein-transport/Cargo.toml crates/rein-transport/Cargo.toml
 COPY crates/rein-transport-wasm/Cargo.toml crates/rein-transport-wasm/Cargo.toml
+COPY crates/rein-ts-noop/Cargo.toml crates/rein-ts-noop/Cargo.toml
 COPY crates/rein-vault/Cargo.toml crates/rein-vault/Cargo.toml
 COPY crates/rein-vt/Cargo.toml crates/rein-vt/Cargo.toml
 
@@ -61,14 +64,15 @@ RUN for dir in crates/*; do \
     && printf 'fn main() {}\n' > crates/rein-mcp/src/bin/mcp_fixture.rs \
     && printf 'fn main() {}\n' > crates/rein-test-fixtures/src/bin/agy_fixture.rs \
     && cargo build --release --locked -p rein-connect \
-    && cargo clean --release --locked -p rein-protocol -p rein-core -p rein-skills -p rein-connect \
+    && cargo clean --release --locked -p rein-ts-noop -p rein-protocol -p rein-core -p rein-skills -p rein-connect \
     && rm -rf target/release/incremental \
-              crates/rein-protocol/src crates/rein-core/src crates/rein-skills/src \
+              crates/rein-ts-noop/src crates/rein-protocol/src crates/rein-core/src crates/rein-skills/src \
               crates/rein-connect/src
 
-# Copy only the workspace crates rein-connect compiles (protocol, core, skills,
-# connect). rein-skills uses rein-core's SQLite store settings, so a crate left
+# Copy only the workspace crates rein-connect compiles (ts-noop, protocol, core,
+# skills, connect). rein-skills uses rein-core's SQLite store settings, so a crate left
 # as a stub here fails the final build with "cannot find function".
+COPY crates/rein-ts-noop ./crates/rein-ts-noop
 COPY crates/rein-protocol ./crates/rein-protocol
 COPY crates/rein-core ./crates/rein-core
 COPY crates/rein-skills ./crates/rein-skills
@@ -80,7 +84,7 @@ COPY crates/rein-connect ./crates/rein-connect
 RUN cargo build --release --locked -p rein-connect \
     && mkdir -p /out \
     && cp target/release/rein-connect /out/rein-connect \
-    && cargo clean --release --locked -p rein-protocol -p rein-core -p rein-skills -p rein-connect
+    && cargo clean --release --locked -p rein-ts-noop -p rein-protocol -p rein-core -p rein-skills -p rein-connect
 
 FROM debian:bookworm-slim AS runtime
 
