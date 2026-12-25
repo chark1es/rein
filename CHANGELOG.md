@@ -7,9 +7,6 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
-- **Install rein on a server with your username and IP address.** In the desktop app, go to
-  Settings → Hosts → Add host → Over SSH. Use your SSH key pair (recommended) or enter a
-  password for this session. You can also specify a port, such as `192.0.2.10:2222`.
 - **Browser tabs save downloads.** A file a page sends goes to your Downloads folder, and the tab offers
   to show it. Agents' tabs still refuse downloads, and now say so instead of doing nothing (ADR-259).
 - **Shortcuts work while a browser page has the keyboard.** `⌘L`, `⌘R`, `⌘T` and `⌘W` (Ctrl on Windows)
@@ -21,9 +18,6 @@ All notable changes to rein are recorded here. The format follows
 - **Allow a Claude tool for the rest of the session.** An approval can now remember a command pattern,
   a tool, or edits in one folder, so Claude stops asking for the same thing. The button says exactly
   what is remembered, on the desktop and on the phone. Approve still allows one call.
-- **Share or save an image from the viewer.** On a phone it opens the system's share sheet, which includes
-  Save Image. On a desktop, images an agent showed now have Download too.
-- **Take a photo while attaching on Android.** The attach button offers Take photo beside Photos and files.
 - **Your computer stays awake while agents work.** It no longer goes to sleep on its own in the middle
   of a turn, so you can start work, walk away and follow it from your phone. It may sleep again a minute
   after the last agent stops, or while agents only wait for you. The screen still turns off and locks,
@@ -80,26 +74,12 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
-- **Settings → Hosts & devices shows your computers as a live map.** Each computer shows its
-  connection status. Dashed lines mark computers that are asleep or offline.
-  Choose a computer or WSL distribution to see its details and open threads beside the map or, on a
-  narrow screen, below it.
-- **See what a theme does before you leave the page.** Settings → Appearance opens with a thread drawn
-  in your current theme, so palette, terminal, math and title bar changes show at once.
-- **See which computers are behind.** Settings → General lines up every computer by the rein version it
-  runs, with Update all beside it.
-- The Settings sidebar now uses text labels alone for navigation.
-- **The iPhone app is built with the iOS 27 SDK.** It adopts the scene lifecycle that SDK requires.
-  It still runs on iOS 16.2 and later.
-- **Updated dependencies**, including Tauri 2.13, the Android libraries and the Rust and Bun
-  toolchains.
 - **Attach any file from the picker,** not only images, PDFs and text.
 - **Photos from a phone upload faster.** A picture larger than a model can use is fitted on the phone
   first. HEIC photos go up as JPEG where the device can read them, so the agent sees them.
 - **Press Send while files are still uploading.** The message goes once they are up, also when you
   open another page meanwhile; Cancel calls it off and keeps your draft.
 - **Dictate for up to 20 minutes** instead of five. A note says when the limit was reached.
-- The Android app can be installed on tablets and Chromebooks without a rear camera or a microphone.
 - **The desktop window opens at once.** It says rein is starting until this computer's daemon answers,
   instead of showing nothing while a slow shell profile, a data upgrade or WSL holds it up.
 - **The desktop window fits half of a laptop screen.** Its smallest size is now 640 × 480.
@@ -145,11 +125,6 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
-- **A link that launches the iPhone app is no longer lost.** Opening a `rein://` link while the app
-  was closed now reaches it (fixed in Tauri's window library).
-- **Dialogs opened in Settings look right again.** On wide windows, some stretched to the width of
-  the page and dimmed only part of the window, such as the one offering rein memory in place of
-  Claude's.
 - **Command output in a thread reads as it would in a terminal.** Colours show as colours, not codes, and
   a progress bar shows its last state instead of every step. Copy and find use the same plain text.
 - **An agent hears when its typing or click did nothing** in a browser tab: a disabled or read-only
@@ -168,8 +143,6 @@ All notable changes to rein are recorded here. The format follows
   model. The thread then names the model that really answers.
 - **ACP and Antigravity tools keep their output** when they finish, and no longer repeat it as JSON.
 - Thumbnails of photos taken on their side are upright.
-- **Android's Back closes what is open first.** A sheet, dialog, menu, the terminal or a new-thread draft
-  closes instead of leaving the thread or the app.
 - **Uploads survive a dropped connection.** They go on from where they were, without Retry, and slow
   uplinks no longer time out. Files picked while the phone reconnects are kept.
 - **A text reply can be sent while the computer is offline.** It waits and goes out later, as intended; the
@@ -306,6 +279,41 @@ All notable changes to rein are recorded here. The format follows
   elsewhere or deleted, something else is at the path, a drive is missing) instead of "is not a
   directory on this host". rein never writes to a path that exists and never takes a branch from another
   checkout.
+
+## 2.9.0 — 2026-12-25
+
+### Added
+
+- **Install rein on a server with your username and IP address.** In the desktop app, go to
+  Settings → Hosts → Add host → Over SSH. Use your SSH key pair (recommended) or enter a
+  password for this session. You can also specify a port, such as `192.0.2.10:2222`.
+
+### Changed
+
+- **Settings → Hosts & devices shows your computers as a live map.** Each computer shows its
+  connection status. Dashed lines mark computers that are asleep or offline.
+  Choose a computer or WSL distribution to see its details and open threads beside the map or, on a
+  narrow screen, below it.
+- **See what a theme does before you leave the page.** Settings → Appearance opens with a thread drawn
+  in your current theme, so palette, terminal, math and title bar changes show at once.
+- **See which computers are behind.** Settings → General lines up every computer by the rein version it
+  runs, with Update all beside it.
+- The Settings sidebar now uses text labels alone for navigation.
+- **The iPhone app is built with the iOS 27 SDK.** It adopts the scene lifecycle that SDK requires.
+  It still runs on iOS 16.2 and later.
+- **Updated dependencies**, including Tauri 2.13, the Android libraries and the Rust and Bun
+  toolchains.
+
+### Fixed
+
+- **A link that launches the iPhone app is no longer lost.** Opening a `rein://` link while the app
+  was closed now reaches it (fixed in Tauri's window library).
+- **Dialogs opened in Settings look right again.** On wide windows, some stretched to the width of
+  the page and dimmed only part of the window, such as the one offering rein memory in place of
+  Claude's.
+- **The phone's Inbox badge appears only when something needs you.** It counts decisions, guest
+  requests and approvals waiting for you, plus failures and lost connections you haven't opened.
+  Finished threads you haven't read no longer add to it.
 
 ## 2.8.1 — 2026-12-23
 

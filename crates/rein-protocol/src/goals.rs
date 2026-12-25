@@ -6,9 +6,9 @@
 //! rein drives the loop, one turn after another, until the agent says the
 //! goal is met, it is blocked, or a turn cap stops it.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// Longest goal objective, in characters. Codex's own limit, so a goal fits
 /// every harness that might pursue it.

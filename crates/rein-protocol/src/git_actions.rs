@@ -6,8 +6,8 @@
 //! is bounded: a repository with thousands of changes still answers quickly,
 //! and the client shows the count beside the first [`MAX_GIT_PATHS`] paths.
 
+use crate::ts::TS;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// Most paths one change set carries.
 ///

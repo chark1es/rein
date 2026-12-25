@@ -7,8 +7,8 @@
 //! never reads, stores or forwards the harness's credentials: success is the
 //! CLI's own exit status and its own "am I signed in" answer.
 
+use crate::ts::TS;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::{HarnessKind, HarnessOutputStream};
 

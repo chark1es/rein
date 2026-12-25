@@ -15,8 +15,8 @@
 //! - **move_notes**: notes go from one project to another through the normal
 //!   write path, so a note the target already holds is not copied twice.
 
+use crate::ts::TS;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::memory::{MemoryId, MemorySettingsView};
 

@@ -17,8 +17,8 @@
 //! for that thread, and only while the computer's **Preview tunnel** setting
 //! is on and the device holds the `terminal` scope.
 
+use crate::ts::TS;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::ids::{TerminalId, ThreadId};
 

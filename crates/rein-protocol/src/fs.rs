@@ -10,9 +10,9 @@
 //! `/` separators. The daemon canonicalises every path and rejects anything
 //! that escapes its registered workspace roots, including symlink escapes.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::ids::{ThreadId, TurnId};
 

@@ -29,12 +29,12 @@ fn main() {
 /// The build script runs on the host. `tauri_utils::build::link_apple_library`
 /// only exists on macOS, so the whole function is compiled out elsewhere; the
 /// `CARGO_CFG_TARGET_OS` check keeps a macOS desktop build from linking it too.
-/// Each product is a separate static library, so each is linked by its own
-/// product name.
+/// The package has one product holding every plugin: `link_apple_library`
+/// builds the whole package once per product it is asked for.
 fn link_ios_native() {
-    println!("cargo:rerun-if-changed=native/ios");
-    println!("cargo:rerun-if-changed=native/ios/Package.swift");
-    // `rein-glance` depends on the widget package's shared model.
+    println!("cargo:rerun-if-changed=../native/ios/Package.swift");
+    println!("cargo:rerun-if-changed=../native/ios/Sources");
+    // `ReinGlancePlugin` depends on the widget package's shared model.
     println!("cargo:rerun-if-changed=../native/ios-widgets/Sources");
 
     #[cfg(target_os = "macos")]
@@ -68,10 +68,7 @@ fn link_ios_native() {
             }
         }
 
-        tauri_utils::build::link_apple_library("rein-secret-store", &source);
-        tauri_utils::build::link_apple_library("rein-push", &source);
-        tauri_utils::build::link_apple_library("rein-share", &source);
-        tauri_utils::build::link_apple_library("rein-glance", &source);
+        tauri_utils::build::link_apple_library("rein-native", &source);
     }
 }
 

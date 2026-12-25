@@ -6,9 +6,9 @@
 //! live [`UsageStreamEvent`] frames are ephemeral and carry no sequence number,
 //! exactly like [`crate::ProxyEvent`].
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::common::{HarnessKind, RuntimeMode, Usage};
 use crate::ids::ThreadId;

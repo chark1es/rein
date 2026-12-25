@@ -3313,7 +3313,7 @@ class MockDaemon {
         this.ok(frame.id, {
           type: "hello",
           protocol_version: 1,
-          server_version: "2.8.1-mock",
+          server_version: "2.9.0-mock",
           device_id: "mock-device",
           // The plain mock daemon is the mock account's atlas: naming it
           // keeps atlas from being listed twice, as the machine in front and

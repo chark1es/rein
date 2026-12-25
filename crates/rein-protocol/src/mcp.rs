@@ -20,10 +20,10 @@
 //! The types are append-only: new optional fields and new enum variants are
 //! safe because the UI tolerates unknown variants (ADR-002).
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use ts_rs::TS;
 
 use crate::common::HarnessKind;
 use crate::ids::{HostId, ThreadId};

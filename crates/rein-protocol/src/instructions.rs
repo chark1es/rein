@@ -7,9 +7,9 @@
 //! changed block to running conversations with their next message. Layers
 //! are stored per computer, whether or not memory is on.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::common::HarnessKind;
 use crate::ids::ThreadId;

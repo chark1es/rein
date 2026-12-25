@@ -7,9 +7,9 @@
 //! existing folder, create a new folder (optionally `git init`), or clone a
 //! repository.
 
+use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::ids::HostId;
 

@@ -12,8 +12,8 @@
 //! it opened in its own thread, and not while the person has taken control
 //! of the tab.
 
+use crate::ts::TS;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// Largest screenshot a reply may carry, base64 included.
 pub const MAX_BROWSER_IMAGE: usize = 4 * 1024 * 1024;

@@ -709,7 +709,7 @@ re-lists skills after `SkillsChanged`, and the registry itself is the durable
 state.
 
 The TypeScript bindings are generated from the Rust types by
-`cargo test -p rein-protocol --test bindings`; do not hand-edit
+`scripts/check-bindings.sh`; do not hand-edit
 `apps/ui/src/gen`.
 
 ## Testing

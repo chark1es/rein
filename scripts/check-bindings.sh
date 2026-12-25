@@ -21,7 +21,7 @@ snapshot() {
 
 before="$(snapshot)"
 
-cargo test -p rein-protocol --test bindings -- --nocapture
+cargo test -p rein-protocol --features ts --test bindings -- --nocapture
 
 after="$(snapshot)"
 
@@ -30,7 +30,7 @@ if [ "$before" != "$after" ]; then
   echo "error: generated TypeScript bindings are out of date:" >&2
   diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") >&2 || true
   echo >&2
-  echo "Run 'cargo test -p rein-protocol' and commit the result." >&2
+  echo "This run updated them; commit the result." >&2
   exit 1
 fi
 

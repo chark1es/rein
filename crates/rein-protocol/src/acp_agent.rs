@@ -12,8 +12,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::ts::TS;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// Where a configured agent is started.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

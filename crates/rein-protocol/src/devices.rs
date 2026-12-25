@@ -13,8 +13,8 @@
 //! default. A second switch, **Agents can use devices**, lists the
 //! `device_*` tools to the agents rein runs on this computer.
 
+use crate::ts::TS;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// Most stills a watched device sends in one second.
 pub const DEVICE_MAX_FPS: u32 = 4;

@@ -6,8 +6,8 @@
 //! The daemon can also use an installed coding-agent CLI for the same job; that
 //! choice is the [`TitleModelSetting`].
 
+use crate::ts::TS;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::common::HarnessKind;
 
