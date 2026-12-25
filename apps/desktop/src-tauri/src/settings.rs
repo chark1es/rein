@@ -131,6 +131,66 @@ pub(crate) fn write_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Reads a list the shell keeps. `None` is a missing or unreadable file, or
+/// one that was moved out of the way of the next save, by the daemon's rule
+/// (ADR-262): a damaged file becomes `<name>.corrupt-<time>.json`, and whole
+/// JSON of another shape, which a newer rein wrote, waits as
+/// `<name>.unread.json`. With no file at `path` one that waits is taken back
+/// once it reads.
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let kept = path.with_extension("unread.json");
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let value = serde_json::from_slice(&fs::read(&kept).ok()?).ok()?;
+            let _ = fs::rename(&kept, path);
+            return Some(value);
+        }
+        Err(error) => {
+            diagnostics::warn(&format!("could not read {}: {error}", path.display()));
+            return None;
+        }
+    };
+    let error = match serde_json::from_slice(&raw) {
+        Ok(value) => return Some(value),
+        Err(error) => error,
+    };
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let aside = path.with_extension(format!("corrupt-{seconds}.json"));
+    let to = if serde_json::from_slice::<serde::de::IgnoredAny>(&raw).is_ok() {
+        // An older one that waits is of no more use than a damaged one.
+        if kept.exists() {
+            let _ = fs::rename(&kept, &aside);
+        }
+        kept
+    } else {
+        aside
+    };
+    diagnostics::warn(&format!(
+        "{} can't be used (line {}, column {}); moving it to {}",
+        path.display(),
+        error.line(),
+        error.column(),
+        to.display()
+    ));
+    let _ = fs::rename(path, &to);
+    None
+}
+
+/// What was set aside in `dir`, for the stores' tests.
+#[cfg(test)]
+pub(crate) fn set_aside_in(dir: &Path) -> Vec<Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains(".corrupt-"))
+        .map(|path| fs::read(path).unwrap())
+        .collect()
+}
+
 /// Reads the persisted settings, falling back to "minimize on close".
 pub fn load(app: &AppHandle) -> ShellSettings {
     file_path(app)

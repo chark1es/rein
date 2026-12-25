@@ -1893,11 +1893,15 @@ struct CommitPlan<'a> {
     budget: &'a CommitBudget,
 }
 
+/// Said when rein cannot tell whether its staging is still there.
+const MAYBE_STAGED: &str = "Files rein staged for this commit may still be staged.";
+
 /// Puts the index back after a commit that failed once rein had staged files
 /// for it, and returns the failure, saying so when the index could not be.
 ///
 /// Only while the branch and its commit are the ones the commit started from:
-/// a commit that landed after all keeps its index.
+/// a commit that landed after all keeps its index, and so does a branch that
+/// a hook or another git moved.
 fn undo_staging(
     workspace: &Path,
     target: &CommitTarget,
@@ -1915,7 +1919,14 @@ fn undo_staging(
         deadline: Instant::now() + STATUS_TIMEOUT,
     };
     if !commit_target(workspace, &budget).is_ok_and(|now| now == *target) {
-        return error;
+        return match backup.still_staged(workspace, STATUS_TIMEOUT) {
+            // The commit landed after all, or what moved the branch took them.
+            Some(false) => error,
+            Some(true) => error.with_note(
+                "The files rein staged for this commit are still staged, because the branch or its last commit may have changed meanwhile.",
+            ),
+            None => error.with_note(MAYBE_STAGED),
+        };
     }
     match backup.restore(workspace, STATUS_TIMEOUT) {
         git::Restore::Restored => error,
@@ -1925,6 +1936,7 @@ fn undo_staging(
         git::Restore::Locked => error.with_note(
             "The files rein staged for this commit are still staged, because another git process holds the index lock.",
         ),
+        git::Restore::Unsure => error.with_note(MAYBE_STAGED),
         git::Restore::Failed => {
             error.with_note("The files rein staged for this commit are still staged.")
         }
@@ -2284,6 +2296,10 @@ fn porcelain_staged(output: &[u8]) -> Vec<&[u8]> {
 /// means the new file. A folder in the place of a chosen file is never meant:
 /// its files are listed, and chosen, by themselves.
 ///
+/// A file taken out of git and kept on disk, ignored from now on, is refused
+/// with `include_unstaged` as well: `git add` takes no ignored file, and would
+/// refuse everything chosen with it.
+///
 /// This is the early answer, before anything is staged or read for a model;
 /// [`would_commit`] has the last word on a commit.
 fn refuse_replaced_paths(
@@ -2301,6 +2317,7 @@ fn refuse_replaced_paths(
         .split(|byte| *byte == 0)
         .filter(|record| !record.is_empty());
     let mut gone = Vec::new();
+    let mut taken_out = Vec::new();
     while let Some(status) = records.next() {
         let path = records.next().and_then(utf8_path);
         let renamed_to = match status.first() {
@@ -2317,10 +2334,13 @@ fn refuse_replaced_paths(
             _ => continue,
         };
         if let Some(path) = path
-            && (implied || !include_unstaged)
             && paths.contains(&path)
         {
-            gone.push(path);
+            if implied || !include_unstaged {
+                gone.push(path);
+            } else {
+                taken_out.push(path);
+            }
         }
     }
     if include_unstaged {
@@ -2338,6 +2358,25 @@ fn refuse_replaced_paths(
             let found = nul_paths(git_bytes(workspace, &args, limit)?);
             if let Some(path) = found.iter().find(|path| !chosen.contains(path)) {
                 return Err(unchosen_error(path));
+            }
+        }
+    }
+    if !taken_out.is_empty() {
+        for batch in path_batches(Some(&taken_out)).into_iter().flatten() {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+                "--",
+            ];
+            args.extend(batch.iter().map(String::as_str));
+            if let Some(kept) = nul_paths(git_bytes(workspace, &args, limit)?).first() {
+                return Err(GitActionError::Conflict(format!(
+                    "{kept} was taken out of git and is still on disk, where git ignores it. A commit of chosen files cannot record that: commit all staged files without unstaged changes, or commit everything"
+                )));
             }
         }
     }
@@ -3093,6 +3132,37 @@ fn fetch_refs(workspace: &Path, remote: &str, refspecs: &[String]) -> Result<(),
     Ok(())
 }
 
+/// [`look_at_branches`] for those of `branches` that the remote still has. Git
+/// fetches nothing at all when it lacks one: a branch deleted there after its
+/// merge, or a renamed default branch that `<remote>/HEAD` still names. An
+/// error when the remote cannot be asked, or has none of them.
+fn look_at_existing_branches(
+    workspace: &Path,
+    remote: &str,
+    branches: &[String],
+) -> Result<(), String> {
+    let mut wanted: Vec<&str> = branches.iter().map(String::as_str).collect();
+    loop {
+        let Err(error) = look_at_branches(workspace, remote, &wanted) else {
+            return Ok(());
+        };
+        let asked = wanted.len();
+        wanted.retain(|branch| !lacks_branch(&error, branch));
+        if wanted.is_empty() || wanted.len() == asked {
+            return Err(error);
+        }
+    }
+}
+
+/// Whether a fetch failed because the remote has no `branch`. Git names only
+/// the first one it misses.
+fn lacks_branch(error: &str, branch: &str) -> bool {
+    let missing = format!("couldn't find remote ref refs/heads/{branch}");
+    error
+        .lines()
+        .any(|line| line.trim_end().ends_with(missing.as_str()))
+}
+
 /// When one branch was last fetched for a status, and how that went.
 #[derive(Debug, Default)]
 struct FetchSlot {
@@ -3146,17 +3216,7 @@ fn fetch_when_due(workspace: &Path) {
     {
         return;
     }
-    let names: Vec<&str> = branches.iter().map(String::as_str).collect();
-    let fetched = look_at_branches(workspace, &remote, &names).or_else(|error| {
-        // One branch deleted on the remote fails the whole fetch; the default
-        // branch is still worth asking for.
-        match names.as_slice() {
-            [_, base] if error.contains("couldn't find remote ref") => {
-                look_at_branches(workspace, &remote, &[*base])
-            }
-            _ => Err(error),
-        }
-    });
+    let fetched = look_at_existing_branches(workspace, &remote, &branches);
     slot.last = Some(Instant::now());
     match fetched {
         Ok(()) => slot.failures = 0,

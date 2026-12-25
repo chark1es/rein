@@ -2319,7 +2319,13 @@ request_id: string,
 /**
  * The person agreed to stop running turns on that machine.
  */
-stop_running_turns: boolean, } | { "type": "cancel_host_update", 
+stop_running_turns: boolean, 
+/**
+ * The person agreed to end its open terminals. Absent from a client
+ * that does not know they are counted: `stop_running_turns` then
+ * answers for them too.
+ */
+stop_terminals?: boolean, } | { "type": "cancel_host_update", 
 /**
  * The id of the preparation.
  */

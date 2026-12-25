@@ -46,6 +46,8 @@ step (one model request, which OpenCode may retry) or a failed compaction does n
 counts and its error is used if the execution then fails without one of its own. A Stop that fails
 the running step ends the turn as stopped, not failed.
 
+A Stop pressed while a prompt is on its way is sent again once OpenCode has taken the prompt.
+
 Stop, an approval answer and stopping a subagent each wait at most 10 seconds for OpenCode. A
 server that takes the request and never answers no longer holds the session (its Stop, approvals
 and sends) for two minutes; the action reports that it failed, and force stop still ends a turn
@@ -70,8 +72,9 @@ takes them (ADR-252). A subagent's question asks on the thread's card, naming th
 - **Denying** cancels the form with a message (`DELETE /api/session/{id}/form/{form}?message=…`), so
   the agent carries on without an answer. A cancel without a message ends the step that asked.
 - **A form rein cannot show** (a link to open, a number or yes/no value, a hidden field, a question
-  that depends on another) is cancelled with the reason, and a notice in the thread says so. It is
-  never left waiting.
+  that depends on another) is cancelled with the reason, and a notice in the thread says so once
+  OpenCode took the cancel. When it does not, the thread says that OpenCode waits, and rein keeps trying.
+  Stopping the turn ends the question as well.
 - A question from an MCP server belongs to no session (`global`); it shows on the thread's card. One
   raised while the event stream was down is not caught up.
 
@@ -94,8 +97,10 @@ asks.
 
 - The rules are read from `GET /api/agent` when a session opens and on a mode change, and again when
   OpenCode reports that its agents changed (`agent.updated`), so an edit of `opencode.json` counts
-  in a running thread. A starting server lists its agents before your config is in them; rein waits
-  up to 10 seconds until `GET /api/plugin` shows that it is.
+  in a running thread. They are also read again when the event stream reconnects, since that report
+  may have been missed. When a changed list cannot be read for 10 seconds, the thread falls back to
+  asking, as below, instead of keeping rules that might undo a new deny. A starting server lists its
+  agents before your config is in them; rein waits up to 10 seconds until `GET /api/plugin` shows that it is.
 - If the rules cannot be read, a notice says so and nothing is allowed on their account: Full access
   follows your OpenCode config, asking where it asks, and the other modes ask for every command, edit
   and folder outside the project.

@@ -72,18 +72,28 @@ export function runText(run: HostRun): string {
 
 /** The body of the "stop running work?" question. */
 export function confirmText(
-  machines: ReadonlyArray<{ name: string; running: number | null; continues?: boolean }>,
+  machines: ReadonlyArray<{
+    name: string;
+    running: number | null;
+    terminals?: number;
+    continues?: boolean;
+  }>,
 ): string {
   const t = i18n.t.bind(i18n);
-  const names = machines.map((machine) =>
-    machine.running === null
-      ? t("settings:hostUpdate.confirmMachineUnknown", { name: machine.name })
-      : t("settings:hostUpdate.confirmMachine", { name: machine.name, count: machine.running }),
-  );
+  const names = machines.map(({ name, running, terminals = 0 }) => {
+    if (running === null) return t("settings:hostUpdate.confirmMachineUnknown", { name });
+    if (terminals === 0) return t("settings:hostUpdate.confirmMachine", { name, count: running });
+    const open = t("settings:hostUpdate.confirmTerminals", { count: terminals });
+    return running === 0
+      ? t("settings:hostUpdate.confirmMachineTerminals", { name, terminals: open })
+      : t("settings:hostUpdate.confirmMachineBoth", { name, count: running, terminals: open });
+  });
   return t(
     turnsContinue(machines)
       ? "settings:hostUpdate.confirmBodyContinue"
-      : "settings:hostUpdate.confirmBody",
+      : machines.some((machine) => machine.terminals)
+        ? "settings:hostUpdate.confirmBodyTerminals"
+        : "settings:hostUpdate.confirmBody",
     { machines: formatList(names, "conjunction", "long") },
   );
 }

@@ -26,7 +26,8 @@ use crate::actions::{PrFacts, approved_head, refused, same_head};
 use crate::common::{
     RequiredSyntax, aggregate_review, duration_ms, end_times, finish_checks, fork_name,
     github_check_status, latest_verdicts, lenient_datetime, map_commit_gh_like, mark_required,
-    optional_text, parse_datetime, parse_optional_datetime, text, validate_repo,
+    optional_deadline, optional_read, optional_text, parse_datetime, parse_optional_datetime, text,
+    validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, auth_header, next_link};
@@ -115,9 +116,11 @@ impl GitHubClient {
             let response = self.http.request(Method::GET, &current, None, true).await?;
             let following = self.http.next_page(&response.headers, &current)?;
             let value = self.http.json(response)?;
-            let Some(array) = value.as_array() else {
-                break;
-            };
+            // Not the end of the list: a watch would take every row that is
+            // missing here for a new one on the next read.
+            let array = value
+                .as_array()
+                .ok_or_else(|| ForgeError::Parse("GitHub returned no list".into()))?;
             values.extend(array.iter().cloned());
             next = following;
         }
@@ -255,8 +258,9 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
     /// Fills in what the REST lists leave out of a row: how its review and
     /// its checks stand and, for a search result, its branches.
     ///
-    /// Best effort. When GraphQL refuses or fails, the rows stay as REST gave
-    /// them, with those facts unknown.
+    /// Best effort. When GraphQL refuses, fails or takes too long, the rows
+    /// stay as REST gave them, with those facts unknown. GraphQL has a quota
+    /// of its own: a wait for it that does not fit is refused at once.
     async fn fill_list_rows(&self, repo: &ForgeRepoRef, prs: &mut [ForgePrSummary]) {
         if prs.is_empty() {
             return;
@@ -284,7 +288,11 @@ fragment row on PullRequest {{
             "query": query,
             "variables": { "owner": repo.owner, "repo": repo.repo }
         });
-        let value = match self.http.post_json(&self.graphql, &body).await {
+        let value = match self
+            .http
+            .post_json_within(&self.graphql, &body, crate::common::OPTIONAL_READS)
+            .await
+        {
             Ok(value) => value,
             Err(error) => {
                 tracing::debug!(%error, "GitHub PR rows stay without review and check state");
@@ -808,7 +816,8 @@ impl Forge for GitHubClient {
         validate_repo(repo)?;
         let value = self.fetch_pr(repo, number).await?;
         let mut pr = map_pr_detail(repo, &value)?;
-        pr.reviewers = latest_verdicts(self.fetch_reviews(repo, number).await.unwrap_or_default());
+        let reviews = optional_read(optional_deadline(), self.fetch_reviews(repo, number)).await;
+        pr.reviewers = latest_verdicts(reviews.and_then(Result::ok).unwrap_or_default());
         pr.summary.review = aggregate_review(&pr.reviewers);
         Ok(pr)
     }

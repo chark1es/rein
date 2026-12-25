@@ -37,7 +37,7 @@ use reqwest::header::ACCEPT;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use super::forms::{DeclinedForm, is_form_id};
+use super::forms::{DeclinedForm, Declining, GLOBAL_OWNER, is_form_id};
 use super::permissions::SessionRules;
 use super::protocol::HistoryEnd;
 use super::subagents::OpenCodeSubagentTracker;
@@ -53,8 +53,11 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many times an idle session's history is read for an end that may not
 /// be saved yet.
 const HISTORY_READS: usize = 3;
-/// How many times a form rein cannot show is asked to be cancelled.
+/// After how many failed cancels of a form rein cannot show the person is
+/// told that OpenCode still waits. It is tried on until OpenCode confirms.
 const DECLINE_ATTEMPTS: u32 = 3;
+/// The longest wait between those cancels, in [`StreamTiming::retry_max`]s.
+const DECLINE_WAITS: u32 = 8;
 
 /// The stream's deadlines and retry pacing.
 #[derive(Clone, Copy, Debug)]
@@ -122,6 +125,18 @@ enum Followed {
     Ended(String),
     /// The session is over (the receiver closed or a fatal frame).
     Stop,
+}
+
+/// What came of asking OpenCode to cancel a form.
+enum Cancelled {
+    /// It is cancelled.
+    Done,
+    /// OpenCode has no such form open.
+    Gone,
+    /// OpenCode still waits for it.
+    Failed(String),
+    /// The request may have arrived.
+    Unanswered(String),
 }
 
 enum Step<T> {
@@ -253,6 +268,19 @@ impl EventStream {
         })
     }
 
+    /// Cancels the forms rein could not show, beside the stream: OpenCode
+    /// would wait for their answers forever.
+    fn decline_forms(&self) {
+        let declined = lock(&self.ctx.parser).take_declined_forms();
+        for form in declined {
+            let ctx = self.ctx.clone();
+            // Weak: a form nobody can cancel must not keep the session.
+            let events_tx = self.events_tx.downgrade();
+            let shutting_down = self.shutting_down.clone();
+            tokio::spawn(async move { ctx.decline_form(form, events_tx, shutting_down).await });
+        }
+    }
+
     async fn send_all(&self, events: Vec<HarnessEvent>) -> bool {
         for event in events {
             if self.events_tx.send(event).await.is_err() {
@@ -270,6 +298,7 @@ impl EventStream {
         let mut deadline = tokio::time::Instant::now() + silence;
         // Subscribed first, then read: anything newer than the reads arrives
         // on this stream.
+        self.ctx.read_rules();
         let mut pending: Option<Reconcile> =
             Some(Box::pin(reconcile(self.ctx.clone(), Duration::ZERO)));
         loop {
@@ -283,7 +312,7 @@ impl EventStream {
             let complete = match step {
                 Step::Reconciled(events) => {
                     pending = None;
-                    self.ctx.decline_forms();
+                    self.decline_forms();
                     self.ctx.follow_rules();
                     if !self.send_all(events).await {
                         return Followed::Stop;
@@ -339,7 +368,7 @@ impl EventStream {
             }
             for line in complete {
                 let events = route_line(&self.ctx.parser, &self.ctx.subagents, &line);
-                self.ctx.decline_forms();
+                self.decline_forms();
                 self.ctx.follow_rules();
                 if !self.send_all(events).await {
                     return Followed::Stop;
@@ -385,9 +414,13 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
     };
     // What is shown before anything is read: an approval raised live during
     // the reads is not in OpenCode's older list, and must not be withdrawn.
-    let (probe, own_before) = {
+    let (probe, own_before, declining_before) = {
         let parser = lock(&ctx.parser);
-        (parser.turn_probe(), parser.open_approvals())
+        (
+            parser.turn_probe(),
+            parser.open_approvals(),
+            parser.declining(),
+        )
     };
     let (children, child_before) = {
         let tracker = lock(&ctx.subagents);
@@ -461,6 +494,7 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
                         own_before
                             .iter()
                             .chain(child_before.iter().map(|(id, _)| id))
+                            .chain(&declining_before)
                             .filter(|id| is_form_id(id) == forms)
                             .cloned(),
                     );
@@ -476,10 +510,15 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
             let Some(id) = request["id"].as_str() else {
                 continue;
             };
-            if request["sessionID"].as_str() != Some(session.as_str())
-                || lock(&ctx.parser).has_seen_approval(id)
-            {
+            if request["sessionID"].as_str() != Some(session.as_str()) {
                 continue;
+            }
+            {
+                let mut parser = lock(&ctx.parser);
+                if parser.has_seen_approval(id) {
+                    parser.decline_again(id);
+                    continue;
+                }
             }
             events.extend(route_value(
                 &ctx.parser,
@@ -490,6 +529,7 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
                 },
             ));
         }
+        lock(&ctx.parser).note_declined_missing(&session, &declining_before, &ids);
         if session == own {
             events.extend(lock(&ctx.parser).withdraw_missing(&own_before, &ids));
         } else {
@@ -582,32 +622,12 @@ impl StreamContext {
             .ok_or_else(|| format!("the {list} list had no data"))
     }
 
-    /// Cancels the forms rein could not show, beside the stream: OpenCode
-    /// would wait for their answers forever.
-    fn decline_forms(&self) {
-        let declined = lock(&self.parser).take_declined_forms();
-        for form in declined {
-            let ctx = self.clone();
-            tokio::spawn(async move { ctx.decline_form(&form).await });
-        }
-    }
-
     /// Keeps the permission rules in step with OpenCode's agents and with the
     /// subagents that start, beside the stream.
     fn follow_rules(&self) {
-        let (news, children) = {
-            let mut tracker = lock(&self.subagents);
-            let news = tracker.take_rules_news();
-            let children = if news.agents_changed {
-                tracker.children()
-            } else {
-                Vec::new()
-            };
-            (news, children)
-        };
+        let news = lock(&self.subagents).take_rules_news();
         if news.agents_changed {
-            let rules = self.rules.clone();
-            tokio::spawn(async move { rules.refresh(children).await });
+            self.read_rules();
         }
         for child in news.adopt {
             let rules = self.rules.clone();
@@ -615,41 +635,112 @@ impl StreamContext {
         }
     }
 
-    async fn decline_form(&self, form: &DeclinedForm) {
+    /// Reads the agents' rules again, beside the stream.
+    fn read_rules(&self) {
+        let children = lock(&self.subagents).children();
+        let rules = self.rules.clone();
+        tokio::spawn(async move { rules.refresh(children).await });
+    }
+
+    /// Cancels one form until OpenCode confirms that it is gone, or its turn
+    /// ends. Only then is the person told that it was dismissed. When that
+    /// does not work, they are told once that OpenCode waits: they can stop
+    /// the turn, which ends the question too.
+    async fn decline_form(
+        self,
+        form: DeclinedForm,
+        events_tx: mpsc::WeakSender<HarnessEvent>,
+        shutting_down: Arc<AtomicBool>,
+    ) {
+        let longest = self.timing.retry_max.saturating_mul(DECLINE_WAITS);
         let mut delay = self.timing.retry;
-        for attempt in 1..=DECLINE_ATTEMPTS {
-            let sent = super::cancel_form(
-                &self.http,
-                &self.base_url,
-                &form.session,
-                &form.id,
-                Some(&form.message),
-            )
-            .basic_auth("opencode", Some(&self.password))
-            .timeout(READ_TIMEOUT)
-            .send()
-            .await;
-            let reason = match sent {
-                // A 4xx says the form is already gone or settled.
-                Ok(response)
-                    if response.status().is_success() || response.status().is_client_error() =>
-                {
-                    return;
+        let mut attempts = 0u32;
+        // An attempt went out whose answer never came.
+        let mut unanswered = false;
+        let dismissed = loop {
+            let state = lock(&self.parser).declining_state(&form.id);
+            match state {
+                Declining::Open => {}
+                Declining::Closed => break unanswered,
+                Declining::Gone => break false,
+            }
+            if shutting_down.load(Ordering::SeqCst) || events_tx.upgrade().is_none() {
+                return;
+            }
+            let reason = match self.cancel_declined(&form).await {
+                Cancelled::Done => break true,
+                Cancelled::Gone => break unanswered,
+                Cancelled::Failed(reason) => reason,
+                Cancelled::Unanswered(reason) => {
+                    unanswered = true;
+                    reason
                 }
-                Ok(response) => response.status().to_string(),
-                Err(error) => error.to_string(),
             };
+            attempts = attempts.saturating_add(1);
             tracing::warn!(
                 target: "rein_harness::opencode",
-                attempt,
+                attempts,
                 reason,
                 "could not cancel an opencode form rein cannot show"
             );
-            if attempt < DECLINE_ATTEMPTS {
-                tokio::time::sleep(delay).await;
-                delay = delay.saturating_mul(2);
+            if attempts == DECLINE_ATTEMPTS {
+                let message = format!(
+                    "OpenCode asked for {}, which rein cannot show, and waits for an \
+                         answer. Dismissing the question failed ({reason}); rein keeps trying. \
+                         Stop the turn if you do not want to wait.",
+                    form.reason
+                );
+                tell(&events_tx, message).await;
             }
+            // OpenCode naming the form again, or its end, comes first.
+            let _ = tokio::time::timeout(delay, form.news.notified()).await;
+            delay = delay.saturating_mul(2).min(longest);
+        };
+        lock(&self.parser).finish_declining(&form.id);
+        if dismissed {
+            let message = format!(
+                "OpenCode asked for {}, which rein cannot show. \
+                 The question was dismissed and the agent told so.",
+                form.reason
+            );
+            tell(&events_tx, message).await;
         }
+    }
+
+    /// Asks OpenCode once to cancel a form.
+    async fn cancel_declined(&self, form: &DeclinedForm) -> Cancelled {
+        let sent = super::cancel_form(
+            &self.http,
+            &self.base_url,
+            &form.session,
+            &form.id,
+            Some(&form.message),
+        )
+        .basic_auth("opencode", Some(&self.password))
+        .timeout(READ_TIMEOUT)
+        .send()
+        .await;
+        let status = match sent {
+            Ok(response) => response.status(),
+            Err(error) => return Cancelled::Unanswered(error.without_url().to_string()),
+        };
+        if status.is_success() {
+            return Cancelled::Done;
+        }
+        if matches!(status.as_u16(), 404 | 409 | 410) {
+            return Cancelled::Gone;
+        }
+        // Another refusal says nothing about the form: only its session's
+        // list does. None names a form filed under no session.
+        if form.session != GLOBAL_OWNER
+            && let Ok(open) = self.requests(&form.session, "form").await
+            && !open
+                .iter()
+                .any(|open| open["id"].as_str() == Some(form.id.as_str()))
+        {
+            return Cancelled::Gone;
+        }
+        Cancelled::Failed(status.to_string())
     }
 
     /// The newest execution end in a session's history, when it is no older
@@ -670,6 +761,13 @@ impl StreamContext {
             return Err("the message list had no data".into());
         };
         Ok(history_end(messages, since_ms))
+    }
+}
+
+/// Shows a notice in the thread, while its session is there.
+async fn tell(events_tx: &mpsc::WeakSender<HarnessEvent>, message: String) {
+    if let Some(events_tx) = events_tx.upgrade() {
+        let _ = events_tx.send(HarnessEvent::Notice { message }).await;
     }
 }
 
@@ -733,6 +831,8 @@ mod tests {
         },
         /// Accepts the request and never answers.
         Hang,
+        /// Accepts the request and hangs up.
+        Close,
     }
 
     type Handler = Arc<dyn Fn(&str, usize) -> Reply + Send + Sync>;
@@ -820,6 +920,7 @@ mod tests {
                             }
                         }
                         Reply::Hang => std::future::pending::<()>().await,
+                        Reply::Close => {}
                     }
                 });
             }
@@ -852,6 +953,16 @@ mod tests {
 
     /// [`follow`] with its own timing.
     fn follow_with(url: &str, since: Option<i64>, timing: StreamTiming) -> Running {
+        follow_ruled(url, since, timing, |rules| rules)
+    }
+
+    /// [`follow_with`], its permission rules set up by `rules`.
+    fn follow_ruled(
+        url: &str,
+        since: Option<i64>,
+        timing: StreamTiming,
+        rules: impl FnOnce(SessionRules) -> SessionRules,
+    ) -> Running {
         let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
         lock(&parser).adopt_session(OWN);
         if let Some(since) = since {
@@ -866,13 +977,13 @@ mod tests {
                 password: "pw".into(),
                 parser: parser.clone(),
                 subagents: Arc::default(),
-                rules: Arc::new(SessionRules::new(
+                rules: Arc::new(rules(SessionRules::new(
                     reqwest::Client::new(),
                     url.to_owned(),
                     "pw".into(),
                     "/work".into(),
                     events_tx.downgrade(),
-                )),
+                ))),
                 timing,
             },
             workload: Weak::new(),
@@ -953,6 +1064,47 @@ mod tests {
 
     fn is_end(event: &HarnessEvent) -> bool {
         matches!(event, HarnessEvent::TurnCompleted { .. })
+    }
+
+    /// A config edit while the stream was down sent an `agent.updated` nobody
+    /// got: the new stream reads the rules again.
+    #[tokio::test]
+    async fn a_reconnect_reads_the_permission_rules_again() {
+        let fake = fake(Arc::new(|path, nth| match path {
+            "/api/event" => Reply::Events {
+                events: vec![connected()],
+                hold: nth > 1,
+            },
+            "/api/plugin" => Reply::Json(
+                200,
+                json!({ "data": [{ "id": "opencode.config.agent", "state": { "status": "active" } }] }),
+            ),
+            "/api/agent" => {
+                let effect = if nth == 1 { "ask" } else { "deny" };
+                Reply::Json(
+                    200,
+                    json!({ "data": [{ "id": "build", "permissions": [
+                        { "action": "*", "resource": "*", "effect": "allow" },
+                        { "action": "shell", "resource": "rm *", "effect": effect },
+                    ] }] }),
+                )
+            }
+            _ => Reply::Json(200, json!({ "data": [] })),
+        }))
+        .await;
+        let _running = follow_ruled(&fake.url, None, timing(), |rules| {
+            rules.opened(OWN, rein_protocol::RuntimeMode::FullAccess)
+        });
+        let session = format!("/api/session/{OWN}");
+        let written = || lock(&fake.log).iter().filter(|at| **at == session).count();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while written() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the changed rules are written");
+        assert!(fake.count("/api/event") >= 2);
     }
 
     /// t3code #39134: the end OpenCode sent while the stream was down is
@@ -1155,35 +1307,169 @@ mod tests {
             _ => Reply::Json(404, json!({})),
         }))
         .await;
-        let mut running = follow_with(
-            &fake.url,
-            Some(now() - 1_000),
-            StreamTiming {
-                silence: Duration::from_secs(10),
-                ..timing()
-            },
-        );
-        let events = collect(&mut running.rx, Duration::from_secs(5), |event| {
-            matches!(event, HarnessEvent::Notice { .. })
-        })
-        .await;
-        assert!(
-            matches!(events.last(), Some(HarnessEvent::Notice { message }) if message.contains("a hidden field")),
-            "{events:?}"
-        );
+        let mut running = follow_with(&fake.url, Some(now() - 1_000), patient());
+        let events = collect(&mut running.rx, Duration::from_secs(5), is_notice).await;
+        assert_eq!(notices(&events).len(), 1, "{events:?}");
+        assert!(notices(&events)[0].contains("a hidden field"), "{events:?}");
+        assert!(notices(&events)[0].contains("was dismissed"), "{events:?}");
         assert!(
             !events
                 .iter()
                 .any(|event| matches!(event, HarnessEvent::ApprovalRequested { .. }))
         );
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while fake.count("/api/session/ses_own/form/frm_1?message=") < 2 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the cancel is tried again"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        // It is said only once OpenCode took the cancel.
+        assert_eq!(fake.count(CANCEL), 2);
+        assert!(lock(&running.parser).declining().is_empty());
+    }
+
+    /// How a cancel of `frm_1` starts in the fake's log.
+    const CANCEL: &str = "/api/session/ses_own/form/frm_1?message=";
+
+    /// A stream that is not taken for stuck within a test.
+    fn patient() -> StreamTiming {
+        StreamTiming {
+            silence: Duration::from_secs(10),
+            ..timing()
         }
+    }
+
+    fn is_notice(event: &HarnessEvent) -> bool {
+        matches!(event, HarnessEvent::Notice { .. })
+    }
+
+    fn notices(events: &[HarnessEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::Notice { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// OpenCode with `frm_1` open, which rein cannot show. The stream breaks
+    /// once, `cancel` answers each cancel by its number, and the session's
+    /// list names the form while `open` says so.
+    async fn with_a_hidden_question(
+        cancel: impl Fn(usize) -> Reply + Send + Sync + 'static,
+        open: Arc<AtomicBool>,
+    ) -> Fake {
+        fake(Arc::new(move |path, nth| match path {
+            "/api/event" => Reply::Events {
+                events: vec![
+                    connected(),
+                    own("session.execution.started"),
+                    ev("form.created", json!({ "form": question("frm_1", true) })),
+                ],
+                hold: nth > 1,
+            },
+            "/api/session/ses_own/form/frm_1" => cancel(nth),
+            "/api/session/ses_own/form" if open.load(Ordering::SeqCst) => {
+                Reply::Json(200, json!({ "data": [question("frm_1", true)] }))
+            }
+            "/api/session/ses_own/form" => Reply::Json(200, json!({ "data": [] })),
+            "/api/session/active" => {
+                Reply::Json(200, json!({ "data": { OWN: { "type": "running" } } }))
+            }
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await
+    }
+
+    /// A server that refuses every early cancel: the person hears that
+    /// OpenCode waits, the same form named again starts no second round, and
+    /// "dismissed" is said once it is.
+    #[tokio::test]
+    async fn a_question_that_cannot_be_dismissed_yet_is_tried_until_it_is() {
+        for refusal in [503, 429, 400] {
+            let fake = with_a_hidden_question(
+                move |nth| Reply::Json(if nth <= 5 { refusal } else { 200 }, json!({})),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .await;
+            let mut running = follow_with(&fake.url, Some(now() - 1_000), patient());
+            let mut events = collect(&mut running.rx, Duration::from_secs(5), is_notice).await;
+            let said = notices(&events).concat();
+            assert!(said.contains("waits for an answer"), "{refusal}: {said}");
+            assert!(said.contains(&refusal.to_string()), "{refusal}: {said}");
+            assert!(said.contains("Stop the turn"), "{refusal}: {said}");
+            assert!(!lock(&running.parser).declining().is_empty());
+
+            events = collect(&mut running.rx, Duration::from_secs(5), is_notice).await;
+            let said = notices(&events).concat();
+            assert!(said.contains("was dismissed"), "{refusal}: {said}");
+            assert_eq!(fake.count(CANCEL), 6, "{refusal}: one round, not two");
+            assert!(ended(&events).is_empty());
+            assert!(lock(&running.parser).declining().is_empty());
+        }
+    }
+
+    /// A cancel whose answer was lost landed when the form is gone after it.
+    #[tokio::test]
+    async fn a_cancel_whose_answer_was_lost_is_known_once_the_question_is_gone() {
+        let open = Arc::new(AtomicBool::new(true));
+        let seen = open.clone();
+        let fake = with_a_hidden_question(
+            move |nth| {
+                seen.store(false, Ordering::SeqCst);
+                if nth == 1 {
+                    Reply::Close
+                } else {
+                    Reply::Json(404, json!({}))
+                }
+            },
+            open,
+        )
+        .await;
+        let mut running = follow_with(&fake.url, Some(now() - 1_000), patient());
+        let events = collect(&mut running.rx, Duration::from_secs(5), is_notice).await;
+        let said = notices(&events).concat();
+        assert!(said.contains("was dismissed"), "{events:?}");
+        assert!(fake.count(CANCEL) <= 2);
+    }
+
+    /// A question OpenCode dropped by itself was not dismissed by rein.
+    #[tokio::test]
+    async fn a_question_that_went_by_itself_is_not_said_to_be_dismissed() {
+        let open = Arc::new(AtomicBool::new(true));
+        let seen = open.clone();
+        let fake = with_a_hidden_question(
+            move |_| {
+                seen.store(false, Ordering::SeqCst);
+                Reply::Json(400, json!({}))
+            },
+            open,
+        )
+        .await;
+        let mut running = follow_with(&fake.url, Some(now() - 1_000), patient());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while fake.count(CANCEL) == 0 || !lock(&running.parser).declining().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "it is let go");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let events = collect(&mut running.rx, Duration::from_millis(200), is_notice).await;
+        assert!(notices(&events).is_empty(), "{events:?}");
+        assert_eq!(fake.count(CANCEL), 1);
+    }
+
+    /// Stopping the turn ends the question, and with it the cancels.
+    #[tokio::test]
+    async fn a_stopped_turn_ends_the_cancels_of_its_question() {
+        let fake = with_a_hidden_question(
+            |_| Reply::Json(503, json!({})),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await;
+        let mut running = follow_with(&fake.url, Some(now() - 1_000), patient());
+        collect(&mut running.rx, Duration::from_secs(5), is_notice).await;
+        lock(&running.parser).push_value(&own("session.execution.interrupted"));
+        assert!(lock(&running.parser).declining().is_empty());
+        // The attempt that was out may still arrive.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sent = fake.count(CANCEL);
+        let events = collect(&mut running.rx, Duration::from_millis(900), is_notice).await;
+        assert_eq!(fake.count(CANCEL), sent);
+        assert!(notices(&events).is_empty(), "{events:?}");
     }
 
     /// Two failed subscriptions are a blip, not a failure.

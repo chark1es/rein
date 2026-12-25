@@ -87,6 +87,7 @@ import {
   writeReferences,
 } from "@/lib/composerReferences";
 import {
+  belowDraft,
   clearThreadDraftIfRevision,
   type DraftRevision,
   flushDrafts,
@@ -108,6 +109,7 @@ import {
   stashKey,
   useStashes,
 } from "@/lib/promptStash";
+import { showComposer } from "@/lib/shownComposers";
 import { queuedEdits } from "@/lib/sideDrafts";
 import {
   consumeComposerRestore,
@@ -119,6 +121,7 @@ import {
   sendMessage,
   setUi,
   threadTarget,
+  toastAddedToDraft,
   useApp,
 } from "@/lib/store/appStore";
 import { scopedThreadId } from "@/lib/store/machines";
@@ -211,13 +214,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * storage untouched, so Cancel reads it back and restores whatever is really
    * saved — including text another tab wrote during the edit.
    */
-  const [editing, setEditing] = useState<{
+  const [openEdit, setEditing] = useState<{
     /** The thread it belongs to: a switch shows the next one before this clears. */
     threadId: string;
     messageId: string;
     /** The message's text when the edit began, to tell changed text apart. */
     originalText: string;
   } | null>(null);
+  const editing = openEdit?.threadId === summary.thread_id ? openEdit : null;
   /**
    * The edit session on screen now, for a reply that started before it.
    *
@@ -233,6 +237,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * text instead of discarding it.
    */
   const editRevision = useRef(0);
+  /** The Save on its way, and whether another message has taken the box since. */
+  const savingEdit = useRef<{ messageId: string; text: string; displaced: boolean } | null>(null);
   /** The thread whose unsaved edit was looked for, once each time it is shown. */
   const editLookedFor = useRef<string | null>(null);
   const followUp = useFollowUpBehavior();
@@ -266,6 +272,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const revision = useRef<DraftRevision | null>(null);
   /** The thread this component is showing now; a send started on another must not touch it. */
   const shownThread = useRef({ host: summary.host, threadId: summary.thread_id });
+  /**
+   * Whether the box shows that thread's own draft now: not another thread, and
+   * not a queued message opened over the draft. Only then may a send that
+   * landed empty it.
+   */
+  const showsDraftOf = (host: string, threadId: string) =>
+    shownThread.current.host === host &&
+    shownThread.current.threadId === threadId &&
+    editingRef.current === null;
 
   const terminalOpen = useApp((state) => state.ui.layout.terminalOpen);
   const view = useApp((state) => state.ui.layout.view);
@@ -451,6 +466,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     });
   }, [summary.host, summary.thread_id, editor.reset, box.show]);
 
+  useEffect(() => showComposer(summary.host, summary.thread_id), [summary.host, summary.thread_id]);
+
   useEffect(() => {
     if (focusNonce > 0) ref.current?.focus();
   }, [focusNonce]);
@@ -511,11 +528,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     box.show("");
   }, [sending, editing, summary.host, summary.thread_id, box.show]);
 
-  const composerRestore = useApp((state) => state.ui.composerRestore);
+  const composerRestores = useApp((state) => state.ui.composerRestores);
   // A restored prompt is adopted exactly once. React StrictMode runs effects
   // twice in development; without this guard the second run would read the
-  // draft the first one just wrote and append the prompt again.
-  const consumedRestore = useRef<number | null>(null);
+  // draft the first one just wrote and append the prompt again. Tokens grow,
+  // and a thread's hand-overs are adopted in order.
+  const consumedRestore = useRef(0);
   const newThreadOpen = useApp((state) => state.ui.newThreadOpen);
   useAttachShortcut(attachments.openPicker, !newThreadOpen);
   // A window capture (ADR-154) goes to this draft unless New thread is open.
@@ -755,21 +773,39 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     [summary.host, summary.thread_id, editing, showText],
   );
 
+  /**
+   * Adds words below the thread's draft. A queued message open for editing
+   * keeps the box: the words wait in the stored draft for its end. True when
+   * the box shows them.
+   */
+  const addToDraft = (words: string, gap?: string): boolean => {
+    const merged = belowDraft(readThreadDraft(summary.host, summary.thread_id), words, gap);
+    if (editing) writeThreadDraft(summary.host, summary.thread_id, merged);
+    else update(merged);
+    return !editing;
+  };
+  const addToDraftRef = useLatest(addToDraft);
+
   // A rewind (or a quote) hands back text. The draft that was already in the
   // box stays above it instead of being replaced, and a recall that was open
   // closes: the box is the draft again, so a send clears it.
   useEffect(() => {
-    if (!composerRestore || composerRestore.threadId !== summary.thread_id) return;
-    const token = composerRestore.token;
-    if (consumedRestore.current === token) return;
-    consumedRestore.current = token;
-    const current = readThreadDraft(summary.host, summary.thread_id);
-    const merged = current.trim()
-      ? `${current.trimEnd()}\n\n${composerRestore.prompt}`
-      : composerRestore.prompt;
-    update(merged);
-    attachments.restore(composerRestore.attachments);
-    consumeComposerRestore(token);
+    const mine = composerRestores.filter(
+      (restore) =>
+        restore.threadId === summary.thread_id && restore.token > consumedRestore.current,
+    );
+    if (mine.length === 0) return;
+    let inBox = true;
+    for (const restore of mine) {
+      consumedRestore.current = restore.token;
+      if (restore.prompt) inBox = addToDraftRef.current(restore.prompt);
+      attachments.restore(restore.attachments);
+      consumeComposerRestore(restore.token);
+    }
+    if (!inBox) {
+      toastAddedToDraft();
+      return;
+    }
     requestAnimationFrame(() => {
       const element = ref.current;
       if (!element) return;
@@ -778,7 +814,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       element.style.height = "auto";
       element.style.height = `${Math.min(element.scrollHeight, boxCap(element, phoneRef.current))}px`;
     });
-  }, [composerRestore, summary.host, summary.thread_id, attachments.restore, update]);
+  }, [composerRestores, summary.thread_id, attachments.restore]);
 
   // A question or plan that ended before it was answered hands back what was
   // typed for it (ADR-260). It joins the draft, never a queued message's edit.
@@ -786,13 +822,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const current = readThreadDraft(summary.host, summary.thread_id);
     // Another window showing this thread may have put it there already.
     if (current.includes(typed)) return;
-    const merged = current.trim() ? `${current.trimEnd()}\n${typed}` : typed;
-    if (editing) {
-      writeThreadDraft(summary.host, summary.thread_id, merged);
-      return;
-    }
-    update(merged);
-    requestAnimationFrame(() => autosizeRef.current());
+    if (addToDraft(typed, "\n")) requestAnimationFrame(() => autosizeRef.current());
   });
 
   // One rule for the send button and for Enter (or the send chord).
@@ -872,10 +902,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       );
       if (goal === "done") {
         const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
-        const stillShowing =
-          shownThread.current.host === submittedHost &&
-          shownThread.current.threadId === submittedThread;
-        if (cleared && stillShowing) {
+        if (cleared && showsDraftOf(submittedHost, submittedThread)) {
           revision.current = null;
           box.show("");
           requestAnimationFrame(autosize);
@@ -893,10 +920,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       const owner = await compactThread(summary.thread_id, compactFocus || null);
       if (owner !== null) {
         const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
-        const stillShowing =
-          shownThread.current.host === submittedHost &&
-          shownThread.current.threadId === submittedThread;
-        if (cleared && stillShowing) {
+        if (cleared && showsDraftOf(submittedHost, submittedThread)) {
           revision.current = null;
           box.show("");
           requestAnimationFrame(autosize);
@@ -923,10 +947,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       );
       if (side === "asked") {
         const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
-        const stillShowing =
-          shownThread.current.host === submittedHost &&
-          shownThread.current.threadId === submittedThread;
-        if (cleared && stillShowing) {
+        if (cleared && showsDraftOf(submittedHost, submittedThread)) {
           revision.current = null;
           box.show("");
           requestAnimationFrame(autosize);
@@ -1040,11 +1061,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       recalled &&
       box.history.current.index >= 0 &&
       box.history.current.index === submittedHistoryIndex;
-    if (stillRecalled) {
+    // A queued message opened while the send waited (its unsaved edit came
+    // back with the queue) keeps the box: the draft is read again at its end.
+    const showsDraft = showsDraftOf(submittedHost, submittedThread);
+    if (showsDraft && stillRecalled) {
       // Put the preserved draft back: the recalled prompt was sent, but the
       // unsent text from before recall is still unsent.
       box.show(preservedDraft);
-    } else if (cleared) {
+    } else if (showsDraft && cleared) {
       revision.current = null;
       box.show("");
     }
@@ -1052,20 +1076,53 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (advance && isOpenThread(submittedThread)) advance();
   };
 
+  /**
+   * Puts the changed text of a queued message aside for another one: into the
+   * stash, or below the thread's draft when the stash is full.
+   */
+  const keepEditAside = (text: string) => {
+    if (!text.trim()) return;
+    const entry = { text, attachments: [], references: [], at: Date.now() };
+    if (pushStash(draftStashKey, entry)) {
+      pushToast({ variant: "info", title: t("edit.stashedOther") });
+      return;
+    }
+    writeThreadDraft(
+      summary.host,
+      summary.thread_id,
+      belowDraft(readThreadDraft(summary.host, summary.thread_id), text),
+    );
+    toastAddedToDraft();
+  };
+
   const beginEdit = (message: QueuedMessage) => {
     if (sending) return;
     editRevision.current += 1;
-    // An edit of another message left unsaved here is given up, as before.
-    queuedEdits.write([summary.host, summary.thread_id], null);
+    // Changed text not saved yet: this message's own comes back with it, and
+    // another's is kept aside. One whose Save is on its way waits for the
+    // answer, which puts it aside if the Save fails.
+    const key = [summary.host, summary.thread_id];
+    const left = queuedEdits.read(key);
+    const own = left?.messageId === message.message_id ? left : null;
+    if (left && !own) {
+      const saving = savingEdit.current;
+      if (saving?.messageId === left.messageId && saving.text === left.text) {
+        saving.displaced = true;
+      } else {
+        keepEditAside(left.text);
+      }
+      queuedEdits.write(key, null);
+    }
+    const shown = own?.text ?? message.text;
     // A second Edit while one is open only points the edit at the other
     // message: the thread's draft is in storage, so nothing is displaced.
     setEditing({
       threadId: summary.thread_id,
       messageId: message.message_id,
-      originalText: message.text,
+      originalText: own?.originalText ?? message.text,
     });
     // The box holds the queued message now; a recall that was open closes.
-    box.show(message.text);
+    box.show(shown);
     setUi({
       queuedEdit: { threadId: summary.thread_id, messageId: message.message_id },
     });
@@ -1073,7 +1130,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       const element = ref.current;
       if (!element) return;
       element.focus();
-      element.setSelectionRange(message.text.length, message.text.length);
+      element.setSelectionRange(shown.length, shown.length);
       autosize();
     });
   };
@@ -1104,7 +1161,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           pushToast({ variant: "info", title: t("edit.stashed") });
         } else {
           // The stash is full: both stay in the box rather than one going.
-          next = `${stored.text.trimEnd()}\n\n${edited}`;
+          next = belowDraft(stored.text, edited);
         }
       }
       // Text that becomes the draft closes a recall opened over the message:
@@ -1140,13 +1197,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       endEdit(false);
       return;
     }
+    const saving = { messageId: submitted.messageId, text, displaced: false };
+    savingEdit.current = saving;
     const ok = await editQueuedMessage(
       summary.thread_id,
       submitted.messageId,
       text,
       message.attachments,
     );
-    if (!ok) return;
+    if (savingEdit.current === saving) savingEdit.current = null;
+    if (!ok) {
+      if (saving.displaced) keepEditAside(text);
+      return;
+    }
     // Saved even if the person moved to another thread meanwhile: there is
     // nothing left to reopen when they come back.
     const kept = queuedEdits.read([summary.host, summary.thread_id]);
@@ -1185,10 +1248,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // A message can start (or be removed elsewhere) while it is open here. The
   // edit ends; changed text becomes the draft, or is stashed beside one.
   useEffect(() => {
-    if (editing?.threadId !== summary.thread_id || !queueRows) return;
+    if (!editing || !queueRows) return;
     if (queueRows.some((item) => item.message_id === editing.messageId)) return;
     endEdit(false);
-  }, [queueRows, editing, endEdit, summary.thread_id]);
+  }, [queueRows, editing, endEdit]);
 
   // An edit left open here (another thread was opened, the IDE, a reload)
   // opens again once the queue is known. If its message is gone, the text is
@@ -1482,6 +1545,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
   const goalChip = summary.goal ? (
     <GoalChip
+      key={trayKey}
       threadId={summary.thread_id}
       goal={summary.goal}
       disabled={!writable}
@@ -1648,6 +1712,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             <div className="q-ph-text">{inputBlock}</div>
             <div className="q-ph-tools">
               <ThreadControls
+                key={trayKey}
                 summary={summary}
                 modelTrigger={phoneExpanded ? "name" : "icon"}
                 permission={phoneExpanded ? "icon" : "hidden"}
@@ -1759,7 +1824,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           {suggestionButton}
           {stashButton}
 
-          <ThreadControls summary={summary} />
+          <ThreadControls key={trayKey} summary={summary} />
 
           {stopButton ?? sendButton}
         </div>

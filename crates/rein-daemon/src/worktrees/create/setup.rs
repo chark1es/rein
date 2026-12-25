@@ -1,25 +1,27 @@
 //! Running what a stranger's checkout was made without (ADR-266).
 
+use super::restore::Target;
 use super::*;
 
 impl WorktreeCreator {
-    /// Runs the post-checkout hook and checks the submodules out in `path`,
-    /// as a new worktree's create does, for a person who asked. `false` when
-    /// nothing is there. The files and the branch stay as they are.
-    pub(crate) async fn set_up(&self, path: &Path) -> Result<bool, String> {
+    /// Runs the post-checkout hook and checks the submodules out in the
+    /// worktree `target`, as a new worktree's create does, for a person who
+    /// asked. `false` when it is not there: whatever took its place is not
+    /// what they asked about. The files and the branch stay as they are.
+    pub(crate) async fn set_up(&self, target: Target) -> Result<bool, String> {
         // Neither a cleanup nor a restore may take or make the folder now.
-        let folder = self.hold_folder(path).await;
+        let folder = self.hold_folder(&target.path).await;
         let admission = self.admit()?;
         let running = self.pending.running();
         let cancel = running.cancel.clone();
         let project_config = self.project_config.clone();
-        let path = path.to_path_buf();
         let done = tokio::task::spawn_blocking(move || {
             // Held to the end even when nobody waits for the answer any more.
             let _held = (folder, admission);
-            if !path.is_dir() {
+            if target.is_missing() {
                 return Ok(false);
             }
+            let path = target.path;
             let submodules = project_config
                 .map(|store| {
                     let project = git::repo_of(&path).unwrap_or_else(|| path.clone());

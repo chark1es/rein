@@ -79,7 +79,8 @@ anything you pick meanwhile wins over the reread.
 ## Review comments
 
 Select a line in any diff mode. Shift-click or Shift+Arrow extends the range. Press `Enter` (or
-`c`) to write a comment; `Escape` closes it. Added lines are commented on the new side, removed
+`c`) to write a comment; `Escape` in its box, or Cancel, gives it up. `Escape` on a line closes only an
+empty one. Added lines are commented on the new side, removed
 lines on the old side, and a mixed range reports the side where it has line numbers.
 
 A comment sits inline under its line only while the pane shows the diff it was written on. It
@@ -99,9 +100,10 @@ stays inline when you switch between the two. The source names itself in the com
 that turn and is not drawn on another turn's diff. Comments for the same file but another scope (or
 on lines the diff does not show) are listed below the diff with the source each was written in,
 so nothing is silently moved to a line it never described. Edit or delete one in place. The pane
-header counts the thread's pending comments, so switching files or modes never hides one. Comments
-live in page memory for the thread; a reload clears them, while diff contents are always re-read
-from git.
+header counts the thread's pending comments, so switching files or modes never hides one. A comment you
+are still writing waits on its file and scope while you look at others, and so does an unsaved edit of a
+saved one. Comments live in page memory for the thread; a reload clears them, while diff contents are
+always re-read from git.
 
 **Send to agent** appends one plain-text context block per comment to the thread's composer draft:
 
@@ -113,7 +115,7 @@ Comment: Use the injected clock here.
 ```
 
 It writes the draft and nothing else. The composer shows the text, and nothing reaches the agent
-until you press Send. The comments then leave the pane.
+until you press Send. The comments then leave the pane. One whose edit is still open goes as the edit reads.
 
 ## Reading the pane
 
@@ -231,7 +233,13 @@ The IDE's editor saves only when you save, and only what you typed in that file.
   never a conflict with yourself.
 - A file counts as unsaved until the computer confirms the save. **Save and close** closes the tab only
   then: after a conflict or a failed save it stays open with your text, and a conflict's **mine** is
-  everything you typed, also after you pressed save.
+  everything you typed, also after you pressed save. A text you undo while a save is on its way is
+  unsaved too, since the other one may land: save again, and it is written after it. That holds when you
+  leave the IDE meanwhile. When a save's answer is lost with the connection, the file stays unsaved until
+  rein knows what the disk holds.
+- **Revert file** in an agent's diff puts the file back to the earlier side, whether or not it is open. It
+  reverts only what is on screen: a file that changed since the diff was read is left alone, and the diff
+  is read again. A tab with unsaved edits is left alone too, until you save or discard them.
 - `⌘F` (`Ctrl+F`) finds in the file, and replaces: `↵` or `F3` goes to the next match, `⇧↵` or `⇧F3`
   to the previous one, `Esc` closes. The panel and its text stay when you switch tabs or an agent
   changes the file. `⌘⇧F` searches the whole workspace.

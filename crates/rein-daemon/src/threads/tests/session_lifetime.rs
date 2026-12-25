@@ -641,3 +641,103 @@ async fn a_session_replaced_after_the_cron_ceiling_does_not_blame_the_ceiling() 
     assert!(notice.starts_with("The agent's session ended"), "{notice}");
     assert!(!notice.contains("hours"), "{notice}");
 }
+
+/// A fresh run that could not start gives the conversation back, on disk too:
+/// a write of the thread while its old session ended had stored the row
+/// without it.
+#[tokio::test]
+async fn a_failed_fresh_run_saves_the_conversation_it_gives_back() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let sqlite = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let manager = open_test_manager_with_journal(
+        FakeHarness::new().with_resumable_sessions(),
+        host.clone(),
+        Arc::clone(&sqlite) as Arc<dyn Journal>,
+    )
+    .await;
+    let thread_id = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .expect("create")
+        .thread_id;
+    wait_for_idle(&manager, &thread_id).await;
+    let stored = || async {
+        sqlite
+            .list_threads()
+            .await
+            .expect("rows")
+            .into_iter()
+            .find(|meta| meta.thread_id == thread_id)
+            .expect("the thread's row")
+            .resume_id
+    };
+    let resume_id = stored().await;
+    assert!(resume_id.is_some(), "the fake session is resumable");
+    let handle = manager.inner.handle(&thread_id).await.expect("handle");
+    let session = handle
+        .lock()
+        .await
+        .live_session()
+        .cloned()
+        .expect("a live session");
+
+    // The old session's shutdown waits for this lock.
+    let ending = session.lock().await;
+    let run = {
+        let (manager, thread_id) = (manager.clone(), thread_id.clone());
+        tokio::spawn(async move {
+            manager
+                .send_message_fresh(&thread_id, "nightly".into(), None)
+                .await
+        })
+    };
+    assert!(
+        wait_until(|| handle
+            .try_lock()
+            .is_ok_and(|record| matches!(record.session, SessionSlot::None)))
+        .await
+    );
+    manager
+        .set_thread_continue_after_restart(&thread_id, false)
+        .await
+        .expect("a write meanwhile");
+    assert_eq!(stored().await, None);
+    manager.fail_next_append("disk full");
+    drop(ending);
+    run.await.expect("run").expect_err("the append failed");
+    assert_eq!(stored().await, resume_id);
+    manager.shutdown().await;
+}
+
+/// What may still run in a subagent's checkout (ADR-250): work any thread in
+/// that folder left there, whether it is waited for or released, and what
+/// only the process table shows.
+#[tokio::test]
+async fn a_folder_is_in_use_while_any_thread_in_it_left_work_running() {
+    let (harness, injector) = FakeHarness::new().with_event_injector();
+    let (manager, _clock, thread_id, workspace) = idle_session_manager(harness).await;
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let folder = workspace.path();
+    assert!(!manager.folder_in_use(folder).await);
+
+    injector.emit(background(vec![agent_task("a1")], Vec::new()));
+    wait_for_waits(&manager, &thread_id, |waits, generation| {
+        waits.runs_waited_work(generation)
+    })
+    .await;
+    manager.interrupt(&thread_id).await.expect("Stop");
+    assert!(!manager.runs_waited_work(&thread_id).await, "released");
+    assert!(manager.folder_in_use(folder).await, "and still running");
+    assert!(!manager.folder_in_use(elsewhere.path()).await);
+
+    injector.emit(background(Vec::new(), Vec::new()));
+    wait_for_waits(&manager, &thread_id, |waits, generation| {
+        !waits.still_runs(Some(generation), Utc::now())
+    })
+    .await;
+    assert!(!manager.folder_in_use(folder).await);
+    let servers = with_agent_servers(&manager, &thread_id).await;
+    servers.works.store(true, Ordering::SeqCst);
+    assert!(manager.folder_in_use(folder).await, "a process says so");
+}

@@ -10,11 +10,22 @@ const request = vi.hoisted(() => vi.fn());
 const pushToast = vi.hoisted(() => vi.fn());
 const openExternalUrl = vi.hoisted(() => vi.fn(async () => {}));
 
+/** The computer in front (null: the only one) and the one whose client is asked. */
+const front = vi.hoisted(() => ({ focus: null as string | null, asked: [] as string[] }));
+const openThread = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request }),
+  clientFor: (machine: string) => ({
+    request: (...args: unknown[]) => {
+      front.asked.push(machine);
+      return request(...args);
+    },
+  }),
+  useApp: (select: (state: unknown) => unknown) => select({ focus: front.focus }),
   pushToast,
   onAppEvent: () => () => {},
   navigate: vi.fn(),
+  openThread,
 }));
 vi.mock("@/lib/platform/openExternal", () => ({ openExternalUrl }));
 
@@ -885,5 +896,170 @@ describe("GitActions button", () => {
     await waitFor(() => expect(button.getAttribute("aria-disabled")).toBe("true"));
     fireEvent.click(button);
     expect(writes()).toEqual([]);
+  });
+});
+
+/** The header's button for one thread, as the pane reuses it for the next. */
+function Header({ summary }: { summary: ThreadSummary }) {
+  const [open, setOpen] = useState(false);
+  return <GitActions summary={summary} showButton panelOpen={open} onPanelOpenChange={setOpen} />;
+}
+
+describe("a thread left while git works or asks (ADR-260)", () => {
+  const OTHER = { ...THREAD, thread_id: "th_2", title: "Another" } as ThreadSummary;
+  const ON_MAIN: GitThreadStatus = retarget(
+    { ...DIRTY, branch: "main", suggested_branch: "rein/widget" },
+    { branch: "main" },
+  );
+  const threadsWrittenTo = () =>
+    request.mock.calls
+      .map(([body]) => body as Body)
+      .filter((body) => writes().includes(body.type))
+      .map((body) => body.thread_id);
+  /** Holds the daemon's answer to one kind of request. */
+  function hold(type: string) {
+    const answer = request.getMockImplementation() as (body: Body) => Promise<unknown>;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    request.mockImplementation(async (body: Body) => {
+      if (body.type === type) await gate;
+      return answer(body);
+    });
+    return () => act(async () => release());
+  }
+
+  beforeEach(() => {
+    request.mockReset();
+    pushToast.mockReset();
+    openThread.mockReset();
+    front.focus = null;
+    front.asked = [];
+    clearCommitDraft("th_1");
+    clearCommitDraft("th_2");
+  });
+  afterEach(() => {
+    cleanup();
+    front.focus = null;
+  });
+
+  it("drops the push question when another thread is shown", async () => {
+    daemon({ status: ON_MAIN });
+    const view = render(<Header summary={THREAD} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(await screen.findByText("Push to main?")).toBeTruthy();
+    view.rerender(<Header summary={OTHER} />);
+    await waitFor(() => expect(screen.queryByText("Push to main?")).toBeNull());
+    expect(writes()).toEqual([]);
+    view.rerender(<Header summary={THREAD} />);
+    await screen.findByRole("button", { name: "Commit & push" });
+    expect(screen.queryByText("Push to main?")).toBeNull();
+  });
+
+  it("keeps a chain on its thread, and allows no second one on the way back", async () => {
+    daemon();
+    const release = hold("git_commit");
+    const view = render(<Header summary={THREAD} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    await screen.findByText("Committing…");
+
+    view.rerender(<Header summary={OTHER} />);
+    // The next thread is not busy with it.
+    await screen.findByRole("button", { name: "Commit, push & PR" });
+    view.rerender(<Header summary={THREAD} />);
+    expect(screen.getByText("Committing…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Commit, push & PR" })).toBeNull();
+
+    await release();
+    await waitFor(() => expect(screen.queryByText("Committing…")).toBeNull());
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Opened acme/widget#12." }),
+      ),
+    );
+    expect(writes().filter((type) => type === "git_commit")).toHaveLength(1);
+    expect(new Set(threadsWrittenTo())).toEqual(new Set(["th_1"]));
+  });
+
+  it("asks for the message on its own thread, not on the one shown by then", async () => {
+    daemon({ message: "" });
+    const release = hold("generate_git_commit_message");
+    const view = render(<Header summary={THREAD} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    await screen.findByText("Writing commit message…");
+    view.rerender(<Header summary={OTHER} />);
+    await release();
+
+    await waitFor(() => expect(pushToast).toHaveBeenCalledTimes(1));
+    const toast = pushToast.mock.calls[0]?.[0];
+    expect(toast.title).toBe("“Add the widget” needs a commit message to go on.");
+    expect(screen.queryByLabelText("Commit message")).toBeNull();
+    toast.action.onClick();
+    expect(openThread).toHaveBeenCalledWith("th_1");
+
+    view.rerender(<Header summary={THREAD} />);
+    fireEvent.change(await screen.findByLabelText("Commit message"), {
+      target: { value: "My words" },
+    });
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(await within(dialog).findByRole("button", { name: "Commit, push & PR" }));
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    expect(new Set(threadsWrittenTo())).toEqual(new Set(["th_1"]));
+  });
+
+  it("goes on at the thread's computer when another comes to the front", async () => {
+    daemon();
+    front.focus = "machine:a";
+    const release = hold("git_commit");
+    const view = render(<Header summary={THREAD} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    await screen.findByText("Committing…");
+    view.unmount();
+    front.focus = "machine:b";
+    await release();
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    expect(new Set(front.asked)).toEqual(new Set(["machine:a"]));
+  });
+
+  it("does not fetch for, or show, a thread that was left while its status was read", async () => {
+    daemon({ status: { ...DIRTY, can_pull: true } });
+    const view = render(<Header summary={THREAD} />);
+    await screen.findByRole("button", { name: "Commit, push & PR" });
+    const release = hold("git_status");
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    view.rerender(<Header summary={OTHER} />);
+    await release();
+    await screen.findByRole("button", { name: "Commit, push & PR" });
+    expect(
+      request.mock.calls.filter(([body]) => body.type === "git_fetch" && body.thread_id === "th_1"),
+    ).toEqual([]);
+  });
+
+  it("keeps a typed branch name while another thread is shown", async () => {
+    daemon({ status: ON_MAIN });
+    const view = render(<Header summary={THREAD} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    fireEvent.change(await screen.findByLabelText("New branch"), {
+      target: { value: "my/branch" },
+    });
+    view.rerender(<Header summary={OTHER} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(((await screen.findByLabelText("New branch")) as HTMLInputElement).value).toBe(
+      "rein/widget",
+    );
+    view.rerender(<Header summary={THREAD} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(((await screen.findByLabelText("New branch")) as HTMLInputElement).value).toBe(
+      "my/branch",
+    );
+    // Cancel gives it up.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(((await screen.findByLabelText("New branch")) as HTMLInputElement).value).toBe(
+      "rein/widget",
+    );
   });
 });

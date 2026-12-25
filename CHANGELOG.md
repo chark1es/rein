@@ -87,7 +87,8 @@ All notable changes to rein are recorded here. The format follows
 - **Reclaim space from a large thread history.** rein already removed what it no longer needs from the
   history, but the file never got smaller. When at least 512 MB and a quarter of it are unused,
   Settings → Threads → Storage offers **Reclaim space** for that computer. No thread or message is
-  deleted. New installs give the space back on their own.
+  deleted. New messages wait until it is done; your threads stay readable on every device. New installs
+  give the space back on their own.
 - **Choose the reasoning effort of a scheduled task.** Settings → Scheduled tasks offers the levels the
   task's model has, and Fast where the model has it. Leave the effort at Not set and a thread keeps its
   own level.
@@ -104,13 +105,13 @@ All notable changes to rein are recorded here. The format follows
 - **A thread goes on after its worktree was removed.** The next message checks the same branch out in the
   same folder, with its submodules and the project's setup actions. A strip above the composer says the
   worktree is gone and offers **Restore now**. When the branch was deleted but its last commit is still in
-  the repository, it offers **Recreate branch**.
+  the repository, it offers **Recreate branch**. rein never takes another worktree for the thread's, and a
+  restore that a crash or a power cut interrupts is finished by the next message.
 - **Mute finished turns on your phone.** Turn off **Finished turns** in Settings → Notifications on the
   phone, and it only alerts for approvals, questions, failures and limits. Your other phones keep their
   own choice. On Android, a muted finish quietly removes the thread's live notification or answered
   "Needs approval"; that part needs the new app from the store. A self-hosted Connect server needs this
   version (ADR-269).
-
 - **Find on page in the Browser tab.** `⌘F` (`Ctrl+F` on Windows) or the magnifier searches the page as
   you type; Enter and Shift+Enter, or `⌘G` and `⇧⌘G`, go through the matches. On Windows it also counts
   them (ADR-271).
@@ -138,7 +139,8 @@ All notable changes to rein are recorded here. The format follows
   haven't installed yet is not downloaded again after a relaunch. `reind update` also keeps going when
   the network drops for a moment.
 - **News about a watched pull request waits for the agent's turn to end.** It then arrives as one
-  message about the current state. Before, each change queued a turn of its own.
+  message about the current state, also after a restart or when the agent watches the pull request
+  again. Before, each change queued a turn of its own.
 - **Text from a pull request reaches the agent marked as other people's words.** Titles, comments and
   check names are quoted, so a comment cannot pass for your instructions.
 - **A bot's comment is news when the bot rewrites it.** "Review in progress" notices no longer start
@@ -178,7 +180,7 @@ All notable changes to rein are recorded here. The format follows
   `Ctrl+Shift+V`.
 - **Snoozed threads finish quietly.** A finished turn in a snoozed thread no longer notifies your
   computer or your phone. Approvals, questions, failures and limits still do. A phone already told that
-  the turn is working or waiting for you still hears that it finished.
+  the turn is working or waiting for you still hears how it ended, also when rein restarted meanwhile.
 
 ### Fixed
 
@@ -210,19 +212,29 @@ All notable changes to rein are recorded here. The format follows
 - **Typed answers are not lost.** Words written for an agent's question or plan stay when you close the
   sheet, leave the thread or reload, and join your draft if the turn ends first.
 - **An unsaved edit of a queued message opens again** after you visit another thread or reload. If the
-  message is gone and you have a draft, the edit is stashed.
+  message is gone and you have a draft, or you press Edit on another message, the edit is stashed. Adding
+  terminal output or a quote to the thread no longer replaces it.
+- **What you type in a form stays until it is sent.** A pull request's title and description, a new
+  branch's name, a new thread name, a side question or reply, and a review comment survive a closed dialog,
+  another thread or file, a dropped connection and a failed request.
+- **A dialog acts only on the thread it was opened for.** Git's push question, Open pull request, Link pull
+  request, Rename, Switch harness and the phone's approval sheet could carry over to the next thread or
+  approval. A commit, push and pull request you started goes on in its own thread, on its own computer,
+  and asks there if it needs you.
 - **Text pasted from Word, Excel or Pages pastes as text,** not as a picture of it.
 - **Dictation explains silence, and keeps what you said.** It says when nothing was heard or the
   microphone is muted, and keeps the screen on. When the microphone is muted partway, the words before
-  that are transcribed. When it is unplugged or the connection drops, the recording is kept for Try again.
+  that are transcribed. When it is unplugged or the connection drops, the recording is kept for Try again,
+  up to the last word.
 - **Find in thread marks matches in coloured code** and across bold or linked words.
 - **Wide tables scroll** instead of breaking words into slivers.
 - **The phone keyboard no longer capitalizes or corrects** commands, paths, names and searches.
 - **A power cut or a typo no longer locks you out of a computer.** When a settings file was damaged
   (forge hosts, forge or Linear accounts, the Connect sign-in), rein's daemon never started again, and a
   damaged project list was emptied for good by the next project you added. rein now starts without the
-  damaged file and keeps it beside the original, and saves can no longer be cut in half. A list from a
-  newer rein comes back when you update again.
+  damaged file and keeps it beside the original, and saves can no longer be cut in half. If you go back
+  a version, a list it can't read (projects, paired devices, the Connect sign-in, SSH and WSL computers,
+  and others) comes back when you update again.
 - **On Windows, a phone on your Wi-Fi can connect while a VPN or proxy is on.** Network access found one
   address at most, and turning it on dropped the Tailscale one.
 - **Tailscale works when it starts after rein, and with the macOS app.** rein listened on the tailnet only
@@ -242,7 +254,8 @@ All notable changes to rein are recorded here. The format follows
   keeps running.
 - **Replacing an old daemon no longer ends your terminals.** After a crash or an update, the app waited
   for turns before it replaced the daemon left running, but not for a dev server in a terminal. It now
-  waits for terminals too, also for a daemon in WSL.
+  waits for terminals too, also for a daemon in WSL. Updating another computer now asks before it ends
+  the terminals open there.
 - **A steer that comes back after its turn ended starts the next turn** instead of waiting for you to send
   something else. One the agent may have read says **May have been delivered** and is not sent again.
 - **Switches, ticks and the selected thread are visible in Windows contrast themes.**
@@ -255,6 +268,8 @@ All notable changes to rein are recorded here. The format follows
 - **The Pull requests page no longer uses threads of other projects.** It could hand a pull request
   to an agent in another repository, and push that thread's branch to the wrong remote.
 - **"Review requested" no longer shows on every pull request.**
+- **A failed read no longer brings back an old approval as new** on Bitbucket and Azure DevOps, and on
+  Azure DevOps a second conversation started by the same person is no longer missed.
 - **Requested changes no longer stay after the same reviewer approves**, on GitHub, Gitea and Forgejo.
 - **A known merge conflict is not announced again each time the base branch moves.**
 - **Gitea and Forgejo:** drafts no longer read as having conflicts, inline comments keep their own
@@ -263,12 +278,17 @@ All notable changes to rein are recorded here. The format follows
 - **A half-written pull request or issue comment stays** when you look at something else, and so does
   text you type while the last comment is being posted. Saving an
   issue's title no longer discards an unsaved description.
-- **GitHub issue lists are no longer nearly empty** in repositories with many pull requests.
+- **GitHub issue lists are no longer nearly empty** in repositories with many pull requests. When GitHub
+  refuses the search they need, the list says so instead of looking complete.
+- **A slow forge no longer holds back what it already answered.** Pull requests and issues open without
+  reviewers, line counts or linked pull requests when those take more than 3 seconds.
+- **Stop works while a message is still being prepared.** Pressing it while photos were made ready for an
+  ACP agent such as Antigravity did nothing, and the agent did the whole job. The message is now not sent.
 - **Files with conflict markers are no longer committed.** After a stash, squash or cherry-pick
   conflict, rein names the files still to resolve instead of committing `<<<<<<<` and pushing it.
 - **A commit that a hook rejects leaves your staging as it was.** Hunks chosen with `git add -p`
-  stay chosen and new files stay untracked. If the hook staged something itself, rein leaves the staging
-  alone and says so.
+  stay chosen and new files stay untracked. If the hook staged something itself or moved the branch, rein
+  leaves the staging alone and says so.
 - **A rejected commit keeps the message you wrote.** Edit message on the notice opens the panel
   again, and closing the panel no longer clears it.
 - **A commit or push that went through is no longer reported as failed** when reading the status
@@ -283,10 +303,14 @@ All notable changes to rein are recorded here. The format follows
 - **An agent's edit no longer replaces what you are typing.** Text typed in an open file while rein
   read the agent's change was lost and could not be undone. Changed files also no longer jump in
   front of the tab you are reading.
-- **Saving a file twice quickly no longer reports a conflict with your own save.**
+- **Saving a file twice quickly no longer reports a conflict with your own save,** also when you leave the
+  IDE and come back in between.
 - **Save and close keeps the tab when the save did not go through.** After a conflict or a failed save the
   tab closed anyway and your last edit was gone. A file now also counts as unsaved until your computer
-  confirms the save, and resolving a conflict covers everything you typed.
+  confirms the save, also when you undo while a save is on its way, and resolving a conflict covers
+  everything you typed.
+- **Revert file in an agent's diff works for files that are not open.** It did nothing there, and said
+  nothing when the file had changed. It now says why it left a file alone.
 - **A file or folder read for one workspace no longer lands in another** when you switch threads while
   it loads.
 - **Project search no longer hangs on some non-English text.** Results also show the match when it is
@@ -297,9 +321,9 @@ All notable changes to rein are recorded here. The format follows
   what you can do. It never changes or moves the damaged file.
 - **Codex turns on GPT-6 models show a cost.** New turns are priced; turns already recorded without a
   cost stay that way unless you set a price for the model.
-- **Imported MCP servers arrive as you had them.** A server you had turned off stays off on this
-  computer, WebSocket servers are no longer offered as HTTP, and tokens and headers your Codex, Claude
-  Code or OpenCode settings take from environment variables come along. If a variable is not set,
+- **Imported MCP servers arrive as you had them.** A server you had turned off, also in Claude Code's
+  `/mcp`, stays off on this computer, WebSocket servers are no longer offered as HTTP, and tokens and
+  headers your Codex, Claude Code or OpenCode settings take from environment variables come along. If a variable is not set,
   the server says which one. The import list shows all of this before you import, and names the
   WebSocket servers it leaves out. Import also finds servers Claude Code keeps for one project and settings
   moved with `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
@@ -309,7 +333,8 @@ All notable changes to rein are recorded here. The format follows
 - **A short provider retry no longer pauses a thread.** A 429 that OpenCode gets past by itself, or a
   Codex account reaching 100% on a turn that still finishes, no longer marks the thread as
   rate-limited or sends an extra "continue" later. An overloaded service or an empty balance no
-  longer reads as a usage limit in OpenCode.
+  longer reads as a usage limit in OpenCode. A reset time that has already passed no longer resumes a
+  Codex thread at once.
 - **Codex says which files it wants to change.** The approval names them, on the phone and in
   notifications too, for its subagents as well.
 - **Changing an OpenCode thread's permission mode reaches its subagents.** If a running one could not
@@ -320,7 +345,8 @@ All notable changes to rein are recorded here. The format follows
   the result says where it is and on which branch, also with commits on no branch or an unfinished rebase
   or merge. Clean
   worktrees are still removed. Once a subagent has finished a turn, stopping it or a used-up budget no
-  longer deletes its branch.
+  longer deletes its branch. While something the subagent started still runs, such as a dev server or a
+  background agent, its worktree stays too, also after Stop.
 - **"One thread, fresh session" tasks no longer end the last run's background work.** A slot that comes
   due while the thread still waits on a background agent or a build is skipped.
 - **A scheduled task whose thread moved to another computer is paused with one failed run** instead of

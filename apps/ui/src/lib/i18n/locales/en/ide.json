@@ -168,6 +168,12 @@
     "bannerSince": "Changes by {{harness}} in <b>{{title}}</b> since {{time}}",
     "thisTurn": "this turn",
     "revertFile": "Revert file",
+    "revertUnavailable": "Revert file is not available: the two versions cannot be compared here.",
+    "revertChanged": "{{path}} changed since this diff was read",
+    "revertChangedBody": "Nothing was reverted. The diff now shows the file as it is. Look at it and revert again.",
+    "revertUnsaved": "{{path}} has unsaved edits",
+    "revertUnsavedBody": "Nothing was reverted. Save or discard the edits first.",
+    "revertFailed": "{{path}} was not reverted",
     "accept": "Accept"
   },
   "files": {

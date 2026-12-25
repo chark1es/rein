@@ -1708,7 +1708,7 @@ fn read_parts(store: &dyn SecretStore, id: &str) -> Result<Option<String>, Secre
 /// store that fails half way still has the value from before.
 fn write_parts(store: &dyn SecretStore, id: &str, text: &str) -> Result<(), SecretError> {
     let before = part_ids(store, id)?;
-    let set = uuid::Uuid::new_v4().simple().to_string();
+    let set = uuid::Uuid::now_v7().simple().to_string();
     let characters: Vec<char> = text.chars().collect();
     let parts: Vec<String> = characters
         .chunks(STORE_PART_CHARS)

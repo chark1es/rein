@@ -2580,14 +2580,20 @@ pub enum ClientRequest {
     /// Install what `PrepareHostUpdate` prepared under the same id.
     ///
     /// The daemon then stops and comes back on the new version. Refused
-    /// after the preparation expired or was replaced, and while turns run
-    /// unless `stop_running_turns` says the person agreed to stop them.
+    /// after the preparation expired or was replaced, and while turns run or
+    /// terminals are open unless the person agreed to stop them.
     CommitHostUpdate {
         /// The id of the preparation.
         request_id: String,
         /// The person agreed to stop running turns on that machine.
         #[serde(default)]
         stop_running_turns: bool,
+        /// The person agreed to end its open terminals. Absent from a client
+        /// that does not know they are counted: `stop_running_turns` then
+        /// answers for them too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        stop_terminals: Option<bool>,
     },
     /// Cancel a preparation that has not been committed.
     CancelHostUpdate {
@@ -4418,6 +4424,7 @@ mod tests {
                 ClientRequest::CommitHostUpdate {
                     request_id: "r1".into(),
                     stop_running_turns: false,
+                    stop_terminals: None,
                 },
                 Admin,
             ),

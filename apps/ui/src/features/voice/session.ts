@@ -365,6 +365,9 @@ export function retryTranscription(
   };
 }
 
+/** How long a recorder that failed gets to hand over its last data. */
+export const FINAL_DATA_MS = 2_000;
+
 function startHostSession(callbacks: DictationCallbacks): DictationSession {
   const out = guard(callbacks);
   let stream: MediaStream | null = null;
@@ -372,6 +375,9 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
   let uploader: AttachmentUploader | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let mutedTimer: ReturnType<typeof setTimeout> | null = null;
+  let failedTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The recorder failed; its last data and its stop may still come. */
+  let failed = false;
   let stopRequested = false;
   /** The host was out of reach when the recording was stopped. */
   let suspended = false;
@@ -386,6 +392,7 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
   const release = () => {
     if (timer) clearTimeout(timer);
     if (mutedTimer) clearTimeout(mutedTimer);
+    if (failedTimer) clearTimeout(failedTimer);
     for (const track of stream?.getTracks() ?? []) track.stop();
     stream = null;
   };
@@ -405,12 +412,13 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
     if (stopRequested) return;
     stopRequested = true;
     if (recorder && recorder.state !== "inactive") recorder.stop();
-    else release();
+    // A recorder that failed is waited for, with its own limit.
+    else if (!failed) release();
   };
 
   /** Nothing more can be recorded: what was said so far is transcribed. */
   const cut = (why: DictationCut) => {
-    if (stopRequested) return;
+    if (stopRequested || failed) return;
     out.cut(why);
     out.phase("transcribing");
     stop();
@@ -467,9 +475,11 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       if (recorded >= MAX_DICTATION_BYTES - SIZE_MARGIN) cut("limit");
     };
     active.onerror = () => {
-      if (out.over) return;
-      // Ends the session first, so the stop event that follows sends nothing.
-      interrupted();
+      if (out.over || failed) return;
+      // The last words come after the error, right before the stop event,
+      // which then ends the session. Not every recorder sends one.
+      failed = true;
+      failedTimer = setTimeout(interrupted, FINAL_DATA_MS);
       if (active.state !== "inactive") {
         try {
           active.stop();
@@ -481,7 +491,7 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
     active.onstop = () => {
       release();
       if (out.over) return;
-      if (!stopRequested) {
+      if (failed || !stopRequested) {
         interrupted();
         return;
       }
@@ -503,7 +513,7 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       track.onmute = () => {
         if (mutedTimer) clearTimeout(mutedTimer);
         mutedTimer = setTimeout(() => {
-          if (stopRequested || out.over) return;
+          if (stopRequested || failed || out.over) return;
           if (heard) {
             cut("muted");
             return;

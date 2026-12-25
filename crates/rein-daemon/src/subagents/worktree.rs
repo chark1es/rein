@@ -6,7 +6,8 @@
 //! worktree directory that holds nothing git would lose is removed and the
 //! branch is kept; any other stays where it is (ADR-250). Stopping a child
 //! before any of its turns completed removes the directory and the branch,
-//! because nobody asked for that work.
+//! because nobody asked for that work. Neither happens while something the
+//! child started may still run there.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -200,12 +201,13 @@ pub struct Settled {
 
 /// Settles the checkout of a child whose run ended.
 ///
-/// `discard` (a child stopped before any of its turns completed) removes the
-/// checkout and its branch whatever they hold. Otherwise the branch stays, and
-/// the checkout goes only when nothing in it can be lost: git says it is
-/// clean, no git operation is unfinished, its commits are on a branch, and
-/// nothing the child started still runs (`in_use`). Git's own refusal to
-/// remove it is the last word.
+/// While something the child started may still run there (`in_use`), checkout
+/// and branch both stay, whatever else holds: its work would go on in a
+/// deleted folder. Otherwise `discard` (a child stopped before any of its
+/// turns completed) removes the checkout and its branch whatever they hold.
+/// Without it the branch stays, and the checkout goes only when nothing in it
+/// can be lost: git says it is clean, no git operation is unfinished, and its
+/// commits are on a branch. Git's own refusal to remove it is the last word.
 pub fn settle(
     data_dir: &Path,
     repo: &Path,
@@ -218,9 +220,10 @@ pub fn settle(
     match verify(data_dir, repo, dest) {
         Ok(()) => {
             let changes = changes(dest);
-            if !discard {
+            if in_use {
+                settled.kept = Some("work it started may still be using it".into());
+            } else if !discard {
                 settled.kept = match &changes {
-                    _ if in_use => Some("work it started may still be using it".into()),
                     Ok(changes) if changes.is_empty() => {
                         crate::worktrees::verify_holds_no_loose_work(repo, dest)
                             .err()
@@ -237,7 +240,7 @@ pub fn settle(
         // What is there could not be confirmed as the child's checkout, so
         // its files were not read either: it stays as it is, and the parent
         // hears that they may be there.
-        Err(reason) if !discard && std::fs::symlink_metadata(dest).is_ok() => {
+        Err(reason) if (!discard || in_use) && std::fs::symlink_metadata(dest).is_ok() => {
             tracing::warn!(worktree = %dest.display(), %reason, "left a subagent's folder in place");
             settled.kept = Some(format!(
                 "it could not be confirmed as the subagent's checkout, so its files were not read ({reason})"
@@ -720,7 +723,8 @@ mod tests {
 
     /// A finished child's checkout goes only when nothing in it can be lost:
     /// uncommitted files, a status git cannot read, and work still running in
-    /// it each keep it. A discarded child's goes with its branch either way.
+    /// it each keep it. A discarded child's goes with its branch unless work
+    /// still runs there.
     #[test]
     fn a_finished_checkout_goes_only_when_nothing_in_it_can_be_lost() {
         let repo = repo_with_a_commit();
@@ -770,7 +774,9 @@ mod tests {
 
         reattach(repo.path(), &dest, branch, false).expect("again");
         std::fs::write(dest.join("more.txt"), "unwanted").expect("work");
-        assert!(settle(true, true).kept.is_none());
+        assert!(settle(true, true).kept.is_some(), "work still runs in it");
+        assert!(dest.join("more.txt").exists() && has_branch());
+        assert!(settle(true, false).kept.is_none());
         assert!(!dest.exists());
         assert!(!has_branch(), "a discarded child's branch goes too");
     }

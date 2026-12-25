@@ -57,6 +57,7 @@ const mock = vi.hoisted(() => {
     ui: {
       focusComposerNonce: 0,
       newThreadOpen: false,
+      composerRestores: [],
       layout: { terminalOpen: false, view: "thread" as const },
     },
   };
@@ -195,15 +196,37 @@ vi.mock("@/components/panel/usePanelChanges", () => ({
   }),
 }));
 
-vi.mock("./ThreadHeader", () => ({ ThreadHeader: () => null }));
+// The header holds dialogs open in its own state; one switch stands for them.
+vi.mock("./ThreadHeader", async () => {
+  const { useState } = await import("react");
+  return {
+    ThreadHeader: () => {
+      const [asking, setAsking] = useState(false);
+      return (
+        <button type="button" aria-pressed={asking} onClick={() => setAsking(true)}>
+          header question
+        </button>
+      );
+    },
+  };
+});
 vi.mock("./ThreadStream", () => ({
   ThreadStream: () => null,
   ThreadStreamSkeleton: () => null,
 }));
 vi.mock("./ApprovalCard", () => ({ ApprovalCard: () => null }));
 vi.mock("./PhoneApproval", () => ({
-  PhoneApprovalSheet: () => null,
+  PhoneApprovalSheet: ({ approval }: { approval: { approvalId: string } }) => (
+    <p>sheet for {approval.approvalId}</p>
+  ),
   PhoneApprovalSummary: () => null,
+}));
+vi.mock("./PhoneApprovalSummary", () => ({
+  PhoneApprovalSummary: ({ onReview }: { onReview: () => void }) => (
+    <button type="button" onClick={onReview}>
+      Review
+    </button>
+  ),
 }));
 vi.mock("@/features/terminal/TerminalPanel", () => ({ TerminalPanel: () => null }));
 vi.mock("@/features/usage/AutoResumeCard", () => ({ AutoResumeCards: () => null }));
@@ -318,6 +341,56 @@ describe("ThreadPane phone / commands", () => {
       ),
     );
     expect(mock.setPanelTab).not.toHaveBeenCalled();
+  });
+});
+
+describe("ThreadPane, when what was asked about is no longer in front", () => {
+  const { thread_ui: loaded } = mock.state.logs;
+  const { thread_ui: first } = mock.state.threads;
+  afterEach(() => {
+    mock.state.logs = { thread_ui: loaded };
+    mock.state.threads = { thread_ui: first };
+  });
+
+  it("starts the next thread's header with nothing open from the last one", () => {
+    const threads = mock.state.threads as Record<string, typeof first>;
+    const logs = mock.state.logs as Record<string, typeof loaded>;
+    threads.thread_two = { ...first, thread_id: "thread_two" };
+    logs.thread_two = loaded;
+    const header = () => screen.getByRole("button", { name: "header question" });
+    const { rerender } = render(<ThreadPane threadId="thread_ui" />);
+    fireEvent.click(header());
+    expect(header().getAttribute("aria-pressed")).toBe("true");
+    rerender(<ThreadPane threadId="thread_two" />);
+    expect(header().getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("never turns the phone's approval sheet into the next approval", async () => {
+    const approval = (approvalId: string) => ({
+      kind: "approval",
+      itemId: `approval:${approvalId}`,
+      approvalId,
+      approvalKind: "command",
+      prompt: "rm -rf build",
+      options: [],
+    });
+    const show = (approvals: Record<string, { status: string }>) => {
+      mock.state.logs = {
+        thread_ui: {
+          ...loaded,
+          turns: [{ id: "t1", status: "running", items: [approval("a1"), approval("a2")] }],
+          approvals,
+        },
+      } as unknown as typeof mock.state.logs;
+    };
+    show({});
+    const { rerender } = render(<ThreadPane threadId="thread_ui" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Review" }));
+    expect(await screen.findByText("sheet for a1")).toBeTruthy();
+    // Another device answers it while the finger is over Approve.
+    show({ a1: { status: "resolved" } });
+    rerender(<ThreadPane threadId="thread_ui" />);
+    expect(screen.queryByText(/sheet for/)).toBeNull();
   });
 });
 

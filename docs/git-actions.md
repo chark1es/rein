@@ -228,6 +228,13 @@ Off the happy path, three things hand over to a dialog instead of guessing:
   pull request can be opened from here, the question also offers **Create
   branch & open PR** (see *A new branch from the default branch*).
 
+Each belongs to the thread it is about. Opening another thread closes the push question, and nothing has
+run. A chain already running goes on in its own thread, on the computer it began on: the button shows its
+step again when you come back, and no second git action starts beside it. If it then needs a message or a
+title, a notice names the thread, and the dialog waits there. What you typed in the pull request dialog or
+as a new branch's name is kept for the thread until it is used; Cancel on the push question forgets the
+name.
+
 ### A new branch from the default branch
 
 Threads on the project's own checkout usually start on `main`, where a pull
@@ -335,6 +342,9 @@ unstaged is one choice.
   the folder held). The panel names the file that would come along and offers neither
   **Commit** nor **Generate**. Tick it too, commit every staged file without unstaged
   changes, or everything.
+- A file you took out of git but kept, ignored from now on (`git rm --cached`), cannot be
+  committed by choice either: git takes no ignored file. The panel says so. Commit every
+  staged file without unstaged changes, or everything.
 - The daemon checks this itself, whatever the panel knew: before the commit it asks git
   what exactly would be recorded, and refuses, with the staging put back, when that holds
   a file that was not chosen. **Generate** describes only chosen files, by the same check.

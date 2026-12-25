@@ -412,27 +412,14 @@ struct StoreState {
 impl OAuthStore {
     /// Opens the store, treating a missing file as empty.
     ///
-    /// A file the daemon cannot read is quarantined instead of stopping the
-    /// daemon: every grant in it is lost, which is the safe direction, and the
-    /// person is told where the old file went.
+    /// A damaged file is quarantined instead of stopping the daemon: every
+    /// grant in it is lost, which is the safe direction, and the log says where
+    /// the old file went. One that a newer rein wrote waits for it (ADR-262).
     pub fn open(data_dir: &Path) -> std::io::Result<Self> {
         let path = data_dir.join(FILE);
-        let mut existed = true;
-        let file = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<StoreFile>(&bytes) {
-                Ok(file) => file,
-                Err(error) => {
-                    existed = false;
-                    crate::atomic_file::set_aside(&path, &error);
-                    StoreFile::default()
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                existed = false;
-                StoreFile::default()
-            }
-            Err(error) => return Err(error),
-        };
+        let stored = crate::atomic_file::read_json::<StoreFile>(&path)?;
+        let existed = stored.is_some();
+        let file = stored.unwrap_or_default();
         let store = Self {
             path,
             state: Mutex::new(StoreState {
@@ -2440,6 +2427,19 @@ mod tests {
             })
             .collect();
         assert_eq!(quarantined.len(), 1, "the bad file must be kept aside");
+    }
+
+    #[test]
+    fn a_newer_versions_store_waits_for_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(FILE);
+        let kept = crate::atomic_file::kept_path(&path);
+        std::fs::write(&path, br#"{"enabled":{"until":"noon"}}"#).expect("write");
+        assert!(!OAuthStore::open(dir.path()).expect("open").enabled());
+        assert!(kept.exists() && !path.exists());
+        std::fs::write(&kept, br#"{"enabled":true}"#).expect("readable");
+        assert!(OAuthStore::open(dir.path()).expect("open").enabled());
+        assert!(path.exists() && !kept.exists());
     }
 
     /// The code out of an approval redirect.

@@ -403,7 +403,72 @@ pub fn read_native(
             read_json_file(&path, harness, workspace, vars, &mut scan)?;
         }
     }
+    if harness == HarnessKind::ClaudeCode {
+        switch_off_claude(workspace, home, vars, &mut scan);
+    }
     Ok(scan)
+}
+
+/// Claude Code's file for servers a project shares.
+const CLAUDE_SHARED: &str = ".mcp.json";
+
+/// Marks the servers Claude Code has off.
+///
+/// It keeps no switch on the entry itself. `/mcp` writes a server's name to
+/// the project's `disabledMcpServers` in the user's file, and one of
+/// [`CLAUDE_SHARED`] the person turned down is in `disabledMcpjsonServers`, in
+/// any settings file (an older version kept it with the project). A file that
+/// cannot be read switches nothing off, as for Claude Code itself.
+fn switch_off_claude(
+    workspace: Option<&Path>,
+    home: &Path,
+    vars: &Vars<'_>,
+    scan: &mut ImportScan,
+) {
+    let read = |path: &Path| -> Option<Value> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    };
+    let names = |value: &Value, list: &str| -> Vec<String> {
+        string_array(value.get(list))
+            .iter()
+            .map(|name| names::normalise_server_name(name))
+            .collect()
+    };
+    let moved = moved_home("CLAUDE_CONFIG_DIR", home, vars);
+    let user = moved.clone().unwrap_or_else(|| home.to_owned());
+    let folder = moved.unwrap_or_else(|| home.join(".claude"));
+    let (mut off, mut turned_down) = (Vec::new(), Vec::new());
+    if let Some(workspace) = workspace {
+        if let Some(file) = read(&user.join(".claude.json"))
+            && let Some(project) = claude_project(&file, workspace)
+        {
+            off = names(project, "disabledMcpServers");
+            turned_down = names(project, "disabledMcpjsonServers");
+        }
+        for name in ["settings.json", "settings.local.json"] {
+            if let Some(settings) = read(&workspace.join(".claude").join(name)) {
+                turned_down.extend(names(&settings, "disabledMcpjsonServers"));
+            }
+        }
+    }
+    if let Some(settings) = read(&folder.join("settings.json")) {
+        turned_down.extend(names(&settings, "disabledMcpjsonServers"));
+    }
+    for server in &mut scan.servers {
+        let shared = Path::new(&server.origin).ends_with(CLAUDE_SHARED);
+        if off.contains(&server.name) || (shared && turned_down.contains(&server.name)) {
+            server.enabled = false;
+        }
+    }
+}
+
+/// What the user's `.claude.json` holds for one project's folder.
+fn claude_project<'a>(file: &'a Value, workspace: &Path) -> Option<&'a Value> {
+    file.get("projects")?
+        .as_object()?
+        .iter()
+        .find(|(folder, _)| Path::new(folder.as_str()) == workspace)
+        .map(|(_, project)| project)
 }
 
 fn read_json_file(
@@ -427,15 +492,7 @@ fn read_json_file(
     // in the user's file, under the project's folder.
     let project = workspace
         .filter(|_| harness == HarnessKind::ClaudeCode)
-        .and_then(|workspace| {
-            value
-                .get("projects")?
-                .as_object()?
-                .iter()
-                .find(|(folder, _)| Path::new(folder.as_str()) == workspace)?
-                .1
-                .get("mcpServers")
-        });
+        .and_then(|workspace| claude_project(&value, workspace)?.get("mcpServers"));
     for (raw_name, entry) in [top, project]
         .into_iter()
         .flatten()
@@ -1081,6 +1138,63 @@ mod tests {
         assert_eq!(names, ["mine"]);
         let scan = read_native(HarnessKind::ClaudeCode, None, home, &unset).unwrap();
         assert!(scan.servers.is_empty());
+    }
+
+    /// Claude Code lists what is off apart from the servers.
+    #[test]
+    fn claude_servers_switched_off_in_a_list_are_read_as_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let workspace = home.join("project");
+        let other = home.join("other");
+        std::fs::create_dir_all(workspace.join(".claude")).unwrap();
+        let write = |path: PathBuf, value: Value| std::fs::write(path, value.to_string()).unwrap();
+        let server = serde_json::json!({"command": "x"});
+        write(
+            home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {"GitHub": server, "docs": server, "shared-name": server},
+                "projects": {
+                    workspace.display().to_string(): {
+                        "mcpServers": {"mine": server},
+                        "disabledMcpServers": ["GitHub", "mine", "claude.ai Slack"],
+                    },
+                    other.display().to_string(): {"disabledMcpServers": ["docs"]},
+                }
+            }),
+        );
+        write(
+            workspace.join(".mcp.json"),
+            serde_json::json!({"mcpServers": {"shared": server, "refused": server}}),
+        );
+        write(
+            workspace.join(".claude/settings.local.json"),
+            serde_json::json!({"disabledMcpjsonServers": ["refused", "docs"]}),
+        );
+        let on = |workspace: Option<&Path>| -> Vec<(String, bool)> {
+            let scan = read_native(HarnessKind::ClaudeCode, workspace, home, &unset).unwrap();
+            let mut servers: Vec<_> = scan
+                .servers
+                .into_iter()
+                .map(|server| (server.name, server.enabled))
+                .collect();
+            servers.sort();
+            servers
+        };
+        let github = names::normalise_server_name("GitHub");
+        let mut expected = vec![
+            (github.clone(), false),
+            // Only a `.mcp.json` server is turned down in the settings.
+            ("docs".to_owned(), true),
+            ("mine".to_owned(), false),
+            ("refused".to_owned(), false),
+            ("shared".to_owned(), true),
+            ("shared-name".to_owned(), true),
+        ];
+        expected.sort();
+        assert_eq!(on(Some(&workspace)), expected);
+        // Without a project nothing says that a server is off.
+        assert!(on(None).iter().all(|(_, on)| *on));
     }
 
     #[test]

@@ -305,6 +305,11 @@ pub(crate) trait AgentServers: Send + Sync {
     /// or `None` when that could not be read. Called outside every record
     /// lock: answering reads each session's process.
     async fn listening(&self, threads: &[ThreadId]) -> Option<HashSet<ThreadId>>;
+
+    /// Whether something `threads` started may still run in `dir`, their
+    /// folder (ADR-250), or `None` when that could not be read. Called
+    /// outside every record lock, like [`Self::listening`].
+    async fn works_in(&self, threads: &[ThreadId], dir: &Path) -> Option<bool>;
 }
 
 /// Whether a thread's terminals still work for the person (ADR-258).
@@ -699,6 +704,7 @@ mod native_scrub;
 mod native_tails;
 mod nudge;
 mod recall;
+mod record_lock;
 mod resolved_approvals;
 mod upkeep;
 mod watchdog;
@@ -1197,7 +1203,9 @@ struct Inner {
     local_host: HostId,
     options: ThreadManagerOptions,
     events: broadcast::Sender<WireEvent>,
-    emit_lock: Arc<Mutex<()>>,
+    /// Held shut while one long job keeps the journal's writer (ADR-263).
+    write_gate: Arc<record_lock::WriteGate>,
+    emit_lock: record_lock::AppendLane,
     /// The highest sequence number published, to check the publish order.
     #[cfg(debug_assertions)]
     last_broadcast_seq: AtomicU64,
@@ -1850,11 +1858,11 @@ enum ThreadSettingsChange {
     Fast(bool),
 }
 
-type ThreadHandle = Arc<Mutex<ThreadRecord>>;
+type ThreadHandle = Arc<record_lock::ThreadCell>;
 
 /// A thread's record lock, held by [`ThreadManager::hold_thread_record`].
 pub struct ThreadRecordHold {
-    guard: tokio::sync::OwnedMutexGuard<ThreadRecord>,
+    guard: record_lock::OwnedRecordGuard,
 }
 
 impl ThreadRecordHold {
@@ -6958,7 +6966,7 @@ impl ThreadRecord {
             // The folder it runs in was removed: a fresh session gets the
             // worktree checked out again first (ADR-264).
             let folder_gone = crate::worktrees::create::restore::Target::of(&self.meta)
-                .is_some_and(|target| target.is_missing());
+                .is_some_and(|target| !target.is_own());
             if folder_gone && !self.waits.runs_waited_work(generation) {
                 return StaleSession::Replace(generation);
             }
@@ -7848,6 +7856,7 @@ impl ThreadManager {
             .clone()
             .unwrap_or_else(|| Arc::new(SystemClock));
 
+        let write_gate = Arc::new(record_lock::WriteGate::default());
         let inner = Arc::new(Inner {
             self_weak: std::sync::OnceLock::new(),
             boot_id: format!("boot_{}", uuid::Uuid::now_v7().simple()),
@@ -7867,7 +7876,8 @@ impl ThreadManager {
             #[cfg(test)]
             gather_window: std::sync::Mutex::new(None),
             append_failure: std::sync::Mutex::new(None),
-            emit_lock: Arc::new(Mutex::new(())),
+            emit_lock: record_lock::AppendLane::new(&write_gate),
+            write_gate,
             #[cfg(debug_assertions)]
             last_broadcast_seq: AtomicU64::new(0),
             threads: Mutex::new(HashMap::new()),
@@ -8115,7 +8125,7 @@ impl ThreadManager {
         thread_id: &ThreadId,
     ) -> Result<crate::instructions::ThreadInstructionFacts, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         Ok(crate::instructions::ThreadInstructionFacts {
             harness: record.meta.harness,
             workspace_path: record.meta.workspace_path.clone(),
@@ -8151,7 +8161,7 @@ impl ThreadManager {
         thread_id: &ThreadId,
     ) -> Result<Vec<RemoteApprovalCue>, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         let own = record.meta.subagent_id.as_ref();
         let cues: Vec<RemoteApprovalCue> = record
             .pending_approvals
@@ -8963,7 +8973,7 @@ impl ThreadManager {
     ) -> Result<Option<(HarnessKind, rein_protocol::McpAppRef)>, ManagerError> {
         let harness = {
             let handle = self.inner.handle(thread_id).await?;
-            let record = handle.lock().await;
+            let record = handle.read().await;
             record.meta.harness
         };
         let app = self
@@ -8978,7 +8988,7 @@ impl ThreadManager {
     /// Durable metadata for one thread, cloned for callers outside the manager.
     pub async fn thread_meta(&self, thread_id: &ThreadId) -> Option<ThreadMeta> {
         let handle = self.inner.handle(thread_id).await.ok()?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         Some(record.meta.clone())
     }
 
@@ -9101,7 +9111,7 @@ impl ThreadManager {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return (None, None);
         };
-        let record = handle.lock().await;
+        let record = handle.read().await;
         let turn = record.active.as_ref().map(|active| {
             (
                 active.dispatch.turn_id.clone(),
@@ -9126,7 +9136,7 @@ impl ThreadManager {
         thread_id: &ThreadId,
     ) -> Option<(TurnId, Option<WorkGrant>)> {
         let handle = self.inner.handle(thread_id).await.ok()?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         let dispatch = &record.active.as_ref()?.dispatch;
         Some((dispatch.turn_id.clone(), dispatch.grant().cloned()))
     }
@@ -9202,7 +9212,7 @@ impl ThreadManager {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return false;
         };
-        let record = handle.lock().await;
+        let record = handle.read().await;
         record.active.is_some()
     }
 
@@ -9214,7 +9224,7 @@ impl ThreadManager {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return false;
         };
-        let record = handle.lock().await;
+        let record = handle.read().await;
         record.active.is_some() || rein_core::is_working(&record.state)
     }
 
@@ -9263,7 +9273,7 @@ impl ThreadManager {
     /// Current projection of one thread.
     pub async fn thread_summary(&self, thread_id: &ThreadId) -> Option<ThreadSummary> {
         let handle = self.inner.handle(thread_id).await.ok()?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         Some(record.summary(&self.inner.options.settings, self.now()))
     }
 
@@ -9279,7 +9289,7 @@ impl ThreadManager {
         thread_id: &ThreadId,
     ) -> Option<std::path::PathBuf> {
         let handle = self.inner.handle(thread_id).await.ok()?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         let meta = &record.meta;
         let person_started = meta.parent_thread_id.is_none() && meta.subagent_id.is_none();
         let in_new_worktree = meta
@@ -9341,7 +9351,7 @@ impl ThreadManager {
         thread_id: &ThreadId,
     ) -> Option<Vec<rein_protocol::ThreadWait>> {
         let handle = self.inner.handle(thread_id).await.ok()?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         Some(record.waits.current().to_vec())
     }
 
@@ -9381,10 +9391,62 @@ impl ThreadManager {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return false;
         };
-        let record = handle.lock().await;
+        let record = handle.read().await;
         record
             .live_generation()
             .is_some_and(|generation| record.waits.runs_waited_work(generation))
+    }
+
+    /// Whether work `thread_id` started may still go on, waited for or not
+    /// (see [`crate::thread_waits::ThreadWaits::still_runs`]).
+    pub(crate) async fn work_goes_on(&self, thread_id: &ThreadId) -> bool {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return false;
+        };
+        let record = handle.read().await;
+        record
+            .waits
+            .still_runs(record.live_generation(), self.now())
+    }
+
+    /// Whether anything may still run in `dir` for a thread that works there,
+    /// so it must not be removed (ADR-250).
+    ///
+    /// Every thread in the folder is asked, not only the subagent it was made
+    /// for: one that shares it leaves its own commands there. A running turn
+    /// counts, work the harness reports (a Stop ends the wait for it, not the
+    /// work), and then the processes themselves, for harnesses that report
+    /// nothing. When those cannot be read, something may be running.
+    pub(crate) async fn folder_in_use(&self, dir: &Path) -> bool {
+        let real = std::fs::canonicalize(dir).ok();
+        let handles: Vec<ThreadHandle> = {
+            let threads = self.inner.threads.lock().await;
+            threads.values().cloned().collect()
+        };
+        let mut here = Vec::new();
+        for handle in handles {
+            let record = handle.read().await;
+            let workspace = Path::new(&record.meta.workspace_path);
+            let inside = workspace.starts_with(dir)
+                || real
+                    .as_ref()
+                    .is_some_and(|real| workspace.starts_with(real));
+            if !inside {
+                continue;
+            }
+            if record.active.is_some()
+                || record
+                    .waits
+                    .still_runs(record.live_generation(), self.now())
+            {
+                return true;
+            }
+            here.push(record.meta.thread_id.clone());
+        }
+        match self.inner.agent_servers.get() {
+            Some(servers) => servers.works_in(&here, dir).await.unwrap_or(true),
+            None => false,
+        }
     }
 
     /// The same visible, delivered transcript a handoff numbers, after rewind cuts.
@@ -9409,7 +9471,7 @@ impl ThreadManager {
     /// from "working with three messages queued".
     pub async fn thread_queue_len(&self, thread_id: &ThreadId) -> Option<usize> {
         let handle = self.inner.handle(thread_id).await.ok()?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         Some(record.meta.queued.len())
     }
 
@@ -9425,7 +9487,7 @@ impl ThreadManager {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return false;
         };
-        let record = handle.lock().await;
+        let record = handle.read().await;
         if record.active.is_some() {
             return true;
         }
@@ -9443,7 +9505,7 @@ impl ThreadManager {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return false;
         };
-        let record = handle.lock().await;
+        let record = handle.read().await;
         // The agent state too: after a restart only the meter's own schedule
         // and this state still know of an armed resume.
         record.active.is_some()
@@ -9459,7 +9521,7 @@ impl ThreadManager {
     /// that turn, such as a queued follow-up, is not the caller's.
     pub async fn thread_turn_state(&self, thread_id: &ThreadId) -> Option<ThreadTurnState> {
         let handle = self.inner.handle(thread_id).await.ok()?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         Some(ThreadTurnState {
             active: record.active.as_ref().map(|active| active.turn_id.clone()),
             resume_armed: record.auto_resume_armed(),
@@ -9482,7 +9544,7 @@ impl ThreadManager {
     /// resume in the ledger, which the ticker's retry would restore.
     pub async fn turn_is_over(&self, thread_id: &ThreadId, turn_id: &TurnId) -> Option<bool> {
         let handle = self.inner.handle(thread_id).await.ok()?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         let marked = record
             .meta
             .restart
@@ -9550,7 +9612,7 @@ impl ThreadManager {
     /// The turn a thread would attach a new item to.
     pub async fn thread_turn_id(&self, thread_id: &ThreadId) -> Option<TurnId> {
         let handle = self.inner.handle(thread_id).await.ok()?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         Some(record.turn_id_for_event())
     }
 
@@ -9818,7 +9880,7 @@ impl ThreadManager {
     /// journal, queues the replay, and marks the connection ready before
     /// releasing it.
     pub async fn lock_append(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        Arc::clone(&self.inner.emit_lock).lock_owned().await
+        self.inner.emit_lock.hold_for_read().await
     }
 
     /// Projected events for every thread with `seq > after`.
@@ -10302,12 +10364,12 @@ impl ThreadManager {
             .as_ref()
             .zip(meta.worktree_identity.as_ref())
             .map(|(created, identity)| crate::journal::ThreadCheckout {
+                path: meta.workspace_path.clone(),
                 common_dir: identity.common_dir.clone(),
                 branch: Some(created.branch.clone()),
                 head: None,
-                location: Some(crate::worktrees::create::restore::location_of(
-                    std::path::Path::new(&meta.workspace_path),
-                )),
+                owner: created.owner(),
+                restoring: None,
                 foreign: Some(foreign),
             });
         meta.on_pull_request = on_pull_request;
@@ -10437,7 +10499,7 @@ impl ThreadManager {
             },
         ];
 
-        let handle: ThreadHandle = Arc::new(Mutex::new(record));
+        let handle = record_lock::ThreadCell::handle(record, &self.inner.write_gate);
         let (summary, seq) = {
             let mut record = handle.lock().await;
             // The handle is in the map before its first event is written, and
@@ -10782,7 +10844,7 @@ impl ThreadManager {
         let summary = record.summary(&self.inner.options.settings, now);
         wire.push(Event::ThreadUpserted(summary));
         let meta = record.meta.clone();
-        let handle: ThreadHandle = Arc::new(Mutex::new(record));
+        let handle = record_lock::ThreadCell::handle(record, &self.inner.write_gate);
         // As in `create_thread`: the handle is in the map, its record held,
         // before the commit, so a list that read the head after the commit
         // waits for it and names the thread (ADR-204 §2). The record is taken
@@ -11435,7 +11497,7 @@ impl ThreadManager {
         record.last_published = summary_print(&summary);
         wire.push(Event::ThreadUpserted(summary.clone()));
         let fork_meta = record.meta.clone();
-        let handle: ThreadHandle = Arc::new(Mutex::new(record));
+        let handle = record_lock::ThreadCell::handle(record, &self.inner.write_gate);
         {
             // The append and the one summary this fork publishes are one scope
             // of the append lock. A client keeps a single sequence watermark
@@ -12212,7 +12274,7 @@ impl ThreadManager {
     ) -> Result<AcceptedMessage, ManagerError> {
         let (waits, harness, meta_settings) = {
             let handle = self.inner.handle(thread_id).await?;
-            let record = handle.lock().await;
+            let record = handle.read().await;
             (
                 record.active.is_some() || !record.meta.queued.is_empty(),
                 record.meta.harness,
@@ -12259,7 +12321,7 @@ impl ThreadManager {
     ) -> Result<AcceptedMessage, ManagerError> {
         let current = {
             let handle = self.inner.handle(thread_id).await?;
-            let record = handle.lock().await;
+            let record = handle.read().await;
             ThreadSettings::of(&record.meta)
         };
         self.apply_run_settings(thread_id, &current, run).await?;
@@ -12329,7 +12391,7 @@ impl ThreadManager {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return ScheduledRunPlace::Free;
         };
-        let record = handle.lock().await;
+        let record = handle.read().await;
         let state = record.state.agent_state;
         // A message sent now would release the pause early.
         if record.scheduled_limit.is_some()
@@ -13879,7 +13941,7 @@ impl ThreadManager {
         offset: u32,
     ) -> Result<QueueUpdate, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         Ok(QueueUpdate {
             thread_id: thread_id.clone(),
             queued: stored_queue_page(&record, offset as usize),
@@ -14486,7 +14548,7 @@ impl ThreadManager {
         handle: &ThreadHandle,
         thread_id: &ThreadId,
         index: usize,
-        mut record: tokio::sync::MutexGuard<'_, ThreadRecord>,
+        mut record: record_lock::RecordGuard<'_>,
     ) -> Result<QueueUpdate, ManagerError> {
         let now = self.now();
         let turn_is_running = record.active.is_some();
@@ -14698,6 +14760,11 @@ impl ThreadManager {
                 record.meta.resume_id = resume_id;
                 record.meta.agent_fingerprint = agent_fingerprint;
                 record.meta.instructions = instructions;
+                // Any write of the thread since they were taken stored the row
+                // without them, and a restart would start blank.
+                if let Err(error) = self.inner.journal.upsert_thread(&record.meta).await {
+                    tracing::warn!(%thread_id, %error, "could not save the conversation a failed fresh run gave back");
+                }
             }
         }
         sent
@@ -14713,7 +14780,7 @@ impl ThreadManager {
             threads.values().cloned().collect()
         };
         for handle in handles {
-            let record = handle.lock().await;
+            let record = handle.read().await;
             if record.meta.harness == kind && record.active.is_some() {
                 return true;
             }
@@ -14732,7 +14799,7 @@ impl ThreadManager {
         };
         let mut active = 0;
         for handle in handles {
-            if handle.lock().await.active.is_some() {
+            if handle.read().await.active.is_some() {
                 active += 1;
             }
         }
@@ -14748,7 +14815,7 @@ impl ThreadManager {
             threads.values().cloned().collect()
         };
         for handle in handles {
-            let record = handle.lock().await;
+            let record = handle.read().await;
             let turn_works = record.active.is_some()
                 && !record.state.pending_approval
                 && !record.state.pending_question
@@ -14895,7 +14962,7 @@ impl ThreadManager {
         };
         let mut agents = Vec::new();
         for handle in handles {
-            let record = handle.lock().await;
+            let record = handle.read().await;
             if let SessionSlot::Live {
                 generation,
                 process: Some(process),
@@ -15218,11 +15285,16 @@ impl ThreadManager {
         self.request_stop(handle, None, None).await.map(|_| ())
     }
 
+    /// Whether the daemon is stopping, which ends every running turn itself.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+    }
+
     /// Whether the person pressed Stop on `thread_id` and has not sent it a
     /// message since (ADR-225). rein's own automatic messages do not count.
     pub async fn stopped_by_person(&self, thread_id: &ThreadId) -> bool {
         match self.inner.handle(thread_id).await {
-            Ok(handle) => handle.lock().await.meta.restart.stopped_at.is_some(),
+            Ok(handle) => handle.read().await.meta.restart.stopped_at.is_some(),
             Err(_) => false,
         }
     }
@@ -16588,7 +16660,7 @@ impl ThreadManager {
             .await
             .continue_after_restart;
         let handle = self.inner.handle(thread_id).await.ok()?;
-        let record = handle.lock().await;
+        let record = handle.read().await;
         let mark = record.meta.restart.interrupted.as_ref()?;
         let blocked =
             automatic_continue_block(&record, enabled, &self.inner.options.settings, self.now());
@@ -17585,7 +17657,7 @@ impl ThreadManager {
     ) -> Result<ThreadSnapshot, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let summary = {
-            let record = handle.lock().await;
+            let record = handle.read().await;
             record.summary(&self.inner.options.settings, self.now())
         };
         let events = self
@@ -17638,7 +17710,7 @@ impl ThreadManager {
     ) -> Result<ThreadSnapshot, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let summary = {
-            let record = handle.lock().await;
+            let record = handle.read().await;
             record.summary(&self.inner.options.settings, self.now())
         };
         let journal = &self.inner.journal;
@@ -17687,7 +17759,7 @@ impl ThreadManager {
     ) -> Result<ThreadSnapshot, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let (summary, approvals, secrets, guests) = {
-            let record = handle.lock().await;
+            let record = handle.read().await;
             // An answer on its way holds its card outside the map; it is
             // still waiting until the harness takes the answer.
             let mut approvals = record.pending_approvals.keys().cloned().collect::<Vec<_>>();
@@ -17969,7 +18041,7 @@ impl ThreadManager {
         };
         let mut paths = Vec::new();
         for handle in handles {
-            let record = handle.lock().await;
+            let record = handle.read().await;
             if record.active.is_some() && except != Some(&record.meta.thread_id) {
                 paths.push(record.meta.workspace_path.clone());
             }
@@ -17988,7 +18060,7 @@ impl ThreadManager {
         };
         let mut paths = Vec::new();
         for handle in handles {
-            let record = handle.lock().await;
+            let record = handle.read().await;
             let workspace = record.meta.workspace_path.clone();
             if !workspace.is_empty() && !paths.contains(&workspace) {
                 paths.push(workspace);
@@ -18043,7 +18115,7 @@ impl ThreadManager {
 
         let mut summaries = Vec::with_capacity(handles.len());
         for handle in handles {
-            let record = handle.lock().await;
+            let record = handle.read().await;
             let summary = record.summary(&self.inner.options.settings, self.now());
             let snoozed = is_snoozed(&record.state, self.now());
             drop(record);
@@ -18470,7 +18542,7 @@ impl ThreadManager {
     ) -> Result<rein_protocol::FailoverOptions, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let (harness, model) = {
-            let record = handle.lock().await;
+            let record = handle.read().await;
             (record.meta.harness, record.meta.running_model().to_owned())
         };
         let nothing = |reason: String| rein_protocol::FailoverOptions {
@@ -18639,7 +18711,9 @@ impl ThreadManager {
 
         for handle in handles {
             let (thread_id, sessions) = {
-                let mut record = handle.lock().await;
+                // Not behind a rebuild of the journal: a thread with nothing to
+                // write stops at once.
+                let mut record = handle.lock_to_stop().await;
                 record.closed = true;
                 // A prompt parked behind an armed schedule is already durable
                 // on the thread row, and the schedule that will deliver it is
@@ -18724,6 +18798,9 @@ impl ThreadManager {
                 }
             }
         }
+        // Every thread is closed: what still waits for a rebuild finds that
+        // out now instead of outliving the shutdown.
+        self.inner.write_gate.give_up();
     }
 }
 
@@ -21563,7 +21640,7 @@ impl Inner {
             record.last_signature = Some(record.signature(&self.options.settings, self.now()));
             self.threads.lock().await.insert(
                 record.meta.thread_id.as_str().to_owned(),
-                Arc::new(Mutex::new(record)),
+                record_lock::ThreadCell::handle(record, &self.write_gate),
             );
         }
         if migrate && !migration_failed {
@@ -29047,7 +29124,7 @@ impl Inner {
     async fn retire_force_stopped(
         self: &Arc<Self>,
         handle: &ThreadHandle,
-        mut record: tokio::sync::MutexGuard<'_, ThreadRecord>,
+        mut record: record_lock::RecordGuard<'_>,
         generation: u64,
     ) {
         let owed = record
@@ -29926,10 +30003,11 @@ impl Inner {
             return;
         };
         let mut removed = 0;
-        for _ in 0..COMPACTION_BATCHES {
+        for batch in 0..COMPACTION_BATCHES {
             if self.closed.load(Ordering::Relaxed) {
                 break;
             }
+            let _index = self.index_build(batch).await;
             match self
                 .journal
                 .compact_summaries(through, COMPACTION_BATCH)
@@ -29952,10 +30030,11 @@ impl Inner {
         }
         // Settled replies' streamed text, below the same horizon (ADR-229).
         let mut removed = 0;
-        for _ in 0..COMPACTION_BATCHES {
+        for batch in 0..COMPACTION_BATCHES {
             if self.closed.load(Ordering::Relaxed) {
                 break;
             }
+            let _index = self.index_build(batch).await;
             match self
                 .journal
                 .compact_deltas(through, DELTA_COMPACTION_BATCH)
@@ -45465,6 +45544,8 @@ mod tests {
         asked_under_lock: AtomicBool,
         /// While set, an answer waits until the test notifies it.
         gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        /// Whether something runs in any folder asked about.
+        works: AtomicBool,
     }
 
     impl FixedAgentServers {
@@ -45488,6 +45569,10 @@ mod tests {
                 self.asked_under_lock.store(true, Ordering::SeqCst);
             }
             self.answer.lock().unwrap().clone()
+        }
+
+        async fn works_in(&self, _threads: &[ThreadId], _dir: &Path) -> Option<bool> {
+            Some(self.works.load(Ordering::SeqCst))
         }
     }
 

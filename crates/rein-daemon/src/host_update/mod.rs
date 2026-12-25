@@ -134,6 +134,12 @@ pub trait ActiveTurns: Send + Sync {
         0
     }
 
+    /// Terminals whose shell or command still runs (ADR-258). A restart ends
+    /// them all, and nothing brings one back.
+    fn open_terminals(&self) -> usize {
+        0
+    }
+
     /// Closes this machine to new installs and updates for a restart, in
     /// the same step as their count (ADR-161): `Err` with the count when
     /// some run or wait and `force` (the person agreed) is false.
@@ -145,13 +151,15 @@ pub trait ActiveTurns: Send + Sync {
     fn reopen_installs(&self) {}
 }
 
-/// The work a restart of this machine would stop: the turns, and the harness
-/// installs and updates (ADR-138, ADR-161).
+/// The work a restart of this machine would stop: the turns, the harness
+/// installs and updates (ADR-138, ADR-161), and the terminals (ADR-099).
 pub struct RestartWork {
     /// The running turns, and whether they continue after a restart.
     pub turns: Arc<dyn ActiveTurns>,
     /// The harness installs and updates running or waiting.
     pub installs: Arc<crate::harness_versions::MachineInstalls>,
+    /// How many terminals still run something.
+    pub terminals: Arc<dyn Fn() -> usize + Send + Sync>,
 }
 
 #[async_trait]
@@ -166,6 +174,10 @@ impl ActiveTurns for RestartWork {
 
     async fn running_installs(&self) -> usize {
         self.installs.in_flight()
+    }
+
+    fn open_terminals(&self) -> usize {
+        (self.terminals)()
     }
 
     fn close_installs(&self, force: bool) -> Result<(), usize> {
@@ -518,6 +530,7 @@ impl HostUpdateService {
         self: &Arc<Self>,
         request_id: String,
         stop_running_turns: bool,
+        stop_terminals: bool,
     ) -> Option<HostUpdateFailure> {
         // Checked first so a refusal leaves the preparation in place.
         let target = match self.prepared_target(&request_id) {
@@ -527,21 +540,31 @@ impl HostUpdateService {
         // Running turns pause and continue after the restart when the machine
         // continues threads after restarts (ADR-117): nothing to agree to. A
         // harness install never continues, so it is asked about like a turn
-        // that would stop (ADR-138).
-        let refuse = |count: usize| {
+        // that would stop (ADR-138), and so is an open terminal (ADR-099).
+        let refuse = |work: usize, terminals: usize| {
+            let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
             Some(HostUpdateFailure::ActiveTurns {
-                count: u32::try_from(count).unwrap_or(u32::MAX),
+                count: count(work + terminals),
+                terminals: (terminals > 0).then(|| count(terminals)),
             })
         };
-        if !stop_running_turns {
-            let turns = if self.turns.continue_after_restart().await {
+        let turns = if stop_running_turns || self.turns.continue_after_restart().await {
+            0
+        } else {
+            self.turns.active_turns().await
+        };
+        let terminals = if stop_terminals {
+            0
+        } else {
+            self.turns.open_terminals()
+        };
+        if turns > 0 || terminals > 0 {
+            let installs = if stop_running_turns {
                 0
             } else {
-                self.turns.active_turns().await
+                self.turns.running_installs().await
             };
-            if turns > 0 {
-                return refuse(turns + self.turns.running_installs().await);
-            }
+            return refuse(turns + installs, terminals);
         }
         {
             let mut inner = self.lock();
@@ -572,7 +595,7 @@ impl HostUpdateService {
             // count and the closing are one step, taken by the commit that
             // owns the flight. Only that commit reopens it.
             if let Err(installs) = self.turns.close_installs(stop_running_turns) {
-                return refuse(installs);
+                return refuse(installs, 0);
             }
             inner.flight = Flight::Committing {
                 request_id: request_id.clone(),
@@ -954,17 +977,17 @@ mod tests {
     async fn commit_installs_only_the_ready_preparation() {
         let service = service(Fake::new(SelfUpdateMethod::Daemon), 0);
         assert_eq!(
-            service.commit("r1".into(), false).await,
+            service.commit("r1".into(), false, false).await,
             Some(HostUpdateFailure::NotPrepared),
             "nothing prepared"
         );
         prepared(&service, "r1").await;
         assert_eq!(
-            service.commit("other".into(), false).await,
+            service.commit("other".into(), false, false).await,
             Some(HostUpdateFailure::NotPrepared)
         );
         let mut events = service.subscribe();
-        assert_eq!(service.commit("r1".into(), false).await, None);
+        assert_eq!(service.commit("r1".into(), false, false).await, None);
         assert_eq!(
             next(&mut events).await.state,
             HostUpdateStage::Installing {
@@ -978,7 +1001,7 @@ mod tests {
             }
         );
         assert_eq!(
-            service.commit("r1".into(), false).await,
+            service.commit("r1".into(), false, false).await,
             Some(HostUpdateFailure::Busy),
             "a second commit"
         );
@@ -990,11 +1013,11 @@ mod tests {
         prepared(&service, "r1").await;
         prepared(&service, "r2").await;
         assert_eq!(
-            service.commit("r1".into(), false).await,
+            service.commit("r1".into(), false, false).await,
             Some(HostUpdateFailure::NotPrepared),
             "replaced"
         );
-        assert_eq!(service.commit("r2".into(), false).await, None);
+        assert_eq!(service.commit("r2".into(), false, false).await, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1003,7 +1026,7 @@ mod tests {
         prepared(&service, "r1").await;
         tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
         assert_eq!(
-            service.commit("r1".into(), false).await,
+            service.commit("r1".into(), false, false).await,
             Some(HostUpdateFailure::NotPrepared)
         );
     }
@@ -1013,11 +1036,14 @@ mod tests {
         let service = service(Fake::new(SelfUpdateMethod::Daemon), 2);
         prepared(&service, "r1").await;
         assert_eq!(
-            service.commit("r1".into(), false).await,
-            Some(HostUpdateFailure::ActiveTurns { count: 2 })
+            service.commit("r1".into(), false, false).await,
+            Some(HostUpdateFailure::ActiveTurns {
+                count: 2,
+                terminals: None
+            })
         );
         // The refusal kept the preparation.
-        assert_eq!(service.commit("r1".into(), true).await, None);
+        assert_eq!(service.commit("r1".into(), true, true).await, None);
     }
 
     /// With Continue threads after restarts on, the update only pauses the
@@ -1031,7 +1057,7 @@ mod tests {
             Arc::new(RestartSignal::default()),
         );
         prepared(&service, "r1").await;
-        assert_eq!(service.commit("r1".into(), false).await, None);
+        assert_eq!(service.commit("r1".into(), false, false).await, None);
     }
 
     /// Turns and harness installs, as a machine reports them.
@@ -1082,11 +1108,47 @@ mod tests {
             prepared(&service, "r1").await;
             let count = if continues { 1 } else { 2 };
             assert_eq!(
-                service.commit("r1".into(), false).await,
-                Some(HostUpdateFailure::ActiveTurns { count })
+                service.commit("r1".into(), false, false).await,
+                Some(HostUpdateFailure::ActiveTurns {
+                    count,
+                    terminals: None
+                })
             );
             // The refusal kept the preparation; a yes goes ahead.
-            assert_eq!(service.commit("r1".into(), true).await, None);
+            assert_eq!(service.commit("r1".into(), true, true).await, None);
+        }
+    }
+
+    /// A restart ends every open terminal, so they are asked about like turns
+    /// that would stop, on their own and after a yes that was about the turns.
+    #[tokio::test]
+    async fn open_terminals_stop_a_commit_until_the_person_agreed() {
+        for (turns, count) in [(0, 2), (1, 3)] {
+            let service = HostUpdateService::new(
+                Fake::new(SelfUpdateMethod::Daemon),
+                Arc::new(RestartWork {
+                    turns: Arc::new(Turns(turns)),
+                    installs: crate::harness_versions::MachineInstalls::new(),
+                    terminals: Arc::new(|| 2),
+                }),
+                Arc::new(RestartSignal::default()),
+            );
+            prepared(&service, "r1").await;
+            assert_eq!(
+                service.commit("r1".into(), false, false).await,
+                Some(HostUpdateFailure::ActiveTurns {
+                    count,
+                    terminals: Some(2)
+                })
+            );
+            assert_eq!(
+                service.commit("r1".into(), true, false).await,
+                Some(HostUpdateFailure::ActiveTurns {
+                    count: 2,
+                    terminals: Some(2)
+                })
+            );
+            assert_eq!(service.commit("r1".into(), true, true).await, None);
         }
     }
 
@@ -1116,13 +1178,14 @@ mod tests {
             Arc::new(RestartWork {
                 turns: Arc::new(MeetingTurns(tokio::sync::Barrier::new(2))),
                 installs: Arc::clone(&installs),
+                terminals: Arc::new(|| 0),
             }),
             Arc::new(RestartSignal::default()),
         );
         prepared(&service, "r1").await;
         let (first, second) = tokio::join!(
-            service.commit("r1".into(), false),
-            service.commit("r1".into(), false)
+            service.commit("r1".into(), false, false),
+            service.commit("r1".into(), false, false)
         );
         let mut results = [first, second];
         results.sort_by_key(Option::is_some);
@@ -1147,12 +1210,13 @@ mod tests {
             Arc::new(RestartWork {
                 turns: Arc::new(Turns(0)),
                 installs: Arc::clone(&installs),
+                terminals: Arc::new(|| 0),
             }),
             Arc::new(RestartSignal::default()),
         );
         prepared(&service, "r1").await;
         let mut events = service.subscribe();
-        assert_eq!(service.commit("r1".into(), false).await, None);
+        assert_eq!(service.commit("r1".into(), false, false).await, None);
         assert!(installs.admit().is_err(), "closed while it installs");
         fake.commit_release.notify_one();
         loop {
@@ -1176,7 +1240,7 @@ mod tests {
         let service = service(fake, 0);
         prepared(&service, "r1").await;
         let mut events = service.subscribe();
-        assert_eq!(service.commit("r1".into(), false).await, None);
+        assert_eq!(service.commit("r1".into(), false, false).await, None);
         assert!(matches!(
             next(&mut events).await.state,
             HostUpdateStage::Installing { .. }
@@ -1199,7 +1263,7 @@ mod tests {
         let service = service(Arc::clone(&fake), 0);
         prepared(&service, "r1").await;
         let mut events = service.subscribe();
-        assert_eq!(service.commit("r1".into(), false).await, None);
+        assert_eq!(service.commit("r1".into(), false, false).await, None);
         assert!(matches!(
             next(&mut events).await.state,
             HostUpdateStage::Installing { .. }
@@ -1239,7 +1303,7 @@ mod tests {
         let ready = service_ready().await;
         ready.cancel("r1".into()).await;
         assert_eq!(
-            ready.commit("r1".into(), false).await,
+            ready.commit("r1".into(), false, false).await,
             Some(HostUpdateFailure::NotPrepared)
         );
     }

@@ -51,8 +51,8 @@ use serde_json::{Value, json};
 use crate::actions::{PrFacts, comment_notice, refused, same_head};
 use crate::common::{
     aggregate_review, azure_check_status, azure_policy_status, azure_thread_resolved, duration_ms,
-    end_times, finish_checks, lenient_datetime, optional_text, parse_datetime,
-    parse_optional_datetime, split_message, text, validate_repo,
+    end_times, finish_checks, if_readable, lenient_datetime, optional_deadline, optional_read,
+    optional_text, parse_datetime, parse_optional_datetime, split_message, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, basic_auth_header};
@@ -593,15 +593,18 @@ impl Forge for AzureDevOpsClient {
         // Count the changed files from the iteration metadata only. Building
         // the patch here would download every file and blow the detail
         // request's budget; the Diff tab builds one page on demand.
-        if let Ok(iteration) = self.latest_iteration(repo, number).await
-            && let Ok(entries) = self.change_entries(repo, number, &iteration).await
-        {
+        let deadline = optional_deadline();
+        let changes = async {
+            let iteration = self.latest_iteration(repo, number).await?;
+            self.change_entries(repo, number, &iteration).await
+        };
+        if let Some(Ok(entries)) = optional_read(deadline, changes).await {
             pr.changed_files = changed_files(&entries).len() as u32;
             pr.changed_files_known = true;
         }
-        pr.commits = self
-            .all_commits(repo, number)
+        pr.commits = optional_read(deadline, self.all_commits(repo, number))
             .await
+            .and_then(Result::ok)
             .map(|(commits, _)| commits.len() as u32)
             .unwrap_or(0);
         pr.reviewers = map_reviewers(&value);
@@ -664,7 +667,9 @@ impl Forge for AzureDevOpsClient {
                 self.pr_api(repo, number)
             )))
             .await?;
-        let pr = self.fetch_pr(repo, number).await.unwrap_or(Value::Null);
+        // A failed read is an error, not "nobody reviewed": the watch would
+        // take an old approval for a new one after it.
+        let pr = if_readable(self.fetch_pr(repo, number).await)?.unwrap_or(Value::Null);
         let pr_url = (!pr.is_null()).then(|| pr_web_url(repo, &pr, number));
         let threads = collection(&value, "threads")?;
         let mut comments = Vec::new();
@@ -1025,7 +1030,13 @@ impl Forge for AzureDevOpsClient {
             ));
         };
         let thread = positive_id(thread_id, "thread")?;
-        let parent = positive_id(comment_id, "comment")?;
+        let parent = match comment_id.split_once(':') {
+            Some((of, id)) if of == thread_id => id,
+            // An app that listed the comments before rein named the thread;
+            // another thread's comment is no number.
+            _ => comment_id,
+        };
+        let parent = positive_id(parent, "comment")?;
         let url = versioned(&format!(
             "{}/threads/{thread}/comments",
             self.pr_api(repo, number)
@@ -1043,7 +1054,7 @@ impl Forge for AzureDevOpsClient {
             .await?;
         let mut comment = map_review_comment(&value, thread_id, None)
             .ok_or_else(|| ForgeError::Parse("Azure DevOps returned no comment".into()))?;
-        comment.in_reply_to = Some(comment_id.to_owned());
+        comment.in_reply_to = Some(comment_key(thread_id, parent));
         Ok(comment)
     }
 
@@ -1073,7 +1084,12 @@ impl Forge for AzureDevOpsClient {
             .as_u64()
             .map(|id| id.to_string())
             .unwrap_or_default();
-        let pr = self.fetch_pr(repo, number).await.unwrap_or(Value::Null);
+        // Only for the link. The comment is already there: an answer that
+        // comes too late would have the person send it twice.
+        let pr = optional_read(optional_deadline(), self.fetch_pr(repo, number))
+            .await
+            .and_then(Result::ok)
+            .unwrap_or(Value::Null);
         let pr_url = (!pr.is_null()).then(|| pr_web_url(repo, &pr, number));
         let mapped = map_thread_comments(&value, &thread_id, "", pr_url.as_deref());
         mapped
@@ -1398,7 +1414,7 @@ fn map_review_comment(
         .or_else(|| optional_text(&value["author"], "uniqueName"))
         .unwrap_or_default();
     Some(ForgeReviewComment {
-        comment_id: value["id"].as_u64()?.to_string(),
+        comment_id: comment_key(thread_id, value["id"].as_u64()?),
         thread_id: Some(thread_id.to_owned()),
         author,
         body: text(value, "content"),
@@ -1413,8 +1429,18 @@ fn map_review_comment(
         in_reply_to: value["parentCommentId"]
             .as_u64()
             .filter(|id| *id > 0)
-            .map(|id| id.to_string()),
+            .map(|id| comment_key(thread_id, id)),
     })
+}
+
+/// A comment's id within the pull request.
+///
+/// Azure numbers comments within their thread, so every thread starts at one.
+/// Its reference calls the ids unique to a pull request, but the sample answer
+/// on the same page and the `/threads/{id}/comments/{id}` route say otherwise.
+/// Everything that compares comments relies on one id each.
+fn comment_key(thread_id: &str, id: impl std::fmt::Display) -> String {
+    format!("{thread_id}:{id}")
 }
 
 fn map_thread_comments(

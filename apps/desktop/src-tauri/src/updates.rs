@@ -631,8 +631,9 @@ fn note_download(app: &AppHandle, version: &str, unusable: bool) {
 
 /// Downloads and verifies `update` to disk, run by whoever holds the action
 /// slot (so one download at a time). Returns the version now ready; a
-/// download already here stays ready when this one fails, and its file is
-/// removed once a newer one has replaced it.
+/// download already here stays ready when this one fails. Once this one is
+/// ready, every other finished download goes, also one an earlier launch
+/// never installed; only what a check offers now is kept beside it.
 ///
 /// A download that receives nothing for [`stall::DOWNLOAD_STALL`] fails like
 /// any other, so a dead connection cannot hold the action slot forever.
@@ -680,14 +681,18 @@ async fn download_held(app: &AppHandle, update: Update) -> Result<String, ()> {
                 diagnostics::info(&format!("downloaded rein {}", update.version));
                 let version = update.version.clone();
                 inner.apply(|status| machine::on_download_complete(status, &version));
-                let replaced = inner.download.replace(Downloaded {
+                if let Some(dir) = path.parent() {
+                    let mut keep = vec![path.clone()];
+                    if let Some(pending) = &inner.pending {
+                        keep.push(update_files::ready_path(dir, &pending.version));
+                    }
+                    update_files::prune_finished(dir, &keep);
+                }
+                inner.download = Some(Downloaded {
                     version: version.clone(),
                     update,
-                    path: path.clone(),
+                    path,
                 });
-                if let Some(older) = replaced.filter(|older| older.path != path) {
-                    let _ = std::fs::remove_file(&older.path);
-                }
                 Ok(version)
             }
             Err(error) => {

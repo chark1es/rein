@@ -222,7 +222,9 @@ the harnesses themselves.
 What an entry says beyond its command or URL is kept (ADR-254):
 
 - **Off stays off.** `enabled: false` or `disabled: true` imports the server with its switch for this
-  computer off. When both are written, `enabled` counts.
+  computer off. When both are written, `enabled` counts. For Claude Code that is what you switched off
+  in `/mcp` for the project (`disabledMcpServers` in `.claude.json`) and a `.mcp.json` server you turned
+  down (`disabledMcpjsonServers` in a settings file).
 - **Variables are read once, at import, from the daemon's environment.** That covers Codex's
   `bearer_token_env_var`, `env_http_headers` and `env_vars`, `${NAME}` and `${NAME:-default}` in
   Claude Code's environment and headers, and `{env:NAME}` in OpenCode's. A daemon started as a

@@ -43,13 +43,11 @@ pub fn store_path(dir: &Path) -> PathBuf {
     dir.join(STORE_FILE)
 }
 
-/// Every stored computer. A missing or unreadable file reads as none; a
-/// broken file is never overwritten until the next save.
+/// Every stored computer. A missing or unreadable file reads as none; one
+/// this version cannot use is kept beside it, so the next save does not
+/// replace it ([`crate::settings::read_json`]).
 pub fn load(path: &Path) -> Vec<SshComputer> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    crate::settings::read_json(path).unwrap_or_default()
 }
 
 /// Writes the list through a temporary file and a rename, readable only by
@@ -165,6 +163,26 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o077, 0, "private: {mode:o}");
         }
+    }
+
+    #[test]
+    fn a_list_this_version_cannot_use_outlives_the_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path());
+        let kept = dir.path().join("ssh-computers.unread.json");
+        let newer = br#"[{"id":7}]"#;
+        std::fs::write(&path, newer).unwrap();
+        assert!(load(&path).is_empty());
+        save(&path, &[computer("0123456789abcdef")]).unwrap();
+        assert_eq!(load(&path).len(), 1);
+        assert_eq!(std::fs::read(&kept).unwrap(), newer);
+
+        std::fs::write(&path, b"[{\"id").unwrap();
+        assert!(load(&path).is_empty());
+        assert_eq!(
+            crate::settings::set_aside_in(dir.path()),
+            [b"[{\"id".to_vec()]
+        );
     }
 
     #[test]

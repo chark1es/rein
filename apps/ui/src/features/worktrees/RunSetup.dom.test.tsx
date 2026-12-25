@@ -7,7 +7,10 @@ import type { GitThreadStatus } from "@/gen";
 import "@/lib/i18n";
 
 const daemon = vi.hoisted(() => ({ request: vi.fn(), toasts: [] as { variant?: string }[] }));
-vi.mock("@/lib/store/appStore", () => ({ getClient: () => ({ request: daemon.request }) }));
+vi.mock("@/lib/store/appStore", () => ({
+  getClient: () => ({ request: daemon.request }),
+  getState: () => ({ focus: null }),
+}));
 vi.mock("@/lib/toast", () => ({
   pushToast: (toast: { variant?: string }) => daemon.toasts.push(toast),
 }));

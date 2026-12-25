@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 import type { ThreadId } from "@/gen";
 import { type DiffSource, sourceDescription } from "./sources";
@@ -61,8 +61,25 @@ export type SelectableLine = {
   newLine: number | null;
 };
 
+/**
+ * A comment being written. It holds the lines it quotes, not their place in
+ * the pane, so a diff that is read again underneath moves it with its lines.
+ */
+export type ReviewDraft = { quote: ReviewQuote; text: string };
+
+/** The diff a comment is written on: its thread, file and scope (`ReviewComment.scope`). */
+export type ReviewPlace = { threadId: ThreadId | null; path: string | null; scope: string };
+
 const EMPTY: ReviewComment[] = [];
 const byThread = new Map<string, ReviewComment[]>();
+/**
+ * What is typed and not saved yet: a new comment by its diff, and a saved
+ * comment's edit by its id. Kept here for the same time as the comments, so
+ * another file, scope or tab, or leaving the IDE, loses neither.
+ */
+const drafts = new Map<string, ReviewDraft>();
+const NO_EDITS: Readonly<Record<string, string>> = {};
+let edits = NO_EDITS;
 const listeners = new Set<() => void>();
 let sequence = 0;
 
@@ -126,7 +143,49 @@ export function moveReviewComments(moved: readonly ReviewComment[]): void {
   emit();
 }
 
+function placeKey({ threadId, path, scope }: ReviewPlace): string {
+  return JSON.stringify([threadId, path, scope]);
+}
+
+/** The comment being written on one diff, and how to change it. */
+export function useReviewDraft(
+  place: ReviewPlace,
+): [ReviewDraft | null, (change: (draft: ReviewDraft | null) => ReviewDraft | null) => void] {
+  const key = placeKey(place);
+  const read = () => drafts.get(key) ?? null;
+  const draft = useSyncExternalStore(subscribeReviewComments, read, read);
+  const change = useCallback(
+    (next: (draft: ReviewDraft | null) => ReviewDraft | null) => {
+      const before = drafts.get(key) ?? null;
+      const after = next(before);
+      if (after === before) return;
+      if (after) drafts.set(key, after);
+      else drafts.delete(key);
+      emit();
+    },
+    [key],
+  );
+  return [draft, change];
+}
+
+/** The text of each saved comment open for editing, by the comment's id. */
+export function useReviewEdits(): Readonly<Record<string, string>> {
+  return useSyncExternalStore(
+    subscribeReviewComments,
+    () => edits,
+    () => NO_EDITS,
+  );
+}
+
+/** Changes the text of a comment's edit; null ends the edit. */
+export function editReviewComment(id: string, text: string | null): void {
+  const { [id]: _before, ...rest } = edits;
+  edits = text === null ? rest : { ...rest, [id]: text };
+  emit();
+}
+
 export function deleteReviewComment(id: string): void {
+  if (id in edits) editReviewComment(id, null);
   for (const [threadId, comments] of byThread) {
     const next = comments.filter((comment) => comment.id !== id);
     if (next.length === comments.length) continue;
@@ -139,6 +198,8 @@ export function deleteReviewComment(id: string): void {
 /** Tests share this module; clear it between cases. */
 export function resetReviewComments(): void {
   byThread.clear();
+  drafts.clear();
+  edits = NO_EDITS;
   sequence = 0;
   emit();
 }
@@ -263,7 +324,8 @@ export function appendReviewBlocks(existing: string, comments: ReviewComment[]):
 /**
  * Appends the comments to the thread's composer draft and clears them from the
  * pane. It only touches draft storage; there is no send call anywhere in this
- * path, so nothing reaches the agent until the person presses Send.
+ * path, so nothing reaches the agent until the person presses Send. A comment
+ * whose edit is still open goes with the edited text, which is what it shows.
  */
 export function sendCommentsToDraft(input: {
   host: string;
@@ -273,7 +335,11 @@ export function sendCommentsToDraft(input: {
   write: (host: string, threadId: ThreadId, text: string) => void;
   remove: (id: string) => void;
 }): string {
-  const text = appendReviewBlocks(input.read(input.host, input.threadId), input.comments);
+  const comments = input.comments.map((comment) => {
+    const edited = edits[comment.id]?.trim();
+    return edited ? { ...comment, text: edited } : comment;
+  });
+  const text = appendReviewBlocks(input.read(input.host, input.threadId), comments);
   input.write(input.host, input.threadId, text);
   for (const comment of input.comments) input.remove(comment.id);
   return text;

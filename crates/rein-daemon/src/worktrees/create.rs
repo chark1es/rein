@@ -728,6 +728,12 @@ impl Cleanup {
 }
 
 impl CreatedWorktree {
+    /// The token in the checkout's registration, for the thread's record
+    /// ([`crate::journal::ThreadCheckout::owner`]).
+    pub(crate) fn owner(&self) -> Option<String> {
+        self.owner.clone()
+    }
+
     /// The thread now owns this checkout, so neither a shutdown nor the next
     /// startup's sweep may remove it.
     pub fn keep(&self) {
@@ -1211,8 +1217,9 @@ fn mark_registration(admin: &Path, owner: &str) -> bool {
     }
 }
 
-/// The token [`mark_registration`] wrote into `admin`.
-fn registration_owner(admin: &Path) -> Option<String> {
+/// The token [`mark_registration`] wrote into `admin`: which one of the
+/// registrations git ever gave that name this is (ADR-264).
+pub(super) fn registration_owner(admin: &Path) -> Option<String> {
     std::fs::read_to_string(admin.join(OWNER_MARKER))
         .or_else(|_| std::fs::read_to_string(admin.join(LEGACY_OWNER_MARKER)))
         .ok()
@@ -1514,6 +1521,8 @@ pub struct WorktreeCreator {
     pending: Arc<PendingWorktrees>,
     /// The folders being checked out again (ADR-264).
     restoring: Arc<restore::Folders>,
+    /// The restores whose setup this daemon runs, by their token.
+    setting_up: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// Per-project base branch and submodules (ADR-147).
     project_config: Option<Arc<crate::project_config::ProjectConfigStore>>,
 }
@@ -1526,6 +1535,7 @@ impl WorktreeCreator {
             settings,
             pending: Arc::default(),
             restoring: Arc::default(),
+            setting_up: Arc::default(),
             project_config: None,
         }
     }
@@ -2057,6 +2067,7 @@ fn create_at(
             claim,
             origin,
             submodules,
+            owner: restore::new_token(),
             moving,
             foreign,
             restoring: false,
@@ -2077,6 +2088,8 @@ struct Adding<'a> {
     /// Where a branch this makes starts, unless at the main checkout's `HEAD`.
     origin: Option<&'a OriginBase>,
     submodules: rein_protocol::WorktreeSubmodules,
+    /// The token to mark the registration with.
+    owner: String,
     moving: bool,
     /// The commit is a fork's: the checkout runs no hook.
     foreign: bool,
@@ -2099,6 +2112,7 @@ fn add_claimed(
         claim,
         origin,
         submodules,
+        owner,
         moving,
         foreign,
         restoring,
@@ -2113,7 +2127,6 @@ fn add_claimed(
         Some(origin) => Some(origin.commit.clone()),
         None => git::run_with_timeout(&repo, ["rev-parse", "HEAD"], step_limit()).ok(),
     };
-    let owner = uuid::Uuid::now_v7().simple().to_string();
     // The intent is durable before git changes anything. A kill during the
     // registration, the checkout hook or the submodule update therefore leaves
     // a record that names exactly the attempt and its owner token.
@@ -2136,6 +2149,8 @@ fn add_claimed(
             return Err(error);
         }
     };
+    #[cfg(test)]
+    test_hooks::killed(&dest, "intent recorded")?;
     let dest_text = dest.to_string_lossy().into_owned();
     // The owner token goes into the claim, which exists before the add, so a
     // kill between `git worktree add` and the marker below still leaves proof
@@ -2179,6 +2194,8 @@ fn add_claimed(
         ));
     }
 
+    #[cfg(test)]
+    test_hooks::killed(&dest, "registered")?;
     let registration = worktree_gitdir(&dest);
     let marked = registration
         .as_deref()
@@ -2210,6 +2227,8 @@ fn add_claimed(
             "could not update the worktree recovery record with its registration"
         );
     }
+    #[cfg(test)]
+    test_hooks::killed(&dest, "marked")?;
     // Populate the working tree now that ownership is durable. A failing
     // checkout is rolled back through the same verified registration.
     // A move populates this private checkout from the working snapshot
@@ -2247,6 +2266,8 @@ fn add_claimed(
         ));
     }
 
+    #[cfg(test)]
+    test_hooks::killed(&dest, "checked out")?;
     // New worktrees start without submodule contents. A repository that
     // declares them gets a full recursive checkout, so the agent does not run
     // against empty folders that look like real ones.
@@ -2285,6 +2306,8 @@ fn add_claimed(
         git::refresh_new_checkout(&dest, CREATE_TIMEOUT);
     }
 
+    #[cfg(test)]
+    test_hooks::killed(&dest, "whole")?;
     drop(claim);
     Ok(CreatedWorktree {
         registration,
@@ -3141,6 +3164,27 @@ pub(crate) mod test_hooks {
         /// one of them (ADR-208).
         pub(crate) static STEP_LIMIT: std::cell::Cell<Option<Duration>> =
             const { std::cell::Cell::new(None) };
+    }
+
+    static KILLED: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
+
+    /// Stops the next restore to `dest` at `step` and leaves everything as it
+    /// is then, the way a killed daemon does.
+    pub(crate) fn kill_at(dest: PathBuf, step: &'static str) {
+        super::lock(&KILLED).push((dest, step));
+    }
+
+    /// Whether [`kill_at`] stops `dest` here.
+    pub(super) fn killed(dest: &std::path::Path, step: &str) -> Result<(), String> {
+        let mut killed = super::lock(&KILLED);
+        let Some(index) = killed
+            .iter()
+            .position(|(path, at)| path == dest && *at == step)
+        else {
+            return Ok(());
+        };
+        killed.remove(index);
+        Err(format!("killed: {step}"))
     }
 
     /// Holds a cleanup of `dest` just before its destructive removal, until a
@@ -4562,7 +4606,7 @@ exec git "$@"
             let subagents = ["three", "four"].map(|branch| {
                 let (repo, dest) = (repo.path(), data.path().join(branch));
                 adding(scope, &slow, move || {
-                    crate::subagents::worktree::create(repo, &dest, branch)
+                    crate::subagents::worktree::create(repo, &dest, branch, false)
                 })
             });
             for add in threads.into_iter().chain(subagents) {
@@ -4591,13 +4635,19 @@ exec git "$@"
         );
         std::thread::scope(|scope| {
             let slow = scope.spawn(|| {
-                crate::subagents::worktree::create(repo.path(), &data.path().join("slow"), "slow")
+                crate::subagents::worktree::create(
+                    repo.path(),
+                    &data.path().join("slow"),
+                    "slow",
+                    false,
+                )
             });
             wait_for_file(&hung, Duration::from_secs(60));
             let quick = crate::subagents::worktree::create(
                 repo.path(),
                 &data.path().join("quick"),
                 "quick",
+                false,
             );
             let still_hung = !slow.is_finished();
             std::fs::write(&go, "").expect("go");

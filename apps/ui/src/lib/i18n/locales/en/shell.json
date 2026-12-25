@@ -711,6 +711,10 @@
       "move": "Couldn’t move the queued message.",
       "send": "Couldn’t send the queued message.",
       "steer": "Couldn’t steer the queued message."
+    },
+    "addedToDraft": {
+      "title": "Added to the thread’s draft",
+      "description": "It sends when you press Send in the composer."
     }
   },
   "glance": {

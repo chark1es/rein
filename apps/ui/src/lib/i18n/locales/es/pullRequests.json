@@ -82,7 +82,9 @@
     "submit": "Abrir pull request",
     "submitting": "Abriendo…",
     "opened": "Se abrió {{repo}}#{{number}}.",
-    "failed": "No se abrió el pull request."
+    "failed": "No se abrió el pull request.",
+    "moved": "Este hilo ya no está en {{branch}}. Elige el hilo desde el que abrir; tu texto se conserva.",
+    "movedNoThread": "Este hilo ya no está en {{branch}} y ningún otro hilo puede abrir un pull request aquí. Tu texto se conserva."
   },
   "detail": {
     "label": "Pull request",
@@ -266,7 +268,8 @@
     "reviewWithoutComment": "Tu revisión cuenta, pero su comentario no se publicó.",
     "reviewWithoutCommentBody": "El texto sigue en el cuadro. Publícalo como comentario.",
     "actFailed": "Nada cambió en #{{number}}.",
-    "actUnknown": "No se sabe qué pasó con #{{number}}. La página muestra su estado actual."
+    "actUnknown": "No se sabe qué pasó con #{{number}}. La página muestra su estado actual.",
+    "openThread": "Abrir hilo"
   },
   "linked": {
     "items": "Elementos vinculados",

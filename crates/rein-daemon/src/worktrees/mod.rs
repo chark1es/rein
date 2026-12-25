@@ -113,6 +113,9 @@ struct Inner {
     /// Thread id to the main worktree of its repository and the top level of
     /// its own checkout.
     thread_repos: std::sync::Mutex<HashMap<String, ThreadRepo>>,
+    /// Threads whose checkout is being noted after a turn, and whether another
+    /// turn ended meanwhile (see [`Inner::note_checkout_aside`]).
+    noting: std::sync::Mutex<HashMap<ThreadId, bool>>,
     /// Last persisted write per (worktree, thread).
     recent: std::sync::Mutex<HashMap<(String, String), Instant>>,
     /// Serialises clears so two requests cannot race on one directory.
@@ -445,6 +448,7 @@ impl WorktreeTracker {
                 snapshots: std::sync::Mutex::new(HashMap::new()),
                 repo_cache: RepoCaches::default(),
                 thread_repos: std::sync::Mutex::new(HashMap::new()),
+                noting: std::sync::Mutex::new(HashMap::new()),
                 recent: std::sync::Mutex::new(HashMap::new()),
                 clear_lock: Mutex::new(()),
                 schedules: std::sync::Mutex::new(None),
@@ -506,7 +510,7 @@ impl WorktreeTracker {
                     return;
                 }
                 match item {
-                    Ok(event) => inner.handle_wire(event).await,
+                    Ok(event) => inner.observe(event, git::OBSERVATION_GIT_TIMEOUT).await,
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
                         tracing::debug!(missed, "worktree watcher skipped thread events");
                     }
@@ -813,13 +817,53 @@ fn diff_attributable(snapshot: &Snapshot) -> bool {
 }
 
 impl Inner {
+    /// Handles one event within `limit`. One event can take several git calls
+    /// and file reads, and every thread's next event waits behind it, so a
+    /// repository on a dead drive costs its own event and no more.
+    async fn observe(self: &Arc<Self>, wire: WireEvent, limit: Duration) {
+        let thread_id = wire.thread_id.clone();
+        if tokio::time::timeout(limit, self.handle_wire(wire))
+            .await
+            .is_err()
+        {
+            tracing::debug!(%thread_id, "gave up on a thread event whose repository does not answer");
+        }
+    }
+
+    /// Notes what the thread's worktree has checked out, beside the event
+    /// loop: git may take long there. One note at a time per thread, so an
+    /// older answer never replaces a newer one; a turn that ends meanwhile is
+    /// noted after it.
+    fn note_checkout_aside(self: &Arc<Self>, thread_id: ThreadId) {
+        {
+            let mut noting = lock(&self.noting);
+            if let Some(again) = noting.get_mut(&thread_id) {
+                *again = true;
+                return;
+            }
+            noting.insert(thread_id.clone(), false);
+        }
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                inner.threads.note_checkout(&thread_id).await;
+                let mut noting = lock(&inner.noting);
+                let again = noting.get_mut(&thread_id).is_some_and(std::mem::take);
+                if !again || inner.closed.load(Ordering::Relaxed) {
+                    noting.remove(&thread_id);
+                    return;
+                }
+            }
+        });
+    }
+
     async fn handle_wire(self: &Arc<Self>, wire: WireEvent) {
         match wire.event {
             Event::TurnStarted { thread_id, .. } => self.turn_started(&thread_id).await,
             Event::TurnCompleted { thread_id, .. } => {
                 // The agent may have committed or switched branches; that is
                 // what a removed worktree comes back to (ADR-264).
-                self.threads.note_checkout(&thread_id).await;
+                self.note_checkout_aside(thread_id.clone());
                 self.turn_completed(&thread_id).await;
             }
             Event::ToolCall {

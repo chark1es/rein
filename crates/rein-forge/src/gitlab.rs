@@ -24,8 +24,8 @@ use url::form_urlencoded;
 use crate::actions::{PrFacts, comment_notice, ready_title, refused, same_head};
 use crate::common::{
     aggregate_review, duration_ms, encode_project_path, end_times, finish_checks,
-    gitlab_check_status, if_readable, lenient_datetime, optional_text, parse_datetime,
-    parse_optional_datetime, split_message, text, validate_repo,
+    gitlab_check_status, if_readable, lenient_datetime, optional_deadline, optional_read,
+    optional_text, parse_datetime, parse_optional_datetime, split_message, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, header_u64};
@@ -318,17 +318,18 @@ impl Forge for GitLabClient {
         validate_repo(repo)?;
         let value = self.fetch_mr(repo, number).await?;
         let mut pr = map_mr_detail(repo, &value)?;
-        pr.reviewers = self
-            .reviewers(repo, number, &value)
+        let deadline = optional_deadline();
+        pr.reviewers = optional_read(deadline, self.reviewers(repo, number, &value))
             .await
+            .and_then(Result::ok)
             .unwrap_or_default();
         pr.summary.review = aggregate_review(&pr.reviewers);
         // GitLab omits line counts on the MR, so the detail sums the diff once.
         // An `overflow` answer, or a change GitLab collapsed or left out as too
         // large, means the list is incomplete: a partial sum would be a wrong
         // number, so the counts stay unknown instead.
-        if let Ok((_, additions, deletions, files, truncated)) =
-            self.change_stats(repo, number).await
+        if let Some(Ok((_, additions, deletions, files, truncated))) =
+            optional_read(deadline, self.change_stats(repo, number)).await
             && !truncated
         {
             pr.additions = additions;

@@ -67,9 +67,29 @@ struct NativeWork {
     /// The cron hold passed [`CRON_HOLD_CEILING`]: the jobs no longer keep
     /// the session alive.
     crons_expired: bool,
+    /// A Stop ended the hold of the tasks and the wake-up. The harness keeps
+    /// running them, so they stay listed for [`ThreadWaits::still_runs`].
+    released: bool,
 }
 
 impl NativeWork {
+    /// Whether tasks of any kind, or a wake-up, still hold the session.
+    fn holds(&self) -> bool {
+        !self.released && (!self.tasks.is_empty() || self.wakeup_at.is_some())
+    }
+
+    /// The wake-up the thread waits on.
+    fn held_wakeup(&self) -> Option<DateTime<Utc>> {
+        self.wakeup_at.filter(|_| !self.released)
+    }
+
+    /// Whether the thread waits on `task`. A background agent is work it
+    /// waits for. A command or Monitor is as often a dev server, so it holds
+    /// only once the agent marked it (T3 Code's `awaited`).
+    fn awaits(&self, task: &NativeBackgroundTask, marked: &BTreeMap<String, Marked>) -> bool {
+        marked.contains_key(&task.task_id) || (!self.released && task.kind == WaitTaskKind::Agent)
+    }
+
     /// Whether the scheduled jobs still keep the session alive.
     fn crons_hold(&self) -> bool {
         !self.crons.is_empty() && !self.crons_expired
@@ -102,6 +122,9 @@ pub struct MarkOutcome {
 pub struct ThreadWaits {
     native: Option<NativeWork>,
     marked: BTreeMap<String, Marked>,
+    /// Marks a Stop released whose work only the agent's word tells of, with
+    /// their deadlines: that work may go on all the same.
+    released: BTreeMap<String, DateTime<Utc>>,
     /// The waits last worked out, published in the thread summary.
     current: Vec<ThreadWait>,
 }
@@ -127,6 +150,9 @@ impl ThreadWaits {
                 marked.native = true;
             }
         }
+        // Seen by the harness from now on, which says when it ends.
+        self.released
+            .retain(|task_id, _| !tasks.iter().any(|task| &task.task_id == task_id));
         self.marked.retain(|task_id, marked| {
             !marked.native || tasks.iter().any(|task| &task.task_id == task_id)
         });
@@ -152,6 +178,7 @@ impl ThreadWaits {
             crons,
             crons_since,
             crons_expired,
+            released: false,
         });
     }
 
@@ -170,10 +197,7 @@ impl ThreadWaits {
     pub fn holds_session(&self, generation: u64) -> bool {
         !self.marked.is_empty()
             || self.native.as_ref().is_some_and(|native| {
-                native.generation == generation
-                    && (!native.tasks.is_empty()
-                        || native.wakeup_at.is_some()
-                        || native.crons_hold())
+                native.generation == generation && (native.holds() || native.crons_hold())
             })
     }
 
@@ -185,10 +209,28 @@ impl ThreadWaits {
     /// how many jobs stopped.
     pub fn holds_session_for_work(&self, generation: u64) -> bool {
         !self.marked.is_empty()
-            || self.native.as_ref().is_some_and(|native| {
-                native.generation == generation
-                    && (!native.tasks.is_empty() || native.wakeup_at.is_some())
-            })
+            || self
+                .native
+                .as_ref()
+                .is_some_and(|native| native.generation == generation && native.holds())
+    }
+
+    /// Whether anything the thread started may still run or start later:
+    /// every task the live session reports, waited for or not, its wake-up
+    /// and scheduled jobs, and work only the agent's word tells of. A Stop
+    /// changes none of it: the hold ends, the work goes on. Whoever takes the
+    /// thread's folder away asks this (ADR-250).
+    pub fn still_runs(&self, live_generation: Option<u64>, now: DateTime<Utc>) -> bool {
+        self.native.as_ref().is_some_and(|native| {
+            Some(native.generation) == live_generation
+                && (!native.tasks.is_empty()
+                    || native.wakeup_at.is_some_and(|at| now <= at + WAKEUP_GRACE)
+                    || !native.crons.is_empty())
+        }) || self
+            .marked
+            .values()
+            .any(|marked| !marked.native && marked.until > now)
+            || self.released.values().any(|until| *until > now)
     }
 
     /// Drops one-time jobs well past due (they fire once and are gone) and
@@ -224,10 +266,11 @@ impl ThreadWaits {
     pub fn runs_waited_work(&self, generation: u64) -> bool {
         self.native.as_ref().is_some_and(|native| {
             native.generation == generation
-                && (native.wakeup_at.is_some()
-                    || native.tasks.iter().any(|task| {
-                        task.kind == WaitTaskKind::Agent || self.marked.contains_key(&task.task_id)
-                    }))
+                && (native.held_wakeup().is_some()
+                    || native
+                        .tasks
+                        .iter()
+                        .any(|task| native.awaits(task, &self.marked)))
         })
     }
 
@@ -237,9 +280,10 @@ impl ThreadWaits {
     pub fn works_in_background(&self, generation: u64) -> bool {
         self.native.as_ref().is_some_and(|native| {
             native.generation == generation
-                && native.tasks.iter().any(|task| {
-                    task.kind == WaitTaskKind::Agent || self.marked.contains_key(&task.task_id)
-                })
+                && native
+                    .tasks
+                    .iter()
+                    .any(|task| native.awaits(task, &self.marked))
         })
     }
 
@@ -286,7 +330,9 @@ impl ThreadWaits {
             .unwrap_or_default();
         for task_id in task_ids {
             if !waiting {
-                if self.marked.remove(task_id).is_some() {
+                // The agent says the work is over, whatever a Stop released.
+                let released = self.released.remove(task_id).is_some();
+                if self.marked.remove(task_id).is_some() || released {
                     outcome.matched.push(task_id.clone());
                 } else {
                     outcome.unmatched.push(task_id.clone());
@@ -316,27 +362,23 @@ impl ThreadWaits {
     }
 
     /// Ends the waits a person's Stop can end: every mark, and the hold of
-    /// the harness's own work and wake-up (the harness keeps running them; a
-    /// later change it reports holds the thread again). Returns whether
-    /// anything was released. Scheduled wake-ups and subagents are not marks:
-    /// they end when deleted or stopped. The harness's scheduled jobs are not
-    /// waits either, so their session hold stays (ADR-228).
+    /// the harness's own work and wake-up. The harness keeps running them, so
+    /// they stay known to [`Self::still_runs`]; a later change it reports
+    /// holds the thread again. Returns whether anything was released.
+    /// Scheduled wake-ups and subagents are not marks: they end when deleted
+    /// or stopped. The harness's scheduled jobs are not waits either, so their
+    /// session hold stays (ADR-228).
     pub fn release(&mut self) -> bool {
-        let held = !self.marked.is_empty()
-            || self
-                .native
-                .as_ref()
-                .is_some_and(|native| !native.tasks.is_empty() || native.wakeup_at.is_some());
-        self.marked.clear();
-        self.native = self
-            .native
-            .take()
-            .filter(|native| !native.crons.is_empty())
-            .map(|native| NativeWork {
-                tasks: Vec::new(),
-                wakeup_at: None,
-                ..native
-            });
+        let held = !self.marked.is_empty() || self.native.as_ref().is_some_and(NativeWork::holds);
+        self.released.extend(
+            std::mem::take(&mut self.marked)
+                .into_iter()
+                .filter(|(_, marked)| !marked.native)
+                .map(|(task_id, marked)| (task_id, marked.until)),
+        );
+        if let Some(native) = self.native.as_mut() {
+            native.released = true;
+        }
         held
     }
 
@@ -350,6 +392,7 @@ impl ThreadWaits {
         wakeups: &[(DateTime<Utc>, ScheduleTaskId)],
     ) -> Vec<ThreadWait> {
         self.marked.retain(|_, marked| marked.until > now);
+        self.released.retain(|_, until| *until > now);
         if self
             .native
             .as_ref()
@@ -373,14 +416,10 @@ impl ThreadWaits {
             .filter(|native| Some(native.generation) == live_generation);
         if let Some(native) = native {
             for task in &native.tasks {
-                let marked = self.marked.get(&task.task_id);
-                // A background agent is work the thread waits for. A command
-                // or Monitor is as often a dev server, so it holds only once
-                // the agent marked it (T3 Code's `awaited`).
-                let holds = task.kind == WaitTaskKind::Agent || marked.is_some();
-                if !holds {
+                if !native.awaits(task, &self.marked) {
                     continue;
                 }
+                let marked = self.marked.get(&task.task_id);
                 waits.push(ThreadWait::Task {
                     task_id: task.task_id.clone(),
                     task: task.kind,
@@ -390,7 +429,7 @@ impl ThreadWaits {
                     until: marked.map(|marked| marked.until),
                 });
             }
-            if let Some(at) = native.wakeup_at {
+            if let Some(at) = native.held_wakeup() {
                 waits.push(ThreadWait::Wakeup {
                     at,
                     scheduled_task_id: None,
@@ -803,5 +842,55 @@ mod tests {
         waits.set_native(1, Vec::new(), Some(at(5)), Vec::new(), at(0));
         assert!(waits.runs_waited_work(1));
         assert!(!waits.works_in_background(1), "a wake-up is no work yet");
+    }
+
+    /// A Stop ends the hold, not the work: whoever removes the thread's folder
+    /// still hears of it, marked or not, until the harness reports it gone.
+    #[test]
+    fn released_work_still_runs_until_it_ends() {
+        for kind in [WaitTaskKind::Agent, WaitTaskKind::Command] {
+            let mut waits = ThreadWaits::default();
+            waits.set_native(1, vec![task("t", kind)], None, Vec::new(), at(0));
+            assert!(waits.still_runs(Some(1), at(0)));
+            waits.release();
+            assert!(!waits.runs_waited_work(1) && !waits.holds_session(1));
+            assert!(waits.still_runs(Some(1), at(0)), "{kind:?}");
+            assert!(
+                !waits.still_runs(Some(2), at(0)),
+                "it died with its session"
+            );
+            assert!(!waits.still_runs(None, at(0)));
+            waits.set_native(1, Vec::new(), None, Vec::new(), at(1));
+            assert!(!waits.still_runs(Some(1), at(1)));
+        }
+        // Released work the agent marks again holds the thread again.
+        let mut waits = ThreadWaits::default();
+        waits.set_native(
+            1,
+            vec![task("t", WaitTaskKind::Command)],
+            None,
+            Vec::new(),
+            at(0),
+        );
+        waits.release();
+        waits.mark(&["t".into()], true, None, at(30), Some(1), true);
+        assert_eq!(waits.own_waits(at(1), Some(1), &[], &[]).len(), 1);
+    }
+
+    /// Work only the agent's word tells of counts to its deadline, or until
+    /// the agent says it is over, released or not.
+    #[test]
+    fn a_released_mark_counts_until_its_deadline_or_its_clear() {
+        let mut waits = ThreadWaits::default();
+        let ids = ["build".to_owned()];
+        waits.mark(&ids, true, Some("build".into()), at(30), None, false);
+        assert!(waits.still_runs(None, at(1)));
+        assert!(waits.release());
+        assert!(waits.own_waits(at(1), None, &[], &[]).is_empty());
+        assert!(waits.still_runs(None, at(1)));
+        assert!(!waits.still_runs(None, at(31)));
+        let cleared = waits.mark(&ids, false, None, at(30), None, false);
+        assert_eq!(cleared.matched, ids);
+        assert!(!waits.still_runs(None, at(1)));
     }
 }

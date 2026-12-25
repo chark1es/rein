@@ -334,6 +334,79 @@ async fn work_that_would_be_lost_keeps_the_worktree() {
     assert_eq!(finished.check(14).await.removed.len(), 1);
 }
 
+/// Answers whether something still runs, one look after the other; the last
+/// answer stays.
+struct Running(std::sync::Mutex<Vec<bool>>);
+
+#[async_trait::async_trait]
+impl crate::threads::AgentServers for Running {
+    async fn listening(
+        &self,
+        _threads: &[ThreadId],
+    ) -> Option<std::collections::HashSet<ThreadId>> {
+        Some(std::collections::HashSet::new())
+    }
+
+    async fn works_in(&self, _threads: &[ThreadId], _dir: &Path) -> Option<bool> {
+        let mut answers = self.0.lock().expect("lock");
+        match answers.len() {
+            0 => Some(false),
+            1 => Some(answers[0]),
+            _ => Some(answers.remove(0)),
+        }
+    }
+}
+
+/// What a thread's agent left running keeps the folder, also when it is only
+/// seen once the folder was moved aside (ADR-250).
+#[tokio::test]
+async fn work_that_goes_on_keeps_the_worktree() {
+    let finished = Finished::new().await;
+    finished.merge();
+    let running = Arc::new(Running(std::sync::Mutex::new(vec![true])));
+    finished
+        .threads
+        .set_agent_servers(Arc::clone(&running) as Arc<dyn crate::threads::AgentServers>);
+    for (days, answers) in [(8, vec![true]), (10, vec![false, true])] {
+        *running.0.lock().expect("lock") = answers;
+        let report = finished.check(days).await;
+        assert!(finished.path.join("work").is_file(), "{report:?}");
+        assert!(registered(&finished.fixture.repo, &finished.path));
+        assert_eq!(report.kept[0].reason, WorktreeKept::Refused, "{report:?}");
+        assert_eq!(
+            report.kept[0].detail.as_deref(),
+            Some("something its threads started may still run there")
+        );
+    }
+    *running.0.lock().expect("lock") = vec![false];
+    assert_eq!(finished.check(12).await.removed.len(), 1);
+}
+
+/// Only the worktree rein made for the thread goes, and only when its restore
+/// is over (ADR-264).
+#[tokio::test]
+async fn only_the_threads_own_whole_worktree_goes() {
+    let finished = Finished::new().await;
+    finished.merge();
+    let at = finished.path.to_str().expect("utf-8").to_owned();
+    let repo = finished.fixture.repo.clone();
+    run(&repo, &["worktree", "remove", "--force", &at]);
+    run(&repo, &["worktree", "add", "-q", &at, "feat/x"]);
+    assert_eq!(
+        finished.kept(8).await,
+        WorktreeKept::NotRestorable,
+        "somebody checked it out by hand"
+    );
+
+    run(&repo, &["worktree", "remove", "--force", &at]);
+    super::super::create::test_hooks::kill_at(finished.path.clone(), "whole");
+    let restore = || finished.threads.restore_worktree(&finished.thread, None);
+    restore().await.expect_err("killed");
+    assert_eq!(finished.kept(10).await, WorktreeKept::NotRestorable);
+    restore().await.expect("finished");
+    assert_eq!(finished.check(12).await.removed.len(), 1);
+}
+
 #[tokio::test]
 async fn a_project_or_a_schedule_in_the_folder_keeps_it() {
     let finished = Finished::new().await;

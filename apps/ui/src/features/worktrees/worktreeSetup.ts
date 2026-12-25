@@ -4,6 +4,7 @@ import { type GitActionsApi, gitActionsApi } from "@/features/git-actions/store"
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
+import { getState } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 import { noteWorktreeStatus } from "./missingWorktree";
 
@@ -46,10 +47,13 @@ export function useSetupRunning(threadId: string): boolean {
   );
 }
 
-/** Runs it. The project's own setup goes on in its terminals afterwards. */
+/**
+ * Runs it, on the computer in front when the person agreed. The project's own
+ * setup goes on in its terminals afterwards.
+ */
 export async function runSetup(
   threadId: string,
-  git: Pick<GitActionsApi, "setUpWorktree"> = gitActionsApi(),
+  git: Pick<GitActionsApi, "setUpWorktree"> = gitActionsApi(getState().focus),
 ): Promise<void> {
   if (running.has(threadId)) return;
   running.add(threadId);

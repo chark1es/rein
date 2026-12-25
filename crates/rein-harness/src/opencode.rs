@@ -378,6 +378,7 @@ impl Harness for OpenCodeHarness {
             supervisor: Some(supervisor),
             stderr: stderr_ring,
             shutting_down,
+            interrupt_requested: Arc::new(AtomicBool::new(false)),
             first_attachments: spec.attachments.clone(),
             first_send: true,
             closed: false,
@@ -410,6 +411,9 @@ pub struct OpenCodeSession {
     supervisor: Option<tokio::task::JoinHandle<()>>,
     stderr: StderrRing,
     shutting_down: Arc<AtomicBool>,
+    /// A Stop since the last prompt began. Its request can overtake the
+    /// prompt's, on another connection, and then finds nothing to stop.
+    interrupt_requested: Arc<AtomicBool>,
     first_attachments: Vec<AttachmentRef>,
     first_send: bool,
     closed: bool,
@@ -502,6 +506,34 @@ impl OpenCodeSession {
         }
         ensure_success(response, "compact", self.kind).await?;
         Ok(())
+    }
+
+    /// Repeats a Stop pressed while the prompt was on its way: that one may
+    /// have reached OpenCode first, when nothing ran yet.
+    ///
+    /// A failure is only logged. The prompt did go out, so the turn stays
+    /// running and the person can press Stop again.
+    async fn settle_early_stop(&self, session_id: &str, sent: &Result<(), HarnessError>) {
+        if !self.interrupt_requested.load(Ordering::SeqCst)
+            || matches!(sent, Err(HarnessError::NotSent { .. }))
+        {
+            return;
+        }
+        if let Err(error) = post_interrupt(
+            &self.http,
+            &self.base_url,
+            &self.password,
+            session_id,
+            self.kind,
+        )
+        .await
+        {
+            tracing::warn!(
+                target: "rein_harness::opencode",
+                %error,
+                "could not repeat a stop pressed while the prompt was sent"
+            );
+        }
     }
 
     fn ensure_open(&self) -> Result<(), HarnessError> {
@@ -716,6 +748,7 @@ impl HarnessSession for OpenCodeSession {
                 harness: self.kind,
                 message: "opencode session has no id".into(),
             })?;
+        self.interrupt_requested.store(false, Ordering::SeqCst);
 
         // Compact now (ADR-245): OpenCode queues its summary through its own
         // endpoint (VT-8; there is no `session.summarize`). It runs as an
@@ -723,6 +756,7 @@ impl HarnessSession for OpenCodeSession {
         if crate::compact_command(&input.text).is_some() {
             let generation = lock(&self.parser).begin_send(chrono::Utc::now().timestamp_millis());
             let result = self.post_compact(&session_id).await;
+            self.settle_early_stop(&session_id, &result).await;
             if result.is_err() {
                 lock(&self.parser).abandon_send(generation);
             }
@@ -745,6 +779,7 @@ impl HarnessSession for OpenCodeSession {
         // reply does, and a reconcile must know since when it runs.
         let generation = lock(&self.parser).begin_send(chrono::Utc::now().timestamp_millis());
         let result = self.post_prompt(&session_id, &body).await;
+        self.settle_early_stop(&session_id, &result).await;
         // A prompt that surely never arrived is put back by the daemon and
         // sent again: it still carries the session's start attachments.
         // Anything else may have delivered them.
@@ -766,13 +801,16 @@ impl HarnessSession for OpenCodeSession {
         let base_url = self.base_url.clone();
         let parser = self.parser.clone();
         let completion = self.completion.clone();
+        let interrupt_requested = self.interrupt_requested.clone();
         Some(crate::InterruptHandle::new(move || {
             let http = http.clone();
             let password = password.clone();
             let base_url = base_url.clone();
             let parser = parser.clone();
             let completion = completion.as_ref().and_then(|tx| tx.upgrade());
+            let interrupt_requested = interrupt_requested.clone();
             async move {
+                interrupt_requested.store(true, Ordering::SeqCst);
                 // The execution already ended and only an unread steer held
                 // its end: a Stop declines the steer and settles the turn.
                 let released = {
@@ -791,18 +829,7 @@ impl HarnessSession for OpenCodeSession {
                 let Some(id) = lock(&parser).session_id().map(str::to_owned) else {
                     return Ok(());
                 };
-                let response = http
-                    .post(format!("{base_url}/api/session/{id}/interrupt"))
-                    .basic_auth("opencode", Some(password))
-                    .timeout(CONTROL_TIMEOUT)
-                    .send()
-                    .await
-                    .map_err(|error| HarnessError::Transport {
-                        harness: kind,
-                        message: format!("opencode interrupt failed: {error}"),
-                    })?;
-                ensure_success(response, "interrupt", kind).await?;
-                Ok(())
+                post_interrupt(&http, &base_url, &password, &id, kind).await
             }
         }))
     }
@@ -918,6 +945,16 @@ impl HarnessSession for OpenCodeSession {
             // The reply's response was lost (a timeout, a reset), but OpenCode
             // said on its stream that it took the answer.
             Err(_) if in_transit && confirmed => {}
+            // OpenCode refused this answer and said meanwhile that it has one:
+            // somebody else's. Nothing would take the card down later.
+            Err(_) if confirmed => {
+                lock(&self.subagents).note_answered(approval_id);
+                lock(&self.parser).note_answered(approval_id);
+                return Err(HarnessError::Withdrawn {
+                    harness: self.kind,
+                    message: "OpenCode already has an answer to this request".into(),
+                });
+            }
             Err(error) => return Err(error),
         }
         // OpenCode confirms on its event stream; until then, remember
@@ -1176,6 +1213,28 @@ fn access(mode: RuntimeMode) -> u8 {
         RuntimeMode::AutoAcceptEdits => 1,
         RuntimeMode::FullAccess => 2,
     }
+}
+
+/// Stops what runs in an OpenCode session.
+async fn post_interrupt(
+    http: &reqwest::Client,
+    base_url: &str,
+    password: &str,
+    session_id: &str,
+    kind: HarnessKind,
+) -> Result<(), HarnessError> {
+    let response = http
+        .post(format!("{base_url}/api/session/{session_id}/interrupt"))
+        .basic_auth("opencode", Some(password))
+        .timeout(CONTROL_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| HarnessError::Transport {
+            harness: kind,
+            message: format!("opencode interrupt failed: {error}"),
+        })?;
+    ensure_success(response, "interrupt", kind).await?;
+    Ok(())
 }
 
 /// The request that cancels a form. `message` is what the agent reads as the
@@ -2045,6 +2104,9 @@ fn route_value(
             events
         }
         subagents::Route::Child { mut events, asks } => {
+            if let Some(kind) = value["type"].as_str() {
+                lock(parser).note_form_ended(kind, &value["data"]);
+            }
             // A question that went away with its subagent keeps no form.
             for event in &events {
                 if let HarnessEvent::ApprovalWithdrawn { approval_id } = event {
@@ -2448,6 +2510,7 @@ mod tests {
             supervisor: None,
             stderr: StderrRing::new(),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            interrupt_requested: Arc::new(AtomicBool::new(false)),
             first_attachments: Vec::new(),
             first_send: true,
             closed: false,
@@ -2780,6 +2843,38 @@ mod tests {
         assert_eq!(withdrawn(&late), ["per_2"]);
     }
 
+    /// OpenCode refuses the reply because the request was answered elsewhere,
+    /// and says so on its stream while the reply is out: the card comes down
+    /// instead of being offered for an answer nothing waits for.
+    #[tokio::test]
+    async fn a_reply_refused_for_one_answered_elsewhere_withdraws_the_card() {
+        let (url, listener) = silent_server().await;
+        let mut session = test_session(url);
+        ask(&session, "per_3");
+        let (parser, subagents) = (session.parser.clone(), session.subagents.clone());
+        let answering = tokio::spawn(async move {
+            let answered = session
+                .respond_approval("per_3", ApprovalDecision::Approve, None)
+                .await;
+            (session, answered)
+        });
+        let (mut socket, _) = listener.accept().await.expect("the reply arrives");
+        let mut request = [0_u8; 1_024];
+        let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+        replied(&parser, &subagents, "per_3");
+        tokio::io::AsyncWriteExt::write_all(
+            &mut socket,
+            b"HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        )
+        .await
+        .expect("refuse");
+        let (_session, answered) = answering.await.expect("answer task");
+        assert!(
+            matches!(answered, Err(HarnessError::Withdrawn { .. })),
+            "{answered:?}"
+        );
+    }
+
     /// A reply that never left (nothing listens) is definitely not sent.
     #[tokio::test]
     async fn a_reply_that_cannot_connect_is_not_sent() {
@@ -2801,6 +2896,50 @@ mod tests {
             text: "hello".into(),
             attachments: vec![],
         }
+    }
+
+    /// A Stop travels on its own connection and can reach OpenCode before the
+    /// prompt it is for. It is sent once more when the prompt is in.
+    #[tokio::test]
+    async fn a_stop_that_overtakes_the_prompt_is_sent_again() {
+        const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let (prompt_seen, seen) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut prompt, _) = listener.accept().await.expect("the prompt");
+            let mut paths = vec![read_request(&mut prompt).await.path];
+            prompt_seen.send(()).expect("the test waits");
+            let (mut stop, _) = listener.accept().await.expect("the stop");
+            paths.push(read_request(&mut stop).await.path);
+            stop.write_all(OK).await.expect("answer the stop");
+            prompt.write_all(OK).await.expect("answer the prompt");
+            let (mut again, _) = listener.accept().await.expect("the stop again");
+            paths.push(read_request(&mut again).await.path);
+            again.write_all(OK).await.expect("answer it");
+            paths
+        });
+        let mut session = test_session(url);
+        let stop = session.interrupt_handle().expect("a handle");
+        let (sent, ()) = tokio::join!(session.send(prompt()), async {
+            seen.await.expect("the prompt is out");
+            stop.interrupt().await.expect("stop");
+        });
+        sent.expect("the prompt was taken");
+        let paths = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the stop is repeated")
+            .expect("server");
+        assert_eq!(
+            paths,
+            [
+                "/api/session/ses_test/prompt",
+                "/api/session/ses_test/interrupt",
+                "/api/session/ses_test/interrupt",
+            ]
+        );
     }
 
     /// A prompt that never reached a server cannot have been delivered, so
@@ -3264,6 +3403,67 @@ mod tests {
         let written = written(&requests);
         assert_eq!(written.len(), 2);
         assert_eq!(written[1].1.last(), Some(&rule("webfetch", "*", "deny")));
+    }
+
+    /// The read after a config change can fail. It is tried again; when it
+    /// keeps failing, nothing written before may undo a deny that rein does
+    /// not know, and the person is told.
+    #[tokio::test]
+    async fn an_unread_config_change_never_keeps_what_was_allowed() {
+        for (failures, last, notices) in [
+            (1, vec![rule("webfetch", "*", "deny")], 0),
+            (usize::MAX, vec![], 1),
+        ] {
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (base_url, requests) = recording_server(move |_, path| {
+                if !path.starts_with("/api/agent") {
+                    return answer_agents(path);
+                }
+                match reads.fetch_add(1, Ordering::SeqCst) {
+                    0 => (
+                        200,
+                        json!({ "data": [{
+                            "id": "build",
+                            "permissions": agent_rules(&[("webfetch", "*", "ask")]),
+                        }] }),
+                    ),
+                    read if read <= failures => (503, json!({})),
+                    _ => (
+                        200,
+                        json!({ "data": [{
+                            "id": "build",
+                            "permissions": agent_rules(&[("webfetch", "*", "deny")]),
+                        }] }),
+                    ),
+                }
+            })
+            .await;
+            let (rules, _tx, mut rx) = open_rules(&base_url, RuntimeMode::ApprovalRequired);
+            rules
+                .switch(RuntimeMode::FullAccess, Vec::new)
+                .await
+                .expect("switch");
+            let first = written(&requests);
+            assert_eq!(first[0].1.last(), Some(&rule("webfetch", "*", "allow")));
+
+            rules.refresh(Vec::new()).await;
+            let after = written(&requests);
+            assert_eq!(after.len(), 2, "{failures} failed reads");
+            assert_eq!(after[1].1.last(), last.last());
+            let mut told = 0;
+            while let Ok(event) = rx.try_recv() {
+                assert!(
+                    matches!(&event, HarnessEvent::Notice { message }
+                        if message.contains("could not be read")),
+                    "{event:?}"
+                );
+                told += 1;
+            }
+            assert_eq!(told, notices);
+            // Still unreadable: said once.
+            rules.refresh(Vec::new()).await;
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     /// Announces `session` as a running subagent.

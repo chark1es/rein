@@ -67,6 +67,43 @@ describe("MissingWorktreeBar", () => {
     expect(git.restoreWorktree).toHaveBeenCalledWith("th", null);
   });
 
+  it("shows a Restore, and why it failed, on its own thread only", async () => {
+    noteMissingWorktree("th", gone({ state: "ready" }));
+    noteMissingWorktree("other", gone({ state: "ready" }));
+    let refuse: (cause: Error) => void = () => undefined;
+    const git = api({
+      restoreWorktree: vi.fn(
+        () =>
+          new Promise((_, reject) => {
+            refuse = reject;
+          }),
+      ),
+      status: vi.fn(async () => status(gone({ state: "ready" }))),
+    });
+    const bar = (thread: string) => (
+      <MissingWorktreeBar
+        summary={{ thread_id: thread, agent_state: "done" } as unknown as ThreadSummary}
+        readStatus={false}
+        git={git}
+      />
+    );
+    const view = render(bar("th"));
+    fireEvent.click(screen.getByRole("button", { name: "Restore now" }));
+    expect(screen.getByRole("button", { name: "Restoring…" })).toBeTruthy();
+
+    view.rerender(bar("other"));
+    const other = screen.getByRole("button", { name: "Restore now" }) as HTMLButtonElement;
+    expect(other.disabled).toBe(false);
+    refuse(new Error("the disk is full"));
+    await waitFor(() => expect(git.status).toHaveBeenCalledWith("th"));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    view.rerender(bar("th"));
+    expect((await screen.findByRole("alert")).textContent).toBe("the disk is full");
+    expect(screen.getByRole("button", { name: "Restore now" })).toBeTruthy();
+    noteMissingWorktree("other", null);
+  });
+
   it("makes a deleted branch again only at the commit it names", async () => {
     noteMissingWorktree("th", gone({ state: "branch_gone", commit: COMMIT }));
     const git = api();

@@ -1,12 +1,19 @@
 import { FolderGit2Icon } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
 import { describeError } from "@/features/git-actions/chain";
 import { type GitActionsApi, gitActionsApi } from "@/features/git-actions/store";
 import { openMoveThread, useThreadExtras } from "@/features/threads/extras";
 import type { MissingWorktree, ThreadSummary } from "@/gen";
-import { noteWorktreeStatus, useMissingWorktree } from "./missingWorktree";
+import { useApp } from "@/lib/store/appStore";
+import {
+  noteRestore,
+  noteWorktreeStatus,
+  restoreAttempt,
+  useMissingWorktree,
+  useRestoreAttempt,
+} from "./missingWorktree";
 
 /**
  * The strip above the composer of a thread whose worktree was removed
@@ -25,12 +32,14 @@ export function MissingWorktreeBar({
   git?: GitActionsApi;
 }) {
   const { t } = useTranslation("thread");
-  const git = useMemo(() => gitOverride ?? gitActionsApi(), [gitOverride]);
+  const machine = useApp((state) => state.focus);
+  const git = useMemo(() => gitOverride ?? gitActionsApi(machine), [gitOverride, machine]);
   const threadId = summary.thread_id;
   const missing = useMissingWorktree(threadId);
   const extras = useThreadExtras(threadId);
-  const [restoring, setRestoring] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const attempt = useRestoreAttempt(threadId);
+  const restoring = attempt?.restoring ?? false;
+  const error = attempt?.error ?? null;
 
   // A refused message says why in the thread; reading again when the thread
   // stops brings the strip up to date with it.
@@ -61,18 +70,20 @@ export function MissingWorktreeBar({
   const movable = extras && summary.side_chat_of == null && summary.parent_thread_id == null;
 
   async function bringBack() {
-    setRestoring(true);
-    setError(null);
+    if (restoreAttempt(threadId)?.restoring) return;
+    noteRestore(threadId, { restoring: true, error: null });
+    let failure: string | null = null;
     try {
       const status = await git.restoreWorktree(threadId, commit);
       noteWorktreeStatus(threadId, status);
     } catch (cause) {
-      setError(describeError(cause));
+      failure = describeError(cause);
+      noteRestore(threadId, { restoring: true, error: failure });
       // What stopped it may have changed what the strip offers.
       const status = await git.status(threadId).catch(() => null);
       if (status) noteWorktreeStatus(threadId, status);
     } finally {
-      setRestoring(false);
+      noteRestore(threadId, failure === null ? null : { restoring: false, error: failure });
     }
   }
 

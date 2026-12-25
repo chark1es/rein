@@ -7,8 +7,9 @@
 //! - every thread that works there is settled, not pinned, waits on nothing
 //!   and was last used longer ago than the person chose; no schedule and no
 //!   project is in the folder;
-//! - the threads' records match what is checked out, so a message brings the
-//!   worktree back (ADR-264);
+//! - it is the very worktree rein made for them, and their records match what
+//!   is checked out, so a message brings it back (ADR-264);
+//! - nothing they started may still run there (ADR-250);
 //! - its last commit is in a remote's default branch, or is the exact head of
 //!   a linked pull request the forge reports merged, and none of its threads'
 //!   linked pull requests is still open;
@@ -29,8 +30,8 @@ use rein_protocol::{
     WorktreeKept,
 };
 
-use super::create::WorktreeCreator;
 use super::create::restore::{Target, checked_out};
+use super::create::{WorktreeCreator, registration_owner};
 use super::*;
 
 /// How often the setting and the time of the last check are looked at.
@@ -159,6 +160,9 @@ impl Keep {
 struct Work {
     branch: String,
     head: String,
+    /// The token of the worktree's registration, which says whose it is
+    /// ([`Target`]).
+    owner: String,
 }
 
 /// How a commit is known to be merged.
@@ -451,8 +455,9 @@ impl Inner {
         Ok(there)
     }
 
-    /// What is checked out in `folder`, when every thread there recorded
-    /// exactly that and so can bring it back (ADR-264).
+    /// What is checked out in `folder`, when it is the worktree of every
+    /// thread there, and each recorded exactly that and so can bring it back
+    /// (ADR-264).
     async fn restorable_work(
         &self,
         folder: &Folder,
@@ -467,7 +472,7 @@ impl Inner {
         let Some(found) = found else {
             return Err(Keep::new(WorktreeKept::NotRestorable, first));
         };
-        let mut recorded = false;
+        let mut targets = Vec::new();
         for summary in there {
             let not_there = || Keep::new(WorktreeKept::NotRestorable, &summary.title);
             let meta = self.threads.thread_meta(&summary.thread_id).await;
@@ -477,17 +482,25 @@ impl Inner {
             if meta.subagent_id.is_some() {
                 continue;
             }
-            let same_folder =
-                Target::of(&meta).is_some_and(|target| target.path == folder.recorded);
-            // Whose code it is does not matter to what comes back.
+            // Whose code it is does not matter to what comes back. A restore
+            // that is not finished does: its record differs.
             let expected = found.clone().of_same_code(meta.checkout.as_ref());
-            if !same_folder || meta.checkout.as_ref() != Some(&expected) {
-                return Err(not_there());
+            match Target::of(&meta).filter(|target| target.path == folder.recorded) {
+                Some(target) if meta.checkout.as_ref() == Some(&expected) => targets.push(target),
+                _ => return Err(not_there()),
             }
-            recorded = true;
         }
-        match (recorded, found.branch, found.head) {
-            (true, Some(branch), Some(head)) => Ok(Work { branch, head }),
+        let own = tokio::task::spawn_blocking(move || {
+            !targets.is_empty() && targets.iter().all(Target::is_own)
+        })
+        .await
+        .unwrap_or(false);
+        match (own, found.branch, found.head, found.owner) {
+            (true, Some(branch), Some(head), Some(owner)) => Ok(Work {
+                branch,
+                head,
+                owner,
+            }),
             _ => Err(Keep::new(WorktreeKept::NotRestorable, first)),
         }
     }
@@ -639,6 +652,9 @@ impl Inner {
         if self.restorable_work(folder, &there).await? != *work {
             return Err(Keep::refused(CHANGED));
         }
+        if self.threads.folder_in_use(&folder.recorded).await {
+            return Err(Keep::refused(STILL_RUNS));
+        }
         if merged == Merged::DefaultBranch && !default_branch_holds(repo, work).await? {
             return Err(Keep::new(WorktreeKept::NotMerged, ""));
         }
@@ -692,7 +708,8 @@ impl Inner {
                     hook();
                 }
             }
-            if git::read_head(&admin.join("HEAD")) != git::Head::Branch(work.branch.clone())
+            if registration_owner(admin).as_ref() != Some(&work.owner)
+                || git::read_head(&admin.join("HEAD")) != git::Head::Branch(work.branch.clone())
                 || branch_tip(&repo, &work.branch)?.as_deref() != Some(work.head.as_str())
             {
                 return Err(CHANGED.into());
@@ -701,6 +718,10 @@ impl Inner {
             let finished = runtime.block_on(inner.finished_threads(&services, &folder, days, now));
             if finished.is_err() {
                 return Err("its threads were used during the check".into());
+            }
+            // Programs that work in the folder itself were looked for already.
+            if runtime.block_on(inner.threads.folder_in_use(&folder.recorded)) {
+                return Err(STILL_RUNS.into());
             }
             if inner.closed.load(Ordering::Relaxed) || inner.cleanup_days() != Some(days) {
                 return Err("the cleanup was turned off or changed during the check".into());
@@ -712,6 +733,9 @@ impl Inner {
 
 /// The reason for a checkout whose commit moved while it was looked at.
 const CHANGED: &str = "its branch or last commit changed during the check";
+
+/// The reason for a folder where work of a finished thread may go on.
+const STILL_RUNS: &str = "something its threads started may still run there";
 
 /// [`in_default_branch`] off the runtime.
 async fn default_branch_holds(repo: &Path, work: &Work) -> Result<bool, Keep> {

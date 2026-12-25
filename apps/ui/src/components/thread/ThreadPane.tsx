@@ -42,7 +42,7 @@ import {
   toggleTerminal,
   useApp,
 } from "@/lib/store/appStore";
-import type { ApprovalItem, MessageItem } from "@/lib/store/projection";
+import type { ApprovalItem, MessageItem, ThreadLog } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
 import { ApprovalCard } from "./ApprovalCard";
 import { Composer } from "./Composer";
@@ -98,6 +98,14 @@ function WaitingForTurn({
   );
 }
 
+/** The approvals of a thread that still need an answer, oldest first. */
+function pendingApprovalsOf(log: ThreadLog | undefined): ApprovalItem[] {
+  return (log?.turns ?? [])
+    .flatMap((turn) => turn.items)
+    .filter((item): item is ApprovalItem => item.kind === "approval")
+    .filter((item) => (log?.approvals?.[item.approvalId]?.status ?? "pending") !== "resolved");
+}
+
 export function ThreadPane({ threadId }: { threadId: string }) {
   "use memo";
   const format = useFormat();
@@ -114,8 +122,11 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   // Mount on first open, then keep the panel (and its PTYs) alive while hidden.
   const [terminalMounted, setTerminalMounted] = useState(terminalOpen);
   const [phonePanel, setPhonePanel] = useState<"changes" | "subagents" | "preview" | null>(null);
-  const [approvalSheetOpen, setApprovalSheetOpen] = useState(false);
-  const [rewindTarget, setRewindTarget] = useState<{ itemId: string } | null>(null);
+  /** The approval the phone's sheet was opened for: it never turns into the next one. */
+  const [reviewing, setReviewing] = useState<string | null>(null);
+  const [rewindTarget, setRewindTarget] = useState<{ threadId: string; itemId: string } | null>(
+    null,
+  );
   const [diagnosticsCopied, setDiagnosticsCopied] = useState(false);
   const diagnosticsTimer = useRef<number | null>(null);
   useEffect(
@@ -126,8 +137,8 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   );
   // Stable, so a memoised turn row is not drawn again for a new callback.
   const editFromHere = useCallback(
-    (item: MessageItem) => setRewindTarget({ itemId: item.itemId }),
-    [],
+    (item: MessageItem) => setRewindTarget({ threadId, itemId: item.itemId }),
+    [threadId],
   );
   // The pane's root, for find in thread and "Quote in composer" (ADR-110).
   const [mainEl, setMainEl] = useState<HTMLElement | null>(null);
@@ -139,7 +150,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
 
   useEffect(() => {
     ensureThread(threadId);
-    setApprovalSheetOpen(false);
+    setReviewing(null);
     setRewindTarget(null);
     setDiagnosticsCopied(false);
   }, [threadId]);
@@ -191,6 +202,15 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     return () => window.removeEventListener("rein:open-panel", handler);
   }, [isPhone]);
 
+  const pendingApprovals = pendingApprovalsOf(log);
+  const firstApproval = pendingApprovals[0];
+  const review = () => setReviewing(firstApproval?.approvalId ?? null);
+  const reviewed = pendingApprovals.find((approval) => approval.approvalId === reviewing);
+  const closeReview = () => setReviewing((now) => (now === reviewed?.approvalId ? null : now));
+  // What a header, a sheet or a dialog holds open belongs to the thread it was
+  // opened on: the next thread starts with none of it.
+  const paneKey = `${summary?.host ?? ""}/${threadId}`;
+
   // The phone's panel sheet sits beside the pane. Every state below returns
   // the same shape (the pane, then the sheet or nothing), so the pane's
   // <main> is never remounted as a thread goes from loading to loaded: the
@@ -205,10 +225,11 @@ export function ThreadPane({ threadId }: { threadId: string }) {
         onFail={() => setPhonePanel(null)}
       >
         <PhonePanelSheet
+          key={paneKey}
           thread={summary}
           initialTab={phonePanel}
           onClose={() => setPhonePanel(null)}
-          onReview={() => setApprovalSheetOpen(true)}
+          onReview={review}
         />
       </RegionBoundary>
     ) : null;
@@ -293,23 +314,13 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     pending.length === 0 &&
     summary.queued_count === 0 &&
     summary.agent_state !== "done";
-  const pendingApprovals = turns
-    .flatMap((turn) => turn.items)
-    .filter((item): item is ApprovalItem => item.kind === "approval")
-    .filter((item) => {
-      const status = log?.approvals?.[item.approvalId]?.status ?? "pending";
-      return (
-        status === "pending" || status === "sending" || status === "error" || status === "unclear"
-      );
-    });
-  const firstApproval = pendingApprovals[0];
   const hostName = host?.name ?? summary.host;
   const moveReason = moveBlockReason(summary.computer_move);
   const rewindBlocked = moveReason ?? rewindRefusal(summary, log, queued);
   const composer = (
     <>
       {summary.computer_move ? (
-        <ComputerMoveBanner id={threadId} move={summary.computer_move} />
+        <ComputerMoveBanner key={paneKey} id={threadId} move={summary.computer_move} />
       ) : null}
       {!moveReason ? (
         <>
@@ -332,6 +343,8 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       aria-label={summary.title}
     >
       <ThreadHeader
+        // Prefixed: siblings are keyed by the thread too.
+        key={`header:${paneKey}`}
         summary={summary}
         host={host}
         onBack={() => navigate({ kind: "inbox" })}
@@ -523,7 +536,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                     hostName={hostName}
                     approval={firstApproval}
                     unclear={log?.approvals?.[firstApproval.approvalId]?.status === "unclear"}
-                    onReview={() => setApprovalSheetOpen(true)}
+                    onReview={review}
                   />
                 ) : null}
                 <GuestRequestCard threadId={threadId} />
@@ -557,28 +570,31 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       ) : null}
 
       <RewindDialog
+        key={`rewind:${paneKey}`}
         thread={summary}
         log={log}
         queued={queued}
-        itemId={rewindTarget?.itemId ?? null}
-        open={rewindTarget !== null}
+        itemId={rewindTarget?.threadId === threadId ? rewindTarget.itemId : null}
+        open={rewindTarget?.threadId === threadId}
         onOpenChange={(open) => {
-          if (!open) setRewindTarget(null);
+          // A rewind of the thread before may end while this one's is open.
+          if (!open) setRewindTarget((now) => (now?.threadId === threadId ? null : now));
         }}
       />
 
-      {isPhone && approvalSheetOpen && firstApproval ? (
+      {isPhone && reviewed ? (
         <PhoneApprovalSheet
+          key={reviewed.approvalId}
           thread={summary}
           hostName={hostName}
-          approval={firstApproval}
-          onClose={() => setApprovalSheetOpen(false)}
+          approval={reviewed}
+          onClose={closeReview}
           fallbackBody={(retry) => (
             <PlainApprovalAnswer
               thread={summary}
-              approval={firstApproval}
+              approval={reviewed}
               retry={retry}
-              onDone={() => setApprovalSheetOpen(false)}
+              onDone={closeReview}
             />
           )}
         />

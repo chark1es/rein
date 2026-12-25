@@ -30,7 +30,8 @@ use crate::actions::{PrFacts, approved_head, ready_title, refused, same_head};
 use crate::common::{
     RequiredSyntax, aggregate_review, duration_ms, end_times, finish_checks, fork_name,
     gitea_check_status, if_readable, latest_verdicts, lenient_datetime, map_commit_gh_like,
-    mark_required, optional_text, parse_datetime, parse_optional_datetime, text, validate_repo,
+    mark_required, optional_deadline, optional_read, optional_text, parse_datetime,
+    parse_optional_datetime, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, header_u64, next_link};
@@ -148,7 +149,14 @@ impl GiteaClient {
                 .request(reqwest::Method::GET, &current, None, false)
                 .await?;
             let headers = response.headers.clone();
-            let value = self.http.json(response)?;
+            let value = match self.http.json(response) {
+                // On page one these say that there is no such list for this
+                // token, later that the list was not read in full.
+                Err(ForgeError::NotFound(_) | ForgeError::Forbidden { .. }) if page > 1 => {
+                    return Err(ForgeError::Parse("missing later Gitea page".into()));
+                }
+                result => result?,
+            };
             let array = value
                 .as_array()
                 .ok_or_else(|| ForgeError::Parse("Gitea returned no list".into()))?;
@@ -418,10 +426,9 @@ impl Forge for GiteaClient {
         validate_repo(repo)?;
         let value = self.fetch_pr(repo, number).await?;
         let mut pr = map_pr_detail(repo, &value)?;
-        let reviews = self
-            .get_all(&format!("{}/reviews", self.pr_url(repo, number)), 3)
-            .await;
-        if let Ok(reviews) = reviews {
+        let url = format!("{}/reviews", self.pr_url(repo, number));
+        let reviews = optional_read(optional_deadline(), self.get_all(&url, 3)).await;
+        if let Some(Ok(reviews)) = reviews {
             pr.reviewers = latest_verdicts(reviews.iter().filter_map(map_review).collect());
             pr.summary.review = aggregate_review(&pr.reviewers);
         }

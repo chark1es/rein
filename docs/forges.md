@@ -750,6 +750,10 @@ the chosen repository. A PR goes to the thread it is linked to, else to one on
 the PR's own branch; the person can pick any other thread of that repository,
 and none is assumed. **Open PR** offers the threads that are on another branch
 than the default one, and the base starts as the repository's default branch.
+Its dialog stays with the thread and branch it was opened from: when that thread
+changes branch or goes, Open waits until the person picks a thread again. The
+title, base and description are kept by repository and thread until the request
+is open, through a closed dialog, a failed open and a dropped connection.
 
 Writes (`reply`, `comment`, `open_pr`, every action on a pull request, and follow-up messages from
 `hand_pr_to_agent`) are appended to `<data-dir>/forge-audit.jsonl` with time,
@@ -860,12 +864,14 @@ since it can be reopened and merged.
 - A PR the agent opens from its own shell is linked too: a command that ran
   `gh pr create`, `glab mr create` or `tea pr create` and printed the PR's URL
   on a line of its own. The host must be known, an account must be able to read
-  the PR, and the command must not name that PR itself. One command links once,
-  so a link you remove stays removed. A subagent's PR is not linked.
+  the PR, and the command must not name that PR itself. The URL counts wherever
+  it stands in a long output. A read that fails is tried again after 5 seconds,
+  30 seconds and 2 minutes. One command links once, so a link you remove stays
+  removed. A subagent's PR is not linked.
 - `WatchPullRequest` / `UnwatchPullRequest` start and stop the watch for one
   linked PR.
 
-Watches live in daemon memory (links do not). While the thread is not settled,
+Watches run in daemon memory and are restored after a restart. While the thread is not settled,
 the daemon polls every two minutes and shares one read between every thread
 watching the same PR. It wakes the agent by appending a user-visible message
 that starts a turn, naming what changed and linking to the PR or comment:
@@ -901,18 +907,19 @@ The answer to `watch_pull_request` says how the checks stand at the start,
 because that is the baseline and will not be reported: "already passed", which
 ones failed, how many run, or that the PR is already merged and is not watched.
 
-Each event is reported once per watch, and re-watching starts a fresh baseline
-so old news is not repeated. Every watcher keeps its own snapshot and
+Each event is reported once per watch. Watching again repeats nothing and drops
+nothing: what the tool's answer says (checks, conflicts, merged or closed) counts
+as told, while a review or comment the agent has not heard still arrives when its
+turn ends. Watching again from the linked-items panel tells the agent nothing, so
+all its news stays. Only unwatching first starts from zero. Every watcher keeps its own snapshot and
 seen-failure state: a second thread watching the same PR, or a thread watching
 again, never replaces another watcher's baseline, so it can neither hide a
 change that watcher has not heard nor repeat one it has. A new watch starts
 from the current snapshot, and it never clears a rate-limit pause the poller
 recorded for that PR. While that pause is in effect a watch request spends no
-requests: the first poll after the pause takes the baseline. A re-watch is a
-fresh watch: changes that happened during a rate-limit pause before it are not
-replayed, and the watcher's seen-failure and comment-only state start again. A
-re-watch read that a poll overtakes is discarded, so a body from before a
-failure can never move the baseline back and cause the same failure to be
+requests: the first poll after the pause takes a new watch's baseline, and tells
+a thread that watched before what changed since its last message. A re-watch read
+that a poll overtakes is discarded, so a body from before a failure can never move the baseline back and cause the same failure to be
 reported twice; a poll read that a re-watch overtakes is discarded too, so a
 stale failing body cannot re-report a failure the re-watch already moved past.
 Every watcher generation is drawn from one service-wide counter that never
@@ -950,8 +957,11 @@ when the watch or the link goes away.
 
 A wake the daemon cannot deliver (it is shutting down, for example) keeps that
 watcher's previous snapshot, and the next poll recomputes the same events and
-tries again. A terminal watch stays until its wake is delivered. Failed wakes are bounded like refused reads: after eight in a row the
-watch ends.
+tries again, also when the thread watched the PR again meanwhile. A snapshot is
+stored only while news waits for the thread, so a restart brings that news; every
+other watch starts from its first read after the restart. A terminal watch stays
+until its wake is delivered. Failed wakes are bounded like refused reads: after
+eight in a row the watch ends.
 
 Comments and reviews from the linked account itself never wake the agent. That
 needs the account's login, which some credentials do not report (a Bitbucket
@@ -961,6 +971,14 @@ instead of treating every author as someone else, and
 `ThreadPullRequest.watch_notice` says so beside the watch state in the
 linked-items panel. The other triggers (checks, conflicts, merge and close)
 still apply.
+
+Azure DevOps numbers comments within their thread, so rein's id for one is
+`<thread>:<comment>` there. A read that fails is never taken for an empty list, on
+any forge: the watch would report everything on it as new after the next good read.
+Only a first page answered 403 or 404 means that this token has no such list.
+What a list or a detail only adds (review and check state of the rows, reviewers,
+line counts, linked pull requests) gets 3 seconds; after that the answer goes out
+without it.
 
 Because the thread list is a client concern, watch changes do not add a
 journaled event. The badge re-reads `ListThreadPullRequests` when its panel

@@ -455,8 +455,9 @@ fn same_entries(dir: &Path, a: &Path, b: &Path, limit: Duration) -> bool {
 }
 
 /// Everything the index file `index` stages, as one `ls-files --stage -v`
-/// listing: path, mode, blob, stage, and the assume-unchanged and
-/// skip-worktree tags. `None` when git cannot read it in time.
+/// listing: path (from the top folder), mode, blob, stage, and the
+/// assume-unchanged and skip-worktree tags. `None` when git cannot read it in
+/// time.
 fn entries(dir: &Path, index: &Path, limit: Duration) -> Option<Vec<u8>> {
     let mut listing = command(dir);
     // `:/` lists the whole index from a subfolder too; an inherited
@@ -467,7 +468,7 @@ fn entries(dir: &Path, index: &Path, limit: Duration) -> Option<Vec<u8>> {
         .env_remove("GIT_NOGLOB_PATHSPECS")
         .env_remove("GIT_ICASE_PATHSPECS")
         .env("GIT_INDEX_FILE", index)
-        .args(["ls-files", "--stage", "-v", "-z", "--", ":/"]);
+        .args(["ls-files", "--stage", "-v", "-z", "--full-name", "--", ":/"]);
     match run_raw_command(&mut listing, limit) {
         Ok((status, stdout, _)) if status.success() => Some(stdout),
         _ => None,
@@ -548,6 +549,9 @@ pub(crate) enum Restore {
     Changed,
     /// Another git holds `index.lock`; the index is left as it is.
     Locked,
+    /// No `add` of rein's finished, yet the index changed: one that failed
+    /// staged some files first (`add.ignoreErrors`), or another git did.
+    Unsure,
     /// The old index could not be read or put back.
     Failed,
 }
@@ -592,6 +596,64 @@ impl IndexBackup {
         self.shared = self.shared || self.staged.is_none();
     }
 
+    /// Whether the index still stages what it did before rein's first `add`.
+    fn untouched(&self, dir: &Path, limit: Duration) -> bool {
+        let Some(before) = &self.before else {
+            return !self.index.exists();
+        };
+        Stamp::of(&before.0)
+            .is_ok_and(|before| Stamp::of(&self.index).is_ok_and(|now| now == before))
+            || same_entries(dir, &before.0, &self.index, limit)
+    }
+
+    /// Whether files rein staged are still staged against today's `HEAD`,
+    /// whatever branch or commit that is by now. `None` when that cannot be
+    /// told.
+    pub(crate) fn still_staged(&self, dir: &Path, limit: Duration) -> Option<bool> {
+        let started = Instant::now();
+        let left = || limit.saturating_sub(started.elapsed());
+        let Some(staged) = &self.staged else {
+            return self.untouched(dir, left()).then_some(false);
+        };
+        let before = match &self.before {
+            Some(before) => entries(dir, &before.0, left())?,
+            None => Vec::new(),
+        };
+        let after = entries(dir, &staged.0, left())?;
+        let split = |listing: &[u8]| -> HashSet<Vec<u8>> {
+            listing
+                .split(|byte| *byte == 0)
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+        // `<tag> <mode> <blob> <stage>\t<path>`: what differs is rein's.
+        let ours: HashSet<Vec<u8>> = split(&before)
+            .symmetric_difference(&split(&after))
+            .filter_map(|entry| {
+                let tab = entry.iter().position(|byte| *byte == b'\t')?;
+                Some(entry[tab + 1..].to_vec())
+            })
+            .collect();
+        let mut diff = command(dir);
+        diff.args([
+            "diff-index",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "HEAD",
+        ]);
+        let (status, stdout, _) = run_raw_command(&mut diff, left()).ok()?;
+        if !status.success() {
+            return None;
+        }
+        let found = stdout
+            .split(|byte| *byte == 0)
+            .any(|path| ours.contains(path));
+        // With another git's `add` in between, whose files they are is open.
+        (!found || !self.shared).then_some(found)
+    }
+
     /// Puts the index back, when it still stages exactly what rein's own
     /// staging left. The lock is held for one rename, taken the way git takes
     /// it and never removed from another git.
@@ -602,8 +664,11 @@ impl IndexBackup {
             return Restore::Changed;
         }
         let Some(staged) = &self.staged else {
-            // rein staged nothing.
-            return Restore::Restored;
+            return if self.untouched(dir, left()) {
+                Restore::Restored
+            } else {
+                Restore::Unsure
+            };
         };
         let Ok(now) = Stamp::of(&self.index) else {
             return Restore::Changed;

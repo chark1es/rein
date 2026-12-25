@@ -81,7 +81,9 @@
     "submit": "Open pull request",
     "submitting": "Opening…",
     "opened": "Opened {{repo}}#{{number}}.",
-    "failed": "The pull request was not opened."
+    "failed": "The pull request was not opened.",
+    "moved": "This thread is no longer on {{branch}}. Choose the thread to open from; your text is kept.",
+    "movedNoThread": "This thread is no longer on {{branch}}, and no other thread can open a pull request here. Your text is kept."
   },
   "detail": {
     "label": "Pull request",
@@ -263,7 +265,8 @@
     "reviewWithoutComment": "Your review counts, but its comment was not posted.",
     "reviewWithoutCommentBody": "The text is still in the box. Post it as a comment.",
     "actFailed": "Nothing changed on #{{number}}.",
-    "actUnknown": "What happened to #{{number}} is not known. The page shows its state now."
+    "actUnknown": "What happened to #{{number}} is not known. The page shows its state now.",
+    "openThread": "Open thread"
   },
   "linked": {
     "items": "Linked items",

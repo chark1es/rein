@@ -64,8 +64,12 @@ export type QuestionDraft = {
   /** What to change in a plan before it is approved. */
   feedback: string;
   setFeedback: (text: string) => void;
-  /** The card is answered without what was typed (Skip, Approve plan). */
-  leave: () => void;
+  /**
+   * The card is answered without what was typed (Skip, Approve plan). An
+   * answer that did not go, or may not have, leaves nothing behind: the words
+   * are handed back like any others.
+   */
+  leave: (answer: Promise<boolean>) => void;
 };
 
 const NO_ANSWER: QuestionAnswer = { picked: [], text: "" };
@@ -161,9 +165,14 @@ export function useQuestionDraft(approval: ApprovalItem, threadId: string): Ques
     feedback: saved.feedback,
     setFeedback: (feedback) =>
       save({ answers: (approvalDrafts.read(key) ?? EMPTY).answers, feedback }),
-    leave: () => {
+    leave: (answer) => {
       const current = approvalDrafts.read(key);
-      if (current) approvalDrafts.write(key, { ...current, left: true });
+      if (!current) return;
+      approvalDrafts.write(key, { ...current, left: true });
+      void answer.then((taken) => {
+        const now = taken ? null : approvalDrafts.read(key);
+        if (now?.left) approvalDrafts.write(key, { answers: now.answers, feedback: now.feedback });
+      });
     },
   };
 }

@@ -78,7 +78,8 @@ protocol gets:
   waiting on that answer can reach its cancel point, and its card closes when you press Stop. A
   request the agent sends while it stops is answered `cancelled` too and never shown. Closing the
   session does the same, and waits briefly (2 seconds at most) for those answers to be written
-  before it closes the agent's input. An Approve that races the Stop runs nothing;
+  before it closes the agent's input. An Approve that races the Stop runs nothing. A Stop while the
+  prompt's images are still being prepared keeps the prompt from being sent at all;
 - `session/load` resume when the agent advertises `loadSession`/`sessionCapabilities.load`, and
   `session/resume` when it advertises only `sessionCapabilities.resume` (resume reattaches without
   replaying history); when it advertises neither, a restart starts a fresh session and replaces the

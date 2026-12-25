@@ -8,7 +8,13 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { expectSkeletonLoad } from "@/test/loading";
 
 import { DiffView, LINE_PAGE } from "./DiffView";
-import { addReviewComment, listReviewComments, resetReviewComments } from "./reviewComments";
+import {
+  addReviewComment,
+  deleteReviewComment,
+  listReviewComments,
+  resetReviewComments,
+  sendCommentsToDraft,
+} from "./reviewComments";
 import { setHideWhitespace } from "./whitespace";
 
 await ensureNamespaces(["ide"]);
@@ -751,6 +757,76 @@ describe("diff review", () => {
       }),
     );
     expect(screen.queryByText(/was old-b.txt/)).toBeNull();
+  });
+});
+
+describe("a comment being written (ADR-260)", () => {
+  const other: FsDiff = { ...diff, path: "b.txt" };
+  const box = () => screen.queryByLabelText<HTMLTextAreaElement>("Review comment");
+  const write = (text: string) => {
+    fireEvent.keyDown(screen.getByRole("button", { name: /Line 2: B/ }), { key: "Enter" });
+    fireEvent.change(box() as HTMLTextAreaElement, { target: { value: text } });
+  };
+
+  it("waits on its file and scope while another file, scope or page is open", () => {
+    const pane = render(view());
+    write("Half a thought");
+    pane.rerender(view({ path: "b.txt", diff: other }));
+    expect(box()).toBeNull();
+    write("About b");
+    pane.rerender(view({ diff: { ...diff, against: { kind: "commit", sha: "c1" } } }));
+    expect(box()).toBeNull();
+    pane.rerender(view());
+    expect(box()?.value).toBe("Half a thought");
+    pane.unmount();
+
+    // Leaving the IDE keeps it too, and another thread never sees it.
+    const again = render(view({ threadId: "th_2" as ThreadId }));
+    expect(box()).toBeNull();
+    again.rerender(view());
+    expect(box()?.value).toBe("Half a thought");
+    // Coming back is not opening the box: the focus stays where it was.
+    expect(document.activeElement).not.toBe(box());
+    again.rerender(view({ path: "b.txt", diff: other }));
+    expect(box()?.value).toBe("About b");
+  });
+
+  it("is given up in its own box, not by Escape on a line, which closes an empty one", () => {
+    render(view());
+    const line = () => screen.getByRole("button", { name: /Line 2: B/ });
+    write("Half a thought");
+    fireEvent.keyDown(line(), { key: "Escape" });
+    expect(box()?.value).toBe("Half a thought");
+    fireEvent.change(box() as HTMLTextAreaElement, { target: { value: " " } });
+    fireEvent.keyDown(line(), { key: "Escape" });
+    expect(box()).toBeNull();
+    write("Again");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(box()).toBeNull();
+  });
+
+  it("keeps the edit of a saved comment when the pane goes, and sends what it shows", () => {
+    const pane = render(view());
+    write("First words");
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText("Edit review comment"), {
+      target: { value: "Better words" },
+    });
+    pane.unmount();
+    render(view());
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Edit review comment").value).toBe(
+      "Better words",
+    );
+    const sent = sendCommentsToDraft({
+      host: "host_a",
+      threadId: thread,
+      comments: listReviewComments(thread),
+      read: () => "",
+      write: () => undefined,
+      remove: deleteReviewComment,
+    });
+    expect(sent).toContain("Comment: Better words");
   });
 });
 

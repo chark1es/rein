@@ -257,6 +257,24 @@ pub fn if_readable<T>(read: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// The longest the reads that only add detail may hold back an answer that is
+/// already known. The app gives up on a request after ten seconds.
+pub const OPTIONAL_READS: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// When the optional reads of one answer, which starts them now, are over.
+pub fn optional_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + OPTIONAL_READS
+}
+
+/// An optional read, or `None` when it is not done by `deadline`. A read can
+/// otherwise wait a minute for the forge's rate limit alone.
+pub async fn optional_read<T>(
+    deadline: tokio::time::Instant,
+    read: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::time::timeout_at(deadline, read).await.ok()
+}
+
 /// Each reviewer's current word, from a forge that lists every review ever
 /// submitted.
 ///

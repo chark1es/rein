@@ -64,8 +64,9 @@ impl Fixture {
                 common_dir: PathBuf::from(checkout.common_dir),
                 branch: checkout.branch,
                 head: checkout.head,
-                location: checkout.location.map(PathBuf::from),
-                admin: None,
+                owner: checkout.owner,
+                restoring: None,
+                made: None,
                 foreign: false,
             },
             repo,
@@ -247,6 +248,48 @@ fn a_registration_that_still_holds_work_is_left_alone() {
     assert!(admin.join("index").is_file());
 }
 
+/// A row from before the token still knows the registration it was made with:
+/// not a later one of the same name, nor one another folder's create made.
+#[test]
+fn a_row_without_the_token_knows_its_own_registration() {
+    let mut fixture = Fixture::new();
+    let admin = worktree_gitdir(&fixture.target.path).expect("admin dir");
+    let owner = fixture.target.owner.take().expect("token");
+    let at = minted(&owner).expect("a time");
+    fixture.target.branch = None;
+    assert!(!fixture.target.is_own(), "nothing is known of it");
+
+    let made = |by| {
+        Some(Made {
+            admin: admin.clone(),
+            by,
+        })
+    };
+    fixture.target.made = made(at);
+    assert!(fixture.target.is_own());
+    fixture.target.made = made(at - 1);
+    assert!(!fixture.target.is_own(), "made after the thread");
+    fixture.target.made = Some(Made {
+        admin: admin.with_extension("other"),
+        by: at,
+    });
+    assert!(!fixture.target.is_own(), "git's name is another's");
+
+    fixture.target.made = made(at);
+    let folder = fixture.target.path.clone();
+    let (parent, name) = (folder.parent().unwrap(), folder.file_name().unwrap());
+    let claim = claim_path(
+        parent.parent().unwrap(),
+        parent.file_name().unwrap().to_str().unwrap(),
+        Path::new(name),
+    );
+    std::fs::write(claim, "another create").expect("claim");
+    assert!(
+        !fixture.target.is_own(),
+        "the folder's last create is another"
+    );
+}
+
 #[test]
 fn a_locked_registration_is_left_alone() {
     let fixture = Fixture::new();
@@ -346,29 +389,6 @@ fn a_restore_killed_before_its_checkout_is_swept() {
     let whole = fixture.restore(None).expect("again");
     assert!(whole.record.is_some());
     assert!(sweep_pending(fixture.data.path(), &in_use).is_empty());
-    fixture.assert_back();
-}
-
-/// Threads that share the folder wait for the one that restores it.
-#[tokio::test]
-async fn threads_that_share_a_folder_restore_it_once() {
-    let fixture = Fixture::new();
-    fixture.clear();
-    let creator = WorktreeCreator::new(
-        fixture.data.path().to_path_buf(),
-        Arc::new(WorktreeSettingsStore::in_memory()),
-    );
-    let (one, two) = tokio::join!(
-        creator.restore(fixture.target.clone(), None),
-        creator.restore(fixture.target.clone(), None),
-    );
-    let restored: Vec<Restored> = [one, two]
-        .into_iter()
-        .filter_map(|result| result.expect("both can go on"))
-        .collect();
-    assert_eq!(restored.len(), 1);
-    assert_eq!(restored[0].checkout.branch.as_deref(), Some("feat/x"));
-    assert_eq!(creator.missing(fixture.target.clone()).await, None);
     fixture.assert_back();
 }
 

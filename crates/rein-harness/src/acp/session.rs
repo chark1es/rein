@@ -37,6 +37,7 @@ use crate::acp::{
     PromptContent,
 };
 use crate::attachments::{self, AttachmentClass, AttachmentDelivery, ImageBudget};
+use crate::stop_gate::StopGate;
 use crate::{
     AttachmentRef, ENV_MCP_AUTH_TOKEN, ENV_MCP_BEARER_TOKEN, HarnessError, HarnessEvent,
     HarnessSession, LimitSignal, SessionSpec, TransportCloseKind, TransportHealth, TurnReport,
@@ -220,6 +221,7 @@ pub(crate) struct AcpSession {
     events_tx: mpsc::WeakSender<HarnessEvent>,
     prompt_running: Arc<AtomicBool>,
     interrupt_requested: Arc<AtomicBool>,
+    stop_gate: Arc<StopGate>,
     shutting_down: Arc<AtomicBool>,
     capabilities: AgentCapabilities,
     close_session: bool,
@@ -601,6 +603,7 @@ impl AcpSession {
                 events_tx: events_tx.downgrade(),
                 prompt_running,
                 interrupt_requested,
+                stop_gate: Arc::default(),
                 shutting_down,
                 capabilities,
                 close_session: info.capabilities.close_session,
@@ -789,20 +792,24 @@ impl HarnessSession for AcpSession {
         })
         .await?;
         let mut following = self.following.lock().await;
+        let refused = || HarnessError::NotSent {
+            harness,
+            message: "the agent cannot read another prompt now".into(),
+        };
         if !self.native_steer
             || !self.prompt_running.load(Ordering::SeqCst)
-            || self.interrupt_requested.load(Ordering::SeqCst)
             || !lock(&self.shared).pending.is_empty()
         {
-            return Err(HarnessError::NotSent {
-                harness,
-                message: "the agent cannot read another prompt now".into(),
-            });
+            return Err(refused());
         }
         let next = self
-            .client
-            .start_prompt(&self.session_id, &content)
+            .stop_gate
+            .write(
+                &self.interrupt_requested,
+                self.client.start_prompt(&self.session_id, &content),
+            )
             .await
+            .ok_or_else(refused)?
             .map_err(|e| map_acp_error(e, harness))?;
         following.push_back(next);
         Ok(())
@@ -1015,11 +1022,10 @@ impl HarnessSession for AcpSession {
                 message: "a turn is already running".into(),
             });
         }
-        self.interrupt_requested.store(false, Ordering::SeqCst);
+        self.stop_gate.prepare(&self.interrupt_requested);
 
         let mut attachments = input.attachments;
         if self.first_send {
-            self.first_send = false;
             attachments.extend(self.first_attachments.iter().cloned());
         }
         let reply_expected = !input.text.trim_start().starts_with('/');
@@ -1036,15 +1042,6 @@ impl HarnessSession for AcpSession {
                     return Err(error);
                 }
             };
-
-        {
-            let mut shared = lock(&self.shared);
-            shared.turn_text.clear();
-            shared.tool_labels.clear();
-            shared.reply_expected = reply_expected;
-            shared.log_answered = false;
-            shared.state = AgentState::Thinking;
-        }
 
         // Where the agent's own log stands before this prompt, so the turn's
         // end can be checked against the steps this prompt adds (ADR-213). A
@@ -1074,9 +1071,37 @@ impl HarnessSession for AcpSession {
         // the settlement of the previous turn is not (and is dropped there).
         // The generation tags this turn so a settlement only closes its own
         // prompt's span.
-        let generation = client.begin_prompt();
-        let _ = client.queue_behind_reader(AcpEvent::PromptStarted { generation });
-        let pending = match client.start_prompt(&session_id, &content).await {
+        //
+        // Everything above can take seconds (images are decoded one at a
+        // time), and a Stop meanwhile has no prompt to cancel: it keeps this
+        // one from being written at all.
+        let first_send = &mut self.first_send;
+        let written = self
+            .stop_gate
+            .write(&interrupt_requested, async {
+                *first_send = false;
+                {
+                    let mut shared = lock(&shared);
+                    shared.turn_text.clear();
+                    shared.tool_labels.clear();
+                    shared.reply_expected = reply_expected;
+                    shared.log_answered = false;
+                    shared.state = AgentState::Thinking;
+                }
+                let generation = client.begin_prompt();
+                let _ = client.queue_behind_reader(AcpEvent::PromptStarted { generation });
+                let started = client.start_prompt(&session_id, &content).await;
+                (generation, started)
+            })
+            .await;
+        let Some((generation, started_prompt)) = written else {
+            self.prompt_running.store(false, Ordering::SeqCst);
+            return Err(HarnessError::NotSent {
+                harness,
+                message: "stopped before sending the prompt".into(),
+            });
+        };
+        let pending = match started_prompt {
             Ok(pending) => pending,
             Err(error) => {
                 self.prompt_running.store(false, Ordering::SeqCst);
@@ -1434,6 +1459,7 @@ impl HarnessSession for AcpSession {
         let session_id = self.session_id.clone();
         let prompt_running = self.prompt_running.clone();
         let interrupt_requested = self.interrupt_requested.clone();
+        let stop_gate = self.stop_gate.clone();
         let shared = self.shared.clone();
         let events = self.events_tx.clone();
         Some(crate::InterruptHandle::new(move || {
@@ -1441,11 +1467,13 @@ impl HarnessSession for AcpSession {
             let session_id = session_id.clone();
             let prompt_running = prompt_running.clone();
             let interrupt_requested = interrupt_requested.clone();
+            let stop_gate = stop_gate.clone();
             let shared = shared.clone();
             let events = events.clone();
             async move {
-                if prompt_running.load(Ordering::SeqCst) {
-                    interrupt_requested.store(true, Ordering::SeqCst);
+                // A prompt still being prepared is not written after this, so
+                // there is nothing at the agent to cancel.
+                if prompt_running.load(Ordering::SeqCst) && stop_gate.stop(&interrupt_requested) {
                     // An agent blocked on a permission answer may never reach
                     // its cancel point: the ACP spec has the client answer
                     // every open request `cancelled` when it cancels. They are
@@ -6075,6 +6103,64 @@ mod tests {
             path: path.to_path_buf(),
             media_type: media_type.to_string(),
         }
+    }
+
+    /// A Stop while the images are still decoded has no prompt at the agent
+    /// to cancel: the prompt is never written, and the session's own start
+    /// attachments go with the next one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_while_attachments_are_prepared_writes_no_prompt() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let slow = workspace.path().join("photo.png");
+        crate::test_scripts::hold_reader(&slow);
+        let (client, mut reader, mut writer) = acp_pair(workspace.path());
+        let agent = tokio::spawn(async move {
+            handshake(&mut reader, &mut writer).await;
+            let frame = next_frame(&mut reader).await;
+            send_frame(
+                &mut writer,
+                json!({"jsonrpc": "2.0", "id": frame["id"], "result": {"stopReason": "end_turn"}}),
+            )
+            .await;
+            frame
+        });
+        let mut spec = acp_spec(workspace.path());
+        spec.attachments = vec![attachment(&slow, "image/png")];
+        let mut session = AcpSession::start(&client, &spec, policy(), workspace.path())
+            .await
+            .expect("start session")
+            .session;
+        session.capabilities.image = true;
+        let mut events = session.events();
+        let stop = session.interrupt_handle().expect("a handle");
+        let input = |text: &str| UserInput {
+            text: text.into(),
+            attachments: Vec::new(),
+        };
+
+        let mut send = session.send(input("first"));
+        assert!(futures::poll!(send.as_mut()).is_pending());
+        stop.interrupt().await.expect("stop");
+        let release = crate::test_scripts::let_go(&slow);
+        let error = send.await.expect_err("stopped before the write");
+        assert!(matches!(error, HarnessError::NotSent { .. }), "{error:?}");
+        release.join().expect("release");
+        assert_ne!(session.agent_state(), AgentState::Thinking);
+
+        std::fs::remove_file(&slow).expect("remove the pipe");
+        image::GrayImage::new(1, 1).save(&slow).expect("write");
+        session.send(input("second")).await.expect("send");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let first_frame = agent.await.expect("agent");
+        assert_eq!(first_frame["method"], "session/prompt", "{first_frame}");
+        let prompt = first_frame["params"]["prompt"].to_string();
+        assert!(
+            prompt.contains("second") && !prompt.contains("first"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("\"image\""), "{prompt}");
+        session.shutdown().await.expect("shutdown");
     }
 
     #[test]

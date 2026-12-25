@@ -63,8 +63,8 @@ export function PhoneApprovalSheet({
   };
   // A question or a plan is answered in the sheet, then the sheet closes.
   const answer = (decision: "approve" | "deny", optionId?: string) => {
-    if (optionId === undefined) draft.leave();
-    void respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
+    const sent = respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
+    if (optionId === undefined) draft.leave(sent);
     setOpen(false);
   };
   const isQuestion = approval.approvalKind === "question";

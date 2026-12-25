@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import type { ThreadId } from "@/gen";
+import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
 import { renameThread } from "@/lib/store/appStore";
 
 /**
@@ -29,7 +30,11 @@ export function RenameThreadDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const { t } = useTranslation(["dialogs", "common"]);
-  const [value, setValue] = useState(initial);
+  // A typed name outlives the dialog being taken off screen (another thread,
+  // a reload); closing it gives the name up.
+  const written = useFormDraft(["rename", threadId]);
+  const [seed, setSeed] = useState(initial);
+  const value = written.typed.title ?? seed;
   const [saving, setSaving] = useState(false);
   // The name the dialog opened with, and the thread it was opened for.
   const seeded = useRef(initial);
@@ -47,11 +52,17 @@ export function RenameThreadDialog({
     if (openedFor.current === threadId) return;
     openedFor.current = threadId;
     seeded.current = initial;
-    setValue(initial);
+    setSeed(initial);
+    dropEmptyFields(["rename", threadId], ["title"]);
     setSaving(false);
     const frame = window.requestAnimationFrame(() => input.current?.select());
     return () => window.cancelAnimationFrame(frame);
   }, [open, threadId, initial]);
+
+  const close = () => {
+    written.clear();
+    onOpenChange(false);
+  };
 
   const submit = async () => {
     const title = value.trim();
@@ -60,17 +71,20 @@ export function RenameThreadDialog({
     // underneath: the person is confirming the name the dialog opened with,
     // and a generated title must not quietly win.
     if (title === seeded.current && initial === seeded.current) {
-      onOpenChange(false);
+      close();
       return;
     }
+    const sent = written.read();
     setSaving(true);
     const ok = await renameThread(threadId, title);
     setSaving(false);
-    if (ok) onOpenChange(false);
+    if (!ok) return;
+    written.clear(sent);
+    onOpenChange(false);
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : close())}>
       <DialogContent size="sm">
         <DialogHeader>
           <DialogTitle>{t("rename.title")}</DialogTitle>
@@ -83,7 +97,7 @@ export function RenameThreadDialog({
             aria-label={t("rename.field")}
             value={value}
             maxLength={200}
-            onChange={(event) => setValue(event.target.value)}
+            onChange={(event) => written.type({ title: event.target.value })}
             onKeyDown={(event) => {
               if (event.key === "Enter") {
                 event.preventDefault();
@@ -93,7 +107,7 @@ export function RenameThreadDialog({
           />
         </DialogBody>
         <DialogFooter>
-          <Button variant="ghost" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" onClick={close}>
             {t("common:cancel")}
           </Button>
           <Button disabled={saving || !value.trim()} onClick={() => void submit()}>

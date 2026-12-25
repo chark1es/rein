@@ -557,20 +557,24 @@ pub fn remove_secret_file(path: &Path) -> Result<(), KeyStoreError> {
 
 /// Moves a secret file and its key file to `to`, keeping the two a pair.
 ///
-/// For a file that cannot be opened any more: the next
-/// [`write_secret_file`] then starts with a new key.
+/// For a file that is of no use where it is: the next [`write_secret_file`]
+/// then starts with a new key. The key is at both places while the file moves,
+/// so a crash never parts the two.
 pub fn move_secret_file(from: &Path, to: &Path) -> Result<(), KeyStoreError> {
-    for (from, to) in [
-        (from.to_path_buf(), to.to_path_buf()),
-        (key_path(from), key_path(to)),
-    ] {
-        match std::fs::rename(&from, &to) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(KeyStoreError::Backend(error.to_string())),
+    let done = |result: std::io::Result<()>| match result {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(KeyStoreError::Backend(error.to_string()))
         }
+        _ => Ok(()),
+    };
+    let (key, moved_key) = (key_path(from), key_path(to));
+    match std::fs::read(&key) {
+        Ok(bytes) => write_private_file(&moved_key, &bytes)?,
+        // Not there, or of no use to anyone.
+        Err(_) => done(std::fs::rename(&key, &moved_key))?,
     }
-    Ok(())
+    done(std::fs::rename(from, to))?;
+    done(std::fs::remove_file(&key))
 }
 
 /// Reads a text file; `None` when it does not exist. Bytes that are not text

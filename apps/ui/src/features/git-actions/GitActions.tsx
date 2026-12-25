@@ -7,7 +7,7 @@ import {
   GitPullRequestIcon,
   Loader2Icon,
 } from "lucide-react";
-import { type ReactNode, useCallback, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -21,15 +21,16 @@ import { ForgeApi, forgeLabel } from "@/features/forge/store";
 import { notifyThreadLinks } from "@/features/forge/threadLinks";
 import { useMissingWorktree } from "@/features/worktrees/missingWorktree";
 import type { GitThreadStatus, ThreadSummary } from "@/gen";
+import { useFormDraft } from "@/hooks/use-form-draft";
 import { openExternalUrl } from "@/lib/platform/openExternal";
-import { getClient, navigate, pushToast } from "@/lib/store/appStore";
+import { navigate, openThread, pushToast, useApp } from "@/lib/store/appStore";
+import { stableThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 
 import {
   type ChainDeps,
   type ChainDone,
   type ChainOutcome,
-  type ChainPhase,
   chainTarget,
   describeError,
   NO_MESSAGE,
@@ -52,20 +53,28 @@ import {
   type QuickLabel,
   resolveQuickAction,
 } from "./logic";
-import { clearCommitDraft, editCommitDraft, type GitActionsApi, gitActionsApi } from "./store";
+import {
+  askGitQuestion,
+  clearCommitDraft,
+  editCommitDraft,
+  endGitAction,
+  type GitActionsApi,
+  type GitQuestion,
+  gitActionsApi,
+  gitThreadKey,
+  requestTo,
+  setGitStep,
+  startGitAction,
+  useGitQuestions,
+  useGitStep,
+} from "./store";
 import { findOpenPullRequest, useGitRepoState } from "./useGitRepoState";
 
 /** A chain and the status and forge answer it was decided from. */
 type Pinned = { action: GitChainAction; status: GitThreadStatus; forge: ForgeContext };
 
-/** What the button shows while it works: a chain's step, or one of its own. */
-type ButtonPhase = ChainPhase | "pulling" | "creating_branch";
-
 /** A failure stays up long enough to read what finished and what did not. */
 const FAILURE_TOAST_MS = 15_000;
-
-const liveForgeApi = () =>
-  new ForgeApi((request, options) => getClient().request(request, options));
 
 /** Ends a message from git or the forge as a sentence, so a note can follow it. */
 function sentence(text: string): string {
@@ -105,24 +114,39 @@ function quickIcon(label: QuickLabel): ReactNode {
  *
  * `showButton` is off on the phone, where the thread menu opens the panel.
  */
-export function GitActions({
-  summary,
-  showButton,
-  panelOpen,
-  onPanelOpenChange,
-  git: gitOverride,
-  forgeApi = liveForgeApi,
-}: {
+export function GitActions(props: GitActionsProps) {
+  // Everything it holds (a question, a chain's panel, a pull request being
+  // written) was asked for one thread: another thread starts without it.
+  return <ThreadGitActions key={gitThreadKey(props.summary)} {...props} />;
+}
+
+type GitActionsProps = {
   summary: ThreadSummary;
   showButton: boolean;
   panelOpen: boolean;
   onPanelOpenChange: (open: boolean) => void;
   git?: GitActionsApi;
   forgeApi?: () => ForgeApi;
-}) {
+};
+
+function ThreadGitActions({
+  summary,
+  showButton,
+  panelOpen,
+  onPanelOpenChange,
+  git: gitOverride,
+  forgeApi: forgeOverride,
+}: GitActionsProps) {
   const { t } = useTranslation(["dialogs", "common"]);
-  const git = useMemo(() => gitOverride ?? gitActionsApi(), [gitOverride]);
+  // The thread's own computer, also once another one is in front.
+  const machine = useApp((state) => state.focus);
+  const git = useMemo(() => gitOverride ?? gitActionsApi(machine), [gitOverride, machine]);
+  const forgeApi = useMemo(
+    () => forgeOverride ?? (() => new ForgeApi(requestTo(machine))),
+    [forgeOverride, machine],
+  );
   const threadId = summary.thread_id;
+  const thread = gitThreadKey(summary);
   // The strip above the composer brings a removed worktree back (ADR-264);
   // the status is read again when it has.
   const missing = useMissingWorktree(threadId) !== null;
@@ -135,8 +159,15 @@ export function GitActions({
   });
   const { status, statusError, forge, refresh, look } = repoState;
 
-  const [phase, setPhase] = useState<ButtonPhase | null>(null);
-  const running = useRef(false);
+  const step = useGitStep(thread);
+  const phase = step ?? null;
+  // Whatever ran, here or before this button was mounted, changed the status.
+  const running = step !== undefined;
+  const wasRunning = useRef(running);
+  useEffect(() => {
+    if (wasRunning.current && !running) void refresh(true);
+    wasRunning.current = running;
+  }, [running, refresh]);
   /** A chain waiting for "push to the default branch?", with the status it was decided from. */
   const [confirming, setConfirming] = useState<Pinned | null>(null);
   /**
@@ -144,13 +175,41 @@ export function GitActions({
    * mends the commit that failed with `error`.
    */
   const [panelChain, setPanelChain] = useState<(Pinned & { error?: string }) | null>(null);
-  /** The thread shown now, for a toast that outlives a switch to another. */
-  const shownThread = useRef(threadId);
-  shownThread.current = threadId;
   const [prDetails, setPrDetails] = useState<{
     status: GitThreadStatus;
     forge: ForgeContext;
   } | null>(null);
+  /** The name typed for a new branch, until the branch is there. */
+  const branchName = useFormDraft(["new-branch", summary.host, threadId]);
+
+  useGitQuestions(thread, (question) => {
+    if (question.kind === "details") {
+      setPrDetails({ status: question.status, forge: question.forge });
+      return;
+    }
+    const { kind: _, ...chain } = question;
+    setPanelChain(chain);
+    onPanelOpenChange(true);
+  });
+  const openThisThread = useCallback(
+    () => openThread(stableThreadId(threadId, machine)),
+    [threadId, machine],
+  );
+  /** Asks on this thread; from another one, a toast names it and opens it. */
+  const ask = useCallback(
+    (question: GitQuestion) => {
+      if (askGitQuestion(thread, question)) return;
+      pushToast({
+        title: t(`gitButton.unfinished.${question.kind}`, {
+          thread: summary.title.trim() || t("gitButton.unfinished.untitled"),
+        }),
+        variant: "info",
+        ttlMs: FAILURE_TOAST_MS,
+        action: { label: t("gitButton.unfinished.open"), onClick: openThisThread },
+      });
+    },
+    [openThisThread, summary.title, t, thread],
+  );
 
   const deps: ChainDeps = useMemo(
     () => ({
@@ -298,12 +357,14 @@ export function GitActions({
                   action: {
                     label: t("gitButton.editMessage"),
                     onClick: () => {
-                      if (shownThread.current !== threadId) {
-                        navigate({ kind: "thread", threadId });
-                        return;
-                      }
-                      setPanelChain({ action, status: pinned, forge: pinnedForge, error });
-                      onPanelOpenChange(true);
+                      const question = {
+                        kind: "message",
+                        action,
+                        status: pinned,
+                        forge: pinnedForge,
+                        error,
+                      } as const;
+                      if (!askGitQuestion(thread, question)) openThisThread();
                     },
                   },
                 }
@@ -316,16 +377,15 @@ export function GitActions({
           // same status, once the person writes the message. It commits
           // everything, as the click asked.
           editCommitDraft(threadId, { includeUnstaged: true });
-          setPanelChain({ action, status: pinned, forge: pinnedForge });
-          onPanelOpenChange(true);
+          ask({ kind: "message", action, status: pinned, forge: pinnedForge });
           return;
         case "needs_pr_details":
           announce(outcome.done);
-          setPrDetails({ status: outcome.status, forge: pinnedForge });
+          ask({ kind: "details", status: outcome.status, forge: pinnedForge });
           return;
       }
     },
-    [announce, finishedNote, onPanelOpenChange, shown, t, threadId],
+    [announce, ask, finishedNote, openThisThread, shown, t, thread, threadId],
   );
 
   /**
@@ -346,15 +406,14 @@ export function GitActions({
         pinnedForge?: ForgeContext;
       } = {},
     ) => {
-      if (running.current) return;
       const pinned = options.pinned ?? status;
       const pinnedForge = options.pinnedForge ?? forge;
-      if (!pinned) return;
+      if (!pinned || running) return;
       if (!options.confirmed && pushesToDefaultBranch(pinned, action, pinnedForge)) {
         setConfirming({ action, status: pinned, forge: pinnedForge });
         return;
       }
-      running.current = true;
+      if (!startGitAction(thread)) return;
       try {
         const outcome = await runGitChain(
           deps,
@@ -369,19 +428,17 @@ export function GitActions({
               : { includeUnstaged: options.includeUnstaged }),
             ...(options.paths ? { paths: options.paths } : {}),
           },
-          setPhase,
+          (next) => setGitStep(thread, next),
         );
         if (outcome.done.pr || outcome.done.existingPr) notifyThreadLinks(threadId);
         // The commit took what the panel's draft was for.
         if (outcome.done.commit) clearCommitDraft(threadId);
         report(action, pinned, pinnedForge, outcome, options.message !== undefined);
       } finally {
-        running.current = false;
-        setPhase(null);
-        void refresh(true);
+        endGitAction(thread);
       }
     },
-    [deps, forge, refresh, report, status, threadId],
+    [deps, forge, report, running, status, thread, threadId],
   );
 
   /** Runs one step that is no chain, with its words on the button. */
@@ -389,9 +446,7 @@ export function GitActions({
     step: "pulling" | "creating_branch",
     work: () => Promise<T>,
   ): Promise<T | null> => {
-    if (running.current) return null;
-    running.current = true;
-    setPhase(step);
+    if (!startGitAction(thread, step)) return null;
     try {
       return await work();
     } catch (cause) {
@@ -403,9 +458,7 @@ export function GitActions({
       });
       return null;
     } finally {
-      running.current = false;
-      setPhase(null);
-      void refresh(true);
+      endGitAction(thread);
     }
   };
 
@@ -436,6 +489,7 @@ export function GitActions({
       git.createBranch(threadId, name, target),
     );
     if (!created) return;
+    branchName.clear();
     void runChain(hasChanges(created) ? "commit_push_pr" : "push_pr", {
       confirmed: true,
       pinned: created,
@@ -694,6 +748,8 @@ export function GitActions({
           ? {
               newBranch: {
                 suggested: confirming.status.suggested_branch ?? "",
+                typed: branchName.typed.name,
+                onType: (name: string) => branchName.type({ name }),
                 fieldLabel: t("gitButton.confirm.newBranch"),
                 actionLabel: t("gitButton.confirm.createBranch"),
                 ...(unpushed > 0
@@ -711,9 +767,13 @@ export function GitActions({
               },
             }
           : {})}
-        onCancel={() => setConfirming(null)}
+        onCancel={() => {
+          branchName.clear();
+          setConfirming(null);
+        }}
         onContinue={() => {
           const pending = confirming;
+          branchName.clear();
           setConfirming(null);
           if (pending) {
             void runChain(pending.action, {

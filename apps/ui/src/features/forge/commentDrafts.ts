@@ -43,12 +43,11 @@ export function useCommentDrafts(place: readonly string[]) {
     return {
       read,
       write,
-      /** `text` was posted: it goes, and what was typed since stays. */
-      posted: (text: string, reviewThread = "") => {
-        const now = read(reviewThread);
-        if (now.startsWith(text)) write(now.slice(text.length).trimStart(), reviewThread);
-      },
-      /** `text` was not posted after all: it comes back before what was typed since. */
+      /**
+       * `text` was not posted after all: it comes back before what was typed
+       * since. Clear the draft when the text is sent, not when it is posted:
+       * by then nobody can tell its words from a new comment's.
+       */
       restore: (text: string, reviewThread = "") => {
         const now = read(reviewThread);
         write(now.trim() === "" ? text : `${text}\n\n${now}`, reviewThread);

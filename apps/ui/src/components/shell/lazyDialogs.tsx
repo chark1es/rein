@@ -28,6 +28,7 @@ import {
   startAppUpdates,
   useAppUpdate,
 } from "@/features/updates/appUpdateStore";
+import type { ThreadSummary } from "@/gen";
 import type { Namespace } from "@/lib/i18n";
 import { noteRenderCrash } from "@/lib/renderHealth";
 import {
@@ -451,8 +452,14 @@ export function AppUpdateRestartDialog() {
 export function HarnessSwitchCommand() {
   const threads = useApp((state) => state.threads);
   const selectedThreadId = useApp((state) => state.ui.selectedThreadId);
-  const [open, setOpen] = useState(false);
   const thread = activeThread(threads, selectedThreadId);
+  if (!thread) return null;
+  // The sheet closes with its thread: it never moves the next one.
+  return <HarnessSwitchFor key={`${thread.host}/${thread.thread_id}`} thread={thread} />;
+}
+
+function HarnessSwitchFor({ thread }: { thread: ThreadSummary }) {
+  const [open, setOpen] = useState(false);
 
   useEffect(() => {
     const handler = () => setOpen(true);
@@ -460,7 +467,7 @@ export function HarnessSwitchCommand() {
     return () => window.removeEventListener("rein:switch-harness", handler);
   }, []);
 
-  if (!open || !thread) return null;
+  if (!open) return null;
   return (
     <RegionBoundary region="harness-switch-sheet" fallback="hidden" onFail={() => setOpen(false)}>
       <LazyTransientOverlay

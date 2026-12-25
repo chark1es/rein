@@ -228,6 +228,9 @@ pub(crate) fn harnesses(processes: &[ProcessRow], roots: &[Root]) -> HashMap<Thr
     harnesses
 }
 
+/// How far up a process is followed to the MCP server that started it.
+const MAX_ANCESTORS: usize = 32;
+
 /// Bounds the walk, so a process table with a cycle in it (a recycled parent
 /// id on Windows) or a fork bomb never stalls a scan.
 const MAX_OWNED: usize = 20_000;
@@ -488,6 +491,100 @@ pub(crate) fn helpers(
             harness_own && names_mcp_server(command)
         })
         .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// Which threads still have something of their own running (ADR-250), out of
+/// the processes `owners` gives them: a command their agent started, even one
+/// that left the harness's tree, or an open terminal.
+///
+/// What only belongs to the harness does not count, or every thread with a
+/// live session would: the harness itself, the plain programs in its own
+/// process group, and the MCP servers it started with what those started.
+/// Agents run each command in a group of its own, so a direct child outside
+/// the harness's group is taken for an MCP server only when it names one, is
+/// no shell, and started as the harness did. In doubt it is a command: the
+/// answer decides whether a folder may be deleted.
+///
+/// `commands` holds the command line of every owned process that still runs.
+/// One that is missing has ended (or is a zombie), except on Windows, which
+/// does not show every process's.
+pub(crate) fn at_work(
+    processes: &[ProcessRow],
+    harnesses: &HashMap<ThreadId, Vec<u32>>,
+    owners: &Owners,
+    commands: &HashMap<u32, String>,
+) -> HashSet<ThreadId> {
+    let window = LAUNCH_WINDOW_SECS.saturating_mul(started_per_second());
+    let rows: HashMap<u32, &ProcessRow> = processes.iter().map(|row| (row.pid, row)).collect();
+    let is_mcp_server = |row: &ProcessRow, harness: &[u32]| {
+        if !commands
+            .get(&row.pid)
+            .is_some_and(|command| names_mcp_server(command))
+        {
+            return false;
+        }
+        if row.pgid.is_some_and(|group| harness.contains(&group)) {
+            return true;
+        }
+        let launched = harness
+            .first()
+            .and_then(|root| rows.get(root))
+            .and_then(|root| root.started);
+        let as_it_started = match (launched, row.started) {
+            (Some(launched), Some(started)) => started <= launched.saturating_add(window),
+            _ => true,
+        };
+        !is_shell(row.name.as_deref())
+            && as_it_started
+            && (harness.contains(&row.ppid)
+                || (row.pgid.is_none() && launched_by(row, harness, &rows)))
+    };
+    owners
+        .iter()
+        .filter(|(pid, (thread, source))| {
+            let Some(row) = rows.get(pid) else {
+                return false;
+            };
+            match commands.get(pid) {
+                // `ps` shows a zombie as `<defunct>` or its name in brackets.
+                Some(command)
+                    if command.contains("<defunct>")
+                        || (command.starts_with('(') && command.ends_with(')')) =>
+                {
+                    return false;
+                }
+                Some(_) => {}
+                None if cfg!(windows) => {}
+                None => return false,
+            }
+            if !matches!(source, LocalServerSource::Agent) {
+                return true;
+            }
+            let harness = harnesses.get(thread).map(Vec::as_slice).unwrap_or_default();
+            // Windows gives a program without a window a console host.
+            if harness.contains(pid)
+                || row.name.as_deref().map(program).as_deref() == Some("conhost")
+            {
+                return false;
+            }
+            let mut current = *row;
+            for _ in 0..MAX_ANCESTORS {
+                if is_mcp_server(current, harness) {
+                    return false;
+                }
+                match rows.get(&current.ppid) {
+                    Some(parent)
+                        if owners.contains_key(&parent.pid) && parent.pid != current.pid =>
+                    {
+                        current = *parent;
+                    }
+                    _ => break,
+                }
+            }
+            is_shell(row.name.as_deref()) || !row.pgid.is_some_and(|group| harness.contains(&group))
+        })
+        .map(|(_, (thread, _))| thread.clone())
         .collect()
 }
 

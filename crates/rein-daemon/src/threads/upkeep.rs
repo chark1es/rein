@@ -206,10 +206,11 @@ impl Inner {
     /// Removes the rows finished tool calls replaced, below `through`.
     pub(super) async fn compact_tool_calls(&self, through: u64) {
         let mut removed = 0;
-        for _ in 0..COMPACTION_BATCHES {
+        for batch in 0..COMPACTION_BATCHES {
             if self.closed.load(Ordering::Relaxed) {
                 break;
             }
+            let _index = self.index_build(batch).await;
             match self.journal.compact_tool_calls(through).await {
                 Ok(batch) => {
                     removed += batch.removed;
@@ -232,14 +233,27 @@ impl Inner {
         }
     }
 
+    /// Keeps other writes out of the record locks ([`super::record_lock`])
+    /// for a pass's first `batch`: on an older daemon's large journal it
+    /// builds an index first, which holds the writer as a rebuild does.
+    pub(super) async fn index_build(&self, batch: usize) -> Option<super::record_lock::GateClosed> {
+        if batch > 0 {
+            return None;
+        }
+        Some(self.write_gate.close().await)
+    }
+
     /// The pass's last steps: the index message search needs for rewound
     /// threads, and the space the pass freed, a bounded amount at a time.
     pub(super) async fn finish_upkeep(&self) {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
-        if let Err(error) = self.journal.ensure_rewind_index().await {
-            tracing::warn!(%error, "could not index the journal's rewinds");
+        {
+            let _index = self.index_build(0).await;
+            if let Err(error) = self.journal.ensure_rewind_index().await {
+                tracing::warn!(%error, "could not index the journal's rewinds");
+            }
         }
         for _ in 0..COMPACTION_BATCHES {
             if self.closed.load(Ordering::Relaxed) || self.reclaim.running.load(Ordering::SeqCst) {
@@ -387,7 +401,8 @@ impl ThreadManager {
     ///
     /// Every write waits while it runs, so it is refused while an agent works.
     /// A message sent meanwhile is recorded, and its turn starts, once it is
-    /// done. SQLite does the rebuild as one transaction, so a crash or a full
+    /// done; it waits before any lock, so lists and reads go on
+    /// ([`super::record_lock`]). SQLite does the rebuild as one transaction, so a crash or a full
     /// disk leaves the history as it was.
     pub async fn reclaim_journal_space(&self) -> Result<JournalSpace, ManagerError> {
         let (path, space, _) = self.inner.journal_space().await?;
@@ -415,6 +430,7 @@ impl ThreadManager {
             self.inner.note_reclaim(None);
             let inner = Arc::clone(&self.inner);
             tokio::spawn(async move {
+                let closed = inner.write_gate.close().await;
                 let started = std::time::Instant::now();
                 match inner.journal.reclaim_space().await {
                     Ok(()) => tracing::info!(
@@ -426,10 +442,17 @@ impl ThreadManager {
                         inner.note_reclaim(Some(error.to_string()));
                     }
                 }
+                drop(closed);
                 inner.reclaim.running.store(false, Ordering::SeqCst);
             });
         }
         self.journal_space().await
+    }
+
+    /// Holds writes back as a running rebuild does, until the answer drops.
+    #[cfg(test)]
+    pub(crate) async fn hold_writes(&self) -> Box<dyn std::any::Any + Send> {
+        Box::new(self.inner.write_gate.close().await)
     }
 }
 

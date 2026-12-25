@@ -15,7 +15,11 @@
 //!   built-in agents before the config's rules, so a list counts only once
 //!   `GET /api/plugin` names the plugin that adds them.
 //! - `agent.updated` says that the rules changed: a config edit, or a server
-//!   that finished starting late. They are then written again.
+//!   that finished starting late. They are then written again. A new event
+//!   stream reads them too, since the event may have fallen into the gap.
+//! - Rules read before can miss a new deny. When they cannot be read again,
+//!   the session falls back to the unread ones ([`rules_unread`]) and the
+//!   person is told.
 //! - A subagent's session starts with a copy of its parent's rules, which are
 //!   another agent's. It gets its own as soon as it is announced.
 
@@ -64,6 +68,16 @@ struct State {
     agents: Option<Agents>,
     /// The rules rein last wrote, by session.
     written: HashMap<String, Vec<Value>>,
+    /// Not every session could be given the rules it should have.
+    unwritten: bool,
+}
+
+/// What a read of the agents' rules found.
+enum Loaded {
+    Changed,
+    Unchanged,
+    /// It failed: what was read before may be out of date.
+    Unread,
 }
 
 struct Thread {
@@ -138,7 +152,7 @@ impl SessionRules {
             agent: info["agent"].as_str().map(str::to_owned),
             mode,
         });
-        self.load(&mut state).await;
+        self.load(&mut state, self.agents_wait).await;
         self.write_thread(&mut state).await
     }
 
@@ -158,14 +172,22 @@ impl SessionRules {
             });
         };
         let before = std::mem::replace(&mut thread.mode, mode);
-        self.load(&mut state).await;
+        // Only a server that never listed them is waited for. Known ones are
+        // current: a change reads them again by itself.
+        let wait = match state.agents {
+            Some(_) => Duration::ZERO,
+            None => self.agents_wait,
+        };
+        self.load(&mut state, wait).await;
         if let Err(error) = self.write_thread(&mut state).await {
             if let Some(thread) = state.thread.as_mut() {
                 thread.mode = before;
             }
             return Err(error);
         }
-        Ok(self.write_children(&mut state, children()).await)
+        let missed = self.write_children(&mut state, children()).await;
+        state.unwritten = missed > 0;
+        Ok(missed)
     }
 
     /// Gives a subagent that just started, or changed its agent, the rules of
@@ -182,10 +204,20 @@ impl SessionRules {
     }
 
     /// Reads the agents again and rewrites every session when they changed.
+    ///
+    /// Rules that stay unreadable are not kept: what they allow now stands
+    /// after a deny the person may just have added, and would undo it.
     pub(super) async fn refresh(&self, children: Vec<(String, bool)>) {
         let mut state = self.state.lock().await;
-        if state.thread.is_none() || !self.load(&mut state).await {
+        if state.thread.is_none() {
             return;
+        }
+        match self.load(&mut state, self.agents_wait).await {
+            Loaded::Unchanged if !state.unwritten => return,
+            // They never were read: the rules ask already, and it was said.
+            Loaded::Unread if state.agents.is_none() && !state.unwritten => return,
+            Loaded::Unread => state.agents = None,
+            Loaded::Changed | Loaded::Unchanged => {}
         }
         let written = self.write_thread(&mut state).await;
         if let Err(error) = &written {
@@ -195,7 +227,9 @@ impl SessionRules {
                 "could not rewrite the permission rules after a config change"
             );
         }
-        if self.write_children(&mut state, children).await > 0 || written.is_err() {
+        let missed = self.write_children(&mut state, children).await;
+        state.unwritten = missed > 0 || written.is_err();
+        if state.unwritten {
             self.notice(
                 "OpenCode's permission rules changed, but not every session of this thread could \
                  be given them. Change the access mode to try again.",
@@ -203,21 +237,18 @@ impl SessionRules {
         }
     }
 
-    /// Reads the agents' rules; the ones read before stay when that fails.
-    /// Answers whether they changed.
-    async fn load(&self, state: &mut State) -> bool {
-        // Only a server that never listed them is waited for.
-        let wait = match state.agents {
-            Some(_) => Duration::ZERO,
-            None => self.agents_wait,
-        };
+    /// Reads the agents' rules, trying again for `wait`; the ones read before
+    /// stay when that fails.
+    async fn load(&self, state: &mut State, wait: Duration) -> Loaded {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             match self.read_agents().await {
                 Ok(agents) => {
-                    let changed = state.agents.as_ref() != Some(&agents);
+                    if state.agents.as_ref() == Some(&agents) {
+                        return Loaded::Unchanged;
+                    }
                     state.agents = Some(agents);
-                    return changed;
+                    return Loaded::Changed;
                 }
                 Err(reason) if tokio::time::Instant::now() >= deadline => {
                     tracing::warn!(
@@ -225,7 +256,7 @@ impl SessionRules {
                         reason,
                         "could not read opencode's permission rules"
                     );
-                    return false;
+                    return Loaded::Unread;
                 }
                 Err(_) => tokio::time::sleep(AGENTS_POLL).await,
             }

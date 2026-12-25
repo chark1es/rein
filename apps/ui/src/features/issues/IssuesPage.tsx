@@ -171,6 +171,12 @@ function filterSupported(groups: Group[], filter: ForgeIssueFilter): boolean {
  * not offered.
  */
 export function IssuesPage() {
+  // Accounts, projects and issues are one computer's: another in front starts afresh.
+  const machine = useApp((state) => state.focus);
+  return <ComputerIssues key={machine ?? ""} />;
+}
+
+function ComputerIssues() {
   const { t } = useTranslation(["issues", "common"]);
   const isPhone = useIsPhone();
   const projects = useProjects((state) => state.projects);
@@ -305,6 +311,7 @@ export function IssuesPage() {
     void (async () => {
       const found: Record<string, ForgeRepoRef> = {};
       for (const project of projects) {
+        if (cancelled) return;
         try {
           const repo = await api().detectRepo(project.path);
           if (repo) found[project.id] = repo;
@@ -1270,16 +1277,21 @@ function IssueDetail({
   const postComment = () =>
     run(async () => {
       if (!comment.trim()) return;
-      if (repo) {
-        const posted = await api().commentForgeIssue(row.accountId, repo, number, comment);
-        setComments((current) => [...current, posted]);
-      } else {
-        const posted = await api().commentLinearIssue(row.accountId, row.id, comment);
-        setLinear((current) =>
-          current ? { ...current, comments: [...current.comments, posted] } : current,
-        );
+      draft.write("");
+      try {
+        if (repo) {
+          const posted = await api().commentForgeIssue(row.accountId, repo, number, comment);
+          setComments((current) => [...current, posted]);
+        } else {
+          const posted = await api().commentLinearIssue(row.accountId, row.id, comment);
+          setLinear((current) =>
+            current ? { ...current, comments: [...current.comments, posted] } : current,
+          );
+        }
+      } catch (cause) {
+        draft.restore(comment);
+        throw cause;
       }
-      draft.posted(comment);
     });
 
   const toggleLink = () =>
