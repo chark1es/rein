@@ -117,6 +117,10 @@
       "retry": "重试",
       "local": "从本地分支开始"
     },
+    "pull": {
+      "note": "从 #{{number}} {{title}} 开始",
+      "remove": "不使用此拉取请求"
+    },
     "chooser": {
       "title": "新对话位于…",
       "description": "为新对话选择项目，开始一个不属于项目的聊天，或添加项目。",

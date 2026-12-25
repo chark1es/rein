@@ -8569,6 +8569,12 @@ impl ThreadManager {
         Ok(saved)
     }
 
+    /// Sweeps for auto-settlement on the next tick: a pull request just ended
+    /// from here (ADR-266).
+    pub fn sweep_settled_soon(&self) {
+        self.inner.request_settlement_sweep();
+    }
+
     /// Runs one auto-settle sweep, waits for the pull-request read it
     /// started, and sweeps again when that read asked for it, as the next
     /// tick would.
@@ -9954,9 +9960,33 @@ impl ThreadManager {
     /// lift the cap, and a resume after a usage limit keeps it.
     pub async fn create_thread_for_work(
         &self,
+        request: NewThread,
+        ceiling: Option<RuntimeMode>,
+        grant: Option<WorkGrant>,
+    ) -> Result<CreatedThread, ManagerError> {
+        self.create_thread_at(request, ceiling, grant, None).await
+    }
+
+    /// Creates a thread in a new worktree at a pull request's head (ADR-266).
+    ///
+    /// The worktree's branch is always a new one, `pr-<number>` under the
+    /// machine's branch prefix, whatever the request asked for.
+    pub async fn create_thread_on_pull_request(
+        &self,
+        mut request: NewThread,
+        pull: crate::worktrees::create::PullRequestBase,
+    ) -> Result<CreatedThread, ManagerError> {
+        request.worktree = Some(WorktreeRequest::Generated(true));
+        request.start_from_origin = false;
+        self.create_thread_at(request, None, None, Some(pull)).await
+    }
+
+    async fn create_thread_at(
+        &self,
         mut request: NewThread,
         ceiling: Option<RuntimeMode>,
         grant: Option<WorkGrant>,
+        pull: Option<crate::worktrees::create::PullRequestBase>,
     ) -> Result<CreatedThread, ManagerError> {
         request.workspace_path = expand_home(&request.workspace_path);
         request.model = request.model.trim().to_owned();
@@ -10118,9 +10148,12 @@ impl ThreadManager {
         // The admission is held until this call has adopted or rolled back the
         // checkout, so shutdown can wait for that outcome instead of taking it.
         // Only a thread a person started runs `rein.json`'s worktree setup
-        // (ADR-147); a subagent's or an outside agent's never does.
-        let person_started =
-            request.parent_thread_id.is_none() && request.subagent_id.is_none() && grant.is_none();
+        // (ADR-147); a subagent's or an outside agent's never does, and
+        // neither does one on a fork's code (ADR-266).
+        let runs_setup = request.parent_thread_id.is_none()
+            && request.subagent_id.is_none()
+            && grant.is_none()
+            && !pull.as_ref().is_some_and(|pull| pull.fork);
         let mut worktree_admission: Option<crate::worktrees::create::CreateAdmission> = None;
         let worktree_guard = if let Some(worktree) = request
             .worktree
@@ -10133,17 +10166,33 @@ impl ThreadManager {
                 ));
             };
             worktree_admission = Some(creator.admit().map_err(ManagerError::Conflict)?);
-            let base = if request.start_from_origin {
-                crate::worktrees::create::WorktreeBase::Origin
-            } else {
-                crate::worktrees::create::WorktreeBase::Head
+            // A generated branch is named after the prompt, or the pull request.
+            let (base, name) = match pull {
+                Some(pull) => {
+                    let name = format!("pr-{}", pull.number);
+                    (
+                        crate::worktrees::create::WorktreeBase::PullRequest(pull),
+                        name,
+                    )
+                }
+                None if request.start_from_origin => (
+                    crate::worktrees::create::WorktreeBase::Origin,
+                    request.prompt.clone(),
+                ),
+                None => (
+                    crate::worktrees::create::WorktreeBase::Head,
+                    request.prompt.clone(),
+                ),
             };
             let created = creator
-                .create_for_thread_from(&request.workspace_path, worktree, &request.prompt, base)
+                .create_for_thread_from(&request.workspace_path, worktree, &name, base)
                 .await
                 .map_err(|error| match error {
                     crate::worktrees::create::CreateError::OriginUnavailable(message) => {
                         ManagerError::OriginUnavailable(message)
+                    }
+                    crate::worktrees::create::CreateError::HeadMoved(message) => {
+                        ManagerError::Conflict(message)
                     }
                     crate::worktrees::create::CreateError::Failed(message) => {
                         ManagerError::InvalidRequest(message)
@@ -10415,7 +10464,7 @@ impl ThreadManager {
             .map(|created| created.path.clone());
         worktree_guard.keep();
         drop(worktree_admission.take());
-        if person_started
+        if runs_setup
             && let Some(worktree) = new_worktree
             && let Some(hook) = self.inner.worktree_hook.get().cloned()
         {

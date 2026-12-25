@@ -1969,6 +1969,56 @@ pub enum ClientRequest {
         /// Markdown body.
         body: String,
     },
+    /// What the account can do on a pull request now, and why not
+    /// (ADR-266). Only a daemon whose `hello` reports `pr_actions`
+    /// understands this, `ForgeActOnPr` and `StartOnPullRequest`.
+    ForgePrActions {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+    },
+    /// Take one action on a pull request (ADR-266): merge, review, close,
+    /// reopen, mark ready, or resolve a thread.
+    ///
+    /// Pinned to the commit the person looked at: when the head has moved
+    /// since, the daemon sends nothing and answers `conflict`. Answered with
+    /// [`crate::ResponseBody::ForgePrActed`].
+    ForgeActOnPr {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+        /// The head commit the person saw.
+        head_sha: String,
+        /// What to do.
+        action: crate::forge::ForgePrAction,
+    },
+    /// Start a thread on an existing pull request, in its own worktree
+    /// (ADR-266).
+    ///
+    /// The worktree is on a new branch at the head commit the person saw; no
+    /// local branch is reset or reused. The pull request's context follows
+    /// the thread's prompt, and the pull request is linked to it. A request
+    /// of its own rather than a field of `CreateThread`: a daemon that does
+    /// not know it refuses it instead of starting in the project's checkout.
+    /// Answered with [`crate::ResponseBody::ThreadCreated`].
+    StartOnPullRequest {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+        /// The head commit the person saw.
+        head_sha: String,
+        /// The `create_thread` to run; its worktree fields are ignored.
+        thread: Box<ClientRequest>,
+    },
     /// Open a pull request from a thread's branch.
     ///
     /// The daemon resolves the thread's workspace, detects its forge remote,
@@ -3218,6 +3268,7 @@ impl ClientRequest {
             | Self::ForgeListPrComments { .. }
             | Self::ForgeListChecks { .. }
             | Self::ForgeListPrCommits { .. }
+            | Self::ForgePrActions { .. }
             | Self::ListThreadPullRequests { .. }
             | Self::ListPrThreads { .. }
             | Self::ForgeListIssues { .. }
@@ -3302,6 +3353,8 @@ impl ClientRequest {
             | Self::ForgeRerunChecks { .. }
             | Self::ForgeReply { .. }
             | Self::ForgeComment { .. }
+            | Self::ForgeActOnPr { .. }
+            | Self::StartOnPullRequest { .. }
             | Self::ForgeOpenPr { .. }
             | Self::ForgeHandPrToAgent { .. }
             | Self::LinkPullRequest { .. }
@@ -3788,6 +3841,38 @@ mod tests {
                     account_id: None,
                     repo: repo(),
                     number: 1,
+                },
+                Approve,
+            ),
+            // Reading what is possible is a view; acting on the forge, and
+            // starting an agent on a pull request, is an approval (ADR-266).
+            (
+                ClientRequest::ForgePrActions {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                },
+                View,
+            ),
+            (
+                ClientRequest::ForgeActOnPr {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                    head_sha: "abc1234".into(),
+                    action: crate::forge::ForgePrAction::Merge {
+                        method: crate::forge::ForgeMergeMethod::Squash,
+                    },
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::StartOnPullRequest {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                    head_sha: "abc1234".into(),
+                    thread: Box::new(ClientRequest::ListHosts),
                 },
                 Approve,
             ),

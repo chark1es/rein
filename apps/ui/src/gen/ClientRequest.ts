@@ -17,6 +17,7 @@ import type { ForgeCredentialSource } from "./ForgeCredentialSource";
 import type { ForgeIssueFilter } from "./ForgeIssueFilter";
 import type { ForgeIssueUpdate } from "./ForgeIssueUpdate";
 import type { ForgeKind } from "./ForgeKind";
+import type { ForgePrAction } from "./ForgePrAction";
 import type { ForgePrFilter } from "./ForgePrFilter";
 import type { ForgeRepoRef } from "./ForgeRepoRef";
 import type { FsCreateKind } from "./FsCreateKind";
@@ -1763,7 +1764,59 @@ number: number,
 /**
  * Markdown body.
  */
-body: string, } | { "type": "forge_open_pr", 
+body: string, } | { "type": "forge_pr_actions", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * PR number.
+ */
+number: number, } | { "type": "forge_act_on_pr", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * PR number.
+ */
+number: number, 
+/**
+ * The head commit the person saw.
+ */
+head_sha: string, 
+/**
+ * What to do.
+ */
+action: ForgePrAction, } | { "type": "start_on_pull_request", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * PR number.
+ */
+number: number, 
+/**
+ * The head commit the person saw.
+ */
+head_sha: string, 
+/**
+ * The `create_thread` to run; its worktree fields are ignored.
+ */
+thread: ClientRequest, } | { "type": "forge_open_pr", 
 /**
  * Thread whose branch becomes the PR head.
  */

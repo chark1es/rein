@@ -127,7 +127,9 @@
     "posting": "Posting…",
     "comment": "Comment",
     "postsTo": "Markdown · posts to {{forge}}",
-    "you": "you"
+    "you": "you",
+    "resolve": "Resolve",
+    "unresolve": "Unresolve"
   },
   "commits": {
     "loading": "Loading commits…",
@@ -180,6 +182,64 @@
     "noAccount": "No account matches this host.",
     "addOne": "Add one"
   },
+  "actions": {
+    "loading": "Loading what you can do",
+    "failed": "What you can do here did not load.",
+    "moved": "New commits were pushed since you opened this page.",
+    "reload": "Show them",
+    "methodLabel": "Merge method",
+    "method": {
+      "merge": "Merge",
+      "squash": "Squash and merge",
+      "rebase": "Rebase and merge",
+      "rebase_merge": "Rebase, then merge",
+      "fast_forward": "Fast-forward"
+    },
+    "confirmMerge": "Confirm merge",
+    "merging": "Merging…",
+    "confirm": {
+      "merge": "Every commit of #{{number}} goes into {{base}}, with a merge commit.",
+      "squash": "#{{number}} goes into {{base}} as one commit.",
+      "rebase": "Every commit of #{{number}} is replayed onto {{base}}.",
+      "rebase_merge": "Every commit of #{{number}} is replayed onto {{base}}, then joined by a merge commit.",
+      "fast_forward": "{{base}} moves to the head of #{{number}}."
+    },
+    "markReady": "Ready for review",
+    "markingReady": "Marking ready…",
+    "close": "Close",
+    "confirmClose": "Close for good",
+    "closing": "Closing…",
+    "closeIsFinal": "{{forge}} cannot reopen a closed pull request.",
+    "reopen": "Reopen",
+    "reopening": "Reopening…",
+    "approve": "Approve",
+    "approving": "Approving…",
+    "requestChanges": "Request changes",
+    "requesting": "Requesting…",
+    "requestNeedsBody": "Write what should change first",
+    "block": {
+      "unsupported": "{{forge}} does not offer this through its API.",
+      "not_permitted": "This account may not do this in this repository.",
+      "token_scope": "This account's token lacks the scope for it. Replace the token in Settings.",
+      "own_pull_request": "{{forge}} takes no review from the person who opened a pull request.",
+      "already_approved": "You approved this commit.",
+      "draft": "A draft cannot be merged.",
+      "conflicts": "It conflicts with {{base}}.",
+      "checking": "{{forge}} is checking whether it can be merged.",
+      "required_checks": "A required check has not passed.",
+      "rules": "The rules of {{base}} still ask for something, such as a review or a resolved conversation.",
+      "behind": "Its branch must be updated with {{base}} first.",
+      "merge_queue": "{{base}} takes changes only through a merge queue.",
+      "not_mergeable": "{{forge}} cannot merge it now. It may have conflicts, or still be checking.",
+      "unknown": "{{forge}} does not allow this now."
+    }
+  },
+  "start": {
+    "button": "Work on this PR",
+    "hint": "Starts a thread on a new branch at this commit, in its own worktree.",
+    "needsProject": "Add a checkout of this repository as a project to start here.",
+    "prompt": "Look at this pull request and tell me what it still needs."
+  },
   "toast": {
     "rerunStarted": "Re-running the failed checks.",
     "rerunFailed": "Could not re-run the checks.",
@@ -190,7 +250,20 @@
     "openThreadFirstBody": "The agent needs a workspace, harness and model to receive the PR.",
     "handed": "Handed #{{number}} to {{title}}.",
     "handedBody": "The agent starts with the PR context and won't push without approval.",
-    "handFailed": "The PR was not handed to an agent."
+    "handFailed": "The PR was not handed to an agent.",
+    "acted": {
+      "merge": "Merged #{{number}}.",
+      "approve": "Approved #{{number}}.",
+      "request_changes": "Requested changes on #{{number}}.",
+      "close": "Closed #{{number}}.",
+      "reopen": "Reopened #{{number}}.",
+      "mark_ready": "#{{number}} is ready for review."
+    },
+    "stillMerging": "{{forge}} accepted the merge of #{{number}} and is completing it.",
+    "reviewWithoutComment": "Your review counts, but its comment was not posted.",
+    "reviewWithoutCommentBody": "The text is still in the box. Post it as a comment.",
+    "actFailed": "Nothing changed on #{{number}}.",
+    "actUnknown": "What happened to #{{number}} is not known. The page shows its state now."
   },
   "linked": {
     "items": "Linked items",

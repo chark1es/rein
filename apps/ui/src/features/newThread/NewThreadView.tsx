@@ -4,6 +4,7 @@ import {
   ChevronLeftIcon,
   FolderGit2Icon,
   FolderIcon,
+  GitPullRequestIcon,
   Layers2Icon,
   MessageSquareDashedIcon,
   PaperclipIcon,
@@ -367,6 +368,9 @@ export function NewThreadView() {
   const ownGroup = groupDropped === preset ? null : draftGroupOf(preset);
   const draftGroup = ownGroup && groupsHere ? ownGroup : null;
   const skippedGroup = ownGroup && !groupsHere ? ownGroup : null;
+  // **Work on this PR** (ADR-266): the person can still start without it.
+  const [pullDropped, setPullDropped] = useState<object | null>(null);
+  const pull = pullDropped === preset ? null : (preset?.pull ?? null);
   const chooserOpen = useApp((state) => state.ui.newThreadChooserOpen);
   const chat = preset?.chat === true;
   const [host, setHost] = useState<HostId | "">("");
@@ -782,7 +786,7 @@ export function NewThreadView() {
       setEnvMode("local");
     }
   }, [gitProject]);
-  const worktree = gitProject && envMode === "worktree";
+  const worktree = pull !== null || (gitProject && envMode === "worktree");
   const offline = connection !== "online";
   // One tray per host and draft slot, like the text: uploads made for one
   // daemon or project never travel to another.
@@ -1171,7 +1175,8 @@ export function NewThreadView() {
       fast,
       // The daemon names the worktree's branch.
       worktree: worktree ? true : null,
-      startFromOrigin: worktree && origin,
+      startFromOrigin: worktree && !pull && origin,
+      ...(pull ? { pull } : {}),
       chat,
     };
     if (options.background) {
@@ -1364,13 +1369,13 @@ export function NewThreadView() {
     }
     // Where the agent works is locked while a start runs, keys too.
     if (picker === "workspaceMode") {
-      if (!gitProject || starting) return false;
+      if (!gitProject || pull || starting) return false;
       setEnvMode((current) => (current === "local" ? "worktree" : "local"));
       setOriginError(null);
       return true;
     }
     if (picker === "branch") {
-      if (!gitProject || starting) return false;
+      if (!gitProject || pull || starting) return false;
       setEnvMode("worktree");
       requestAnimationFrame(() => document.getElementById("new-thread-worktree-branch")?.focus());
       return true;
@@ -1667,64 +1672,69 @@ export function NewThreadView() {
   // the mode, no chevron; the name says the mode, the description what a tap
   // does); on a desktop, T3's Local / New worktree menu.
   const workspaceLabel = worktree ? t("newThread.branch.worktree") : t("newThread.branch.local");
-  const workspacePicker = !gitProject ? null : isPhone ? (
-    // Named by the word it shows, which is its state (WCAG 2.5.3); no
-    // pressed state, which would read Local as "off". Its description says
-    // what it is and what a tap does. Locked while a start runs, as T3 locks
-    // its draft controls.
-    <>
-      <button
-        type="button"
-        className="q-model"
-        data-picker="workspace"
-        aria-describedby={`${workspaceWhereId} ${workspaceHintId}`}
+  const workspacePicker =
+    !gitProject || pull ? null : isPhone ? (
+      // Named by the word it shows, which is its state (WCAG 2.5.3); no
+      // pressed state, which would read Local as "off". Its description says
+      // what it is and what a tap does. Locked while a start runs, as T3 locks
+      // its draft controls.
+      <>
+        <button
+          type="button"
+          className="q-model"
+          data-picker="workspace"
+          aria-describedby={`${workspaceWhereId} ${workspaceHintId}`}
+          disabled={starting}
+          onClick={() => {
+            setEnvMode((current) => (current === "local" ? "worktree" : "local"));
+            setOriginError(null);
+          }}
+        >
+          {worktree ? (
+            <FolderGit2Icon
+              className="q-icon s14 shrink-0 text-fg-3"
+              strokeWidth={1.5}
+              aria-hidden
+            />
+          ) : (
+            <FolderIcon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
+          )}
+          <span className="min-w-0 truncate">{workspaceLabel}</span>
+        </button>
+        <span id={workspaceWhereId} className="sr-only">
+          {t("newThread.branch.where")}
+        </span>
+        <span id={workspaceHintId} className="sr-only">
+          {worktree ? t("newThread.branch.toLocal") : t("newThread.branch.toWorktree")}
+        </span>
+      </>
+    ) : (
+      <CompactPicker
+        kind="workspace"
+        label={t("newThread.branch.where")}
+        placeholder={t("newThread.branch.local")}
+        value={envMode}
         disabled={starting}
-        onClick={() => {
-          setEnvMode((current) => (current === "local" ? "worktree" : "local"));
+        groups={[
+          {
+            key: "where",
+            label: t("newThread.branch.where"),
+            options: [
+              { value: "local", label: t("newThread.branch.local") },
+              { value: "worktree", label: t("newThread.branch.worktree") },
+            ],
+          },
+        ]}
+        side="top"
+        align="start"
+        triggerClassName="q-model"
+        onChange={(value) => {
+          if (value !== "local" && value !== "worktree") return;
+          setEnvMode(value);
           setOriginError(null);
         }}
-      >
-        {worktree ? (
-          <FolderGit2Icon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
-        ) : (
-          <FolderIcon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
-        )}
-        <span className="min-w-0 truncate">{workspaceLabel}</span>
-      </button>
-      <span id={workspaceWhereId} className="sr-only">
-        {t("newThread.branch.where")}
-      </span>
-      <span id={workspaceHintId} className="sr-only">
-        {worktree ? t("newThread.branch.toLocal") : t("newThread.branch.toWorktree")}
-      </span>
-    </>
-  ) : (
-    <CompactPicker
-      kind="workspace"
-      label={t("newThread.branch.where")}
-      placeholder={t("newThread.branch.local")}
-      value={envMode}
-      disabled={starting}
-      groups={[
-        {
-          key: "where",
-          label: t("newThread.branch.where"),
-          options: [
-            { value: "local", label: t("newThread.branch.local") },
-            { value: "worktree", label: t("newThread.branch.worktree") },
-          ],
-        },
-      ]}
-      side="top"
-      align="start"
-      triggerClassName="q-model"
-      onChange={(value) => {
-        if (value !== "local" && value !== "worktree") return;
-        setEnvMode(value);
-        setOriginError(null);
-      }}
-    />
-  );
+      />
+    );
   const folderNote = chat ? (
     <span className="q-draft-strip-note">
       <MessageSquareDashedIcon className="size-3.5 shrink-0" aria-hidden />
@@ -1743,29 +1753,30 @@ export function NewThreadView() {
   ) : null;
   // Whether a new worktree starts from the remote's default branch: where T3
   // Code's branch picker sits (rein's draft names no branch, #248).
-  const originSwitch = worktree ? (
-    <label
-      htmlFor={originSwitchId}
-      className="inline-flex h-6 cursor-pointer items-center gap-1.5 px-1.5 text-xs"
-    >
-      <RefreshCwIcon className="size-3.5 shrink-0" aria-hidden />
-      {t("newThread.branch.fromOrigin")}
-      {/* On the switch itself: it takes focus, so the hint is read with its
+  const originSwitch =
+    worktree && !pull ? (
+      <label
+        htmlFor={originSwitchId}
+        className="inline-flex h-6 cursor-pointer items-center gap-1.5 px-1.5 text-xs"
+      >
+        <RefreshCwIcon className="size-3.5 shrink-0" aria-hidden />
+        {t("newThread.branch.fromOrigin")}
+        {/* On the switch itself: it takes focus, so the hint is read with its
           name and shows from the keyboard too. */}
-      <Tip label={t("newThread.branch.fromOriginHint")} type="description">
-        <Switch
-          id={originSwitchId}
-          checked={fromOrigin}
-          aria-label={t("newThread.branch.fromOriginLabel")}
-          onCheckedChange={(checked) => {
-            setFromOrigin(checked);
-            writeStartFromOrigin(checked);
-            setOriginError(null);
-          }}
-        />
-      </Tip>
-    </label>
-  ) : null;
+        <Tip label={t("newThread.branch.fromOriginHint")} type="description">
+          <Switch
+            id={originSwitchId}
+            checked={fromOrigin}
+            aria-label={t("newThread.branch.fromOriginLabel")}
+            onCheckedChange={(checked) => {
+              setFromOrigin(checked);
+              writeStartFromOrigin(checked);
+              setOriginError(null);
+            }}
+          />
+        </Tip>
+      </label>
+    ) : null;
   const machine = (
     <DraftMachineChip preset={preset} text={prompt} fallback={hostChip} phone={isPhone} />
   );
@@ -1775,6 +1786,7 @@ export function NewThreadView() {
   const notes =
     !selectedHost ||
     originError ||
+    pull ||
     draftGroup ||
     skippedGroup ||
     (savedStart && !starting) ||
@@ -1801,6 +1813,28 @@ export function NewThreadView() {
               </Button>
             </div>
           </div>
+        ) : null}
+        {pull ? (
+          <p className="q-nt-group">
+            <GitPullRequestIcon
+              className="q-icon s14 shrink-0 text-fg-3"
+              strokeWidth={1.5}
+              aria-hidden
+            />
+            <span className="min-w-0 truncate" title={pull.title}>
+              {t("newThread.pull.note", { number: pull.number, title: pull.title })}
+            </span>
+            <button
+              type="button"
+              className="q-ibtn"
+              aria-label={t("newThread.pull.remove")}
+              title={t("newThread.pull.remove")}
+              disabled={starting}
+              onClick={() => setPullDropped(preset)}
+            >
+              <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            </button>
+          </p>
         ) : null}
         {draftGroup ? (
           <p className="q-nt-group">
@@ -1854,7 +1888,7 @@ export function NewThreadView() {
         ) : null}
         {starting ? (
           <p role="status" className="m-0 px-2 text-xs text-fg-3">
-            {worktree && fromOrigin ? t("newThread.fetching") : t("newThread.starting")}
+            {worktree && (fromOrigin || pull) ? t("newThread.fetching") : t("newThread.starting")}
           </p>
         ) : null}
       </div>

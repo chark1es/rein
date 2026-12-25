@@ -1164,6 +1164,15 @@ impl PrLinkService {
         }
     }
 
+    /// Takes the state of a PR someone just acted on from rein, so its
+    /// threads show it and may settle now, not after the next read (ADR-266).
+    pub async fn note_acted(&self, summary: &ForgePrSummary) {
+        let outcome = PrLinkOutcome::from_summary(summary, Utc::now());
+        self.store_outcome(&summary.repo, summary.number, outcome.as_ref())
+            .await;
+        self.publish_read(summary, None).await;
+    }
+
     /// Drops the auto-settle read schedule of a PR no stored link uses any
     /// more (under any account), so the schedule never outgrows the links.
     async fn forget_state_checks(&self, repo: &ForgeRepoRef, number: u32) {
@@ -5819,6 +5828,28 @@ mod tests {
             .refresh_pull_requests(&thread_id, at(50) + chrono::TimeDelta::seconds(90), true)
             .await;
         assert_eq!(source.get_pr_calls(), 1, "a read 90 s old is current");
+    }
+
+    /// A merge made from rein is known at once, without another read (ADR-266).
+    #[tokio::test]
+    async fn acting_on_a_pull_request_records_how_it_ended() {
+        let (service, source, _sink) = service().await;
+        let thread_id = thread("th_acted");
+        service
+            .link_known(&thread_id, "acct_1", &repo(), 7)
+            .await
+            .expect("link");
+        assert_eq!(outcome_of(&service, &thread_id).await, None);
+        service
+            .note_acted(&summary(ForgePrState::Merged, "head"))
+            .await;
+        assert_eq!(
+            outcome_of(&service, &thread_id)
+                .await
+                .map(|outcome| outcome.state),
+            Some(PrLinkEnd::Merged)
+        );
+        assert_eq!(source.get_pr_calls(), 0);
     }
 
     /// Stores a link with a cached outcome, as an earlier read left it.
