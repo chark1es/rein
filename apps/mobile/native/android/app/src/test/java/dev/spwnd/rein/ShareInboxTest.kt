@@ -4,6 +4,9 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -107,6 +110,82 @@ class ShareInboxTest {
       }
     }
     assertFalse(inbox.begin(null, 1)!!.add("drip", "image/png") { drip })
+  }
+
+  /** A provider that never answers: only [answer] ends its read, not a close. */
+  private class Hangs(private val answer: CountDownLatch) : InputStream() {
+    val closed = CountDownLatch(1)
+
+    override fun read(): Int {
+      answer.await()
+      return -1
+    }
+
+    override fun read(into: ByteArray, from: Int, count: Int): Int {
+      if (answer.count == 0L) return -1
+      into[from] = 1
+      answer.await()
+      return 1
+    }
+
+    override fun close() = closed.countDown()
+  }
+
+  @Test
+  fun aSourceThatNeverAnswersHoldsUpNoLaterShare() {
+    val inbox = inbox()
+    val answer = CountDownLatch(1)
+    val streams = listOf(Hangs(answer), Hangs(answer))
+    val late = CountDownLatch(streams.size)
+    val told = LinkedBlockingQueue<String>()
+    val copies = ShareCopies(limitMs = 200, places = 2, waiting = 1)
+    streams.forEachIndexed { index, stream ->
+      assertTrue(
+        copies.start { copy ->
+          val writing = inbox.begin("stuck $index", 2)!!
+          copy.atEnd {
+            writing.finish()
+            told.add("stuck")
+          }
+          writing.add("a.png", "image/png", bytes(3))
+          copy.onCut(stream::close)
+          assertFalse(writing.add("b.png", "image/png") { stream })
+          late.countDown()
+        }
+      )
+    }
+    val next = { copies.start { copy -> copy.atEnd { told.add("next") } } }
+    assertTrue(next())
+    assertFalse("one waits already", next())
+
+    // Both end at the limit, and the one behind them gets its turn.
+    val order = List(3) { told.poll(10, TimeUnit.SECONDS) }
+    assertEquals(listOf("next", "stuck", "stuck"), order.map { it!! }.sorted())
+    for (stream in streams) assertTrue(stream.closed.await(10, TimeUnit.SECONDS))
+    val shares = inbox.pending()
+    assertEquals(listOf("a.png", "a.png"), shares.flatMap { it.files }.map { it.name })
+    assertEquals(listOf(1, 1), shares.map { it.leftOut })
+
+    // An answer that comes after all changes nothing, and nobody is told twice.
+    answer.countDown()
+    assertTrue(late.await(10, TimeUnit.SECONDS))
+    assertEquals(shares, inbox.pending())
+    val left = shares.flatMap { File(root, it.id).list()!!.toList() }
+    assertEquals(listOf("0", "0", "share.properties", "share.properties"), left.sorted())
+    assertNull(told.poll(50, TimeUnit.MILLISECONDS))
+  }
+
+  @Test
+  fun aCopyThatThrowsEndsAndFreesItsPlace() {
+    val told = LinkedBlockingQueue<Int>()
+    val copies = ShareCopies(limitMs = 60_000, places = 1)
+    repeat(3) { index ->
+      copies.start { copy ->
+        copy.atEnd { told.add(index) }
+        throw SecurityException("no grant")
+      }
+    }
+    assertEquals(listOf(0, 1, 2), List(3) { told.poll(10, TimeUnit.SECONDS) })
   }
 
   @Test

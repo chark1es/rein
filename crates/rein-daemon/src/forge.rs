@@ -128,6 +128,17 @@ pub fn action_name(action: &ForgePrAction) -> &'static str {
     audit_action(action).0
 }
 
+/// How an action ended, for both audit trails. `unknown` is a write that may
+/// have gone through, and `not_sent` one that never left.
+pub fn action_outcome<T>(result: &Result<T, ForgeServiceError>) -> &'static str {
+    match result {
+        Ok(_) => "done",
+        Err(ForgeServiceError::Forge(ForgeError::Unanswered(_))) => "unknown",
+        Err(ForgeServiceError::Forge(ForgeError::Network(_))) => "not_sent",
+        Err(_) => "refused",
+    }
+}
+
 /// A forge operation failure at the daemon boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum ForgeServiceError {
@@ -209,6 +220,10 @@ fn forge_proto_error(error: ForgeError) -> ProtoError {
         ForgeError::Network(_) | ForgeError::Parse(_) => (
             ProtoErrorCode::Internal,
             "Check the daemon's network access and retry",
+        ),
+        ForgeError::Unanswered(_) => (
+            ProtoErrorCode::Internal,
+            "Look at it on the forge before you try again",
         ),
         ForgeError::Http { status, .. } if *status >= 500 => (
             ProtoErrorCode::Internal,
@@ -1457,11 +1472,7 @@ impl ForgeService {
             .map(|(_, acted)| acted);
         let (name, mut metadata) = audit_action(action);
         metadata["head"] = json!(head_sha);
-        metadata["outcome"] = json!(match &result {
-            Ok(_) => "done",
-            Err(ForgeServiceError::Forge(ForgeError::Network(_))) => "unknown",
-            Err(_) => "refused",
-        });
+        metadata["outcome"] = json!(action_outcome(&result));
         self.audit.record(name, &account, repo, number, metadata);
         if let Ok(rein_forge::ActedPr { pr: Some(pr), .. }) = &result {
             self.note_pr_state(&account, repo, number, pr.summary.state);
@@ -2520,7 +2531,7 @@ fn checks_signature(checks: &ForgeChecks) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3681,7 +3692,7 @@ mod tests {
 
     /// A service with a GitHub account at a mock that serves PR #7 of
     /// `acme/widget`, open at `head`.
-    async fn service_with_pr(
+    pub(crate) async fn service_with_pr(
         head: &str,
     ) -> (
         wiremock::MockServer,
@@ -3831,6 +3842,31 @@ mod tests {
             })
             .count();
         assert_eq!(writes, 1, "the refused close sent nothing");
+    }
+
+    /// `unknown` is said only of a write that may have gone through.
+    #[tokio::test]
+    async fn the_trail_tells_a_lost_answer_from_a_request_never_sent() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+
+        let head = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+        let (server, dir, service, repo) = service_with_pr(head).await;
+        for (failing, expected) in [("PATCH", "unknown"), ("GET", "not_sent")] {
+            Mock::given(method(failing))
+                .respond_with(ResponseTemplate::new(502))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let result = service
+                .act_on_pr(None, &repo, 7, head, &ForgePrAction::Close)
+                .await;
+            assert_eq!(action_outcome(&result), expected);
+            let trail = std::fs::read_to_string(dir.path().join(AUDIT_FILE)).expect("trail");
+            let last: serde_json::Value =
+                serde_json::from_str(trail.lines().last().expect("a line")).expect("entry");
+            assert_eq!(last["metadata"]["outcome"], expected);
+        }
     }
 
     #[tokio::test]

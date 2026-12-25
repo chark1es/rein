@@ -230,7 +230,8 @@ This option is available on desktop only.
 
 The server field suggests the hosts of your `~/.ssh/config` as you type, and the arrow in it lists them
 all. rein only reads that file and the files it `Include`s: it runs nothing and connects nowhere until
-you choose. Patterns such as `Host *.lan`, and computers you already added, are left out. A host inside
+you choose. Patterns such as `Host *.lan`, and computers you already added, are left out. A host in a
+file included inside a `Host` block is suggested only if that block matches it, as in `ssh`. A host inside
 an `Include` under a `Match` other than `Match all` is not suggested either, since only `ssh` can tell
 whether it applies. You can type any other host as before.
 

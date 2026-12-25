@@ -23,6 +23,7 @@ rein-resources.workspace = true
 rein-transport = { workspace = true, default-features = false }
 hex.workspace = true
 hkdf.workspace = true
+hyper-util.workspace = true
 keyring.workspace = true
 rand.workspace = true
 reqwest = { workspace = true, features = ["stream"] }

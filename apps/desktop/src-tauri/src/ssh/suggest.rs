@@ -8,12 +8,14 @@
 //!
 //! `ssh` applies what an included file says only where the `Include` line's
 //! own block applies, so a name found there is offered only if it matches the
-//! `Host` lines around the `Include` too.
+//! `Host` lines around the `Include` too. A file included under several blocks
+//! is evaluated under each of them.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use super::target::SshTarget;
 
@@ -22,6 +24,9 @@ const MAX_DEPTH: usize = 16;
 
 /// Files read, at most.
 const MAX_FILES: usize = 128;
+
+/// Times a file is evaluated, at most: once for each set of blocks around it.
+const MAX_VISITS: usize = 512;
 
 /// Bytes read of one file, at most.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -39,10 +44,11 @@ pub fn hosts(home: &Path, added: &[String]) -> Vec<String> {
     let mut reader = Reader {
         home,
         ssh: &ssh,
+        files: HashMap::new(),
         seen: HashSet::new(),
         hosts: Vec::new(),
     };
-    reader.file(&ssh.join("config"), &mut Vec::new(), 0);
+    reader.file(&ssh.join("config"), &Blocks::new(), 0);
     let added: HashSet<String> = added
         .iter()
         .filter_map(|target| Some(SshTarget::parse(target).ok()?.host().to_owned()))
@@ -51,43 +57,50 @@ pub fn hosts(home: &Path, added: &[String]) -> Vec<String> {
     reader.hosts
 }
 
+/// The `Host` patterns of the blocks around an `Include`, without the ones
+/// that every host matches.
+type Blocks = BTreeSet<Vec<String>>;
+
+/// A line this reads: its keyword and arguments.
+type Directive = (String, Vec<String>);
+
 struct Reader<'a> {
     home: &'a Path,
     ssh: &'a Path,
-    /// The real paths read, so a loop ends.
-    seen: HashSet<PathBuf>,
+    /// What each file read says, by its real path.
+    files: HashMap<PathBuf, Rc<[Directive]>>,
+    /// The files evaluated, and under which blocks. The same once more would
+    /// name the same hosts, so this also ends a loop.
+    seen: HashSet<(PathBuf, Blocks)>,
     hosts: Vec<String>,
 }
 
 impl Reader<'_> {
-    /// Reads one file. `around` holds the `Host` patterns of each block an
-    /// `Include` led here from.
-    fn file(&mut self, path: &Path, around: &mut Vec<Vec<String>>, depth: usize) {
-        if depth > MAX_DEPTH || self.seen.len() >= MAX_FILES {
+    /// Evaluates one file under the blocks an `Include` led here from.
+    fn file(&mut self, path: &Path, around: &Blocks, depth: usize) {
+        if depth > MAX_DEPTH || self.seen.len() >= MAX_VISITS || self.hosts.len() >= MAX_HOSTS {
             return;
         }
         let Ok(real) = path.canonicalize() else {
             return;
         };
-        if !self.seen.insert(real) {
-            return;
-        }
-        let Some(text) = read(path) else {
+        let Some(directives) = self.directives(&real) else {
             return;
         };
+        if !self.seen.insert((real, around.clone())) {
+            return;
+        }
         // The block the line is in: its `Host` patterns, or none where only
         // `ssh` could say whether it applies (`Match`).
-        let mut block = Some(vec!["*".to_owned()]);
-        for line in text.lines() {
-            let Some((keyword, args)) = directive(line) else {
-                continue;
-            };
+        let every = vec!["*".to_owned()];
+        let mut block = Some(&every);
+        for (keyword, args) in directives.iter() {
             match keyword.as_str() {
                 "host" => {
-                    for name in &args {
+                    for name in args {
                         if self.hosts.len() < MAX_HOSTS
                             && offered(name)
-                            && applies(&args, name)
+                            && applies(args, name)
                             && around.iter().all(|patterns| applies(patterns, name))
                             && !self.hosts.contains(name)
                         {
@@ -98,23 +111,45 @@ impl Reader<'_> {
                 }
                 "match" => {
                     let all = matches!(args.as_slice(), [only] if only.eq_ignore_ascii_case("all"));
-                    block = all.then(|| vec!["*".to_owned()]);
+                    block = all.then_some(&every);
                 }
                 "include" => {
-                    let Some(patterns) = &block else {
+                    let Some(patterns) = block else {
                         continue;
                     };
-                    around.push(patterns.clone());
+                    let mut around = around.clone();
+                    let any = patterns.iter().any(|pattern| pattern == "*")
+                        && !patterns.iter().any(|pattern| pattern.starts_with('!'));
+                    if !any {
+                        around.insert(patterns.clone());
+                    }
                     let paths: Vec<PathBuf> =
                         args.iter().flat_map(|arg| self.included(arg)).collect();
                     for path in paths {
-                        self.file(&path, around, depth + 1);
+                        self.file(&path, &around, depth + 1);
                     }
-                    around.pop();
                 }
                 _ => {}
             }
         }
+    }
+
+    /// The lines of the file at `real` that matter here, read once.
+    fn directives(&mut self, real: &Path) -> Option<Rc<[Directive]>> {
+        if let Some(known) = self.files.get(real) {
+            return Some(Rc::clone(known));
+        }
+        if self.files.len() >= MAX_FILES {
+            return None;
+        }
+        let directives: Rc<[Directive]> = read(real)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(directive)
+            .filter(|(keyword, _)| matches!(keyword.as_str(), "host" | "match" | "include"))
+            .collect();
+        self.files.insert(real.to_owned(), Rc::clone(&directives));
+        Some(directives)
     }
 
     /// The files an `Include` argument names: `~/` is the home folder, a
@@ -222,7 +257,7 @@ fn applies(patterns: &[String], name: &str) -> bool {
 
 /// A line's keyword, in lower case, and its arguments; none for a comment or
 /// an empty line.
-fn directive(line: &str) -> Option<(String, Vec<String>)> {
+fn directive(line: &str) -> Option<Directive> {
     let line = line.trim_start_matches('\u{feff}').trim();
     let end = line
         .find(|ch: char| ch.is_whitespace() || ch == '=')
@@ -437,14 +472,19 @@ mod tests {
             ("conf.d/10.conf", "Host ten\n"),
             ("conf.d/.hidden.conf", "Host hidden\n"),
             ("conf.d/notes.txt", "Host notes\n"),
-            ("extra", "Host extra\nInclude nested\n"),
+            // `ssh` reads `nested` for `extra` only, and `open` for any host.
+            (
+                "extra",
+                "Host extra\nInclude nested\nHost *\nInclude open\n",
+            ),
             ("nested", "Host nested\n"),
+            ("open", "Host open\n"),
             ("a1", "Host a1\n"),
             ("c1", "Host c1\n"),
         ];
         assert_eq!(
             found(&files),
-            ["work", "ten", "twenty", "extra", "nested", "a1", "last"]
+            ["work", "ten", "twenty", "extra", "open", "a1", "last"]
         );
     }
 
@@ -465,6 +505,40 @@ mod tests {
         ] {
             assert_eq!(found(&[("config", config), inner]), expected, "{config:?}");
         }
+    }
+
+    #[test]
+    fn a_file_included_under_several_blocks_counts_under_each() {
+        let aliases = ("aliases", "Host dev-one prod-one other\nInclude more\n");
+        let more = ("more", "Host dev-one prod-one prod-two\n");
+        assert_eq!(
+            found(&[
+                (
+                    "config",
+                    "Host dev-*\nInclude aliases\nHost prod-*\nInclude aliases more\n",
+                ),
+                aliases,
+                more,
+            ]),
+            ["dev-one", "prod-one", "prod-two"]
+        );
+    }
+
+    /// Every file includes every other one, each time under another block.
+    #[test]
+    fn files_that_include_each_other_are_evaluated_a_bounded_number_of_times() {
+        let all: String = (0..12)
+            .map(|n| format!("Host *{n}*\nInclude f{n}\n"))
+            .collect();
+        let files: Vec<(String, String)> = (0..12)
+            .map(|n| (format!("f{n}"), format!("{all}Host box-{n}\n")))
+            .collect();
+        let mut files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+            .collect();
+        files.push(("config", all.as_str()));
+        assert!(found(&files).contains(&"box-0".to_owned()));
     }
 
     #[test]

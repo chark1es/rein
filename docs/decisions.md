@@ -20160,8 +20160,14 @@ OAuth answered 401, and the row said so with no way forward. Claude threads run 
 - **The hub is the OAuth client**, following the MCP authorization specification of 2026-07-28. One
   sign-in serves every harness, and no harness, client, event or log sees a token.
 - **One object per server owns its sign-in** (`ServerAuth`), kept by server id across restarts, renames and
-  edits, and bound to the exact URL. Another URL is another server, so the sign-in is deleted. A
-  configured `Authorization` header wins, and such a server has none.
+  edits, and bound to the exact URL. Another URL is another server, so the sign-in is deleted, and so it
+  is when the server becomes a local command. A configured `Authorization` header wins, and such a server
+  has none. The delete comes before the change: when the secret store refuses it, the server is neither
+  changed nor removed, and says why.
+- **A sign-out is a delete that worked.** When the secret store refuses, the person is told they are still
+  signed in, and nothing changes in memory either, since a restart would bring the tokens back. The entry
+  that names the parts goes last, so a delete cut short is finished by the next try or the next start.
+  The encrypted file store changes its values in memory only after the file is written, for the same reason.
 - **The browser returns to a loopback listener that lives as long as the sign-in**, on a free port of the
   daemon's computer. From a phone or another computer the person pastes the address the browser ended on.
   That needs no relay, no account and no public address, works against every authorization server that
@@ -20172,8 +20178,22 @@ OAuth answered 401, and the row said so with no way forward. Claude threads run 
 - **Addresses may be only as near as the server.** Every URL from a header or a document must be `https`,
   without a user name, and no nearer than the address the server itself answered from (internet, private
   network, this computer). The resolver applies the same rule to the addresses it hands to the connection,
-  so a second DNS answer gains nothing. Link-local is always refused, and no redirect is followed. A
-  self-hosted server and its authorization server in the same network still work.
+  so a second DNS answer gains nothing. No redirect is followed. A self-hosted server and its authorization
+  server in the same network still work.
+- **One table says how near an address is** (`reach_of`), after IANA's special-purpose registries. Private,
+  carrier NAT and unique local addresses are the private network; forms that carry an IPv4 address (mapped,
+  compatible, translated, NAT64, 6to4) are as near as that one. Every other special range is refused for
+  every server: link-local, protocol assignments, Teredo, documentation, benchmarking, multicast, reserved,
+  and IPv6 outside `2000::/3`. One exception: a *name* that resolves to `198.18.0.0/15` is let through,
+  because VPN and proxy apps in "fake IP" mode answer every name with one and carry the connection.
+- **A proxy is a hop, never evidence.** Whether one applies is decided per address, by the matcher reqwest uses
+  itself, and set on the client, so both agree. Behind a proxy its own name is resolved as for any request
+  (`proxy.corp` in the private network, `localhost`): the person chose it, and it is the only name this
+  computer resolves then. A server with a name counts as being on the internet there, whatever address
+  answered and whatever its name leads to. Without a proxy, the address that answered is the server's.
+- **What a server wrote is scrubbed first, then cut.** An answer that refuses a request loses the server's
+  tokens and every held 1Password value before 512 characters of it are quoted. `UpstreamError::map_text`
+  names every kind of error, so a new one cannot pass unscrubbed.
 - **Issuers are compared as strings.** The metadata's issuer must be the one it was looked up by, and the
   answer's `iss` must be that one, before the code is sent or an error is believed. A missing `iss` is
   refused when the server says it sends one. Metadata without `S256` stops the sign-in.
@@ -20186,13 +20206,23 @@ OAuth answered 401, and the row said so with no way forward. Claude threads run 
   new status value and no `hello` flag are needed.
 - **Sign-ins do not sync.** Refresh tokens rotate, so two computers with one sign-in would sign each other
   out.
+- **The page belongs to one computer.** A synced server has the same id everywhere, so the id does not say
+  whose link or address a card holds. Another computer in front starts the page afresh, open dialogs
+  included. Every request of `features/mcp/store.ts` stays with the client it started on, however many
+  steps it takes, and its answer, or what a refusal puts back, never enters another computer's list.
+- **The card says nothing it does not know.** A sign-in declined in the browser sends the page nothing, so
+  **Start again** is always beside the link. The link goes when it runs out. Starting again that fails keeps
+  the link before, since the daemon still waits for that one. Signing out asks for a second press
+  (ADR-266).
 - **No migration.** Everything is in the secret store, cut into entries of 1000 characters, since Windows
   holds 2560 bytes in one.
 
 ### Consequences
 
-- Behind an HTTP proxy the proxy resolves names, so only addresses written as numbers are checked, and the
-  server counts as being on the internet.
+- Behind an HTTP proxy the proxy resolves the servers' names, so only addresses written as numbers are
+  checked. A self-hosted server on a private address then needs `NO_PROXY` when it names its authorization
+  server by number.
+- While the secret store is locked, a server with a sign-in cannot be removed or given another URL.
 - A person who signs in often leaves several registrations of rein at a service.
 - A crash between a server's answer to a refresh and the save loses that sign-in, and rein asks again.
 
@@ -20235,18 +20265,46 @@ checkout of something else.
 - **rein never passes over a rule.** The daemon reads the same answer again before a merge and refuses a
   blocked one, because an administrator's token would otherwise merge past GitHub's branch protection. Azure's
   `bypassPolicy` is always sent as false.
-- **A merge takes a second click** in the same place, after a sentence that says what it does. A double click
-  is one click, and any change in between (the head, the method, a new reason) takes the first one back.
-  Closing asks the same way only where it is final (Bitbucket).
+- **A merge takes a second press** in the same place, after a sentence that says what it does. Any change in
+  between (the head, the base, the method, a new reason) takes the first one back. Closing asks the same way
+  only where it is final (Bitbucket).
+- **One second press, for everything that asks in place** (`components/common/twoStep.tsx`): merging, a
+  final close, an MCP sign-out or unshare, and removing an SSH computer. It counts only after 0.6 s without
+  a press, and every press inside that starts the wait again. A click count cannot tell them apart: a
+  keyboard's clicks have none, and iOS sends a double tap as two single ones. A held key presses nothing at
+  all. The sentence fills a live region that was there before, the button names it, and Cancel or Escape
+  gives the focus back to the button. What asks in a dialog keeps doing so.
 - **A person's own act.** Both writes need the `approve` scope from a paired device, and no agent tool offers
   them: an agent that may merge would turn "won't push without approval" into a sentence nobody can rely on.
-  Each attempt is one line in `forge-audit.jsonl` with the commit and its outcome (`done`, `refused`, or
-  `unknown` when the answer was lost), and one entry in the remote audit trail when it went through.
-- **An answer that was lost is looked up.** After a network failure during a merge the pull request is read
-  once more. If it is merged, that is the answer. The pull request read after any action is stored on its
-  thread links at once, so a merge settles its threads on the next sweep.
+  Each attempt is one line in `forge-audit.jsonl` with the commit and its outcome: `done`, `refused`,
+  `not_sent` when the forge could not be reached or read first, or `unknown` when the write may have gone
+  through. The remote audit trail gets one entry with the same outcome whatever came of it, since only
+  that one names the device that asked.
+- **A lost answer is an error of its own** (`ForgeError::Unanswered`). The HTTP client raises it for a write
+  that was sent and got no usable answer: a dropped connection, a 5xx, or a body it cannot read. A read
+  that fails, or a write that found no connection, is an ordinary network error.
+- **It is looked up after a merge.** The pull request is read once more. It counts as done only if it is merged
+  with the commit that was sent. Merged with another head, someone else pushed and merged meanwhile: the
+  outcome stays `unknown`, the message says so, and the page reads the pull request again. The pull request
+  read after any action is stored on its thread links at once, so a merge settles its threads on the next
+  sweep.
+- **The page shows no state it could not confirm.** When an answer is lost, or comes without the pull
+  request, the page reads it again. Until it has, the state reads **State unknown** and no action is offered.
+  The page itself stays, with what is typed on it: a later read replaces what is shown only once it
+  answers, a failed one says so above it, and a reconnect tries again without a press. Such a read never
+  brings a newer head to the screen; only the person's **Show them** does.
+- **A write belongs to its pull request, not to the page** (`features/forge/prWrites.ts`), by computer and
+  account. Leaving the page does not forget a running action, comment, reply, re-run or hand-over, nor
+  allow a second one beside it, and the page that is open when the answer comes shows it. Words being
+  posted are kept on the device until the answer, and come back to the box when it never came (ADR-260).
 - **A review comment that is not posted is a notice.** GitLab, Bitbucket and Azure DevOps take the verdict and
   its text in two requests. When the second fails, the verdict counts, so the text stays in the box.
+- **The pull request is part of the draft**, saved with its text and its permission mode (`lib/drafts.ts`),
+  and there without text, too. It is not state of the view or of what opened it, so it goes where the draft
+  goes: another layout, a reload, a draft parked under a dialog, the prompt stash, a start in the
+  background that was refused, a move to another computer. **Work on this PR** puts it there once, and so
+  taking it out lasts. On a computer whose rein cannot start on one, the draft keeps it and Start waits: an
+  agent never works in the person's own checkout because the pull request got lost.
 - **A thread starts on a new branch, always.** The daemon fetches the pull request's own ref
   (`refs/pull/N/head`, `refs/merge-requests/N/head`, else the source branch) with an explicit refspec into a
   private ref, proves it is the commit the person saw, and makes `<prefix>/pr-N` there, or `pr-N-2` when that
@@ -20294,7 +20352,7 @@ checkout of something else.
 - **Not knowing counts as a fork.** `on_pull_request` is a column of its own beside the record. A thread that
   has it and whose record is missing, cannot be read or does not say is held to the rule, even when the pull
   request was the repository's own. Threads from before these fields never started on a pull request.
-- **Run setup is the way out.** The thread menu offers it while a setup is held back (`setup_held` in the git
+- **Run setup is the way out.** The thread menu, also a row's, offers it while a setup is held back (`setup_held` in the git
   status, whose presence says the daemon serves `SetUpWorktree`), and asks first, since it is somebody
   else's code; the question names the agent configuration. It needs the `terminal` scope, as running a project
   action does. It runs the checkout hook with `git hook run`, and never a checkout: that would end a merge in
@@ -20317,6 +20375,7 @@ checkout of something else.
 - A closed GitHub draft now reads as closed, not as a draft, so closing one shows and its threads can settle.
 - After **Run setup** the choice covers what the fork's branch gets later in that worktree, too: rein does not
   look at each commit.
+- Words posted with a lost answer come back to the box though they may have been posted. The person sees both.
 - The rule is about what happens by itself. What the agent runs, the project's scripts included, runs once it
   is allowed, and in full access mode nobody is asked.
 - While a checkout is held, the person's own hooks do not run in it either: a check they rely on before a
@@ -20387,7 +20446,8 @@ Since ADR-264 a removal can be undone, except for the files git ignores.
   drive, could only be deleted in place, with no last look and no way back. It stays.
 - **The branch is never deleted**, and nothing is fetched or pushed.
 - **Settings shows both sides**: the last 50 removals, and every worktree the last check kept with its
-  reason. `GetWorktreeCleanup` (View scope) answers it from `worktree-cleanup.json`.
+  reason. `GetWorktreeCleanup` (View scope) answers it from `worktree-cleanup.json`. The page reads it again
+  after the setting changes, and every minute until the first check is in.
 
 ### Consequences
 
@@ -20447,8 +20507,10 @@ events close together the second was a skip, so the one that mattered could be t
    credential header is refused when saved rather than never matching.
 8. **The task is reserved after the body is read and matches**, for every webhook task. The reservation
    used to be taken before the body, so an ignored or slow delivery would have turned a matching one
-   away. The path is still checked and a rate slot taken first. Edited filters or a rotated URL are
-   checked again under the reservation.
+   away. The path is still checked and a rate slot taken first. The task as it is once the body has been read
+   decides: its URL, its filters and then its run limit are read under the lock an edit takes, before the
+   reservation. So an edit made meanwhile lets a delivery in as well as keeping it out, and an ignored one
+   costs no run slot and records no skip. A slot taken before an edit added the filters is given back.
 9. **An ignored delivery answers 202** (`ignored`), so senders do not retry. It takes none of the 30 runs
    a minute; reading has its own bound of 300 a minute per task with filters. It leaves no history entry,
    which would push out the 100 real ones. The task counts them in memory with the path that failed,
@@ -20564,10 +20626,17 @@ not in the app, which trusted only the system's authorities.
   share sheet.
 - **Copied at once, off the main thread, into `no_backup/share-inbox`.** The read grant ends with the
   activity. A share is written as `<id>.part` and renamed when whole. One cut short by a kill keeps its
-  words and says its files are missing. Two copy threads and a two-minute limit keep an app that never
-  answers from stopping the next share.
-- **The inbox lets go last.** The page marks the words done once they are saved in the draft, and each file
-  once the tray's own storage holds it (`whenAttachmentKept`: its bytes while small, else its reference
+  words and says its files are missing.
+- **An app that never answers holds a place for two minutes at most.** Two shares copy at once. Asking for a type
+  or a name, opening and reading are all calls that can hang for good, and none can be woken for certain. So
+  at the limit a clock, not the copy, ends the share with the files that are whole, counts the rest as left
+  out, and frees its place. It cancels the request and closes the stream to let the thread go, and leaves
+  a thread that still hangs to its call. The limit of five waiting shares bounds those: a share that ended
+  this way waits for the person like any other.
+- **The inbox lets go last.** The page marks the words done once the draft with them is in the device's
+  storage (`newThreadDraftKept`), or the person sent or emptied it. In a full or blocked storage they are on
+  the screen alone, so the inbox keeps its copy until a later save lands. Each file is let go once the
+  tray's own storage holds it (`whenAttachmentKept`: its bytes while small, else its reference
   after the upload). An app killed before that asks again at the next start, for what is left. A share
   nobody placed goes after seven days.
 - **The person picks where, and presses Start.** The ordinary "New thread in…" chooser opens, with the wait a
@@ -20602,6 +20671,7 @@ It needs no new permission, and Android itself warns when such an authority is i
   profile only the owner can make (docs/mobile.md). The page's side is ready for it. Certificates need
   nothing there: iOS already trusts an installed root once the person turns on full trust for it.
 - Video and audio are not offered: the agents rein drives take pictures and files.
+- An app killed after the words were shown but not stored offers them again at the next start.
 - A share goes to a new thread's draft. Adding to an existing thread is left out until someone asks.
 
 **Rejected.** Handing the page the `content:` address (the grant dies with the activity, and the page would
@@ -20627,11 +20697,14 @@ app's own find nor a browser's reaches it.
   `~/.ssh/config` and its `Include`s. `ssh -G` cannot list hosts, and it evaluates `Match exec`, so opening
   a form would run commands.
 - **Reading is bounded.** Regular files only, asked before opening and again of the open file, without
-  blocking on a pipe. Each real path once, so a loop ends; 16 levels deep, as in OpenSSH; at most 128 files,
-  1 MiB of each and 500 names. On Windows an `Include` on a file server is skipped. What cannot be read is
+  blocking on a pipe. Each real path is read once and evaluated once for each set of blocks around it, so a
+  loop ends; 16 levels deep, as in OpenSSH; at most 128 files, 1 MiB of each, 512 evaluations and 500 names.
+  On Windows an `Include` on a file server is skipped. What cannot be read is
   left out in silence, since nothing depends on it.
 - **An `Include` inside a block counts for that block only**, as in `ssh`: a name in the included file is
-  offered when it matches the `Host` patterns around the `Include` too. Under a `Match` other than `Match
+  offered when it matches the `Host` patterns around the `Include` too, and a file included under several
+  blocks is asked under each. This holds inside an included file as well: after its own `Host` line, an
+  `Include` belongs to that block (`ssh_config(5)`: "conditional inclusion"). Under a `Match` other than `Match
   all`, only `ssh` could tell, so nothing from there is offered. Offering it would suggest names that then
   do not resolve.
 - **Names only.** Patterns, names the form would refuse or read as a user or a port, and computers already

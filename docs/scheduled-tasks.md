@@ -254,6 +254,8 @@ started or the filters changed, and which value the last one failed on; reload i
 to see new ones. The daemon reads at most 300 deliveries a minute for a task with
 filters (429 after that).
 
+If you edit the task while a delivery is arriving, the filters as you saved them decide.
+
 Filters are not a password: anyone with the URL can send a body that matches. A
 computer whose daemon is older than filters does not offer them. If you go back to
 such a daemon, it ignores saved filters and runs the task for every delivery.

@@ -227,9 +227,15 @@ pub enum WebhookStart {
     Rejected(String),
 }
 
-/// A webhook delivery whose path was accepted, for the task as it was then.
+/// A webhook delivery whose path was accepted. What the task asks for is read
+/// again when the delivery is decided: only what cannot change is kept here.
 pub struct WebhookAdmission {
-    task: ScheduleTask,
+    task_id: ScheduleTaskId,
+    /// The path the delivery came in on.
+    path: Option<String>,
+    /// The run slot taken before the body was read, when the task had no
+    /// filters then.
+    run_slot: Option<Instant>,
 }
 
 /// One service instance for the daemon.
@@ -721,15 +727,21 @@ impl ScheduleService {
             );
         }
         // With filters, the run slot is taken once a delivery matches.
-        let taken = if filters(&task).is_empty() {
-            self.take_delivery_slot(&task.task_id).await
+        let run_slot = if filters(&task).is_empty() {
+            let Some(slot) = self.take_delivery_slot(&task.task_id).await else {
+                return WebhookStart::RateLimited;
+            };
+            Some(slot)
+        } else if self.take_read_slot(&task.task_id).await.is_some() {
+            None
         } else {
-            self.take_read_slot(&task.task_id).await
-        };
-        if !taken {
             return WebhookStart::RateLimited;
-        }
-        WebhookStart::Start(Box::new(WebhookAdmission { task }))
+        };
+        WebhookStart::Start(Box::new(WebhookAdmission {
+            task_id: task.task_id,
+            path: task.webhook_path,
+            run_slot,
+        }))
     }
 
     /// Checks a delivery against the task's filters, reserves the task and
@@ -740,24 +752,44 @@ impl ScheduleService {
     /// is skipped with a reason. A delivery that does not match never holds
     /// it, and leaves no entry in the history, where it would push out the
     /// real runs: the task counts it instead (ADR-268).
+    ///
+    /// The task may have been edited, or its URL replaced, while the body was
+    /// read. The task as it is now decides, under the lock an edit takes and
+    /// before anything is counted for it: a run slot, or a skip.
     pub async fn deliver_webhook(
         &self,
         admission: WebhookAdmission,
         request: WebhookRequest,
     ) -> WebhookOutcome {
-        let accepted = admission.task;
-        if let Some(path) = webhook::failed_filter(filters(&accepted), &request) {
-            self.note_filtered(&accepted.task_id, path).await;
-            return WebhookOutcome::Filtered;
-        }
-        if !filters(&accepted).is_empty() && !self.take_delivery_slot(&accepted.task_id).await {
-            return WebhookOutcome::RateLimited;
-        }
-        let (task, reservation) = match self.admit(&accepted.task_id, Trigger::Webhook, None).await
-        {
+        let WebhookAdmission {
+            task_id,
+            path,
+            run_slot,
+        } = admission;
+        let admitted = {
+            let _write = self.write_lock(&task_id).await;
+            let current = self.inner.tasks.lock().await.get(&task_id).cloned();
+            let Some(task) = current.filter(|task| {
+                task.schedule.is_webhook() && task.enabled && task.webhook_path == path
+            }) else {
+                return WebhookOutcome::NotFound;
+            };
+            if let Some(path) = webhook::failed_filter(filters(&task), &request) {
+                if let Some(slot) = run_slot {
+                    self.return_delivery_slot(&task_id, slot).await;
+                }
+                self.note_filtered(&task_id, path).await;
+                return WebhookOutcome::Filtered;
+            }
+            if run_slot.is_none() && self.take_delivery_slot(&task_id).await.is_none() {
+                return WebhookOutcome::RateLimited;
+            }
+            self.admit_locked(task, Trigger::Webhook, None).await
+        };
+        let (task, reservation) = match admitted {
             Ok(admitted) => admitted,
             Err(AdmissionError::Busy(blocked)) => {
-                self.record_skip(&accepted.task_id, None, blocked, Trigger::Webhook)
+                self.record_skip(&task_id, None, blocked, Trigger::Webhook)
                     .await;
                 return WebhookOutcome::Skipped;
             }
@@ -766,19 +798,6 @@ impl ScheduleService {
             Err(AdmissionError::Pending) => return WebhookOutcome::Skipped,
             Err(_) => return WebhookOutcome::NotFound,
         };
-        // The URL may have been replaced, or the filters edited, while the
-        // body was read. The task runs as it is now, so what it asks for now
-        // decides.
-        if task.webhook_path != accepted.webhook_path {
-            return WebhookOutcome::NotFound;
-        }
-        if filters(&task) != filters(&accepted)
-            && let Some(path) = webhook::failed_filter(filters(&task), &request)
-        {
-            drop(reservation);
-            self.note_filtered(&task.task_id, path).await;
-            return WebhookOutcome::Filtered;
-        }
         let prompt = match render_prompt(&task.prompt, &request) {
             Ok(prompt) => prompt,
             Err(message) => return WebhookOutcome::Rejected(message),
@@ -1095,7 +1114,7 @@ impl ScheduleService {
     }
 
     /// Records one delivery against the rolling limit, or refuses it.
-    async fn take_delivery_slot(&self, task_id: &ScheduleTaskId) -> bool {
+    async fn take_delivery_slot(&self, task_id: &ScheduleTaskId) -> Option<Instant> {
         self.take_slot(
             task_id.as_str().to_owned(),
             WEBHOOK_RATE_LIMIT_PER_MINUTE as usize,
@@ -1103,14 +1122,24 @@ impl ScheduleService {
         .await
     }
 
+    /// Gives back a run slot that turned out to start nothing.
+    async fn return_delivery_slot(&self, task_id: &ScheduleTaskId, slot: Instant) {
+        let mut deliveries = self.inner.deliveries.lock().await;
+        if let Some(entries) = deliveries.get_mut(task_id.as_str())
+            && let Some(at) = entries.iter().position(|taken| *taken == slot)
+        {
+            entries.remove(at);
+        }
+    }
+
     /// Records one delivery whose body is read to check the task's filters,
     /// or refuses it.
-    async fn take_read_slot(&self, task_id: &ScheduleTaskId) -> bool {
+    async fn take_read_slot(&self, task_id: &ScheduleTaskId) -> Option<Instant> {
         self.take_slot(reads_key(task_id), WEBHOOK_READS_PER_MINUTE)
             .await
     }
 
-    async fn take_slot(&self, key: String, limit: usize) -> bool {
+    async fn take_slot(&self, key: String, limit: usize) -> Option<Instant> {
         let now = Instant::now();
         let cutoff = now - Duration::from_secs(60);
         let mut deliveries = self.inner.deliveries.lock().await;
@@ -1119,17 +1148,17 @@ impl ScheduleService {
             entries.pop_front();
         }
         if entries.len() >= limit {
-            return false;
+            return None;
         }
         entries.push_back(now);
-        true
+        Some(now)
     }
 
     /// Counts a delivery the task's filters ignored, and which one did.
     ///
     /// Only in memory, and announced with the task's next change: whoever
-    /// holds the URL decides how often this runs. A task that is saved from an
-    /// older read at the same moment may lose one count.
+    /// holds the URL decides how often this runs. The caller holds the task's
+    /// write lock, so no save from an older read loses the count.
     async fn note_filtered(&self, task_id: &ScheduleTaskId, path: String) {
         let now = self.inner.clock.now();
         let mut tasks = self.inner.tasks.lock().await;
@@ -1176,6 +1205,18 @@ impl ScheduleService {
             .get(task_id)
             .cloned()
             .ok_or(AdmissionError::NotFound)?;
+        self.admit_locked(task, trigger, slot).await
+    }
+
+    /// [`Self::admit`] for `task` as read under its write lock, which the
+    /// caller still holds.
+    async fn admit_locked(
+        &self,
+        task: ScheduleTask,
+        trigger: Trigger,
+        slot: Option<DateTime<Utc>>,
+    ) -> Result<(ScheduleTask, Reservation), AdmissionError> {
+        let task_id = &task.task_id.clone();
         // A run that started but could not be written owns the task until its
         // retry lands; nothing new is admitted behind it.
         if lock(&self.inner.pending).contains_key(task_id) {

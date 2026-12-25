@@ -7,6 +7,7 @@ import { placesOf, useProjectGroups } from "@/features/projects/store";
 import { moveDraftTo } from "@/features/threads/groups";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
 import { projectKey } from "@/lib/grouping";
+import type { PullRequestStart } from "@/lib/pullStart";
 import {
   chatPlaces,
   connectedMachines,
@@ -46,12 +47,15 @@ export function machineTrigger(phone: boolean, t: TFunction<"dialogs">) {
 export function DraftMachineChip({
   preset,
   text,
+  pull,
   fallback,
   phone = false,
 }: {
   preset: NewThreadTarget | null;
   /** What is typed now, carried to the other computer's empty draft. */
   text: string;
+  /** The pull request it starts on now: it goes along, never left behind (ADR-266). */
+  pull?: PullRequestStart | undefined;
   fallback: ReactNode;
   /** Named the way the phone's heading names it. */
   phone?: boolean;
@@ -128,6 +132,7 @@ export function DraftMachineChip({
           places,
           ...(projectKeyForMemory ? { project: projectKeyForMemory } : {}),
           ...(text.trim() ? { carry: text } : {}),
+          ...(pull ? { pull } : {}),
         });
       }}
     />

@@ -121,7 +121,8 @@
     },
     "pull": {
       "note": "Empieza en #{{number}}, {{title}}",
-      "remove": "Empezar sin esta pull request"
+      "remove": "Empezar sin esta pull request",
+      "unsupported": "El rein de este ordenador es demasiado antiguo para empezar en una pull request. Actualízalo o empieza sin #{{number}}."
     },
     "chooser": {
       "title": "Nuevo hilo en…",

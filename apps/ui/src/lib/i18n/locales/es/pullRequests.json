@@ -90,6 +90,7 @@
     "label": "Pull request",
     "failed": "No se cargó este pull request",
     "noDetail": "La forja no devolvió ningún detalle.",
+    "notRead": "No se pudo volver a leer #{{number}}, así que esta página puede estar desactualizada.",
     "back": "Volver a la lista",
     "breadcrumb": "Ruta de navegación",
     "commits_one": "{{count, number}} commit",
@@ -98,6 +99,7 @@
     "openedBy": "abierto por {{author}} {{when}}",
     "openedByNow": "abierto por {{author}} ahora mismo",
     "onForge": "{{repo}} en {{forge}}",
+    "stateUnknown": "Estado desconocido",
     "openOn": "Abrir en {{forge}}"
   },
   "tabs": {
@@ -112,6 +114,7 @@
     "noDescription": "Sin descripción.",
     "loading": "Cargando comentarios…",
     "failed": "No se cargaron los comentarios",
+    "notRead": "No se pudieron volver a leer los comentarios, así que pueden faltar los más recientes.",
     "sending": "enviando…",
     "line": "línea {{line}}",
     "resolved": "Resuelto",
@@ -189,6 +192,7 @@
   },
   "actions": {
     "loading": "Cargando lo que puedes hacer",
+    "reading": "Leyendo qué pasó…",
     "failed": "No se cargó lo que puedes hacer aquí.",
     "moved": "Se subieron commits nuevos desde que abriste esta página.",
     "reload": "Mostrarlos",
@@ -221,7 +225,8 @@
     "approving": "Aprobando…",
     "requestChanges": "Pedir cambios",
     "requesting": "Pidiendo…",
-    "requestNeedsBody": "Escribe primero qué debe cambiar",
+    "requestNeedsBody": "Para pedir cambios, escribe primero qué debe cambiar.",
+    "resolveBlocked": "Las conversaciones no se pueden resolver aquí. {{reason}}",
     "block": {
       "unsupported": "{{forge}} no ofrece esto en su API.",
       "not_permitted": "Esta cuenta no puede hacerlo en este repositorio.",
@@ -268,7 +273,7 @@
     "reviewWithoutComment": "Tu revisión cuenta, pero su comentario no se publicó.",
     "reviewWithoutCommentBody": "El texto sigue en el cuadro. Publícalo como comentario.",
     "actFailed": "Nada cambió en #{{number}}.",
-    "actUnknown": "No se sabe qué pasó con #{{number}}. La página muestra su estado actual.",
+    "actUnknown": "No se sabe qué pasó con #{{number}}. La página mostrará su estado en cuanto pueda leerlo.",
     "openThread": "Abrir hilo"
   },
   "linked": {

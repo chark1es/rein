@@ -25,6 +25,7 @@ import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatS
 import { showComputerMove, useComputerMove } from "@/features/threads/computerMove";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
 import { closeGroupDialog, useGroupDialog } from "@/features/threads/groupDialogs";
+import { askToRunSetup, useSetupAsked } from "@/features/worktrees/worktreeSetup";
 import { ensureNamespaces, type Namespace } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { RegionBoundary } from "./ErrorBoundaries";
@@ -611,8 +612,8 @@ export function SettingsPage(props: { section?: string | undefined }) {
 }
 
 /**
- * Move to project and Ask a side question (ADR-112), and the thread group
- * dialogs (ADR-145). Nothing mounts until one is asked for; while the code
+ * Move to project and Ask a side question (ADR-112), the thread group
+ * dialogs (ADR-145) and Run setup (ADR-266). Nothing mounts until one is asked for; while the code
  * arrives, or when it did not, the dialog already shows its title, so the
  * person sees their click land.
  */
@@ -622,24 +623,28 @@ export function ThreadExtrasDialogs() {
   const computer = useComputerMove();
   const asking = useSideChatAsk();
   const grouping = useGroupDialog();
-  const opener = useModalOpener(Boolean(computer || moving || asking || grouping));
-  if (!computer && !moving && !asking && !grouping) return null;
+  const setup = useSetupAsked();
+  const opener = useModalOpener(Boolean(computer || moving || asking || grouping || setup));
+  if (!computer && !moving && !asking && !grouping && !setup) return null;
   const title = computer
     ? t("sidebar:computerMove.title")
     : moving
       ? t("sidebar:extras.moveTitle")
       : asking
         ? t("thread:sideChat.askTitle")
-        : grouping?.kind === "rename"
-          ? t("sidebar:groups.renameDialog.title")
-          : grouping?.kind === "unpin"
-            ? t("sidebar:groups.unpin")
-            : t("sidebar:groups.dialog.addTitle");
+        : setup
+          ? t("thread:worktreeSetup.title")
+          : grouping?.kind === "rename"
+            ? t("sidebar:groups.renameDialog.title")
+            : grouping?.kind === "unpin"
+              ? t("sidebar:groups.unpin")
+              : t("sidebar:groups.dialog.addTitle");
   const close = () => {
     showComputerMove(null);
     closeMoveThread();
     closeSideChatAsk();
     closeGroupDialog();
+    askToRunSetup(null);
   };
   const dismissError = () => {
     threadExtras.reset();

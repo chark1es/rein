@@ -7,6 +7,9 @@ import java.io.RandomAccessFile
 import java.util.Locale
 import java.util.Properties
 import java.util.UUID
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 /**
  * What rein accepts from another app's share (ADR-270), kept free of Android
@@ -168,7 +171,10 @@ class ShareInbox(
     }
   }
 
-  /** One share being copied in. Only the thread that began it uses it. */
+  /**
+   * One share being copied in, by the thread that began it. Another one may
+   * [finish] it meanwhile; what the copy still brings is then dropped.
+   */
   inner class Writing internal constructor(
     private val id: String,
     private val folder: File,
@@ -177,6 +183,7 @@ class ShareInbox(
   ) {
     private val files = mutableListOf<SharedFile>()
     private val deadline = now() + COPY_MS
+    @Volatile private var finished = false
 
     /** Copies one file, or leaves it out: too large, too slow, empty or unreadable. */
     fun add(name: String?, type: String, open: () -> InputStream?): Boolean {
@@ -192,12 +199,14 @@ class ShareInbox(
           // The other app's provider can throw anything, a refused grant included.
           0L
         }
-      if (size == 0L) {
-        target.delete()
-        return false
+      synchronized(this@ShareInbox) {
+        if (size == 0L || finished) {
+          target.delete()
+          return false
+        }
+        files += SharedFile(key, ShareRules.fileName(name, key), type, size)
+        return true
       }
-      files += SharedFile(key, ShareRules.fileName(name, key), type, size)
-      return true
     }
 
     private fun copy(from: InputStream, target: File): Long {
@@ -209,7 +218,7 @@ class ShareInbox(
           size += count
           // Counted here: a size the other app states is only its word.
           if (size > maxFileBytes || used() + count > maxInboxBytes) throw IOException("too large")
-          if (now() > deadline) throw IOException("too slow")
+          if (finished || now() > deadline) throw IOException("too slow")
           out.write(buffer, 0, count)
           count = from.read(buffer)
         }
@@ -217,18 +226,23 @@ class ShareInbox(
       return size
     }
 
-    /** Makes the share visible to [pending]. */
+    /** Makes the share visible to [pending], with the files that are whole. Once. */
     fun finish() {
-      val share = Share(id, text, files.toList(), offered - files.size)
       synchronized(this@ShareInbox) {
-        val whole =
+        if (finished) return
+        finished = true
+        val share = Share(id, text, files.toList(), offered - files.size)
+        // A file that is still being copied is not one of them.
+        val whole = files.map { it.key.toString() } + LIST
+        for (file in folder.listFiles().orEmpty()) if (file.name !in whole) file.delete()
+        val saved =
           try {
             write(folder, share)
             folder.renameTo(File(root, id))
           } catch (error: IOException) {
             false
           }
-        if (!whole) {
+        if (!saved) {
           folder.deleteRecursively()
           refused += 1
         }
@@ -361,11 +375,104 @@ class ShareInbox(
     const val CHUNK = 1024 * 1024
     private const val COPY_BUFFER = 256 * 1024
     /** How long another app may take to hand over one share. */
-    private const val COPY_MS = 2 * 60 * 1000L
+    internal const val COPY_MS = 2 * 60 * 1000L
     /** A share nobody placed is dropped at the first start after this. */
     private const val KEEP_MS = 7 * 24 * 60 * 60 * 1000L
     private const val PART = ".part"
     private const val LIST = "share.properties"
     private val ID = Regex("[0-9]{13}-[0-9a-f]{8}")
+  }
+}
+
+/**
+ * Copies shares, [places] at a time and each for at most [limitMs] (ADR-270).
+ *
+ * Another app can leave any call to it unanswered: the type, the name, the
+ * open or a read. Nothing here can be sure to wake such a call, so at the
+ * limit the share ends without it and its place is free; the thread is left
+ * to the call. The inbox bounds how many there can be: a share that ended
+ * this way waits for the person like any other.
+ */
+class ShareCopies(
+  private val limitMs: Long = ShareInbox.COPY_MS,
+  private val places: Int = 2,
+  private val waiting: Int = ShareRules.MAX_SHARES,
+) {
+  private val clock =
+    ScheduledThreadPoolExecutor(1) { task -> Thread(task, "share-limit").apply { isDaemon = true } }
+      .apply { removeOnCancelPolicy = true }
+  private val queue = ArrayDeque<Copy>()
+  private var busy = 0
+
+  /** Runs [work] on a thread of its own, now or once a place is free. False when too many wait. */
+  fun start(work: (Copy) -> Unit): Boolean {
+    synchronized(this) {
+      if (busy >= places && queue.size >= waiting) return false
+      queue.addLast(Copy(work))
+    }
+    next()
+    return true
+  }
+
+  private fun next() {
+    val copy =
+      synchronized(this) {
+        if (busy >= places) return
+        val first = queue.removeFirstOrNull() ?: return
+        busy += 1
+        first
+      }
+    copy.run()
+  }
+
+  inner class Copy internal constructor(private val work: (Copy) -> Unit) {
+    private val ends = mutableListOf<() -> Unit>()
+    private val cuts = mutableListOf<() -> Unit>()
+    private var over = false
+
+    /** Runs [action] once when the copy ends, whether it was done or cut off. */
+    fun atEnd(action: () -> Unit) {
+      if (!keep(ends, action)) action()
+    }
+
+    /** Runs [action] when the copy is cut off, to wake a call that hangs. */
+    fun onCut(action: () -> Unit) {
+      if (!keep(cuts, action)) attempt(action)
+    }
+
+    private fun keep(list: MutableList<() -> Unit>, action: () -> Unit): Boolean =
+      synchronized(this) { !over && list.add(action) }
+
+    internal fun run() {
+      val limit = clock.schedule({ end(cut = true) }, limitMs, TimeUnit.MILLISECONDS)
+      thread(isDaemon = true, name = "share-copy") {
+        attempt { work(this) }
+        limit.cancel(false)
+        end(cut = false)
+      }
+    }
+
+    private fun end(cut: Boolean) {
+      synchronized(this) {
+        if (over) return
+        over = true
+      }
+      ends.forEach(::attempt)
+      synchronized(this@ShareCopies) { busy -= 1 }
+      next()
+      // On a thread of its own: closing can hang like the call it is to end.
+      if (cut) thread(isDaemon = true, name = "share-cut") { cuts.forEach(::attempt) }
+    }
+
+    /** The other app's provider can throw anything, also when it is cancelled. */
+    private fun attempt(action: () -> Unit) {
+      try {
+        action()
+      } catch (error: IOException) {
+        return
+      } catch (error: RuntimeException) {
+        return
+      }
+    }
   }
 }

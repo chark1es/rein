@@ -12,6 +12,49 @@ const drafts = createSideDrafts<string>("rein.forge-comment.v1.", (value) =>
   typeof value === "string" && value !== "" ? value : null,
 );
 
+/**
+ * Words on their way to a forge: out of the box, and not known to be posted.
+ * An app that is closed meanwhile never hears how it went, so they are kept
+ * here until the answer.
+ */
+type Sent = { text: string; at: number };
+const sent = createSideDrafts<Sent>("rein.forge-sent.v1.", (value) => {
+  const entry = value as Partial<Sent> | null;
+  return typeof entry?.text === "string" && typeof entry.at === "number"
+    ? { text: entry.text, at: entry.at }
+    : null;
+});
+/** The ones this window waits for itself, by their key. */
+const waiting = new Set<string>();
+/** Longer than any request here may take: what is older has no window waiting for it. */
+export const SENT_WAIT_MS = 100_000;
+
+/** `text` was not posted after all: it comes back before what was typed since. */
+function putBack(parts: readonly string[], text: string): void {
+  const now = drafts.read(parts) ?? "";
+  drafts.write(parts, now.trim() === "" ? text : `${text}\n\n${now}`);
+  // Stored here before it is dropped there.
+  drafts.flush();
+}
+
+/** Brings back an account's words whose window closed before the answer came. */
+function bringBackSent(accountId: string): void {
+  let next = Number.POSITIVE_INFINITY;
+  for (const { rest, value } of sent.list([accountId])) {
+    const parts = [accountId, ...rest];
+    if (waiting.has(JSON.stringify(parts))) continue;
+    const left = value.at + SENT_WAIT_MS - Date.now();
+    if (left > 0) {
+      // Another window may still be waiting for it.
+      next = Math.min(next, left);
+      continue;
+    }
+    putBack(parts, value.text);
+    sent.write(parts, null);
+  }
+  if (Number.isFinite(next)) setTimeout(() => bringBackSent(accountId), next);
+}
+
 /** What a draft is posted on: a pull request, an issue or a Linear issue. */
 export function draftPlace(
   accountId: string,
@@ -24,7 +67,9 @@ export function draftPlace(
 
 /** Drops an account's drafts: without the account nothing can post them. */
 export function forgetAccountDrafts(accountId: string): void {
-  for (const { rest } of drafts.list([accountId])) drafts.write([accountId, ...rest], null);
+  for (const store of [drafts, sent]) {
+    for (const { rest } of store.list([accountId])) store.write([accountId, ...rest], null);
+  }
 }
 
 /**
@@ -34,6 +79,8 @@ export function forgetAccountDrafts(accountId: string): void {
 export function useCommentDrafts(place: readonly string[]) {
   const [, changed] = useReducer((count: number) => count + 1, 0);
   useEffect(() => drafts.subscribe(changed), []);
+  const accountId = place[0] ?? "";
+  useEffect(() => bringBackSent(accountId), [accountId]);
   const key = JSON.stringify(place);
   return useMemo(() => {
     const parts = JSON.parse(key) as string[];
@@ -44,13 +91,24 @@ export function useCommentDrafts(place: readonly string[]) {
       read,
       write,
       /**
-       * `text` was not posted after all: it comes back before what was typed
-       * since. Clear the draft when the text is sent, not when it is posted:
-       * by then nobody can tell its words from a new comment's.
+       * Takes `text` out of the box to post it, and answers how it went:
+       * unless it was posted, it comes back before what was typed since. The
+       * box is emptied now, not when it is posted: by then nobody can tell its
+       * words from a new comment's.
        */
-      restore: (text: string, reviewThread = "") => {
-        const now = read(reviewThread);
-        write(now.trim() === "" ? text : `${text}\n\n${now}`, reviewThread);
+      send: (text: string, reviewThread = ""): ((posted: boolean) => void) => {
+        const at = [...parts, reviewThread];
+        const own = JSON.stringify(at);
+        waiting.add(own);
+        sent.write(at, { text, at: Date.now() });
+        // Written now: closing the app may be the next thing that happens.
+        sent.flush();
+        write("", reviewThread);
+        return (posted) => {
+          waiting.delete(own);
+          if (!posted) putBack(at, text);
+          sent.write(at, null);
+        };
       },
     };
   }, [key]);

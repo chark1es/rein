@@ -2,11 +2,12 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { McpRequest, McpServerView, ResponseBody } from "@/gen";
+import type { McpRequest, McpServerView, McpSignIn, ResponseBody } from "@/gen";
 import { ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 import { setLibrarySelected } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
+import { pauseBeforeConfirming } from "@/test/twoStep";
 import { serverStatus } from "./labels";
 import { McpPage } from "./McpPage";
 import { applyMcpEvent, loadMcpServers, resetMcpStore, setMcpRequesterForTests } from "./store";
@@ -50,16 +51,14 @@ async function show(
   return requests;
 }
 
-const started: ResponseBody = {
-  type: "mcp_sign_in",
-  sign_in: {
-    server: "linear",
-    authorization_url: page,
-    host: "auth.linear.test",
-    redirect_uri: "http://127.0.0.1:41873/callback",
-    expires_at: "2026-12-11T10:10:00.000Z",
-  },
+const link: McpSignIn = {
+  server: "linear",
+  authorization_url: page,
+  host: "auth.linear.test",
+  redirect_uri: "http://127.0.0.1:41873/callback",
+  expires_at: "2026-12-11T10:10:00.000Z",
 };
+const started: ResponseBody = { type: "mcp_sign_in", sign_in: link };
 
 const refusal = (message: string) =>
   new ReinRequestError({ code: "invalid_request", message, hint: null });
@@ -133,6 +132,70 @@ describe("Signing in to an MCP server", () => {
     expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
   });
 
+  it("can always start again, as after a sign-in declined on that computer", async () => {
+    let links = 0;
+    const requests = await show((request) => {
+      if (request.type !== "sign_in") return undefined;
+      links += 1;
+      if (links === 3) return refusal("the server took too long");
+      return {
+        type: "mcp_sign_in",
+        sign_in: { ...link, authorization_url: `${page}${links}` },
+      };
+    });
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    await press("Sign in");
+    await press("Start again");
+    await press("Open sign-in page");
+    expect(open).toHaveBeenLastCalledWith(`${page}2`, "_blank", "noopener,noreferrer");
+    // One that cannot start leaves the daemon waiting for the one before.
+    await press("Start again");
+    expect(screen.getByRole("alert").textContent).toContain("took too long");
+    await press("Open sign-in page");
+    expect(open).toHaveBeenLastCalledWith(`${page}2`, "_blank", "noopener,noreferrer");
+    expect(requests.filter((request) => request.type === "sign_in")).toHaveLength(3);
+  });
+
+  it("takes the link away once it ran out, and says so", async () => {
+    vi.useFakeTimers();
+    try {
+      await show((request) =>
+        request.type === "sign_in"
+          ? {
+              type: "mcp_sign_in",
+              sign_in: { ...link, expires_at: new Date(Date.now() + 120_000).toISOString() },
+            }
+          : undefined,
+      );
+      await press("Sign in");
+      await act(async () => vi.advanceTimersByTime(90_000));
+      expect(screen.getByRole("button", { name: "Copy link" })).toBeTruthy();
+      await act(async () => vi.advanceTimersByTime(60_000));
+      expect(screen.queryByRole("button", { name: "Copy link" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Open sign-in page" })).toBeNull();
+      expect(screen.getByText(/This sign-in ran out/)).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Start again" })).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says when the link was not copied", async () => {
+    vi.stubGlobal("navigator", {
+      ...navigator,
+      clipboard: { writeText: () => Promise.reject(new Error("denied")) },
+    });
+    try {
+      await show((request) => (request.type === "sign_in" ? started : undefined));
+      await press("Sign in");
+      await press("Copy link");
+      expect(screen.getByRole("alert").textContent).toContain("could not be copied");
+      expect(screen.queryByRole("button", { name: "Copied" })).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("follows a sign-in that a browser on that computer finished", async () => {
     await show((request) => (request.type === "sign_in" ? started : undefined));
     await press("Sign in");
@@ -157,7 +220,11 @@ describe("Signing in to an MCP server", () => {
       { ...server, status: "ready", last_error: null, sign_in: "signed_in" },
     );
     await press("Sign out");
+    expect(screen.getByText(/cannot use linear until you sign in again/)).toBeTruthy();
+    // A double click ends where the button now says Confirm.
+    await press("Confirm sign-out");
     expect(requests.some((request) => request.type === "sign_out")).toBe(false);
+    await pauseBeforeConfirming();
     await press("Confirm sign-out");
     expect(requests).toContainEqual({ type: "sign_out", name: "linear" });
     expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();

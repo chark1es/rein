@@ -4,15 +4,12 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.CancellationSignal
 import android.provider.OpenableColumns
 import androidx.core.content.IntentCompat
 import java.io.File
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 
 /**
  * Takes what another app shares into rein (ADR-270): text, links and files
@@ -29,10 +26,8 @@ object ShareIntake {
   /** The interface's reads. A copy never holds them up. */
   val reads: ExecutorService = Executors.newSingleThreadExecutor()
 
-  /** Copies. Two, so one app that never answers does not stop the next share. */
-  private val copies =
-    ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(ShareRules.MAX_SHARES))
-      .apply { allowCoreThreadTimeOut(true) }
+  /** An app that never answers holds a place for two minutes, and never the next share. */
+  private val copies = ShareCopies()
 
   /** The one inbox of this process. Reads the disk: never on the main thread. */
   @Synchronized
@@ -64,13 +59,8 @@ object ShareIntake {
         // Extras that do not unpack, or are not what they say.
         null
       }
-    try {
-      if (offer == null) throw RejectedExecutionException()
-      copies.execute {
-        store(app, offer)
-        received()
-      }
-    } catch (error: RejectedExecutionException) {
+    val started = offer != null && copies.start { copy -> store(app, offer, copy, received) }
+    if (!started) {
       reads.execute {
         inbox(app).refuse()
         received()
@@ -101,21 +91,35 @@ object ShareIntake {
     )
   }
 
-  private fun store(app: Context, offer: Offer) {
+  private fun store(app: Context, offer: Offer, copy: ShareCopies.Copy, received: () -> Unit) {
     val text = ShareRules.words(offer.subject, offer.body)
     // Nothing at all in it: said as a share that could not be added.
     if (text == null && offer.offered == 0) {
       inbox(app).refuse()
+      copy.atEnd(received)
       return
     }
-    val writing = inbox(app).begin(text, offer.offered) ?: return
+    val writing = inbox(app).begin(text, offer.offered)
+    if (writing == null) {
+      copy.atEnd(received)
+      return
+    }
+    copy.atEnd {
+      writing.finish()
+      received()
+    }
     val resolver = app.contentResolver
+    val cancel = CancellationSignal()
+    copy.onCut(cancel::cancel)
     for (uri in offer.streams) {
       if (!mayRead(app, uri)) continue
       val type = ShareRules.mediaType(typeOf(resolver, uri), offer.type) ?: continue
-      writing.add(nameOf(resolver, uri), type) { resolver.openInputStream(uri) }
+      writing.add(nameOf(resolver, uri, cancel), type) {
+        // `openInputStream`, with a way to call it off.
+        val stream = resolver.openAssetFileDescriptor(uri, "r", cancel)?.createInputStream()
+        stream?.also { copy.onCut(it::close) }
+      }
     }
-    writing.finish()
   }
 
   private fun mayRead(app: Context, uri: Uri): Boolean {
@@ -136,9 +140,10 @@ object ShareIntake {
       null
     }
 
-  private fun nameOf(resolver: ContentResolver, uri: Uri): String? =
+  private fun nameOf(resolver: ContentResolver, uri: Uri, cancel: CancellationSignal): String? =
     try {
-      resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+      val name = arrayOf(OpenableColumns.DISPLAY_NAME)
+      resolver.query(uri, name, null, null, null, cancel)?.use {
         if (it.moveToFirst() && it.columnCount > 0) it.getString(0) else null
       }
     } catch (error: RuntimeException) {

@@ -318,7 +318,9 @@ pub async fn open_pr_idempotent(
         .await
     {
         Ok(pr) => return Ok(pr),
-        Err(error @ (ForgeError::Conflict(_) | ForgeError::Network(_))) => error,
+        Err(
+            error @ (ForgeError::Conflict(_) | ForgeError::Network(_) | ForgeError::Unanswered(_)),
+        ) => error,
         Err(error) => return Err(error),
     };
     // Without the pushed commit nothing proves a listed PR is this one.

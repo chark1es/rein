@@ -3654,6 +3654,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "hkdf",
+ "hyper-util",
  "keyring",
  "libc",
  "rand 0.9.5",

@@ -57,6 +57,8 @@ futures = "0.3.34"
 getrandom = "0.3.4"
 hex = "0.4.3"
 hkdf = "0.12.4"
+# Named only to ask which proxy reqwest will use (rein-mcp sign-ins).
+hyper-util = { version = "0.1.22", default-features = false, features = ["client-proxy"] }
 iana-time-zone = "0.1.65"
 minisign-verify = "0.3.2"
 # Raw deflate for bulk frames inside the Noise channel (ADR-211); pure Rust, so

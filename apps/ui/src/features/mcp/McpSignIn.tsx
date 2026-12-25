@@ -1,11 +1,23 @@
 import { CheckCircle2Icon, KeyRoundIcon } from "lucide-react";
 import { type FormEvent, useId, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { TwoStepNote, useTwoStep } from "@/components/common/twoStep";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { McpServerView, McpSignIn } from "@/gen";
+import { useNow } from "@/hooks/use-now";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { finishMcpSignIn, signOutMcpServer, startMcpSignIn } from "./store";
+
+/** How long the daemon waits for a sign-in (`SIGN_IN_TTL`), if its clock is not this device's. */
+const SIGN_IN_WAIT_MS = 10 * 60_000;
+
+/** When the link stops working, by this device's clock. */
+function endOf(signIn: McpSignIn): number {
+  const now = Date.now();
+  const end = Date.parse(signIn.expires_at);
+  return end > now && end <= now + SIGN_IN_WAIT_MS ? end : now + SIGN_IN_WAIT_MS;
+}
 
 /**
  * Signing in to a server that needs OAuth (ADR-265), from any device.
@@ -14,11 +26,15 @@ import { finishMcpSignIn, signOutMcpServer, startMcpSignIn } from "./store";
  * the sign-in finishes by itself and the row hears of it as a status event;
  * anywhere else the person pastes that address. The field can be opened
  * without starting again: a phone may have reloaded rein while its browser
- * was in front, and the daemon still waits.
+ * was in front, and the daemon still waits. A sign-in that was declined over
+ * there says nothing here, so starting again is always offered.
  */
 export function McpSignInCard({ server, host }: { server: McpServerView; host: string }) {
   const { t } = useTranslation(["library", "common"]);
-  const [signIn, setSignIn] = useState<McpSignIn | null>(null);
+  const [started, setStarted] = useState<{ signIn: McpSignIn; end: number } | null>(null);
+  const now = useNow();
+  const ranOut = started !== null && now >= started.end;
+  const signIn = ranOut ? null : (started?.signIn ?? null);
   const [pasting, setPasting] = useState(false);
   const [address, setAddress] = useState("");
   const [busy, setBusy] = useState<"start" | "finish" | null>(null);
@@ -31,10 +47,12 @@ export function McpSignInCard({ server, host }: { server: McpServerView; host: s
     setBusy("start");
     setError(null);
     setCopied(false);
+    // The link before stays until there is another: a start that fails leaves
+    // the daemon waiting for that one.
     const result = await startMcpSignIn(server.name);
     setBusy(null);
     if (result.ok) {
-      setSignIn(result.signIn);
+      setStarted({ signIn: result.signIn, end: endOf(result.signIn) });
       setPasting(true);
       setAddress("");
     } else setError(result.message);
@@ -49,6 +67,17 @@ export function McpSignInCard({ server, host }: { server: McpServerView; host: s
     setBusy(null);
     // The address stays in the field: a bad copy is fixed there.
     if (message !== null) setError(message);
+  };
+
+  const copy = async (link: string) => {
+    setError(null);
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+      setError(t("mcp.signIn.copyFailed"));
+    }
   };
 
   return (
@@ -76,28 +105,33 @@ export function McpSignInCard({ server, host }: { server: McpServerView; host: s
               <Button
                 variant="secondary"
                 disabled={!navigator.clipboard}
-                onClick={() =>
-                  void navigator.clipboard
-                    .writeText(signIn.authorization_url)
-                    .then(() => setCopied(true))
-                }
+                onClick={() => void copy(signIn.authorization_url)}
               >
                 {copied ? t("common:copied") : t("mcp.signIn.copy")}
               </Button>
             </>
-          ) : (
-            <>
-              <Button disabled={busy !== null} onClick={() => void start()}>
-                {busy === "start" ? t("mcp.signIn.starting") : t("mcp.signIn.start")}
-              </Button>
-              {pasting ? null : (
-                <Button variant="ghost" onClick={() => setPasting(true)}>
-                  {t("mcp.signIn.paste")}
-                </Button>
-              )}
-            </>
+          ) : null}
+          <Button
+            key="start"
+            variant={signIn ? "ghost" : "default"}
+            disabled={busy !== null}
+            onClick={() => void start()}
+          >
+            {busy === "start"
+              ? t("mcp.signIn.starting")
+              : started
+                ? t("mcp.signIn.again")
+                : t("mcp.signIn.start")}
+          </Button>
+          {pasting ? null : (
+            <Button variant="ghost" onClick={() => setPasting(true)}>
+              {t("mcp.signIn.paste")}
+            </Button>
           )}
         </div>
+        <p role="status" className={ranOut ? "q-muted mt-2 text-xs" : "sr-only"}>
+          {ranOut ? t("mcp.signIn.ranOut") : null}
+        </p>
         {pasting ? (
           <form className="mt-3" onSubmit={(event) => void finish(event)}>
             <p id={hint} className="q-muted text-xs">
@@ -131,16 +165,6 @@ export function McpSignInCard({ server, host }: { server: McpServerView; host: s
             {error}
           </p>
         ) : null}
-        {signIn && error ? (
-          <Button
-            variant="ghost"
-            className="mt-1"
-            disabled={busy !== null}
-            onClick={() => void start()}
-          >
-            {t("mcp.signIn.again")}
-          </Button>
-        ) : null}
       </div>
     </section>
   );
@@ -149,13 +173,12 @@ export function McpSignInCard({ server, host }: { server: McpServerView; host: s
 /** The sign-in a computer holds, and the way out of it. */
 export function McpSignedIn({ server, host }: { server: McpServerView; host: string }) {
   const { t } = useTranslation(["library", "common"]);
-  const [confirming, setConfirming] = useState(false);
+  const step = useTwoStep<"signOut">(server.id);
   const [busy, setBusy] = useState(false);
   const signOut = async () => {
     setBusy(true);
     await signOutMcpServer(server.name);
     setBusy(false);
-    setConfirming(false);
   };
   return (
     <div className="mcp-field">
@@ -163,19 +186,23 @@ export function McpSignedIn({ server, host }: { server: McpServerView; host: str
       <dd className="flex flex-wrap items-center gap-2">
         <CheckCircle2Icon className="q-icon s14" aria-hidden />
         <span className="min-w-0 grow">{t("mcp.signIn.signedIn", { host })}</span>
-        {confirming ? (
-          <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>
+        {step.armed ? (
+          <Button key="cancel" size="sm" variant="ghost" {...step.cancel}>
             {t("common:cancel")}
           </Button>
         ) : null}
         <Button
+          key="signOut"
           size="sm"
-          variant={confirming ? "destructive" : "secondary"}
+          variant={step.armed ? "destructive" : "secondary"}
           disabled={busy}
-          onClick={() => (confirming ? void signOut() : setConfirming(true))}
+          {...step.button("signOut", () => void signOut())}
         >
-          {t(confirming ? "mcp.signIn.confirmSignOut" : "mcp.signIn.signOut")}
+          {t(step.armed ? "mcp.signIn.confirmSignOut" : "mcp.signIn.signOut")}
         </Button>
+        <TwoStepNote id={step.noteId("signOut")} className="q-muted m-0 basis-full text-xs">
+          {step.armed ? t("mcp.signIn.signOutEffect", { host, name: server.name }) : null}
+        </TwoStepNote>
       </dd>
     </div>
   );

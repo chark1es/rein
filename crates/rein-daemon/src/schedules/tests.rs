@@ -1278,6 +1278,81 @@ async fn an_edit_or_a_new_url_while_the_body_is_read_decides() {
     );
 }
 
+/// The run slots a task's deliveries hold now.
+async fn run_slots(fixture: &Fixture, task: &ScheduleTask) -> usize {
+    let deliveries = fixture.service.inner.deliveries.lock().await;
+    deliveries
+        .get(task.task_id.as_str())
+        .map_or(0, |at| at.len())
+}
+
+/// The filters as they are when a delivery is decided choose, whichever way
+/// the edit went, and one they ignore spends nothing.
+#[tokio::test]
+async fn an_edit_while_the_body_is_read_decides_before_anything_is_counted() {
+    let (harness, gate) = FakeHarness::new().with_start_gate();
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(harness, clock).await;
+    let (task, secret) = opened_only(&fixture).await;
+    let reading = async || match fixture.service.begin_webhook(&secret).await {
+        WebhookStart::Start(admission) => *admission,
+        _ => panic!("the delivery is read"),
+    };
+    let only = async |actions: &[&str]| {
+        let mut edit = task.draft();
+        edit.webhook_filters = Some(
+            actions
+                .iter()
+                .map(|action| filter("body.action", WebhookFilterOp::Equals, action))
+                .collect(),
+        );
+        fixture
+            .service
+            .update(&task.task_id, edit)
+            .await
+            .expect("update");
+    };
+    let deliver = async |admission, action| {
+        fixture
+            .service
+            .deliver_webhook(admission, event(&secret, action))
+            .await
+    };
+
+    // It matched when it came in, and does not any more.
+    let admission = reading().await;
+    only(&["closed"]).await;
+    assert_eq!(deliver(admission, "opened").await, WebhookOutcome::Filtered);
+    assert_eq!(run_slots(&fixture, &task).await, 0);
+
+    // There was no filter when it came in, so its slot was taken then.
+    only(&[]).await;
+    let admission = reading().await;
+    assert_eq!(run_slots(&fixture, &task).await, 1);
+    only(&["closed"]).await;
+    assert_eq!(deliver(admission, "opened").await, WebhookOutcome::Filtered);
+    assert_eq!(run_slots(&fixture, &task).await, 0, "it is given back");
+
+    // The other way round: the edit makes it the event the task waits for.
+    only(&["opened"]).await;
+    let admission = reading().await;
+    only(&["closed"]).await;
+    assert_eq!(deliver(admission, "closed").await, WebhookOutcome::Accepted);
+    assert_eq!(run_slots(&fixture, &task).await, 1);
+
+    // While that run is starting, an ignored one is no skip either.
+    only(&["opened"]).await;
+    let admission = reading().await;
+    only(&["closed"]).await;
+    assert_eq!(deliver(admission, "opened").await, WebhookOutcome::Filtered);
+    assert_eq!(run_slots(&fixture, &task).await, 1);
+
+    gate.release();
+    let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+}
+
 #[tokio::test]
 async fn filters_are_stored_kept_by_an_older_client_and_cleared_by_name() {
     let clock = Arc::new(ManualClock::at(Utc::now()));
@@ -4128,7 +4203,13 @@ async fn deleting_a_task_forgets_its_rate_window_and_lock() {
         ))
         .await
         .expect("create");
-    assert!(fixture.service.take_delivery_slot(&task.task_id).await);
+    assert!(
+        fixture
+            .service
+            .take_delivery_slot(&task.task_id)
+            .await
+            .is_some()
+    );
     assert_eq!(fixture.service.inner.deliveries.lock().await.len(), 1);
 
     // The delete takes the task's write lock, which used to stay behind.
