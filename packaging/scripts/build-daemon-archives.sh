@@ -49,6 +49,16 @@ elif [[ "${TARGET}" == universal-apple-darwin ]]; then
 else
   cargo build --release --locked -p rein-daemon --target "${TARGET}"
   cp "${ROOT}/target/${TARGET}/release/reind${EXE}" "${BUNDLE}/reind${EXE}"
+  # The musl build is what SSH installs copy to any x86_64 server, so it must
+  # need no loader or library there. Releases up to 2.9.0 named Alpine's loader
+  # and did not start on glibc systems.
+  if [[ "${TARGET}" == *linux-musl ]]; then
+    if ! headers="$(readelf -lW "${BUNDLE}/reind")" || grep -qw INTERP <<<"${headers}"; then
+      printf 'error: the %s build is not static: it needs a program loader\n' "${TARGET}" >&2
+      exit 1
+    fi
+    "${BUNDLE}/reind" --version
+  fi
 fi
 
 # The service files.

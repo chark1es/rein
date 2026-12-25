@@ -504,8 +504,9 @@ jobs:
           REIN_VERSION: ${{ needs.prepare.outputs.version }}
           CC_aarch64_unknown_linux_gnu: ${{ matrix.cross && 'aarch64-linux-gnu-gcc' || '' }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.cross && 'aarch64-linux-gnu-gcc' || '' }}
+          # Only compiles C. Linking with it names Alpine's loader in the binary,
+          # which then starts on no glibc system; Rust links musl by itself.
           CC_x86_64_unknown_linux_musl: ${{ matrix.musl && 'musl-gcc' || '' }}
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.musl && 'musl-gcc' || '' }}
         run: bash packaging/scripts/build-daemon-archives.sh "${{ matrix.target }}" dist/daemon
       - uses: actions/upload-artifact@v7
         with:
