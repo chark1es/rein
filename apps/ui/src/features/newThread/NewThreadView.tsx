@@ -121,8 +121,8 @@ import {
 import type { PullRequestStart } from "@/lib/pullStart";
 import {
   closeNewThread,
-  getClient,
   getState,
+  machineRef,
   newStartId,
   pushToast,
   startIdsSupported,
@@ -808,7 +808,7 @@ export function NewThreadView() {
   // and does not start: without it, the agent would work in the project's own
   // checkout.
   const pullBlock =
-    pull && !offline && getClient().prActions !== true
+    pull && !offline && machineRef(preset?.machine)?.client.prActions !== true
       ? t("newThread.pull.unsupported", { number: pull.number })
       : null;
   // One tray per host and draft slot, like the text: uploads made for one

@@ -153,6 +153,7 @@ vi.mock("./DraftMachineChip", async (importOriginal) => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => mock.client,
+  machineRef: () => ({ machine: "local", client: mock.client }),
   clientFor: () => mock.client,
   frontMachine: () => mock.state.focus ?? "local",
   store: {
