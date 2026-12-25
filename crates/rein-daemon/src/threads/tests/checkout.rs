@@ -1836,6 +1836,192 @@ mod pull_request {
         pull.manager.shutdown().await;
     }
 
+    /// Puts `script` in the place of the checkout's hook.
+    fn write_hook(pull: &Pull, script: &str) {
+        let hook = pull.path.join("hooks/post-checkout");
+        std::fs::write(hook, format!("#!/bin/sh\n{script}\n")).expect("hook");
+    }
+
+    /// Two people, or one on two devices, press Run setup. It runs once, and
+    /// so does the project's own.
+    #[tokio::test]
+    async fn two_requests_at_once_run_one_setup() {
+        let pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        let fork = pull
+            .manager
+            .fork_thread_as(&id, &pull.turn_id, None)
+            .await
+            .expect("fork")
+            .summary
+            .thread_id;
+        write_hook(&pull, "echo ran >> hook-ran");
+        let creator = Arc::clone(pull.manager.inner.worktrees.get().expect("creator"));
+        // Both have read that it is held before either may go on.
+        let folder = creator.hold_folder(&pull.path).await;
+        let requests = async {
+            tokio::join!(
+                pull.manager.set_up_worktree(&id),
+                pull.manager.set_up_worktree(&fork)
+            )
+        };
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(folder);
+        };
+        let ((first, second), ()) = tokio::join!(requests, release);
+        first.expect("the first runs it");
+        let told = second.expect_err("the second is told").to_string();
+        assert!(told.contains("already running"), "{told}");
+
+        // One that read it as held, and gets its turn after the setup.
+        let handle = pull.manager.inner.handle(&fork).await.expect("thread");
+        let late = pull
+            .manager
+            .inner
+            .run_held_setup(&creator, &handle, &pull.path);
+        late.await.expect("it is done");
+        let hooks = std::fs::read_to_string(pull.path.join("hook-ran")).expect("ran");
+        assert_eq!(hooks, "ran\n");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*pull.setups.0.lock().unwrap(), [pull.path.clone()]);
+        assert!(!pull.foreign(&id).await && !pull.foreign(&fork).await);
+        pull.manager.shutdown().await;
+    }
+
+    /// The device that asked went away while the hook ran.
+    #[tokio::test]
+    async fn a_setup_nobody_waits_for_is_recorded() {
+        let pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        write_hook(
+            &pull,
+            "echo ran >> hook-ran\nwhile [ ! -e go ]; do sleep 0.05; done",
+        );
+        let begun = pull.path.join("hook-ran");
+        tokio::select! {
+            _ = pull.manager.set_up_worktree(&id) => panic!("the hook waits"),
+            () = async {
+                while !begun.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        assert!(pull.manager.setup_held(&id).await);
+        pull.manager
+            .set_up_worktree(&id)
+            .await
+            .expect_err("it still runs");
+        std::fs::write(pull.path.join("go"), "").expect("go");
+        for _ in 0..200 {
+            if !pull.manager.setup_held(&id).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!pull.manager.setup_held(&id).await);
+        assert_eq!(std::fs::read_to_string(&begun).expect("ran"), "ran\n");
+        pull.manager.shutdown().await;
+    }
+
+    /// A message in a thread of the same folder waits for the setup that runs,
+    /// and does not hold the code back again afterwards.
+    #[tokio::test]
+    async fn a_message_during_the_setup_does_not_hold_the_code_again() {
+        let mut pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        let fork = pull
+            .manager
+            .fork_thread_as(&id, &pull.turn_id, None)
+            .await
+            .expect("fork")
+            .summary
+            .thread_id;
+        pull.events = pull.manager.subscribe();
+        write_hook(
+            &pull,
+            "touch hook-ran\nwhile [ ! -e go ]; do sleep 0.05; done",
+        );
+        let setup = tokio::spawn({
+            let (manager, id) = (pull.manager.clone(), id.clone());
+            async move { manager.set_up_worktree(&id).await }
+        });
+        let (begun, go) = (pull.path.join("hook-ran"), pull.path.join("go"));
+        while !begun.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            std::fs::write(&go, "").expect("go");
+        };
+        let (status, ()) = tokio::join!(pull.send(&fork), release);
+        assert_eq!(status, TurnStatus::Completed);
+        setup.await.expect("task").expect("set up");
+        assert!(!pull.sessions.last_is_held());
+        assert!(!crate::worktrees::git::is_held(&pull.path));
+        for thread in [&id, &fork] {
+            assert!(!pull.foreign(thread).await);
+            assert!(!pull.manager.setup_held(thread).await);
+        }
+        pull.manager.shutdown().await;
+    }
+
+    /// However git's mark and the records came apart, Run setup is offered
+    /// and ends it.
+    #[tokio::test]
+    async fn a_mark_that_the_records_do_not_know_of_has_a_way_out() {
+        use crate::worktrees::git as worktree_git;
+        let mut pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        pull.manager.set_up_worktree(&id).await.expect("set up");
+        assert!(!pull.manager.setup_held(&id).await);
+        let admin = worktree_git::registration_of(&pull.path).expect("registration");
+        worktree_git::hold(&admin).expect("mark");
+        assert!(!pull.foreign(&id).await);
+        assert!(pull.manager.setup_held(&id).await);
+        pull.manager.set_up_worktree(&id).await.expect("set up");
+        assert!(!worktree_git::is_held(&pull.path));
+        assert!(!pull.manager.setup_held(&id).await);
+
+        // The other way round, the next session marks it again.
+        let handle = pull.manager.inner.handle(&id).await.expect("thread");
+        if let Some(checkout) = handle.lock().await.meta.checkout.as_mut() {
+            checkout.foreign = Some(true);
+        }
+        pull.clear();
+        assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+        assert!(worktree_git::is_held(&pull.path) && pull.sessions.last_is_held());
+        assert!(pull.manager.setup_held(&id).await);
+        pull.manager.shutdown().await;
+    }
+
+    /// Whether there are Git LFS files to fetch could not be read. The setup
+    /// is still offered, and the next one does it all.
+    #[tokio::test]
+    async fn a_setup_that_could_not_look_is_offered_again() {
+        let pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        git(&pull.project(), &["config", "filter.lfs.smudge", "cat"]);
+        // The first run breaks the index, the second one mends it.
+        write_hook(
+            &pull,
+            r#"index=$(git rev-parse --git-path index)
+if [ -e kept ]; then mv kept "$index"; else mv "$index" kept; echo junk > "$index"; fi"#,
+        );
+        pull.manager
+            .set_up_worktree(&id)
+            .await
+            .expect_err("the listing failed");
+        assert!(pull.manager.setup_held(&id).await);
+        assert!(crate::worktrees::git::is_held(&pull.path));
+        assert!(pull.setups.0.lock().unwrap().is_empty());
+
+        pull.manager.set_up_worktree(&id).await.expect("set up");
+        assert!(!pull.manager.setup_held(&id).await);
+        assert!(!crate::worktrees::git::is_held(&pull.path));
+        pull.manager.shutdown().await;
+    }
+
     #[tokio::test]
     async fn a_removed_worktree_can_come_back_with_its_setup() {
         let pull = Pull::start(true, true).await;

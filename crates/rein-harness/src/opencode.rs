@@ -132,6 +132,31 @@ const NO_PROJECT_CONFIG: [(&str, &str); 2] = [
     ("OPENCODE_DISABLE_PROJECT_CONFIG", "1"),
 ];
 
+/// The person's formatters and language servers take their program from the
+/// project's own packages, and run after an edit without asking (ADR-266).
+/// Read in OpenCode 2.2.6 to 2.6.7: `false` in `OPENCODE_CONFIG_CONTENT` ranks
+/// above the person's files, and taking out the part that reads `formatter`
+/// also holds against an organisation's managed settings, which rank above
+/// that. It has no language servers yet; `lsp` is for the version that does.
+fn without_project_tools(config: &str) -> String {
+    let mut config = match serde_json::from_str(config) {
+        Ok(Value::Object(config)) => config,
+        _ => {
+            tracing::warn!("OPENCODE_CONFIG_CONTENT is not JSON and is left out for a fork's code");
+            serde_json::Map::new()
+        }
+    };
+    config.insert("formatter".into(), Value::Bool(false));
+    config.insert("lsp".into(), Value::Bool(false));
+    let mut plugins = match config.remove("plugins") {
+        Some(Value::Array(plugins)) => plugins,
+        _ => Vec::new(),
+    };
+    plugins.push("-opencode.config.formatter".into());
+    config.insert("plugins".into(), Value::Array(plugins));
+    Value::Object(config).to_string()
+}
+
 const SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1169,6 +1194,15 @@ pub fn provider_config(spec: &SessionSpec) -> Option<Value> {
 
 /// The `OPENCODE_CONFIG_CONTENT` value a session's child receives.
 pub fn config_content_for(spec: &SessionSpec) -> String {
+    let config = own_config_content(spec);
+    if spec.foreign {
+        without_project_tools(&config)
+    } else {
+        config
+    }
+}
+
+fn own_config_content(spec: &SessionSpec) -> String {
     if let Some(explicit) = spec.env_overrides.get(ENV_OPENCODE_CONFIG) {
         if !explicit.trim().is_empty() {
             return explicit.clone();
@@ -2408,6 +2442,32 @@ mod tests {
         assert_eq!(config["providers"]["cpa"]["settings"]["apiKey"], "secret");
         assert_eq!(config["providers"]["cpa"]["models"]["gpt-5.1"], json!({}));
         assert!(config_content_for(&spec).contains("\"cpa\""));
+    }
+
+    /// A stranger's code (ADR-266): no tool of the person's starts a program
+    /// that the project brings, whatever else is configured.
+    #[test]
+    fn a_strangers_project_brings_no_formatter_or_language_server() {
+        let explicit = r#"{"model":"a/b","formatter":true,"plugins":["mine"]}"#;
+        for (given, kept) in [
+            (None, json!({})),
+            (Some(explicit), json!({ "model": "a/b" })),
+            (Some("{ // not JSON\n}"), json!({})),
+        ] {
+            let mut spec = spec();
+            if let Some(given) = given {
+                let key = ENV_OPENCODE_CONFIG.to_owned();
+                spec.env_overrides.insert(key, given.into());
+            }
+            spec.foreign = true;
+            let config: Value = serde_json::from_str(&config_content_for(&spec)).expect("JSON");
+            assert_eq!(config["formatter"], json!(false));
+            assert_eq!(config["lsp"], json!(false));
+            let plugins = config["plugins"].as_array().expect("plugins");
+            assert_eq!(plugins.last(), Some(&json!("-opencode.config.formatter")));
+            assert_eq!(plugins.len(), usize::from(kept != json!({})) + 1);
+            assert_eq!(config.get("model"), kept.get("model"));
+        }
     }
 
     #[test]

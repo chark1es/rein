@@ -217,6 +217,12 @@ fn git_version(dir: &Path) -> Option<(u32, u32)> {
     })
 }
 
+/// Whether git has `git hook`, which came with 2.36. A version that cannot be
+/// read is taken for a current one, which then says what is wrong itself.
+pub(crate) fn has_hook_command(dir: &Path) -> bool {
+    git_version(dir).is_none_or(|version| version >= (2, 36))
+}
+
 /// Whether `repo` is a partial clone (objects a promisor remote may supply).
 fn is_partial_clone(repo: &Path) -> bool {
     run_with_timeout(

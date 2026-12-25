@@ -95,6 +95,7 @@ mod cost_session_tests;
 mod env_tests;
 mod goal;
 mod grant;
+mod language_servers;
 mod limit;
 mod private_files;
 pub(crate) mod process;
@@ -544,6 +545,12 @@ impl Harness for ClaudeCodeHarness {
             mcp_config.as_ref().map(|config| config.path()),
             instructions.as_ref().map(|file| file.path()),
         ));
+        if spec.foreign
+            && let Some(settings) = transcript::config_home(&spec)
+                .and_then(|config| language_servers::left_out(&config))
+        {
+            command.arg("--settings").arg(settings);
+        }
 
         for key in SCRUBBED_ENV {
             command.env_remove(key);

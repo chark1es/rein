@@ -672,6 +672,9 @@ async fn a_sign_out_the_store_refuses_changes_nothing() {
     assert_eq!(view.sign_in, None, "a local command signs in nowhere");
     assert!(hub.sign_in("files").await.is_err());
     assert!(secrets.inner.values().is_empty());
+    // It has nothing in the store, so one that does not answer keeps it not.
+    secrets.stuck.store(true, Ordering::SeqCst);
+    hub.remove("files").await.unwrap();
 }
 
 #[tokio::test]

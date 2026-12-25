@@ -16,12 +16,13 @@ use serde_json::Value;
 
 mod add;
 mod held;
+mod held_commands;
 mod index_refresh;
 mod repack;
 
 pub(crate) use add::{CheckoutAt, add_worktree, add_worktree_of, checkout_at, common_of, names};
 pub(crate) use held::{
-    environment as held_environment, hold, is_held, registration_of, release, released,
+    environment as held_environment, hold, is_held, is_marked, registration_of, release, released,
 };
 #[cfg(test)]
 pub(crate) use index_refresh::hold_swaps;
@@ -29,7 +30,7 @@ pub(crate) use index_refresh::{
     IndexBackup, NO_HOOKS, ReadIndex, Restore, content_changes, refresh_new_checkout,
     refreshed_index,
 };
-pub(crate) use repack::repack_fetched_objects_when_due;
+pub(crate) use repack::{has_hook_command, repack_fetched_objects_when_due};
 
 /// Deadline for every git call the observation watcher makes.
 ///
@@ -1517,7 +1518,21 @@ pub(crate) fn repo_of(workspace: &Path) -> Option<PathBuf> {
 pub(crate) fn repo_of_with(workspace: &Path, commons: &CommonDirs) -> Option<PathBuf> {
     let common = observed_path(workspace, "--git-common-dir")?;
     let common = norm(&workspace.join(common));
-    if commons.is_bare(&common, OBSERVATION_GIT_TIMEOUT).ok()? {
+    let bare = commons.is_bare(&common, OBSERVATION_GIT_TIMEOUT).ok()?;
+    repo_at(common, bare)
+}
+
+/// [`repo_of`] for a caller that must not take a git that did not answer for
+/// a checkout without a repository of its own.
+pub(crate) fn find_repo_of(workspace: &Path, limit: Duration) -> Result<Option<PathBuf>, String> {
+    let common = common_dir(workspace, limit)?;
+    let bare = is_bare(&common, limit)?;
+    Ok(repo_at(common, bare))
+}
+
+/// The repository whose common dir is `common`.
+fn repo_at(common: PathBuf, bare: bool) -> Option<PathBuf> {
+    if bare {
         return Some(common);
     }
     if common.file_name()? == ".git" {
@@ -1525,6 +1540,25 @@ pub(crate) fn repo_of_with(workspace: &Path, commons: &CommonDirs) -> Option<Pat
     } else {
         None
     }
+}
+
+/// What git's config in `dir` says for `key`, `None` when it is not set or
+/// empty. An error when git could not say.
+pub(super) fn config_value(
+    dir: &Path,
+    key: &str,
+    limit: Duration,
+) -> Result<Option<String>, String> {
+    let (status, stdout, stderr) = run_raw(dir, ["config", "--get", key], limit)?;
+    if status.success() {
+        let value = String::from_utf8_lossy(&stdout).trim().to_owned();
+        return Ok(Some(value).filter(|value| !value.is_empty()));
+    }
+    // It exits 1 for a key that is not set.
+    if status.code() == Some(1) && stderr.is_empty() {
+        return Ok(None);
+    }
+    Err(failure_message(status, &stderr))
 }
 
 /// The repository facts one containment decision may trust.

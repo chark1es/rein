@@ -204,9 +204,11 @@ impl ThreadManager {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return false;
         };
-        let record = handle.read().await;
-        self.inner.worktrees.get().is_some()
-            && Target::of(&record.meta).is_some_and(|target| target.foreign)
+        let target = Target::of(&handle.read().await.meta);
+        match target {
+            Some(target) if self.inner.worktrees.get().is_some() => is_held_back(&target).await,
+            _ => false,
+        }
     }
 
     /// Runs what a stranger's checkout was made without, for a person who
@@ -215,62 +217,38 @@ impl ThreadManager {
     /// next turn of a thread in it starts a session that has the project's own
     /// agent configuration ([`ThreadSettings::foreign`]). A step that fails leaves
     /// it held, so the person can try again.
+    ///
+    /// One request runs it for a worktree at a time; another is told so.
     pub async fn set_up_worktree(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        let held = |meta: &ThreadMeta| Target::of(meta).filter(|target| target.foreign);
-        let (target, person_started) = {
+        let target = {
             let record = handle.read().await;
             record.check_move_open()?;
-            (held(&record.meta), record.meta.parent_thread_id.is_none())
+            Target::of(&record.meta)
         };
+        let nothing =
+            || ManagerError::InvalidRequest("no setup is held back in this thread's folder".into());
         let (Some(creator), Some(target)) = (self.inner.worktrees.get(), target) else {
-            return Err(ManagerError::InvalidRequest(
-                "no setup is held back in this thread's folder".into(),
-            ));
+            return Err(nothing());
         };
-        let refused = |(message, hint): (String, String)| ManagerError::Refused {
-            message,
-            hint: Some(hint),
-        };
-        // A folder that is gone comes back first, still without its setup.
-        self.inner
-            .bring_worktree_back(creator, &handle, &target.path, None, person_started, false)
-            .await
-            .map_err(|error| refused(error.explain()))?;
-        // Its registration is another one then.
-        let target = held(&handle.read().await.meta);
-        let ran = match &target {
-            Some(target) => creator.set_up(target.clone()).await.map_err(|error| {
-                refused((
-                    format!("The setup of this thread's worktree failed: {error}"),
-                    "Choose Run setup again to retry.".to_owned(),
-                ))
-            })?,
-            None => false,
-        };
-        let Some(target) = target.filter(|_| ran) else {
-            return Err(ManagerError::Conflict(
-                "this thread's worktree changed meanwhile; try again".into(),
-            ));
-        };
-        let path = target.path.clone();
-        // Whoever works in the worktree works on the same code. One that only
-        // had the same path had other code there.
-        self.inner
-            .update_folder(thread_id, &target, |record| {
-                let held = record.meta.has_foreign_code();
-                if held {
-                    record.meta.trust_code();
-                }
-                held
-            })
-            .await
-            .map_err(|error| refused(error.explain()))?;
-        tracing::info!(%thread_id, path = %path.display(), "a person ran the setup of a fork's checkout");
-        if person_started {
-            self.inner.run_worktree_setup(thread_id, path);
+        if !is_held_back(&target).await {
+            return Err(nothing());
         }
-        Ok(())
+        let Some(asked) = creator.ask_setup(&target.path) else {
+            return Err(ManagerError::Refused {
+                message: "The setup of this thread's worktree is already running".into(),
+                hint: Some("Wait for it to finish.".into()),
+            });
+        };
+        let (inner, creator) = (Arc::clone(&self.inner), Arc::clone(creator));
+        // In a task of its own: what ran is recorded, also when nobody waits
+        // for the answer any more.
+        tokio::spawn(async move {
+            let _asked = asked;
+            inner.run_held_setup(&creator, &handle, &target.path).await
+        })
+        .await
+        .map_err(|error| ManagerError::Internal(format!("the setup task failed: {error}")))?
     }
 
     /// Whether `folder` is in a checkout whose code is a stranger's: a
@@ -323,6 +301,23 @@ impl ThreadManager {
             _ => true,
         }
     }
+}
+
+/// Whether the setup of the thread's worktree is held back: its record says
+/// that the code is a stranger's, or git's mark in that very checkout does.
+/// The two change under one hold, and a daemon that is killed between them
+/// leaves a way out: **Run setup**.
+async fn is_held_back(target: &Target) -> bool {
+    if target.foreign {
+        return true;
+    }
+    let target = target.clone();
+    tokio::task::spawn_blocking(move || {
+        git::registration_of(&target.path).is_some_and(|admin| git::is_marked(&admin))
+            && target.is_own()
+    })
+    .await
+    .unwrap_or(true)
 }
 
 /// Whose folder a thread works in that rein recorded no worktree for.
@@ -448,11 +443,18 @@ impl Inner {
     /// or its agent starts runs a hook or a filter of the checkout either.
     ///
     /// The thread's own worktree is marked first, if it is not yet: a record
-    /// can say more than git's (a lost one counts as a stranger's code).
+    /// can say more than git's (a lost one counts as a stranger's code). Both
+    /// are read under the hold on the folder, so a setup that is running ends,
+    /// and is recorded, first.
     pub(super) async fn held_environment(
         &self,
         handle: &ThreadHandle,
     ) -> Result<Option<Vec<(String, String)>>, String> {
+        let folder = std::path::PathBuf::from(&handle.read().await.meta.workspace_path);
+        let _hold = match self.worktrees.get() {
+            Some(creator) => Some(creator.hold_folder(&folder).await),
+            None => None,
+        };
         let (folder, foreign, own) = {
             let record = handle.lock().await;
             let own = Target::of(&record.meta).filter(|target| target.foreign);
@@ -639,6 +641,68 @@ impl Inner {
                     })
                     .await;
             });
+        }
+        Ok(())
+    }
+
+    /// [`ThreadManager::set_up_worktree`] for the request that may run it.
+    pub(super) async fn run_held_setup(
+        self: &Arc<Self>,
+        creator: &WorktreeCreator,
+        handle: &ThreadHandle,
+        path: &Path,
+    ) -> Result<(), ManagerError> {
+        let refused = |(message, hint): (String, String)| ManagerError::Refused {
+            message,
+            hint: Some(hint),
+        };
+        let changed =
+            || ManagerError::Conflict("this thread's worktree changed meanwhile; try again".into());
+        let person_started = handle.read().await.meta.parent_thread_id.is_none();
+        // A folder that is gone comes back first, still without its setup.
+        self.bring_worktree_back(creator, handle, path, None, person_started, false)
+            .await
+            .map_err(|error| refused(error.explain()))?;
+        // From the look at the record to the change of it: whoever comes next
+        // finds the setup done and recorded, or not done.
+        let folder = creator.hold_folder(path).await;
+        let (thread_id, target) = {
+            let record = handle.read().await;
+            (record.meta.thread_id.clone(), Target::of(&record.meta))
+        };
+        let target = target
+            .filter(|target| target.path == path)
+            .ok_or_else(changed)?;
+        if !is_held_back(&target).await {
+            // An earlier request ran it since this one was made.
+            return Ok(());
+        }
+        let (ran, _folder) = creator
+            .set_up(folder, target.clone())
+            .await
+            .map_err(|error| {
+                refused((
+                    format!("The setup of this thread's worktree failed: {error}"),
+                    "Choose Run setup again to retry.".to_owned(),
+                ))
+            })?;
+        if !ran {
+            return Err(changed());
+        }
+        // Whoever works in the worktree works on the same code. One that only
+        // had the same path had other code there.
+        self.update_folder(&thread_id, &target, |record| {
+            let held = record.meta.has_foreign_code();
+            if held {
+                record.meta.trust_code();
+            }
+            held
+        })
+        .await
+        .map_err(|error| refused(error.explain()))?;
+        tracing::info!(%thread_id, path = %path.display(), "a person ran the setup of a fork's checkout");
+        if person_started {
+            self.run_worktree_setup(&thread_id, path.to_path_buf());
         }
         Ok(())
     }

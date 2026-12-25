@@ -1393,6 +1393,9 @@ pub struct WorktreeCreator {
     restoring: Arc<restore::Folders>,
     /// The restores whose setup this daemon runs, by their token.
     setting_up: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// The folders whose held back setup a person asked for and that is not
+    /// done yet ([`setup::AskedSetup`]).
+    asked: Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
     /// Per-project base branch and submodules (ADR-147).
     project_config: Option<Arc<crate::project_config::ProjectConfigStore>>,
 }
@@ -1406,6 +1409,7 @@ impl WorktreeCreator {
             pending: Arc::default(),
             restoring: Arc::default(),
             setting_up: Arc::default(),
+            asked: Arc::default(),
             project_config: None,
         }
     }

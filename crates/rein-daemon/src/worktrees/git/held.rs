@@ -14,6 +14,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::held_commands::Place;
+
 /// The file in a registration's admin dir that says its checkout is held.
 const MARK: &str = "rein-held";
 
@@ -121,7 +123,15 @@ fn environment_through(dir: &Path, admin: Option<&Path>) -> Result<Vec<(String, 
         pair("core.untrackedCache=false"),
         pair(BARE),
     ];
-    config.extend(overrides(&entries(&listed), &super::norm(dir)));
+    let root = super::norm(dir);
+    let home = |name| std::env::var(name).ok().filter(|home| !home.is_empty());
+    let place = Place {
+        root: &root,
+        home: home("HOME").or_else(|| home("USERPROFILE").filter(|_| cfg!(windows))),
+        var: &|name| std::env::var(name).ok(),
+        windows: cfg!(windows),
+    };
+    config.extend(overrides(&entries(&listed), &place));
 
     let parameters: Vec<String> = config
         .iter()
@@ -208,15 +218,15 @@ fn entries(listed: &[u8]) -> Vec<Entry> {
         .collect()
 }
 
-/// The settings that take back what `entries` would run from `root`.
-fn overrides(entries: &[Entry], root: &Path) -> Vec<(String, String)> {
+/// The settings that take back what `entries` would run from the checkout.
+fn overrides(entries: &[Entry], place: &Place) -> Vec<(String, String)> {
     let mut taken = Vec::new();
     let mut set = |key: String, value: &str| taken.push((key, value.to_owned()));
     for entry in entries {
         match (entry.section.as_str(), entry.variable.as_str()) {
             // Which files a filter gets is the fork's choice (`.gitattributes`),
             // so only one that is known runs.
-            ("filter", "clean" | "smudge" | "process") if !is_lfs(&entry.value) => {
+            ("filter", "clean" | "smudge" | "process") if !is_lfs(&entry.value, place) => {
                 for command in ["clean", "smudge", "process"] {
                     set(entry.key(command), "");
                 }
@@ -226,9 +236,24 @@ fn overrides(entries: &[Entry], root: &Path) -> Vec<(String, String)> {
             ("hook", "command") => set(entry.key("enabled"), "false"),
             ("credential", _) => {}
             (section, variable) => {
-                if let Some(neutral) = neutral(section, variable)
-                    && leads_into(&entry.value, root)
-                {
+                let Some(neutral) = neutral(section, variable) else {
+                    continue;
+                };
+                let leads_in = match (section, variable) {
+                    // Git runs these itself, as one program.
+                    ("gpg", "program") | ("core", "askpass") => {
+                        place.program_leads_in(&entry.value)
+                    }
+                    ("core", "gitproxy") => {
+                        let (program, _) = entry
+                            .value
+                            .split_once(" for ")
+                            .unwrap_or((&entry.value, ""));
+                        place.program_leads_in(program)
+                    }
+                    _ => place.shell_leads_in(&entry.value),
+                };
+                if leads_in {
                     set(entry.key(variable), neutral);
                 }
             }
@@ -240,14 +265,23 @@ fn overrides(entries: &[Entry], root: &Path) -> Vec<(String, String)> {
             .iter()
             .filter(|entry| entry.section == "credential" && entry.variable == "helper")
     };
-    if helpers().any(|helper| leads_into(&helper.value, root)) {
+    let leads_in = |helper: &Entry| {
+        let command = helper.value.strip_prefix('!').unwrap_or(&helper.value);
+        place.shell_leads_in(command)
+    };
+    if helpers().any(leads_in) {
         set("credential.helper".to_owned(), "");
-        for helper in helpers().filter(|helper| !leads_into(&helper.value, root)) {
+        for helper in helpers().filter(|helper| !leads_in(helper)) {
             set(helper.key("helper"), &helper.value);
         }
     }
     taken
 }
+
+/// Shows a file's changes as git does without `diff.external`, from what git
+/// tells such a command: the path, then file, hash and mode of both sides (the
+/// path alone for one with a conflict). An empty value is not "none": git tries to run it.
+const PLAIN_DIFF: &str = r#"f() { [ $# -lt 7 ] || git --no-pager diff --no-index --no-ext-diff -- "$2" "$5" || [ $? = 1 ]; }; f"#;
 
 /// What to put in the place of a setting that names a command git runs, and
 /// that leads into the checkout: git's own default, or a command that fails.
@@ -255,7 +289,8 @@ fn neutral(section: &str, variable: &str) -> Option<&'static str> {
     Some(match (section, variable) {
         ("core", "sshcommand") => "ssh",
         ("core", "pager") | ("diff", "textconv") => "cat",
-        ("core", "askpass" | "gitproxy") | ("diff", "command" | "external") => "",
+        ("core", "askpass" | "gitproxy") => "",
+        ("diff", "command" | "external") => PLAIN_DIFF,
         ("core", "editor" | "alternaterefscommand")
         | ("sequence", "editor")
         | ("gpg", "program" | "defaultkeycommand")
@@ -267,86 +302,33 @@ fn neutral(section: &str, variable: &str) -> Option<&'static str> {
     })
 }
 
-/// Whether a filter command is one `git lfs install` writes.
-fn is_lfs(command: &str) -> bool {
+/// Whether a filter command is one `git lfs install` writes, wherever the
+/// person's Git LFS is.
+fn is_lfs(command: &str, place: &Place) -> bool {
+    let Some(words) = place.plain_words(command) else {
+        return false;
+    };
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let arguments = match words.as_slice() {
+        ["git-lfs" | "git-lfs.exe", rest @ ..] | ["git", "lfs", rest @ ..] => rest,
+        [program, rest @ ..]
+            if place.is_elsewhere(program)
+                && matches!(
+                    program.rsplit(['/', '\\']).next(),
+                    Some("git-lfs" | "git-lfs.exe")
+                ) =>
+        {
+            rest
+        }
+        _ => return false,
+    };
     matches!(
-        command,
-        "git-lfs clean -- %f"
-            | "git-lfs smudge -- %f"
-            | "git-lfs smudge --skip -- %f"
-            | "git-lfs filter-process"
-            | "git-lfs filter-process --skip"
+        arguments,
+        ["clean" | "smudge", "--", "%f"]
+            | ["smudge", "--skip", "--", "%f"]
+            | ["filter-process"]
+            | ["filter-process", "--skip"]
     )
-}
-
-/// Whether `command`, run in `root`, may run a file of it: it names a path
-/// that is relative or in there, or a program that runs whatever file it is
-/// told to or finds. A plain name is found through `PATH`.
-fn leads_into(command: &str, root: &Path) -> bool {
-    let separates = |c: char| c.is_whitespace() || "'\"`;|&()<>{}$=!,".contains(c);
-    command
-        .split(separates)
-        .filter(|word| !word.is_empty())
-        .any(|word| {
-            let path = Path::new(word);
-            let relative = !path.is_absolute()
-                && !word.starts_with('~')
-                && (word.contains('/') || word.contains('\\') || word == "..");
-            relative
-                || (path.is_absolute() && super::norm(path).starts_with(root))
-                || path.file_name().is_some_and(runs_files)
-        })
-}
-
-/// Whether the program `name` runs files of the folder it is in.
-fn runs_files(name: &std::ffi::OsStr) -> bool {
-    let name = name.to_string_lossy().to_ascii_lowercase();
-    let name = name.strip_suffix(".exe").unwrap_or(&name);
-    let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    [
-        "sh",
-        "bash",
-        "zsh",
-        "dash",
-        "ksh",
-        "fish",
-        "cmd",
-        "pwsh",
-        "powershell",
-        "python",
-        "py",
-        "pythonw",
-        "node",
-        "nodejs",
-        "npx",
-        "npm",
-        "pnpm",
-        "yarn",
-        "bun",
-        "bunx",
-        "deno",
-        "ruby",
-        "bundle",
-        "perl",
-        "php",
-        "lua",
-        "java",
-        "make",
-        "just",
-        "task",
-        "cargo",
-        "go",
-        "uv",
-        "uvx",
-        "poetry",
-        "pipenv",
-        "env",
-        "xargs",
-        "eval",
-        "source",
-        "exec",
-    ]
-    .contains(&name)
 }
 
 #[cfg(test)]
@@ -358,7 +340,192 @@ mod tests {
             .iter()
             .map(|(key, value)| format!("{key}\n{value}\0"))
             .collect::<String>();
-        overrides(&entries(listed.as_bytes()), Path::new("/work/fork"))
+        overrides(&entries(listed.as_bytes()), &place(false))
+    }
+
+    /// Where the tables below run: a fork's checkout of somebody at `/home/me`.
+    fn place(windows: bool) -> Place<'static> {
+        let home = if windows { r"C:\Users\me" } else { "/home/me" };
+        Place {
+            root: Path::new(if windows {
+                r"C:\work\fork"
+            } else {
+                "/work/fork"
+            }),
+            home: Some(home.to_owned()),
+            var: &|name| match name {
+                "TOOLS" => Some("/opt/my tools".to_owned()),
+                "HERE" => Some("/work/fork/tools".to_owned()),
+                "NEAR" => Some("tools".to_owned()),
+                _ => None,
+            },
+            windows,
+        }
+    }
+
+    /// Commands that git gives to a shell.
+    #[test]
+    fn a_shell_command_is_read_as_the_shell_reads_it() {
+        let both = [
+            // The person's own.
+            (false, "ssh"),
+            (false, "ssh -i ~/.ssh/work -o IdentitiesOnly=yes"),
+            (false, r#"ssh -i "$HOME/.ssh/work""#),
+            (false, r#"ssh -i "${HOME}/my keys/work""#),
+            (false, "ssh -i ~/.ssh/node -F /etc/ssh/work"),
+            (false, "ssh -o 'ProxyCommand=ssh -W %h:%p jump'"),
+            (false, "sh -c 'exec ssh'"),
+            (false, "'/opt/my tools/helper' get"),
+            (false, r"/opt/my\ tools/bin/helper --quiet"),
+            (false, r#""$TOOLS/helper" get"#),
+            (
+                false,
+                r#"f() { echo username=me; echo "password=$TOKEN"; }; f"#,
+            ),
+            (
+                false,
+                r#"f() { test "$1" = get && echo "password=$(cat ~/.token)"; }; f"#,
+            ),
+            (false, "python3 ~/bin/helper.py"),
+            (false, "node /opt/helper.js --url=https://git.example/api"),
+            (false, "pass show git/token"),
+            (false, "delta --dark | less -R"),
+            (false, "code --wait"),
+            // The checkout's, or nobody knows.
+            (true, "./ssh"),
+            (true, "tools/ssh -v"),
+            (true, "../ssh"),
+            (true, "/work/fork/ssh"),
+            (true, "'/work/fork/my tools/ssh'"),
+            (true, "\"$HERE/ssh\""),
+            (true, "$NEAR/ssh"),
+            (true, "$NOBODY/ssh"),
+            (true, "$NOBODY"),
+            (true, "$PWD/ssh"),
+            (true, "$(git rev-parse --show-toplevel)/ssh"),
+            (true, "`pwd`/ssh"),
+            (true, "${SSH:-./ssh}"),
+            (true, "ssh -F config"),
+            (true, "ssh -o ProxyCommand=./proxy"),
+            (true, "ssh -o 'ProxyCommand=python proxy.py'"),
+            (true, "sh -c 'exec ./ssh'"),
+            (true, "sh -c \"cd x; . env\""),
+            (true, "bash helper"),
+            (true, "nice -n 5 node helper.js"),
+            (true, "python3 -m helper"),
+            (true, "/usr/bin/env node helper.js"),
+            (true, "npx helper"),
+            (true, "make -s token"),
+            (true, "echo x && tools/helper"),
+            (true, "GIT_SSH=./ssh ssh"),
+            (true, "echo \"$(tools/token)\""),
+            (true, "sed -f script"),
+        ];
+        let on_windows = [
+            (false, r#""C:\Program Files\Git\bin\ssh.exe" -v"#),
+            (false, "'C:/Program Files/OpenSSH/ssh.exe' -i ~/.ssh/work"),
+            (false, r"/c/Program\ Files/Git/usr/bin/ssh.exe"),
+            (true, r#""C:\work\fork\ssh.exe""#),
+            (true, "/c/work/Fork/ssh.exe"),
+            (true, r"'tools\ssh.exe'"),
+            (true, r"'C:\work\other\..\fork\ssh'"),
+        ];
+        let elsewhere = [
+            // Credential Manager in WSL, as its guide writes it.
+            (
+                false,
+                r"/mnt/c/Program\ Files/Git/mingw64/bin/git-credential-manager.exe",
+            ),
+            (
+                false,
+                r#""/mnt/c/Program Files (x86)/helper.exe" --config 'C:/Users/me/a b'"#,
+            ),
+            // No drive here: a folder of that name.
+            (true, "C:/tools/ssh"),
+        ];
+        for (windows, table) in [
+            (false, &both[..]),
+            (false, &elsewhere[..]),
+            (true, &on_windows[..]),
+        ] {
+            for (leads_in, command) in table {
+                assert_eq!(
+                    place(windows).shell_leads_in(command),
+                    *leads_in,
+                    "{command}"
+                );
+            }
+        }
+    }
+
+    /// Settings that are the name of one program.
+    #[test]
+    fn a_program_is_one_path_with_its_spaces() {
+        for (windows, leads_in, program) in [
+            (false, false, "gpg2"),
+            (false, false, "/opt/my tools/gpg"),
+            (false, false, "~/bin/my gpg"),
+            (false, false, "/mnt/c/Program Files (x86)/GnuPG/bin/gpg.exe"),
+            (false, true, "bin/gpg"),
+            (false, true, "/work/fork/my tools/gpg"),
+            (false, true, "$HOME/bin/gpg"),
+            (true, false, r"C:\Program Files (x86)\GnuPG\bin\gpg.exe"),
+            (true, false, "C:/Program Files (x86)/GnuPG/bin/gpg.exe"),
+            (true, false, r"\\wsl.localhost\Debian\usr\bin\gpg"),
+            (true, true, r"c:\Work\fork\gpg.exe"),
+            (true, true, r"tools\gpg.exe"),
+        ] {
+            assert_eq!(
+                place(windows).program_leads_in(program),
+                leads_in,
+                "{program}"
+            );
+        }
+    }
+
+    /// Real git goes on with each value that takes another one's place.
+    #[cfg(unix)]
+    #[test]
+    fn git_runs_with_the_neutral_values() {
+        let repo = tempfile::tempdir().expect("repo");
+        let at = repo.path();
+        let run = |args: &[&str]| super::super::run(at, args).expect("git");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "held@example.invalid"]);
+        run(&["config", "user.name", "held test"]);
+        std::fs::write(
+            at.join(".gitattributes"),
+            "*.own diff=own\n*.text diff=text\n",
+        )
+        .expect("file");
+        for name in ["a.txt", "b.own", "c.text"] {
+            std::fs::write(at.join(name), "before\n").expect("file");
+        }
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        for name in ["a.txt", "b.own", "c.text"] {
+            std::fs::write(at.join(name), "after\n").expect("file");
+        }
+        std::fs::write(at.join("d e.txt"), "after\n").expect("file");
+        run(&["add", "-N", "d e.txt"]);
+        for (key, value) in [
+            ("diff.external", "./diff"),
+            ("diff.own.command", "./diff"),
+            ("diff.text.textconv", "./text"),
+            ("core.pager", "./pager"),
+            ("core.askPass", "./ask"),
+        ] {
+            run(&["config", key, value]);
+        }
+        let mut git = super::super::plain_command(at);
+        git.envs(environment(at).expect("environment"));
+        git.args(["--paginate", "diff"]);
+        let shown = super::super::run_command(&mut git, std::time::Duration::from_secs(30));
+        let shown = String::from_utf8(shown.expect("diff")).expect("text");
+        for (what, times) in [("-before", 3), ("+after", 4)] {
+            let lines = shown.lines().filter(|line| *line == what).count();
+            assert_eq!(lines, times, "{shown}");
+        }
     }
 
     fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -381,6 +548,10 @@ mod tests {
             ("core.pager", "delta"),
             ("diff.external", "difft"),
             ("gpg.program", "/usr/bin/gpg2"),
+            ("gpg.x509.program", "/opt/my tools/gpgsm"),
+            ("core.gitproxy", "/opt/proxy for example.org"),
+            ("filter.own-lfs.clean", "/opt/lfs/git-lfs clean -- %f"),
+            ("filter.old-lfs.smudge", "git lfs smudge -- %f"),
             ("credential.helper", "osxkeychain"),
             (
                 "credential.https://github.com.helper",
@@ -397,10 +568,11 @@ mod tests {
             ("core.sshcommand", "./tools/ssh", "ssh"),
             ("core.sshcommand", "tools/ssh -v", "ssh"),
             ("core.sshcommand", "/work/fork/ssh", "ssh"),
-            ("core.sshcommand", "sh -c 'exec ssh'", "ssh"),
+            ("core.sshcommand", "sh -c 'exec ./ssh'", "ssh"),
             ("core.askpass", "scripts/ask", ""),
             ("diff.image.textconv", "node scripts/exif.js", "cat"),
-            ("diff.external", "../diff.sh", ""),
+            ("diff.external", "../diff.sh", PLAIN_DIFF),
+            ("diff.image.command", "tools/diff", PLAIN_DIFF),
             ("merge.lock.driver", "npx merge-lock %A", "false"),
             ("gpg.ssh.program", "bin/sign", "false"),
         ] {
@@ -419,6 +591,8 @@ mod tests {
             "sed s/a/b/",
             "/opt/clean",
             "git-lfs clean -- %f; ./x",
+            "/work/fork/git-lfs clean -- %f",
+            "git-lfs clean -- $(./x)",
         ] {
             let config = [
                 ("filter.a.B.clean", command),

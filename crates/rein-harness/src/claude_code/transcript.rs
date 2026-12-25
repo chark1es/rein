@@ -51,7 +51,7 @@ pub(super) async fn is_empty(spec: &SessionSpec, session_id: &str) -> bool {
 }
 
 /// The config folder the CLI launched for `spec` keeps its transcripts in.
-fn config_home(spec: &SessionSpec) -> Option<PathBuf> {
+pub(super) fn config_home(spec: &SessionSpec) -> Option<PathBuf> {
     let home = crate::account_limits::process_home()?;
     let variable = crate::homes::home_variable(HarnessKind::ClaudeCode)?;
     let override_value = spec

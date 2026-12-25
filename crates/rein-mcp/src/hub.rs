@@ -706,7 +706,10 @@ impl McpHub {
     }
 
     async fn remove_record(&self, record: &ServerRecord) -> Result<(), HubError> {
-        self.sign_ins.delete(&record.id)?;
+        // A server that has none is not kept by a store that does not answer.
+        if sign_in_url(&record.transport).is_some() {
+            self.sign_ins.delete(&record.id)?;
+        }
         for secret in record.transport.secrets() {
             self.secrets.delete(&secret.secret_id)?;
         }
