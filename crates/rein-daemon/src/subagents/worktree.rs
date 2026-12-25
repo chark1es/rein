@@ -769,7 +769,7 @@ mod tests {
         let data = tempfile::tempdir().expect("data");
         let dest = worktree_path(data.path(), ONE).expect("path");
         let branch = "rein/sa-one";
-        create(repo.path(), &dest, branch).expect("create");
+        create(repo.path(), &dest, branch, false).expect("create");
         std::fs::create_dir_all(dest.join("scratch/out")).expect("build output");
         let clone = dest.join("scratch/clone");
         let at = clone.to_str().expect("utf-8");
