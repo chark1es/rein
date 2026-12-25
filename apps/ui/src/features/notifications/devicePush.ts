@@ -33,6 +33,7 @@ import { store } from "@/lib/store/appStore";
 
 const ENABLED_KEY = "rein.push.deviceAlerts";
 const LIVE_UPDATES_KEY = "rein.push.liveUpdates";
+const FINISHED_MUTED_KEY = "rein.push.finishedMuted";
 const DEREGISTER_PENDING_KEY = "rein.push.deregisterPending";
 const LAST_REGISTRATION_KEY = "rein.push.lastRegistration";
 const REMOVED_WHILE_DENIED_KEY = "rein.push.removedWhileDenied";
@@ -56,6 +57,8 @@ export type DeviceAlertsState = {
   registered: boolean;
   /** The signed-in relay has a sender for this phone's platform. */
   configured: boolean | null;
+  /** The relay can mute finished turns; `null` when it did not answer. */
+  canMuteFinished: boolean | null;
   token: string | null;
   error: string | null;
 };
@@ -69,6 +72,39 @@ export function devicePushEnabled(): boolean {
   } catch {
     return false;
   }
+}
+
+/** Whether this phone wants an alert when a turn finishes; on by default. */
+export function deviceFinishedAlertsEnabled(): boolean {
+  try {
+    return window.localStorage.getItem(FINISHED_MUTED_KEY) !== "1";
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Mutes or restores this phone's finished alerts (ADR-269).
+ *
+ * Connect filters them, so the choice only takes effect once a registration
+ * carries it. One that fails keeps the choice and says why: the next launch or
+ * return to the app sends it again, because the last accepted registration no
+ * longer matches.
+ */
+export async function setDeviceFinishedAlerts(enabled: boolean): Promise<DeviceAlertsState> {
+  try {
+    if (enabled) window.localStorage.removeItem(FINISHED_MUTED_KEY);
+    else window.localStorage.setItem(FINISHED_MUTED_KEY, "1");
+  } catch {
+    // Without storage the choice cannot be kept.
+  }
+  if (!devicePushEnabled()) return readDeviceAlerts();
+  try {
+    await registerDeviceAlerts();
+  } catch (error) {
+    return { ...(await readDeviceAlerts()), error: describe(error) };
+  }
+  return readDeviceAlerts();
 }
 
 /** Whether this phone can show an ongoing Live Update (Android only). */
@@ -208,8 +244,8 @@ function rememberRemovedWhileDenied(removed: boolean): void {
 
 /**
  * The last registration Connect accepted, as a digest of everything it
- * carried (account, device, token, platform, app version) and when. The push
- * token itself is never stored here.
+ * carried (account, device, token, platform, app version, finished alerts) and
+ * when. The push token itself is never stored here.
  */
 type LastRegistration = { fingerprint: string; at: number };
 
@@ -268,6 +304,7 @@ export async function readDeviceAlerts(): Promise<DeviceAlertsState> {
       enabled: devicePushEnabled(),
       registered: false,
       configured: null,
+      canMuteFinished: null,
       token: null,
       error: null,
     };
@@ -279,6 +316,7 @@ export async function readDeviceAlerts(): Promise<DeviceAlertsState> {
     result.kind === "checked" ? result.status.available : result.kind === "failed" ? null : false;
   let error = result.kind === "failed" ? result.error : null;
   let configured: boolean | null = null;
+  let canMuteFinished: boolean | null = null;
   let registered = lastRegistered;
   const client = currentConnectClient();
   if (client) {
@@ -288,6 +326,8 @@ export async function readDeviceAlerts(): Promise<DeviceAlertsState> {
       // other platform that alerts will arrive. Older relays have no per-
       // platform answer, so their account-wide flag is the best there is.
       configured = relay.platform_configured ?? relay.configured;
+      // A relay from before ADR-269 does not send the field and mutes nothing.
+      canMuteFinished = typeof relay.finished === "boolean";
       // The relay answers about this device's own row. The account's other
       // phones say nothing about whether this one can receive an alert.
       registered = relay.registered === true;
@@ -305,6 +345,7 @@ export async function readDeviceAlerts(): Promise<DeviceAlertsState> {
     enabled: devicePushEnabled(),
     registered,
     configured,
+    canMuteFinished,
     token: status?.token ?? null,
     error,
   };
@@ -322,7 +363,7 @@ export async function readDeviceAlerts(): Promise<DeviceAlertsState> {
  * With `onlyIfChanged` (the automatic launch, sign-in and foreground paths),
  * a registration identical to the last one Connect accepted is not sent
  * again until {@link REGISTRATION_REFRESH_MS} has passed: a new token, app
- * version, device or account always is.
+ * version, device, account or finished-alerts choice always is.
  */
 export async function registerDeviceAlerts({
   onlyIfChanged = false,
@@ -356,6 +397,7 @@ export async function registerDeviceAlerts({
   if (result.status.permission !== "granted") return;
   const token = await nativePushToken();
   const platform = deviceAlertsPlatform() ?? "android";
+  const finished = deviceFinishedAlertsEnabled();
   const fingerprint = await registrationFingerprint([
     remoteStore.getState().user?.id ?? "",
     client.device.id,
@@ -363,6 +405,7 @@ export async function registerDeviceAlerts({
     platform,
     result.status.appVersion,
     PACKAGE_NAME,
+    finished ? "finished" : "finished-muted",
   ]);
   const last = readLastRegistration();
   if (
@@ -386,6 +429,7 @@ export async function registerDeviceAlerts({
     // iPhone's alerts under its bundle id as the APNs topic, so one relay
     // serves this app and h4rn 1.x's (ADR-066).
     packageName: PACKAGE_NAME,
+    finished,
   });
   // The switch, or the whole session, may have been turned off while the PUT
   // was in flight. A fresh registration must not revive a phone the person

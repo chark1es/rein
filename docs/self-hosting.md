@@ -468,6 +468,10 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   person can reset the account's vault from an app (`POST /v1/vault/reset`), which deletes its
   keys, wraps, records and decisions. A relay without the migration answers 404 and daemons keep
   everything local.
+- **Muted finished turns (ADR-269):** migration `0023_push_finished.sql` adds
+  `push_devices.finished` (on by default). A phone that turns it off gets no alert for a
+  completed turn. While relays of both versions share the database, one from before the
+  migration still sends that phone every alert.
 - **Audit:** `/v1/audit` is metadata-only and cursor-paged (`before_id`, `limit`). Pairing,
   device, host and logout events are recorded, and so is a replayed refresh token that revoked
   its session family; a routine token refresh is not (it happens every ten minutes per device).

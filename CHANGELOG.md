@@ -78,6 +78,10 @@ All notable changes to rein are recorded here. The format follows
   same folder, with its submodules and the project's setup actions. A strip above the composer says the
   worktree is gone and offers **Restore now**. When the branch was deleted but its last commit is still in
   the repository, it offers **Recreate branch**.
+- **Mute finished turns on your phone.** Turn off **Finished turns** in Settings → Notifications on the
+  phone, and it only alerts for approvals, questions, failures and limits. Your other phones keep their
+  own choice. With live notifications on, a finished agent's entry stays until you next open rein. A
+  self-hosted Connect server needs this version (ADR-269).
 
 ### Changed
 

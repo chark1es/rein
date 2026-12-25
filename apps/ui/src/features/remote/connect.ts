@@ -792,6 +792,8 @@ export class ConnectClient {
     platform?: "android" | "ios";
     packageName?: string;
     appVersion?: string;
+    /** `false` mutes alerts for completed turns only; an older relay ignores it. */
+    finished?: boolean;
   }): Promise<void> {
     await this.authorized("PUT", "/v1/push/devices", {
       device_id: input.deviceId,
@@ -799,6 +801,7 @@ export class ConnectClient {
       platform: input.platform ?? "android",
       package_name: input.packageName ?? null,
       app_version: input.appVersion ?? null,
+      finished: input.finished ?? null,
     });
   }
 

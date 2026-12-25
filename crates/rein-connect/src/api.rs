@@ -2194,6 +2194,8 @@ async fn register_push_device(
             platform,
             package.as_deref(),
             version.as_deref(),
+            // An app from before the choice existed wants every alert.
+            request.finished.unwrap_or(true),
         )
         .await?;
     state
@@ -2262,6 +2264,7 @@ async fn push_status(
         devices: devices.len(),
         registered: own.is_some(),
         platform_configured: Some(platform_configured),
+        finished: Some(own.as_ref().is_none_or(|row| row.finished)),
     }))
 }
 

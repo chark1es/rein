@@ -154,6 +154,39 @@ struct Outgoing {
     members: Vec<PushAlertMember>,
     /// When the relay stops trying to send it.
     expires_at: DateTime<Utc>,
+    /// What a phone that muted finished turns gets instead.
+    when_muted: WhenMuted,
+}
+
+/// What a phone that muted finished turns gets in place of one alert
+/// (ADR-269).
+enum WhenMuted {
+    /// The alert itself: no turn in it completed.
+    Same,
+    /// Nothing: every turn in it completed.
+    Nothing,
+    /// The failures of a group that also holds completed turns.
+    Failures(Box<Outgoing>),
+}
+
+impl WhenMuted {
+    /// For an alert built from `members`.
+    fn of(members: &[MachineActivity], now: DateTime<Utc>, max_age: Duration) -> Self {
+        let kept: Vec<MachineActivity> = members
+            .iter()
+            .filter(|member| member.state != AgentAlertState::Completed)
+            .cloned()
+            .collect();
+        if kept.len() == members.len() {
+            return Self::Same;
+        }
+        match grouped_alerts(&kept).pop() {
+            Some((alert, kept)) => {
+                Self::Failures(Box::new(Outgoing::new(&alert, &kept, now, max_age)))
+            }
+            None => Self::Nothing,
+        }
+    }
 }
 
 impl Outgoing {
@@ -182,6 +215,20 @@ impl Outgoing {
                 })
                 .collect(),
             expires_at: alert_expiry(kind, members, now, max_age),
+            when_muted: WhenMuted::of(members, now, max_age),
+        }
+    }
+
+    /// The alert as `device` gets it, or `None` when that phone muted all it
+    /// has to say (ADR-269).
+    fn for_device(&self, device: &PushDeviceRow) -> Option<&Outgoing> {
+        if device.finished {
+            return Some(self);
+        }
+        match &self.when_muted {
+            WhenMuted::Same => Some(self),
+            WhenMuted::Nothing => None,
+            WhenMuted::Failures(failures) => Some(failures.as_ref()),
         }
     }
 }
@@ -1372,6 +1419,7 @@ impl AlertService {
             thread_key: String::new(),
             members: Vec::new(),
             expires_at: Utc::now() + AlertKind::Device.lifetime(),
+            when_muted: WhenMuted::Same,
         };
         let Some(devices) = self
             .push_devices_until(sign_in.user_id, alert.expires_at)
@@ -1437,6 +1485,9 @@ impl AlertService {
         futures::stream::iter(targets.iter().copied())
             .for_each_concurrent(MAX_CONCURRENT_SENDS, |device| async move {
                 for alert in alerts {
+                    let Some(alert) = alert.for_device(device) else {
+                        continue;
+                    };
                     let result = self
                         .send_once(device, &alert.data, &alert.thread_key, Uuid::now_v7())
                         .await;
@@ -1447,6 +1498,10 @@ impl AlertService {
     }
 
     /// Writes one alert to the outbox for each of `targets` (ADR-219).
+    ///
+    /// A phone that muted finished turns gets a row for the failures only, or
+    /// none (ADR-269). Its row is part of the same write, so the transitions
+    /// are never marked delivered with one phone's copy missing.
     ///
     /// The write also marks the alert's transitions delivered, in one
     /// transaction. If it fails, nothing was sent and the transitions stay
@@ -1462,23 +1517,28 @@ impl AlertService {
         targets: &[&PushDeviceRow],
         alert: &Outgoing,
     ) {
-        let plain = match serde_json::to_string(&alert.data) {
-            Ok(plain) => plain,
-            Err(error) => {
-                tracing::warn!(%error, "could not encode a push alert");
-                return;
-            }
-        };
         let mut rows = Vec::with_capacity(targets.len());
         // An alert already past its expiry (a finish past the cutoff) is not
         // sent, but its transitions are still recorded as handled.
         if alert.expires_at > Utc::now() {
             for device in targets {
+                let Some(copy) = alert.for_device(device) else {
+                    continue;
+                };
+                let plain = match serde_json::to_string(&copy.data) {
+                    Ok(plain) => plain,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not encode a push alert");
+                        return;
+                    }
+                };
                 let id = Uuid::now_v7();
                 match envelope.seal_str(&plain, &outbox_aad(id, device.id)) {
                     Ok(sealed) => rows.push(NewPushRow {
                         id,
                         push_device_id: device.id,
+                        thread_key: copy.thread_key.clone(),
+                        members: copy.members.clone(),
                         sealed,
                     }),
                     Err(error) => tracing::warn!(%error, "could not seal a push alert"),
@@ -1491,7 +1551,6 @@ impl AlertService {
                 .store
                 .queue_push_alert(NewPushAlert {
                     user_id,
-                    thread_key: &alert.thread_key,
                     kind: alert.kind.as_str(),
                     members: &alert.members,
                     expires_at: alert.expires_at,
@@ -1566,10 +1625,14 @@ impl AlertService {
             .and_then(|plain| serde_json::from_str::<BTreeMap<String, String>>(&plain).ok());
         let next = match data {
             Some(data) => {
-                if row.kind == AlertKind::Device.as_str() && !self.sign_in_still_waits(&data).await
-                {
+                let unwanted = if row.kind == AlertKind::Device.as_str() {
                     // The device was approved, removed, or signed in again
                     // with a new code: this code means nothing now.
+                    !self.sign_in_still_waits(&data).await
+                } else {
+                    muted_since(&row.device, &data)
+                };
+                if unwanted {
                     None
                 } else {
                     let result = self
@@ -1855,6 +1918,14 @@ impl AlertService {
     }
 }
 
+/// Whether the phone muted finished turns while this alert waited (ADR-269).
+///
+/// A group that holds a failure has the state `failed` and still goes.
+fn muted_since(device: &PushDeviceRow, data: &BTreeMap<String, String>) -> bool {
+    !device.finished
+        && data.get("state").map(String::as_str) == Some(AgentAlertState::Completed.as_str())
+}
+
 /// The additional data a sealed outbox row is bound to, so a row cannot be
 /// moved to another registration.
 fn outbox_aad(id: Uuid, push_device_id: Uuid) -> Vec<u8> {
@@ -2035,7 +2106,70 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             token_strikes: 0,
+            finished: true,
         }
+    }
+
+    #[test]
+    fn a_muted_phone_gets_everything_but_completed_turns() {
+        let phone = device("android");
+        let muted = PushDeviceRow {
+            finished: false,
+            ..device("android")
+        };
+        let now = Utc::now();
+        let outgoing = |activities: &[MachineActivity]| -> Vec<Outgoing> {
+            grouped_alerts(activities)
+                .iter()
+                .map(|(alert, members)| {
+                    Outgoing::new(alert, members, now, Duration::from_secs(120))
+                })
+                .collect()
+        };
+        for state in [
+            AgentAlertState::Working,
+            AgentAlertState::Failed,
+            AgentAlertState::Approval,
+            AgentAlertState::Input,
+            AgentAlertState::Limit,
+        ] {
+            let one = activity(state, "one");
+            let alert = Outgoing::new(
+                &single(&one, "proj"),
+                std::slice::from_ref(&one),
+                now,
+                Duration::from_secs(120),
+            );
+            let copy = alert.for_device(&muted).expect("still alerts");
+            assert_eq!(copy.data, alert.data, "{state:?}");
+        }
+        let done = activity(AgentAlertState::Completed, "done");
+        let also = activity(AgentAlertState::Completed, "also");
+        for finished in [vec![done.clone()], vec![done.clone(), also.clone()]] {
+            let alerts = outgoing(&finished);
+            assert_eq!(alerts.len(), 1);
+            assert!(alerts[0].for_device(&muted).is_none());
+            assert!(alerts[0].for_device(&phone).is_some());
+        }
+        // A failure grouped with finishes is told on its own, as that thread's
+        // alert; every other phone still gets the group.
+        let failed = activity(AgentAlertState::Failed, "failed");
+        let alerts = outgoing(&[done.clone(), failed.clone(), also]);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].for_device(&phone).unwrap().data["count"], "3");
+        let copy = alerts[0].for_device(&muted).expect("the failure alerts");
+        assert_eq!(copy.data["count"], "1");
+        assert_eq!(copy.data["state"], "failed");
+        assert_eq!(copy.data["thread_id"], failed.thread_id.to_string());
+        assert_eq!(copy.thread_key, thread_key("", failed.thread_id.as_str()));
+        assert_eq!(copy.members.len(), 1);
+        assert_eq!(copy.members[0].transition, failed.transition_id());
+
+        // Muted while the alert waited: only a pure finish is dropped.
+        assert!(muted_since(&muted, &single(&done, "proj").data()));
+        assert!(!muted_since(&phone, &single(&done, "proj").data()));
+        assert!(!muted_since(&muted, &single(&failed, "proj").data()));
+        assert!(!muted_since(&muted, &grouped(&[done, failed]).data()));
     }
 
     #[test]

@@ -46,17 +46,19 @@ function stubAndroidShell(): ReturnType<typeof vi.fn> {
 }
 
 /** Signed in to Connect, with this phone's Device notifications on. */
-function signInWithDeviceAlerts(): void {
+function signInWithDeviceAlerts(relay: { finished?: boolean } = {}) {
   window.localStorage.setItem("rein.push.deviceAlerts", "1");
+  const registerPushDevice = vi.fn(async () => undefined);
   setConnectClient({
     device: { id: "device-1" },
-    registerPushDevice: vi.fn(async () => undefined),
+    registerPushDevice,
     deregisterPushDevice: vi.fn(async () => undefined),
     pushStatus: vi.fn(async () => ({
       configured: true,
       platform_configured: true,
       devices: 1,
       registered: true,
+      ...relay,
     })),
   } as unknown as ConnectClient);
   remoteStore.setState({
@@ -64,6 +66,7 @@ function signInWithDeviceAlerts(): void {
     phase: "signed_in",
     user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
   });
+  return registerPushDevice;
 }
 
 function stubBrowserNotifications(): void {
@@ -177,5 +180,49 @@ describe("notification settings", () => {
     await vi.waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("push_set_live_updates", { enabled: false }),
     );
+  });
+
+  it("mutes finished turns through Connect and says what happens to a Live Update", async () => {
+    stubAndroidShell();
+    const registerPushDevice = signInWithDeviceAlerts({ finished: true });
+    window.localStorage.setItem("rein.push.liveUpdates", "1");
+    render(<SettingsPage section="notifications" />);
+
+    const toggle = await screen.findByRole("switch", { name: "Finished turn alerts" });
+    await vi.waitFor(() => expect(toggle.getAttribute("aria-disabled")).toBeNull());
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByText(/stays until you next open rein/)).toBeNull();
+
+    fireEvent.click(toggle);
+
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    await vi.waitFor(() =>
+      expect(registerPushDevice).toHaveBeenLastCalledWith(
+        expect.objectContaining({ finished: false }),
+      ),
+    );
+    expect(screen.getByText(/stays until you next open rein/)).toBeTruthy();
+  });
+
+  it("says an older Connect server cannot mute finished turns", async () => {
+    stubAndroidShell();
+    // Muted on a server that could; this one sends every alert regardless.
+    window.localStorage.setItem("rein.push.finishedMuted", "1");
+    const registerPushDevice = signInWithDeviceAlerts();
+    render(<SettingsPage section="notifications" />);
+
+    expect(await screen.findByText(/cannot mute finished turns yet/)).toBeTruthy();
+    const toggle = screen.getByRole("switch", { name: "Finished turn alerts" });
+    expect(toggle.getAttribute("aria-disabled")).toBe("true");
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(toggle);
+    expect(registerPushDevice).not.toHaveBeenCalled();
+  });
+
+  it("hides the finished turns switch while Device notifications are off", async () => {
+    stubAndroidShell();
+    render(<SettingsPage section="notifications" />);
+    expect(await screen.findByText("Device notifications")).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: "Finished turn alerts" })).toBeNull();
   });
 });

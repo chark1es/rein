@@ -25,4 +25,11 @@ package_name: string | null,
 /**
  * App version, for diagnostics only.
  */
-app_version: string | null, };
+app_version: string | null, 
+/**
+ * Whether this phone wants an alert when a turn completes (ADR-269).
+ *
+ * `false` mutes only those: approvals, questions, failures and limits
+ * always alert. Older clients omit it; unset means yes.
+ */
+finished: boolean | null, };
