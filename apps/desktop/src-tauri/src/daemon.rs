@@ -1390,10 +1390,9 @@ async fn wait_for_start(app: &AppHandle, launch: Launch) -> Start {
         if tokio::time::timeout(delay.min(remaining), notified)
             .await
             .is_err()
+            && (lock(&state.ready_port).is_some() || own_daemon_answers(app).await)
         {
-            if lock(&state.ready_port).is_some() || own_daemon_answers(app).await {
-                return Start::Healthy;
-            }
+            return Start::Healthy;
         }
     }
 }
