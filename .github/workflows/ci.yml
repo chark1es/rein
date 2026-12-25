@@ -406,9 +406,13 @@ jobs:
           fsutil 8dot3name set 1
       - uses: actions/checkout@v7
       # Cargo.toml optimises third-party code for the Linux suites, whose tests
-      # run for minutes. These take 13 s either way, and optimising made this
-      # job's cache 828 MB instead of 491 and its rebuild 14 minutes instead of
-      # 4. rust-cache's key covers this file, so this must come before it.
+      # run for minutes. These take 13 s either way, and optimising makes a
+      # build with nothing cached take 14 minutes instead of 10. rust-cache's
+      # key covers this file, so this must come before it.
+      #
+      # rust-cache falls back to the previous entry and saves its leftovers with
+      # the new build. After changing a profile, delete this job's old entries:
+      # the cache was 859 MB with both builds in it and 488 MB rebuilt clean.
       - name: Leave third-party code unoptimised
         shell: bash
         run: printf '\n[profile.dev.package."*"]\nopt-level = 0\n' >>.cargo/config.toml
