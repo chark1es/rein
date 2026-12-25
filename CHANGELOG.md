@@ -256,7 +256,10 @@ All notable changes to rein are recorded here. The format follows
   confirms the save, also when you undo while a save is on its way, and resolving a conflict covers
   everything you typed.
 - **Revert file in an agent's diff works for files that are not open.** It did nothing there, and said
-  nothing when the file had changed. It now says why it left a file alone.
+  nothing when the file had changed. It now says why it left a file alone, and never undoes a save you make
+  in the meantime.
+- **Reload in the IDE keeps what you type while the file loads,** and your text stays when the file cannot
+  be read. A slow answer no longer puts an older text back after a save.
 - **A file or folder read for one workspace no longer lands in another** when you switch threads while
   it loads.
 - **Project search no longer hangs on some non-English text.** Results also show the match when it is

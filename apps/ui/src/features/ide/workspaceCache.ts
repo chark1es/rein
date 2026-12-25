@@ -27,7 +27,8 @@ export function slimIdeState(state: IdeState): IdeState {
     tabs: {
       ...state.tabs,
       tabs: state.tabs.tabs.map((tab) =>
-        isDirty(tab) || tab.error
+        // The text an open question shows is the person's as well.
+        isDirty(tab) || tab.error || state.conflict?.path === tab.path
           ? tab
           : {
               ...tab,

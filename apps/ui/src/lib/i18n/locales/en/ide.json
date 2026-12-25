@@ -22,7 +22,10 @@
     "deletedOnDisk": "This file was deleted on disk.",
     "changedOnDisk": "This file changed on disk while you were editing.",
     "reload": "Reload",
-    "keepMine": "Keep mine"
+    "keepMine": "Keep mine",
+    "reloadKept": "Your newer text in {{path}} was kept",
+    "reloadKeptBody": "You typed after choosing Reload. Choose it again to drop that text too.",
+    "reloadFailed": "{{path}} was not read again"
   },
   "header": {
     "backToThread": "Back to the thread",
