@@ -3,10 +3,9 @@
 // Local Swift package for rein's iOS native code.
 //
 // `src-tauri/build.rs` copies Tauri's iOS API package into `.tauri/tauri-api`
-// and calls `link_apple_library` once per product, so these packages are
-// compiled into the app's Rust static library exactly like a Tauri plugin's
-// native code. Every target is a static library with its own `init_plugin_*`
-// entry point.
+// and calls `link_apple_library`, so this package is compiled into the app's
+// Rust static library exactly like a Tauri plugin's native code. Every plugin
+// target has its own `init_plugin_*` entry point.
 
 import PackageDescription
 
@@ -20,27 +19,20 @@ let package = Package(
     .iOS(.v16),
     .macOS(.v13),
   ],
+  // One product on purpose: Tauri links a product by running `swift build` on
+  // the whole package in a directory of its own, so each further product
+  // compiles Tauri's API and every target here again.
   products: [
     .library(
-      name: "rein-secret-store",
+      name: "rein-native",
       type: .static,
-      targets: ["ReinSecretStore"]
-    ),
-    .library(
-      name: "rein-push",
-      type: .static,
-      targets: ["ReinPush"]
-    ),
-    .library(
-      name: "rein-share",
-      type: .static,
-      targets: ["ReinShare"]
-    ),
-    .library(
-      name: "rein-glance",
-      type: .static,
-      targets: ["ReinGlancePlugin"]
-    ),
+      targets: [
+        "ReinSecretStore",
+        "ReinPush",
+        "ReinShare",
+        "ReinGlancePlugin",
+      ]
+    )
   ],
   dependencies: [
     .package(name: "Tauri", path: "../.tauri/tauri-api"),
