@@ -5,6 +5,8 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+## 2.9.0 — 2026-12-25
+
 ### Added
 
 - **Install rein on a server with your username and IP address.** In the desktop app, go to
@@ -34,6 +36,9 @@ All notable changes to rein are recorded here. The format follows
 - **Dialogs opened in Settings look right again.** On wide windows, some stretched to the width of
   the page and dimmed only part of the window, such as the one offering rein memory in place of
   Claude's.
+- **The phone's Inbox badge appears only when something needs you.** It counts decisions, guest
+  requests and approvals waiting for you, plus failures and lost connections you haven't opened.
+  Finished threads you haven't read no longer add to it.
 
 ## 2.8.1 — 2026-12-23
 
