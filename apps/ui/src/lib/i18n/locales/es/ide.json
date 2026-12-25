@@ -172,6 +172,12 @@
     "bannerSince": "Cambios de {{harness}} en <b>{{title}}</b> desde las {{time}}",
     "thisTurn": "este turno",
     "revertFile": "Revertir archivo",
+    "revertUnavailable": "No se puede revertir el archivo: aquí no se pueden comparar las dos versiones.",
+    "revertChanged": "{{path}} cambió después de leer estas diferencias",
+    "revertChangedBody": "No se revirtió nada. Las diferencias muestran ahora el archivo como está. Revísalo y vuelve a revertir.",
+    "revertUnsaved": "{{path}} tiene cambios sin guardar",
+    "revertUnsavedBody": "No se revirtió nada. Guarda o descarta primero los cambios.",
+    "revertFailed": "{{path}} no se revirtió",
     "accept": "Aceptar"
   },
   "files": {

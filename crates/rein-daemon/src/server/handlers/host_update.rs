@@ -29,7 +29,13 @@ pub(super) async fn handle(
         ClientRequest::CommitHostUpdate {
             request_id,
             stop_running_turns,
-        } => service.commit(request_id, stop_running_turns).await,
+            stop_terminals,
+        } => {
+            let stop_terminals = stop_terminals.unwrap_or(stop_running_turns);
+            service
+                .commit(request_id, stop_running_turns, stop_terminals)
+                .await
+        }
         ClientRequest::CancelHostUpdate { request_id } => {
             service.cancel(request_id).await;
             None

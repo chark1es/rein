@@ -421,9 +421,13 @@ fn on_download<R: Runtime>(
                 .is_ok();
             let path = app.path().download_dir().ok().filter(|_| allowed);
             let path = path.and_then(|dir| {
-                browsers
-                    .downloads()
-                    .start(tab, url.as_str(), &dir, &suggested)
+                browsers.downloads().start(
+                    tab,
+                    url.as_str(),
+                    &dir,
+                    &suggested,
+                    std::time::Instant::now(),
+                )
             });
             match path {
                 Some(path) => {

@@ -110,6 +110,11 @@ pub struct WorktreeIdentity {
 /// there again: clearing a worktree also forgets its row in Settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadCheckout {
+    /// The thread's workspace when this was written. An older daemon moves a
+    /// thread without knowing this record, which is then about a folder the
+    /// thread left, and is not read back.
+    #[serde(default)]
+    pub path: String,
     /// The repository's common git dir.
     pub common_dir: String,
     /// The branch checked out there; `None` with a detached `HEAD`.
@@ -118,10 +123,16 @@ pub struct ThreadCheckout {
     /// The commit checked out there; `None` until a turn has ended.
     #[serde(default)]
     pub head: Option<String>,
-    /// Where the thread's folder was, with the links above it followed, so a
-    /// link put there later is noticed. `None` when it was not recorded.
+    /// The token rein wrote into the worktree's registration when it made it.
+    /// It goes with the registration, so it tells this one from another that
+    /// git gave the same name or path. `None` when it was not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<String>,
+    pub owner: Option<String>,
+    /// The token of a restore that began and is not finished: written before
+    /// it changes anything, and cleared once the project's setup ran. A daemon
+    /// that was killed meanwhile goes on from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoring: Option<String>,
 }
 
 /// The provider's own id for one delivered prompt.
@@ -1407,6 +1418,12 @@ pub(crate) fn running_compactions<'a>(events: impl IntoIterator<Item = &'a Event
 pub trait Journal: Send + Sync {
     /// Inserts or updates metadata for one thread.
     async fn upsert_thread(&self, meta: &ThreadMeta) -> Result<(), JournalError>;
+
+    /// Puts what was written so far on the disk itself, for a step elsewhere
+    /// that must not outlive it. Best effort: a long read can put it off.
+    async fn sync(&self) -> Result<(), JournalError> {
+        Ok(())
+    }
 
     /// All thread metadata, oldest first.
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError>;
@@ -2939,8 +2956,7 @@ impl SqliteJournal {
                 next_run_at    TEXT,
                 created_at     TEXT NOT NULL,
                 updated_at     TEXT NOT NULL,
-                reasoning_effort TEXT,
-                fast           INTEGER
+                tuning_json    TEXT
             )",
         )
         .execute(&self.pool)
@@ -2951,14 +2967,13 @@ impl SqliteJournal {
         // The spent marker now carries the slot's identity; a database from
         // before that column derives it from the stored schedule on read.
         // A task from before the effort and fast tier names neither (ADR-250);
-        // an older daemon ignores both columns.
+        // an older daemon ignores the column (see `ScheduleTuning`).
         self.ensure_columns(
             "daemon_schedules",
             &[
                 ("once_consumed", "INTEGER NOT NULL DEFAULT 0"),
                 ("once_slot", "TEXT"),
-                ("reasoning_effort", "TEXT"),
-                ("fast", "INTEGER"),
+                ("tuning_json", "TEXT"),
             ],
         )
         .await?;
@@ -4205,6 +4220,14 @@ impl Journal for SqliteJournal {
             })
     }
 
+    async fn sync(&self) -> Result<(), JournalError> {
+        // The log is only synced when it is copied into the database.
+        sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn upsert_thread(&self, meta: &ThreadMeta) -> Result<(), JournalError> {
         let plan = RowPlan::of(meta)?;
         let mut written = self.written.lock().await;
@@ -4244,6 +4267,11 @@ impl Journal for SqliteJournal {
             let created_at: String = row.try_get("created_at")?;
             let runtime_mode: String = row.try_get("runtime_mode")?;
             let worktree_json: Option<String> = row.try_get("worktree_json")?;
+            let workspace_path: String = row.try_get("workspace_path")?;
+            let checkout = row
+                .try_get::<Option<String>, _>("checkout_json")?
+                .and_then(|json| serde_json::from_str::<ThreadCheckout>(&json).ok())
+                .filter(|checkout| checkout.path == workspace_path);
             let created_at = DateTime::parse_from_rfc3339(&created_at)
                 .map(|value| value.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
@@ -4264,7 +4292,7 @@ impl Journal for SqliteJournal {
                     &row.try_get::<String, _>("title_source")
                         .unwrap_or_else(|_| "prompt".to_owned()),
                 ),
-                workspace_path: row.try_get("workspace_path")?,
+                workspace_path,
                 model: row.try_get("model")?,
                 reported_model: row
                     .try_get::<Option<String>, _>("reported_model")
@@ -4382,9 +4410,7 @@ impl Journal for SqliteJournal {
                     .flatten()
                     .and_then(|json| serde_json::from_str(&json).ok())
                     .unwrap_or_default(),
-                checkout: row
-                    .try_get::<Option<String>, _>("checkout_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok()),
+                checkout,
             });
         }
         // The table's rows are the current ones; an older daemon's map in the
@@ -5819,7 +5845,7 @@ impl Journal for SqliteJournal {
             "SELECT task_id, name, host, workspace_path, harness, agent_id, model,
                     runtime_mode, prompt, schedule_json, timezone, destination, enabled,
                     thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at,
-                    reasoning_effort, fast
+                    tuning_json
              FROM daemon_schedules ORDER BY created_at ASC, rowid ASC",
         )
         .fetch_all(&self.pool)
@@ -5841,7 +5867,7 @@ impl Journal for SqliteJournal {
             "SELECT task_id, name, host, workspace_path, harness, agent_id, model,
                     runtime_mode, prompt, schedule_json, timezone, destination, enabled,
                     thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at,
-                    reasoning_effort, fast
+                    tuning_json
              FROM daemon_schedules WHERE task_id = ?",
         )
         .bind(task_id.as_str())
@@ -6571,6 +6597,46 @@ async fn trim_schedule_runs(
     Ok(())
 }
 
+/// The effort and fast tier a task names, with what they were chosen for.
+///
+/// An older daemon that edits the task's harness or model does not know them,
+/// and another model may not take them, so they count only while it is the
+/// same (ADR-250).
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct ScheduleTuning {
+    harness: HarnessKind,
+    agent_id: Option<String>,
+    model: String,
+    reasoning_effort: Option<String>,
+    fast: Option<bool>,
+}
+
+impl ScheduleTuning {
+    fn json_of(task: &ScheduleTask) -> Result<Option<String>, JournalError> {
+        if task.reasoning_effort.is_none() && task.fast.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_string(&Self {
+            harness: task.harness,
+            agent_id: task.agent_id.clone(),
+            model: task.model.clone(),
+            reasoning_effort: task.reasoning_effort.clone(),
+            fast: task.fast,
+        })?))
+    }
+
+    /// Gives `task` the values, unless it has another model by now.
+    fn apply(self, task: &mut ScheduleTask) {
+        if self.harness == task.harness
+            && self.agent_id == task.agent_id
+            && self.model == task.model
+        {
+            task.reasoning_effort = self.reasoning_effort;
+            task.fast = self.fast;
+        }
+    }
+}
+
 /// Inserts or replaces one task row inside a transaction.
 async fn upsert_schedule_row(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -6588,8 +6654,8 @@ async fn upsert_schedule_row(
             (task_id, name, host, workspace_path, harness, agent_id, model,
              runtime_mode, prompt, schedule_json, timezone, destination, enabled,
              thread_id, webhook_secret, once_consumed, once_slot, next_run_at, created_at, updated_at,
-             reasoning_effort, fast)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             tuning_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(task_id) DO UPDATE SET
             name = excluded.name,
             host = excluded.host,
@@ -6609,8 +6675,7 @@ async fn upsert_schedule_row(
             once_slot = excluded.once_slot,
             next_run_at = excluded.next_run_at,
             updated_at = excluded.updated_at,
-            reasoning_effort = excluded.reasoning_effort,
-            fast = excluded.fast",
+            tuning_json = excluded.tuning_json",
     )
     .bind(task.task_id.as_str())
     .bind(&task.name)
@@ -6632,8 +6697,7 @@ async fn upsert_schedule_row(
     .bind(task.next_run_at.map(|at| at.to_rfc3339()))
     .bind(task.created_at.to_rfc3339())
     .bind(task.updated_at.to_rfc3339())
-    .bind(task.reasoning_effort.as_deref())
-    .bind(task.fast.map(i64::from))
+    .bind(ScheduleTuning::json_of(task)?)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -6686,7 +6750,10 @@ fn schedule_task_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleTask, 
     });
     let once_consumed = once_consumed_slot.is_some();
     let timezone: String = row.try_get("timezone")?;
-    Ok(ScheduleTask {
+    let tuning = row
+        .try_get::<Option<String>, _>("tuning_json")?
+        .and_then(|json| serde_json::from_str::<ScheduleTuning>(&json).ok());
+    let mut task = ScheduleTask {
         task_id: ScheduleTaskId::new(task_id),
         name: row.try_get("name")?,
         host: HostId::new(row.try_get::<String, _>("host")?),
@@ -6694,8 +6761,8 @@ fn schedule_task_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleTask, 
         harness: decode_enum(&harness, "daemon_schedules.harness")?,
         agent_id: row.try_get("agent_id")?,
         model: row.try_get("model")?,
-        reasoning_effort: row.try_get("reasoning_effort")?,
-        fast: row.try_get::<Option<i64>, _>("fast")?.map(|fast| fast != 0),
+        reasoning_effort: None,
+        fast: None,
         runtime_mode: decode_enum(&runtime_mode, "daemon_schedules.runtime_mode")?,
         prompt: row.try_get("prompt")?,
         schedule,
@@ -6736,7 +6803,11 @@ fn schedule_task_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleTask, 
                     "unparsable updated_at {updated_at:?} in daemon_schedules: {error}"
                 )))
             })?,
-    })
+    };
+    if let Some(tuning) = tuning {
+        tuning.apply(&mut task);
+    }
+    Ok(task)
 }
 
 fn schedule_run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleRun, JournalError> {
@@ -8821,13 +8892,101 @@ mod tests {
         let journal = SqliteJournal::in_memory().await.unwrap();
         let mut one = meta("th_worktree");
         one.checkout = Some(ThreadCheckout {
+            path: one.workspace_path.clone(),
             common_dir: "/code/api/.git".into(),
             branch: Some("feat/x".into()),
             head: Some("abc".into()),
-            location: Some("/disk/worktrees/api/feat-x".into()),
+            owner: Some("019b5c1e7f007a1b8c2d3e4f5a6b7c8d".into()),
+            restoring: Some("019b5c1e7f017a1b8c2d3e4f5a6b7c8d".into()),
         });
         journal.upsert_thread(&one).await.unwrap();
         assert_eq!(journal.list_threads().await.unwrap(), vec![one]);
+    }
+
+    /// An older daemon that moves the thread to its project does not know the
+    /// record. It is about the folder the thread left, so it is not read back.
+    #[tokio::test]
+    async fn a_checkout_of_a_folder_the_thread_left_is_forgotten() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let mut one = meta("th_worktree");
+        one.worktree = Some(WorktreeRequest::Named("feat/x".into()));
+        one.checkout = Some(ThreadCheckout {
+            path: one.workspace_path.clone(),
+            common_dir: "/code/api/.git".into(),
+            branch: Some("feat/x".into()),
+            head: None,
+            owner: None,
+            restoring: None,
+        });
+        journal.upsert_thread(&one).await.unwrap();
+        sqlx::query(
+            "UPDATE daemon_threads SET workspace_path = '/code/api',
+                worktree_identity_json = 'null' WHERE thread_id = 'th_worktree'",
+        )
+        .execute(&journal.pool)
+        .await
+        .unwrap();
+        let moved = journal.list_threads().await.unwrap().remove(0);
+        assert_eq!(moved.workspace_path, "/code/api");
+        assert_eq!(moved.checkout, None);
+        assert_eq!(
+            crate::worktrees::create::restore::Target::of(&moved),
+            None,
+            "its messages go to the project"
+        );
+    }
+
+    /// An effort and a tier belong to the model they were chosen for. An older
+    /// daemon that gives the task another one leaves them behind.
+    #[tokio::test]
+    async fn a_schedule_s_effort_goes_with_its_model() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let at = Utc::now();
+        let task = ScheduleTask {
+            task_id: ScheduleTaskId::new("task_one"),
+            name: "Nightly".into(),
+            host: HostId::new("host_test"),
+            workspace_path: "/code/api".into(),
+            harness: HarnessKind::ClaudeCode,
+            agent_id: None,
+            model: "claude-opus".into(),
+            reasoning_effort: Some("max".into()),
+            fast: Some(true),
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            prompt: "Review".into(),
+            schedule: ScheduleSpec::Every {
+                count: 1,
+                unit: rein_protocol::IntervalUnit::Hours,
+            },
+            timezone: "UTC".into(),
+            destination: ScheduleDestination::NewThread,
+            enabled: true,
+            thread_id: None,
+            webhook_path: None,
+            webhook_path_set: false,
+            once_consumed: false,
+            once_consumed_slot: None,
+            next_run_at: None,
+            last_run: None,
+            created_at: at,
+            updated_at: at,
+        };
+        journal.upsert_schedule(&task).await.unwrap();
+        let read = journal.schedule(&task.task_id).await.unwrap().unwrap();
+        assert_eq!(read, task);
+        for change in ["harness = 'codex'", "model = 'claude-haiku'"] {
+            journal.upsert_schedule(&task).await.unwrap();
+            sqlx::query(&format!("UPDATE daemon_schedules SET {change}"))
+                .execute(&journal.pool)
+                .await
+                .unwrap();
+            for read in [
+                journal.schedule(&task.task_id).await.unwrap().unwrap(),
+                journal.list_schedules().await.unwrap().remove(0),
+            ] {
+                assert_eq!((read.reasoning_effort, read.fast), (None, None), "{change}");
+            }
+        }
     }
 
     /// A fork's lineage is part of its row, so a restart shows where it came

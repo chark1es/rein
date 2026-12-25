@@ -106,11 +106,16 @@ pub enum HostUpdateFailure {
     /// Nothing is prepared under this request: it expired, was replaced or
     /// was cancelled. Prepare again.
     NotPrepared,
-    /// Turns are running on that machine and the request did not say to stop
-    /// them.
+    /// Work runs on that machine that a restart ends, and the request did not
+    /// say to stop it.
     ActiveTurns {
-        /// How many.
+        /// How many turns, harness installs and terminals.
         count: u32,
+        /// How many of them are terminals whose shell or command still runs.
+        /// Absent when there is none, and from a daemon that does not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        terminals: Option<u32>,
     },
     /// The desktop app on that machine did not answer in time.
     AppUnresponsive,

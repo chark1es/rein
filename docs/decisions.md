@@ -6015,7 +6015,11 @@ up-to-date or error state, at most two checks and three downloads, wait on a run
 download, ready once the download is installable). `CommitHostUpdate {request_id,
 stop_running_turns}` installs only the preparation it names, within five minutes; a stale,
 replaced, cancelled or unknown one is refused (`not_prepared`), and running turns refuse it unless
-the person agreed to stop them. A commit either finishes or never starts: the standalone daemon
+the person agreed to stop them. Open terminals refuse it as well, since a restart ends them and nothing
+brings one back (ADR-099): `active_turns` says how many of its count are terminals, and `stop_terminals`
+is the yes to them. The app asks when the machine refuses, because only the machine knows. An older app
+does not send the field, so its one yes covers both; an older machine names no terminals and asks for
+none. A commit either finishes or never starts: the standalone daemon
 first asks its service again whether it still restarts it (a drop-in or a reinstall may have
 changed that since startup), takes the installation lock and brings the Windows task up to date,
 all within two minutes, and changes nothing if any of it fails or runs out of time. Only then does
@@ -19107,9 +19111,10 @@ computer failed at every slot for good.
 8. **A departed thread pauses its task.** Only `Departed` counts, never `Departing`, which can still
    come back. The failure and the pause are one write, like the pause for a schedule with no next slot,
    and an edit that points the task elsewhere first wins. The thread's PR watches end with the departure.
-9. **A task may name an effort and a fast tier.** Both are optional on the draft and the task, and two
-   nullable columns added by `ensure_columns`, which an older daemon ignores (no sqlx migration,
-   ADR-220). Absent on an update keeps the stored value while harness, agent and model stay the same;
+9. **A task may name an effort and a fast tier.** Both are optional on the draft and the task, and one
+   nullable column added by `ensure_columns`, which an older daemon ignores (no sqlx migration,
+   ADR-220). It names the harness, agent and model they were chosen for: when an older daemon gives the
+   task another one, they no longer count. Absent on an update keeps the stored value while harness, agent and model stay the same;
    an empty effort clears it; none chosen leaves a continued thread as it is. An agent's
    `schedule_task` names neither, so its runs follow the thread's own setting. Naming them would undo a
    change the person makes on the thread later.
@@ -19199,7 +19204,13 @@ file, and its generated images were dropped.
    permissions, and a failed read of one list withdraws nothing of that kind.
 2. **A form rein cannot show is cancelled, with a message to the agent and a notice.** Links,
    numbers, yes/no values, hidden and conditional fields are such forms. t3code fails the turn
-   there; telling the agent lets it ask in its reply.
+   there; telling the agent lets it ask in its reply. The form stays pending until OpenCode confirms that
+   it is gone: it took the cancel, says so on its stream, or no longer lists the form. A refusal such as 429
+   or 503 confirms nothing. rein tries again after growing waits (32 s at most), at once when a
+   reconcile still finds the form, and never twice at a time. "Dismissed" is said only then. After three
+   failures the thread says that OpenCode waits and that a Stop ends it, which works all along. The same
+   holds for answers: a reply OpenCode refuses because the request was settled elsewhere takes the card
+   down instead of offering it again.
 3. **A limit is decided by the turn's end,** as the Claude adapter does. A refusal being retried is
    a `ProviderRetry`; its reset is kept and used only if the turn fails on a limit, while it is still
    ahead and, for Codex, until a snapshot of the same limit shows room again. There is no
@@ -19626,7 +19637,10 @@ user agent names no browser, which some sign-in pages refuse.
   A tab downloads an address once at a time: the engines name a download that ended by its address, and
   only Windows adds the file, only for one that was saved. Two at once could swap their results, and with
   them the file **Show in folder** opens. A refused download ends as a failed one of the same address,
-  which is counted, so it is not taken for the one still running.
+  which is counted, so it is not taken for the one still running. An engine may also say nothing of a
+  refused one, or say it late. So a failure that can be either's is not shown, the next event decides,
+  and when none comes within five seconds the address is free again, while a file that is saved after all
+  still counts.
   The view hears a name and an id, never a path, and `browser_show_download` takes only that id. On a Mac
   the shell sets the quarantine mark itself, so Gatekeeper checks what is opened.
 - **The shell takes keys, not the page.** The view sends the chords it wants (`browser_keys`), resolved
@@ -19697,8 +19711,9 @@ screen went too: an answer typed for a question, an edit of a queued message, a 
    32 kbit/s, or just under the host's 25 MiB: the provider call still has one 120 s deadline.
    **Whatever ends a recording early, what was said stays.** A limit, or a microphone muted for more than a
    second, ends it as Stop does: the words so far are transcribed and a note says why it ended. Only a
-   microphone that was muted all along has nothing to transcribe. A recorder that stopped by itself may
-   have been cut off mid-sentence, so its recording is not sent unasked but kept for Try again. The
+   microphone that was muted all along has nothing to transcribe. A recorder that failed or stopped by itself may
+   have been cut off mid-sentence, so its recording is not sent unasked but kept for Try again. It hands its
+   last words over after the error, so the session waits for them, two seconds at most. The
    browser's speech service that fails delivers the words it had.
 6. **Sharing a file goes through the app's cache.** `share_file` takes base64 (Android's IPC is text), builds the
    file name itself in a folder of its own, and hands the sheet that copy. Copies over a day old go at the next
@@ -19917,12 +19932,30 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
 ### Decision
 
 - **The thread records its checkout.** `ThreadMeta::checkout` holds the repository's common git dir,
-  the branch, the commit and where the path led with its links followed. It is written when the
+  the branch, the commit and the token of the worktree's registration (below). It is written when the
   worktree is made, after every turn (beside the watcher that sees all threads' events, so a slow drive
   holds up no other thread), and once more just before a clear removes the folder. It is one
   nullable column added by `ensure_columns`, which an older daemon ignores (no sqlx migration,
-  ADR-220). A fork or side chat copies it, since it shares the folder. When git fails or runs out of
-  time, the record stays as it was.
+  ADR-220). It names the workspace it was written for, because an older daemon that moves the thread to
+  its project leaves it behind: a record of another folder is not read. A fork or side chat copies it,
+  since it shares the folder. When git fails or runs out of time, the record stays as it was.
+- **A token proves whose worktree it is, never a path or a name.** A link can lead a path to another
+  checkout, and git gives a removed worktree's name, and its folder, to the next one called the same.
+  So every create writes a token of its own into git's record of the worktree (`rein-owner`, there
+  since the first worktrees). It goes with that record. One function (`Target::standing`) decides, for a
+  checkout that stands there and for a registration that outlived its folder:
+  - the thread's token: it is the thread's, on any branch, behind any link, also after `git worktree
+    repair`;
+  - a row without the token, from an older version: it is the thread's when git's name for it is the one
+    the thread recorded, the claim that the last create in that folder left names its token, and the
+    token is as old as the thread. So worktrees under a folder that always was a link go on. The
+    token is recorded after the next turn;
+  - another worktree at the thread's path as it is written, on the thread's branch (checked out again by
+    hand, or by another thread): the thread goes on there and adopts it. Its files are not the
+    ones the thread left, so earlier turns cannot be rewound in it;
+  - anything else is another worktree, the same branch behind a link included. Its folder is not worked
+    in, its branch not recorded, its registration not dropped. The refusal says what is there and
+    what to do, and a file rewind and a move to another computer refuse as well.
 - **Only worktrees rein made.** A thread opened in a person's own linked worktree has no record and is
   left as it was. A subagent's checkout belongs to its supervisor (ADR-250).
 - **The session start restores it**, before the harness launches, outside every lock and before the
@@ -19930,22 +19963,17 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   replaced first, unless it runs work the thread waits on.
 - **Same path, same branch, or nothing.** The restore goes through the create's claim, recovery record,
   long-write checkout, submodules and rollback, with three rules of its own:
-  - a path where anything exists, an empty folder included, is refused. What stands there counts as the
-    thread's worktree only when git's own files say so: its `.git` names a record in the repository the
-    thread recorded, and that record names this path. The branch does not matter, since agents switch.
-    The strip, **Restore now** and the session start ask the same question; it is a few small reads, no
-    git process, so every status can ask it;
-  - a link or junction at the path is not the worktree, even when it leads to one: that is another
-    thread's folder, or could be. Links above it are fine when the record names the path as written, since
-    a worktrees folder may be one, or move to another disk behind one. When the record names the place
-    they lead to, that must be the place the thread recorded or hold the thread's branch; a link put there
-    later could lead to another checkout. The name of git's record does not decide, because git gives a
-    cleared worktree's name to the next folder called the same;
+  - a path where anything exists, an empty folder included, is refused, unless the thread's own worktree
+    stands there: its `.git` names a record in the repository the thread recorded, that record names this
+    path, and the token says whose it is. The strip, **Restore now** and the session start ask the same
+    question; it is a few small reads, no git process, so every status can ask it;
+  - a link or junction at the path is not the worktree, even when it leads to one. Links above it are
+    fine, since a worktrees folder may be one, or move to another disk behind one;
   - a branch checked out in any other worktree, the main checkout included, or held by a rebase or bisect,
     is refused, and the refusal names where;
   - `git worktree add` never gets `--force`, so git checks the same again.
-- **A stale registration is dropped only when it holds nothing.** A folder deleted by hand leaves one. Its
-  `HEAD` is newer than the thread's record, so it names the branch. A lock, staged changes, an operation in
+- **A stale registration is dropped only when it is the thread's and holds nothing.** A folder deleted by
+  hand leaves one. Its `HEAD` is newer than the thread's record, so it names the branch. A lock, staged changes, an operation in
   progress or commits on no branch keep it, and the message gives the command that gives them up. There is
   still no repository-wide prune.
 - **A deleted branch is a question, not a step.** Somebody deleted it, often after a merge. The turn fails
@@ -19953,10 +19981,19 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   holds it. The request names that commit, and any other is refused.
 - **A missing parent folder outside rein's data folder is refused.** A clear leaves that folder. Without
   it a drive may be away, and a new checkout would hide the one on it.
-- **An unfinished restore is swept although a thread uses the path.** For a create, a thread at the path
-  proves the checkout was adopted; here the thread had the path all along. The recovery record therefore
-  says `restoring`, and the sweep takes such a checkout back only while it has no index, which git writes
-  last: nobody can have worked there yet.
+- **A daemon killed at any step goes on from the thread's record.** Before it changes anything, a restore
+  records the branch and commit it will check out, and the token it will write, on every thread that
+  shares the folder, and syncs the journal. Until then only git's registration, which it then drops, may
+  have named a branch that was switched in a terminal. The next message, or **Restore now**, finds one of
+  two things:
+  - a checkout without an index, which git writes last, or only an empty folder: nobody can have worked
+    there, so it goes, and the restore starts over. The startup sweep does the same;
+  - a whole checkout: it stays, since a person may have worked in it since. The checkout hook runs again
+    if the branch is still the one checked out and nothing is in progress, then submodules, then the
+    project's setup. Only when the setup ended is the restore over; a daemon that runs it does not start
+    a second one.
+- **Threads that only had the same path keep their own record.** Two branches can have one folder name
+  (`feat/x`, `feat-x`), so what a restore records goes to the threads with the same token.
 - **The status carries the state.** `GitThreadStatus.missing_worktree` is optional; its presence says the
   daemon serves `RestoreWorktree`. An older app gets an empty status where it got an error, and an older
   daemon never sends the field, so nothing is offered.
@@ -19968,6 +20005,9 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
 - Worktree threads run a few short git reads after each turn, and write their row when the commit changed.
 - A thread cleared by an older version comes back only when the person had named its branch. A generated
   name was not kept, and rein does not guess it from the folder's name.
+- A row from an older version whose worktrees folder was moved behind a link and then repaired cannot be
+  told from another worktree there when the folder's claims did not move with it. It is refused, and
+  **Move to project…** gets it going.
 - A worktree folder that a person moved by hand still looks deleted to git, unless git ran in it since. If
   nothing is staged there, a restore drops its registration and the moved copy stops being a worktree; its
   files stay.
@@ -19976,7 +20016,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   in it either. Moving the thread to its project gets it going again; `git worktree repair` does once the
   repository is back where the thread recorded it.
 
-**Rejected.** Keeping the branch only in `worktrees.db` (a clear empties it, and it would not travel with
+**Rejected.** Recording where the path led, and taking another place that holds the thread's branch for a
+move (an independent checkout of that branch looks the same); keeping the branch only in `worktrees.db` (a clear empties it, and it would not travel with
 the thread's row); recreating a deleted branch without asking; `git worktree add --force`, which accepts a
 missing registration but also takes a branch another checkout uses; restoring on opening the thread, which
 would check out trees for people who only read.

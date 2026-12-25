@@ -164,6 +164,12 @@
     "bannerSince": "{{time}} 以降の <b>{{title}}</b> での {{harness}} の変更",
     "thisTurn": "このターン",
     "revertFile": "ファイルを元に戻す",
+    "revertUnavailable": "このファイルは元に戻せません。ここでは2つの版を比較できません。",
+    "revertChanged": "この差分を読み込んだ後に {{path}} が変更されました",
+    "revertChangedBody": "何も元に戻していません。差分に現在のファイルを表示しました。確認してからもう一度元に戻してください。",
+    "revertUnsaved": "{{path}} に未保存の編集があります",
+    "revertUnsavedBody": "何も元に戻していません。先に編集を保存するか破棄してください。",
+    "revertFailed": "{{path}} を元に戻せませんでした",
     "accept": "受け入れる"
   },
   "files": {

@@ -15,6 +15,7 @@
 //! added field rather than fail the turn (ADR-005, ADR-023).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{
@@ -23,7 +24,7 @@ use rein_protocol::{
 };
 use serde_json::{Value, json};
 
-use super::forms::{DeclinedForm, Form, GLOBAL_OWNER};
+use super::forms::{DeclinedForm, Declining, Form, GLOBAL_OWNER};
 use super::limit;
 use crate::tool_summary::{input_summary, one_line};
 use crate::{HarnessEvent, TurnReport};
@@ -121,6 +122,9 @@ pub struct OpenCodeParser {
     forms: HashMap<String, Form>,
     /// Forms rein cannot show, for the event stream to cancel.
     declined_forms: Vec<DeclinedForm>,
+    /// Those the event stream is cancelling, by id. OpenCode waits for each
+    /// until it says otherwise, so they stay here until then.
+    declining: HashMap<String, (DeclinedForm, Declining)>,
     /// OpenCode is retrying a request the provider refused for capacity, and
     /// the reset it named. Only the execution's failure makes it a limit
     /// (ADR-252): a retry that works must not pause the thread.
@@ -195,6 +199,7 @@ impl OpenCodeParser {
             seen_approvals: HashSet::new(),
             forms: HashMap::new(),
             declined_forms: Vec::new(),
+            declining: HashMap::new(),
             admission: Default::default(),
             pending_limit: None,
             progress: crate::progress::ProgressThrottle::default(),
@@ -416,6 +421,66 @@ impl OpenCodeParser {
     /// The forms rein could not show since the last call, to be cancelled.
     pub(super) fn take_declined_forms(&mut self) -> Vec<DeclinedForm> {
         std::mem::take(&mut self.declined_forms)
+    }
+
+    /// The forms being cancelled that OpenCode still waits for.
+    pub(super) fn declining(&self) -> HashSet<String> {
+        self.declining
+            .iter()
+            .filter(|(_, (_, state))| *state == Declining::Open)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// What is known of a form being cancelled.
+    pub(super) fn declining_state(&self, id: &str) -> Declining {
+        self.declining
+            .get(id)
+            .map_or(Declining::Gone, |(_, state)| *state)
+    }
+
+    /// The form is no longer rein's to cancel.
+    pub(super) fn finish_declining(&mut self, id: &str) {
+        self.declining.remove(id);
+    }
+
+    /// OpenCode named the form again: it still waits, so the next attempt
+    /// need not.
+    pub(super) fn decline_again(&mut self, id: &str) {
+        if let Some((form, Declining::Open)) = self.declining.get(id) {
+            form.news.notify_one();
+        }
+    }
+
+    /// OpenCode no longer waits for the form, if it is one being cancelled.
+    pub(super) fn note_declined(&mut self, id: &str, end: Declining) {
+        if let Some((form, state)) = self.declining.get_mut(id)
+            && *state == Declining::Open
+        {
+            *state = end;
+            form.news.notify_one();
+        }
+    }
+
+    /// Closes the forms of `session` that were being cancelled before a
+    /// reconcile read its list (`before`), and are not in it.
+    pub(super) fn note_declined_missing(
+        &mut self,
+        session: &str,
+        before: &HashSet<String>,
+        listed: &HashSet<String>,
+    ) {
+        let gone: Vec<String> = self
+            .declining
+            .iter()
+            .filter(|(id, (form, _))| {
+                form.session == session && before.contains(*id) && !listed.contains(*id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            self.note_declined(&id, Declining::Closed);
+        }
     }
 
     /// rein answered an approval, or it was withdrawn: it is no longer open
@@ -663,6 +728,7 @@ impl OpenCodeParser {
             "permission.asked" => self.on_permission_asked(data),
             "form.created" => self.on_form_created(&data["form"]),
             "permission.replied" | "form.replied" | "form.cancelled" => {
+                self.note_form_ended(event_type, data);
                 let mut events = Vec::new();
                 for key in ["requestID", "permissionID", "id"] {
                     if let Some(id) = data[key].as_str() {
@@ -944,13 +1010,30 @@ impl OpenCodeParser {
         self.seen_approvals.insert(id.to_string());
     }
 
+    /// `form.replied` and `form.cancelled` end a form rein is cancelling, a
+    /// subagent's included.
+    pub(super) fn note_form_ended(&mut self, event_type: &str, data: &Value) {
+        let end = match event_type {
+            "form.cancelled" => Declining::Closed,
+            "form.replied" => Declining::Gone,
+            _ => return,
+        };
+        if let Some(id) = data["id"].as_str() {
+            self.note_declined(id, end);
+        }
+    }
+
     /// OpenCode asks the person a question and waits for the answer
     /// (ADR-252). A form rein cannot show is never left open: it is queued to
-    /// be cancelled, and the person is told.
+    /// be cancelled, and the person is told once OpenCode confirms that.
     fn on_form_created(&mut self, form: &Value) -> Vec<HarnessEvent> {
         let Some(id) = form["id"].as_str() else {
             return Vec::new();
         };
+        if self.declining.contains_key(id) {
+            self.decline_again(id);
+            return Vec::new();
+        }
         if self.seen_approvals.contains(id) {
             return Vec::new();
         }
@@ -958,20 +1041,20 @@ impl OpenCodeParser {
         let shown = match Form::parse(form) {
             Ok(shown) => shown,
             Err(reason) => {
-                self.declined_forms.push(DeclinedForm {
+                let declined = DeclinedForm {
                     session: form["sessionID"].as_str().unwrap_or_default().to_owned(),
                     id: id.to_owned(),
                     message: format!(
                         "The user's app cannot show this question: it asks for {reason}. \
                          Ask in your reply instead, or continue without an answer."
                     ),
-                });
-                return vec![HarnessEvent::Notice {
-                    message: format!(
-                        "OpenCode asked for {reason}, which rein cannot show. \
-                         The question was dismissed and the agent told so."
-                    ),
-                }];
+                    reason,
+                    news: Arc::default(),
+                };
+                self.declining
+                    .insert(id.to_owned(), (declined.clone(), Declining::Open));
+                self.declined_forms.push(declined);
+                return Vec::new();
             }
         };
         self.state = AgentState::AwaitingApproval;
@@ -1295,6 +1378,14 @@ impl OpenCodeParser {
                 .is_some_and(|form| form.session != GLOBAL_OWNER)
             {
                 self.forms.remove(&id);
+            }
+        }
+        if let Some(own) = self.session_id.clone() {
+            for (form, state) in self.declining.values_mut() {
+                if form.session == own && *state == Declining::Open {
+                    *state = Declining::Gone;
+                    form.news.notify_one();
+                }
             }
         }
         let duration_ms = self.duration_ms(created).max(self.turn_usage.duration_ms);
@@ -1927,6 +2018,44 @@ mod tests {
         // Still to be refused: no execution's end cancels it.
         assert!(parser.form("frm_any").is_some());
         assert!(parser.form("frm_child").is_some());
+    }
+
+    /// A form being cancelled is pending until OpenCode says how it ended, and
+    /// naming it again starts nothing new.
+    #[test]
+    fn a_declined_form_is_pending_until_it_ended() {
+        let created = |id: &str, session: &str| {
+            serde_json::json!({
+                "type": "form.created",
+                "data": { "form": { "id": id, "sessionID": session, "title": "Questions",
+                    "fields": [{ "key": "q0", "type": "number", "title": "Port" }] } },
+            })
+        };
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session("ses_own");
+        parser.begin_send(1_000);
+        for (id, session) in [
+            ("frm_own", "ses_own"),
+            ("frm_any", "global"),
+            ("frm_child", "ses_child"),
+        ] {
+            assert!(parser.push_value(&created(id, session)).is_empty());
+            assert!(parser.push_value(&created(id, session)).is_empty());
+        }
+        assert_eq!(parser.take_declined_forms().len(), 3);
+        assert_eq!(parser.declining().len(), 3);
+
+        parser.push_value(&serde_json::json!({
+            "type": "form.cancelled", "data": { "sessionID": "ses_child", "id": "frm_child" },
+        }));
+        assert_eq!(parser.declining_state("frm_child"), Declining::Closed);
+        push_at(&mut parser, "session.execution.succeeded", 2_000.0);
+        assert_eq!(parser.declining_state("frm_own"), Declining::Gone);
+        // No execution's end cancels one that is filed under no session.
+        assert_eq!(parser.declining_state("frm_any"), Declining::Open);
+        parser.finish_declining("frm_any");
+        assert!(parser.push_value(&created("frm_any", "global")).is_empty());
+        assert!(parser.take_declined_forms().is_empty(), "it was settled");
     }
 
     /// Reasoning is not shown, but it keeps the turn's request window open

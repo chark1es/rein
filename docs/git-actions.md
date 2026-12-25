@@ -335,6 +335,9 @@ unstaged is one choice.
   the folder held). The panel names the file that would come along and offers neither
   **Commit** nor **Generate**. Tick it too, commit every staged file without unstaged
   changes, or everything.
+- A file you took out of git but kept, ignored from now on (`git rm --cached`), cannot be
+  committed by choice either: git takes no ignored file. The panel says so. Commit every
+  staged file without unstaged changes, or everything.
 - The daemon checks this itself, whatever the panel knew: before the commit it asks git
   what exactly would be recorded, and refuses, with the staging put back, when that holds
   a file that was not chosen. **Generate** describes only chosen files, by the same check.

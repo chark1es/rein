@@ -46,6 +46,7 @@ import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { MAX_DICTATION_BYTES } from "./dictationStore";
 import {
   type DictationCallbacks,
+  FINAL_DATA_MS,
   MAX_RECORDING_MS,
   microphoneFailure,
   retryTranscription,
@@ -427,18 +428,50 @@ describe("a recording the host transcribes", () => {
     expect(out.onText).not.toHaveBeenCalled();
   });
 
-  it("ends with a message, sending nothing, when the recorder fails", async () => {
+  it.each([
+    ["nothing", [], "audio"],
+    ["earlier words", ["first "], "first audio"],
+  ])("keeps the last words of a recorder that fails after %s", async (_what, before, text) => {
     const out = callbacks();
     startDictation("host", "en", out);
     await settle();
-    FakeRecorder.last?.onerror?.();
+    const recorder = FakeRecorder.last;
+    for (const words of before) recorder?.ondataavailable?.({ data: new Blob([words]) });
+    // The error comes first, then the last data and the stop.
+    recorder?.onerror?.();
     await settle();
-    // It failed before it recorded anything.
-    expect(out.onFailure).toHaveBeenCalledWith({ kind: "interrupted", recording: null });
+    expect(out.onFailure).toHaveBeenCalledTimes(1);
+    const failure = out.onFailure.mock.calls[0]?.[0];
+    expect(failure?.kind).toBe("interrupted");
+    expect(failure?.kind === "interrupted" ? await failure.recording?.text() : null).toBe(text);
+    // Offered to try again, never sent by itself.
     expect(out.onText).not.toHaveBeenCalled();
     expect(mocks.uploads).toHaveLength(0);
     expect(tracks[0]?.stopped).toBe(true);
-    expect(FakeRecorder.last?.state).toBe("inactive");
+    expect(recorder?.state).toBe("inactive");
+  });
+
+  it("does not wait forever for a recorder that fails and never stops", async () => {
+    vi.useFakeTimers();
+    try {
+      const out = callbacks();
+      const session = startDictation("host", "en", out);
+      await settle();
+      const recorder = FakeRecorder.last;
+      if (recorder) recorder.stop = () => undefined;
+      recorder?.onerror?.();
+      recorder?.onerror?.();
+      session.finish();
+      await settle();
+      expect(out.onFailure).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(FINAL_DATA_MS);
+      expect(out.onFailure).toHaveBeenCalledTimes(1);
+      // It failed before it recorded anything.
+      expect(out.onFailure).toHaveBeenCalledWith({ kind: "interrupted", recording: null });
+      expect(tracks[0]?.stopped).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("fails with a message, releasing the microphone, when the recorder refuses to start", async () => {

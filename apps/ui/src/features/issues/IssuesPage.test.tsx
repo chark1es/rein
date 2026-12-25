@@ -760,7 +760,11 @@ describe("the Issues page", () => {
     expect(screen.getByLabelText<HTMLTextAreaElement>("New comment").value).toBe("");
   });
 
-  it("keeps what is typed while a comment is on its way", async () => {
+  it.each([
+    ["another comment", "Second"],
+    ["one that starts the same", "Fixed another test"],
+    ["an indented one", "    const x = 1;"],
+  ])("keeps %s typed while a comment is on its way", async (_what, next) => {
     let answer: () => void = () => undefined;
     const answered = new Promise<void>((resolve) => {
       answer = resolve;
@@ -771,14 +775,35 @@ describe("the Issues page", () => {
       return mock.defaultRequest(request);
     });
     const comment = screen.getByLabelText<HTMLTextAreaElement>("New comment");
-    fireEvent.change(comment, { target: { value: "First" } });
+    fireEvent.change(comment, { target: { value: "Fix" } });
     fireEvent.click(screen.getByRole("button", { name: "Comment" }));
     await waitFor(() => expect(requestsOfType("forge_comment_issue")).toHaveLength(1));
-    fireEvent.change(comment, { target: { value: "First\nSecond" } });
+    // The posted words are gone, so what is typed now is another comment.
+    expect(comment.value).toBe("");
+    fireEvent.change(comment, { target: { value: next } });
     await act(async () => answer());
-    // The posted words go, the later ones stay.
-    await waitFor(() => expect(comment.value).toBe("Second"));
-    expect(requestsOfType("forge_comment_issue")).toMatchObject([{ body: "First" }]);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Comment" })).toBeTruthy());
+    expect(comment.value).toBe(next);
+    expect(requestsOfType("forge_comment_issue")).toMatchObject([{ body: "Fix" }]);
+  });
+
+  it("brings a comment back that was refused, before what was typed since", async () => {
+    let refuse: () => void = () => undefined;
+    const refused = new Promise<void>((_resolve, reject) => {
+      refuse = () => reject(new Error("The tracker said no."));
+    });
+    await openIssue();
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_comment_issue") await refused;
+      return mock.defaultRequest(request);
+    });
+    const comment = screen.getByLabelText<HTMLTextAreaElement>("New comment");
+    fireEvent.change(comment, { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(comment.value).toBe(""));
+    fireEvent.change(comment, { target: { value: "Second" } });
+    await act(async () => refuse());
+    await waitFor(() => expect(comment.value).toBe("First\n\nSecond"));
   });
 
   it("names a project whose repository no connected account serves", async () => {

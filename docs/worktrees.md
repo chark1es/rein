@@ -338,11 +338,16 @@ do not come back. A strip above the composer says the worktree is gone, and
 rein only takes what is free. Otherwise the turn fails and the strip says why:
 
 - **Something else is at the path.** rein never writes to a path that exists, not
-  even to an empty folder, and never starts an agent there. Only a worktree that git
-  has registered at that path for the thread's repository is the thread's, on
-  whatever branch it is. A link there is not, even to another worktree of the
-  repository. The folder that holds your worktrees may be a link, or move to
-  another disk behind one.
+  even to an empty folder, and never starts an agent there. Only the worktree rein
+  made for the thread is the thread's, on whatever branch it is; rein knows it by a
+  mark in git's own record of it. Another worktree is not, even one of the same
+  name that a link leads to. The folder that holds your worktrees may be a link, or
+  move to another disk behind one. If you check the thread's branch out again at
+  that path yourself, the thread goes on there; only the files of its earlier turns
+  can no longer be rewound.
+- **Git has another worktree registered there** whose folder is missing too. rein
+  drops only its own record. The message has the command that removes the other one,
+  if it is gone for good.
 - **The branch is checked out elsewhere**, the main checkout included. It stays
   there; switch that checkout to another branch, then send again.
 - **The branch was deleted.** rein does not make it again by itself. When the
@@ -369,8 +374,10 @@ own is left as it was, and a subagent's checkout is its supervisor's
 ([subagents.md](subagents.md)).
 
 A restore uses the claim, the recovery record and the rollback of a new
-worktree. If the daemon is killed before the files are written, the next start
-removes the half-made checkout and the next message starts over.
+worktree. If the daemon is killed before the files are whole, the half-made
+checkout goes and the next message starts over, on the same branch. If it is killed
+later, the checkout stays with what you did in it since, and the next message runs
+what was still missing: the checkout hook, the submodules and the setup actions.
 
 ## Remote hosts
 

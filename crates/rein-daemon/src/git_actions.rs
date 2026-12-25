@@ -2293,6 +2293,10 @@ fn porcelain_staged(output: &[u8]) -> Vec<&[u8]> {
 /// means the new file. A folder in the place of a chosen file is never meant:
 /// its files are listed, and chosen, by themselves.
 ///
+/// A file taken out of git and kept on disk, ignored from now on, is refused
+/// with `include_unstaged` as well: `git add` takes no ignored file, and would
+/// refuse everything chosen with it.
+///
 /// This is the early answer, before anything is staged or read for a model;
 /// [`would_commit`] has the last word on a commit.
 fn refuse_replaced_paths(
@@ -2310,6 +2314,7 @@ fn refuse_replaced_paths(
         .split(|byte| *byte == 0)
         .filter(|record| !record.is_empty());
     let mut gone = Vec::new();
+    let mut taken_out = Vec::new();
     while let Some(status) = records.next() {
         let path = records.next().and_then(utf8_path);
         let renamed_to = match status.first() {
@@ -2326,10 +2331,13 @@ fn refuse_replaced_paths(
             _ => continue,
         };
         if let Some(path) = path
-            && (implied || !include_unstaged)
             && paths.contains(&path)
         {
-            gone.push(path);
+            if implied || !include_unstaged {
+                gone.push(path);
+            } else {
+                taken_out.push(path);
+            }
         }
     }
     if include_unstaged {
@@ -2347,6 +2355,25 @@ fn refuse_replaced_paths(
             let found = nul_paths(git_bytes(workspace, &args, limit)?);
             if let Some(path) = found.iter().find(|path| !chosen.contains(path)) {
                 return Err(unchosen_error(path));
+            }
+        }
+    }
+    if !taken_out.is_empty() {
+        for batch in path_batches(Some(&taken_out)).into_iter().flatten() {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+                "--",
+            ];
+            args.extend(batch.iter().map(String::as_str));
+            if let Some(kept) = nul_paths(git_bytes(workspace, &args, limit)?).first() {
+                return Err(GitActionError::Conflict(format!(
+                    "{kept} was taken out of git and is still on disk, where git ignores it. A commit of chosen files cannot record that: commit all staged files without unstaged changes, or commit everything"
+                )));
             }
         }
     }

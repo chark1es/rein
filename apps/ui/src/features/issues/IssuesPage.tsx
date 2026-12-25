@@ -1270,16 +1270,21 @@ function IssueDetail({
   const postComment = () =>
     run(async () => {
       if (!comment.trim()) return;
-      if (repo) {
-        const posted = await api().commentForgeIssue(row.accountId, repo, number, comment);
-        setComments((current) => [...current, posted]);
-      } else {
-        const posted = await api().commentLinearIssue(row.accountId, row.id, comment);
-        setLinear((current) =>
-          current ? { ...current, comments: [...current.comments, posted] } : current,
-        );
+      draft.write("");
+      try {
+        if (repo) {
+          const posted = await api().commentForgeIssue(row.accountId, repo, number, comment);
+          setComments((current) => [...current, posted]);
+        } else {
+          const posted = await api().commentLinearIssue(row.accountId, row.id, comment);
+          setLinear((current) =>
+            current ? { ...current, comments: [...current.comments, posted] } : current,
+          );
+        }
+      } catch (cause) {
+        draft.restore(comment);
+        throw cause;
       }
-      draft.posted(comment);
     });
 
   const toggleLink = () =>

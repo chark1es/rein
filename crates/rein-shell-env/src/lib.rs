@@ -826,7 +826,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     fn said(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
             .iter()
@@ -901,6 +900,7 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_account_has_a_shell() {
         // An account in the user database names one; a container user may

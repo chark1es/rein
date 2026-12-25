@@ -79,7 +79,8 @@ type DiffViewProps = {
   changeAt?: string | null;
   onSelectFile: (path: string) => void;
   onOpenFile: (path: string) => void;
-  onRevert: (path: string, content: string) => void;
+  /** Puts the file back to the earlier side of the diff on screen. */
+  onRevert: (diff: FsDiff) => void;
   onSendComments: (comments: ReviewComment[]) => void;
   /** A branch review has no base; the fallback is the uncommitted source. */
   onCompareHead: () => void;
@@ -934,7 +935,11 @@ export function DiffView({
               type="button"
               className="q-btn ghost"
               style={{ height: 24 }}
-              onClick={() => onRevert(path, diff.before ?? "")}
+              // Without both sides nobody can tell that the file is still
+              // what is on screen, and an edit since would be lost.
+              disabled={diff.binary || diff.too_large}
+              title={diff.binary || diff.too_large ? t("diff.revertUnavailable") : undefined}
+              onClick={() => onRevert(diff)}
             >
               {t("diff.revertFile")}
             </button>

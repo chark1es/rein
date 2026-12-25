@@ -6817,7 +6817,7 @@ impl ThreadRecord {
             // The folder it runs in was removed: a fresh session gets the
             // worktree checked out again first (ADR-264).
             let folder_gone = crate::worktrees::create::restore::Target::of(&self.meta)
-                .is_some_and(|target| target.is_missing());
+                .is_some_and(|target| !target.is_own());
             if folder_gone && !self.waits.runs_waited_work(generation) {
                 return StaleSession::Replace(generation);
             }
@@ -10157,12 +10157,12 @@ impl ThreadManager {
             .as_ref()
             .zip(meta.worktree_identity.as_ref())
             .map(|(created, identity)| crate::journal::ThreadCheckout {
+                path: meta.workspace_path.clone(),
                 common_dir: identity.common_dir.clone(),
                 branch: Some(created.branch.clone()),
                 head: None,
-                location: Some(crate::worktrees::create::restore::location_of(
-                    std::path::Path::new(&meta.workspace_path),
-                )),
+                owner: created.owner(),
+                restoring: None,
             });
         let title_workspace = meta.workspace_path.clone();
 

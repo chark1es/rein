@@ -72,8 +72,9 @@ takes them (ADR-252). A subagent's question asks on the thread's card, naming th
 - **Denying** cancels the form with a message (`DELETE /api/session/{id}/form/{form}?message=…`), so
   the agent carries on without an answer. A cancel without a message ends the step that asked.
 - **A form rein cannot show** (a link to open, a number or yes/no value, a hidden field, a question
-  that depends on another) is cancelled with the reason, and a notice in the thread says so. It is
-  never left waiting.
+  that depends on another) is cancelled with the reason, and a notice in the thread says so once
+  OpenCode took the cancel. When it does not, the thread says that OpenCode waits, and rein keeps trying.
+  Stopping the turn ends the question as well.
 - A question from an MCP server belongs to no session (`global`); it shows on the thread's card. One
   raised while the event stream was down is not caught up.
 
