@@ -5,12 +5,13 @@
 //! the daemon: it is moved out of the way, so the next save cannot overwrite
 //! what is left of it, and the daemon starts with the defaults. A whole file
 //! this version does not understand (a newer rein wrote it) waits under a
-//! fixed name for a version that does.
+//! fixed name for a version that does. [`read_secret_json`] is the same for an
+//! encrypted file.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use rein_transport::keys::KeyStoreError;
+use rein_transport::keys::{KeyStoreError, move_secret_file, read_secret_file};
 use serde::de::DeserializeOwned;
 
 /// Writes `bytes` to a fresh temp file beside `path`, syncs it, then renames.
@@ -61,10 +62,54 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(take_back(path)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(take_back(Storage::Plain, path));
+        }
         Err(error) => return Err(error),
     };
-    match serde_json::from_slice(&bytes) {
+    Ok(parse(Storage::Plain, path, &bytes))
+}
+
+/// [`read_json`] for a file written with
+/// [`rein_transport::keys::write_secret_file`]. One that does not decrypt is
+/// damaged, and its key file goes wherever it goes.
+pub(crate) fn read_secret_json<T: DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, KeyStoreError> {
+    match read_secret_file(path) {
+        Ok(Some(bytes)) => Ok(parse(Storage::Secret, path, &bytes)),
+        Ok(None) => Ok(take_back(Storage::Secret, path)),
+        // What is in the file (or in its key file) is wrong, not the reading.
+        Err(KeyStoreError::Malformed(_)) => {
+            set_aside_secret(path);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// How a data file is stored.
+#[derive(Clone, Copy)]
+enum Storage {
+    Plain,
+    /// Encrypted, with its key in a file beside it.
+    Secret,
+}
+
+impl Storage {
+    /// Moves a file, and its key file when it has one. Whether it worked.
+    fn rename(self, from: &Path, to: &Path) -> bool {
+        match self {
+            Self::Plain => std::fs::rename(from, to).is_ok(),
+            Self::Secret => move_secret_file(from, to).is_ok(),
+        }
+    }
+}
+
+/// The value in `bytes`, read from `path`, or `None` once a file that has none
+/// is out of the way.
+fn parse<T: DeserializeOwned>(storage: Storage, path: &Path, bytes: &[u8]) -> Option<T> {
+    match serde_json::from_slice(bytes) {
         Ok(value) => {
             let kept = kept_path(path);
             if kept.exists() {
@@ -75,15 +120,18 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T
                     "an earlier version of this data file, which another rein wrote, is still kept beside it"
                 );
             }
-            Ok(Some(value))
+            Some(value)
         }
-        Err(_) if serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok() => {
-            keep_for_later(path);
-            Ok(None)
+        Err(_) if serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok() => {
+            keep_for_later(storage, path);
+            None
         }
         Err(error) => {
-            set_aside(path, &error);
-            Ok(None)
+            match storage {
+                Storage::Plain => set_aside(path, &error),
+                Storage::Secret => set_aside_secret(path),
+            }
+            None
         }
     }
 }
@@ -91,36 +139,40 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T
 /// Moves whole JSON this version cannot use to [`kept_path`], where every
 /// later start without a file at `path` tries it again. One already kept there
 /// is older, and is set aside.
-fn keep_for_later(path: &Path) {
+fn keep_for_later(storage: Storage, path: &Path) {
     let kept = kept_path(path);
     if kept.exists() {
-        let _ = std::fs::rename(&kept, aside_path(path));
+        storage.rename(&kept, &aside_path(path));
     }
-    let moved = std::fs::rename(path, &kept);
+    let moved = storage.rename(path, &kept);
     tracing::warn!(
         path = %path.display(),
         kept = %kept.display(),
-        moved = moved.is_ok(),
+        moved,
         "a data file has a shape this version does not know, probably from a newer rein; it is kept, and rein starts without it"
     );
 }
 
 /// Puts the file [`keep_for_later`] moved back at `path` when this version can
 /// read it.
-fn take_back<T: DeserializeOwned>(path: &Path) -> Option<T> {
+fn take_back<T: DeserializeOwned>(storage: Storage, path: &Path) -> Option<T> {
     let kept = kept_path(path);
-    let value = serde_json::from_slice(&std::fs::read(&kept).ok()?).ok()?;
-    let moved = std::fs::rename(&kept, path);
+    let bytes = match storage {
+        Storage::Plain => std::fs::read(&kept).ok()?,
+        Storage::Secret => read_secret_file(&kept).ok()??,
+    };
+    let value = serde_json::from_slice(&bytes).ok()?;
+    let moved = storage.rename(&kept, path);
     tracing::info!(
         path = %path.display(),
-        moved = moved.is_ok(),
+        moved,
         "took back a data file that an older rein could not read"
     );
     Some(value)
 }
 
 /// Where a file this version does not understand waits.
-fn kept_path(path: &Path) -> PathBuf {
+pub(crate) fn kept_path(path: &Path) -> PathBuf {
     path.with_extension("unread.json")
 }
 
@@ -128,7 +180,7 @@ fn kept_path(path: &Path) -> PathBuf {
 ///
 /// Best effort: if the move fails, the caller still starts with its defaults
 /// and the file stays for inspection.
-pub(crate) fn set_aside(path: &Path, error: &serde_json::Error) {
+fn set_aside(path: &Path, error: &serde_json::Error) {
     let aside = aside_path(path);
     // Never log the serde detail: a data error quotes the unexpected value,
     // and that value can be a credential.
@@ -150,24 +202,17 @@ pub(crate) fn set_aside(path: &Path, error: &serde_json::Error) {
     );
 }
 
-/// [`set_aside`] for a file written with
-/// [`rein_transport::keys::write_secret_file`]. Its key file moves with it,
-/// so the pair can still be opened together and the next save makes a new key.
-pub(crate) fn set_aside_secret(path: &Path) {
+/// [`set_aside`] for an encrypted file. Its key file moves with it, so the
+/// pair can still be opened together and the next save makes a new key.
+fn set_aside_secret(path: &Path) {
     let aside = aside_path(path);
-    let moved = rein_transport::keys::move_secret_file(path, &aside);
+    let moved = Storage::Secret.rename(path, &aside);
     tracing::warn!(
         path = %path.display(),
         aside = %aside.display(),
-        moved = moved.is_ok(),
+        moved,
         "an encrypted data file is damaged; it was set aside and rein starts without it"
     );
-}
-
-/// Whether reading a secret file failed because of what is in it (or in its
-/// key file), not because the file could not be read.
-pub(crate) fn secret_is_damaged(error: &KeyStoreError) -> bool {
-    matches!(error, KeyStoreError::Malformed(_))
 }
 
 /// Where a damaged file is moved.
@@ -274,6 +319,37 @@ mod tests {
         assert_eq!(read_json::<Vec<u32>>(&path).expect("older"), None);
         assert_eq!(std::fs::read(&kept).expect("kept"), br#"[{"id":2}]"#);
         assert_eq!(set_aside_in(dir.path()), [newer.to_vec()]);
+    }
+
+    /// The same for an encrypted file, whose key has to come along each time.
+    #[test]
+    fn an_encrypted_file_of_another_shape_waits_with_its_key() {
+        use rein_transport::keys::write_secret_file;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("list.json");
+        let kept = dir.path().join("list.unread.json");
+        let newer = br#"[{"id":1}]"#;
+        write_secret_file(&path, newer).expect("newer");
+        for _ in 0..2 {
+            assert_eq!(read_secret_json::<Vec<u32>>(&path).expect("older"), None);
+            assert_eq!(
+                read_secret_file(&kept).expect("kept").as_deref(),
+                Some(&newer[..])
+            );
+        }
+        assert!(set_aside_in(dir.path()).is_empty());
+        let read = read_secret_json::<Vec<serde_json::Value>>(&path).expect("newer");
+        assert_eq!(read, Some(vec![serde_json::json!({"id": 1})]));
+        assert!(!kept.exists());
+
+        // Saved by the older version meanwhile, under a key of its own.
+        assert_eq!(read_secret_json::<Vec<u32>>(&path).expect("older"), None);
+        write_secret_file(&path, b"[2]").expect("save");
+        assert_eq!(read_secret_json(&path).expect("read"), Some(vec![2u32]));
+        assert_eq!(
+            read_secret_file(&kept).expect("kept").as_deref(),
+            Some(&newer[..])
+        );
     }
 
     #[test]

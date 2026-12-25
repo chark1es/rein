@@ -30,7 +30,7 @@ pub(crate) use repack::repack_fetched_objects_when_due;
 ///
 /// Observation runs on the same loop as every thread's events, so one wedged
 /// repository must not stall it: a call that outlives this is killed and that
-/// event's work dropped.
+/// event's work dropped. One event as a whole gets no longer either.
 pub const OBSERVATION_GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Keys whose string values are whole paths (they may contain spaces).

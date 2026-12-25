@@ -172,12 +172,13 @@ usually refused; the log says so once. Inside WSL rein cannot keep Windows awake
 power settings.
 
 **A damaged file.** If a power cut or an edit leaves one of rein's own lists unreadable (projects,
-forge or Linear accounts, ACP agents, paired devices, the Connect sign-in), rein starts without
+forge or Linear accounts, ACP agents, outside agents, project approvals, text generators, paired
+devices, the Connect sign-in, and in the desktop app the WSL and SSH computers), rein starts without
 that list and keeps the damaged file beside it as `<name>.corrupt-<time>.json`. The log names it. A
 list that a newer rein wrote and an older one doesn't understand waits as `<name>.unread.json`, and the
-next rein that can read it takes it back, unless you saved a new list meanwhile. If the paired-device
-list can't be read at all (its permissions, a failing disk), rein leaves it alone and accepts no new
-device until you fix that and restart rein.
+next rein that can read it takes it back, unless you saved a new list or signed out meanwhile. If the
+paired-device list can't be read at all (its permissions, a failing disk), rein leaves it alone and
+accepts no new device until you fix that and restart rein.
 
 **Its own clock.** Each computer says what its clock reads when the app connects, and the app
 compares that computer's times on it: a thread's age in the sidebar, and whether a message you

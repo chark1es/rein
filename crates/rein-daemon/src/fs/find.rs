@@ -28,8 +28,8 @@ const MAX_LISTS: usize = 3;
 /// workspace nobody watches is never heard of, so this bounds its age.
 const UNCHANGED_FOR: Duration = Duration::from_secs(60);
 
-/// How long a list is still used once files came or went, so an agent that
-/// writes files all the time does not cost a walk per keystroke.
+/// How long after its walk a list is still used once files came or went, so
+/// an agent that writes files all the time does not cost a walk per keystroke.
 pub(super) const CHANGED_FOR: Duration = Duration::from_secs(2);
 
 /// Most matches one answer holds.
@@ -207,6 +207,7 @@ fn score(needle: &str, path: &str, lower: &mut String) -> Option<i64> {
 struct Kept {
     root: PathBuf,
     list: Arc<FileList>,
+    /// When the walk ended: a walk can take longer than a list is used for.
     walked: Instant,
     changes: broadcast::Receiver<FsChange>,
     changed: bool,
@@ -267,8 +268,18 @@ impl FileLists {
         root: &Path,
         changes: broadcast::Receiver<FsChange>,
     ) -> Arc<FileList> {
+        self.keep(root, changes, || FileList::walk(root))
+    }
+
+    /// [`Self::walk`] with the walk itself given, so a test can have a slow one.
+    fn keep(
+        &self,
+        root: &Path,
+        changes: broadcast::Receiver<FsChange>,
+        walk: impl FnOnce() -> FileList,
+    ) -> Arc<FileList> {
+        let list = Arc::new(walk());
         let walked = Instant::now();
-        let list = Arc::new(FileList::walk(root));
         let mut kept = self.lock();
         kept.retain(|entry| entry.root != root);
         if kept.len() >= MAX_LISTS {
@@ -424,5 +435,29 @@ mod tests {
         lists.walk(root, sender.subscribe());
         sender.send(change(root, FsChangeKind::Deleted)).unwrap();
         assert!(lists.get(root).is_some(), "a walk this recent is reused");
+    }
+
+    /// Whoever waited for a slow walk uses its list, although a file came
+    /// meanwhile; the change still counts once the list is that old.
+    #[test]
+    fn a_walk_slower_than_its_list_lives_is_not_walked_again_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (sender, _) = broadcast::channel(8);
+        let lists = FileLists::default();
+        lists.keep(root, sender.subscribe(), || {
+            sender
+                .send(FsChange {
+                    workspace: root.to_path_buf(),
+                    path: "new.txt".into(),
+                    change: FsChangeKind::Created,
+                })
+                .unwrap();
+            std::thread::sleep(CHANGED_FOR + Duration::from_millis(100));
+            list(&["a.txt"])
+        });
+        assert!(lists.get(root).is_some(), "the walk only just ended");
+        lists.lock()[0].walked = Instant::now().checked_sub(CHANGED_FOR).unwrap();
+        assert!(lists.get(root).is_none(), "the new file is not in it");
     }
 }

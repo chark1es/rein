@@ -789,11 +789,12 @@ async fn publish_machine(config: &Config, client: &remote::ConnectClient, connec
 /// Revokes the daemon's connect session and forgets it locally.
 async fn logout(config: &Config) -> anyhow::Result<()> {
     let client = connect_client(config)?;
-    if !client.is_logged_in() {
+    let signed_in = client.is_logged_in();
+    client.logout().await?;
+    if !signed_in {
         println!("This daemon is not signed in to rein-connect.");
         return Ok(());
     }
-    client.logout().await?;
     println!("Signed out of rein-connect and removed the local session.");
     Ok(())
 }
