@@ -91,38 +91,70 @@ async fn boot_with(configure: impl FnOnce(DaemonBuilder) -> DaemonBuilder) -> Te
     }
 }
 
+/// When the test's runtime last ran its tasks.
+struct Heartbeat {
+    started: std::time::Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+    worst_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Heartbeat {
+    const TICK: Duration = Duration::from_millis(50);
+
+    fn beat(&self) {
+        let silent = u64::try_from(self.silent().as_millis()).unwrap_or(u64::MAX);
+        self.worst_ms
+            .fetch_max(silent, std::sync::atomic::Ordering::Relaxed);
+        let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms
+            .store(now, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How long the runtime is late for its next beat, right now.
+    fn silent(&self) -> Duration {
+        let last = Duration::from_millis(self.last_ms.load(std::sync::atomic::Ordering::Relaxed));
+        self.started.elapsed().saturating_sub(last + Self::TICK)
+    }
+
+    /// The longest stall, counting one that has not been followed by a beat:
+    /// the runtime polls a test whose timeout ran out before the beat's task.
+    fn worst(&self) -> Duration {
+        Duration::from_millis(self.worst_ms.load(std::sync::atomic::Ordering::Relaxed))
+            .max(self.silent())
+    }
+}
+
 /// Measures how long the test's runtime went without running its tasks.
 ///
 /// The daemon and the client share one current-thread runtime, so anything
 /// that blocks it stalls the client's timers too. A frame timeout then says
 /// which it was: a daemon that answered late, or a runtime nobody polled.
 struct StallWatch {
-    worst_ms: Arc<std::sync::atomic::AtomicU64>,
+    heartbeat: Arc<Heartbeat>,
     task: JoinHandle<()>,
 }
 
 impl StallWatch {
-    const TICK: Duration = Duration::from_millis(50);
-
     fn start() -> Self {
-        let worst_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let heartbeat = Arc::new(Heartbeat {
+            started: std::time::Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+            worst_ms: std::sync::atomic::AtomicU64::new(0),
+        });
         let task = tokio::spawn({
-            let worst_ms = Arc::clone(&worst_ms);
+            let heartbeat = Arc::clone(&heartbeat);
             async move {
                 loop {
-                    let asleep = tokio::time::Instant::now();
-                    tokio::time::sleep(Self::TICK).await;
-                    let late = asleep.elapsed().saturating_sub(Self::TICK);
-                    let late = u64::try_from(late.as_millis()).unwrap_or(u64::MAX);
-                    worst_ms.fetch_max(late, std::sync::atomic::Ordering::Relaxed);
+                    tokio::time::sleep(Heartbeat::TICK).await;
+                    heartbeat.beat();
                 }
             }
         });
-        Self { worst_ms, task }
+        Self { heartbeat, task }
     }
 
     fn worst(&self) -> Duration {
-        Duration::from_millis(self.worst_ms.load(std::sync::atomic::Ordering::Relaxed))
+        self.heartbeat.worst()
     }
 }
 
@@ -130,6 +162,19 @@ impl Drop for StallWatch {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// A stall that is still going on when a wait gives up is part of its message.
+#[tokio::test]
+async fn a_stall_is_measured_before_it_ends() {
+    let stalls = StallWatch::start();
+    // The watch has not run once, as after a connection's first request.
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        stalls.worst() >= Duration::from_millis(300),
+        "{:?}",
+        stalls.worst()
+    );
 }
 
 struct Client {
@@ -433,9 +478,58 @@ async fn healthz_counts_the_terminals_that_run() {
     daemon.stop().await;
 }
 
+/// Prints each stall of the runtime from a thread of its own while it lasts,
+/// and whether the computer is slow for others too: what starting a program
+/// and listing the network interfaces take meanwhile.
+#[cfg(windows)]
+fn report_stalls(watch: &StallWatch) {
+    const STALL: Duration = Duration::from_secs(1);
+    let heartbeat = Arc::downgrade(&watch.heartbeat);
+    std::thread::spawn(move || {
+        let mut stalled = false;
+        while let Some(heartbeat) = heartbeat.upgrade() {
+            let silent = heartbeat.silent();
+            let at = heartbeat.started.elapsed();
+            if !stalled && silent >= STALL {
+                stalled = true;
+                eprintln!("[{at:?}] the runtime has been blocked for {silent:?}");
+                let asked = std::time::Instant::now();
+                let ran = std::process::Command::new("cmd.exe")
+                    .args(["/d", "/c", "exit"])
+                    .status();
+                eprintln!("meanwhile cmd.exe took {:?}: {ran:?}", asked.elapsed());
+                let asked = std::time::Instant::now();
+                let _ = rein_daemon::remote::network::interface_addresses();
+                eprintln!("meanwhile the interfaces took {:?}", asked.elapsed());
+            } else if stalled && silent < STALL {
+                stalled = false;
+                eprintln!(
+                    "[{at:?}] the runtime runs again; its longest stall is {:?}",
+                    heartbeat.worst()
+                );
+            }
+            drop(heartbeat);
+            std::thread::sleep(Heartbeat::TICK);
+        }
+    });
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_interrupt_keeps_the_packaged_terminal_alive() {
+    // CI has seen this test's runtime blocked for six seconds during a hello.
+    // The daemon's log, the steps below and the stalls share one output, so
+    // the last lines before a stall name what ran.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("info,rein_daemon=trace,terminal=trace")
+        .with_test_writer()
+        .try_init();
+    let watch = StallWatch::start();
+    report_stalls(&watch);
+    let step = |name: &str| {
+        eprintln!("[{:?}] {name}", watch.heartbeat.started.elapsed());
+    };
+
     // Synchronize with the real console. cmd can discard input sent during
     // Ctrl+C handling, before it starts reading its next command line.
     async fn expect(client: &mut Client, stream: u32, needle: &str) {
@@ -472,11 +566,15 @@ async fn windows_interrupt_keeps_the_packaged_terminal_alive() {
         );
     }
 
+    step("start the daemon");
     let daemon = boot().await;
+    step("first client");
     let host = host_id_for(&daemon).await;
     let cwd = tempfile::tempdir().unwrap();
+    step("second client");
     let mut client = Client::connect(&daemon).await;
     client.hello().await;
+    step("open the terminal");
     let terminal = client
         .open(
             host,
@@ -489,17 +587,22 @@ async fn windows_interrupt_keeps_the_packaged_terminal_alive() {
         .await;
     client.attach(&terminal.terminal_id, 80, 24).await;
     let stream = terminal.stream_id;
+    step("set the prompt");
     // The echoed commands cannot contain either the prompt or the result.
     client.send_input(stream, b"prompt REIN$G\r").await;
     expect(&mut client, stream, "REIN>").await;
+    step("start ping");
     client
         .send_input(stream, b"ping.exe -n 30 127.0.0.1\r")
         .await;
     expect(&mut client, stream, "TTL=").await;
+    step("interrupt it");
     client.send_input(stream, b"\x03").await;
     expect(&mut client, stream, "REIN>").await;
+    step("run another command");
     client.send_input(stream, b"set /a 123+456\r").await;
     expect(&mut client, stream, "579").await;
+    step("close the terminal");
     client
         .request(ClientRequest::TerminalClose {
             terminal_id: terminal.terminal_id,

@@ -22,7 +22,8 @@ use crate::network_access::{Running, spawn_listener};
 /// Where the supervisor reads this computer's addresses from.
 #[async_trait::async_trait]
 pub(crate) trait TailnetSource: Send + Sync {
-    /// Every usable address now; cheap enough to read every few seconds.
+    /// Every usable address now; cheap enough to read every few seconds. Asks
+    /// the system, which can block: call it off the runtime.
     fn addresses(&self) -> Vec<IpAddr>;
     /// The tailnet address, when Tailscale is up. May run the tailscale CLI.
     async fn tailnet(&self) -> Option<IpAddr>;
@@ -79,7 +80,12 @@ impl TailnetListener {
         let mut warned: Option<SocketAddr> = None;
         loop {
             ticker.tick().await;
-            let addresses = source.addresses();
+            // The system answers in its own time, and nothing else the daemon
+            // serves may wait for it.
+            let asked = Arc::clone(&source);
+            let Ok(addresses) = tokio::task::spawn_blocking(move || asked.addresses()).await else {
+                continue;
+            };
             if wanted.is_some_and(|addr| !addresses.contains(&addr.ip())) {
                 wanted = None;
                 self.set_bound(None);
@@ -248,6 +254,57 @@ mod tests {
         assert_eq!(tailnet.bound(), None);
         assert!(!task.is_finished(), "it keeps trying");
         task.abort();
+    }
+
+    /// A system that is slow to list its interfaces.
+    struct Slow {
+        asked: tokio::sync::Notify,
+        answer: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TailnetSource for Slow {
+        fn addresses(&self) -> Vec<IpAddr> {
+            self.asked.notify_one();
+            // Until the test drops the sender.
+            let _ = self.answer.lock().unwrap().recv();
+            Vec::new()
+        }
+
+        async fn tailnet(&self) -> Option<IpAddr> {
+            None
+        }
+    }
+
+    /// The first look runs while clients connect: a daemon that waited for it
+    /// on its runtime answered nobody meanwhile.
+    #[test]
+    fn a_slow_interface_list_does_not_hold_up_the_daemon() {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let daemon = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let source = Arc::new(Slow {
+                    asked: tokio::sync::Notify::new(),
+                    answer: Mutex::new(answered),
+                });
+                let tailnet = Arc::new(TailnetListener::default());
+                let run = tailnet.run(source.clone(), Router::new(), 1, Vec::new());
+                let task = tokio::spawn(run);
+                source.asked.notified().await;
+                // This runtime still runs its other tasks.
+                let _ = done.send(());
+                task.abort();
+            });
+        });
+        let served = finished.recv_timeout(std::time::Duration::from_secs(10));
+        drop(answer);
+        daemon.join().unwrap();
+        assert!(served.is_ok(), "the runtime waited for the interface list");
     }
 
     #[test]
