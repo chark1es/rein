@@ -2764,6 +2764,27 @@ describe("dragging and moving threads (T3's drop and Move up/down)", () => {
   });
 });
 
+describe("events the daemon does not journal", () => {
+  it("never move a thread's log cursor, even when they name the thread", () => {
+    // Sequence 43 was not delivered yet: the memory event only repeats it.
+    const injected: Parameters<typeof applyEvent>[1] = {
+      seq: 43,
+      event: { type: "memory_changed", ids: [], reason: "injected", thread_id: "th_log" },
+    };
+    const live = { ...createThreadLog(), loaded: true, nextSeq: 42 };
+    const state = getState();
+    const loaded = { ...state, logs: { ...state.logs, th_log: live } };
+    expect(applyEvent(loaded, injected)).toBe(loaded);
+
+    // A log being read holds events by sequence, where it would hide the real 43.
+    const loading = {
+      ...state,
+      logs: { ...state.logs, th_log: { ...live, loading: true, held: [] } },
+    };
+    expect(applyEvent(loading, injected)).toBe(loading);
+  });
+});
+
 describe("host switches (ADR-057)", () => {
   const atlas = hostSummary("atlas");
   const ubuntu = { ...hostSummary("ubuntu"), name: "Ubuntu", platform: "wsl:Ubuntu" };

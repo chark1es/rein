@@ -671,21 +671,38 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                                                     : ResponseOfRest<T>;
 
 /**
- * Events that carry no durable position: `seq` is the daemon's current
- * watermark, not a new record, so they must not advance the client cursor or
- * be dropped by sequence deduplication.
+ * Every event the daemon sends without journaling it. Its `seq` is where the
+ * connection already stands, not a new record, so it must not advance a cursor
+ * or be dropped by sequence deduplication: an app that is up to date would
+ * ignore the change.
+ *
+ * `transientEvents.test.ts` compares this list with the daemon's source. An
+ * `error` is left out on purpose: the daemon journals a thread's errors.
  */
+export const TRANSIENT_EVENTS: ReadonlySet<Event["type"]> = new Set<Event["type"]>([
+  "forge_checks_updated",
+  "fs_changed",
+  "fs_changed_batch",
+  "fs_search_batch",
+  "hosts_changed",
+  "mcp_apps_changed",
+  "mcp_server_status",
+  "mcp_share_approval_requested",
+  "mcp_share_approval_resolved",
+  "mcp_sync_changed",
+  "mcp_tool_called",
+  "memory_changed",
+  "skill_folder_kept",
+  "skills_changed",
+  // Only this one: `subagent_spawned` and `subagent_finished` are journaled.
+  "subagent_updated",
+  "sync_status",
+  "workflow_changed",
+]);
+
+/** Whether an event carries no position of its own ({@link TRANSIENT_EVENTS}). */
 export function isTransientEvent(event: Event): boolean {
-  return (
-    event.type === "fs_changed" ||
-    event.type === "fs_changed_batch" ||
-    event.type === "fs_search_batch" ||
-    // A host switched on or off: the whole list, sent live (ADR-057).
-    event.type === "hosts_changed" ||
-    // A workflow, run or question changed (ADR-152): a hint to re-read, sent
-    // with the watermark. Dropping it would hide a new question.
-    event.type === "workflow_changed"
-  );
+  return TRANSIENT_EVENTS.has(event.type);
 }
 
 /** Live inputs to the notifier and rewind toast that a snapshot cannot reproduce. */
@@ -1119,6 +1136,8 @@ export class ReinClient {
   /** Events between socket open and the subscribe reply, sorted on flush. */
   private replaying = false;
   private replayBuffer: EventEnvelope[] = [];
+  /** Transient events held with them, so an older replayed one never lands on top. */
+  private heldTransients: EventEnvelope[] = [];
   /** The first subscribe went live here, even if its replacement serves a later head. */
   private supersededReplayThrough: number | null = null;
   /** The id of the subscribe answer this socket is still owed, if any. */
@@ -2247,6 +2266,7 @@ export class ReinClient {
         this.replaying = true;
         this.supersededReplayThrough = null;
         this.replayBuffer = [];
+        this.heldTransients = [];
         this.heldWatermark = 0;
         void this.performHello();
       },
@@ -2964,9 +2984,12 @@ export class ReinClient {
 
     if (frame.kind === "event") {
       if (isTransientEvent(frame.event)) {
-        // File-watch hints and streamed search batches reuse the current
-        // watermark; deliver them live without moving `lastSeq`.
-        emit(this.eventListeners, { seq: frame.seq, event: frame.event });
+        // These reuse the current watermark; deliver them live without moving
+        // `lastSeq`. During a replay they wait for it: a subagent's older,
+        // journaled states would otherwise be applied over its newest one.
+        const envelope: EventEnvelope = { seq: frame.seq, event: frame.event };
+        if (this.replaying) this.heldTransients.push(envelope);
+        else emit(this.eventListeners, envelope);
         return;
       }
       if (this.replaying) {
@@ -3008,8 +3031,15 @@ export class ReinClient {
     let deliveredThrough = this.snapshotRequired
       ? (this.supersededReplayThrough ?? this.lastSeq)
       : this.lastSeq;
-    const pending = this.replayBuffer.splice(0).sort((left, right) => left.seq - right.seq);
+    // A transient event follows the journaled one whose sequence it repeats.
+    const pending = [...this.replayBuffer.splice(0), ...this.heldTransients.splice(0)].sort(
+      (left, right) => left.seq - right.seq,
+    );
     for (const envelope of pending) {
+      if (isTransientEvent(envelope.event)) {
+        emit(this.eventListeners, envelope);
+        continue;
+      }
       if (envelope.seq <= deliveredThrough) continue;
       deliveredThrough = envelope.seq;
       if (envelope.seq <= this.lastSeq && !isNotificationEvent(envelope.event)) continue;
@@ -3143,6 +3173,7 @@ export class ReinClient {
     // the same range with a boundary instead of this client guessing at their
     // provenance.
     this.replayBuffer = [];
+    this.heldTransients = [];
     this.heldWatermark = 0;
     this.subscribeId = null;
     this.subscribeSince = null;
