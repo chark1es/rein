@@ -382,7 +382,7 @@ impl AcpAgentService {
                 )
             })?;
         let host = Host::current();
-        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let tag = uuid::Uuid::now_v7().simple().to_string();
         let agents = lock(&self.agents).clone();
         let (plan, wire) = plan(entry, host, &agents, &self.registry.root, &tag)?;
         if let Some(tool) = plan

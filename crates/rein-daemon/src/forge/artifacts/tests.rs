@@ -1,4 +1,3 @@
-use base64::Engine as _;
 use chrono::Utc;
 use rein_protocol::{ForgeAccount, ForgeCredentialSource, ForgeKind, ProtoErrorCode};
 use serde_json::json;

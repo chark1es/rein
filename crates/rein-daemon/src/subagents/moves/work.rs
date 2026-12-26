@@ -216,12 +216,8 @@ impl Probe<'_> {
         if left.is_zero() {
             return Err(());
         }
-        let mut command = git::git_command();
-        command
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .arg("-C")
-            .arg(dir)
-            .args(args);
+        let mut command = git::command(dir);
+        command.env("GIT_NO_LAZY_FETCH", "1").args(args);
         let (status, out, _) =
             git::run_raw_command_with_input(&mut command, None, left.min(GIT_LIMIT))
                 .map_err(drop)?;

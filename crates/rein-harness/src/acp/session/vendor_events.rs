@@ -134,12 +134,11 @@ fn map_kiro(
                     tool_call.status = status;
                 }
             }
-            HarnessEvent::CommandsAdvertised { commands } => {
+            HarnessEvent::CommandsAdvertised { commands }
                 if kiro::compacts(&client.capabilities().raw)
-                    && !commands.iter().any(|known| known.name == "compact")
-                {
-                    commands.push(compact_command());
-                }
+                    && !commands.iter().any(|known| known.name == "compact") =>
+            {
+                commands.push(compact_command());
             }
             _ => {}
         }

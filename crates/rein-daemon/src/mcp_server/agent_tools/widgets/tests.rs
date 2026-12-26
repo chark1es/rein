@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use rein_mcp::sharing::ConfirmationGate;
 use rein_protocol::{ApprovalDecision, McpShareApproval};
 
 use super::super::environment::tests::Setup;

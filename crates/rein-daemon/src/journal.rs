@@ -2143,7 +2143,6 @@ pub trait Journal: Send + Sync {
                 Event::ItemCompleted {
                     turn_id,
                     item: Item::Message { role, text, .. },
-                    turn_id,
                     ..
                 } => Some(JournaledMessage {
                     seq: entry.seq,

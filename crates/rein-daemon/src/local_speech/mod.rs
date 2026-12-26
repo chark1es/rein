@@ -707,12 +707,13 @@ struct WorkDir(PathBuf);
 
 impl WorkDir {
     fn create(path: PathBuf) -> Result<Self, LocalSpeechError> {
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = &mut std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
             builder.mode(0o700);
         }
+
         builder.create(&path).map_err(disk)?;
         Ok(Self(path))
     }

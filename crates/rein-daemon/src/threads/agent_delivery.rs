@@ -503,7 +503,7 @@ mod tests {
         async fn until(&self, ready: impl Fn(&ThreadRecord) -> bool) {
             let handle = self.handle().await;
             tokio::time::timeout(Duration::from_secs(10), async {
-                while !ready(&handle.lock().await) {
+                while !ready(&*handle.lock().await) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })

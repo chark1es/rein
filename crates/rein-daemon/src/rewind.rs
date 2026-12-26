@@ -11,9 +11,7 @@
 //! and only then publishes the new in-memory state. A crash between the apply
 //! and the commit is rolled back from the journal at the next startup.
 
-use std::collections::BTreeMap;
-#[cfg(test)]
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -269,7 +267,6 @@ pub(crate) fn removed_turns(prompts: &[LivePrompt], index: usize) -> Vec<TurnId>
 /// The order of turns decides, never a range of sequences: a prompt queued
 /// behind a running turn is journaled before that turn's reply, and the reply
 /// stays when the queued prompt is edited.
-#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct TurnCuts {
     /// The turns still part of the thread, oldest first.
@@ -279,7 +276,6 @@ pub(crate) struct TurnCuts {
     removed: HashSet<TurnId>,
 }
 
-#[cfg(test)]
 impl TurnCuts {
     /// Reads one row. Only turn starts, completed items and rewinds matter.
     pub(crate) fn apply(&mut self, event: &Event) {

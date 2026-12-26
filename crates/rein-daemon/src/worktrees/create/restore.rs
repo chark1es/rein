@@ -1137,13 +1137,14 @@ fn restore_blocking(
     };
     // `<location>/<project>/<branch>`, as for every checkout rein makes.
     let dest = target.path.clone();
-    let Some((parent, location, project)) = folders_of(&dest) else {
+    let Some((parent, location, project_name)) = folders_of(&dest) else {
         return Err(RestoreError::early(format!(
             "{} is not a folder rein puts worktrees in",
             dest.display()
         )));
     };
-    let claim_lock = ClaimLock::acquire(location, project, &dest).map_err(RestoreError::early)?;
+    let claim_lock =
+        ClaimLock::acquire(location, project_name, &dest).map_err(RestoreError::early)?;
     // And again under it: a create may have used the folder or the branch.
     let now = plan(target, data_dir);
     if !now.comes_back(commit) {
