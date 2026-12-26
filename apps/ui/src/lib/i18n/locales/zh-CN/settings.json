@@ -225,6 +225,11 @@
     "agentAlertsPaired": "每条提醒包含对话 ID、标题、项目名称、状态和时间，绝不包含消息正文、工具输出、文件路径或凭据。提醒经由 Connect 发送，而不是直接连接。",
     "agentAlertsUnpaired": "将这台机器与 Connect 配对后，才能向手机发送提醒。",
     "deviceNotifications": "设备通知",
+    "finishedAlerts": "已完成的回合",
+    "finishedAlertsLabel": "已完成回合的提醒",
+    "finishedAlertsHint": "关闭后，这台手机不再收到此类提醒。审批、提问、失败和限额仍会提醒。",
+    "finishedAlertsRelayTooOld": "此 Connect 服务器尚不能屏蔽已完成回合的提醒，因此所有提醒都会送达。需要运维人员更新服务器。",
+    "finishedAlertsLive": "屏蔽已完成回合的提醒时，已完成智能体的实时通知会保留到你下次打开 rein。使用最新版 rein 应用和 Connect 服务器时，它会自动消失。",
     "liveUpdates": "以实时通知显示运行中的智能体",
     "liveUpdatesHint": "智能体工作、等待审批或向你提问时，一条常驻通知会显示对话和项目名称。完成、失败或达到限额的提醒会替换它。",
     "liveUpdatesNeedDevice": "开启“设备通知”后才能使用实时通知。",
@@ -413,7 +418,7 @@
       },
       "continue_thread": {
         "label": "同一对话，延续上下文",
-        "hint": "之后的运行会发到同一段对话中。"
+        "hint": "之后的运行会发到同一段对话中。如果到时你正在使用该对话，运行会排队等待。"
       },
       "fresh_session": {
         "label": "同一对话，新会话",
@@ -477,6 +482,22 @@
       "placeholdersHint": "不会留下空值。每个值都会作为不可信的请求数据包裹起来。",
       "tunnel": "公开 URL 需要一条通往此守护进程的隧道（Connect 中继传输的是类型化套接字，而不是普通 HTTP）。请将 Tailscale Funnel、Cloudflare Tunnel 或其他反向代理指向此守护进程的回环端口，并保留路径。"
     },
+    "filters": {
+      "title": "过滤条件",
+      "hint": "只有满足所有条件的请求才会触发运行。值的写法与占位符相同，但不带花括号。",
+      "path": "过滤条件 {{row}} 的值",
+      "test": "过滤条件 {{row}} 的判断方式",
+      "value": "过滤条件 {{row}} 的文本",
+      "remove": "移除过滤条件 {{row}}",
+      "add": "添加过滤条件",
+      "ops": {
+        "equals": "等于",
+        "not_equals": "不等于",
+        "contains": "包含",
+        "exists": "存在"
+      },
+      "ignored_other": "{{count}} 个请求不符合过滤条件。最近一次 {{when}}：{{path}}"
+    },
     "task": {
       "toggleFailed": "任务未更改。",
       "runFailed": "运行未启动。",
@@ -533,7 +554,9 @@
       "dateTime": "请选择有效的日期和时间。",
       "intervalRange": "请在 1 到 10080 之间选择。",
       "time": "请选择有效的时刻。",
-      "weekday": "请至少选择一天。"
+      "weekday": "请至少选择一天。",
+      "filterPath": "过滤条件 {{row}}：请填写 body、headers 或 query 下的值，例如 body.action。",
+      "filterValue": "过滤条件 {{row}}：请填写要比较的文本。"
     },
     "cron": {
       "fiveFields": "请使用五个字段：分 时 日 月 星期。",
@@ -1159,7 +1182,35 @@
     "otherConnection": {
       "list": "此列表属于另一个连接。请先刷新。"
     },
-    "clearReconciled": "清理耗时比预期更长。列表现在显示剩余的内容。"
+    "clearReconciled": "清理耗时比预期更长。列表现在显示剩余的内容。",
+    "cleanup": {
+      "title": "清理已完成的 worktree",
+      "hint": "每天一次：如果 rein 为对话创建的 worktree 中所有对话都已了结且闲置达到此时长，并且最后一次提交已合并，就删除该 worktree 的文件夹。分支会保留，在对话中发送新消息会重新检出。",
+      "ignoredLost": "Git 忽略的文件（如 .env.local、node_modules 和构建产物）会随文件夹一起删除，且无法恢复。",
+      "off": "关闭",
+      "after_other": "{{count}} 天后",
+      "confirmTitle": "要在 {{computer}} 上清理已完成的 worktree 吗？",
+      "confirm_other": "对于已合并、且对话已了结并闲置 {{count}} 天的 worktree，其文件夹会被直接删除，不再询问。Git 忽略的文件（如 .env.local）会一并丢失。有未提交更改的 worktree 始终保留。",
+      "turnOn": "清理",
+      "checked": "上次检查：{{when}}。",
+      "notChecked": "尚未检查。首次检查将在几分钟内开始。",
+      "removed_other": "已移除：{{count}} 个",
+      "removedAt": "{{when}}移除，分支已保留",
+      "kept_other": "已保留：{{count}} 个",
+      "reason": {
+        "notSettled": "其对话尚未了结",
+        "pinned": "其对话已置顶",
+        "busy": "其对话正在工作或等待",
+        "scheduled": "有定时任务在此运行",
+        "usedRecently": "最近使用过",
+        "threadDeleted": "其对话已删除，无法再恢复它",
+        "notRestorable": "rein 无法确认能否恢复它",
+        "project": "它是你的项目，或包含你的项目",
+        "notMerged": "无法确认最后一次提交已合并",
+        "mergeUnknown": "无法读取其拉取请求",
+        "refused": "移除前的检查未通过"
+      }
+    }
   },
   "proxy": {
     "lead": "将 {{host}} 上的 harness 通过一个端点、使用多个凭据进行路由。密钥保存在 {{host}} 上；此应用只知道密钥是否存在。",

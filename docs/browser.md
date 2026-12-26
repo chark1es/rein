@@ -67,12 +67,30 @@ While a page has the keyboard, these still work (⌘ on macOS, Ctrl on Windows):
 | ⌘R | Reload |
 | ⌘T | A new tab |
 | ⌘W | Close this tab |
+| ⌘F | Find on page |
+| ⌘G, ⇧⌘G | The next and the previous match, while the find bar is open |
 
 So do the app's shortcuts for the command palette, a new thread, Settings, the pages of the sidebar,
 the next and previous thread and pane, stopping the turn, the right panel and its tabs, and the
 terminal, at the keys Settings → Shortcuts gives them. Every other key is the page's, copy and paste
 among them, and so are the keys that approve, deny or send: a press meant for a page's form never
 answers an agent. The desktop app takes the keys itself; a page cannot press them for you (ADR-259).
+
+## Finding text on a page
+
+Press ⌘F (Ctrl+F on Windows) or the magnifier in the bar. The search starts as you type and ignores
+upper and lower case. Enter goes to the next match, Shift+Enter to the one before, and it goes on from
+the other end of the page. Esc closes the bar and gives the page the keyboard back.
+
+- On Windows every match is marked and the bar counts them ("2 of 7"). On a Mac the match is the page's
+  selection, and the bar says only when there is none: WebKit does not count them.
+- The search is the webview's own, so it reads what the page shows and the page takes no part. With an
+  older WebView2, or on macOS 10.15, rein uses the page's own `window.find` instead.
+- ⌘F in a tab is rein's, also in a page with a find of its own (an online editor): use that page's menu
+  for its find.
+- The bar closes with its tab. After the page loads another one, Enter searches it anew.
+- While an agent is using a tab you can't search it, because a search moves the page's selection. Take
+  control first.
 
 ## Pointing at the page
 
@@ -161,7 +179,7 @@ Safari on an older macOS brings a newer engine of its own, tabs keep WebKit's pl
 ## Known limits
 
 - No tabs on Linux yet (see above).
-- One profile; no importing your desktop browser's cookies, no recordings, no find on page.
+- One profile; no importing your desktop browser's cookies, no recordings.
 - Tabs belong to the desktop app: another device does not see them, and they close when the app
   reloads or quits.
 - While one of rein's menus or dialogs is open over the panel the page is hidden, because a native

@@ -219,6 +219,144 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     await waitFor(() => expect(requested("begin_upload")).toBe(1), SLOW);
   });
 
+  it("says a file is kept once a reload could not lose it", async () => {
+    await load();
+    const waits: Record<string, boolean> = {};
+    const add = (name: string, size: number) => {
+      const file = new File([new Uint8Array(size)], name, { type: "text/plain" });
+      const [key = ""] = hook.addAttachmentFiles(TRAY, [file], clientNumbered(0) as never);
+      waits[name] = false;
+      void hook.whenAttachmentKept(key).then(() => {
+        waits[name] = true;
+      });
+      return key;
+    };
+    // Small: storage has its bytes while the upload runs.
+    add("small.txt", 4);
+    // Too large for that, and the upload never ends here.
+    const large = add("large.txt", 900 * 1024);
+    await waitFor(() => expect(waits["small.txt"]).toBe(true), SLOW);
+    expect(waits["large.txt"]).toBe(false);
+    hook.discardAttachmentDrafts(TRAY, [large]);
+    await waitFor(() => expect(waits["large.txt"]).toBe(true), SLOW);
+
+    // Uploaded: its reference is stored.
+    daemon.commitAs = ID;
+    add("sent.txt", 900 * 1024);
+    await waitFor(() => expect(waits["sent.txt"]).toBe(true), SLOW);
+    expect(stored(TRAY)?.some((item) => item.blob?.id === ID)).toBe(true);
+  });
+
+  it("keeps a source through every start until one is taken, or storage has the file", async () => {
+    const hook = await load();
+    daemon.commitAs = ID;
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    const settle = () => new Promise((resolve) => setTimeout(resolve));
+    const shared = async () => {
+      const file = new File([new Uint8Array(4)], "a.txt", { type: "text/plain" });
+      const [key = ""] = hook.addAttachmentFiles(TRAY, [file], clientNumbered(0) as never);
+      const done = vi.fn();
+      void hook.whenAttachmentKept(key).then(done);
+      await waitFor(() => expect(hook.readTray(TRAY).attachments).toHaveLength(1), SLOW);
+      return { key, done };
+    };
+    try {
+      const { key, done } = await shared();
+      // Refused twice: the same item is back, and is waited for as before.
+      for (let start = 0; start < 2; start += 1) {
+        const files = hook.takeFiles(TRAY, [key]);
+        expect(hook.readTray(TRAY).keys).toEqual([]);
+        await settle();
+        expect(done).not.toHaveBeenCalled();
+        files.unpack(TRAY);
+        expect(hook.readTray(TRAY).keys).toEqual([key]);
+        // It landed: a late answer takes nothing away.
+        files.safe();
+        await settle();
+        expect(done).not.toHaveBeenCalled();
+      }
+      expect(hook.isTrayStored(TRAY)).toBe(false);
+      hook.takeFiles(TRAY, [key]).safe();
+      await settle();
+      expect(done).toHaveBeenCalledOnce();
+
+      const second = await shared();
+      hook.takeFiles(TRAY, [second.key]).unpack(TRAY);
+      setItem.mockRestore();
+      // The page is about to go, and storage takes it now.
+      window.dispatchEvent(new Event("pagehide"));
+      expect(stored(TRAY)?.map((item) => item.blob?.id)).toEqual([ID]);
+      await waitFor(() => expect(second.done).toHaveBeenCalledOnce(), SLOW);
+      hook.discardAttachmentDrafts(TRAY, [second.key]);
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
+  it.each(["replaced", "removed"])(
+    "leaves files that another window %s alone when this idle one closes",
+    async (how) => {
+      seed(TRAY, [{ ...storedRef(), key: "mine" }]);
+      const hook = await load();
+      expect(hook.readTray(TRAY).keys).toEqual(["mine"]);
+      const theirs = { ...storedRef("ef".repeat(32)), key: "theirs" };
+      if (how === "replaced") seed(TRAY, [theirs]);
+      else localStorage.removeItem(attachmentStorageKey(TRAY));
+      const before = localStorage.getItem(attachmentStorageKey(TRAY));
+      window.dispatchEvent(new Event("pagehide"));
+      expect(localStorage.getItem(attachmentStorageKey(TRAY))).toBe(before);
+    },
+  );
+
+  it("does not try a refused write again over what another window stored before it", async () => {
+    const hook = await load();
+    daemon.commitAs = ID;
+    hook.readTray(TRAY);
+    seed(TRAY, [{ ...storedRef("ef".repeat(32)), key: "theirs" }]);
+    const before = localStorage.getItem(attachmentStorageKey(TRAY));
+    const refuse = () => {
+      throw new DOMException("full", "QuotaExceededError");
+    };
+    // Refused whole: not even what was there can be cut to what this one has.
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(refuse);
+    const removeItem = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(refuse);
+    try {
+      const file = new File([new Uint8Array(4)], "a.txt", { type: "text/plain" });
+      hook.addAttachmentFiles(TRAY, [file], clientNumbered(0) as never);
+      await waitFor(() => expect(hook.readTray(TRAY).attachments).toHaveLength(1), SLOW);
+      hook.persistNow(TRAY);
+    } finally {
+      setItem.mockRestore();
+      removeItem.mockRestore();
+    }
+    window.dispatchEvent(new Event("pagehide"));
+    expect(localStorage.getItem(attachmentStorageKey(TRAY))).toBe(before);
+    hook.discardAttachmentDrafts(TRAY, hook.readTray(TRAY).keys);
+  });
+
+  it("checks a file on the computer it is for, and uploads it again only there", async () => {
+    const hook = await load();
+    daemon.commitAs = ID;
+    const bound = clientNumbered(100) as never;
+    const file = new File([new Uint8Array(3)], "a.txt", { type: "text/plain" });
+    hook.addAttachmentFiles(TRAY, [file], bound);
+    await waitFor(() => expect(hook.readTray(TRAY).attachments).toHaveLength(1), SLOW);
+    // Another computer is in front by now, and the check is due.
+    daemon.swept.add(ID);
+    daemon.via = [];
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + hook.RECHECK_AFTER_MS + 1);
+    try {
+      const sent = await hook.prepareSubmission(TRAY, new AbortController().signal, bound);
+      expect(sent?.attachments.map((attachment) => attachment.id)).toEqual([ID]);
+    } finally {
+      now.mockRestore();
+    }
+    expect(daemon.via.map(({ type }) => type)).toContain("begin_upload");
+    expect(new Set(daemon.via.map(({ client }) => client))).toEqual(new Set([100]));
+  });
+
   it("uploads, names and stores what an image was readied into", async () => {
     vi.stubGlobal("createImageBitmap", async () => ({ width: 8, height: 8, close: () => {} }));
     const context = vi
@@ -286,6 +424,40 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     expect(requested("begin_upload")).toBe(0);
   });
 
+  it("leaves another tab's files alone until its box opens again, on its own computer", async () => {
+    const key = "att-1";
+    seed(TRAY, [{ ...storedRef(), key }]);
+    await load();
+    const view = render(<Probe tray={TRAY} />);
+    await waitFor(() => expect(requested("get_blob")).toBe(1), SLOW);
+    expect(latest?.tasks[0]?.restored?.id).toBe(ID);
+    // Too large to store before it is uploaded: only this tab has it.
+    act(() => void latest?.addFiles([new File([new Uint8Array(800 * 1024)], "large.bin")]));
+    await waitFor(() => expect(requested("begin_upload")).toBe(1), SLOW);
+    view.unmount();
+
+    // Another tab draws on the picture: bytes that are not uploaded yet. This
+    // one has another computer in front.
+    const data = bytesToBase64(new Uint8Array([1, 2, 3]));
+    seed(TRAY, [{ key, name: "drawn.png", mime: "image/png", size: 3, data }]);
+    daemon.via = [];
+    window.dispatchEvent(new StorageEvent("storage", { key: attachmentStorageKey(TRAY) }));
+    render(<Probe tray={threadTrayKey("host_b", "elsewhere")} />);
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(hook.isTrayAsLoaded(TRAY)).toBe(false);
+    expect(hook.readTray(TRAY).attachments.map((file) => file.id)).toEqual([ID]);
+    expect(daemon.via).toEqual([]);
+
+    // Its box again, with its own computer in front.
+    const before = daemon.clients;
+    hook.reopenTray(TRAY);
+    render(<Probe tray={TRAY} />);
+    expect(latest?.tasks.map((task) => task.file.name)).toEqual(["drawn.png", "large.bin"]);
+    await waitFor(() => expect(daemon.via.length).toBeGreaterThan(0), SLOW);
+    expect(daemon.via.every(({ client }) => client > before)).toBe(true);
+    expect(hook.isTrayAsLoaded(TRAY)).toBe(true);
+  });
+
   it("marks a reference the daemon swept as not attached, and forgets it", async () => {
     daemon.swept.add(ID);
     seed(TRAY, [storedRef()]);
@@ -314,7 +486,7 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     });
     await waitFor(() => expect(stored(TRAY)).toHaveLength(1), SLOW);
     act(() => {
-      latest?.clear();
+      hook.discardAttachmentDrafts(TRAY, latest?.tasks.map((task) => task.key) ?? []);
     });
     // No debounce: a reload right after the send must not bring it back.
     expect(stored(TRAY)).toBeNull();

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 
-import type { MissingWorktree } from "@/gen";
+import type { GitThreadStatus, MissingWorktree } from "@/gen";
 
 /**
  * The threads whose worktree is gone (ADR-264), as their last git status said.
@@ -9,7 +9,19 @@ import type { MissingWorktree } from "@/gen";
  * the composer shows it, so one read serves both.
  */
 const missing = new Map<string, MissingWorktree>();
+/** The threads whose worktree holds a fork's code that was not set up (ADR-266). */
+const held = new Set<string>();
 const listeners = new Set<() => void>();
+
+/** Records what a git status of `threadId` said about its worktree. */
+export function noteWorktreeStatus(threadId: string, status: GitThreadStatus): void {
+  noteMissingWorktree(threadId, status.missing_worktree ?? null);
+  const holds = status.setup_held === true;
+  if (holds === held.has(threadId)) return;
+  if (holds) held.add(threadId);
+  else held.delete(threadId);
+  for (const listener of listeners) listener();
+}
 
 /** A Restore of one thread's worktree: on its way, or why the last one failed. */
 export type RestoreAttempt = { restoring: boolean; error: string | null };
@@ -49,6 +61,15 @@ export function useMissingWorktree(threadId: string): MissingWorktree | null {
     subscribe,
     () => missing.get(threadId) ?? null,
     () => null,
+  );
+}
+
+/** Whether the setup of the thread's worktree is held back: it is a fork's. */
+export function useSetupHeld(threadId: string): boolean {
+  return useSyncExternalStore(
+    subscribe,
+    () => held.has(threadId),
+    () => false,
   );
 }
 

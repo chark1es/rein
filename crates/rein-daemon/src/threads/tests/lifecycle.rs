@@ -928,6 +928,7 @@ fn queued_row(text: &str, automatic: bool) -> crate::journal::StoredQueuedMessag
         item_id: None,
         automatic,
         replaces_binding: false,
+        scheduled: None,
     }
 }
 

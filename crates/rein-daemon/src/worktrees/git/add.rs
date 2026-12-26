@@ -93,8 +93,27 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    add_worktree_of(repo, dest, args, limit, false)
+}
+
+/// [`add_worktree`]; the checkout of `foreign` code is held, and nothing of it
+/// runs while it is made (ADR-266).
+pub(crate) fn add_worktree_of<I, S>(
+    repo: &Path,
+    dest: &Path,
+    args: I,
+    limit: Duration,
+    foreign: bool,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let common = super::common_dir(repo, limit).unwrap_or_else(|_| super::norm(repo));
     let mut command = super::command(repo);
+    if foreign {
+        super::held::guard_always(&mut command, repo, None);
+    }
     command.args(["worktree", "add"]).args(args);
     let turn = Turn::take(common.clone(), TURN);
     let ended = AtomicBool::new(false);
@@ -108,7 +127,12 @@ where
         let added = super::run_command(&mut command, limit);
         ended.store(true, Ordering::Release);
         added.map(drop)
-    })
+    })?;
+    if foreign {
+        let admin = super::registration_of(dest).ok_or("git did not register the checkout")?;
+        super::hold(&admin)?;
+    }
+    Ok(())
 }
 
 /// Writes the files of the worktree at `dest` that `git worktree add
@@ -172,12 +196,18 @@ fn runs_config_hooks(
 /// environment without the `GIT_DIR` that `git hook run` sets in a linked
 /// worktree. Only that command runs the ones named in the config, which git has
 /// since [`CONFIG_HOOKS_GIT`]; it is given no folder, so each hook runs once.
-fn run_new_worktree_hooks(
+///
+/// In a checkout that is held ([`super::held`]) it runs none, unless a person
+/// asked for the setup: no setting keeps an alias from starting one.
+pub(crate) fn run_new_worktree_hooks(
     repo: &Path,
     dest: &Path,
     cancel: &Cancel,
     limit: Duration,
 ) -> Result<(), String> {
+    if super::held::holds_back(dest) {
+        return Ok(());
+    }
     const RUN: &str = "alias.rein-hook=!f() { unset GIT_DIR GIT_WORK_TREE; hook=$1; shift; \
         [ ! -x \"$hook\" ] || exec \"$hook\" \"$@\" </dev/null >&2; }; f";
     let read = super::OBSERVATION_GIT_TIMEOUT;

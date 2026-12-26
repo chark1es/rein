@@ -259,6 +259,7 @@ impl Inner {
                 let expected = worktree::worktree_path(&self.data_dir, subagent_id.as_str())
                     .map_err(SubagentError::Conflict)?;
                 let (repo, dest, data_dir) = (repo.clone(), dest.clone(), self.data_dir.clone());
+                let foreign = self.threads.holds_foreign_code(&dest).await;
                 let outcome = tokio::task::spawn_blocking(move || {
                     if dest != expected {
                         return Err(format!(
@@ -268,7 +269,7 @@ impl Inner {
                         ));
                     }
                     if std::fs::symlink_metadata(&dest).is_err() {
-                        return worktree::reattach(&repo, &dest, &branch).map(|()| true);
+                        return worktree::reattach(&repo, &dest, &branch, foreign).map(|()| true);
                     }
                     worktree::take(&data_dir, &repo, &dest, &branch)
                         .map(|()| false)

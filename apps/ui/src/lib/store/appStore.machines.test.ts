@@ -1371,7 +1371,7 @@ describe("every computer at once (ADR-115)", () => {
     expect(
       store.openNewThreadOn(
         { machine: LAPTOP, host: "host_laptop", workspace: "/Users/lap/api" },
-        { carry: "hello" },
+        { carry: { text: "hello" } },
       ),
     ).toBe(true);
     const state = store.getState();
@@ -1380,7 +1380,7 @@ describe("every computer at once (ADR-115)", () => {
     expect(state.ui.newThreadPreset).toEqual({
       host: "host_laptop",
       workspace: "/Users/lap/api",
-      carry: "hello",
+      carry: { text: "hello" },
       machine: LAPTOP,
     });
   });

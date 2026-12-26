@@ -15,7 +15,7 @@ import type {
 } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
-import { getState, store } from "@/lib/store/appStore";
+import { getClient, getState, store } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
 
 import { SchedulesSettings } from "./SchedulesSettings";
@@ -442,6 +442,93 @@ describe("scheduled tasks settings", () => {
       expect(effortField()).toBeNull();
       await save();
       expect(saved[0]).not.toHaveProperty("reasoning_effort");
+    });
+  });
+
+  describe("webhook filters", () => {
+    const hook = (patch: Partial<ScheduleTask> = {}) =>
+      task({ schedule: { kind: "webhook" }, webhook_path_set: true, next_run_at: null, ...patch });
+
+    /** Whether the computer's daemon keeps filters (`hello.schedule_filters`). */
+    const daemonFilters = (known: boolean) =>
+      vi.spyOn(getClient(), "scheduleFilters", "get").mockReturnValue(known);
+    beforeEach(() => {
+      daemonFilters(true);
+    });
+
+    /** Opens the editor of `stored`; returns every draft it saves. */
+    async function editHook(stored: ScheduleTask): Promise<ScheduleDraft[]> {
+      const saved: ScheduleDraft[] = [];
+      setSchedulesRequesterForTests((request) => {
+        if (request.type === "list_schedules") return ok({ type: "schedules", tasks: [stored] });
+        if (request.type === "update_schedule") {
+          saved.push(request.task);
+          return ok({ type: "schedule_task", task: stored });
+        }
+        return ok({ type: "ack" });
+      });
+      render(<SchedulesSettings />);
+      await screen.findByText("Nightly review");
+      await act(async () => {
+        await pickAction("Nightly review", "Edit Nightly review");
+      });
+      return saved;
+    }
+
+    const save = () =>
+      act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save task" }));
+      });
+    const type = (label: string, value: string) =>
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+    it("saves a filter, and names a row that is not finished", async () => {
+      const saved = await editHook(hook({ webhook_filters: [] }));
+      fireEvent.click(screen.getByRole("button", { name: "Add filter" }));
+      await save();
+      expect(screen.getByText(/Filter 1: name a value/)).toBeTruthy();
+      type("Value of filter 1", "{{ body.action }}");
+      await save();
+      expect(screen.getByText(/Filter 1: write the text/)).toBeTruthy();
+      expect(saved).toHaveLength(0);
+
+      type("Text of filter 1", "opened");
+      await save();
+      expect(saved[0]?.webhook_filters).toEqual([
+        { path: "body.action", op: "equals", value: "opened" },
+      ]);
+    });
+
+    it("clears them with an empty list, which an absent one would not", async () => {
+      const saved = await editHook(
+        hook({ webhook_filters: [{ path: "query.ref", op: "exists", value: "" }] }),
+      );
+      expect(screen.queryByLabelText("Text of filter 1")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Remove filter 1" }));
+      await save();
+      expect(saved[0]?.webhook_filters).toEqual([]);
+    });
+
+    it("are not offered by a daemon that would ignore them", async () => {
+      daemonFilters(false);
+      const saved = await editHook(hook());
+      expect(screen.queryByRole("button", { name: "Add filter" })).toBeNull();
+      await save();
+      expect(saved[0]).not.toHaveProperty("webhook_filters");
+    });
+
+    it("says in the list what they ignored", async () => {
+      const at = "2026-11-23T08:00:00.000Z";
+      setSchedulesRequesterForTests(() =>
+        ok({
+          type: "schedules",
+          tasks: [hook({ webhook_filtered: { count: 3, last_at: at, path: "body.action" } })],
+        }),
+      );
+      render(<SchedulesSettings />);
+      expect(
+        await screen.findByText(/3 deliveries did not match the filters\. .*body\.action/),
+      ).toBeTruthy();
     });
   });
 

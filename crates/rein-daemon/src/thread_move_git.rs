@@ -10,18 +10,17 @@ const LIMIT: Duration = Duration::from_secs(90);
 const REF: &str = "refs/heads/rein-snapshot";
 
 fn command(dir: &Path) -> Command {
-    let mut cmd = git::git_command();
-    cmd.current_dir(dir)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "submodule.recurse=false",
-            "-c",
-            "core.fsmonitor=false",
-        ])
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("GIT_NO_LAZY_FETCH", "1");
+    let mut cmd = git::command_in(dir);
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "submodule.recurse=false",
+        "-c",
+        "core.fsmonitor=false",
+    ])
+    .env("GIT_LFS_SKIP_SMUDGE", "1")
+    .env("GIT_NO_LAZY_FETCH", "1");
     cmd
 }
 

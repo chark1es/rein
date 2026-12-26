@@ -1232,6 +1232,7 @@ fn reply_to_protocol(reply: McpReply) -> ResponseBody {
         McpReply::Tools { server, tools } => ResponseBody::McpTools { server, tools },
         McpReply::Call(result) => ResponseBody::McpCall { result },
         McpReply::SyncStatus(status) => ResponseBody::McpSyncStatus { status },
+        McpReply::SignIn(sign_in) => ResponseBody::McpSignIn { sign_in },
         McpReply::Ack => ResponseBody::Ack,
     }
 }

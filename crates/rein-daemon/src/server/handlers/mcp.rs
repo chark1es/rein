@@ -207,12 +207,14 @@ fn map_event(event: HubEvent, last: &AtomicU64) -> Option<ForwardFrame> {
             status,
             tool_count,
             message,
+            sign_in,
             at,
         } => Event::McpServerStatus {
             server,
             status,
             tool_count,
             message,
+            sign_in,
             at,
         },
         HubEvent::ToolCalled {

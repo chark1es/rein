@@ -282,6 +282,12 @@ Terminate TLS at a reverse proxy (Caddy, nginx, Traefik, a cloud load balancer) 
 both `/` and `/relay` to the same port. WebSocket upgrades need `Connection`/`Upgrade`
 forwarding; no other special routing is required.
 
+A certificate from a private certificate authority works once that authority is installed on each device.
+The Android app trusts authorities the person installed, which also lets whoever holds that authority's
+key intercept the app's sign-in; read
+[the trade-off](mobile.md#a-rein-connect-server-behind-a-private-ca) before you hand one out. A
+public certificate (Let's Encrypt, also by DNS challenge for a private address) avoids it.
+
 Set `public_base_url` to the externally visible HTTPS URL. If the proxy does not overwrite
 `X-Forwarded-For`, leave `REIN_CONNECT_TRUST_FORWARDED_FOR=false` so clients cannot spoof
 their source address and evade rate limits. When you trust it, set
@@ -462,6 +468,12 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   person can reset the account's vault from an app (`POST /v1/vault/reset`), which deletes its
   keys, wraps, records and decisions. A relay without the migration answers 404 and daemons keep
   everything local.
+- **Muted finished turns (ADR-269):** migration `0023_push_finished.sql` adds
+  `push_devices.finished` (on by default). A phone that turns it off gets no alert for a
+  completed turn. While relays of both versions share the database, one from before the
+  migration still sends that phone every alert. Migration `0024_push_clears.sql` adds
+  `push_devices.clears` (off by default): an Android app that sets it has the thread's old
+  notification removed by a muted finish.
 - **Audit:** `/v1/audit` is metadata-only and cursor-paged (`before_id`, `limit`). Pairing,
   device, host and logout events are recorded, and so is a replayed refresh token that revoked
   its session family; a routine token refresh is not (it happens every ten minutes per device).

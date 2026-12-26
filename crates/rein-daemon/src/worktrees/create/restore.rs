@@ -42,6 +42,9 @@ pub(crate) struct Target {
     owner: Option<String>,
     /// The token of a restore that began and is not finished.
     restoring: Option<String>,
+    /// The code is a stranger's: it comes back held, without running anything of
+    /// it (ADR-266).
+    pub(crate) foreign: bool,
     /// What stands in for the token in a row without it.
     minted: Option<Minted>,
     /// Every restore that is not finished, with the title of its thread
@@ -67,6 +70,7 @@ impl Target {
                 owner: checkout.owner.clone(),
                 restoring: checkout.restoring.clone(),
                 minted: checkout.minted,
+                foreign: meta.has_foreign_code(),
                 unfinished: Vec::new(),
             });
         }
@@ -95,6 +99,7 @@ impl Target {
                     by: minted(meta.thread_id.as_str().rsplit('_').next()?)?,
                 })
             }),
+            foreign: meta.has_foreign_code(),
             unfinished: Vec::new(),
         })
     }
@@ -161,13 +166,15 @@ impl Target {
 
     /// The record of a thread that takes over what a restore of `leaving` left that
     /// was cut short, when it could otherwise take that for its own: it has the same
-    /// path and branch. The files there are not the ones it left.
+    /// path and branch. The files there are not the ones it left, and a stranger's
+    /// code stays one (ADR-266).
     pub(crate) fn taking_over(&self, leaving: &Self) -> Option<ThreadCheckout> {
         let same = self.path == leaving.path
             && self.common_dir == leaving.common_dir
             && self.branch == leaving.branch;
         (same && self.restoring != leaving.restoring).then(|| ThreadCheckout {
             restoring: leaving.restoring.clone(),
+            foreign: Some(self.foreign || leaving.foreign),
             ..self.record()
         })
     }
@@ -229,6 +236,7 @@ impl Target {
             head: self.head.clone(),
             owner: self.owner.clone(),
             restoring: self.restoring.clone(),
+            foreign: Some(self.foreign),
             minted: self.minted,
         }
     }
@@ -292,6 +300,11 @@ impl Target {
         let token = self.restoring.as_deref().unwrap_or_default();
         if ownership::token_of(&found.admin).is_none() {
             ownership::mark(&found.admin, token);
+        }
+        // Cut short before that was done, or by an older daemon. Only the setup a
+        // person asks for lets the code go (ADR-266).
+        if self.foreign {
+            git::hold(&found.admin)?;
         }
         let (checkout, _) = accepted(&self.path, token, self.record())?;
         Ok(Look::Found(Found {
@@ -437,7 +450,8 @@ fn identity_of(found: &git::CheckoutAt) -> WorktreeIdentity {
 /// `None` when something did, or git cannot say.
 pub(crate) fn checked_out(path: &Path) -> Option<(ThreadCheckout, WorktreeIdentity)> {
     let found = git::checkout_at(path)?;
-    let owner = ownership::token_of(&found.admin);
+    let of = |admin: &Path| (ownership::token_of(admin), git::is_marked(admin));
+    let (owner, held) = of(&found.admin);
     let read = |args: &[&str]| {
         let mut command = git::command_in(&found.admin);
         command.arg("--git-dir=.").args(args);
@@ -458,7 +472,7 @@ pub(crate) fn checked_out(path: &Path) -> Option<(ThreadCheckout, WorktreeIdenti
         // The commit the thread's record already has is worth more.
         _ => return None,
     };
-    if ownership::token_of(&found.admin) != owner || git::checkout_at(path).as_ref() != Some(&found)
+    if of(&found.admin) != (owner.clone(), held) || git::checkout_at(path).as_ref() != Some(&found)
     {
         return None;
     }
@@ -469,6 +483,8 @@ pub(crate) fn checked_out(path: &Path) -> Option<(ThreadCheckout, WorktreeIdenti
         head,
         common_dir: identity.common_dir.clone(),
         owner,
+        // Without the mark it may still be a stranger's: only a record says.
+        foreign: held.then_some(true),
         ..ThreadCheckout::default()
     };
     Some((checkout, identity))
@@ -479,16 +495,18 @@ pub(crate) fn checked_out(path: &Path) -> Option<(ThreadCheckout, WorktreeIdenti
 /// there by now. Blocking.
 ///
 /// `known` stands in where git does not answer: a slow read is no reason to
-/// forget whose the checkout is.
+/// forget whose the checkout is. It also says whose code that is, and a
+/// stranger's has to be held (ADR-266).
 pub(super) fn accepted(
     path: &Path,
     token: &str,
     known: ThreadCheckout,
 ) -> Result<(ThreadCheckout, WorktreeIdentity), String> {
     let read = checked_out(path);
-    let found = made_at(path, token)?;
+    let foreign = known.foreign;
+    let found = made_at(path, token, foreign == Some(true))?;
     let read = read.filter(|(checkout, _)| checkout.owner.as_deref() == Some(token));
-    Ok(read.unwrap_or_else(|| {
+    let (checkout, identity) = read.unwrap_or_else(|| {
         let identity = identity_of(&found);
         let checkout = ThreadCheckout {
             path: path.display().to_string(),
@@ -498,7 +516,15 @@ pub(super) fn accepted(
             ..known
         };
         (checkout, identity)
-    }))
+    });
+    // Whose code it is was known before git had anything to read.
+    Ok((
+        ThreadCheckout {
+            foreign,
+            ..checkout
+        },
+        identity,
+    ))
 }
 
 /// The checkout at `path`, when its token and the claim of its folder prove that
@@ -696,13 +722,18 @@ pub(super) struct Folders(
 );
 
 impl Folders {
+    fn folder(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let mut folders = lock(&self.0);
+        folders.retain(|_, folder| Arc::strong_count(folder) > 1);
+        Arc::clone(folders.entry(path.to_path_buf()).or_default())
+    }
+
     async fn hold(&self, path: &Path) -> FolderHold {
-        let folder = {
-            let mut folders = lock(&self.0);
-            folders.retain(|_, folder| Arc::strong_count(folder) > 1);
-            Arc::clone(folders.entry(path.to_path_buf()).or_default())
-        };
-        folder.lock_owned().await
+        self.folder(path).lock_owned().await
+    }
+
+    fn try_hold(&self, path: &Path) -> Option<FolderHold> {
+        self.folder(path).try_lock_owned().ok()
     }
 
     /// Whether somebody is checking `path` out again right now.
@@ -715,9 +746,27 @@ impl Folders {
 
 impl WorktreeCreator {
     /// Waits until nobody is checking `path` out again, and is the one who may
-    /// until the answer is dropped.
+    /// until the answer is dropped. The automatic cleanup holds it too: a
+    /// thread that starts meanwhile waits, and then finds its folder or brings
+    /// it back (ADR-267).
     pub(crate) async fn hold_folder(&self, path: &Path) -> FolderHold {
         self.restoring.hold(path).await
+    }
+
+    /// [`Self::hold_folder`], unless somebody has it.
+    pub(crate) fn try_hold_folder(&self, path: &Path) -> Option<FolderHold> {
+        self.restoring.try_hold(path)
+    }
+
+    /// How the project in a folder has its submodules checked out.
+    pub(super) fn submodules(&self) -> impl Fn(&Path) -> WorktreeSubmodules + Send + use<> {
+        let project_config = self.project_config.clone();
+        move |project| {
+            project_config
+                .as_ref()
+                .map(|store| ProjectWorktreeOptions::resolve(store, project).submodules)
+                .unwrap_or_default()
+        }
     }
 
     /// How `target` can come back; `None` while its checkout is there and can be
@@ -800,14 +849,7 @@ impl WorktreeCreator {
         let running = self.pending.running();
         let cancel = running.cancel.clone();
         let data_dir = self.data_dir.clone();
-        let project_config = self.project_config.clone();
-        // How the project in a folder has its submodules checked out.
-        let submodules = move |project: &Path| {
-            project_config
-                .as_ref()
-                .map(|store| ProjectWorktreeOptions::resolve(store, project).submodules)
-                .unwrap_or_default()
-        };
+        let submodules = self.submodules();
         let restored = tokio::task::spawn_blocking(move || {
             // Held to the end even when nobody waits for the answer any more:
             // a shutdown and the next restore wait for the rollback.
@@ -1129,9 +1171,14 @@ fn restore_blocking(
             created_branch: start.is_some(),
             claim,
             origin: start.as_ref(),
-            submodules: submodules(&project_folder(&target.common_dir)),
+            submodules: if target.foreign {
+                rein_protocol::WorktreeSubmodules::None
+            } else {
+                submodules(&project_folder(&target.common_dir))
+            },
             owner: target.restoring.clone().unwrap_or_else(new_token),
             moving: false,
+            foreign: target.foreign,
             restoring: true,
         },
         cancel,

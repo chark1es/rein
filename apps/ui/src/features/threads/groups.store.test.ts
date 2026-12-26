@@ -1085,7 +1085,13 @@ describe("thread group writes across computers (ADR-145)", () => {
       expect(preset).toMatchObject({ chat: true, group: { id: "g1" } });
       expect(preset?.machine).not.toBe(LAPTOP);
       const { DraftMachineChip } = await import("@/features/newThread/DraftMachineChip");
-      render(createElement(DraftMachineChip, { preset, text: "Plan the launch", fallback: null }));
+      render(
+        createElement(DraftMachineChip, {
+          preset,
+          draft: { text: "Plan the launch" },
+          fallback: null,
+        }),
+      );
       return preset;
     }
 
@@ -1100,7 +1106,7 @@ describe("thread group writes across computers (ADR-145)", () => {
       await chatDraft();
       await pickLaptop();
       const moved = store.getState().ui.newThreadPreset;
-      expect(moved).toMatchObject({ machine: LAPTOP, carry: "Plan the launch" });
+      expect(moved).toMatchObject({ machine: LAPTOP, carry: { text: "Plan the launch" } });
       expect(moved?.group?.id).toBe("g1");
       expect(groups.draftGroupOf(moved)?.id).toBe("g1");
     });
@@ -1209,6 +1215,55 @@ describe("thread group writes across computers (ADR-145)", () => {
       store.closeAddProject();
       await settle();
       expect(groups.draftGroupOf(store.getState().ui.newThreadPreset)?.id).toBe("g1");
+    });
+  });
+
+  describe("Work on this PR (ADR-266)", () => {
+    const pull = {
+      repo: { forge: "github", base_url: "https://github.com", owner: "acme", repo: "widget" },
+      number: 7,
+      headSha: "abc1234",
+      title: "Fix the widget",
+    } as const;
+    const open = () =>
+      store.openNewThread({
+        host: "host_desk",
+        workspace: "/home/desk/widget",
+        carry: { text: "Look at it", pull },
+      });
+
+    it("goes along when the draft moves to another computer", async () => {
+      open();
+      groups.moveDraftTo(
+        { machine: LAPTOP, host: "host_laptop", workspace: "/Users/lap/widget" },
+        { carry: { text: "Look at it", pull } },
+      );
+      await settle();
+      expect(store.getState().ui.newThreadPreset).toMatchObject({
+        machine: LAPTOP,
+        carry: { text: "Look at it", pull },
+      });
+    });
+
+    it.each([
+      ["taken over by the draft", true],
+      ["never shown", false],
+    ])("reopens a parked draft with what was %s in one place only", async (_what, taken) => {
+      const { takeDraftSeed } = await import("./draftGroupDrop");
+      open();
+      const preset = store.getState().ui.newThreadPreset;
+      if (taken && preset)
+        expect(takeDraftSeed(preset)).toEqual({ carry: { text: "Look at it", pull } });
+      store.openAddProject();
+      expect(store.moveFrontNow(LAPTOP, { park: true })).toBe(true);
+      store.closeAddProject();
+      await settle();
+      const back = store.getState().ui.newThreadPreset;
+      expect(back?.workspace).toBe("/home/desk/widget");
+      // The saved draft has it, or not any more: the target must not bring it back.
+      if (taken) expect(back).not.toHaveProperty("carry");
+      else expect(back?.carry?.pull).toEqual(pull);
+      expect(back && "carry" in back).toBe(!taken);
     });
   });
 

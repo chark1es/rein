@@ -8,9 +8,8 @@
 //!
 //! Review threads are rebuilt from the comment `parent` chain. Bitbucket's
 //! newer API adds a `resolution` object to a comment; when it is present the
-//! thread is reported resolved, otherwise unresolved. Bitbucket Cloud does
-//! expose a resolve-comment endpoint (`POST .../comments/{id}/resolve`), but
-//! this client does not call it yet, so `resolve_threads` stays `false`.
+//! thread is reported resolved, otherwise unresolved. A thread is resolved
+//! through its root comment.
 //!
 //! Diffs are the PR's raw unified patch (`/pullrequests/{id}/diff`, which the
 //! API redirects to the repository diff) parsed by [`crate::diff`]. Pagination
@@ -25,19 +24,22 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::Utc;
 use rein_protocol::{
-    ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment, ForgeCommentPage,
-    ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus,
-    ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage,
-    ForgeIssueUpdate, ForgeKind, ForgeMergeable, ForgeNewPr, ForgePrFilter, ForgePrState,
-    ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment,
-    ForgeReviewState, ForgeReviewThread,
+    ForgeActionBlock, ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment,
+    ForgeCommentPage, ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff,
+    ForgeFileStatus, ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter,
+    ForgeIssuePage, ForgeIssueUpdate, ForgeKind, ForgeMergeMethod, ForgeMergeable, ForgeNewPr,
+    ForgePrAction, ForgePrActions, ForgePrFilter, ForgePrNotice, ForgePrState, ForgePrSummary,
+    ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment, ForgeReviewState,
+    ForgeReviewThread, ForgeReviewVerdict,
 };
+use reqwest::Method;
 use serde_json::{Value, json};
 
+use crate::actions::{PrFacts, comment_notice, refused, same_head};
 use crate::common::{
-    aggregate_review, bitbucket_check_status, duration_ms, end_times, finish_checks, if_readable,
-    optional_deadline, optional_read, optional_text, parse_datetime, parse_optional_datetime,
-    split_message, text, validate_repo,
+    aggregate_review, bitbucket_check_status, duration_ms, end_times, finish_checks, fork_name,
+    if_readable, optional_deadline, optional_read, optional_text, parse_datetime,
+    parse_optional_datetime, split_message, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, basic_auth_header};
@@ -47,6 +49,16 @@ use crate::{Forge, ForgeViewer, PrPage};
 /// Learned page URLs kept per client. Only cursors a response actually
 /// returned are stored, so this bounds memory whatever page is requested.
 const CURSOR_ENTRIES: usize = 64;
+
+/// Bitbucket's merge strategies and the method each is. It also has
+/// `squash_fast_forward`, which rein does not offer.
+const MERGE_STRATEGIES: [(&str, ForgeMergeMethod); 5] = [
+    ("merge_commit", ForgeMergeMethod::Merge),
+    ("squash", ForgeMergeMethod::Squash),
+    ("rebase_fast_forward", ForgeMergeMethod::Rebase),
+    ("rebase_merge", ForgeMergeMethod::RebaseMerge),
+    ("fast_forward", ForgeMergeMethod::FastForward),
+];
 
 /// Bitbucket Cloud REST v2 client.
 pub struct BitbucketClient {
@@ -685,6 +697,167 @@ impl Forge for BitbucketClient {
             truncated,
             commits,
         })
+    }
+
+    async fn pr_actions(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePrActions> {
+        validate_repo(repo)?;
+        let pr = self.fetch_pr(repo, number).await?;
+        let branch_url = format!(
+            "{}/refs/branches/{}",
+            self.repo_url(repo),
+            urlencode(&text(&pr["destination"]["branch"], "name"))
+        );
+        let (branch, viewer) = futures::join!(self.http.get_json(&branch_url), self.user_json());
+        let branch = crate::common::if_readable(branch)?.unwrap_or(Value::Null);
+        // Without the branch's own list, the strategy every repository has.
+        let merge_methods = match branch["merge_strategies"].as_array() {
+            Some(allowed) => {
+                let mut known: Vec<_> = MERGE_STRATEGIES
+                    .iter()
+                    .filter(|(name, _)| allowed.iter().any(|strategy| strategy == name))
+                    .collect();
+                let default = branch["default_merge_strategy"].as_str();
+                known.sort_by_key(|(name, _)| Some(*name) != default);
+                known.into_iter().map(|(_, method)| *method).collect()
+            }
+            None => vec![ForgeMergeMethod::Merge],
+        };
+        // A repository or workspace access token is nobody, so it has no
+        // verdict of its own to look up.
+        let verdict = viewer
+            .ok()
+            .and_then(|viewer| optional_text(&viewer, "uuid"))
+            .and_then(|uuid| {
+                pr["participants"]
+                    .as_array()?
+                    .iter()
+                    .find(|participant| participant["user"]["uuid"] == uuid)
+                    .and_then(|participant| optional_text(participant, "state"))
+            });
+        PrFacts {
+            repo,
+            number,
+            state: pr_state(&pr),
+            draft: pr["draft"].as_bool().unwrap_or(false),
+            head_sha: optional_text(&pr["source"]["commit"], "hash"),
+            head_repo: fork_name(repo, &pr["source"]["repository"]),
+            merge_methods,
+            // Bitbucket tells conflicts, checks and permissions only when
+            // the write is attempted.
+            merge: None,
+            approve: (verdict.as_deref() == Some("approved"))
+                .then_some(ForgeActionBlock::AlreadyApproved),
+            request_changes: None,
+            manage: None,
+            resolve_threads: None,
+        }
+        .finish()
+    }
+
+    async fn act_on_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        head_sha: &str,
+        action: &ForgePrAction,
+    ) -> Result<Option<ForgePrNotice>> {
+        validate_repo(repo)?;
+        // No Bitbucket write takes a commit, so this read is the pin.
+        let pr = self.fetch_pr(repo, number).await?;
+        same_head(pr["source"]["commit"]["hash"].as_str(), head_sha)?;
+        let url = self.pr_url(repo, number);
+        match action {
+            ForgePrAction::Merge { method } => {
+                let strategy = MERGE_STRATEGIES
+                    .iter()
+                    .find(|(_, known)| known == method)
+                    .map_or("merge_commit", |(name, _)| *name);
+                self.http
+                    .post_json(
+                        &format!("{url}/merge"),
+                        &json!({
+                            "type": "pullrequest",
+                            "merge_strategy": strategy,
+                            "close_source_branch":
+                                pr["close_source_branch"].as_bool().unwrap_or(false),
+                        }),
+                    )
+                    .await
+                    .map_err(refused)?;
+            }
+            ForgePrAction::Review { verdict, body } => {
+                let endpoint = match verdict {
+                    ForgeReviewVerdict::Approve => "approve",
+                    ForgeReviewVerdict::RequestChanges => "request-changes",
+                };
+                self.http
+                    .post_json(&format!("{url}/{endpoint}"), &json!({}))
+                    .await?;
+                if !body.trim().is_empty() {
+                    return Ok(comment_notice(
+                        self.create_comment(repo, number, body.trim()).await,
+                    ));
+                }
+            }
+            ForgePrAction::Close => {
+                self.http
+                    .post_json(&format!("{url}/decline"), &json!({}))
+                    .await?;
+            }
+            ForgePrAction::Reopen => {
+                return Err(ForgeError::Unsupported(
+                    "Bitbucket cannot reopen a declined pull request; open a new one".into(),
+                ));
+            }
+            ForgePrAction::MarkReady => {
+                // A PUT replaces the request, so what it holds goes along.
+                let reviewers: Vec<Value> = pr["reviewers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|reviewer| optional_text(reviewer, "uuid"))
+                    .map(|uuid| json!({"uuid": uuid}))
+                    .collect();
+                let description = optional_text(&pr["summary"], "raw")
+                    .or_else(|| optional_text(&pr, "description"))
+                    .unwrap_or_default();
+                self.http
+                    .put_json(
+                        &url,
+                        &json!({
+                            "title": text(&pr, "title"),
+                            "description": description,
+                            "reviewers": reviewers,
+                            "draft": false,
+                        }),
+                    )
+                    .await?;
+            }
+            ForgePrAction::ResolveThread {
+                thread_id,
+                resolved,
+            } => {
+                let comment = thread_id.parse::<u64>().map_err(|_| {
+                    ForgeError::InvalidRequest(format!("invalid thread id {thread_id:?}"))
+                })?;
+                let method = if *resolved {
+                    Method::POST
+                } else {
+                    Method::DELETE
+                };
+                let response = self
+                    .http
+                    .request(
+                        method,
+                        &format!("{url}/comments/{comment}/resolve"),
+                        None,
+                        false,
+                    )
+                    .await?;
+                self.http.json(response)?;
+            }
+        }
+        Ok(None)
     }
 
     async fn reply(

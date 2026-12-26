@@ -28,6 +28,8 @@ use crate::journal::{Journal, SqliteJournal};
 use crate::subagents::{SubagentManager, SubagentOptions};
 use crate::threads::{NewThread, ThreadManager, ThreadManagerOptions};
 
+mod cleanup;
+
 fn run(dir: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .args(args)
@@ -7360,6 +7362,7 @@ fn scheduled_draft(path: &Path) -> rein_protocol::ScheduleDraft {
             count: 1,
             unit: rein_protocol::IntervalUnit::Hours,
         },
+        webhook_filters: None,
         timezone: "UTC".into(),
         destination: rein_protocol::ScheduleDestination::ContinueThread,
         enabled: true,
@@ -7965,7 +7968,7 @@ fn a_subagents_worktree_with_a_clone_in_it_can_be_given_up_in_settings() {
     let id = "sa_0192ab3c-1d2e-7f00-8a1b-2c3d4e5f6a7b";
     let path = crate::subagents::worktree::worktree_path(&data, id).expect("path");
     let branch = "rein/sa-clone";
-    crate::subagents::worktree::create(&fixture.repo, &path, branch).expect("create");
+    crate::subagents::worktree::create(&fixture.repo, &path, branch, false).expect("create");
     let clone = path.join(".build/checkouts/swift-log");
     init_repo(&clone);
     let settled =
@@ -7985,6 +7988,77 @@ fn a_subagents_worktree_with_a_clone_in_it_can_be_given_up_in_settings() {
     let outcome = clear_one(row, true, &data);
     assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
     assert!(!path.exists() && !git::branch_exists(&fixture.repo, branch));
+}
+
+/// **Remove anyway** gives up a fork's checkout with everything in it, and no git
+/// that does it runs a hook or a filter of that checkout, moved aside or in place
+/// (ADR-266).
+#[cfg(unix)]
+#[test]
+fn a_held_checkout_is_given_up_without_running_anything_of_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let data = fixture.data_dir();
+    let log = fixture.root.path().join("ran");
+    let hooks = fixture.repo.join("hooks");
+    std::fs::create_dir(&hooks).expect("hooks");
+    for name in [
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+        "filter",
+        "monitor",
+    ] {
+        let script = format!("#!/bin/sh\necho {name} >> '{}'\nexec cat\n", log.display());
+        std::fs::write(hooks.join(name), script).expect("hook");
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(hooks.join(name), mode).expect("chmod");
+    }
+    std::fs::write(fixture.repo.join(".gitattributes"), "*.own filter=own\n").expect("file");
+    std::fs::write(fixture.repo.join("some.own"), "own\n").expect("file");
+    run(&fixture.repo, &["add", "."]);
+    run(&fixture.repo, &["commit", "-q", "-m", "fork"]);
+    // Nothing of the project's own checkout is in question here.
+    std::fs::remove_dir_all(&hooks).expect("only in the fork");
+    for (key, value) in [
+        ("core.hooksPath", "hooks"),
+        ("core.fsmonitor", "hooks/monitor"),
+        ("filter.own.clean", "./hooks/filter"),
+        ("filter.own.smudge", "./hooks/filter"),
+    ] {
+        run(&fixture.repo, &["config", key, value]);
+    }
+    for (id, aside) in [
+        ("sa_0192ab3c-1d2e-7f00-8a1b-2c3d4e5f6a7b", true),
+        ("sa_0192ab3c-1d2e-7f00-8a1b-2c3d4e5f6a7c", false),
+    ] {
+        let path = crate::subagents::worktree::worktree_path(&data, id).expect("path");
+        let branch = "rein/sa-fork";
+        crate::subagents::worktree::create(&fixture.repo, &path, branch, true).expect("create");
+        assert!(git::is_held(&path) && path.join("hooks/filter").is_file());
+        std::fs::write(path.join("some.own"), "edited\n").expect("edit");
+        std::fs::write(path.join("new.own"), "new\n").expect("new");
+        let view = subagent_view(id, "th_parent", &path, branch, SubagentState::Completed);
+        let (rows, _) = compute(&input(&fixture, vec![view]), true);
+        let [row] = &rows[..] else {
+            panic!("{rows:?}");
+        };
+        clear_one(row, false, &data).expect_err("it holds work");
+        assert!(git::is_held(&path), "still held after a refusal");
+        let commons = git::CommonDirs::default();
+        let plan = preflight(row, true, &commons).expect("preflight");
+        let prepared = prepare(row, true, false, &commons).expect("prepare");
+        let roots = if aside {
+            fixture_trash_roots(&data)
+        } else {
+            Vec::new()
+        };
+        let outcome = execute(row, true, &data, &roots, &plan, &prepared, &commons);
+        assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+        assert!(!path.exists() && !git::branch_exists(&fixture.repo, branch));
+        let ran = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(ran, "", "aside {aside}");
+    }
 }
 
 /// A worktree inside goes with the one a person gives up, registration and all, so
@@ -8266,7 +8340,7 @@ async fn what_a_failed_create_leaves_is_listed_and_can_be_removed() {
     assert!(error.contains("Settings → Worktrees"), "{error}");
     let id = "sa_0192ab3c-1d2e-7f00-8a1b-2c3d4e5f6a7b";
     let child = crate::subagents::worktree::worktree_path(&data, id).expect("path");
-    let error = crate::subagents::worktree::create(&fixture.repo, &child, "rein/sa-left")
+    let error = crate::subagents::worktree::create(&fixture.repo, &child, "rein/sa-left", false)
         .expect_err("the hook fails");
     assert!(error.contains("Settings → Worktrees"), "{error}");
     std::fs::remove_file(&hook).expect("no more hook");

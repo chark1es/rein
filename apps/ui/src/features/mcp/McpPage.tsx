@@ -18,6 +18,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import "./mcp.css";
+import { TwoStepNote, useTwoStep } from "@/components/common/twoStep";
 import { LibraryErrorBanner } from "@/components/pages/LibraryErrorBanner";
 import { PhoneLargeTitle, PhoneNavButton, PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
@@ -54,6 +55,7 @@ import {
   McpShareDialog,
   McpTools,
 } from "./McpDialogs";
+import { McpSignedIn, McpSignInCard } from "./McpSignIn";
 import {
   McpConfirmMachines,
   McpSyncConflicts,
@@ -276,7 +278,7 @@ function Targets({ server }: { server: McpServerView }) {
   const hosts = useApp((state) => state.hosts);
   const local = useApp((state) => state.localHostId);
   const pending = useMcp((state) => state.pending);
-  const [confirm, setConfirm] = useState<HostId | null>(null);
+  const unshare = useTwoStep<HostId>(server.id);
   const [unsharing, setUnsharing] = useState(false);
   const computers = new Set([
     ...server.shared_to,
@@ -353,33 +355,38 @@ function Targets({ server }: { server: McpServerView }) {
               {server.shared_to.includes(id) ? (
                 <>
                   <span className="q-muted grow">{t("mcp.sharedFromHere.proxies")}</span>
-                  {confirm === id ? (
-                    <Button size="sm" variant="ghost" onClick={() => setConfirm(null)}>
+                  {unshare.armed === id ? (
+                    <Button key="cancel" size="sm" variant="ghost" {...unshare.cancel}>
                       {t("common:cancel")}
                     </Button>
                   ) : null}
                   <Button
+                    key="unshare"
                     size="sm"
-                    variant={confirm === id ? "destructive" : "secondary"}
+                    variant={unshare.armed === id ? "destructive" : "secondary"}
                     disabled={unsharing}
-                    onClick={() => {
-                      if (confirm !== id) setConfirm(id);
-                      else {
-                        setUnsharing(true);
-                        void unshareMcpServer(server.name, id).finally(() => {
-                          setConfirm(null);
-                          setUnsharing(false);
-                        });
-                      }
-                    }}
+                    {...unshare.button(id, () => {
+                      setUnsharing(true);
+                      void unshareMcpServer(server.name, id).finally(() => setUnsharing(false));
+                    })}
                   >
-                    {confirm === id ? t("mcp.confirmUnshare") : t("mcp.sharedFromHere.unshare")}
+                    {unshare.armed === id
+                      ? t("mcp.confirmUnshare")
+                      : t("mcp.sharedFromHere.unshare")}
                   </Button>
                 </>
               ) : null}
               <div className="ms-auto">
                 <MachineSwitch server={server} machine={id} />
               </div>
+              <TwoStepNote id={unshare.noteId(id)} className="q-muted m-0 basis-full text-xs">
+                {unshare.armed === id
+                  ? t("mcp.sharedFromHere.unshareEffect", {
+                      host: hosts[id]?.name ?? id,
+                      name: server.name,
+                    })
+                  : null}
+              </TwoStepNote>
             </div>
           </div>
         ))}
@@ -456,6 +463,8 @@ function ServerDetails(props: ServerActionProps) {
   const host = owner ? (hosts[owner]?.name ?? owner) : t("mcp.credential.thisHost");
   const env = server.transport.type === "stdio";
   const count = secretNames(server.transport).length;
+  // A shared server signs in on the computer that runs it.
+  const signIn = server.runs_on ? undefined : server.sign_in;
   return (
     <div className="mcp-details">
       {/* Upsert preserves the id. Local configuration writes change updated_at,
@@ -466,7 +475,12 @@ function ServerDetails(props: ServerActionProps) {
           {...props}
         />
       ) : null}
-      {server.last_error && !conflictText(server) ? (
+      {/* Another address is another server: a link for the one before is dead. */}
+      {signIn === "needed" ? (
+        <McpSignInCard key={JSON.stringify(server.transport)} server={server} host={host} />
+      ) : null}
+      {/* The card says it better, unless a configured header may be what is wrong. */}
+      {server.last_error && !conflictText(server) && (signIn !== "needed" || count > 0) ? (
         <div className="q-banner err">
           <TriangleAlertIcon className="q-icon s14" aria-hidden />
           {server.last_error}
@@ -499,6 +513,7 @@ function ServerDetails(props: ServerActionProps) {
             )}
           </dd>
         </div>
+        {signIn === "signed_in" ? <McpSignedIn server={server} host={host} /> : null}
         {typeof server.apps_enabled === "boolean" ? (
           <div className="mcp-field">
             <dt>{t("mcp.apps.title")}</dt>
@@ -694,7 +709,16 @@ function EmptyState({
   );
 }
 
+/**
+ * Servers, sign-ins and the dialogs about them are one computer's: another in
+ * front starts afresh, so nothing open here ever reaches the wrong one.
+ */
 export function McpPage() {
+  const machine = useApp((state) => state.focus);
+  return <ComputerMcpServers key={machine ?? ""} />;
+}
+
+function ComputerMcpServers() {
   const servers = useMcp((state) => state.servers);
   const loading = useMcp((state) => state.loading);
   const error = useMcp((state) => state.error);

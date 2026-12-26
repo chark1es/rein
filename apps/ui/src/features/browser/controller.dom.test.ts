@@ -324,6 +324,7 @@ function fakeBridge(
       );
     },
     screenshot: options.screenshot ?? (async () => new Blob([])),
+    find: async () => null,
     keys: async () => undefined,
     showDownload: async () => undefined,
     close: async (tab) => {

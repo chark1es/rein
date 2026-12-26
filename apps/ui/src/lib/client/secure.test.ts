@@ -210,6 +210,13 @@ describe("mobile cleartext policy", () => {
     expect(gradle).toMatch(/manifestPlaceholders\["usesCleartextTraffic"\] = "true"/);
   });
 
+  it("trusts a certificate authority the person installed, for a self-hosted relay", () => {
+    // ADR-270: also what makes Android skip certificate transparency there.
+    const xml = read("apps/mobile/native/android/app/src/main/res/xml/network_security_config.xml");
+    const anchors = [...xml.matchAll(/<certificates src="([^"]+)"/g)].map((match) => match[1]);
+    expect(anchors).toEqual(["system", "user"]);
+  });
+
   it("keeps iOS ATS to DNS-name exceptions instead of inert CIDR keys", () => {
     const plist = read("apps/mobile/src-tauri/Info.plist");
     expect(plist).toContain("<key>NSAllowsLocalNetworking</key>");

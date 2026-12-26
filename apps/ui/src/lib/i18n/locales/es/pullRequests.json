@@ -90,6 +90,7 @@
     "label": "Pull request",
     "failed": "No se cargó este pull request",
     "noDetail": "La forja no devolvió ningún detalle.",
+    "notRead": "No se pudo volver a leer #{{number}}, así que esta página puede estar desactualizada.",
     "back": "Volver a la lista",
     "breadcrumb": "Ruta de navegación",
     "commits_one": "{{count, number}} commit",
@@ -98,6 +99,7 @@
     "openedBy": "abierto por {{author}} {{when}}",
     "openedByNow": "abierto por {{author}} ahora mismo",
     "onForge": "{{repo}} en {{forge}}",
+    "stateUnknown": "Estado desconocido",
     "openOn": "Abrir en {{forge}}"
   },
   "tabs": {
@@ -112,6 +114,7 @@
     "noDescription": "Sin descripción.",
     "loading": "Cargando comentarios…",
     "failed": "No se cargaron los comentarios",
+    "notRead": "No se pudieron volver a leer los comentarios, así que pueden faltar los más recientes.",
     "sending": "enviando…",
     "line": "línea {{line}}",
     "resolved": "Resuelto",
@@ -131,7 +134,9 @@
     "posting": "Publicando…",
     "comment": "Comentar",
     "postsTo": "Markdown · se publica en {{forge}}",
-    "you": "tú"
+    "you": "tú",
+    "resolve": "Resolver",
+    "unresolve": "Marcar sin resolver"
   },
   "commits": {
     "loading": "Cargando commits…",
@@ -185,6 +190,66 @@
     "noAccount": "Ninguna cuenta coincide con este host.",
     "addOne": "Añadir una"
   },
+  "actions": {
+    "loading": "Cargando lo que puedes hacer",
+    "reading": "Leyendo qué pasó…",
+    "failed": "No se cargó lo que puedes hacer aquí.",
+    "moved": "Se subieron commits nuevos desde que abriste esta página.",
+    "reload": "Mostrarlos",
+    "methodLabel": "Método de fusión",
+    "method": {
+      "merge": "Fusionar",
+      "squash": "Combinar y fusionar",
+      "rebase": "Rebasar y fusionar",
+      "rebase_merge": "Rebasar y luego fusionar",
+      "fast_forward": "Avance rápido"
+    },
+    "confirmMerge": "Confirmar fusión",
+    "merging": "Fusionando…",
+    "confirm": {
+      "merge": "Todos los commits de #{{number}} entran en {{base}}, con un commit de fusión.",
+      "squash": "#{{number}} entra en {{base}} como un solo commit.",
+      "rebase": "Todos los commits de #{{number}} se vuelven a aplicar sobre {{base}}.",
+      "rebase_merge": "Todos los commits de #{{number}} se vuelven a aplicar sobre {{base}} y se unen con un commit de fusión.",
+      "fast_forward": "{{base}} avanza hasta el último commit de #{{number}}."
+    },
+    "markReady": "Lista para revisión",
+    "markingReady": "Marcando…",
+    "close": "Cerrar",
+    "confirmClose": "Cerrar para siempre",
+    "closing": "Cerrando…",
+    "closeIsFinal": "{{forge}} no puede reabrir una pull request cerrada.",
+    "reopen": "Reabrir",
+    "reopening": "Reabriendo…",
+    "approve": "Aprobar",
+    "approving": "Aprobando…",
+    "requestChanges": "Pedir cambios",
+    "requesting": "Pidiendo…",
+    "requestNeedsBody": "Para pedir cambios, escribe primero qué debe cambiar.",
+    "resolveBlocked": "Las conversaciones no se pueden resolver aquí. {{reason}}",
+    "block": {
+      "unsupported": "{{forge}} no ofrece esto en su API.",
+      "not_permitted": "Esta cuenta no puede hacerlo en este repositorio.",
+      "token_scope": "Al token de esta cuenta le falta el permiso. Cambia el token en Ajustes.",
+      "own_pull_request": "{{forge}} no acepta una revisión de quien abrió la pull request.",
+      "already_approved": "Ya aprobaste este commit.",
+      "draft": "Un borrador no se puede fusionar.",
+      "conflicts": "Tiene conflictos con {{base}}.",
+      "checking": "{{forge}} está comprobando si se puede fusionar.",
+      "required_checks": "Una comprobación obligatoria no ha pasado.",
+      "rules": "Las reglas de {{base}} aún piden algo, como una revisión o una conversación resuelta.",
+      "behind": "Antes hay que actualizar su rama con {{base}}.",
+      "merge_queue": "{{base}} solo acepta cambios mediante una cola de fusión.",
+      "not_mergeable": "{{forge}} no puede fusionarla ahora. Quizá tenga conflictos o aún se esté comprobando.",
+      "unknown": "{{forge}} no lo permite ahora."
+    }
+  },
+  "start": {
+    "button": "Trabajar en esta PR",
+    "hint": "Inicia un hilo en una rama nueva desde este commit, en su propio worktree.",
+    "needsProject": "Añade una copia de este repositorio como proyecto para empezar aquí.",
+    "prompt": "Mira esta pull request y dime qué le falta."
+  },
   "toast": {
     "rerunStarted": "Reejecutando las comprobaciones fallidas.",
     "rerunFailed": "No se pudieron reejecutar las comprobaciones.",
@@ -196,6 +261,19 @@
     "handed": "Se pasó #{{number}} a {{title}}.",
     "handedBody": "El agente empieza con el contexto del PR y no subirá cambios sin aprobación.",
     "handFailed": "No se pasó el PR a un agente.",
+    "acted": {
+      "merge": "Se fusionó #{{number}}.",
+      "approve": "Se aprobó #{{number}}.",
+      "request_changes": "Se pidieron cambios en #{{number}}.",
+      "close": "Se cerró #{{number}}.",
+      "reopen": "Se reabrió #{{number}}.",
+      "mark_ready": "#{{number}} está lista para revisión."
+    },
+    "stillMerging": "{{forge}} aceptó la fusión de #{{number}} y la está completando.",
+    "reviewWithoutComment": "Tu revisión cuenta, pero su comentario no se publicó.",
+    "reviewWithoutCommentBody": "El texto sigue en el cuadro. Publícalo como comentario.",
+    "actFailed": "Nada cambió en #{{number}}.",
+    "actUnknown": "No se sabe qué pasó con #{{number}}. La página mostrará su estado en cuanto pueda leerlo.",
     "openThread": "Abrir hilo"
   },
   "linked": {

@@ -799,5 +799,16 @@
   "threadLink": {
     "otherComputer": "此线程不在这台设备上",
     "otherComputerDescription": "这条通知来自这部手机未连接的电脑。"
+  },
+  "shared": {
+    "pickProject": "为你分享的内容选择一个项目",
+    "waiting": "你分享的内容已保留",
+    "waitingBody": "连接到电脑后即可为它选择项目。",
+    "notAdded": "未添加你分享的内容",
+    "inDraft": "你分享的内容已放入所选项目的草稿",
+    "inStash": "你分享的内容已放入所选项目的暂存",
+    "choose": "选择项目",
+    "leftOut_other": "有 {{count, number}} 项分享内容未添加",
+    "leftOutBody": "rein 一次最多接收 {{max}} 个图片、文本文件、PDF 或压缩包，每个不超过 {{size}}。"
   }
 }

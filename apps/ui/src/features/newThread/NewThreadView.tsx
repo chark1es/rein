@@ -4,6 +4,7 @@ import {
   ChevronLeftIcon,
   FolderGit2Icon,
   FolderIcon,
+  GitPullRequestIcon,
   Layers2Icon,
   MessageSquareDashedIcon,
   PaperclipIcon,
@@ -33,12 +34,29 @@ import { Tip } from "@/components/ui/tooltip";
 import { AttachMenu, offersCamera } from "@/features/attachments/AttachMenu";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { newThreadTrayKey } from "@/features/attachments/persistence";
-import {
-  discardAttachmentDrafts,
-  useAttachmentDrafts,
-  useAttachShortcut,
-} from "@/features/attachments/use-attachments";
+import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { useCaptureSlot } from "@/features/capture/target";
+import {
+  bringBack,
+  type DraftSlot,
+  draftTitle,
+  isAsLoaded,
+  isSlotOccupied,
+  keepApart,
+  keepShown,
+  newThreadSlot,
+  openSlot,
+  putDraft,
+  readSlot,
+  returnDraft,
+  type SlotDraft,
+  setAside,
+  slotMoves,
+  slotStashKey,
+  subscribeSlots,
+  takeDraft,
+  takeSent,
+} from "@/features/drafts/slot";
 import { acpEffortChoices, acpModeChoices, acpModelChoices } from "@/features/harnesses/acpForm";
 import {
   probeAcpAgent,
@@ -66,6 +84,7 @@ import {
 import { shortPath, useProjects } from "@/features/projects/store";
 import { useProxy, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { EnhancePromptButton } from "@/features/text-generation/EnhancePromptButton";
+import { takeDraftSeed } from "@/features/threads/draftGroupDrop";
 import {
   draftGroupOf,
   dropDraftGroup,
@@ -81,9 +100,7 @@ import { draftPrompts } from "@/lib/composerHistory";
 import { type ComposerPicker, useComposerPicker } from "@/lib/composerPickers";
 import {
   type ComposerReference,
-  mergeReferences,
   readReferences,
-  referenceKey,
   referencesKey,
   subscribeReferences,
   writeReferences,
@@ -108,17 +125,19 @@ import {
 } from "@/lib/pendingStarts";
 import { useBackLayer } from "@/lib/platform/backStack";
 import {
+  isOccupied,
   MAX_STASHES,
-  popStash,
   pushStash,
   readStashes,
   stashAction,
   stashKey,
   useStashes,
 } from "@/lib/promptStash";
+import { type PullRequestStart, samePullStart } from "@/lib/pullStart";
 import {
   closeNewThread,
   getState,
+  machineRef,
   newStartId,
   pushToast,
   startIdsSupported,
@@ -173,20 +192,30 @@ const THINKING_KEYS = {
   antigravity: "newThread.thinking.modelLevel",
 } as const;
 
-/** The chips of the slot a submission came from. */
-function draftReferencesKey(draft: { host: string; slotWorkspace: string }): string {
-  return referencesKey("new-thread", draft.host, draft.slotWorkspace);
+/** The draft a start was sent from, for `takeSent`: what it sent, and no more. */
+function sentDraft({
+  submission,
+  input,
+  pickedMode,
+  attachmentKeys = [],
+  references = [],
+}: Omit<PendingDraftStart, "startId" | "at">): SlotDraft {
+  return {
+    draft: {
+      text: submission.text,
+      ...(pickedMode ? { pickedMode } : {}),
+      ...(input.pull ? { pull: input.pull } : {}),
+      attachments: input.attachments ?? [],
+      references,
+    },
+    // A recalled prompt leaves the slot's own words where they are.
+    revision: submission.keepDraft ? undefined : submission.revision,
+    keys: attachmentKeys,
+  };
 }
 
-/** Takes the chips a start sent out of their slot; one added meanwhile stays. */
-function clearSentReferences(key: string, sent: readonly ComposerReference[]): void {
-  if (sent.length === 0) return;
-  const keys = new Set(sent.map(referenceKey));
-  writeReferences(
-    key,
-    readReferences(key).filter((reference) => !keys.has(referenceKey(reference))),
-  );
-}
+const slotOf = ({ host, slotWorkspace }: PendingDraftStart["submission"]) =>
+  newThreadSlot(host, slotWorkspace);
 
 /** A saved start's first line, short enough for one note. */
 function savedStartPrompt(start: PendingDraftStart): string {
@@ -367,6 +396,8 @@ export function NewThreadView() {
   const ownGroup = groupDropped === preset ? null : draftGroupOf(preset);
   const draftGroup = ownGroup && groupsHere ? ownGroup : null;
   const skippedGroup = ownGroup && !groupsHere ? ownGroup : null;
+  /** **Work on this PR** (ADR-266), as the saved draft on screen says. */
+  const [pull, setPull] = useState<PullRequestStart>();
   const chooserOpen = useApp((state) => state.ui.newThreadChooserOpen);
   const chat = preset?.chat === true;
   const [host, setHost] = useState<HostId | "">("");
@@ -448,16 +479,51 @@ export function NewThreadView() {
     return sessionRef.current;
   }, [presetWorkspace]);
 
+  /** The slot this box has opened; its files and chips are loaded with it, once. */
+  const openedSlot = useRef("");
   const showDraft = useCallback(
     (draft: NewThreadDraftSnapshot) => {
+      const slot = newThreadSlot(draft.host, draft.workspace);
+      if (draft.host && openedSlot.current !== slotStashKey(slot)) {
+        openedSlot.current = slotStashKey(slot);
+        openSlot(slot);
+      }
       setHost(draft.host);
       setBoundHost(draft.host);
       setWorkspace(draft.workspace);
       setPickedMode(draft.pickedMode);
+      setPull(draft.pull);
       showText(draft.text);
     },
     [showText],
   );
+
+  const { history, keepDraft } = box;
+  /** Whether this view shows `slot` now; one that is gone shows none. */
+  const mounted = useRef(false);
+  const onScreen = useCallback((slot: DraftSlot) => {
+    const shown = mounted.current ? sessionRef.current?.snapshot() : undefined;
+    return shown?.host === slot.host && shown.workspace === slot.target;
+  }, []);
+  // Whatever puts a draft into the slot on screen or takes it out (a refused
+  // start, a share, the stash), it is shown here, also when a view that is gone
+  // asked for it. What another window writes is not (ADR-270).
+  useEffect(() => {
+    mounted.current = true;
+    const unsubscribe = subscribeSlots((slot, change) => {
+      if (!onScreen(slot)) return;
+      const draft = draftSession().reloadSlot();
+      if (change !== "take" || history.current.index < 0) return showDraft(draft);
+      // A prompt recalled over a draft that was sent or put aside stays.
+      keepDraft(draft.text);
+      setPickedMode(draft.pickedMode);
+      setPull(draft.pull);
+    });
+    return () => {
+      mounted.current = false;
+      unsubscribe();
+    };
+  }, [draftSession, history, keepDraft, onScreen, showDraft]);
 
   /** A host is usable only while it is online and this daemon allows it. */
   const hostEligible = useCallback(
@@ -471,6 +537,7 @@ export function NewThreadView() {
   useEffect(() => {
     if (!open) {
       sessionRef.current = null;
+      openedSlot.current = "";
       appliedPreset.current = null;
       hostResolved.current = false;
       hostChosen.current = false;
@@ -480,6 +547,7 @@ export function NewThreadView() {
       setBoundHost("");
       setWorkspace(DEFAULT_NEW_THREAD_WORKSPACE);
       setPickedMode(undefined);
+      setPull(undefined);
       showText("");
       setEnvMode("local");
       setOriginError(null);
@@ -537,9 +605,78 @@ export function NewThreadView() {
   // Choosing another project while the draft is open moves the box to that
   // project's own saved text.
   useEffect(() => {
-    if (!open || !preset || appliedPreset.current === preset) return;
-    appliedPreset.current = preset;
+    if (!open || !preset) return;
     const session = draftSession();
+    // The computer picker moves the open draft in one transition (ADR-134),
+    // and **Work on this PR** opens one: what they bring goes into the slot's
+    // saved draft, once, as soon as there is a slot.
+    const seed = () => {
+      const held = session.snapshot();
+      if (held.host === "") return;
+      const { carry, aside } = takeDraftSeed(preset);
+      if (!carry) return;
+      const { filesLeft = 0, references = [], ...words } = carry;
+      const next = { ...words, attachments: [], references };
+      const slot = newThreadSlot(held.host, held.workspace);
+      // Two drafts never mix (ADR-270): neither gets the other's words, files
+      // or pull request. One that moved here stays where it was too; one the
+      // person chose (**Work on this PR**) takes the place of the other.
+      if (!isAsLoaded(slot)) {
+        keepApart(slot, next);
+        return;
+      }
+      if (isSlotOccupied(slot, next)) {
+        if (!aside) {
+          pushToast({ variant: "info", title: t("newThread.moveKept") });
+          return;
+        }
+        const there = readSlot(slot);
+        const { pull: itsPull, text, ...rest } = there.draft;
+        // The pull request has its draft here already.
+        if (samePullStart(itsPull, next.pull)) return;
+        if (readPendingDraftStart(held.host, held.workspace)) {
+          pushToast({ variant: "info", title: t("newThread.pull.starting") });
+          return;
+        }
+        // Another one as rein left it, with the button's own prompt or, after a
+        // start in the background, with none, is nobody's work.
+        const untouched =
+          itsPull !== undefined &&
+          (text === next.text || !text) &&
+          !rest.pickedMode &&
+          !isOccupied({ ...rest, text: "", attachments: there.keys });
+        const taken = untouched ? takeDraft(slot, there) : null;
+        if (taken) {
+          taken.receipt.safe();
+        } else if (setAside(slot)) {
+          pushToast({
+            variant: "info",
+            title: t("newThread.pull.aside", { shortcut: shortcutText("composer.stash") }),
+          });
+        } else {
+          pushToast({
+            variant: "error",
+            title: t("newThread.pull.notReplaced"),
+            ...(there.keys.length > there.draft.attachments.length
+              ? { description: t("composer:stash.files") }
+              : {}),
+          });
+          return;
+        }
+      }
+      putDraft(slot, next);
+      if (filesLeft > 0) {
+        pushToast({
+          variant: "info",
+          title: t("newThread.filesStayed"),
+        });
+      }
+    };
+    if (appliedPreset.current === preset) {
+      seed();
+      return;
+    }
+    appliedPreset.current = preset;
     if (hosts[preset.host]?.online && preset.host !== session.snapshot().host) {
       hostChosen.current = true;
       showDraft(session.selectHost(preset.host));
@@ -550,13 +687,7 @@ export function NewThreadView() {
         ? session.showWorkspace(CHAT_DRAFT_SLOT)
         : session.commitWorkspace(preset.workspace ?? ""),
     );
-    // The computer picker moves the open prompt in one transition (ADR-134).
-    // Carry its explicit pick too, but never over a destination draft.
-    if (preset.carry && session.snapshot().text === "") {
-      if (pickedMode) session.pickMode(pickedMode);
-      session.setText(preset.carry);
-      showDraft(session.snapshot());
-    }
+    seed();
     // The start screen reopens on the last project (or chat) the person chose
     // here; its own fallback never overwrites that.
     if (!preset.auto) {
@@ -578,7 +709,7 @@ export function NewThreadView() {
       return;
     }
     textareaRef.current?.focus();
-  }, [open, preset, chat, hosts, draftSession, showDraft, pickedMode]);
+  }, [open, preset, chat, hosts, draftSession, showDraft, t]);
 
   const selectedHost = boundHost ? hosts[boundHost] : undefined;
   const hostDetecting = selectedHost?.harnesses_detecting === true;
@@ -782,8 +913,15 @@ export function NewThreadView() {
       setEnvMode("local");
     }
   }, [gitProject]);
-  const worktree = gitProject && envMode === "worktree";
+  const worktree = pull !== undefined || (gitProject && envMode === "worktree");
   const offline = connection !== "online";
+  // The draft keeps the pull request on a computer that cannot start on one,
+  // and does not start: without it, the agent would work in the project's own
+  // checkout.
+  const pullBlock =
+    pull && !offline && machineRef(preset?.machine)?.client.prActions !== true
+      ? t("newThread.pull.unsupported", { number: pull.number })
+      : null;
   // One tray per host and draft slot, like the text: uploads made for one
   // daemon or project never travel to another.
   const attachments = useAttachmentDrafts(newThreadTrayKey(boundHost, workspace), {
@@ -806,7 +944,11 @@ export function NewThreadView() {
     open,
     !offline && Boolean(boundHost),
     offline ? t("newThread.reconnectToAttach") : t("newThread.pickHostFirst"),
-    { selection: preset, ready: captureReady },
+    {
+      selection: preset,
+      ready: captureReady,
+      workspace,
+    },
   );
   // Files dragged onto the draft attach, as in a thread's composer. Dropped
   // folders/Windows paths translate to WSL paths when targeting a WSL host.
@@ -815,7 +957,7 @@ export function NewThreadView() {
     wslDistro: boundHostWslDistro,
     onDropPaths: (paths) => {
       const joined = paths.join(" ");
-      showText(prompt ? `${prompt.trimEnd()} ${joined}` : joined);
+      updatePrompt(prompt ? `${prompt.trimEnd()} ${joined}` : joined);
     },
   });
 
@@ -824,7 +966,8 @@ export function NewThreadView() {
   // Chips and the stash belong to the draft's slot, like its text.
   const draftRefsKey = referencesKey("new-thread", boundHost, workspace);
   const references = useSyncExternalStore(
-    (listener) => subscribeReferences(draftRefsKey, listener),
+    // The same function each time: the last one that leaves lets go of an empty list.
+    useCallback((listener) => subscribeReferences(draftRefsKey, listener), [draftRefsKey]),
     () => readReferences(draftRefsKey),
     () => readReferences(draftRefsKey),
   );
@@ -884,8 +1027,6 @@ export function NewThreadView() {
     onBackground: () => void submit({ background: true }),
     dropRoot: rootRef,
   });
-  /** Recall's place, for a start that settles after the press. */
-  const editorHistory = box.history;
   // Another slot is another draft: recall starts over there.
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the slot changes.
   useEffect(() => {
@@ -969,6 +1110,7 @@ export function NewThreadView() {
   const disabledReason =
     (savedStart ? null : attachments.blockedReason) ??
     modeBlock ??
+    (savedStart ? null : pullBlock) ??
     (offline
       ? t("newThread.reconnectToStart")
       : !boundHost || !hostEligible(boundHost)
@@ -1009,46 +1151,30 @@ export function NewThreadView() {
   );
 
   /**
-   * Clears what a successful start sent, unless newer text replaced it. A
-   * recalled prompt (`keepDraft`) leaves the slot's draft alone, and the box
-   * shows that draft again. `historyIndex` is where recall stood at the press:
-   * a newer recall the person made while it ran stays on screen.
+   * The draft comes back in the place of a recalled prompt that was started,
+   * unless the person recalled another one since: `historyIndex` is where
+   * recall stood at the press.
+   */
+  const showAfterStart = useCallback(
+    (historyIndex: number) => {
+      if (historyIndex < 0 || history.current.index !== historyIndex) return;
+      showText(sessionRef.current?.snapshot().text ?? "");
+    },
+    [history, showText],
+  );
+
+  /**
+   * The daemon took this start: exactly what it sent leaves its slot. Newer
+   * text, and chips and files added while it ran, stay.
    */
   const settleStarted = useCallback(
-    (
-      submission: PendingDraftStart["submission"],
-      isChat: boolean,
-      sentKeys: readonly string[],
-      historyIndex = -1,
-    ) => {
-      const session = sessionRef.current;
-      if (session) {
-        // Only the text's own slot, and only while it still holds the
-        // revision that was sent: newer text from another tab survives.
-        if (!submission.keepDraft && session.clearSubmitted(submission)) {
-          setPickedMode(session.snapshot().pickedMode);
-        }
-        const recalledNow = editorHistory.current.index;
-        if (recalledNow < 0 || recalledNow === historyIndex) {
-          showText(session.snapshot().text);
-        }
-      } else if (!submission.keepDraft) {
-        drafts.clearNewThreadDraftIfRevision(
-          submission.host,
-          submission.slotWorkspace,
-          submission.revision,
-        );
-      }
-      if (!isChat) drafts.writeLastWorkspace(submission.host, submission.workspace);
-      // Only the chips this start sent (by item id), from the tray it sent
-      // them from: chips added while it ran, here or in another project's
-      // draft, stay, even one holding the same file.
-      discardAttachmentDrafts(
-        newThreadTrayKey(submission.host, submission.slotWorkspace),
-        sentKeys,
-      );
+    (sent: Omit<PendingDraftStart, "startId" | "at">, historyIndex = -1) => {
+      const { submission, input } = sent;
+      takeSent(slotOf(submission), sentDraft(sent)).receipt.safe();
+      showAfterStart(historyIndex);
+      if (!input.chat) drafts.writeLastWorkspace(submission.host, submission.workspace);
     },
-    [editorHistory, showText],
+    [showAfterStart],
   );
 
   /**
@@ -1059,13 +1185,8 @@ export function NewThreadView() {
     async (pending: PendingDraftStart) => {
       setSavedStart(null);
       const result = await runStart(pending, pending.input, pending.startId);
-      if (result.ok) {
-        settleStarted(
-          pending.submission,
-          pending.input.chat === true,
-          pending.attachmentKeys ?? [],
-        );
-      } else if (result.error.code === "origin_unavailable") setOriginError(result.error);
+      if (result.ok) settleStarted(pending);
+      else if (result.error.code === "origin_unavailable") setOriginError(result.error);
     },
     [runStart, settleStarted],
   );
@@ -1092,7 +1213,7 @@ export function NewThreadView() {
       await resendSaved(savedStart);
       return;
     }
-    if (modeBlock !== null || attachments.blockedReason) return;
+    if (modeBlock !== null || pullBlock !== null || attachments.blockedReason) return;
     if (!preset) return;
     // Cmd+Enter with no host yet: nothing has been committed or saved.
     const session = draftSession();
@@ -1115,6 +1236,7 @@ export function NewThreadView() {
     // A second press while it checks is ignored.
     if (preparing.current) return;
     preparing.current = true;
+    const moves = slotMoves(slotOf(draft));
     let sent: Awaited<ReturnType<typeof attachments.prepareSubmit>>;
     try {
       sent = await attachments.prepareSubmit();
@@ -1122,10 +1244,19 @@ export function NewThreadView() {
       preparing.current = false;
     }
     if (sent === null) return;
+    // The person put another draft in its place meanwhile: the words from the
+    // press and the files there now are of two.
+    if (slotMoves(slotOf(draft)) !== moves) return;
+    // A pull request's words belong to its worktree. When another window
+    // changed the draft, what is on screen may be about another one.
+    if (pull && !isAsLoaded(slotOf(draft))) {
+      pushToast({ variant: "info", title: t("composer:stash.changed") });
+      return;
+    }
     // The slot's chips as they are now, not as the press rendered them: one
     // added during the check goes with this start (and leaves the draft with
     // it), one removed during it stays out. No chip looks sent without being sent.
-    const sentReferences = readReferences(draftReferencesKey(draft));
+    const sentReferences = [...readSlot(slotOf(draft)).draft.references];
     if (!typed.trim() && sent.attachments.length === 0 && sentReferences.length === 0) return;
     const origin = options.fromOrigin ?? fromOrigin;
     const input: PendingDraftStart["input"] = {
@@ -1161,29 +1292,30 @@ export function NewThreadView() {
       fast,
       // The daemon names the worktree's branch.
       worktree: worktree ? true : null,
-      startFromOrigin: worktree && origin,
+      startFromOrigin: worktree && !pull && origin,
+      ...(pull ? { pull } : {}),
       chat,
     };
+    const start = {
+      input,
+      submission,
+      ...(pickedMode ? { pickedMode } : {}),
+      attachmentKeys: sent.keys,
+      references: sentReferences,
+    };
     if (options.background) {
-      await startInBackground(input, submission, sent, sentReferences, historyIndex);
+      await startInBackground(start, historyIndex);
       return;
     }
     // Saved with the draft's slot before it is sent, so a lost answer is
     // asked for again under the same id instead of starting twice.
     const pending: PendingDraftStart | null = startIdsSupported()
-      ? {
-          startId: newStartId(),
-          input,
-          submission,
-          attachmentKeys: sent.keys,
-          at: Date.now(),
-        }
+      ? { ...start, startId: newStartId(), at: Date.now() }
       : null;
     if (pending) writePendingDraftStart(pending);
     const result = await runStart(pending, input, pending?.startId ?? "local");
     if (result.ok) {
-      settleStarted(submission, chat, sent.keys, historyIndex);
-      clearSentReferences(draftReferencesKey(draft), sentReferences);
+      settleStarted(start, historyIndex);
       return;
     }
     if (result.error.code === "origin_unavailable") setOriginError(result.error);
@@ -1197,92 +1329,51 @@ export function NewThreadView() {
    * starting twice. It is not saved with the slot, which stays free for the
    * next draft: after a reload before the answer, a thread that started still
    * shows in the sidebar, but a refusal is not put back. A refusal this window
-   * hears puts the text, files and chips back into an empty draft.
+   * hears gives the whole draft back (`returnDraft`).
    */
   const startInBackground = async (
-    input: PendingDraftStart["input"],
-    draft: PendingDraftStart["submission"],
-    sent: { attachments: PendingDraftStart["input"]["attachments"]; keys: string[] },
-    sentReferences: readonly ComposerReference[],
+    start: Omit<PendingDraftStart, "startId" | "at">,
     historyIndex: number,
   ) => {
-    const refsKey = draftReferencesKey(draft);
-    settleStarted(draft, input.chat === true, sent.keys, historyIndex);
-    clearSentReferences(refsKey, sentReferences);
+    const { input, submission } = start;
+    const slot = slotOf(submission);
+    const sent = takeSent(slot, sentDraft(start));
+    if (!input.chat) drafts.writeLastWorkspace(submission.host, submission.workspace);
+    showAfterStart(historyIndex);
+    // The next task starts where this one did, not in the project's checkout.
+    if (input.pull && onScreen(slot) && !isSlotOccupied(slot)) {
+      sessionRef.current?.setPull(input.pull);
+      setPull(input.pull);
+    }
     textareaRef.current?.focus();
     const result = await startThread({ ...input, fromDraft: true, background: true });
+    const title = draftTitle(sent);
     if (result.ok) {
-      pushToast({
-        variant: "info",
-        title: t("newThread.startedInBackground", {
-          title: draft.text.trim().split("\n")[0]?.slice(0, 56) ?? "",
-        }),
-      });
+      sent.receipt.safe();
+      pushToast({ variant: "info", title: t("newThread.startedInBackground", { title }) });
       return;
     }
-    // Back into the same slot when nothing new was typed there. Otherwise the
-    // refused prompt goes onto that slot's stash, never over newer text.
-    const session = sessionRef.current;
-    const snapshot = session?.snapshot();
-    if (
-      session &&
-      snapshot &&
-      snapshot.host === draft.host &&
-      snapshot.workspace === draft.slotWorkspace &&
-      snapshot.text.trim().length === 0 &&
-      // A recalled prompt left the slot's draft in storage; the box may be
-      // showing the recall, but the slot is not free.
-      !draft.keepDraft
-    ) {
-      // A recall the person opened while the start was in flight is closed:
-      // the box now shows the slot's own text, and a retry must start it as
-      // the draft (cleared on success), not as a recall that keeps it.
-      showDraft(session.replaceDraft(draft.text, snapshot.pickedMode ?? pickedMode));
-      attachments.restore(sent.attachments ?? []);
-      writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
+    const stashed = { title, shortcut: shortcutText("composer.stash") };
+    if (!returnDraft(slot, sent, t("newThread.backgroundStashed", stashed))) return;
+    if (!onScreen(slot)) {
+      pushToast({ variant: "info", title: t("newThread.backgroundReturned", { title }) });
+    } else if (result.error.code === "origin_unavailable") {
       // The refused prompt is back in the box, so the offer to start it from
       // the local branch starts this prompt, as it does after a plain Start.
-      if (result.error.code === "origin_unavailable") setOriginError(result.error);
-      return;
+      setOriginError(result.error);
     }
-    const title = draft.text.trim().split("\n")[0]?.slice(0, 56) ?? "";
-    const kept = pushStash(stashKey("new-thread", draft.host, draft.slotWorkspace), {
-      text: draft.text,
-      ...(pickedMode ? { pickedMode } : {}),
-      attachments: sent.attachments ?? [],
-      references: [...sentReferences],
-      at: Date.now(),
+  };
+
+  const sayNotStashed = (key: string, uploading = false) => {
+    const full = readStashes(key).length >= MAX_STASHES;
+    pushToast({
+      variant: "error",
+      title: uploading
+        ? t("composer:stash.files")
+        : full
+          ? t("composer:stash.full", { count: MAX_STASHES })
+          : t("composer:stash.failed"),
     });
-    if (kept) {
-      pushToast({
-        variant: "info",
-        title: t("newThread.backgroundStashed", {
-          title,
-          shortcut: shortcutText("composer.stash"),
-        }),
-      });
-      return;
-    }
-    // A full stash: the prompt goes under the slot's text instead, so it is
-    // never lost.
-    const stored = drafts.readNewThreadDraftEntry(draft.host, draft.slotWorkspace);
-    const existing = stored.text.trimEnd();
-    const merged = existing ? `${existing}\n\n${draft.text}` : draft.text;
-    // An append belongs to the destination draft. Only an empty slot takes
-    // the refused prompt's choice along with its text.
-    const mergedMode = existing ? stored.pickedMode : pickedMode;
-    if (session && snapshot?.host === draft.host && snapshot.workspace === draft.slotWorkspace) {
-      // The toast says the prompt is under the draft, so the box shows it,
-      // after a recalled start too. A recall the person opened since is
-      // closed: typing over it would replace the slot's text, and with it the
-      // refused prompt the toast just promised was kept.
-      showDraft(session.replaceDraft(merged, mergedMode));
-      attachments.restore(sent.attachments ?? []);
-    } else {
-      drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged, mergedMode);
-    }
-    writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
-    pushToast({ variant: "info", title: t("newThread.backgroundAppended", { title }) });
   };
 
   /**
@@ -1291,52 +1382,46 @@ export function NewThreadView() {
    */
   const toggleStash = () => {
     if (!draftStashKey || starting) return;
-    const action = stashAction(
-      { text: prompt, attachments: attachments.attachments, references },
-      readStashes(draftStashKey).length,
-    );
-    if (action === "none") return;
-    if (action === "stash") {
+    const session = draftSession();
+    if (box.history.current.index >= 0) {
       // A recalled prompt is on screen, not the draft: stash the recalled
-      // text alone. The tray and chips belong to the draft recall preserved
-      // in the slot, so they stay with it.
-      const recalled = box.history.current.index >= 0;
-      // Files still uploading or failed cannot be kept by reference.
-      if (!recalled && (attachments.uploading || attachments.failed)) return;
-      const kept = pushStash(draftStashKey, {
-        text: prompt,
-        ...(!recalled && pickedMode ? { pickedMode } : {}),
-        attachments: recalled ? [] : attachments.attachments,
-        references: recalled ? [] : [...references],
-        at: Date.now(),
-      });
-      // A full list, or a stash that can't be read back, leaves the draft as it was.
-      if (!kept) {
-        const full = readStashes(draftStashKey).length >= MAX_STASHES;
-        pushToast({
-          variant: "error",
-          title: full
-            ? t("composer:stash.full", { count: MAX_STASHES })
-            : t("composer:stash.failed"),
-        });
-        return;
-      }
-      if (recalled) {
-        // The draft recall preserved in the slot comes back, with its files
-        // and chips untouched.
-        showText(draftSession().snapshot().text);
+      // text alone. The draft recall preserved in the slot comes back whole.
+      const recalled = { text: prompt, attachments: [], references: [], at: Date.now() };
+      if (pushStash(draftStashKey, recalled)) showText(session.snapshot().text);
+      else sayNotStashed(draftStashKey);
+      return;
+    }
+    const slot = newThreadSlot(boundHost, workspace);
+    const { draft, keys } = readSlot(slot);
+    if (!isAsLoaded(slot)) {
+      // Another window changed the draft. An empty box, or one with a pull
+      // request only, shows it; one with something takes its place, once the
+      // stash has what is on screen.
+      const { host: _host, workspace: _workspace, ...words } = session.snapshot();
+      const { attachments, references } = draft;
+      const mine = { ...words, attachments, references, at: Date.now() };
+      const uploading = keys.length > attachments.length;
+      if (!isOccupied({ ...mine, attachments: keys }, mine)) {
+        openSlot(slot);
+        showDraft(session.reloadSlot());
+      } else if (uploading || !pushStash(draftStashKey, mine)) {
+        sayNotStashed(draftStashKey, uploading);
       } else {
-        showDraft(draftSession().replaceDraft(""));
-        attachments.clear();
-        setReferences([]);
+        session.setText(words.text);
+        keepShown(slot);
+        takeDraft(slot, readSlot(slot))?.receipt.safe();
       }
       return;
     }
-    const saved = popStash(draftStashKey);
-    if (!saved) return;
-    showDraft(draftSession().replaceDraft(saved.text, saved.pickedMode));
-    attachments.restore(saved.attachments);
-    setReferences(saved.references);
+    const action = stashAction({ ...draft, attachments: keys }, readStashes(draftStashKey).length);
+    if (action === "none") return;
+    if (action === "stash") {
+      if (!setAside(slot)) sayNotStashed(draftStashKey, keys.length > draft.attachments.length);
+      return;
+    }
+    const saved = bringBack(slot);
+    if (saved === "stays") sayNotStashed(draftStashKey);
+    if (saved === null || saved === "stays") return;
     requestAnimationFrame(() => {
       const element = textareaRef.current;
       if (!element) return;
@@ -1354,13 +1439,13 @@ export function NewThreadView() {
     }
     // Where the agent works is locked while a start runs, keys too.
     if (picker === "workspaceMode") {
-      if (!gitProject || starting) return false;
+      if (!gitProject || pull || starting) return false;
       setEnvMode((current) => (current === "local" ? "worktree" : "local"));
       setOriginError(null);
       return true;
     }
     if (picker === "branch") {
-      if (!gitProject || starting) return false;
+      if (!gitProject || pull || starting) return false;
       setEnvMode("worktree");
       requestAnimationFrame(() => document.getElementById("new-thread-worktree-branch")?.focus());
       return true;
@@ -1657,64 +1742,69 @@ export function NewThreadView() {
   // the mode, no chevron; the name says the mode, the description what a tap
   // does); on a desktop, T3's Local / New worktree menu.
   const workspaceLabel = worktree ? t("newThread.branch.worktree") : t("newThread.branch.local");
-  const workspacePicker = !gitProject ? null : isPhone ? (
-    // Named by the word it shows, which is its state (WCAG 2.5.3); no
-    // pressed state, which would read Local as "off". Its description says
-    // what it is and what a tap does. Locked while a start runs, as T3 locks
-    // its draft controls.
-    <>
-      <button
-        type="button"
-        className="q-model"
-        data-picker="workspace"
-        aria-describedby={`${workspaceWhereId} ${workspaceHintId}`}
+  const workspacePicker =
+    !gitProject || pull ? null : isPhone ? (
+      // Named by the word it shows, which is its state (WCAG 2.5.3); no
+      // pressed state, which would read Local as "off". Its description says
+      // what it is and what a tap does. Locked while a start runs, as T3 locks
+      // its draft controls.
+      <>
+        <button
+          type="button"
+          className="q-model"
+          data-picker="workspace"
+          aria-describedby={`${workspaceWhereId} ${workspaceHintId}`}
+          disabled={starting}
+          onClick={() => {
+            setEnvMode((current) => (current === "local" ? "worktree" : "local"));
+            setOriginError(null);
+          }}
+        >
+          {worktree ? (
+            <FolderGit2Icon
+              className="q-icon s14 shrink-0 text-fg-3"
+              strokeWidth={1.5}
+              aria-hidden
+            />
+          ) : (
+            <FolderIcon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
+          )}
+          <span className="min-w-0 truncate">{workspaceLabel}</span>
+        </button>
+        <span id={workspaceWhereId} className="sr-only">
+          {t("newThread.branch.where")}
+        </span>
+        <span id={workspaceHintId} className="sr-only">
+          {worktree ? t("newThread.branch.toLocal") : t("newThread.branch.toWorktree")}
+        </span>
+      </>
+    ) : (
+      <CompactPicker
+        kind="workspace"
+        label={t("newThread.branch.where")}
+        placeholder={t("newThread.branch.local")}
+        value={envMode}
         disabled={starting}
-        onClick={() => {
-          setEnvMode((current) => (current === "local" ? "worktree" : "local"));
+        groups={[
+          {
+            key: "where",
+            label: t("newThread.branch.where"),
+            options: [
+              { value: "local", label: t("newThread.branch.local") },
+              { value: "worktree", label: t("newThread.branch.worktree") },
+            ],
+          },
+        ]}
+        side="top"
+        align="start"
+        triggerClassName="q-model"
+        onChange={(value) => {
+          if (value !== "local" && value !== "worktree") return;
+          setEnvMode(value);
           setOriginError(null);
         }}
-      >
-        {worktree ? (
-          <FolderGit2Icon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
-        ) : (
-          <FolderIcon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
-        )}
-        <span className="min-w-0 truncate">{workspaceLabel}</span>
-      </button>
-      <span id={workspaceWhereId} className="sr-only">
-        {t("newThread.branch.where")}
-      </span>
-      <span id={workspaceHintId} className="sr-only">
-        {worktree ? t("newThread.branch.toLocal") : t("newThread.branch.toWorktree")}
-      </span>
-    </>
-  ) : (
-    <CompactPicker
-      kind="workspace"
-      label={t("newThread.branch.where")}
-      placeholder={t("newThread.branch.local")}
-      value={envMode}
-      disabled={starting}
-      groups={[
-        {
-          key: "where",
-          label: t("newThread.branch.where"),
-          options: [
-            { value: "local", label: t("newThread.branch.local") },
-            { value: "worktree", label: t("newThread.branch.worktree") },
-          ],
-        },
-      ]}
-      side="top"
-      align="start"
-      triggerClassName="q-model"
-      onChange={(value) => {
-        if (value !== "local" && value !== "worktree") return;
-        setEnvMode(value);
-        setOriginError(null);
-      }}
-    />
-  );
+      />
+    );
   const folderNote = chat ? (
     <span className="q-draft-strip-note">
       <MessageSquareDashedIcon className="size-3.5 shrink-0" aria-hidden />
@@ -1733,31 +1823,43 @@ export function NewThreadView() {
   ) : null;
   // Whether a new worktree starts from the remote's default branch: where T3
   // Code's branch picker sits (rein's draft names no branch, #248).
-  const originSwitch = worktree ? (
-    <label
-      htmlFor={originSwitchId}
-      className="inline-flex h-6 cursor-pointer items-center gap-1.5 px-1.5 text-xs"
-    >
-      <RefreshCwIcon className="size-3.5 shrink-0" aria-hidden />
-      {t("newThread.branch.fromOrigin")}
-      {/* On the switch itself: it takes focus, so the hint is read with its
+  const originSwitch =
+    worktree && !pull ? (
+      <label
+        htmlFor={originSwitchId}
+        className="inline-flex h-6 cursor-pointer items-center gap-1.5 px-1.5 text-xs"
+      >
+        <RefreshCwIcon className="size-3.5 shrink-0" aria-hidden />
+        {t("newThread.branch.fromOrigin")}
+        {/* On the switch itself: it takes focus, so the hint is read with its
           name and shows from the keyboard too. */}
-      <Tip label={t("newThread.branch.fromOriginHint")} type="description">
-        <Switch
-          id={originSwitchId}
-          checked={fromOrigin}
-          aria-label={t("newThread.branch.fromOriginLabel")}
-          onCheckedChange={(checked) => {
-            setFromOrigin(checked);
-            writeStartFromOrigin(checked);
-            setOriginError(null);
-          }}
-        />
-      </Tip>
-    </label>
-  ) : null;
+        <Tip label={t("newThread.branch.fromOriginHint")} type="description">
+          <Switch
+            id={originSwitchId}
+            checked={fromOrigin}
+            aria-label={t("newThread.branch.fromOriginLabel")}
+            onCheckedChange={(checked) => {
+              setFromOrigin(checked);
+              writeStartFromOrigin(checked);
+              setOriginError(null);
+            }}
+          />
+        </Tip>
+      </label>
+    ) : null;
   const machine = (
-    <DraftMachineChip preset={preset} text={prompt} fallback={hostChip} phone={isPhone} />
+    <DraftMachineChip
+      preset={preset}
+      draft={{
+        text: prompt,
+        ...(pickedMode ? { pickedMode } : {}),
+        ...(pull ? { pull } : {}),
+        references,
+        filesLeft: attachments.tasks.length,
+      }}
+      fallback={hostChip}
+      phone={isPhone}
+    />
   );
 
   // What T3 Code shows as banners: under the composer on a desktop, out of
@@ -1765,6 +1867,7 @@ export function NewThreadView() {
   const notes =
     !selectedHost ||
     originError ||
+    pull ||
     draftGroup ||
     skippedGroup ||
     (savedStart && !starting) ||
@@ -1791,6 +1894,36 @@ export function NewThreadView() {
               </Button>
             </div>
           </div>
+        ) : null}
+        {pull ? (
+          <p className="q-nt-group">
+            <GitPullRequestIcon
+              className="q-icon s14 shrink-0 text-fg-3"
+              strokeWidth={1.5}
+              aria-hidden
+            />
+            <span className="min-w-0 truncate" title={pull.title}>
+              {t("newThread.pull.note", { number: pull.number, title: pull.title })}
+            </span>
+            <button
+              type="button"
+              className="q-ibtn"
+              aria-label={t("newThread.pull.remove")}
+              title={t("newThread.pull.remove")}
+              disabled={starting}
+              onClick={() => {
+                draftSession().setPull(undefined);
+                setPull(undefined);
+              }}
+            >
+              <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            </button>
+          </p>
+        ) : null}
+        {pullBlock ? (
+          <p role="status" className="m-0 px-2 text-xs text-fg-2">
+            {pullBlock}
+          </p>
         ) : null}
         {draftGroup ? (
           <p className="q-nt-group">
@@ -1844,7 +1977,7 @@ export function NewThreadView() {
         ) : null}
         {starting ? (
           <p role="status" className="m-0 px-2 text-xs text-fg-3">
-            {worktree && fromOrigin ? t("newThread.fetching") : t("newThread.starting")}
+            {worktree && (fromOrigin || pull) ? t("newThread.fetching") : t("newThread.starting")}
           </p>
         ) : null}
       </div>
@@ -1973,11 +2106,7 @@ export function NewThreadView() {
               type="button"
               className="q-stash"
               onClick={toggleStash}
-              disabled={
-                prompt.trim().length > 0 ||
-                attachments.attachments.length > 0 ||
-                references.length > 0
-              }
+              disabled={isOccupied({ text: prompt, attachments: attachments.tasks, references })}
               title={titleWithShortcut(t("composer:stash.restoreTitle"), "composer.stash")}
               aria-label={t("composer:stash.restoreTitle")}
             >

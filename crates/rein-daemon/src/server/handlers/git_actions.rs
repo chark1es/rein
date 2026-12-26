@@ -22,6 +22,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::GitPull { .. }
             | ClientRequest::GitCreateBranch { .. }
             | ClientRequest::RestoreWorktree { .. }
+            | ClientRequest::SetUpWorktree { .. }
             | ClientRequest::GenerateGitCommitMessage { .. }
             | ClientRequest::GeneratePullRequestText { .. }
     )
@@ -42,6 +43,7 @@ pub(crate) fn defers_reply(request: &ClientRequest) -> bool {
             | ClientRequest::GitPull { .. }
             | ClientRequest::GitCreateBranch { .. }
             | ClientRequest::RestoreWorktree { .. }
+            | ClientRequest::SetUpWorktree { .. }
             | ClientRequest::GenerateGitCommitMessage { .. }
             | ClientRequest::GeneratePullRequestText { .. }
     )
@@ -218,6 +220,24 @@ async fn run(
                 Some("thread"),
                 Some(thread_id.as_str()),
                 serde_json::json!({ "made_branch": made_branch, "as_it_is": as_it_is }),
+            );
+            let status =
+                git_actions::status_with_repo(&state.manager, &thread_id, naming(state)).await?;
+            Ok(ResponseBody::GitStatus { status })
+        }
+        ClientRequest::SetUpWorktree { thread_id } => {
+            state
+                .manager
+                .set_up_worktree(&thread_id)
+                .await
+                .map_err(crate::threads::ManagerError::into_proto)?;
+            crate::server::record_audit(
+                state,
+                origin,
+                "worktree.set_up",
+                Some("thread"),
+                Some(thread_id.as_str()),
+                serde_json::json!({}),
             );
             let status =
                 git_actions::status_with_repo(&state.manager, &thread_id, naming(state)).await?;

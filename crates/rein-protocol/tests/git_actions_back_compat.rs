@@ -220,6 +220,7 @@ fn a_status_says_whether_the_daemon_can_pull_and_branch() {
     assert!(older.get("can_pull").is_none(), "{older}");
     assert!(older.get("suggested_branch").is_none(), "{older}");
     assert!(older.get("missing_worktree").is_none(), "{older}");
+    assert!(older.get("setup_held").is_none(), "{older}");
     older
         .as_object_mut()
         .expect("an object")
@@ -257,6 +258,13 @@ fn a_missing_worktree_says_how_it_can_come_back() {
         } => assert_eq!((commit, use_as_it_is), (None, None)),
         other => panic!("unexpected request: {other:?}"),
     }
+    let set_up = request(r#"{"id":1,"body":{"type":"set_up_worktree","thread_id":"th_1"}}"#);
+    assert!(matches!(set_up, ClientRequest::SetUpWorktree { .. }));
+    // It runs commands, as a project action does.
+    assert_eq!(
+        set_up.required_scope(),
+        rein_protocol::connect::PairScope::Terminal
+    );
     for (restore, wire) in [
         (WorktreeRestore::Ready, r#"{"state":"ready"}"#),
         (

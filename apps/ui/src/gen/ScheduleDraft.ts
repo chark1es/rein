@@ -4,6 +4,7 @@ import type { HostId } from "./HostId";
 import type { RuntimeMode } from "./RuntimeMode";
 import type { ScheduleDestination } from "./ScheduleDestination";
 import type { ScheduleSpec } from "./ScheduleSpec";
+import type { WebhookFilter } from "./WebhookFilter";
 
 /**
  * The editable half of a task: everything a create or update request carries.
@@ -58,6 +59,13 @@ prompt: string,
  * When the task runs.
  */
 schedule: ScheduleSpec, 
+/**
+ * Which webhook deliveries start a run: those every filter matches
+ * (ADR-268). Absent (an older client) keeps an edited webhook task's
+ * filters; an empty list clears them. Needs `hello.schedule_filters`: an
+ * older daemon would ignore them and run for every delivery.
+ */
+webhook_filters?: Array<WebhookFilter> | null, 
 /**
  * IANA time zone name, such as `Europe/Berlin`.
  *

@@ -1,12 +1,7 @@
 use super::*;
 
 fn run(dir: &Path, args: &[&str]) {
-    let output = git::git_command()
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("git");
+    let output = git::command_in(dir).args(args).output().expect("git");
     assert!(
         output.status.success(),
         "git {args:?}: {}",
@@ -46,7 +41,7 @@ impl Fixture {
             "",
             &rein_protocol::WorktreeSettings {
                 branch_prefix: "rein/".into(),
-                location: None,
+                ..rein_protocol::WorktreeSettings::default()
             },
             data.path(),
             None,
@@ -66,6 +61,7 @@ impl Fixture {
                 head: checkout.head,
                 owner: checkout.owner,
                 restoring: None,
+                foreign: false,
                 minted: None,
                 unfinished: Vec::new(),
             },
@@ -497,4 +493,24 @@ fn a_new_worktree_is_the_threads_when_git_does_not_answer() {
             ..whole
         }
     );
+}
+
+/// What a restore of a fork's code left is a fork's for whoever takes it over.
+#[test]
+fn a_restore_that_is_passed_on_stays_held() {
+    let own = Fixture::new().target;
+    let mut leaving = own.clone();
+    leaving.restoring = Some(new_token());
+    for (leaves, takes) in [(false, false), (true, false), (false, true)] {
+        leaving.foreign = leaves;
+        let other = Target {
+            foreign: takes,
+            ..own.clone()
+        };
+        let record = other
+            .taking_over(&leaving)
+            .expect("the same path and branch");
+        assert_eq!(record.restoring, leaving.restoring);
+        assert_eq!(record.foreign, Some(leaves || takes));
+    }
 }

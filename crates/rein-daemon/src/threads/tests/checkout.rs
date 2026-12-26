@@ -2039,3 +2039,1080 @@ async fn an_older_row_comes_back_only_on_a_branch_the_person_named() {
     ));
     fixture.manager.shutdown().await;
 }
+
+/// Threads on a pull request (ADR-266). Its commit brings a checkout hook
+/// where the project looks for one, and a submodule.
+#[cfg(unix)]
+mod pull_request {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::worktrees::create::{PullRequestBase, WorktreeCreator};
+    use crate::worktrees::settings::WorktreeSettingsStore;
+
+    /// The project setups that were started, by folder.
+    #[derive(Default)]
+    struct Setups(std::sync::Mutex<Vec<PathBuf>>);
+
+    #[async_trait::async_trait]
+    impl WorktreeHook for Setups {
+        async fn worktree_created(self: Arc<Self>, _thread_id: &ThreadId, worktree: &Path) {
+            self.0.lock().unwrap().push(worktree.to_path_buf());
+        }
+    }
+
+    /// What of a checkout ran: its hook, its submodule, the project's setup.
+    type Ran = (bool, bool, bool);
+    const NOTHING: Ran = (false, false, false);
+    const EVERYTHING: Ran = (true, true, true);
+
+    /// A manager that makes worktrees in `data`, and what it set up.
+    async fn manager(host: &str, data: &Path) -> (ThreadManager, Arc<Setups>, Sessions) {
+        let (harness, starts) = FakeHarness::new().with_session_starts();
+        let (harness, mcp) = harness.with_mcp_injection();
+        let manager = open_test_manager(harness, HostId::new(host)).await;
+        manager.set_worktree_creator(Arc::new(WorktreeCreator::new(
+            data.to_path_buf(),
+            Arc::new(WorktreeSettingsStore::in_memory()),
+        )));
+        let setups = Arc::new(Setups::default());
+        manager.set_worktree_hook(Arc::clone(&setups) as Arc<dyn WorktreeHook>);
+        (manager, setups, Sessions(starts, mcp))
+    }
+
+    /// What the sessions of a manager were started with.
+    struct Sessions(rein_harness::SessionStarts, rein_harness::SessionMcp);
+
+    impl Sessions {
+        fn count(&self) -> usize {
+            self.0.get().len()
+        }
+
+        /// Whether the last one was told that the code is a stranger's, and
+        /// got the environment that holds git back.
+        fn last_is_held(&self) -> bool {
+            let told = self.0.get().last().expect("a session").foreign;
+            let env = self.1.get().last().expect("a session").env.clone();
+            assert_eq!(env.contains_key("GIT_CONFIG_PARAMETERS"), told);
+            assert_eq!(env.contains_key("GIT_LFS_SKIP_SMUDGE"), told);
+            told
+        }
+    }
+
+    /// A clone of `upstream` whose hooks are the checkout's own.
+    fn clone(upstream: &Path, project: &Path) {
+        let (from, to) = (upstream.to_str().unwrap(), project.to_str().unwrap());
+        git(upstream, &["clone", "-q", from, to]);
+        git(project, &["config", "core.hooksPath", "hooks"]);
+        git(project, &["config", "user.email", "wt@rein.invalid"]);
+        git(project, &["config", "user.name", "rein test"]);
+        for command in ["clean", "smudge"] {
+            git(
+                project,
+                &["config", &format!("filter.own.{command}"), "./hooks/filter"],
+            );
+        }
+    }
+
+    /// The hooks git runs by itself, and a filter, all the checkout's own.
+    const OWN: [&str; 4] = [
+        "filter",
+        "post-index-change",
+        "pre-commit",
+        "reference-transaction",
+    ];
+
+    struct Pull {
+        dir: tempfile::TempDir,
+        manager: ThreadManager,
+        events: broadcast::Receiver<WireEvent>,
+        setups: Arc<Setups>,
+        sessions: Sessions,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        path: PathBuf,
+    }
+
+    impl Pull {
+        /// A thread that finished its first turn on pull request #7.
+        async fn start(fork: bool, submodule: bool) -> Self {
+            let dir = tempfile::tempdir().expect("dir");
+            let library = dir.path().join("library");
+            let upstream = dir.path().join("upstream");
+            for repo in [&library, &upstream] {
+                std::fs::create_dir(repo).expect("repo");
+                git(repo, &["init", "-q", "-b", "main"]);
+                git(repo, &["config", "user.email", "wt@rein.invalid"]);
+                git(repo, &["config", "user.name", "rein test"]);
+                std::fs::write(repo.join("code.txt"), "code\n").expect("file");
+                git(repo, &["add", "."]);
+                git(repo, &["commit", "-q", "-m", "init"]);
+            }
+            let project = dir.path().join("project");
+            clone(&upstream, &project);
+
+            git(&upstream, &["checkout", "-q", "-b", "fix"]);
+            // A new worktree gets the hook of the project's own checkout.
+            for repo in [&upstream, &project] {
+                std::fs::create_dir(repo.join("hooks")).expect("hooks");
+                let hook = repo.join("hooks/post-checkout");
+                std::fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").expect("hook");
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+                    .expect("mode");
+            }
+            let log = dir.path().join("git-ran");
+            for name in OWN {
+                let hook = upstream.join("hooks").join(name);
+                let script = format!("#!/bin/sh\necho {name} >> '{}'\nexec cat\n", log.display());
+                std::fs::write(&hook, script).expect("hook");
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+                    .expect("mode");
+            }
+            std::fs::write(upstream.join(".gitattributes"), "*.own filter=own\n").expect("file");
+            std::fs::write(upstream.join("some.own"), "own\n").expect("file");
+            if submodule {
+                let library = library.to_str().unwrap();
+                let allow = "protocol.file.allow=always";
+                git(
+                    &upstream,
+                    &["-c", allow, "submodule", "add", "-q", library, "library"],
+                );
+            }
+            git(&upstream, &["add", "."]);
+            git(&upstream, &["commit", "-q", "-m", "fix"]);
+            git(&upstream, &["update-ref", "refs/pull/7/head", "HEAD"]);
+            let commit =
+                crate::worktrees::git::run(&upstream, ["rev-parse", "HEAD"]).expect("head");
+            git(&upstream, &["checkout", "-q", "main"]);
+
+            let (manager, setups, sessions) = manager("host_test", &dir.path().join("data")).await;
+            let mut events = manager.subscribe();
+            let created = manager
+                .create_thread_on_pull_request(
+                    new_thread(HostId::new("host_test"), &project, "start"),
+                    PullRequestBase {
+                        number: 7,
+                        remote: "origin".into(),
+                        head_ref: "refs/pull/7/head".into(),
+                        commit,
+                        fork,
+                    },
+                )
+                .await
+                .expect("thread");
+            assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+            manager.note_checkout(&created.thread_id).await;
+            let path = PathBuf::from(&created.summary.workspace_path);
+            Self {
+                dir,
+                manager,
+                events,
+                setups,
+                sessions,
+                thread_id: created.thread_id,
+                turn_id: created.turn_id,
+                path,
+            }
+        }
+
+        fn project(&self) -> PathBuf {
+            self.dir.path().join("project")
+        }
+
+        fn ran_in(&self, path: &Path) -> Ran {
+            assert!(path.join("code.txt").is_file(), "it is checked out");
+            (
+                path.join("hook-ran").exists(),
+                path.join("library/code.txt").exists(),
+                self.setups
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|done| done == path),
+            )
+        }
+
+        /// What ran in the thread's folder, and starts counting again.
+        async fn ran(&self) -> Ran {
+            // The setup starts in a task of its own.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let ran = self.ran_in(&self.path);
+            self.setups.0.lock().unwrap().clear();
+            ran
+        }
+
+        /// Which of [`OWN`] ran since the last look.
+        fn git_ran(&self) -> Vec<String> {
+            let log = self.dir.path().join("git-ran");
+            let ran = std::fs::read_to_string(&log).unwrap_or_default();
+            let _ = std::fs::remove_file(&log);
+            let ran: std::collections::BTreeSet<_> = ran.lines().map(str::to_owned).collect();
+            ran.into_iter().collect()
+        }
+
+        /// What rein's git does in the thread's folder: a status, the fetch
+        /// when the window gets the focus, a checkpoint, and then a commit
+        /// from the git button.
+        fn use_git(&self) -> (Vec<String>, Vec<String>) {
+            use crate::worktrees::git as worktree_git;
+            self.git_ran();
+            std::fs::write(self.path.join("some.own"), "edited\n").expect("edit");
+            let checkpoint = worktree_git::checkpoint_commit(&self.path);
+            let checkpoint = checkpoint.expect("checkpoint").expect("a repository");
+            let name = "refs/rein/checkpoints/test/one";
+            worktree_git::keep_checkpoint_ref(&self.path, name, &checkpoint.tree).expect("ref");
+            let bookkeeping = self.git_ran();
+            crate::git_actions::status_blocking(&self.path).expect("status");
+            crate::git_actions::fetch_when_due(&self.path);
+            let seen = format!(
+                "{:?}",
+                worktree_git::run(&self.path, ["for-each-ref", "refs/rein"])
+            );
+            assert!(seen.contains("refs/rein/remote/"), "it fetched: {seen}");
+            let id = uuid::Uuid::now_v7().to_string();
+            std::fs::write(self.path.join("some.own"), id).expect("edit");
+            crate::git_actions::commit_blocking(&self.path, "work", true, None).expect("commit");
+            (bookkeeping, self.git_ran())
+        }
+
+        fn clear(&self) {
+            let path = self.path.to_str().expect("path");
+            git(&self.project(), &["worktree", "remove", "--force", path]);
+            assert!(!self.path.exists());
+        }
+
+        async fn send(&mut self, thread_id: &ThreadId) -> TurnStatus {
+            self.manager
+                .send_message(thread_id, "go on".into(), Vec::new())
+                .await
+                .expect("send");
+            next_turn_status(&mut self.events).await
+        }
+
+        async fn foreign(&self, thread_id: &ThreadId) -> bool {
+            let meta = self.manager.thread_meta(thread_id).await.expect("meta");
+            meta.has_foreign_code()
+        }
+    }
+
+    /// The repository's own pull request is code like any other. It also shows
+    /// that what the tests below find missing would have run.
+    #[tokio::test]
+    async fn an_own_pull_request_comes_back_with_its_setup() {
+        let mut pull = Pull::start(false, true).await;
+        assert_eq!(pull.ran().await, EVERYTHING);
+        assert!(!pull.manager.setup_held(&pull.thread_id).await);
+        pull.clear();
+        let id = pull.thread_id.clone();
+        assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+        assert_eq!(pull.ran().await, EVERYTHING);
+        pull.manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_forks_worktree_comes_back_without_running_anything() {
+        let mut pull = Pull::start(true, true).await;
+        let id = pull.thread_id.clone();
+        assert_eq!(pull.ran().await, NOTHING);
+
+        pull.clear();
+        assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+        assert_eq!(pull.ran().await, NOTHING, "a message");
+
+        pull.clear();
+        pull.manager
+            .restore_worktree(&id, RestoreChoice::default())
+            .await
+            .expect("restore");
+        assert_eq!(pull.ran().await, NOTHING, "Restore now");
+
+        pull.manager.note_checkout(&id).await;
+        pull.clear();
+        git(&pull.project(), &["branch", "-q", "-D", "rein/pr-7"]);
+        let missing = pull.manager.missing_worktree(&id).await.expect("missing");
+        let WorktreeRestore::BranchGone { commit } = missing.restore else {
+            panic!("{missing:?}");
+        };
+        assert!(commit.is_some());
+        pull.manager
+            .restore_worktree(
+                &id,
+                RestoreChoice {
+                    commit,
+                    ..RestoreChoice::default()
+                },
+            )
+            .await
+            .expect("recreate");
+        assert_eq!(pull.ran().await, NOTHING, "Recreate branch");
+
+        assert!(pull.foreign(&id).await);
+        assert!(pull.manager.setup_held(&id).await);
+        assert_eq!(pull.manager.settle_actions_workspace(&id).await, None);
+        pull.manager.shutdown().await;
+    }
+
+    /// What a killed restore left stays as it is. Once the person removed it, the
+    /// next message starts over, and a fork's code is held again, with nothing
+    /// of it run.
+    #[tokio::test]
+    async fn a_killed_restore_of_a_forks_worktree_starts_over_held() {
+        for step in ["registered", "marked", "checked out", "whole"] {
+            let mut pull = Pull::start(true, true).await;
+            let id = pull.thread_id.clone();
+            pull.clear();
+            crate::worktrees::create::test_hooks::kill_at(pull.path.clone(), step);
+            assert_eq!(pull.send(&id).await, TurnStatus::Failed, "{step}");
+            let checkout = async || pull.manager.thread_meta(&id).await.unwrap().checkout;
+            let begun = checkout().await.expect("record");
+            assert!(begun.restoring.is_some(), "{step}");
+            assert_eq!(begun.foreign, Some(true), "{step}");
+
+            assert_eq!(pull.send(&id).await, TurnStatus::Failed, "{step}");
+            assert!(pull.path.exists(), "{step}: rein removes nothing by itself");
+            pull.clear();
+            assert_eq!(pull.send(&id).await, TurnStatus::Completed, "{step}");
+            assert_eq!(pull.ran().await, NOTHING, "{step}");
+            let meta = pull.manager.thread_meta(&id).await.expect("meta");
+            assert_eq!(meta.checkout.expect("record").restoring, None, "{step}");
+            assert!(pull.manager.setup_held(&id).await, "{step}");
+            pull.manager.set_up_worktree(&id).await.expect("set up");
+            assert_eq!(pull.ran().await, EVERYTHING, "{step}");
+            pull.manager.shutdown().await;
+        }
+    }
+
+    /// What a killed restore left and a person then uses as it is stays a
+    /// fork's, also when it was killed before it was marked as one. Only Run
+    /// setup lets the code go.
+    #[tokio::test]
+    async fn a_forks_checkout_that_is_used_as_it_is_stays_held() {
+        for step in ["registered", "marked", "checked out", "whole"] {
+            let mut pull = Pull::start(true, false).await;
+            let id = pull.thread_id.clone();
+            pull.clear();
+            crate::worktrees::create::test_hooks::kill_at(pull.path.clone(), step);
+            assert_eq!(pull.send(&id).await, TurnStatus::Failed, "{step}");
+            std::fs::write(pull.path.join("mine.txt"), "mine").expect("save");
+            assert_eq!(pull.send(&id).await, TurnStatus::Failed, "{step}");
+            let missing = pull.manager.missing_worktree(&id).await.expect("missing");
+            let choice = RestoreChoice {
+                as_it_is: Some(missing.interrupted.expect("the choice").identity),
+                ..RestoreChoice::default()
+            };
+            pull.manager
+                .restore_worktree(&id, choice)
+                .await
+                .expect("used as it is");
+            assert!(crate::worktrees::git::is_held(&pull.path), "{step}");
+            assert!(pull.foreign(&id).await, "{step}");
+            assert!(pull.manager.setup_held(&id).await, "{step}");
+            assert!(!pull.path.join("hook-ran").exists(), "{step}");
+            assert_eq!(pull.send(&id).await, TurnStatus::Completed, "{step}");
+            assert!(pull.sessions.last_is_held(), "{step}");
+            assert!(pull.setups.0.lock().unwrap().is_empty(), "{step}");
+
+            pull.manager.set_up_worktree(&id).await.expect("set up");
+            assert!(pull.path.join("hook-ran").exists(), "{step}");
+            assert!(!crate::worktrees::git::is_held(&pull.path), "{step}");
+            let mine = std::fs::read_to_string(pull.path.join("mine.txt")).expect("kept");
+            assert_eq!(mine, "mine", "{step}");
+            pull.manager.shutdown().await;
+        }
+    }
+
+    /// Two branches can have one folder name. Trusting the code there now says
+    /// nothing about the code another thread had there before.
+    #[tokio::test]
+    async fn running_the_setup_trusts_one_worktree_not_its_path() {
+        let mut pull = Pull::start(true, false).await;
+        let host = HostId::new("host_test");
+        // From inside the fork's folder, so both hold a stranger's code.
+        let mut from = pull.path.clone();
+        let mut last = None;
+        for branch in ["mine", "rein-pr-7"] {
+            let mut request = new_thread(host.clone(), &from, "start");
+            request.worktree = Some(WorktreeRequest::Named(branch.into()));
+            let created = pull.manager.create_thread(request).await.expect("thread");
+            assert_eq!(
+                next_turn_status(&mut pull.events).await,
+                TurnStatus::Completed
+            );
+            from = PathBuf::from(&created.summary.workspace_path);
+            last = Some(created.thread_id);
+            if branch == "mine" {
+                pull.clear();
+            }
+        }
+        assert_eq!(from, pull.path, "the folder is reused");
+        let there = last.expect("thread");
+        assert!(pull.foreign(&there).await && pull.foreign(&pull.thread_id).await);
+
+        pull.manager.set_up_worktree(&there).await.expect("set up");
+        assert!(!pull.foreign(&there).await);
+        assert!(pull.foreign(&pull.thread_id).await);
+        pull.manager.shutdown().await;
+    }
+
+    /// Without its record the thread is still known to be on a pull request.
+    #[tokio::test]
+    async fn a_pull_request_thread_that_lost_its_record_runs_nothing() {
+        let mut pull = Pull::start(true, true).await;
+        let id = pull.thread_id.clone();
+        let handle = pull.manager.inner.handle(&id).await.expect("thread");
+        handle.lock().await.meta.checkout = None;
+        assert_eq!(pull.manager.settle_actions_workspace(&id).await, None);
+        // Nothing proves that what git still has registered is the thread's.
+        std::fs::remove_dir_all(&pull.path).expect("deleted by hand");
+        assert_eq!(pull.send(&id).await, TurnStatus::Failed);
+        assert!(!pull.path.exists());
+        // As for a row from before the record, the time it was made does.
+        let path = pull.path.to_str().expect("path").to_owned();
+        pull.manager
+            .note_minted(&id, &path, chrono::Utc::now(), Some("rein/pr-7"))
+            .await;
+        assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+        assert_eq!(pull.ran().await, NOTHING);
+        assert!(pull.sessions.last_is_held());
+        // The next look at the folder does not make it the project's own.
+        handle.lock().await.meta.checkout = None;
+        pull.manager
+            .note_minted(&id, &path, chrono::Utc::now(), Some("rein/pr-7"))
+            .await;
+        pull.manager.note_checkout(&id).await;
+        let owner = handle
+            .lock()
+            .await
+            .meta
+            .checkout
+            .clone()
+            .and_then(|it| it.owner);
+        assert!(owner.is_some(), "it was looked at");
+        assert!(pull.foreign(&id).await);
+        pull.manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_fork_and_a_side_chat_hold_the_same_code() {
+        let pull = Pull::start(true, true).await;
+        for title in [None, Some("Side".to_owned())] {
+            let fork = pull
+                .manager
+                .fork_thread_as(&pull.thread_id, &pull.turn_id, title.clone())
+                .await
+                .expect("fork");
+            let id = fork.summary.thread_id;
+            let meta = pull.manager.thread_meta(&id).await.expect("meta");
+            assert!(meta.has_foreign_code() && meta.on_pull_request, "{title:?}");
+            pull.clear();
+            pull.manager
+                .restore_worktree(&id, RestoreChoice::default())
+                .await
+                .expect("restore");
+            assert_eq!(pull.ran().await, NOTHING, "{title:?}");
+        }
+        pull.manager.shutdown().await;
+    }
+
+    /// Running the setup is one choice, for the folder and whoever works in
+    /// it, and it lasts.
+    #[tokio::test]
+    async fn a_person_runs_the_setup_once_and_it_counts_from_then_on() {
+        let mut pull = Pull::start(true, true).await;
+        let id = pull.thread_id.clone();
+        let fork = pull
+            .manager
+            .fork_thread_as(&id, &pull.turn_id, None)
+            .await
+            .expect("fork")
+            .summary
+            .thread_id;
+        // Past the events of the copied turns.
+        pull.events = pull.manager.subscribe();
+        pull.manager.set_up_worktree(&id).await.expect("set up");
+        assert_eq!(pull.ran().await, EVERYTHING);
+        for thread in [&id, &fork] {
+            assert!(!pull.foreign(thread).await);
+            assert!(!pull.manager.setup_held(thread).await);
+        }
+        let settles = pull.manager.settle_actions_workspace(&id).await;
+        assert_eq!(settles.as_ref(), Some(&pull.path));
+        assert!(!pull.manager.holds_foreign_code(&pull.path).await);
+        pull.manager
+            .set_up_worktree(&id)
+            .await
+            .expect_err("nothing is held back any more");
+
+        // A turn's own record of the checkout keeps the choice.
+        assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+        pull.manager.note_checkout(&id).await;
+        pull.clear();
+        assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+        assert_eq!(pull.ran().await, EVERYTHING);
+        pull.manager.shutdown().await;
+    }
+
+    /// Puts `script` in the place of the project's hook.
+    fn write_hook(pull: &Pull, script: &str) {
+        let hook = pull.project().join("hooks/post-checkout");
+        std::fs::write(hook, format!("#!/bin/sh\n{script}\n")).expect("hook");
+    }
+
+    /// Two people, or one on two devices, press Run setup. It runs once, and
+    /// so does the project's own.
+    #[tokio::test]
+    async fn two_requests_at_once_run_one_setup() {
+        let pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        let fork = pull
+            .manager
+            .fork_thread_as(&id, &pull.turn_id, None)
+            .await
+            .expect("fork")
+            .summary
+            .thread_id;
+        write_hook(&pull, "echo ran >> hook-ran");
+        let creator = Arc::clone(pull.manager.inner.worktrees.get().expect("creator"));
+        // Both have read that it is held before either may go on.
+        let folder = creator.hold_folder(&pull.path).await;
+        let requests = async {
+            tokio::join!(
+                pull.manager.set_up_worktree(&id),
+                pull.manager.set_up_worktree(&fork)
+            )
+        };
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(folder);
+        };
+        let ((first, second), ()) = tokio::join!(requests, release);
+        first.expect("the first runs it");
+        let told = second.expect_err("the second is told").to_string();
+        assert!(told.contains("already running"), "{told}");
+
+        // One that read it as held, and gets its turn after the setup.
+        let handle = pull.manager.inner.handle(&fork).await.expect("thread");
+        let late = pull
+            .manager
+            .inner
+            .run_held_setup(&creator, &handle, &pull.path);
+        late.await.expect("it is done");
+        let hooks = std::fs::read_to_string(pull.path.join("hook-ran")).expect("ran");
+        assert_eq!(hooks, "ran\n");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            *pull.setups.0.lock().unwrap(),
+            std::slice::from_ref(&pull.path)
+        );
+        assert!(!pull.foreign(&id).await && !pull.foreign(&fork).await);
+        pull.manager.shutdown().await;
+    }
+
+    /// The device that asked went away while the hook ran.
+    #[tokio::test]
+    async fn a_setup_nobody_waits_for_is_recorded() {
+        let pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        write_hook(
+            &pull,
+            "echo ran >> hook-ran\nwhile [ ! -e go ]; do sleep 0.05; done",
+        );
+        let begun = pull.path.join("hook-ran");
+        tokio::select! {
+            _ = pull.manager.set_up_worktree(&id) => panic!("the hook waits"),
+            () = async {
+                while !begun.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        assert!(pull.manager.setup_held(&id).await);
+        pull.manager
+            .set_up_worktree(&id)
+            .await
+            .expect_err("it still runs");
+        std::fs::write(pull.path.join("go"), "").expect("go");
+        for _ in 0..200 {
+            if !pull.manager.setup_held(&id).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!pull.manager.setup_held(&id).await);
+        assert_eq!(std::fs::read_to_string(&begun).expect("ran"), "ran\n");
+        pull.manager.shutdown().await;
+    }
+
+    /// A message in a thread of the same folder waits for the setup that runs,
+    /// and does not hold the code back again afterwards.
+    #[tokio::test]
+    async fn a_message_during_the_setup_does_not_hold_the_code_again() {
+        let mut pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        let fork = pull
+            .manager
+            .fork_thread_as(&id, &pull.turn_id, None)
+            .await
+            .expect("fork")
+            .summary
+            .thread_id;
+        pull.events = pull.manager.subscribe();
+        write_hook(
+            &pull,
+            "touch hook-ran\nwhile [ ! -e go ]; do sleep 0.05; done",
+        );
+        let setup = tokio::spawn({
+            let (manager, id) = (pull.manager.clone(), id.clone());
+            async move { manager.set_up_worktree(&id).await }
+        });
+        let (begun, go) = (pull.path.join("hook-ran"), pull.path.join("go"));
+        while !begun.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            std::fs::write(&go, "").expect("go");
+        };
+        let (status, ()) = tokio::join!(pull.send(&fork), release);
+        assert_eq!(status, TurnStatus::Completed);
+        setup.await.expect("task").expect("set up");
+        assert!(!pull.sessions.last_is_held());
+        assert!(!crate::worktrees::git::is_held(&pull.path));
+        for thread in [&id, &fork] {
+            assert!(!pull.foreign(thread).await);
+            assert!(!pull.manager.setup_held(thread).await);
+        }
+        pull.manager.shutdown().await;
+    }
+
+    /// Another worktree that takes the place of the fork's while its hook runs is
+    /// not taken for it: the fork's stays held, and nothing more is done there.
+    #[tokio::test]
+    async fn a_setup_does_nothing_in_what_took_the_place() {
+        use crate::worktrees::git as worktree_git;
+        let pull = Pull::start(true, true).await;
+        let away = pull.dir.path().join("away");
+        write_hook(
+            &pull,
+            &format!(
+                "unset $(git rev-parse --local-env-vars)\ncd '{repo}' || exit 1\n\
+                 [ -e .git/swapped ] && exit 0\n: > .git/swapped\n\
+                 git worktree move --force '{path}' '{away}' && git worktree add -q -b theirs '{path}'",
+                repo = pull.project().display(),
+                path = pull.path.display(),
+                away = away.display(),
+            ),
+        );
+        // Its submodule was never checked out, or git would not move it.
+        let error = pull.manager.set_up_worktree(&pull.thread_id).await;
+        let error = error.expect_err("another one is there").to_string();
+        assert!(error.contains("took the place"), "{error}");
+        assert!(worktree_git::is_held(&away));
+        assert!(!worktree_git::is_held(&pull.path));
+        assert!(!away.join("library/code.txt").exists());
+        assert!(pull.setups.0.lock().unwrap().is_empty());
+        assert!(pull.foreign(&pull.thread_id).await);
+        pull.manager.shutdown().await;
+    }
+
+    /// However git's mark and the records came apart, Run setup is offered
+    /// and ends it.
+    #[tokio::test]
+    async fn a_mark_that_the_records_do_not_know_of_has_a_way_out() {
+        use crate::worktrees::git as worktree_git;
+        let mut pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        pull.manager.set_up_worktree(&id).await.expect("set up");
+        assert!(!pull.manager.setup_held(&id).await);
+        let admin = worktree_git::registration_of(&pull.path).expect("registration");
+        worktree_git::hold(&admin).expect("mark");
+        assert!(!pull.foreign(&id).await);
+        assert!(pull.manager.setup_held(&id).await);
+        pull.manager.set_up_worktree(&id).await.expect("set up");
+        assert!(!worktree_git::is_held(&pull.path));
+        assert!(!pull.manager.setup_held(&id).await);
+
+        // The other way round, the next session marks it again.
+        let handle = pull.manager.inner.handle(&id).await.expect("thread");
+        if let Some(checkout) = handle.lock().await.meta.checkout.as_mut() {
+            checkout.foreign = Some(true);
+        }
+        pull.clear();
+        assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+        assert!(worktree_git::is_held(&pull.path) && pull.sessions.last_is_held());
+        assert!(pull.manager.setup_held(&id).await);
+        pull.manager.shutdown().await;
+    }
+
+    /// A session that is about to start, and finds the folder taken by a setup,
+    /// does not keep an update of its harness waiting meanwhile.
+    #[tokio::test]
+    async fn a_start_that_waits_for_the_folder_gives_its_permit_back() {
+        let mut pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        let fork = pull.manager.fork_thread_as(&id, &pull.turn_id, None).await;
+        let fork = fork.expect("fork").summary.thread_id;
+        let kind = pull.manager.thread_meta(&id).await.expect("meta").harness;
+        let gate = crate::harness_versions::UpdateGate::new();
+        pull.manager.set_update_gate(gate.clone());
+        let creator = Arc::clone(pull.manager.inner.worktrees.get().expect("creator"));
+        let path = pull.path.clone();
+        let sessions = pull.sessions.count();
+        pull.events = pull.manager.subscribe();
+
+        // The start is past its first look at the folder, and waits here.
+        let updating = gate.close(kind);
+        let meanwhile = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let folder = creator.hold_folder(&path).await;
+            drop(updating);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let kept = gate.launching(kind);
+            drop(folder);
+            kept
+        };
+        let (status, kept) = tokio::join!(pull.send(&fork), meanwhile);
+        assert!(!kept, "an update may go first");
+        assert_eq!(status, TurnStatus::Completed);
+        assert_eq!(pull.sessions.count(), sessions + 1);
+        assert!(pull.sessions.last_is_held());
+        pull.manager.shutdown().await;
+    }
+
+    /// A setting of the person's that a fork's checkout goes without is named
+    /// to them, once.
+    #[tokio::test]
+    async fn a_person_is_told_which_setting_is_left_out() {
+        let mut pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        git(&pull.project(), &["config", "gpg.program", "./hooks/sign"]);
+        for told in [1, 0] {
+            // The worktree comes back, with a new session.
+            pull.clear();
+            let mut events = pull.manager.subscribe();
+            assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+            assert!(pull.sessions.last_is_held());
+            let mut rows = 0;
+            while let Ok(event) = events.try_recv() {
+                if let Event::Error { message, .. } = event.event {
+                    assert!(message.contains("gpg.program"), "{message}");
+                    rows += 1;
+                }
+            }
+            assert_eq!(rows, told);
+        }
+        pull.manager.shutdown().await;
+    }
+
+    /// Whether there are Git LFS files to fetch could not be read. The setup
+    /// is still offered, and the next one does it all.
+    #[tokio::test]
+    async fn a_setup_that_could_not_look_is_offered_again() {
+        let pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        git(&pull.project(), &["config", "filter.lfs.smudge", "cat"]);
+        // The first run breaks the index, the second one mends it.
+        write_hook(
+            &pull,
+            r#"index=$(git rev-parse --git-path index)
+if [ -e kept ]; then mv kept "$index"; else mv "$index" kept; echo junk > "$index"; fi"#,
+        );
+        pull.manager
+            .set_up_worktree(&id)
+            .await
+            .expect_err("the listing failed");
+        assert!(pull.manager.setup_held(&id).await);
+        assert!(crate::worktrees::git::is_held(&pull.path));
+        assert!(pull.setups.0.lock().unwrap().is_empty());
+
+        pull.manager.set_up_worktree(&id).await.expect("set up");
+        assert!(!pull.manager.setup_held(&id).await);
+        assert!(!crate::worktrees::git::is_held(&pull.path));
+        pull.manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_removed_worktree_can_come_back_with_its_setup() {
+        let pull = Pull::start(true, true).await;
+        assert_eq!(pull.ran().await, NOTHING);
+        pull.clear();
+        pull.manager
+            .set_up_worktree(&pull.thread_id)
+            .await
+            .expect("set up");
+        assert_eq!(pull.ran().await, EVERYTHING);
+        assert!(!pull.foreign(&pull.thread_id).await);
+        pull.manager.shutdown().await;
+    }
+
+    /// A new worktree from inside the fork's, or on the branch it had, starts
+    /// at the same commit. One from the project does not.
+    #[tokio::test]
+    async fn a_new_worktree_at_a_forks_commit_runs_nothing() {
+        let mut pull = Pull::start(true, true).await;
+        let host = HostId::new("host_test");
+        let named = |workspace: &Path, branch: &str| {
+            let mut request = new_thread(host.clone(), workspace, "start");
+            request.worktree = Some(WorktreeRequest::Named(branch.into()));
+            request
+        };
+        let had = "rein/pr-7";
+        for (request, foreign) in [
+            (named(&pull.path, "mine"), true),
+            (named(&pull.project(), had), true),
+            (named(&pull.project(), "own"), false),
+        ] {
+            let what = request.worktree.clone();
+            if what == Some(WorktreeRequest::Named(had.into())) {
+                pull.clear();
+            }
+            let created = pull.manager.create_thread(request).await.expect("thread");
+            assert_eq!(
+                next_turn_status(&mut pull.events).await,
+                TurnStatus::Completed
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let path = PathBuf::from(&created.summary.workspace_path);
+            assert_eq!(pull.foreign(&created.thread_id).await, foreign, "{what:?}");
+            // The project's own commit has no submodule.
+            assert_eq!(pull.ran_in(&path), (!foreign, false, !foreign), "{what:?}");
+        }
+        pull.manager.shutdown().await;
+    }
+
+    /// A subagent works on its parent's code, in a checkout of its own too.
+    #[tokio::test]
+    async fn a_subagent_of_a_forks_thread_holds_its_code() {
+        let mut pull = Pull::start(true, false).await;
+        let elsewhere = tempfile::tempdir().expect("elsewhere");
+        let mut request = new_thread(HostId::new("host_test"), elsewhere.path(), "help");
+        request.parent_thread_id = Some(pull.thread_id.clone());
+        request.subagent_id = Some(SubagentId::new("sa_help"));
+        let child = pull.manager.create_thread(request).await.expect("child");
+        assert_eq!(
+            next_turn_status(&mut pull.events).await,
+            TurnStatus::Completed
+        );
+        assert!(
+            pull.manager
+                .holds_foreign_code(&pull.path.join("hooks"))
+                .await
+        );
+        assert!(pull.manager.holds_foreign_code(elsewhere.path()).await);
+        assert!(!pull.manager.holds_foreign_code(&pull.project()).await);
+        assert!(!pull.manager.setup_held(&child.thread_id).await);
+        pull.manager.shutdown().await;
+    }
+
+    /// The thread's code stays a stranger's on another computer.
+    #[tokio::test]
+    async fn a_moved_thread_still_runs_nothing_of_a_fork() {
+        const REPO: &str = "github.com/example/move";
+        let pull = Pull::start(true, false).await;
+        let target = pull.dir.path().join("target");
+        clone(&pull.dir.path().join("upstream"), &target);
+        for repo in [&pull.project(), &target] {
+            let url = "https://github.com/example/move.git";
+            git(repo, &["config", "remote.origin.url", url]);
+        }
+        let (there, setups, _) = manager("studio", &pull.dir.path().join("studio")).await;
+        for manager in [&pull.manager, &there] {
+            manager.set_thread_moves_enabled(true).await.expect("moves");
+        }
+        let attempt = rein_protocol::ComputerMove {
+            id: "move".into(),
+            computer: HostId::new("studio"),
+            name: "Studio".into(),
+            project_id: "project".into(),
+            phase: rein_protocol::MovePhase::Pending,
+        };
+        pull.manager
+            .begin_move(&pull.thread_id, attempt)
+            .await
+            .expect("move");
+        let (workspace, conversation) = pull
+            .manager
+            .export_move(&pull.thread_id)
+            .await
+            .expect("export");
+        // As it travels.
+        let conversation = serde_json::to_value(conversation).expect("json");
+        assert_eq!(conversation["foreign"], true);
+        let conversation = serde_json::from_value(conversation).expect("conversation");
+        let (branch, bytes) =
+            crate::thread_move_git::pack(Path::new(&workspace), REPO).expect("pack");
+        let snapshot =
+            crate::thread_move_git::unpack(&target, REPO, &branch, &bytes).expect("unpack");
+        let project = target.to_str().expect("path");
+        let id = there
+            .accept_move("move:laptop:move", project, snapshot, conversation)
+            .await
+            .expect("arrived");
+
+        let meta = there.thread_meta(&id).await.expect("meta");
+        assert!(meta.has_foreign_code() && meta.on_pull_request);
+        assert!(there.setup_held(&id).await);
+        assert_eq!(there.settle_actions_workspace(&id).await, None);
+        there.note_checkout(&id).await;
+        git(
+            &target,
+            &["worktree", "remove", "--force", &meta.workspace_path],
+        );
+        there
+            .restore_worktree(&id, RestoreChoice::default())
+            .await
+            .expect("restore");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let path = Path::new(&meta.workspace_path);
+        assert!(path.join("hooks/post-checkout").exists());
+        assert!(!path.join("hook-ran").exists());
+        assert!(setups.0.lock().unwrap().is_empty());
+        there.shutdown().await;
+        pull.manager.shutdown().await;
+    }
+
+    /// A thread that leaves the fork's folder leaves its code behind.
+    #[tokio::test]
+    async fn a_thread_moved_to_its_project_is_on_the_projects_code() {
+        let pull = Pull::start(true, false).await;
+        let project = pull.project();
+        pull.manager
+            .move_thread_to_project(&pull.thread_id, project.to_str().expect("path"))
+            .await
+            .expect("move");
+        assert!(!pull.foreign(&pull.thread_id).await);
+        assert!(!pull.manager.holds_foreign_code(&project).await);
+        pull.manager.shutdown().await;
+    }
+
+    /// Nothing the checkout names runs in any git of rein's, right after the
+    /// start, once the worktree came back, or without the thread's record,
+    /// until the person chose Run setup. In a checkout of the repository's own
+    /// all of it runs, except for what is rein's own bookkeeping.
+    #[tokio::test]
+    async fn no_git_of_reins_runs_a_hook_or_filter_of_a_fork() {
+        let own = Pull::start(false, false).await;
+        assert_eq!(own.use_git(), (vec![], OWN.map(str::to_owned).to_vec()));
+        own.manager.shutdown().await;
+
+        let pull = Pull::start(true, false).await;
+        assert_eq!(pull.git_ran(), [""; 0], "the start and the first turn");
+        assert_eq!(pull.use_git(), (vec![], vec![]));
+        pull.clear();
+        pull.manager
+            .restore_worktree(&pull.thread_id, RestoreChoice::default())
+            .await
+            .expect("restore");
+        assert_eq!(pull.git_ran(), [""; 0], "the restore");
+        let handle = pull.manager.inner.handle(&pull.thread_id).await.unwrap();
+        let record = handle.lock().await.meta.checkout.take();
+        assert_eq!(pull.use_git(), (vec![], vec![]));
+        handle.lock().await.meta.checkout = record;
+
+        pull.manager
+            .set_up_worktree(&pull.thread_id)
+            .await
+            .expect("set up");
+        assert_eq!(pull.use_git().1, OWN);
+        pull.manager.shutdown().await;
+    }
+
+    /// Every way a session starts on a fork's code tells the harness, and none
+    /// does on the repository's own.
+    #[tokio::test]
+    async fn every_session_on_a_forks_code_is_told() {
+        for fork in [false, true] {
+            let mut pull = Pull::start(fork, false).await;
+            let id = pull.thread_id.clone();
+            assert_eq!(pull.sessions.last_is_held(), fork, "the first");
+
+            // The folder went, so the next message needs another session.
+            pull.clear();
+            assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+            assert_eq!(pull.sessions.count(), 2);
+            assert_eq!(pull.sessions.last_is_held(), fork, "a resumed one");
+            let harness = pull.manager.thread_meta(&id).await.unwrap().harness;
+            pull.manager.restart_sessions(&[harness]).await;
+            assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+            assert_eq!(pull.sessions.count(), 3);
+            assert_eq!(pull.sessions.last_is_held(), fork, "a restarted one");
+
+            for title in [None, Some("Side".to_owned())] {
+                let made = pull
+                    .manager
+                    .fork_thread_as(&id, &pull.turn_id, title.clone());
+                let made = made.await.expect("fork").summary.thread_id;
+                pull.events = pull.manager.subscribe();
+                assert_eq!(pull.send(&made).await, TurnStatus::Completed);
+                assert_eq!(pull.sessions.last_is_held(), fork, "a fork {title:?}");
+            }
+
+            let host = HostId::new("host_test");
+            let there = |folder: &Path| new_thread(host.clone(), folder, "start");
+            let elsewhere = tempfile::tempdir().expect("elsewhere");
+            let mut subagent = there(elsewhere.path());
+            subagent.parent_thread_id = Some(id.clone());
+            subagent.subagent_id = Some(SubagentId::new("sa_help"));
+            let mut worktree = there(&pull.path);
+            worktree.worktree = Some(WorktreeRequest::Named("mine".into()));
+            for (what, request) in [
+                ("a subagent", subagent),
+                ("a new worktree from it", worktree),
+                ("a thread in its folder", there(&pull.path)),
+                ("a thread below it", there(&pull.path.join("hooks"))),
+            ] {
+                let before = pull.sessions.count();
+                pull.manager.create_thread(request).await.expect("thread");
+                let status = next_turn_status(&mut pull.events).await;
+                assert_eq!(status, TurnStatus::Completed, "{what}");
+                assert_eq!(pull.sessions.count(), before + 1, "{what}");
+                assert_eq!(pull.sessions.last_is_held(), fork, "{what}");
+            }
+            let project = there(&pull.project());
+            pull.manager.create_thread(project).await.expect("thread");
+            next_turn_status(&mut pull.events).await;
+            assert!(!pull.sessions.last_is_held(), "the project itself");
+            pull.manager.shutdown().await;
+        }
+    }
+
+    /// Run setup lifts it for whoever works in the folder, and a session from
+    /// before is replaced by one that has the project's configuration.
+    #[tokio::test]
+    async fn running_the_setup_replaces_a_live_session() {
+        let mut pull = Pull::start(true, false).await;
+        let id = pull.thread_id.clone();
+        let below = new_thread(HostId::new("host_test"), &pull.path.join("hooks"), "start");
+        let below = pull.manager.create_thread(below).await.expect("thread");
+        next_turn_status(&mut pull.events).await;
+        assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+        assert_eq!(pull.sessions.count(), 2, "a live session goes on");
+
+        pull.manager.set_up_worktree(&id).await.expect("set up");
+        for (thread, count) in [(&id, 3), (&below.thread_id, 4)] {
+            assert_eq!(pull.send(thread).await, TurnStatus::Completed);
+            assert_eq!(pull.sessions.count(), count);
+            assert!(!pull.sessions.last_is_held());
+            assert_eq!(pull.send(thread).await, TurnStatus::Completed);
+            assert_eq!(pull.sessions.count(), count, "and that one stays");
+        }
+        pull.manager.shutdown().await;
+    }
+
+    /// A session that was started with the project's configuration does not go
+    /// on once the code there is known to be a stranger's.
+    #[tokio::test]
+    async fn a_session_from_before_is_replaced_by_one_that_is_held() {
+        let mut pull = Pull::start(false, false).await;
+        let id = pull.thread_id.clone();
+        assert!(!pull.sessions.last_is_held());
+        let admin = crate::worktrees::git::registration_of(&pull.path).expect("registered");
+        crate::worktrees::git::hold(&admin).expect("hold");
+        assert_eq!(pull.send(&id).await, TurnStatus::Completed);
+        assert_eq!(pull.sessions.count(), 2);
+        assert!(pull.sessions.last_is_held());
+        pull.manager.shutdown().await;
+    }
+}

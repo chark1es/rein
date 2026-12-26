@@ -25,10 +25,16 @@ use super::{
     UpstreamEvent, UpstreamLimits, cancelled_params, discover, initialize_params, spawn_detached,
 };
 use crate::jsonrpc::{self, Incoming};
+use crate::oauth::{self, ServerAuth};
 use crate::types::ServerCapabilities;
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+/// The most read of an answer that refuses a request, and the characters of
+/// it a message quotes. Much more is read than quoted, so that a token the
+/// server sends back is whole when it is taken out.
+const MAX_REFUSAL_BYTES: usize = 64 * 1024;
+const QUOTED_CHARS: usize = 512;
 const ACCEPT_VALUE: &str = "application/json, text/event-stream";
 /// The most a `notifications/cancelled` sent after a dropped call may take.
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,7 +52,7 @@ fn origin_of(url: &reqwest::Url) -> (String, Option<String>, Option<u16>) {
 }
 
 /// Whether two URLs share scheme, host and port.
-fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
+pub(crate) fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
     origin_of(left) == origin_of(right)
 }
 
@@ -61,13 +67,20 @@ fn origin_label(url: &reqwest::Url) -> String {
 }
 
 /// Builds the HTTP client both transports use.
+fn http_client() -> Result<reqwest::Client, UpstreamError> {
+    http_client_builder().build().map_err(|error| {
+        UpstreamError::Transport(format!("could not build an HTTP client: {error}"))
+    })
+}
+
+/// How every request to a configured server is made.
 ///
 /// Every request carries the server's configured headers, and reqwest strips
 /// only `Authorization`, `Cookie` and their proxy kin on a cross-host
 /// redirect: an `X-API-Key` would follow a redirect anywhere. So a redirect is
 /// followed only while it stays on the origin it came from; any other redirect
 /// stops, and [`refuse_redirect`] turns the 3xx into a clear error.
-fn http_client() -> Result<reqwest::Client, UpstreamError> {
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() > MAX_REDIRECTS {
             return attempt.error("too many redirects");
@@ -82,19 +95,14 @@ fn http_client() -> Result<reqwest::Client, UpstreamError> {
             attempt.stop()
         }
     });
-    reqwest::Client::builder()
-        .redirect(policy)
-        .build()
-        .map_err(|error| {
-            UpstreamError::Transport(format!("could not build an HTTP client: {error}"))
-        })
+    reqwest::Client::builder().redirect(policy)
 }
 
 /// A reqwest error for a message, without its URL: reqwest's `Display` appends
 /// ` for url (<full url>)`, which would repeat a token kept in a configured
 /// URL's query. The error's causes (a refused connection, a DNS failure)
 /// follow, since they say what actually went wrong.
-fn describe(error: reqwest::Error) -> String {
+pub(crate) fn describe(error: reqwest::Error) -> String {
     let error = error.without_url();
     let mut text = error.to_string();
     let mut source = std::error::Error::source(&error);
@@ -127,6 +135,88 @@ fn refuse_redirect(name: &str, response: &reqwest::Response) -> Result<(), Upstr
          origin, so the server's headers are not sent there. Update the server's URL if it moved",
         response.status()
     )))
+}
+
+/// Sends the request `build` makes, with the server's sign-in when it has
+/// one (ADR-265).
+///
+/// A token the server answers 401 to is refreshed and the request sent once
+/// more, which is safe even for a tool call: the server never ran it. When
+/// that does not help, the error says the person has to sign in. The token
+/// goes where the configured headers go: to this server, and along a
+/// redirect only while it stays on the same origin.
+async fn send(
+    auth: Option<&Arc<ServerAuth>>,
+    failure: &str,
+    build: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, UpstreamError> {
+    let mut refused: Option<String> = None;
+    loop {
+        let token = match auth {
+            Some(auth) => auth.token(refused.as_deref()).await?,
+            None => None,
+        };
+        let mut request = build();
+        if let Some(token) = &token {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| UpstreamError::Transport(format!("{failure}: {}", describe(error))))?;
+        let Some(auth) = auth else {
+            return Ok(response);
+        };
+        let Some(challenge) = oauth::challenge(&response) else {
+            if token.is_some() && response.status().is_success() {
+                auth.accepted();
+            }
+            return Ok(response);
+        };
+        if token.is_some() && refused.is_none() && !challenge.step_up {
+            refused = token;
+            continue;
+        }
+        let status = response.status();
+        let body = refusal(Some(auth), response).await;
+        return Err(auth.refused(&challenge, status, &body));
+    }
+}
+
+/// What a server wrote with an answer that refuses a request, for a message:
+/// without the values it was sent, which are taken out before it is cut short.
+async fn refusal(auth: Option<&Arc<ServerAuth>>, response: reqwest::Response) -> String {
+    let body = read_body(response, MAX_REFUSAL_BYTES, true)
+        .await
+        .unwrap_or_default();
+    let mut body = crate::references::live_values().redact(&body).into_owned();
+    if let Some(auth) = auth {
+        body = auth.scrub(&body);
+    }
+    body.trim().chars().take(QUOTED_CHARS).collect()
+}
+
+/// `error` without the tokens the server was sent, should it repeat them.
+fn scrub_error(auth: Option<&Arc<ServerAuth>>, error: UpstreamError) -> UpstreamError {
+    match auth {
+        Some(auth) => error.map_text(&|text| *text = auth.scrub(text)),
+        None => error,
+    }
+}
+
+/// An answer without the tokens the server was sent.
+fn scrub_answer(
+    auth: Option<&Arc<ServerAuth>>,
+    answer: Result<Value, UpstreamError>,
+) -> Result<Value, UpstreamError> {
+    answer
+        .map(|mut value| {
+            if let Some(auth) = auth {
+                auth.scrub_json(&mut value);
+            }
+            value
+        })
+        .map_err(|error| scrub_error(auth, error))
 }
 
 fn empty_capabilities() -> &'static ServerCapabilities {
@@ -313,6 +403,7 @@ pub struct StreamableHttpUpstream {
     name: String,
     url: String,
     headers: BTreeMap<String, String>,
+    auth: Option<Arc<ServerAuth>>,
     client: reqwest::Client,
     session_id: Mutex<Option<String>>,
     /// Held while a session the server forgot is started again, so calls
@@ -364,32 +455,31 @@ impl StreamableHttpUpstream {
         body: &Value,
         fresh: bool,
     ) -> Result<(reqwest::Response, Option<String>), UpstreamError> {
-        let mut request = self
-            .client
-            .post(&self.url)
-            .header(ACCEPT, ACCEPT_VALUE)
-            .header(CONTENT_TYPE, "application/json")
-            .header(PROTOCOL_HEADER, &self.protocol_version)
-            .json(body);
-        for (key, value) in &self.headers {
-            request = request.header(key, value);
-        }
         let sent = if fresh {
             None
         } else {
             self.session_id.lock().await.clone()
         };
-        if let Some(session) = &sent {
-            request = request.header(SESSION_HEADER, session);
-        }
-        let response = request.send().await.map_err(|error| {
-            UpstreamError::Transport(format!(
-                "HTTP request to \"{}\" failed: {}",
-                self.name,
-                describe(error)
-            ))
-        })?;
-        refuse_redirect(&self.name, &response)?;
+        let failure = format!("HTTP request to \"{}\" failed", self.name);
+        let response = send(self.auth.as_ref(), &failure, || {
+            let mut request = self
+                .client
+                .post(&self.url)
+                .header(ACCEPT, ACCEPT_VALUE)
+                .header(CONTENT_TYPE, "application/json")
+                .header(PROTOCOL_HEADER, &self.protocol_version)
+                .json(body);
+            for (key, value) in &self.headers {
+                request = request.header(key, value);
+            }
+            if let Some(session) = &sent {
+                request = request.header(SESSION_HEADER, session);
+            }
+            request
+        })
+        .await?;
+        refuse_redirect(&self.name, &response)
+            .map_err(|error| scrub_error(self.auth.as_ref(), error))?;
         let session = response
             .headers()
             .get(SESSION_HEADER)
@@ -428,11 +518,13 @@ impl StreamableHttpUpstream {
         }
         // Returns at the response for `id`; dropping the rest of an event
         // stream the server keeps open closes the connection.
-        Ok(
-            tokio::time::timeout_at(deadline, parse_http_response(response, id))
-                .await
-                .map_err(|_| UpstreamError::Timeout)??,
+        let answer = tokio::time::timeout_at(
+            deadline,
+            parse_http_response(self.auth.as_ref(), response, id),
         )
+        .await
+        .map_err(|_| UpstreamError::Timeout)?;
+        Ok(scrub_answer(self.auth.as_ref(), answer)?)
     }
 
     /// Starts a new session after the server forgot `stale` (MCP 2025-06-18:
@@ -592,20 +684,24 @@ impl Upstream for StreamableHttpUpstream {
             for (key, value) in &self.headers {
                 request = request.header(key, value);
             }
+            if let Some(token) = self.auth.as_ref().and_then(|auth| auth.current()) {
+                request = request.bearer_auth(token);
+            }
             let _ = request.send().await;
         }
     }
 }
 
-async fn parse_http_response(response: reqwest::Response, id: i64) -> Result<Value, UpstreamError> {
+async fn parse_http_response(
+    auth: Option<&Arc<ServerAuth>>,
+    response: reqwest::Response,
+    id: i64,
+) -> Result<Value, UpstreamError> {
     let status = response.status();
     if !status.is_success() {
-        let body = read_body(response, 4 * 1024, true)
-            .await
-            .unwrap_or_default();
+        let body = refusal(auth, response).await;
         return Err(UpstreamError::Transport(format!(
-            "the upstream answered HTTP {status}: {}",
-            body.chars().take(512).collect::<String>()
+            "the upstream answered HTTP {status}: {body}"
         )));
     }
     let content_type = response
@@ -693,6 +789,7 @@ pub async fn connect_streamable(
     name: &str,
     url: &str,
     headers: &BTreeMap<String, String>,
+    auth: Option<Arc<ServerAuth>>,
     limits: &UpstreamLimits,
     events: broadcast::Sender<UpstreamEvent>,
 ) -> Result<ConnectedUpstream, UpstreamError> {
@@ -702,6 +799,7 @@ pub async fn connect_streamable(
         name: name.to_owned(),
         url: url.to_owned(),
         headers: headers.clone(),
+        auth,
         client,
         session_id: Mutex::new(None),
         reinit: Mutex::new(()),
@@ -746,6 +844,7 @@ pub struct LegacySseUpstream {
     name: String,
     post_url: String,
     headers: BTreeMap<String, String>,
+    auth: Option<Arc<ServerAuth>>,
     client: reqwest::Client,
     pending: Pending,
     next_id: AtomicI64,
@@ -760,22 +859,21 @@ pub struct LegacySseUpstream {
 
 impl LegacySseUpstream {
     async fn post(&self, body: &Value) -> Result<(), UpstreamError> {
-        let mut request = self
-            .client
-            .post(&self.post_url)
-            .header(CONTENT_TYPE, "application/json")
-            .json(body);
-        for (key, value) in &self.headers {
-            request = request.header(key, value);
-        }
-        let response = request.send().await.map_err(|error| {
-            UpstreamError::Transport(format!(
-                "HTTP request to \"{}\" failed: {}",
-                self.name,
-                describe(error)
-            ))
-        })?;
-        refuse_redirect(&self.name, &response)?;
+        let failure = format!("HTTP request to \"{}\" failed", self.name);
+        let response = send(self.auth.as_ref(), &failure, || {
+            let mut request = self
+                .client
+                .post(&self.post_url)
+                .header(CONTENT_TYPE, "application/json")
+                .json(body);
+            for (key, value) in &self.headers {
+                request = request.header(key, value);
+            }
+            request
+        })
+        .await?;
+        refuse_redirect(&self.name, &response)
+            .map_err(|error| scrub_error(self.auth.as_ref(), error))?;
         if response.status().is_success() {
             return Ok(());
         }
@@ -844,7 +942,7 @@ impl Upstream for LegacySseUpstream {
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(result)) => {
                 guard.disarm();
-                result
+                scrub_answer(self.auth.as_ref(), result)
             }
             Ok(Err(_)) => {
                 guard.disarm();
@@ -887,21 +985,22 @@ pub async fn connect_legacy_sse(
     name: &str,
     url: &str,
     headers: &BTreeMap<String, String>,
+    auth: Option<Arc<ServerAuth>>,
     limits: &UpstreamLimits,
     events: broadcast::Sender<UpstreamEvent>,
 ) -> Result<ConnectedUpstream, UpstreamError> {
     let client = http_client()?;
-    let mut request = client.get(url).header(ACCEPT, "text/event-stream");
-    for (key, value) in headers {
-        request = request.header(key, value);
-    }
-    let response = tokio::time::timeout(limits.request_timeout, request.send())
+    let connect = send(auth.as_ref(), "SSE connect failed", || {
+        let mut request = client.get(url).header(ACCEPT, "text/event-stream");
+        for (key, value) in headers {
+            request = request.header(key, value);
+        }
+        request
+    });
+    let response = tokio::time::timeout(limits.request_timeout, connect)
         .await
-        .map_err(|_| UpstreamError::Timeout)?
-        .map_err(|error| {
-            UpstreamError::Transport(format!("SSE connect failed: {}", describe(error)))
-        })?;
-    refuse_redirect(name, &response)?;
+        .map_err(|_| UpstreamError::Timeout)??;
+    refuse_redirect(name, &response).map_err(|error| scrub_error(auth.as_ref(), error))?;
     if !response.status().is_success() {
         return Err(UpstreamError::Transport(format!(
             "the SSE endpoint answered HTTP {}",
@@ -926,13 +1025,15 @@ pub async fn connect_legacy_sse(
         .map_err(|_| UpstreamError::Timeout)?
         .map_err(|_| {
             UpstreamError::Protocol("the SSE stream closed before its endpoint event".into())
-        })??;
+        })?
+        .map_err(|error| scrub_error(auth.as_ref(), error))?;
 
     let upstream = Arc::new_cyclic(|this| LegacySseUpstream {
         this: this.clone(),
         name: name.to_owned(),
         post_url,
         headers: headers.clone(),
+        auth,
         client,
         pending,
         next_id: AtomicI64::new(1),
@@ -998,7 +1099,7 @@ impl SseChunks {
 
 /// Reads a response body as text, holding at most `max` bytes (ADR-127).
 /// Past the limit it fails, or with `truncate` keeps what fit.
-async fn read_body(
+pub(crate) async fn read_body(
     mut response: reqwest::Response,
     max: usize,
     truncate: bool,
@@ -1271,6 +1372,7 @@ mod tests {
             "remote",
             url,
             &BTreeMap::new(),
+            None,
             &UpstreamLimits::default(),
             events,
         )
@@ -1633,6 +1735,7 @@ mod tests {
             "redirecting",
             &format!("http://{origin_address}/mcp"),
             &secret_headers(&secret),
+            None,
             &limits,
             events.clone(),
         )
@@ -1649,6 +1752,7 @@ mod tests {
             "redirecting",
             &format!("http://{origin_address}/sse"),
             &secret_headers(&secret),
+            None,
             &limits,
             events,
         )
@@ -1713,6 +1817,7 @@ mod tests {
             "rehosted",
             &format!("http://127.0.0.1:{}/mcp", address.port()),
             &secret_headers(&secret),
+            None,
             &limits,
             events.clone(),
         )
@@ -1726,6 +1831,7 @@ mod tests {
             "rehosted",
             &format!("http://127.0.0.1:{}/sse", address.port()),
             &secret_headers(&secret),
+            None,
             &limits,
             events,
         )
@@ -1753,16 +1859,23 @@ mod tests {
         let limits = UpstreamLimits::default();
         let url = format!("http://127.0.0.1:{port}/mcp?access_token={token}");
 
-        let error = connect_streamable("closed", &url, &BTreeMap::new(), &limits, events.clone())
-            .await
-            .err()
-            .expect("nothing listens there");
+        let error = connect_streamable(
+            "closed",
+            &url,
+            &BTreeMap::new(),
+            None,
+            &limits,
+            events.clone(),
+        )
+        .await
+        .err()
+        .expect("nothing listens there");
         let text = error.to_string();
         assert!(text.contains("\"closed\""), "{text}");
         assert!(!text.contains(&token), "{text}");
         assert!(!text.contains("access_token"), "{text}");
 
-        let error = connect_legacy_sse("closed", &url, &BTreeMap::new(), &limits, events)
+        let error = connect_legacy_sse("closed", &url, &BTreeMap::new(), None, &limits, events)
             .await
             .err()
             .expect("nothing listens there");
@@ -1807,6 +1920,7 @@ mod tests {
             "moved",
             &format!("http://{address}/old"),
             &secret_headers(&secret),
+            None,
             &UpstreamLimits::default(),
             events,
         )
@@ -1858,6 +1972,7 @@ mod tests {
             "legacy",
             &format!("http://{origin_address}/sse"),
             &secret_headers(&secret),
+            None,
             &UpstreamLimits::default(),
             events,
         )

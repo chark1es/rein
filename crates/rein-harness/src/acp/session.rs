@@ -2880,6 +2880,7 @@ mod tests {
 
     pub(crate) fn acp_spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
+            foreign: false,
             session_instructions: None,
             stable_instructions: None,
             prompt_suggestions: None,

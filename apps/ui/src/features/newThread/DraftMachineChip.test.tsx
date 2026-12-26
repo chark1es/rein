@@ -46,6 +46,7 @@ vi.mock("@/lib/store/appStore", () => ({
   connectedMachines: (state: typeof app.state) => state.connected,
   chatPlaces: (state: typeof app.state) => state.chatPlaces,
   openNewThreadOn: app.openNewThreadOn,
+  rescopeThreadId: (id: string, from: string) => `${from}/${id}`,
 }));
 
 vi.mock("@/hooks/use-inbox-input", () => ({
@@ -114,15 +115,50 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("DraftMachineChip", () => {
+  it("moves the draft with its pull request, words or not (ADR-266)", () => {
+    const pull = {
+      repo: { forge: "github", base_url: "https://github.com", owner: "acme", repo: "api" },
+      number: 7,
+      headSha: "abc1234",
+      title: "Fix the widget",
+    } as const;
+    render(<DraftMachineChip preset={projectDraft} draft={{ text: "", pull }} fallback={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "Studio" }));
+    expect(app.openNewThreadOn).toHaveBeenCalledWith(
+      expect.objectContaining({ machine: STUDIO }),
+      expect.objectContaining({ carry: expect.objectContaining({ text: "", pull }) }),
+    );
+  });
+
+  it("moves a draft of chips alone, and tells of files that stay", () => {
+    const chip = { kind: "thread" as const, threadId: "thr_a", host: "h", title: "Alpha" };
+    const pr = { kind: "pr" as const, number: 7, title: "P", url: "https://x.dev/7", repo: "a/b" };
+    const draft = { text: "", references: [chip, pr], filesLeft: 2 };
+    render(<DraftMachineChip preset={projectDraft} draft={draft} fallback={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "Studio" }));
+    // A thread is named as the other computer in front will see it.
+    const references = [{ ...chip, threadId: "local/thr_a" }, pr];
+    expect(app.openNewThreadOn).toHaveBeenCalledWith(
+      expect.objectContaining({ machine: STUDIO }),
+      expect.objectContaining({ carry: { ...draft, references } }),
+    );
+  });
+
   it("shows the host chip alone while one computer is connected", () => {
     app.state.connected = ["local"];
-    render(<DraftMachineChip preset={projectDraft} text="" fallback={<span>host chip</span>} />);
+    render(
+      <DraftMachineChip
+        preset={projectDraft}
+        draft={{ text: "" }}
+        fallback={<span>host chip</span>}
+      />,
+    );
     expect(screen.getByText("host chip")).toBeTruthy();
     expect(screen.queryByTestId("picker")).toBeNull();
   });
 
   it("offers only the computers the project is on, the draft's own chosen", () => {
-    render(<DraftMachineChip preset={projectDraft} text="" fallback={null} />);
+    render(<DraftMachineChip preset={projectDraft} draft={{ text: "" }} fallback={null} />);
     expect(screen.getByTestId("picker").getAttribute("data-value")).toBe("local");
     expect((screen.getByRole("button", { name: "Studio" }) as HTMLButtonElement).disabled).toBe(
       false,
@@ -132,21 +168,23 @@ describe("DraftMachineChip", () => {
   });
 
   it("moves the draft into the same project's folder on the chosen computer, with its text", () => {
-    render(<DraftMachineChip preset={projectDraft} text="fix the build" fallback={null} />);
+    render(
+      <DraftMachineChip preset={projectDraft} draft={{ text: "fix the build" }} fallback={null} />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "Studio" }));
     expect(app.openNewThreadOn).toHaveBeenCalledWith(
       { machine: STUDIO, host: "host_studio", workspace: "/home/me/src/api" },
       {
         places: projectDraft.places,
         project: "repo:github.com/acme/api",
-        carry: "fix the build",
+        carry: { text: "fix the build", references: [] },
       },
     );
   });
 
   it("does not remember the computer for the project until a thread starts there", () => {
     window.localStorage.clear();
-    render(<DraftMachineChip preset={projectDraft} text="" fallback={null} />);
+    render(<DraftMachineChip preset={projectDraft} draft={{ text: "" }} fallback={null} />);
     fireEvent.click(screen.getByRole("button", { name: "Studio" }));
     expect(window.localStorage.getItem("rein.projects.machine")).toBeNull();
   });
@@ -157,7 +195,13 @@ describe("DraftMachineChip", () => {
       { machine: STUDIO, host: "host_studio" },
       { machine: "machine:box", host: "host_box" },
     ];
-    render(<DraftMachineChip preset={{ host: "host_mac", chat: true }} text="" fallback={null} />);
+    render(
+      <DraftMachineChip
+        preset={{ host: "host_mac", chat: true }}
+        draft={{ text: "" }}
+        fallback={null}
+      />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "Box" }));
     expect(app.openNewThreadOn).toHaveBeenCalledWith(
       { machine: "machine:box", host: "host_box" },

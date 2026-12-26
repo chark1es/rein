@@ -32,6 +32,7 @@ thread_id: ThreadId | null,
  */
 outcome: ScheduleRunOutcome, 
 /**
- * Failure text or the reason a slot was skipped.
+ * Failure text, the reason a slot was skipped, or that a started run
+ * waits in its thread's queue.
  */
 detail: string | null, };

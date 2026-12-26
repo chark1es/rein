@@ -29,6 +29,10 @@ remote cannot be reached, nothing is created and the daemon answers
 `origin_unavailable`; the draft keeps your text and offers **Try again** and
 **Start from local branch**.
 
+A thread can also start on an existing pull request, on a new branch at its head commit: see
+[forges.md](forges.md#work-on-this-pr). When that comes from a fork, nothing of it runs by itself: see
+[Code from a fork](#code-from-a-fork).
+
 The daemon creates the worktree before the first session starts, then makes
 that checkout the thread's workspace. Files,
 Changes, terminals and every later turn use it. The thread header and sidebar
@@ -284,6 +288,61 @@ folder is and what is in it.
 If something else is put in the new worktree's place while the hook or a submodule's
 clone runs, the thread doesn't start, and rein leaves what is there alone.
 
+## Code from a fork
+
+A pull request from a fork is somebody else's code. Until you choose **Run setup…**, nothing in it runs or
+configures anything by itself
+([ADR-266](decisions.md#adr-266-a-person-merges-reviews-and-starts-on-a-pull-request-from-rein-for-the-commit-they-saw)):
+
+- **The checkout** runs no git hook, checks out no submodules, downloads no Git LFS files (they stay
+  pointers) and runs no `rein.json` setup. `runOnSettle` actions do not run there either.
+- **Git** runs no hook and no filter there, neither for rein, the git button included, nor for the agent. Git
+  LFS is the one filter that stays, and it downloads nothing. Your own hooks do not run
+  either, so a push does not upload new LFS files.
+- **Your own git settings** work as far as they cannot lead into the checkout:
+  - Credential helpers, `core.sshCommand` and your editor run from your home folder. One that is a relative path, such as
+    `./tools/ssh`, finds nothing there.
+  - External diffs, textconv, merge drivers and pagers are off: you see git's plain output. With an external diff
+    configured, take a patch to save with `git diff --no-ext-diff`: the headers of the plain `git diff` name a
+    temporary file.
+  - `gpg.program`, `core.askPass` and `core.gitProxy` need a full path or a bare name in your `PATH`. The thread tells
+    you when one is left out; with a signing program left out, a signed commit fails.
+- **The agent** starts without the project's own configuration: its settings, hooks, permission rules,
+  plugins, MCP servers, commands and agents. Yours stays.
+
+| Agent | On a fork's code |
+| --- | --- |
+| Claude Code | Reads your settings only. Leaves out `.claude`, `.mcp.json` and `CLAUDE.md`. Your plugins with a language server are off: it would run the project's own packages and build scripts. |
+| Codex | Treats the checkout as untrusted: `.codex` has no effect. Reads `AGENTS.md` and the project's skills. |
+| OpenCode | Leaves out `opencode.json`, `.opencode`, `.claude`, `.agents` and `AGENTS.md`. Formatters are off, also when your own configuration turns them on. |
+| Antigravity | Does not start: it would run the hooks and MCP servers in `.agents`, and has no switch against it. |
+| ACP agents | Do not start, unless the agent is set up to work in a folder of its own: rein cannot know what they read. |
+
+Your own hooks in an agent stay. One that runs a tool of the project, such as `npx prettier`, runs the fork's.
+
+When an agent does not start, the thread says so. Pick another agent for it, or choose **Run setup…** first.
+
+The agent can still read the code, and run it when you allow that. In full access mode nobody asks.
+
+The worktree remembers all this, so it also holds later:
+
+- when a removed worktree comes back, with your next message, **Restore now** or **Recreate branch**;
+- in the thread's forks and side chats, which share its folder, and in any other thread you start there;
+- in a new worktree you start from inside that folder, or on the branch it was last on;
+- in the worktree of an isolated subagent;
+- after the thread moves to another computer. That computer needs a rein that knows the rule; until it
+  is updated, the move says so.
+
+If the thread's record is damaged or missing, a thread that started on a pull request counts as a fork's.
+
+**Run setup…** in the thread's menu runs what was held back, after asking: the checkout hook, the
+submodules, the Git LFS files (unless your git skips them at a checkout), and then the `rein.json` setup if you approved that file. Your files, your
+branch and a merge you have not finished stay as they are. From then on the worktree is like any other. Git runs
+its hooks and filters, its setup also runs when it is restored, its settle actions run, and the project's agent
+configuration is active from your next message, in a new session of the same conversation. If a step fails,
+nothing changes and you can choose it again; that includes a git that did not answer what there is to fetch. It
+runs once at a time: a second request meanwhile is told that it is running. Running one action from the actions menu runs only that action.
+
 ## Tracking and clearing
 
 New thread worktrees appear in **Settings → Worktrees**, owned by their thread
@@ -347,8 +406,54 @@ That can take a long time for a big checkout; Settings then keeps the clear
 running until the daemon has finished, and shows what is left.
 
 Deleting or archiving a thread leaves its checkout alone, and the row stays in
-Settings so you can clear it there afterwards. Clear it when its work is done.
+Settings so you can clear it there afterwards. Clear it when its work is done,
+or let rein do it ([below](#cleaning-up-by-itself)).
 The branch is kept, so commits stay reachable, and the thread can go on later.
+
+## Cleaning up by itself
+
+**Settings → Worktrees → Clean up finished worktrees** removes the worktrees of
+finished threads for you
+([ADR-267](decisions.md#adr-267-worktrees-of-finished-threads-go-by-themselves-once-a-person-asks-for-it)).
+It is off until you choose a number of days, separately for each computer. rein
+then looks once a day, and removes a worktree only when all of this holds:
+
+- rein made it for a thread, and that thread still exists;
+- every thread that works in the folder is settled, is not pinned or snoozed,
+  waits on nothing, and was not used for that many days. Opening a thread counts
+  as using it;
+- no scheduled task (a paused one too) and no project is in the folder;
+- nothing is uncommitted, untracked, staged, hidden from `git status` or half
+  done (a rebase, a merge), it holds no submodule and no other checkout, and no
+  program works in it. Something a thread there left running, such as a command or
+  an open terminal, keeps the folder too;
+- its last commit is merged: the remote's default branch holds it, as this
+  computer last fetched it, or a pull request linked to the thread was merged
+  with exactly that commit as its head. The second also covers squash merges;
+- no pull request linked to its threads is still open, and rein could read them all.
+
+**Files git ignores are deleted with the folder and do not come back**:
+`.env.local`, `node_modules`, build output. The branch is kept, and the next
+message in the thread checks it out again, as below.
+
+Whatever rein cannot make sure of keeps the worktree. The same page lists what
+was removed and, for each worktree that was kept, why. A few you may not expect:
+
+- **Not known to be merged**: the branch was pushed but not merged, it has a
+  commit from after the merge, it was merged only locally, or this computer has
+  not fetched since the merge and the pull request is not linked to the thread.
+  On Bitbucket Cloud a squash merge is not recognised. A clone whose
+  `refs/remotes/<remote>/HEAD` is missing has no known default branch;
+  `git remote set-head origin --auto` sets it. A linked pull request
+  that is still open shows here too, with its number, even when the default branch
+  has the commit already.
+- **Could not make sure it can bring it back**: it is on no branch, or another
+  thread was opened in the folder that rein did not make it for.
+- **Outside the folders rein puts worktrees in now**: the location was changed
+  since. Remove it yourself in the list above.
+
+rein never forces a removal here, and never removes your own worktrees or a
+subagent's.
 
 ## Going on after the worktree was removed
 
@@ -358,7 +463,8 @@ in Settings, `git worktree remove`, or deleted by hand), the next message checks
 the same branch out at the same path before the agent starts. Submodules, the
 project's checkout hook and its `runOnWorktreeCreate` actions run as for a new
 worktree, since what they installed went with the folder; uncommitted changes
-do not come back. A strip above the composer says the worktree is gone, and
+do not come back. Code from a fork comes back [without any of that](#code-from-a-fork). A strip
+above the composer says the worktree is gone, and
 **Restore now** brings it back without a message
 ([ADR-264](decisions.md#adr-264-a-thread-whose-worktree-was-removed-gets-it-back-and-nobody-else-loses-anything)).
 
@@ -416,6 +522,9 @@ submodule. The strip says what is in it, and you choose:
 - **Remove anyway.** Everything in the folder is deleted, and the next message checks the branch
   that the strip names out afresh. Unlock the worktree first if git has it locked.
 - **Move to project…** The thread goes on in a project's own folder.
+
+[Code from a fork](#code-from-a-fork) stays held whichever you choose: what starts over runs nothing either, and
+only **Run setup…** releases it.
 
 An app from before this version shows the reason without the first choice. Remove the worktree in
 **Settings → Worktrees** there, or update the app. The setup actions run once, after the checkout

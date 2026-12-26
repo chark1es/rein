@@ -36,6 +36,11 @@ enum Request {
         repo: String,
         #[serde(default)]
         harness: Option<rein_protocol::HarnessKind>,
+        /// The code is a stranger's (ADR-266). Answered with
+        /// [`Answer::ForeignProjects`], so an older computer, which would run
+        /// its setup there, shows itself.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        foreign: bool,
     },
     Chunk {
         id: String,
@@ -54,6 +59,8 @@ enum Request {
 #[derive(Serialize, Deserialize)]
 enum Answer {
     Projects(Vec<MoveProject>),
+    /// The same, from a computer that runs nothing of a stranger's code.
+    ForeignProjects(Vec<MoveProject>),
     Received,
     Published(ThreadId),
     Refused(Failure),
@@ -65,6 +72,20 @@ struct Manifest {
     project: String,
     branch: String,
     conversation: Conversation,
+}
+
+/// The projects a computer offers a thread whose code is `foreign`, or not.
+fn projects_for(foreign: bool, answer: Answer) -> Result<Vec<MoveProject>, Failure> {
+    match (foreign, answer) {
+        (false, Answer::Projects(projects)) | (true, Answer::ForeignProjects(projects)) => {
+            Ok(projects)
+        }
+        // None there: whether it is too old does not matter.
+        (true, Answer::Projects(projects)) if projects.is_empty() => Ok(projects),
+        (true, Answer::Projects(_)) => Err(Failure::Update),
+        (_, Answer::Refused(reason)) => Err(reason),
+        _ => Err(Failure::Repository),
+    }
 }
 
 struct Upload {
@@ -97,6 +118,7 @@ impl SubagentManager {
             return Err(Failure::Harness);
         }
         let harness = meta.harness;
+        let foreign = meta.has_foreign_code();
         let repo =
             tokio::task::spawn_blocking(move || git::repository(Path::new(&meta.workspace_path)))
                 .await
@@ -119,14 +141,15 @@ impl SubagentManager {
                             Request::Options {
                                 repo,
                                 harness: Some(harness),
+                                foreign,
                             },
                         )
                         .await
+                        .and_then(|answer| projects_for(foreign, answer))
                     {
-                        Ok(Answer::Projects(projects)) if projects.is_empty() => return None,
-                        Ok(Answer::Projects(projects)) => (projects, None),
-                        Ok(Answer::Refused(reason)) | Err(reason) => (vec![], Some(reason)),
-                        _ => return None,
+                        Ok(projects) if projects.is_empty() => return None,
+                        Ok(projects) => (projects, None),
+                        Err(reason) => (vec![], Some(reason)),
                     };
                     Some(MoveTarget {
                         computer,
@@ -243,19 +266,22 @@ impl Inner {
         })
         .await
         .map_err(|_| Failure::Git)??;
-        match self
+        let foreign = conversation.foreign;
+        let answer = self
             .move_call(
                 &attempt.computer,
                 Request::Options {
                     repo: repo.clone(),
                     harness: Some(conversation.harness),
+                    foreign,
                 },
             )
-            .await?
+            .await?;
+        if !projects_for(foreign, answer)?
+            .iter()
+            .any(|p| p.id == project)
         {
-            Answer::Projects(projects) if projects.iter().any(|p| p.id == project) => {}
-            Answer::Refused(reason) => return Err(reason),
-            _ => return Err(Failure::Repository),
+            return Err(Failure::Repository);
         }
         let bytes = tokio::task::spawn_blocking(move || {
             let (branch, bundle) = git::pack(Path::new(&workspace), &repo)?;
@@ -436,7 +462,11 @@ impl Inner {
         let request: Request =
             serde_json::from_value(params["request"].clone()).map_err(|_| unknown())?;
         let answer = match request {
-            Request::Options { repo, harness } => match self.matching(&repo).await {
+            Request::Options {
+                repo,
+                harness,
+                foreign,
+            } => match self.matching(&repo).await {
                 Err(reason) => Answer::Refused(reason),
                 Ok(projects) => {
                     if !projects.is_empty()
@@ -444,6 +474,8 @@ impl Inner {
                         && let Err(reason) = self.threads.check_move_harness(kind).await
                     {
                         Answer::Refused(reason)
+                    } else if foreign {
+                        Answer::ForeignProjects(projects)
                     } else {
                         Answer::Projects(projects)
                     }
@@ -601,6 +633,48 @@ mod tests {
         assert!(matches!(
             outcome(answer.map_err(|_| Failure::Update)),
             Some(Err(Failure::Unknown))
+        ));
+    }
+
+    /// An older computer ignores the question about a stranger's code and
+    /// would run its setup, so such a thread waits for its update.
+    #[test]
+    fn thread_move_of_a_forks_code_needs_a_computer_that_holds_its_setup() {
+        let project = || MoveProject {
+            id: "p".into(),
+            path: "/code/api".into(),
+        };
+        let offered = |foreign, answer| projects_for(foreign, answer).map(|found| found.len());
+        assert_eq!(
+            offered(true, Answer::Projects(vec![project()])),
+            Err(Failure::Update)
+        );
+        assert_eq!(offered(true, Answer::Projects(vec![])), Ok(0));
+        assert_eq!(
+            offered(true, Answer::ForeignProjects(vec![project()])),
+            Ok(1)
+        );
+        assert_eq!(offered(false, Answer::Projects(vec![project()])), Ok(1));
+        assert_eq!(
+            offered(true, Answer::Refused(Failure::Dirty)),
+            Err(Failure::Dirty)
+        );
+
+        // The question is left out for other threads, as before, and an older
+        // computer's own question reads as one about such a thread.
+        let ask = |foreign| {
+            serde_json::to_value(Request::Options {
+                repo: "r".into(),
+                harness: None,
+                foreign,
+            })
+            .unwrap()
+        };
+        assert!(ask(false).get("foreign").is_none());
+        assert_eq!(ask(true)["foreign"], true);
+        assert!(matches!(
+            serde_json::from_value::<Request>(ask(false)).unwrap(),
+            Request::Options { foreign: false, .. }
         ));
     }
 

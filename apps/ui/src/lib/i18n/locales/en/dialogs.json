@@ -118,6 +118,14 @@
       "retry": "Try again",
       "local": "Start from local branch"
     },
+    "pull": {
+      "note": "Starts on #{{number}}, {{title}}",
+      "remove": "Start without this pull request",
+      "unsupported": "rein on this computer is too old to start on a pull request. Update it, or start without #{{number}}.",
+      "aside": "The draft that was here is in the stash. Press {{shortcut}} in an empty draft to bring it back.",
+      "notReplaced": "This project already has a draft, and it couldn't be stashed. Start it or clear it, then choose Work on this PR again.",
+      "starting": "This project's draft is still starting. Choose Work on this PR again once it has."
+    },
     "chooser": {
       "title": "New thread in…",
       "description": "Choose the project for the new thread, start a chat with no project, or add a project.",
@@ -141,7 +149,9 @@
     },
     "startedInBackground": "Started “{{title}}”. Keep drafting.",
     "backgroundStashed": "“{{title}}” didn't start, so it's in this draft's stash. Press {{shortcut}} in an empty draft to bring it back.",
-    "backgroundAppended": "“{{title}}” didn't start. The stash is full, so it's below this draft's text."
+    "backgroundReturned": "“{{title}}” didn't start, so it's back in its project's draft.",
+    "moveKept": "There was a draft here already, so yours stayed on the other computer.",
+    "filesStayed": "Files don't move between computers, so they stayed in the draft on the other one. Attach them here again."
   },
   "git": {
     "failed": "The git action did not finish.",

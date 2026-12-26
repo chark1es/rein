@@ -273,7 +273,11 @@
     "restoreTitle": "Recuperar el prompt guardado aparte",
     "stashedCount": "Guardados aparte · {{count, number}}",
     "full": "Ya hay {{count, number}} prompts guardados aparte aquí. Recupera uno antes de guardar otro.",
-    "failed": "No se pudo guardar aparte este prompt, así que sigue en el cuadro."
+    "failed": "No se pudo guardar aparte este prompt, así que sigue en el cuadro.",
+    "held": "El almacenamiento de este dispositivo está lleno o bloqueado, así que solo estará ahí hasta que cierres o recargues rein.",
+    "files": "Hay un archivo sin subir, así que este prompt no se puede guardar aparte. Espera a que termine o quítalo.",
+    "changed": "Este borrador se cambió en otra ventana. Vuelve a abrirlo para verlo.",
+    "apart": "«{{title}}» está guardado aparte en él."
   },
   "dictation": {
     "start": "Dictar",

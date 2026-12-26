@@ -358,6 +358,7 @@ async fn an_idle_send_whose_queue_front_runs_ends_on_its_startup_limit() {
             item_id: None,
             automatic: false,
             replaces_binding: false,
+            scheduled: None,
         });
 
     let pause = install_pause(&manager);

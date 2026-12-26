@@ -14,6 +14,35 @@ function permissions(): string[] {
   );
 }
 
+describe("the hardware Google Play asks for", () => {
+  it("is never a camera or a microphone: pairing by link and typing work without", () => {
+    for (const feature of [
+      "android.hardware.camera",
+      "android.hardware.camera.any",
+      "android.hardware.camera.autofocus",
+      "android.hardware.microphone",
+    ]) {
+      const tag = MANIFEST.match(
+        new RegExp(`<uses-feature\\s+android:name="${feature.replaceAll(".", "\\.")}"[^>]*>`),
+      )?.[0];
+      expect(tag, feature).toContain('android:required="false"');
+    }
+  });
+
+  it("overrides the scanner plugin, whose own manifest requires a camera", () => {
+    // The merger keeps "required" from either manifest unless told to replace.
+    expect(MANIFEST).toMatch(
+      /android\.hardware\.camera\.any"\s+android:required="false"\s+tools:node="replace"/,
+    );
+  });
+
+  it("may look for a camera app, which Take photo needs from Android 11", () => {
+    expect(MANIFEST).toMatch(
+      /<queries>\s*<intent>\s*<action android:name="android\.media\.action\.IMAGE_CAPTURE" \/>/,
+    );
+  });
+});
+
 describe("the Android app's permissions", () => {
   it("declares both permissions wry asks for before it lets the webview record", () => {
     // wry's RustWebChromeClient requests RECORD_AUDIO and MODIFY_AUDIO_SETTINGS

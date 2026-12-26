@@ -1,4 +1,5 @@
-import type { HostId } from "@/gen";
+import type { HostId, RuntimeMode } from "@/gen";
+import type { ComposerReference } from "@/lib/composerReferences";
 import type { NewThreadDraftSubmission } from "@/lib/newThreadDraft";
 import type { CreateThreadInput } from "@/lib/store/appStore";
 
@@ -22,6 +23,10 @@ export type PendingDraftStart = {
    * again after a reload takes exactly those chips out of the draft.
    */
   attachmentKeys?: string[];
+  /** The draft's chips the start carries, for the same reason. */
+  references?: ComposerReference[];
+  /** The permission mode picked for the draft, when one was. */
+  pickedMode?: RuntimeMode;
   at: number;
 };
 

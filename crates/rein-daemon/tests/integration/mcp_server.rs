@@ -460,6 +460,24 @@ async fn the_hub_lists_rein_tools_and_reports_unknown_tools() {
             "{expected} missing"
         );
     }
+    // Merging, reviewing and closing are a person's (ADR-266).
+    let mut pull_tools: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool.contains("pull") || tool.contains("merge"))
+        .map(String::as_str)
+        .collect();
+    pull_tools.sort_unstable();
+    assert_eq!(
+        pull_tools,
+        [
+            "rein__link_pull_request",
+            "rein__list_forge_pull_requests",
+            "rein__list_thread_pull_requests",
+            "rein__unlink_pull_request",
+            "rein__unwatch_pull_request",
+            "rein__watch_pull_request",
+        ]
+    );
     let unknown = call_tool(
         &client,
         &daemon.mcp_url(),

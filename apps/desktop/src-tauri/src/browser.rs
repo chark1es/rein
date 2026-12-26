@@ -36,6 +36,8 @@
 //!   on), and files dropped on a page never reach Tauri.
 //! - While a page has the keyboard the shell takes only the chords the view
 //!   asked for (`browser_keys.rs`, ADR-259); no page script takes part.
+//! - Find on page asks the webview itself (`browser_find.rs`, ADR-271); the
+//!   view hears whether and how often the text is there, never the page's words.
 //! - A tab of a thread on another computer may send its loopback names to a
 //!   SOCKS listener of the shell (`proxy`, ADR-216, `browser_socks.rs`), so
 //!   its pages keep their `localhost` address. WebView2 takes it as browser
@@ -228,6 +230,8 @@ pub struct Capabilities {
     /// as `localhost`. Left out where every loopback name goes through.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socks_hosts: Option<Vec<&'static str>>,
+    /// Whether `browser_find` finds text in a tab's page (ADR-271).
+    pub find: bool,
 }
 
 /// News about a tab, sent to the main view only.
@@ -279,6 +283,13 @@ pub enum TabEvent {
         tab: String,
         chord: String,
     },
+    /// How many matches the text of `browser_find` has, and which one the page
+    /// shows, counted from 1 (Windows).
+    Found {
+        tab: String,
+        current: Option<u32>,
+        total: u32,
+    },
 }
 
 /// What became of a file a page sent.
@@ -316,6 +327,7 @@ pub fn browser_capabilities<R: Runtime>(app: AppHandle<R>) -> Capabilities {
         socks,
         socks_hosts: (socks && crate::browser_url::PROXY_NAMES_ONLY)
             .then(|| crate::browser_url::PROBED_HOSTS.to_vec()),
+        find: cfg!(any(target_os = "macos", windows)),
     }
 }
 
@@ -549,7 +561,7 @@ fn mac_user_agent() -> Option<String> {
 
 /// The macOS major version, for the data store rule below.
 #[cfg(target_os = "macos")]
-fn macos_major() -> isize {
+pub(crate) fn macos_major() -> isize {
     objc2_foundation::NSProcessInfo::processInfo()
         .operatingSystemVersion()
         .majorVersion
@@ -805,6 +817,8 @@ pub async fn browser_open<R: Runtime>(
         };
         apply_layout(&webview, &layout);
         crate::browser_keys::watch(&app, &webview, &tab);
+        #[cfg(windows)]
+        crate::browser_find::watch(&app, &webview, &tab);
         #[cfg(target_os = "macos")]
         if let Some((key, forward)) = socks {
             let persistent = !ephemeral;
@@ -1083,6 +1097,28 @@ pub fn browser_focus<R: Runtime>(app: AppHandle<R>, tab: String) -> Result<(), S
     }
 }
 
+/// Runs `script` in a page and answers with its result as JSON text.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) async fn evaluate<R: Runtime>(
+    webview: &tauri::Webview<R>,
+    script: String,
+) -> Result<String, String> {
+    let (send, answer) = tokio::sync::oneshot::channel::<String>();
+    let send = Mutex::new(Some(send));
+    webview
+        .eval_with_callback(script, move |result| {
+            if let Some(send) = send.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                let _ = send.send(result);
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    match tokio::time::timeout(EVAL_WAIT, answer).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(_)) => Err("the tab closed".into()),
+        Err(_) => Err("the page did not answer in time".into()),
+    }
+}
+
 /// Runs one of the view's scripts (the element picker, the accessibility
 /// snapshot, an agent's click or typing) in a tab and answers with its
 /// result as JSON text. The script must return a JSON-serialisable value
@@ -1099,25 +1135,37 @@ pub async fn browser_eval<R: Runtime>(
         if script.len() > MAX_SCRIPT {
             return Err(format!("a script may be at most {MAX_SCRIPT} bytes"));
         }
-        let webview = tab_webview(&app, &tab)?;
-        let (send, answer) = tokio::sync::oneshot::channel::<String>();
-        let send = Mutex::new(Some(send));
-        webview
-            .eval_with_callback(script, move |result| {
-                if let Some(send) = send.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                    let _ = send.send(result);
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        match tokio::time::timeout(EVAL_WAIT, answer).await {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(_)) => Err("the tab closed".into()),
-            Err(_) => Err("the page did not answer in time".into()),
-        }
+        evaluate(&tab_webview(&app, &tab)?, script).await
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (app, tab, script);
+        unsupported()
+    }
+}
+
+/// Finds `text` in a tab's page: a new search when `fresh` (the text
+/// changed, or the page did), else the next match, or the one before when
+/// `back`. Empty text ends the search. Answers whether there is one; nothing
+/// when the search counts its matches and reports them (`TabEvent::Found`).
+#[tauri::command]
+pub async fn browser_find<R: Runtime>(
+    app: AppHandle<R>,
+    tab: String,
+    text: String,
+    back: bool,
+    fresh: bool,
+) -> Result<Option<bool>, String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        if text.len() > crate::browser_find::MAX_TEXT {
+            return Err("that is too long to find".into());
+        }
+        crate::browser_find::find(&tab_webview(&app, &tab)?, &tab, text, back, fresh).await
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, tab, text, back, fresh);
         unsupported()
     }
 }

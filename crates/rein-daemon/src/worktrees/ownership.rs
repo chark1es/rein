@@ -132,15 +132,25 @@ pub(crate) fn minted(id: &str) -> Option<i64> {
 /// clone takes minutes, and somebody can put another checkout, or a plain
 /// folder, at the path meanwhile. Nothing is done in that one, and nothing about
 /// it recorded.
-pub(crate) fn made_at(path: &Path, token: &str) -> Result<git::CheckoutAt, String> {
-    git::checkout_at(path)
+///
+/// With `foreign` its code is a stranger's, and the mark that holds it back is
+/// looked at together with the token (ADR-266).
+pub(crate) fn made_at(path: &Path, token: &str, foreign: bool) -> Result<git::CheckoutAt, String> {
+    let found = git::checkout_at(path)
         .filter(|found| token_of(&found.admin).as_deref() == Some(token))
         .ok_or_else(|| {
             format!(
                 "something else took the place of the worktree at {} while it was made, and was left as it is",
                 path.display()
             )
-        })
+        })?;
+    if foreign && !git::is_marked(&found.admin) {
+        return Err(format!(
+            "the worktree at {} lost the mark that holds a fork's code back while it was made",
+            path.display()
+        ));
+    }
+    Ok(found)
 }
 
 /// Whoever says a checkout is theirs, with what rein recorded for them.

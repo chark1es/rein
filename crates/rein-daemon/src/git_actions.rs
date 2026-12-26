@@ -372,6 +372,7 @@ pub async fn status_with_repo(
     if let Some(missing) = manager.missing_worktree(thread_id).await {
         return Ok(GitThreadStatus {
             missing_worktree: Some(missing),
+            setup_held: manager.setup_held(thread_id).await,
             ..GitThreadStatus::default()
         });
     }
@@ -390,6 +391,7 @@ async fn status_for(
 ) -> Result<GitThreadStatus, GitActionError> {
     let prefix = naming.branch_prefix.clone();
     let mut status = status_coalesced(workspace.clone(), naming).await?;
+    status.setup_held = manager.setup_held(thread_id).await;
     let title = manager
         .thread_summary(thread_id)
         .await
@@ -1339,9 +1341,10 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
         default_branch,
         staged_renames,
         can_pull: true,
-        // Needs the thread's title and the settings (see [`status_for`]).
+        // These need the thread, and the settings (see [`status_for`]).
         suggested_branch: None,
         missing_worktree: None,
+        setup_held: false,
     })
 }
 
@@ -3188,7 +3191,7 @@ static FETCHES: std::sync::LazyLock<std::sync::Mutex<FetchSlots>> =
 /// default branch, unless that happened within [`fetch_wait`]. Requests that
 /// arrive together share one fetch: the later ones wait for it, then find it
 /// recent. Only branches the repository already tracks are asked for.
-fn fetch_when_due(workspace: &Path) {
+pub(crate) fn fetch_when_due(workspace: &Path) {
     let Some(branch) = current_branch(workspace) else {
         return;
     };
@@ -4445,13 +4448,11 @@ fn git_read_capped(
     max_bytes: usize,
 ) -> Result<(Vec<u8>, bool), GitActionError> {
     use std::process::Stdio;
-    let mut command = git::git_command();
+    let mut command = git::command_in(workspace);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index.path());
     }
     command
-        .arg("-C")
-        .arg(workspace)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

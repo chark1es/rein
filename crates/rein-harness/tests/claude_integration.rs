@@ -24,6 +24,7 @@ async fn real_claude_code_round_trip() {
 
     let workspace = tempfile::tempdir().expect("tempdir");
     let spec = SessionSpec {
+        foreign: false,
         session_instructions: None,
         stable_instructions: None,
         prompt_suggestions: None,

@@ -46,6 +46,13 @@ import {
   loadHarnessCommandList,
   useCachedGoalSupport,
 } from "@/features/composer/menuSources";
+import {
+  bringBack,
+  isSlotOccupied,
+  readSlot,
+  setAside,
+  slotStashKey,
+} from "@/features/drafts/slot";
 import { GoalChip } from "@/features/goals/GoalChip";
 import {
   goalActionLabel,
@@ -101,12 +108,12 @@ import { useActiveLocale } from "@/lib/i18n";
 import { chordFromEvent, matchCommand, useShortcutTitle } from "@/lib/keybindings";
 import { openPhonePanel } from "@/lib/phonePanels";
 import {
+  isOccupied,
+  keepStash,
   MAX_STASHES,
-  popStash,
   pushStash,
   readStashes,
   stashAction,
-  stashKey,
   useStashes,
 } from "@/lib/promptStash";
 import { showComposer } from "@/lib/shownComposers";
@@ -322,7 +329,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     () => readReferences(draftRefsKey),
     () => readReferences(draftRefsKey),
   );
-  const draftStashKey = stashKey("thread", summary.host, summary.thread_id);
+  const draftSlot = useMemo(
+    () => ({ scope: "thread" as const, host: summary.host, target: summary.thread_id }),
+    [summary.host, summary.thread_id],
+  );
+  const draftStashKey = slotStashKey(draftSlot);
   const stashes = useStashes(draftStashKey);
 
   const online = connection === "online";
@@ -1076,23 +1087,17 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (advance && isOpenThread(submittedThread)) advance();
   };
 
-  /**
-   * Puts the changed text of a queued message aside for another one: into the
-   * stash, or below the thread's draft when the stash is full.
-   */
+  /** Puts the changed text of a queued message in the stash: another text has the box. */
+  const stashEdit = useCallback(
+    (edited: string, title: string) => {
+      const entry = { text: edited, attachments: [], references: [], at: Date.now() };
+      const stored = keepStash(draftStashKey, entry);
+      pushToast({ variant: "info", title, ...(stored ? {} : { description: t("stash.held") }) });
+    },
+    [draftStashKey, t],
+  );
   const keepEditAside = (text: string) => {
-    if (!text.trim()) return;
-    const entry = { text, attachments: [], references: [], at: Date.now() };
-    if (pushStash(draftStashKey, entry)) {
-      pushToast({ variant: "info", title: t("edit.stashedOther") });
-      return;
-    }
-    writeThreadDraft(
-      summary.host,
-      summary.thread_id,
-      belowDraft(readThreadDraft(summary.host, summary.thread_id), text),
-    );
-    toastAddedToDraft();
+    if (text.trim()) stashEdit(text, t("edit.stashedOther"));
   };
 
   const beginEdit = (message: QueuedMessage) => {
@@ -1149,20 +1154,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       const stored = readThreadDraftEntry(summary.host, summary.thread_id);
       let next: string | null = null;
       if (edited?.trim()) {
-        if (!stored.text.trim()) next = edited;
-        else if (
-          pushStash(draftStashKey, {
-            text: edited,
-            attachments: [],
-            references: [],
-            at: Date.now(),
-          })
-        ) {
-          pushToast({ variant: "info", title: t("edit.stashed") });
-        } else {
-          // The stash is full: both stay in the box rather than one going.
-          next = belowDraft(stored.text, edited);
-        }
+        if (!isSlotOccupied(draftSlot)) next = edited;
+        else stashEdit(edited, t("edit.stashed"));
       }
       // Text that becomes the draft closes a recall opened over the message:
       // a send must clear what it sent.
@@ -1170,7 +1163,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       revision.current =
         next === null ? stored.revision : writeThreadDraft(summary.host, summary.thread_id, next);
     },
-    [summary.host, summary.thread_id, draftStashKey, showText, t],
+    [summary.host, summary.thread_id, draftSlot, stashEdit, showText, t],
   );
 
   /** Leaves edit mode and either restores the draft or hands the text back. */
@@ -1302,50 +1295,44 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    */
   const toggleStash = () => {
     if (editing || sending) return;
-    const action = stashAction(
-      { text, attachments: attachments.attachments, references },
-      readStashes(draftStashKey).length,
-    );
-    if (action === "none") return;
-    if (action === "stash") {
-      // A recalled prompt is on screen, not the draft: stash the recalled
-      // text alone. The tray and chips belong to the draft recall preserved,
-      // so they stay with it.
-      const recalled = box.history.current.index >= 0;
-      // Files still uploading or failed cannot be kept by reference.
-      if (!recalled && (attachments.uploading || attachments.failed)) return;
-      const kept = pushStash(draftStashKey, {
-        text,
-        attachments: recalled ? [] : attachments.attachments,
-        references: recalled ? [] : [...references],
-        at: Date.now(),
+    const sayNotStashed = (uploading = false) => {
+      const full = readStashes(draftStashKey).length >= MAX_STASHES;
+      pushToast({
+        variant: "error",
+        title: uploading
+          ? t("stash.files")
+          : full
+            ? t("stash.full", { count: MAX_STASHES })
+            : t("stash.failed"),
       });
-      // A full list, or a stash that can't be read back, leaves the box as it was.
-      if (!kept) {
-        const full = readStashes(draftStashKey).length >= MAX_STASHES;
-        pushToast({
-          variant: "error",
-          title: full ? t("stash.full", { count: MAX_STASHES }) : t("stash.failed"),
-        });
-        return;
-      }
-      if (recalled) {
-        // The draft recall preserved in storage comes back, with its files
-        // and chips untouched.
-        box.show(readThreadDraft(summary.host, summary.thread_id));
-      } else {
-        update("");
-        attachments.clear();
-        setReferences([]);
-      }
+    };
+    /** The box follows the thread's stored draft. */
+    const showStored = () => {
+      const stored = readThreadDraftEntry(summary.host, summary.thread_id);
+      box.show(stored.text);
+      revision.current = stored.revision;
       requestAnimationFrame(autosize);
+    };
+    if (box.history.current.index >= 0) {
+      // A recalled prompt is on screen, not the draft: stash the recalled
+      // text alone. The draft recall preserved in storage comes back whole.
+      const recalled = { text, attachments: [], references: [], at: Date.now() };
+      if (pushStash(draftStashKey, recalled)) showStored();
+      else sayNotStashed();
       return;
     }
-    const saved = popStash(draftStashKey);
-    if (!saved) return;
-    update(saved.text);
-    attachments.restore(saved.attachments);
-    setReferences(saved.references);
+    const { draft, keys } = readSlot(draftSlot);
+    const action = stashAction({ ...draft, attachments: keys }, readStashes(draftStashKey).length);
+    if (action === "none") return;
+    if (action === "stash") {
+      if (setAside(draftSlot)) showStored();
+      else sayNotStashed(keys.length > draft.attachments.length);
+      return;
+    }
+    const saved = bringBack(draftSlot);
+    if (saved === "stays") sayNotStashed();
+    if (saved === null || saved === "stays") return;
+    showStored();
     requestAnimationFrame(() => {
       const element = ref.current;
       if (!element) return;
@@ -1422,9 +1409,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         type="button"
         className="q-stash"
         onClick={toggleStash}
-        disabled={
-          text.trim().length > 0 || attachments.attachments.length > 0 || references.length > 0
-        }
+        disabled={isOccupied({ text, attachments: attachments.tasks, references })}
         title={stashTitle}
         aria-label={t("stash.restoreTitle")}
       >

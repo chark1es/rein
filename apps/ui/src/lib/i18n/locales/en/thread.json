@@ -274,6 +274,12 @@
   "code": {
     "copy": "Copy code"
   },
+  "diagram": {
+    "label": "Diagram",
+    "alt": "Mermaid diagram. Choose Code to read its source.",
+    "view": "Show as",
+    "code": "Code"
+  },
   "context": {
     "copyBranch": "Copy branch name"
   },
@@ -645,6 +651,17 @@
     "removeTitle": "Remove this worktree anyway?",
     "removeDescription": "Everything in {{path}} is deleted, ignored files, submodules and commits on no branch included. Its branches stay, and your next message checks {{branch}} out afresh. This can't be undone.",
     "unseen": "rein could not look through all of it; a worktree of another repository inside would be lost with it."
+  },
+  "worktreeSetup": {
+    "menu": "Run setup…",
+    "held": "Not run: this code is from a fork",
+    "running": "Running setup…",
+    "title": "Run this fork’s setup?",
+    "about": "Thread: {{title}}.",
+    "body": "This code comes from somebody else’s fork. Its checkout hook, its submodules and the setup in its rein.json run on this computer, now and each time this worktree is checked out again. Its Git LFS files are fetched, and from then on git runs its hooks and filters here. The project’s agent configuration becomes active too: its settings, hooks, permission rules, plugins and MCP servers can run commands without asking. Actions that run when a thread settles do too.",
+    "run": "Run setup",
+    "done": "The fork’s setup ran",
+    "failed": "Couldn’t run the setup"
   },
   "message": {
     "copy": "Copy message",

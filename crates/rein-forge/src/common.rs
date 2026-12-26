@@ -146,6 +146,16 @@ pub fn repo_info_from(repo: &ForgeRepoRef, value: &Value) -> rein_protocol::Forg
     }
 }
 
+/// The head repository's full name when it is not `repo` (a fork). A deleted
+/// fork has no name left and counts as one.
+pub fn fork_name(repo: &ForgeRepoRef, head_repo: &Value) -> Option<String> {
+    match optional_text(head_repo, "full_name") {
+        Some(name) if name.eq_ignore_ascii_case(&repo.full_name()) => None,
+        Some(name) => Some(name),
+        None => Some("unknown".to_owned()),
+    }
+}
+
 /// Refuses a request from another repository on a forge rein does not open
 /// cross-repository requests on (GitLab, Bitbucket Cloud, Azure DevOps). The
 /// daemon never resolves a fork base there, so this only stops a client that

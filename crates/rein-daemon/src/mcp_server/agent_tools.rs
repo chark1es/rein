@@ -1200,6 +1200,7 @@ impl AgentToolsProvider {
             runtime_mode: summary.runtime_mode,
             prompt,
             schedule: ScheduleSpec::Webhook,
+            webhook_filters: None,
             timezone: String::new(),
             destination: ScheduleDestination::ContinueThread,
             enabled: true,

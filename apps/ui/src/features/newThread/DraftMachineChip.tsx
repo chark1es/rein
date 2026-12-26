@@ -4,14 +4,17 @@ import { type ReactNode, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
 import { placesOf, useProjectGroups } from "@/features/projects/store";
+import type { CarriedDraft } from "@/features/threads/draftGroupDrop";
 import { moveDraftTo } from "@/features/threads/groups";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
 import { projectKey } from "@/lib/grouping";
+import { isOccupied } from "@/lib/promptStash";
 import {
   chatPlaces,
   connectedMachines,
   type NewThreadPlace,
   type NewThreadTarget,
+  rescopeThreadId,
   useApp,
 } from "@/lib/store/appStore";
 
@@ -45,13 +48,13 @@ export function machineTrigger(phone: boolean, t: TFunction<"dialogs">) {
  */
 export function DraftMachineChip({
   preset,
-  text,
+  draft,
   fallback,
   phone = false,
 }: {
   preset: NewThreadTarget | null;
-  /** What is typed now, carried to the other computer's empty draft. */
-  text: string;
+  /** The draft on screen, carried whole to the other computer's empty draft. */
+  draft: CarriedDraft;
   fallback: ReactNode;
   /** Named the way the phone's heading names it. */
   phone?: boolean;
@@ -123,11 +126,22 @@ export function DraftMachineChip({
         if (value === "" || value === focus) return;
         const place = places.find((candidate) => candidate.machine === value);
         if (!place) return;
+        // A thread is named from the computer in front, which changes.
+        const references = (draft.references ?? []).map((chip) =>
+          chip.kind === "thread"
+            ? { ...chip, threadId: rescopeThreadId(chip.threadId, focus, value) ?? chip.threadId }
+            : chip,
+        );
+        const carries = isOccupied({
+          ...draft,
+          references,
+          attachments: Array(draft.filesLeft ?? 0),
+        });
         // **New thread in group** (ADR-145): the group comes along.
         moveDraftTo(place, {
           places,
           ...(projectKeyForMemory ? { project: projectKeyForMemory } : {}),
-          ...(text.trim() ? { carry: text } : {}),
+          ...(carries ? { carry: { ...draft, references } } : {}),
         });
       }}
     />
