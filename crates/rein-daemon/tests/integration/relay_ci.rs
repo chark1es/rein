@@ -9,9 +9,10 @@
 //! Noise transport and the shipping multipath client.
 //!
 //! Ignored by default because they need Postgres. The `rust-test-integration` CI job
-//! sets `REIN_TEST_DATABASE_URL` and runs this binary with `--ignored
-//! --test-threads=1`; the OrbitID suite stays the full end-to-end run
-//! (`scripts/test-remote.sh`).
+//! sets `REIN_TEST_DATABASE_URL` and runs them through
+//! `scripts/ci-postgres-tests.sh`. By hand, keep the `relay_ci::` filter: other
+//! ignored tests in this program spend tokens. The OrbitID suite stays the full
+//! end-to-end run (`scripts/test-remote.sh`).
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;

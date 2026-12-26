@@ -6,7 +6,7 @@
 //! endpoint to the harness, and a real model can call `rein__echo`.
 //!
 //! ```text
-//! cargo test -p rein-daemon --test e2e_mcp -- --ignored --nocapture
+//! cargo test -p rein-daemon --test integration e2e_mcp:: -- --ignored --nocapture
 //! ```
 
 use std::collections::VecDeque;

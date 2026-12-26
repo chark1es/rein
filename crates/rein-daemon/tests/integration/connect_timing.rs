@@ -2,7 +2,7 @@
 //!
 //! Run explicitly (ignored by default):
 //! ```sh
-//! cargo test -p rein-daemon --test connect_timing -- --ignored --nocapture --test-threads=1
+//! cargo test -p rein-daemon --test integration connect_timing:: -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! For relay benchmarks (`t2_relay_connect_timing`, `t3c_relay_restart_timing`),

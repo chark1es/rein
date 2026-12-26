@@ -4,7 +4,7 @@
 //! with:
 //!
 //! ```text
-//! cargo test -p rein-daemon --test e2e_claude -- --ignored --nocapture
+//! cargo test -p rein-daemon --test integration e2e_claude:: -- --ignored --nocapture
 //! ```
 //!
 //! The test boots the real daemon stack (built-in harness registry, SQLite

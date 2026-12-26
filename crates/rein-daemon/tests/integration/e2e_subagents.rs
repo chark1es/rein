@@ -3130,8 +3130,8 @@ async fn a_restart_that_fails_a_subagent_wakes_its_parent_once() {
 /// tokens.
 ///
 /// ```text
-/// cargo test -p rein-daemon --test e2e_subagents -- --ignored --nocapture \
-///     real_claude_delegates_to_codex
+/// cargo test -p rein-daemon --test integration -- --ignored --nocapture --exact \
+///     e2e_subagents::real_claude_delegates_to_codex
 /// ```
 #[tokio::test]
 #[ignore = "spawns real Claude Code and Codex processes and spends tokens"]

@@ -631,7 +631,7 @@ pairing, relay thread creation, direct-to-relay failover and revocation):
 ```
 
 The script starts both stacks on free ports, runs the ignored
-`crates/rein-daemon/tests/remote.rs` end-to-end test, and always removes its containers and
+`crates/rein-daemon/tests/integration/remote.rs` end-to-end test, and always removes its containers and
 volumes with `compose down -v`.
 
 Build and publish the image directly (the release workflow does this for both architectures):

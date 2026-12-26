@@ -2038,7 +2038,7 @@ async fn unimplemented_requests_and_bad_hello_have_clear_errors() {
     client.hello().await;
 
     // MCP list is implemented in phase 4 and starts empty. Real coverage of
-    // the MCP operations lives in `tests/mcp.rs`.
+    // the MCP operations lives in `tests/integration/mcp.rs`.
     match client.request(ClientRequest::McpList).await.expect("list") {
         ResponseBody::McpServers { servers } => assert!(servers.is_empty()),
         other => panic!("unexpected MCP response: {other:?}"),
