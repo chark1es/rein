@@ -29,8 +29,14 @@ use crate::common::{
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, header_u64};
+use crate::pulls::{check_head, full_sha};
 use crate::remote::{api_base_url, validate_base_url};
-use crate::{Forge, ForgeViewer, PrPage};
+use crate::signals::{gitlab_train_removal, optional};
+use crate::{Forge, ForgeViewer, MergeQueueHistory, MergeQueueRemoval, PrPage, PrWatchSignals};
+
+mod artifacts;
+mod pr_actions;
+mod pr_review;
 
 /// Job pages read when GitLab states no total (100 jobs each). Without a
 /// total, more pages than this is an error.
@@ -221,6 +227,156 @@ impl GitLabClient {
     async fn fetch_mr(&self, repo: &ForgeRepoRef, number: u32) -> Result<Value> {
         self.http.get_json(&self.mr_url(repo, number)).await
     }
+
+    /// The pipeline of the merge request's head commit `sha`, or `Null`.
+    ///
+    /// Right after a push GitLab can still name the previous commit's
+    /// pipeline, whose jobs say nothing about `sha`.
+    async fn head_pipeline(&self, repo: &ForgeRepoRef, mr: &Value, sha: &str) -> Result<Value> {
+        let named = &mr["head_pipeline"];
+        let of_another_commit = !sha.is_empty()
+            && named["sha"].as_str().is_some_and(|ran| ran != sha)
+            && !runs_on_merge_result(named);
+        if named["id"].as_u64().is_some() && !of_another_commit {
+            return Ok(named.clone());
+        }
+        let url = format!("{}/pipelines?sha={sha}&per_page=1", self.project_url(repo));
+        let value = self.http.get_json(&url).await?;
+        // No pipeline is an empty list; anything else is not an answer.
+        Ok(value
+            .as_array()
+            .ok_or_else(|| ForgeError::Parse("invalid GitLab pipeline list".into()))?
+            .first()
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+
+    /// A pipeline's jobs, or its own status when it lists none.
+    async fn pipeline_checks(
+        &self,
+        repo: &ForgeRepoRef,
+        pipeline: &Value,
+    ) -> Result<Vec<ForgeCheck>> {
+        let mut checks = Vec::new();
+        if let Some(id) = pipeline["id"].as_u64() {
+            let jobs_url = format!(
+                "{}/pipelines/{id}/jobs?per_page=100",
+                self.project_url(repo)
+            );
+            // Jobs this token may not list (hidden pipelines answer 403 or
+            // 404) leave the pipeline's own status, which already sums every
+            // job. Any other failure fails the read: a rate limit or a 5xx is
+            // not an empty job list.
+            let jobs = match self.job_pages(&jobs_url).await {
+                Ok(jobs) => jobs,
+                Err(ForgeError::NotFound(_) | ForgeError::Forbidden { .. }) => Vec::new(),
+                Err(error) => return Err(error),
+            };
+            for job in &jobs {
+                checks.push(map_job(job));
+            }
+        }
+        if checks.is_empty() && pipeline["status"].as_str().is_some() {
+            checks.push(map_pipeline(pipeline));
+        }
+        Ok(checks)
+    }
+
+    /// Refuses a pipeline that is not known to have tested commit `head`.
+    ///
+    /// A merged-results or merge-train pipeline runs on a merge commit GitLab
+    /// made, which has the head as a parent.
+    async fn check_pipeline_head(
+        &self,
+        repo: &ForgeRepoRef,
+        pipeline: &Value,
+        head: &str,
+    ) -> Result<()> {
+        if let Some(ran) = pipeline["sha"].as_str().filter(|sha| !sha.is_empty()) {
+            if ran.eq_ignore_ascii_case(head) {
+                return Ok(());
+            }
+            if runs_on_merge_result(pipeline) {
+                let url = format!("{}/repository/commits/{ran}", self.project_url(repo));
+                let commit = match self.http.get_json(&url).await {
+                    Ok(commit) => commit,
+                    Err(ForgeError::NotFound(_) | ForgeError::Forbidden { .. }) => Value::Null,
+                    Err(error) => return Err(error),
+                };
+                if commit["parent_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|parent| parent.eq_ignore_ascii_case(head))
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Err(ForgeError::Conflict(format!(
+            "the merge request's pipeline is not known to have run on {head}, so nothing was re-run; read the checks again"
+        )))
+    }
+
+    /// Retries the head pipeline's failed jobs. The pipeline whose jobs were
+    /// read is the one retried, whatever is pushed meanwhile.
+    async fn retry_head_pipeline(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        expected_head: Option<&str>,
+    ) -> Result<u32> {
+        validate_repo(repo)?;
+        let expected = expected_head.map(full_sha).transpose()?;
+        let mr = self.fetch_mr(repo, number).await?;
+        let sha = text(&mr, "sha");
+        if let Some(expected) = &expected {
+            check_head(expected, &sha, "re-run")?;
+        }
+        let pipeline = self.head_pipeline(repo, &mr, &sha).await?;
+        let id = pipeline["id"].as_u64().ok_or_else(|| {
+            ForgeError::Conflict("the merge request has no pipeline to retry".into())
+        })?;
+        // The expected SHA is optional, but the current MR is always the
+        // authority. A merge train can still name the previous head.
+        self.check_pipeline_head(repo, &pipeline, &sha).await?;
+        let checks = self.pipeline_checks(repo, &pipeline).await?;
+        let failed = finish_checks(repo, number, sha.clone(), checks).failed;
+        if failed == 0 {
+            return Err(ForgeError::Conflict(
+                "there are no failed checks to re-run".into(),
+            ));
+        }
+        // A push while the jobs were read makes them old news, even
+        // when no commit was supplied by the caller.
+        let mr = self.fetch_mr(repo, number).await?;
+        let current = text(&mr, "sha");
+        if let Some(expected) = &expected {
+            check_head(expected, &current, "re-run")?;
+        } else if !current.eq_ignore_ascii_case(&sha) {
+            return Err(ForgeError::Conflict(
+                "the merge request changed while reading jobs; read the checks again".into(),
+            ));
+        }
+        // Retry re-queues only the pipeline's failed jobs.
+        self.http
+            .post_json(
+                &format!("{}/pipelines/{id}/retry", self.project_url(repo)),
+                &json!({}),
+            )
+            .await?;
+        Ok(failed)
+    }
+}
+
+/// Whether a pipeline runs on the merge of the head into its target (merged
+/// results, merge trains), so its `sha` is not the head commit.
+fn runs_on_merge_result(pipeline: &Value) -> bool {
+    pipeline["ref"].as_str().is_some_and(|name| {
+        name.starts_with("refs/merge-requests/")
+            && (name.ends_with("/merge") || name.ends_with("/train"))
+    })
 }
 
 #[async_trait]
@@ -425,42 +581,45 @@ impl Forge for GitLabClient {
         validate_repo(repo)?;
         let mr = self.fetch_mr(repo, number).await?;
         let sha = mr["sha"].as_str().unwrap_or_default().to_owned();
-        let pipeline = if mr["head_pipeline"]["id"].as_u64().is_some() {
-            mr["head_pipeline"].clone()
-        } else {
-            let url = format!("{}/pipelines?sha={sha}&per_page=1", self.project_url(repo));
-            let value = self.http.get_json(&url).await?;
-            // No pipeline is an empty list; anything else is not an answer.
-            value
-                .as_array()
-                .ok_or_else(|| ForgeError::Parse("invalid GitLab pipeline list".into()))?
-                .first()
-                .cloned()
-                .unwrap_or(Value::Null)
-        };
-        let mut checks = Vec::new();
-        if let Some(id) = pipeline["id"].as_u64() {
-            let jobs_url = format!(
-                "{}/pipelines/{id}/jobs?per_page=100",
-                self.project_url(repo)
-            );
-            // Jobs this token may not list (hidden pipelines answer 403 or
-            // 404) leave the pipeline's own status, which already sums every
-            // job. Any other failure fails the read: a rate limit or a 5xx is
-            // not an empty job list.
-            let jobs = match self.job_pages(&jobs_url).await {
-                Ok(jobs) => jobs,
-                Err(ForgeError::NotFound(_) | ForgeError::Forbidden { .. }) => Vec::new(),
+        let pipeline = self.head_pipeline(repo, &mr, &sha).await?;
+        // The MR may still point at a previous merged-results pipeline.
+        // Only publish its jobs if it actually tested this head.
+        if !pipeline.is_null() {
+            match self.check_pipeline_head(repo, &pipeline, &sha).await {
+                Ok(()) => {}
+                Err(ForgeError::Conflict(_)) => {
+                    return Ok(finish_checks(repo, number, sha, Vec::new()));
+                }
                 Err(error) => return Err(error),
-            };
-            for job in &jobs {
-                checks.push(map_job(job));
             }
         }
-        if checks.is_empty() && pipeline["status"].as_str().is_some() {
-            checks.push(map_pipeline(&pipeline));
-        }
+        let checks = self.pipeline_checks(repo, &pipeline).await?;
         Ok(finish_checks(repo, number, sha, checks))
+    }
+
+    async fn watch_signals(&self, repo: &ForgeRepoRef, number: u32) -> Result<PrWatchSignals> {
+        validate_repo(repo)?;
+        let mr = self
+            .http
+            .get_json(&format!(
+                "{}?include_diverged_commits_count=true",
+                self.mr_url(repo, number)
+            ))
+            .await?;
+        if matches!(mr["state"].as_str(), Some("merged" | "closed")) {
+            return Ok(PrWatchSignals {
+                head_sha: optional_text(&mr, "sha"),
+                ..PrWatchSignals::default()
+            });
+        }
+        Ok(PrWatchSignals {
+            head_sha: optional_text(&mr, "sha"),
+            rebase_required: optional("rebase", self.rebase_required(repo, &mr).await)?,
+            // A blocking manual job is a job like any other, so the check
+            // list already names everything that waits.
+            approvals: Some(Vec::new()),
+            merge_queue: optional("merge train", self.merge_train_history(repo, number).await)?,
+        })
     }
 
     async fn list_commits(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeCommits> {
@@ -499,26 +658,17 @@ impl Forge for GitLabClient {
     }
 
     async fn rerun_failed_checks(&self, repo: &ForgeRepoRef, number: u32) -> Result<u32> {
-        validate_repo(repo)?;
-        let checks = self.list_checks(repo, number).await?;
-        let failed = checks.failed;
-        if failed == 0 {
-            return Err(ForgeError::Conflict(
-                "there are no failed checks to re-run".into(),
-            ));
-        }
-        let mr = self.fetch_mr(repo, number).await?;
-        let pipeline_id = mr["head_pipeline"]["id"].as_u64().ok_or_else(|| {
-            ForgeError::Conflict("the merge request has no pipeline to retry".into())
-        })?;
-        // Retry re-queues only the pipeline's failed jobs.
-        self.http
-            .post_json(
-                &format!("{}/pipelines/{pipeline_id}/retry", self.project_url(repo)),
-                &json!({}),
-            )
-            .await?;
-        Ok(failed)
+        self.retry_head_pipeline(repo, number, None).await
+    }
+
+    async fn rerun_failed_checks_at(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        expected_head: &str,
+    ) -> Result<u32> {
+        self.retry_head_pipeline(repo, number, Some(expected_head))
+            .await
     }
 
     async fn pr_actions(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePrActions> {
@@ -824,6 +974,14 @@ impl Forge for GitLabClient {
         crate::issues::gitlab::comment(&self.http, &self.api, repo, number, body).await
     }
 
+    async fn create_issue(
+        &self,
+        repo: &ForgeRepoRef,
+        issue: &rein_protocol::NewIssue,
+    ) -> Result<ForgeIssue> {
+        crate::issues::gitlab::create(&self.http, &self.api, repo, issue).await
+    }
+
     async fn update_issue(
         &self,
         repo: &ForgeRepoRef,
@@ -832,9 +990,133 @@ impl Forge for GitLabClient {
     ) -> Result<ForgeIssue> {
         crate::issues::gitlab::update(&self.http, &self.api, repo, number, update).await
     }
+
+    async fn pr_lifecycle(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<rein_protocol::ForgePrLifecycle> {
+        self.read_lifecycle(repo, number).await
+    }
+
+    async fn apply_pr_lifecycle(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        expected_head: &str,
+        action: rein_protocol::ForgePrLifecycleAction,
+    ) -> Result<rein_protocol::ForgePrActionOutcome> {
+        self.perform(repo, number, expected_head, action).await
+    }
+
+    async fn pr_review_tools(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<rein_protocol::ForgePrReviewTools> {
+        self.read_review_tools(repo, number).await
+    }
+
+    async fn pr_choices(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        kind: rein_protocol::ForgePrChoiceKind,
+        query: &str,
+    ) -> Result<rein_protocol::ForgePrChoices> {
+        self.read_choices(repo, number, kind, query).await
+    }
+
+    async fn write_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        write: &rein_protocol::ForgePrWrite,
+    ) -> Result<rein_protocol::ForgePrWritten> {
+        self.write_review(repo, number, write).await
+    }
+
+    async fn list_artifacts(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        revision: Option<&str>,
+    ) -> Result<rein_protocol::ForgeArtifacts> {
+        self.commit_artifacts(repo, number, revision).await
+    }
+
+    async fn download_artifact(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        revision: &str,
+        artifact_id: &str,
+    ) -> Result<Vec<u8>> {
+        self.artifact_archive(repo, number, revision, artifact_id)
+            .await
+    }
 }
 
 impl GitLabClient {
+    /// Whether GitLab refuses the merge until the branch is rebased.
+    ///
+    /// GitLab names one blocker at a time, so `need_rebase` can hide behind a
+    /// missing approval. The project's merge method and the commit distance
+    /// answer it then: only the fast-forward and semi-linear methods need a
+    /// branch that contains the newest target commit.
+    async fn rebase_required(&self, repo: &ForgeRepoRef, mr: &Value) -> Result<Option<bool>> {
+        match mr["detailed_merge_status"].as_str() {
+            Some("need_rebase") => return Ok(Some(true)),
+            Some("mergeable") => return Ok(Some(false)),
+            // Not worked out yet, or a conflict, which is reported as one.
+            None
+            | Some(
+                "unchecked" | "checking" | "preparing" | "approvals_syncing" | "conflict"
+                | "cannot_be_merged" | "broken_status",
+            ) => return Ok(None),
+            Some(_) => {}
+        }
+        match mr["diverged_commits_count"].as_u64() {
+            None => return Ok(None),
+            Some(0) => return Ok(Some(false)),
+            Some(_) => {}
+        }
+        let project = self.http.get_json(&self.project_url(repo)).await?;
+        Ok(project["merge_method"]
+            .as_str()
+            .map(|method| matches!(method, "ff" | "rebase_merge")))
+    }
+
+    /// The newest time the merge train dropped the MR, from the system note
+    /// GitLab leaves: the train itself forgets an MR it removed.
+    async fn merge_train_history(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<Option<MergeQueueHistory>> {
+        let notes = self
+            .http
+            .get_json(&format!(
+                "{}/notes?order_by=created_at&sort=desc&per_page=100",
+                self.mr_url(repo, number)
+            ))
+            .await?;
+        let notes = notes
+            .as_array()
+            .ok_or_else(|| ForgeError::Parse("invalid GitLab note list".into()))?;
+        let last_removal = notes
+            .iter()
+            .filter(|note| note["system"].as_bool() == Some(true))
+            .find_map(|note| {
+                Some(MergeQueueRemoval {
+                    reason: gitlab_train_removal(&text(note, "body"))?,
+                    id: note["id"].as_u64()?.to_string(),
+                    removed_at: lenient_datetime(note, "created_at")?,
+                })
+            });
+        Ok(Some(MergeQueueHistory { last_removal }))
+    }
+
     async fn reviewers(
         &self,
         repo: &ForgeRepoRef,
@@ -1056,9 +1338,11 @@ fn map_mr_detail(repo: &ForgeRepoRef, value: &Value) -> Result<ForgePullRequest>
         ForgeMergeable::Conflicting
     } else {
         match value["detailed_merge_status"].as_str() {
-            Some("mergeable") | Some("ci_still_running") | Some("not_approved") => {
-                ForgeMergeable::Mergeable
-            }
+            // A branch that only has to be rebased has no conflict.
+            Some("mergeable")
+            | Some("ci_still_running")
+            | Some("not_approved")
+            | Some("need_rebase") => ForgeMergeable::Mergeable,
             Some("conflict") | Some("cannot_be_merged") => ForgeMergeable::Conflicting,
             _ => match value["merge_status"].as_str() {
                 Some("can_be_merged") => ForgeMergeable::Mergeable,

@@ -3545,6 +3545,7 @@ dependencies = [
  "rein-forge",
  "rein-harness",
  "rein-log-file",
+ "rein-managed-policy",
  "rein-mcp",
  "rein-memory",
  "rein-meter",
@@ -3561,6 +3562,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2",
  "sqlx",
  "subtle",
@@ -3637,6 +3639,16 @@ name = "rein-log-file"
 version = "2.7.0"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "rein-managed-policy"
+version = "2.9.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

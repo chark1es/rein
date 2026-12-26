@@ -1041,6 +1041,158 @@ fn unread_comes_from_visits() {
 }
 
 #[test]
+fn marking_unread_undoes_the_visit_and_is_no_activity() {
+    let unread = ThreadEvent::MarkedUnread { at: at(20) };
+    let seen = state_after(&finished(1, 2)).apply(&ThreadEvent::Visited { at: at(10) });
+    let marked = seen.clone().apply(&unread);
+    assert!(is_unread(&marked));
+    assert!(needs_attention(&marked, at(30), &settings()));
+    assert_eq!(marked.last_activity, seen.last_activity);
+    assert_eq!(marked.placement_changed_at, seen.placement_changed_at);
+    assert_eq!(
+        marked.clone().apply(&unread).last_visited_at,
+        marked.last_visited_at
+    );
+    assert!(!is_unread(
+        &marked.apply(&ThreadEvent::Visited { at: at(21) })
+    ));
+
+    // Nothing finished, so nothing to have missed.
+    let fresh = ThreadState::new(at(0)).apply(&ThreadEvent::Visited { at: at(1) });
+    assert!(!is_unread(&fresh.apply(&unread)));
+}
+
+// ---- Archive ----------------------------------------------------------------
+
+fn archived(state: ThreadState, at_s: i64) -> ThreadState {
+    state.apply(&ThreadEvent::Archived { at: at(at_s) })
+}
+
+fn settled(at_s: i64) -> ThreadEvent {
+    ThreadEvent::Settled {
+        settled_at: at(at_s),
+        auto: false,
+        migrated: false,
+        at: at(at_s),
+    }
+}
+
+#[test]
+fn settling_never_archives() {
+    let state = state_after(&finished(1, 2)).apply(&settled(3));
+    assert!(state.is_settled() && !state.is_archived());
+    // Restoring a thread that is only settled changes nothing.
+    let restored = state.clone().apply(&ThreadEvent::Unarchived { at: at(4) });
+    assert!(restored.is_settled());
+    assert_eq!(restored.settled_at, state.settled_at);
+}
+
+#[test]
+fn an_archived_thread_returns_to_where_it_was() {
+    let pinned = state_after(&finished(1, 2)).apply(&ThreadEvent::Pinned {
+        order_key: Some("m".into()),
+        at: at(3),
+    });
+    let active = archived(pinned, 4);
+    assert!(active.is_archived() && active.is_settled() && !active.pinned());
+    assert_eq!(active.last_activity, at(2), "archiving is no activity");
+    let restored = active.apply(&ThreadEvent::Unarchived { at: at(5) });
+    assert!(!restored.is_archived());
+    assert_eq!(section_at(&restored, at(100)), ThreadSection::Active);
+    assert_eq!(
+        restored.settled_override,
+        Some(SettledOverride::Active),
+        "the sweep leaves a restored thread alone"
+    );
+
+    let was_settled = archived(state_after(&finished(1, 2)).apply(&settled(3)), 4);
+    assert_eq!(was_settled.settled_at, Some(at(3)));
+    // A repeat keeps the first time and where the thread came from.
+    let was_settled = archived(was_settled, 5);
+    assert_eq!(was_settled.archived_at, Some(at(4)));
+    let restored = was_settled.apply(&ThreadEvent::Unarchived { at: at(6) });
+    assert!(!restored.is_archived());
+    assert_eq!(section_at(&restored, at(100)), ThreadSection::Settled);
+    assert_eq!(restored.settled_at, Some(at(3)));
+}
+
+#[test]
+fn work_or_a_pin_takes_a_thread_out_of_the_archive() {
+    let put_away = archived(state_after(&finished(1, 2)), 3);
+    for event in [
+        ThreadEvent::MessageReceived {
+            source: MessageSource::User,
+            at: at(4),
+        },
+        ThreadEvent::TurnStarted { at: at(4) },
+        ThreadEvent::Pinned {
+            order_key: None,
+            at: at(4),
+        },
+        ThreadEvent::Unsettled {
+            restore: false,
+            restore_unsettled_at: None,
+            at: at(4),
+        },
+    ] {
+        let state = put_away.clone().apply(&event);
+        assert!(!state.is_archived() && !state.is_settled(), "{event:?}");
+        // Settling it later is only a settle.
+        assert!(!state.apply(&settled(5)).is_archived(), "{event:?}");
+    }
+    let visited = put_away.apply(&ThreadEvent::Visited { at: at(4) });
+    assert!(visited.is_archived(), "reading it leaves it archived");
+}
+
+#[test]
+fn a_raised_hand_takes_a_thread_out_of_the_archive() {
+    for event in [
+        ThreadEvent::ApprovalRequested { at: at(5) },
+        ThreadEvent::QuestionAsked {
+            at: at(5),
+            first_asked_at: None,
+        },
+    ] {
+        let active = archived(state_after(&finished(1, 2)), 3).apply(&event);
+        assert!(!active.is_archived() && !active.is_settled(), "{event:?}");
+        assert!(needs_attention(&active, at(6), &settings()));
+        // One archived out of Settled goes back there, as a hand leaves it.
+        let was_settled = state_after(&finished(1, 2)).apply(&settled(3));
+        let was_settled = archived(was_settled, 4).apply(&event);
+        assert!(!was_settled.is_archived() && was_settled.is_settled());
+        assert!(needs_attention(&was_settled, at(6), &settings()));
+    }
+}
+
+#[test]
+fn an_archived_failure_asks_for_nothing() {
+    let failed = state_after(&finished(1, 2)).apply(&ThreadEvent::FailureRaised { at: at(3) });
+    assert!(needs_attention(&failed, at(10), &settings()));
+    assert!(!needs_attention(&archived(failed, 4), at(10), &settings()));
+}
+
+#[test]
+fn archive_events_keep_their_stored_form() {
+    for (event, json) in [
+        (
+            ThreadEvent::Archived { at: at(0) },
+            r#"{"type":"archived","at":"2023-11-14T22:13:20Z"}"#,
+        ),
+        (
+            ThreadEvent::Unarchived { at: at(0) },
+            r#"{"type":"unarchived","at":"2023-11-14T22:13:20Z"}"#,
+        ),
+        (
+            ThreadEvent::MarkedUnread { at: at(0) },
+            r#"{"type":"marked_unread","at":"2023-11-14T22:13:20Z"}"#,
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&event).unwrap(), json);
+        assert_eq!(old_row(json), event);
+    }
+}
+
+#[test]
 fn a_snooze_wakes_at_its_time_or_at_the_hand_that_raised_it() {
     let snoozed = state_after(&[ThreadEvent::Snooze {
         until: Some(at(100)),

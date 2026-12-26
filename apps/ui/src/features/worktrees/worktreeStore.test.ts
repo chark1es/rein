@@ -499,6 +499,15 @@ describe("forceCanFix", () => {
     expect(forceCanFix("has a git operation in progress")).toBe(true);
     expect(forceCanFix("has staged changes")).toBe(true);
     expect(forceCanFix("the registration could no longer be located")).toBe(true);
+    // A project's own remove command: forced, rein removes the worktree.
+    expect(
+      forceCanFix(
+        "rein.json sets its own worktree remove command, which is not approved on this computer",
+      ),
+    ).toBe(true);
+    expect(
+      forceCanFix("the project's worktree remove command failed: it ended with exit status: 1"),
+    ).toBe(true);
     for (const blocked of [
       "in use by Fix it",
       "not tracked",

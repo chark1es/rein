@@ -14,6 +14,29 @@
     "created": "自分が作成",
     "mentioning": "自分へのメンション"
   },
+  "saved": {
+    "label": "保存したフィルター",
+    "save": "このフィルターを保存…",
+    "delete": "「{{name}}」を削除",
+    "title": "フィルターを保存",
+    "name": "名前",
+    "keeps": "「{{filter}}」を保存し、どのプロジェクトでも使えるようにします。",
+    "keepsSearch": "「{{filter}}」と検索「{{query}}」を保存し、どのプロジェクトでも使えるようにします。",
+    "replace": "置き換える",
+    "deleteFailed": "フィルターを削除できませんでした"
+  },
+  "create": {
+    "title": "新しい Issue",
+    "description": "トラッカーに作成され、アクセスできる全員に表示されます。",
+    "target": "作成先",
+    "titleField": "タイトル",
+    "bodyField": "説明",
+    "assignee": "担当者",
+    "assigneePlaceholder": "名前またはメールアドレス",
+    "submit": "Issue を作成",
+    "submitting": "作成中…",
+    "leftOut": "Issue は作成されましたが、一部のラベルまたは担当者は設定されませんでした"
+  },
   "projects": {
     "label": "プロジェクト",
     "none": "プロジェクトはまだありません。",
@@ -24,7 +47,7 @@
   "noAccount": "<strong>{{name}}</strong>：このリポジトリに一致する {{forge}} アカウントがありません。",
   "empty": {
     "title": "表示する Issue はありません",
-    "body": "Forge のリモートがあるプロジェクトを追加するか、設定 → ソース管理とイシュー で Linear のチームを選んでください。"
+    "body": "Forge のリモートがあるプロジェクトを追加するか、設定 → ソース管理とイシュー で Linear のチームか Jira プロジェクトを選んでください。"
   },
   "loadMore": "さらに読み込む",
   "select": {
@@ -75,5 +98,24 @@
     "sending": "送信中…",
     "comment": "コメント",
     "rejected": "トラッカーが受け付けませんでした。"
+  },
+  "jira": {
+    "readOnly": "この Jira プロジェクトはここのプロジェクトに関連付けられていないため、Issue は読み取り専用です。設定 → ソース管理とイシュー でプロジェクトに選んでください。",
+    "issueType": "Issue タイプ",
+    "status": "ステータス",
+    "moveTo": "移動先…",
+    "descriptionLocked": "この説明には、画像、表、メンションなど、Jira でしか編集できない部分があります。",
+    "audience": {
+      "label": "このコメントを読める人",
+      "internal": "内部",
+      "public": "公開"
+    },
+    "audienceHint": {
+      "none": "このコメントを読める人を選んでください。",
+      "internal": "読めるのはチームだけです。顧客には表示されません。",
+      "public": "顧客が読むことができ、通知が届く場合があります。"
+    },
+    "sendInternal": "内部メモを追加",
+    "sendPublic": "顧客に返信"
   }
 }

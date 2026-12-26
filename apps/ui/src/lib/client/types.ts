@@ -5,6 +5,7 @@ import type {
   HostLoad,
   HostSummary,
   MachineAppearance,
+  ManagedPolicySummary,
   ProtoError,
   SelfUpdate,
   ServerFrame,
@@ -99,6 +100,8 @@ export type ReadyInfo = {
    * daemon older than the name, which can't be renamed through it.
    */
   computerName?: string | null;
+  /** The administrator's policy the computer runs under; `null` when nobody manages it. */
+  managedPolicy?: ManagedPolicySummary | null;
   /**
    * Whether the daemon stores a computer colour (ADR-150), from its
    * `hello`; `false` for an older daemon, which must be updated first.

@@ -41,6 +41,7 @@ import { ThreadGroupDialogs } from "./ThreadGroupDialogs";
 export { noticeProjectActionRun } from "@/features/projectConfig/notices";
 export { ProjectActionsItems } from "@/features/projectConfig/ProjectActionsItems";
 export { ProjectConfigReviewDialog } from "@/features/projectConfig/ReviewDialog";
+export { openRunPreview } from "@/features/projectConfig/runPreview";
 
 /**
  * Mounted once by the shell: Move to project and Ask a side question (ADR-112),

@@ -262,6 +262,37 @@ extension; neither is part of this release.
 Android keeps its own equivalent, the Live Updates above, which Connect drives
 while the app is closed.
 
+## Widgets your agents keep
+
+An agent can keep a small widget for your phone's home screen, such as a release's progress or last
+night's test result (ADR-276). It has a title, one large line, a smaller one, a progress bar and up
+to five label and value rows.
+
+1. On the computer, turn on **Manage home screen widgets** in **Settings → Sharing & access**.
+2. Ask an agent to make a widget. A card shows its whole content; nothing is made until you approve
+   it. The thread that made it can change its text later without asking.
+3. Open rein on the phone once, then add the widget. On an iPhone, add **rein custom** and choose
+   the widget with **Edit Widget**. On Android, choose it from the list that opens when you add
+   **rein custom**.
+
+Tapping the widget opens the thread that keeps it. **Settings → Notifications → Phone widgets**
+lists every connected computer's widgets, each with **Remove**.
+
+- **Not on a locked phone.** The widget has no Lock Screen size. An iPhone hides its content while
+  it is locked, in StandBy and on an iPad's Lock Screen, and shows only the word rein. On Android
+  the widget is for the home screen only, and a host on the lock screen gets only the word rein.
+- **It changes while rein runs.** The app copies the widgets to the phone when it connects and when
+  one changes. Each widget shows when its content last changed. It is not an alert.
+- **Where the copy is.** On an iPhone, in the App Group the app shares with its widget. On Android,
+  in the app's private files, left out of backups. It travels over the same encrypted connection as
+  your threads, never through Connect's alerts.
+- **When it goes.** Signing out, or removing or switching off a computer, takes that computer's
+  widgets off the phone while the app is open. A computer that is only asleep keeps its widgets; one
+  not heard from for 30 days loses them the next time the app starts. A placed widget then says it
+  was removed.
+- **What it needs.** Android 8 or newer, or an iPhone build with the widget extension (above) on
+  iOS 17 or newer.
+
 ## How each phone is told
 
 Connect records the platform on each phone's registration row and sends that

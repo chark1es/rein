@@ -6,7 +6,7 @@
  * palette all read this, so they never disagree.
  */
 import type { ThreadSummary } from "@/gen";
-import { isSettled, isSnoozed, isWorking } from "@/lib/inbox";
+import { isArchived, isSettled, isSnoozed, isWorking } from "@/lib/inbox";
 import { canSnooze } from "@/lib/snooze";
 
 /** A move has already taken its copy of the pin and group. */
@@ -18,9 +18,14 @@ export function moveClosed(thread: ThreadSummary): boolean {
 export type ThreadMenuModel = {
   pin: "pin" | "unpin";
   settle: "settle" | "unsettle";
+  /**
+   * Archive, or Restore in place of the settle action; `null` for a subagent
+   * or side chat, which lists under its thread.
+   */
+  archive: "archive" | "unarchive" | null;
   /** Wake replaces Snooze while the thread is snoozed. */
   snooze: "snooze" | "wake";
-  /** Snoozing would be refused right now (a guest message, a queued turn). */
+  /** Snoozing would be refused right now (a guest message, a queued turn, the archive). */
   snoozeDisabled: boolean;
   /**
    * The per-thread auto-settle choice, or `null` when the daemon is older
@@ -55,11 +60,14 @@ export function threadMenuModel(
   // own (it refuses a past `until` and drops `snoozed_until` once its clock
   // passes it): with skew, Wake shows that much early or late. A follow-up.
   const snoozed = isSnoozed(thread, options.now);
+  const archived = isArchived(thread);
+  const listed = thread.parent_thread_id == null && thread.side_chat_of == null;
   return {
     pin: thread.pinned ? "unpin" : "pin",
     settle: settled ? "unsettle" : "settle",
+    archive: archived ? "unarchive" : listed ? "archive" : null,
     snooze: snoozed ? "wake" : "snooze",
-    snoozeDisabled: !snoozed && !canSnooze(thread, options.daemonNow ?? options.now),
+    snoozeDisabled: !snoozed && (archived || !canSnooze(thread, options.daemonNow ?? options.now)),
     autoSettle: options.lifecycle ? (thread.auto_settle_disabled_at ? "never" : "follow") : null,
     share: !settled,
     rowAction: snoozed

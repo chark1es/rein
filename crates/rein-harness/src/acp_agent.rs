@@ -16,8 +16,16 @@
 //! # Security
 //!
 //! A configured command is third-party code running with the daemon user's
-//! privileges. There is no shell expansion, no registry download and no rein
-//! management of the binary: Settings shows "Managed outside rein".
+//! privileges. There is no shell expansion, and nothing here downloads a
+//! program: an install from the ACP registry is the daemon's, after a person
+//! confirmed its source and command.
+//!
+//! # Agents rein knows
+//!
+//! [`crate::acp_providers`] names a few agents and where each keeps its
+//! permission level. Everything else is the same for them, except Pi: its
+//! command is not an ACP server, so [`crate::pi_rpc`] runs and probes it from
+//! the same configuration.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,10 +33,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rein_protocol::{
-    AcpAgentMode, AcpAgentModel, AcpAgentProbe, AcpAgentSpec, AcpWorkingDir, HarnessKind,
+    AcpAgentModel, AcpAgentProbe, AcpAgentSpec, AcpWorkingDir, HarnessKind, RuntimeMode,
 };
 
-use crate::acp::{AcpClient, AcpClientConfig, AcpSessionPolicy, default_mode, map_acp_error};
+use crate::acp::{
+    AcpClient, AcpClientConfig, AcpPermissions, AcpSessionPolicy, AcpVendor, default_mode,
+    map_acp_error, probe_vendor_models,
+};
+use crate::acp_providers::{permissions_for, provider_for};
 use crate::{Harness, HarnessError, HarnessInstall, HarnessSession, InstanceSnapshot, SessionSpec};
 
 /// Where the generic ACP adapter reads its configured instances.
@@ -167,7 +179,13 @@ impl Harness for GenericAcpHarness {
             });
         }
 
-        let mut config = AcpClientConfig::new(&program, &workspace).args(agent.args.clone());
+        let permissions = permissions_for(&agent);
+        let mut args = agent.args.clone();
+        args.extend(permissions.launch_args(spec.runtime_mode));
+        let mut config = provider_env(
+            &agent,
+            AcpClientConfig::new(&program, &workspace).args(args),
+        );
         for (key, value) in &spec.env_overrides {
             // rein-only variables configure this adapter, not the agent.
             if !key.starts_with("REIN_") {
@@ -177,6 +195,10 @@ impl Harness for GenericAcpHarness {
         for (key, value) in &agent.env {
             config = config.env(key, value);
         }
+        if crate::pi_rpc::runs(&agent) {
+            return crate::pi_rpc::start(config, &agent, &spec).await;
+        }
+        config.extra_dirs = crate::extra_dirs::read(&spec.env_overrides);
 
         let client =
             AcpClient::spawn(config).map_err(|error| map_acp_error(error, HarnessKind::Acp))?;
@@ -190,6 +212,7 @@ impl Harness for GenericAcpHarness {
             detect_limit: |_, _| None,
             mode_for: default_mode,
             missing_mode_is_error: |_| false,
+            permissions,
             default_models: &["default"],
             model_list_label: "the agent offers",
             case_sensitive_default_models: false,
@@ -214,6 +237,19 @@ impl Harness for GenericAcpHarness {
             }
         }
     }
+}
+
+/// Adds what a known provider needs: its own frames and options, and its
+/// variables. The person's variables win: they are set after these.
+fn provider_env(agent: &AcpAgentSpec, mut config: AcpClientConfig) -> AcpClientConfig {
+    let provider = provider_for(agent);
+    config.vendor = provider.map_or_else(AcpVendor::default, |provider| {
+        AcpVendor::of_provider(provider.id)
+    });
+    for (key, value) in provider.map_or(&[][..], |provider| provider.env) {
+        config = config.env(*key, *value);
+    }
+    config
 }
 
 /// Whether `path` is `folder` or in it, wherever links lead.
@@ -439,9 +475,16 @@ pub async fn probe_acp_agent(agent: &AcpAgentSpec) -> AcpAgentProbe {
         return probe;
     }
 
-    let mut config = AcpClientConfig::new(&program, &workspace).args(agent.args.clone());
+    let permissions = permissions_for(agent);
+    let mut args = agent.args.clone();
+    args.extend(permissions.launch_args(RuntimeMode::ApprovalRequired));
+    let mut config = provider_env(agent, AcpClientConfig::new(&program, &workspace).args(args));
     for (key, value) in &agent.env {
         config = config.env(key, value);
+    }
+    if crate::pi_rpc::runs(agent) {
+        crate::pi_rpc::probe(config, agent, &mut probe).await;
+        return probe;
     }
     let client = match AcpClient::spawn(config) {
         Ok(client) => client,
@@ -455,7 +498,7 @@ pub async fn probe_acp_agent(agent: &AcpAgentSpec) -> AcpAgentProbe {
     // process on expiry.
     match tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        read_probe(&client, &workspace, &mut probe),
+        read_probe(&client, &workspace, permissions, &mut probe),
     )
     .await
     {
@@ -473,6 +516,7 @@ pub async fn probe_acp_agent(agent: &AcpAgentSpec) -> AcpAgentProbe {
 async fn read_probe(
     client: &AcpClient,
     workspace: &std::path::Path,
+    permissions: AcpPermissions,
     probe: &mut AcpAgentProbe,
 ) -> Result<(), crate::acp::AcpError> {
     let info = client.initialize().await?;
@@ -485,7 +529,8 @@ async fn read_probe(
     let mut session = client
         .new_session(workspace, &[])
         .await?
-        .prefer_config_options();
+        .prefer_config_options()
+        .with_permissions(permissions);
     // An option list the agent announced after (or instead of) the reply's
     // is newer, by the same rule a session start applies.
     if let Some(update) = client.latest_config_update() {
@@ -495,27 +540,29 @@ async fn read_probe(
         .models
         .iter()
         .map(|model| AcpAgentModel {
-            id: model.model_id.clone(),
+            id: client
+                .vendor()
+                .shown_model(&session.config_options, &model.model_id),
             name: model.name.clone(),
         })
         .collect();
-    probe.modes = session
-        .modes
-        .iter()
-        .map(|mode| AcpAgentMode {
-            id: mode.id.clone(),
-            name: mode.name.clone(),
-            description: mode.description.clone(),
-        })
-        .collect();
+    probe.modes = permissions.probe_modes(&session.modes);
     probe.efforts = session.efforts.clone();
     // What the session opened on: the picker starts there, as a new session
     // would.
     probe.current_model = session
         .current_model_id
-        .clone()
-        .filter(|id| !crate::models::is_default_placeholder(id));
+        .as_deref()
+        .filter(|id| !crate::models::is_default_placeholder(id))
+        .map(|id| client.vendor().shown_model(&session.config_options, id));
     probe.current_effort = session.current_effort.clone();
+    // Last, because asking changes the session's own selection.
+    probe.models.extend(
+        probe_vendor_models(client, &mut session)
+            .await
+            .into_iter()
+            .map(|(id, name)| AcpAgentModel { id, name }),
+    );
     Ok(())
 }
 
@@ -595,9 +642,14 @@ mod tests {
             error: None,
             resumes: false,
         };
-        read_probe(&client, workspace.path(), &mut probe)
-            .await
-            .expect("the probe exchange");
+        read_probe(
+            &client,
+            workspace.path(),
+            AcpPermissions::Advertised,
+            &mut probe,
+        )
+        .await
+        .expect("the probe exchange");
         agent.await.expect("agent");
         assert_eq!(probe.efforts, vec!["low", "max"]);
         assert_eq!(probe.current_effort.as_deref(), Some("low"));

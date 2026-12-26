@@ -1,8 +1,14 @@
-# Voice dictation
+# Voice
 
 Dictate into the composer (a thread's reply box or the new-thread draft) instead of typing. The
 words go into your draft at the cursor, or over the selection, with a space added where they
 would run into the text around them. Nothing is sent until you send it.
+
+rein can also [read replies aloud](#reading-replies-aloud).
+
+For offline transcription on the host, [download a local speech model](local-speech.md)
+and select it in Voice settings. If you also enable cleanup with a remote
+text model, that provider receives the transcript.
 
 ## Using it
 
@@ -85,6 +91,57 @@ Removing the generator turns host dictation off. The setting lives on the daemon
 `text-generation/dictation.json`; reading it needs the `view` scope, changing it `admin`, and
 transcribing `approve` (the same as sending a message).
 
+## What happens to the words
+
+A transcript goes through the same steps whichever engine heard it, before it reaches your draft. A
+step that fails is left out: what you said is never lost to it.
+
+1. **Filler sounds** such as "um", "uh" and "えーと" are taken out on this device, without a model.
+   Settings → Voice → **Remove filler sounds** turns this off; it is on by default and saved on each
+   device. Only sounds go, never words like "well" or "like". "Um" is a word in German and
+   Portuguese, so each language has its own list (English, German, Spanish, French, Japanese and
+   Chinese). When the host detects the language itself, only sounds that are no word anywhere go;
+   set **Language** to catch the rest.
+2. **Preferred spellings** put names and terms your way. Settings → Voice keeps a list per project,
+   one word per line, with what dictation writes instead after `=`:
+
+   ```text
+   TypeScript
+   PostgreSQL = post gress, postgres
+   ```
+
+   Every whole-word match is changed, whatever its capitals and however it is split ("type script"),
+   so leave everyday words out. Paths and addresses are left alone. All worktrees of a repository
+   share one list. A project keeps up to 200 words. When a text generator transcribes for the host,
+   the first 600 characters of the list also go to it as `prompt`, so it expects those words.
+3. **Transcript cleanup** is off until you turn it on. Settings → Voice → **Transcript cleanup**
+   picks a text generator of the host, of either kind, and optionally a model id. It is a separate
+   choice from the transcription, title and prompt enhancement models, and none of those is ever
+   used in its place. The host sends the transcript and the project's spellings, never the audio,
+   and waits 45 seconds. This also applies to words your browser heard, which otherwise never reach
+   the host. If the model fails, or its reply is not a cleaned-up version (empty, or far longer than
+   what you said), your words are added without it and a note says so. A transcript over 16,000
+   characters is added as it is. `Esc` during cleanup discards the words, like any recording.
+
+The list and the cleanup model live on the daemon in `text-generation/voice-words.json`. Reading
+them needs the `view` scope, changing them `admin`, and cleaning a transcript `approve`. Removing the
+generator turns cleanup off. A host with an older rein keeps neither, and dictation works without
+them. The audit log records that a transcript was cleaned and its length, not the words.
+
+## Reading replies aloud
+
+The speaker button under a reply reads it with this device's own speech synthesis; press it again to
+stop. One reply is read at a time. Reading also stops when you open another thread, start dictating
+or close the page. Code blocks, math and images are skipped, a link is read as its text, and a bare
+address as its site.
+
+Settings → Voice → **Read aloud** picks the voice and a speed from 0.75× to 2×, saved on each device.
+**Automatic** picks a voice installed on the device for the reply's language, or leaves the choice to
+the browser when there is none. Voices marked **online** send the text to the voice's maker. Nothing
+goes through the host.
+
+The button is hidden where the app has no speech synthesis, such as the Android app's webview.
+
 ## Microphone permission
 
 | Where | What asks |
@@ -98,4 +155,5 @@ transcribing `approve` (the same as sending a message).
 A refused microphone shows a toast saying where to allow it, and a device with no microphone (or
 one another app holds) says so, instead of failing silently or adding an empty transcript.
 
-The decision record is ADR-111 in [decisions.md](decisions.md).
+The decision records are ADR-111 (dictation) and ADR-282 (words and reading aloud) in
+[decisions.md](decisions.md).

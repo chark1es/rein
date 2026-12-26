@@ -7,8 +7,8 @@
 
 import { secretShell } from "@/lib/platform/secrets";
 import { listenOnShell, tauriInternals } from "@/lib/platform/tauri";
-import { type PageMethod, pageCall } from "./pageRuntime";
-import type { TabDownload } from "./tabs";
+import { evaluateCall, type PageMethod, pageCall } from "./pageRuntime";
+import type { Appearance, PageDialog, TabDownload } from "./tabs";
 
 /** Where a tab's page sits, in the view's CSS pixels. */
 export type TabLayout = {
@@ -26,6 +26,15 @@ export type TabEvent =
   | { kind: "loaded"; tab: string; url: string }
   | { kind: "title"; tab: string; title: string }
   | { kind: "new_window"; tab: string; url: string }
+  /** An agent's page opened a dialog and waits for `dialog` with this `id`. */
+  | {
+      kind: "dialog";
+      tab: string;
+      id: number;
+      dialog: PageDialog["kind"];
+      message: string;
+      default_text?: string | null;
+    }
   /**
    * A navigation the shell cancelled. `top` is whether it was the page's own
    * navigation: true on Windows, unknown (null) on macOS, which asks about
@@ -63,6 +72,10 @@ export type BrowserCapabilities = {
   screenshots: boolean;
   /** Whether an agent's tab can be kept from storing anything; agents are hosted only then. */
   private_tabs?: boolean;
+  /** Whether an agent's page's dialogs wait for an answer (`dialog`, ADR-275). */
+  dialogs?: boolean;
+  /** Whether an agent's tab can be shown light or dark (`appearance`, ADR-275). */
+  appearance?: boolean;
   /** Whether a tab can send its loopback names to a SOCKS listener (ADR-216). */
   socks?: boolean;
   /**
@@ -98,6 +111,12 @@ export interface BrowserBridge {
   focus(tab: string): Promise<void>;
   /** Calls the page runtime (`pageRuntime.ts`) in the tab; resolves to its answer. */
   call(tab: string, method: PageMethod, args?: unknown): Promise<unknown>;
+  /** Runs an agent's script in the tab, under the page runtime's guard. */
+  evaluate(tab: string, script: string): Promise<unknown>;
+  /** Answers the dialog `id` a page has open. */
+  dialog(tab: string, id: number, accept: boolean, text: string | null): Promise<void>;
+  /** Shows an agent's page light, dark, or as the desktop is. */
+  appearance(tab: string, scheme: Appearance): Promise<void>;
   screenshot(tab: string): Promise<Blob>;
   /**
    * Finds `text` in the tab's page with the webview's own search (ADR-271): a
@@ -188,6 +207,16 @@ export function nativeBrowserBridge(): BrowserBridge | null {
       parseEvalResult(
         await shell.invoke<string>("browser_eval", { tab, script: pageCall(method, args) }),
       ),
+    evaluate: async (tab, script) =>
+      parseEvalResult(
+        await shell.invoke<string>("browser_eval", { tab, script: evaluateCall(script) }),
+      ),
+    dialog: async (tab, id, accept, text) => {
+      await shell.invoke("browser_dialog", { tab, id, accept, text });
+    },
+    appearance: async (tab, scheme) => {
+      await shell.invoke("browser_appearance", { tab, scheme });
+    },
     screenshot: async (tab) => {
       const bytes = await shell.invoke<ArrayBuffer | number[]>("browser_screenshot", { tab });
       const data = Array.isArray(bytes) ? Uint8Array.from(bytes) : new Uint8Array(bytes);

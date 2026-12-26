@@ -1007,3 +1007,100 @@ async fn a_peer_that_reads_the_moment_it_hears_reads_the_new_upstream() {
     assert_eq!(granted, committed, "the grant it read is the new one");
     assert_eq!(running.as_deref(), Some(committed.as_str()), "and it runs");
 }
+
+/// A built-in tool that shows a page by naming it in its result (ADR-277).
+struct PageProvider;
+
+const PAGE: &str = "ui://rein/html/0001";
+
+#[async_trait::async_trait]
+impl rein_mcp::provider::ToolProvider for PageProvider {
+    fn namespace(&self) -> &str {
+        "rein"
+    }
+
+    async fn list_tools(&self, _scope: &McpScope) -> Vec<rein_mcp::types::ToolDefinition> {
+        vec![rein_mcp::types::ToolDefinition::new(
+            "show_page",
+            None,
+            json!({"type": "object"}),
+        )]
+    }
+
+    async fn call_tool(
+        &self,
+        _tool: &str,
+        _arguments: Value,
+        _context: &ToolCallContext,
+    ) -> Result<rein_mcp::types::CallToolResult, rein_mcp::provider::ToolError> {
+        let mut result = rein_mcp::types::CallToolResult::text("shown");
+        result.meta = Some(json!({"ui": {"resourceUri": PAGE}}));
+        Ok(result)
+    }
+
+    async fn read_resource(
+        &self,
+        uri: &str,
+        _scope: &McpScope,
+    ) -> Result<Vec<rein_mcp::types::ResourceContents>, rein_mcp::provider::ToolError> {
+        if uri != PAGE {
+            return Err(rein_mcp::provider::ToolError::invalid("no such page"));
+        }
+        Ok(vec![rein_mcp::types::ResourceContents {
+            uri: PAGE.into(),
+            mime_type: Some(rein_mcp::apps::APP_MIME_TYPE.into()),
+            text: Some("<p>page</p>".into()),
+            blob: None,
+            // Not read: a page gets no origin whatever it says.
+            meta: Some(json!({"ui": {"csp": {"connectDomains": ["https://example.com"]}}})),
+        }])
+    }
+}
+
+#[tokio::test]
+async fn a_built_in_tools_page_shows_in_the_thread_with_nothing_behind_it() {
+    let hub = hub().await;
+    hub.register_provider(Arc::new(PageProvider));
+    let scope = thread_scope("thr_page");
+    let thread = ThreadId::new("thr_page");
+    let input = json!({"html": "<p>page</p>"});
+    let result = call(&hub, &scope, "rein__show_page", input.clone())
+        .await
+        .unwrap();
+    assert!(result.get("_meta").is_none(), "the harness gets no name");
+    let app = hub
+        .take_app_call(&thread, "mcp__rein__rein__show_page", Some(&input))
+        .unwrap();
+    assert_eq!(app.resource_uri, PAGE);
+    assert_eq!(app.arguments, json!({}), "the page is not kept twice");
+
+    let part = hub.read_app_document(&scope, &app, 0, None).await.unwrap();
+    assert_eq!(part.html, "<p>page</p>");
+    assert_eq!(part.next_offset, None);
+    assert_eq!(part.csp, rein_protocol::McpAppCsp::default());
+    assert_eq!(
+        part.permissions,
+        rein_protocol::McpAppPermissions::default()
+    );
+    assert!(
+        hub.read_app_document(&scope, &app, 3, Some("other"))
+            .await
+            .is_err()
+    );
+
+    // No server, so no tools (not even the one that showed it) and no other
+    // resource.
+    assert!(is_gone(hub.app_tool_info(&scope, &app, "show_page").await));
+    assert!(is_gone(
+        hub.call_app_tool(&scope, &app, "show_page", json!({}))
+            .await
+    ));
+    assert!(is_gone(hub.read_app_resource(&scope, &app, PAGE).await));
+
+    // A page the computer no longer keeps is a quiet line, not a failure.
+    let lost = McpAppRef {
+        resource_uri: "ui://rein/html/0002".into(),
+        ..app
+    };
+    assert!(is_gone(hub.read_app_document(&scope, &lost, 0, None).await));
+}

@@ -69,22 +69,28 @@ pub(super) async fn handle(
                 view: actions.view(folder).await?,
             })
         }
-        ClientRequest::SetProjectConfigTrust { host, path, hash } => {
+        ClientRequest::SetProjectConfigTrust {
+            host,
+            path,
+            hash,
+            worktree_commands,
+        } => {
             if let Some(error) = conn.local_host_error(&host) {
                 return Err(error);
             }
             let folder = folder(conn, path).await?;
             let store = std::sync::Arc::clone(actions.store());
             let target = folder.clone();
-            let result =
-                tokio::task::spawn_blocking(move || store.set_trust(&target, hash.as_deref()))
-                    .await
-                    .map_err(|error| {
-                        ProtoError::plain(
-                            ProtoErrorCode::Internal,
-                            format!("could not save the approval: {error}"),
-                        )
-                    })?;
+            let result = tokio::task::spawn_blocking(move || {
+                store.set_trust_covering(&target, hash.as_deref(), worktree_commands)
+            })
+            .await
+            .map_err(|error| {
+                ProtoError::plain(
+                    ProtoErrorCode::Internal,
+                    format!("could not save the approval: {error}"),
+                )
+            })?;
             match result {
                 Ok(()) => {}
                 Err(RunRefusal::Changed) => {

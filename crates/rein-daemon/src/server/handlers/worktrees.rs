@@ -103,16 +103,22 @@ async fn save(
     ticket: u64,
     settings: &rein_protocol::WorktreeSettings,
 ) -> Result<ResponseBody, ProtoError> {
+    state.worktree_settings.authorize(settings)?;
     let checked = validate_for_save(state, settings).await?;
     let saved = state.worktree_settings.set_in_order(ticket, checked);
     // The listing reads the settings' location; the next one starts over.
     state.worktrees.invalidate_listing();
-    saved
-        .map(|settings| ResponseBody::WorktreeSettings { settings })
-        .map_err(|message| {
-            let hint = settings_hint(&message);
-            ProtoError::new(ProtoErrorCode::InvalidRequest, message, hint)
-        })
+    saved.map(shown).map_err(|message| {
+        let hint = settings_hint(&message);
+        ProtoError::new(ProtoErrorCode::InvalidRequest, message, hint)
+    })
+}
+
+/// The settings as a client reads them: always with `naming`, which tells the
+/// app this daemon has it (ADR-280).
+fn shown(mut settings: rein_protocol::WorktreeSettings) -> ResponseBody {
+    settings.naming.get_or_insert_with(Default::default);
+    ResponseBody::WorktreeSettings { settings }
 }
 
 /// Handles one worktree request.
@@ -121,9 +127,7 @@ pub(super) async fn handle(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
-        ClientRequest::GetWorktreeSettings => Ok(ResponseBody::WorktreeSettings {
-            settings: conn.state.worktree_settings.get(),
-        }),
+        ClientRequest::GetWorktreeSettings => Ok(shown(conn.state.worktree_settings.get())),
         ClientRequest::GetWorktreeCleanup => Ok(ResponseBody::WorktreeCleanup {
             report: conn.state.worktrees.cleanup_report(),
         }),
@@ -217,7 +221,9 @@ async fn validate_for_save(
 
 /// The hint that fits the reason a settings value was refused.
 fn settings_hint(message: &str) -> &'static str {
-    if message.contains("branch prefix") {
+    if message.contains("naming instructions") {
+        "Shorten the instructions"
+    } else if message.contains("branch prefix") {
         "Use letters, digits and `-`, `_`, `.` or `/` for the branch prefix, with each `/` part not starting with `.`"
     } else if message.contains("inside the project checkout")
         || message.contains("inside another worktree")

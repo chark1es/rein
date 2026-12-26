@@ -44,4 +44,10 @@ agents: Array<LoadAgent>,
  * What [`Self::agents`] are ranked by; a client shows that figure for
  * each and marks rows with it.
  */
-agents_by: LoadMeasure, };
+agents_by: LoadMeasure, 
+/**
+ * Whether the daemon answers [`crate::ClientRequest::GetMachineCapacity`].
+ * An older daemon omits it (`false`) and cannot parse that request, so a
+ * client does not send it there.
+ */
+answers_capacity?: boolean, };

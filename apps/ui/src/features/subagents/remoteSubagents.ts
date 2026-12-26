@@ -8,6 +8,7 @@
  */
 
 import type {
+  AcpAgent,
   HarnessKind,
   HarnessModel,
   HarnessModelCatalog,
@@ -258,6 +259,22 @@ export type ComputerModels = {
   /** The whole list as that computer has it (status, error, refreshing), when it sent one. */
   catalog: HarnessModelCatalog | null;
 };
+
+/**
+ * The ACP agents configured on another computer, which a child there can run
+ * on. Empty for a computer on an older rein, which refuses such a child, and
+ * for one that did not answer.
+ */
+export async function computerAgents(machine: MachineKey): Promise<AcpAgent[]> {
+  try {
+    const remote = clientFor(machine);
+    if (!remote?.subagentLaunch) return [];
+    const response = await remote.request({ type: "list_acp_agents" });
+    return response.type === "acp_agents" ? response.agents : [];
+  } catch {
+    return [];
+  }
+}
 
 export async function computerModels(
   machine: MachineKey,

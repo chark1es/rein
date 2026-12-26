@@ -30,7 +30,8 @@ state: LinkedIssueState | null,
  */
 error: string | null, 
 /**
- * Human identifier stored when the link was made (`ENG-123` for Linear).
+ * Human identifier stored when the link was made (`ENG-123` for Linear
+ * and Jira).
  * Absent on links made before it was stored, and for trackers whose issue
  * id is already human (a forge issue number).
  */

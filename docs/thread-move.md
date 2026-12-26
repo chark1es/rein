@@ -17,6 +17,13 @@ work you haven’t pushed. The old thread stays readable on the first computer.
    staged and unstaged edits, **and untracked files**. Ignore private untracked files
    before moving. Git still includes tracked files even if they now match an ignore rule.
 
+Only the main repository moves. Additional worktrees made for this thread stay on the source
+computer. Commit and push their changes first. At departure, rein checks each of those worktrees
+for local edits, untracked files, unfinished Git operations (including a bisect), and commits
+absent from all local remote-tracking branches. It stops if it cannot check one. Fetch first if those
+references are stale. Shared folders and ignored files stay on the source computer and are
+outside this check.
+
 ## Move and continue
 
 Open the thread menu in the sidebar or the thread header and choose **Move to computer…**.
@@ -46,6 +53,35 @@ attachment files, approvals and queued prompts do not travel.
 The next run there records why it can't continue and pauses the task, so create it again on the
 new computer. The thread's pull request watches end when it leaves.
 
+## Subagents
+
+Finished [subagents](subagents.md) travel as records. In the new thread’s
+**Subagents** tab you can still read what each one was asked, how it ended, its
+report and the names of the files it changed. This includes the harness’s own
+subagents and those a subagent started. The agent gets a short summary too.
+
+Each record says where the subagent’s work is:
+
+| Shown | Meaning |
+| --- | --- |
+| Moved with this thread | It worked in the thread’s folder, or its commits are in the thread’s branch. |
+| Pushed to a remote branch | Not in the thread’s branch. Fetch the branch named there. |
+| Only on the first computer | Push or merge the branch there to use it here. |
+| Already gone | The branch no longer existed when the thread moved. |
+| Not known | It ran on a third computer, or Git could not say. |
+
+rein doesn’t copy those branches, and it doesn’t fetch before it looks. A branch
+that was squashed or rebased into the thread’s branch counts as not in it, because
+its own commits aren’t there.
+
+The subagents’ own conversations stay on the computer they ran on. **Open thread**
+takes you there when the app is connected to it. You can’t follow them up from the
+new computer. Start a new subagent instead.
+
+rein removes known secrets on both computers and leaves out folder paths, accounts
+and permission modes. If rein on the other computer is older, only the summary
+arrives, as a message at the end of the conversation.
+
 ## Limits
 
 - Changed and untracked files together can be at most 32 MiB before compression.
@@ -57,4 +93,7 @@ new computer. The thread's pull request watches end when it leaves.
   For a new branch without an upstream, rein looks for a common base with the
   default branch on `origin`, then `origin/main` or `origin/master`.
 - Submodules, Git LFS pointers, custom ACP agents, chats, side questions and child
-  threads aren’t supported. Finish outstanding work and clear the queue first.
+  threads aren’t supported. Finish outstanding work and clear the queue first. That
+  includes subagents that a subagent started.
+- Up to 64 subagents of each kind travel, newest first, in at most 256 KiB. Long
+  reports are shortened, and the oldest records are left out if they still don’t fit.

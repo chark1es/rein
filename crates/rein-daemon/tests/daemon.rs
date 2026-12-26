@@ -419,6 +419,7 @@ impl Client {
                 | ServerFrame::HostUpdateAvailable { .. }
                 | ServerFrame::HostLoadChanged { .. }
                 | ServerFrame::MachineAppearance { .. }
+                | ServerFrame::HomeWidgetsChanged { .. }
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. }
@@ -427,8 +428,12 @@ impl Client {
                 | ServerFrame::TunnelClosed { .. }
                 | ServerFrame::BrowserCall { .. }
                 | ServerFrame::BrowserAgentChanged { .. }
+                | ServerFrame::AppAppearanceCall { .. }
+                | ServerFrame::ServerBrowserChanged { .. }
+                | ServerFrame::ServerBrowserStreamEnded { .. }
                 | ServerFrame::DeviceStreamEnded { .. }
                 | ServerFrame::DevicesEnabled { .. }
+                | ServerFrame::DevicePanel { .. }
                 | ServerFrame::ThreadGroupsChanged { .. }
                 | ServerFrame::ThreadMovesChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
@@ -723,10 +728,25 @@ async fn hello_says_this_machines_load() {
     let mut client = Client::connect(&daemon).await;
     match client.hello().await {
         ResponseBody::Hello { host_load, .. } => {
-            assert!(host_load.is_some(), "this daemon reports its load");
+            let load = host_load.expect("this daemon reports its load");
+            assert!(load.answers_capacity, "a client may ask for its room");
         }
         other => panic!("unexpected hello: {other:?}"),
     }
+    // The first sample is taken as the daemon starts; until then there is none.
+    let mut capacity = None;
+    for _ in 0..200 {
+        match client.request(ClientRequest::GetMachineCapacity).await {
+            Ok(ResponseBody::MachineCapacity { capacity: read }) => capacity = read,
+            other => panic!("unexpected answer: {other:?}"),
+        }
+        if capacity.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let capacity = capacity.expect("a sample");
+    assert!(!capacity.is_stale(), "{capacity:?}");
     // A thread this daemon does not have is refused, not silently ignored.
     let missing = client
         .request(ClientRequest::ForceStopAgent {
@@ -1008,8 +1028,58 @@ async fn creates_streams_and_moves_between_active_pinned_and_settled() {
             assert_eq!(threads.len(), 1);
             assert_eq!(threads[0].thread_id, thread_id);
             assert_eq!(threads[0].tab, ThreadTab::Settled);
+            assert_eq!(threads[0].lifecycle.archived_at, None);
         }
         other => panic!("unexpected list response: {other:?}"),
+    }
+
+    // The archive and an unread mark over the same socket (ADR-274).
+    let thread = || thread_id.clone();
+    for (request, archived, unread) in [
+        (
+            ClientRequest::ArchiveThread {
+                thread_id: thread(),
+            },
+            true,
+            None,
+        ),
+        (
+            ClientRequest::UnarchiveThread {
+                thread_id: thread(),
+            },
+            false,
+            None,
+        ),
+        (
+            ClientRequest::VisitThread {
+                thread_id: thread(),
+            },
+            false,
+            Some(false),
+        ),
+        (
+            ClientRequest::MarkThreadUnread {
+                thread_id: thread(),
+            },
+            false,
+            Some(true),
+        ),
+    ] {
+        let sent = format!("{request:?}");
+        client.request(request).await.expect("placement");
+        let filter = ThreadFilter::default();
+        let listed = client.request(ClientRequest::ListThreads { filter }).await;
+        let Ok(ResponseBody::Threads { threads, .. }) = listed else {
+            panic!("unexpected list response: {listed:?}");
+        };
+        assert_eq!(
+            threads[0].lifecycle.archived_at.is_some(),
+            archived,
+            "{sent}"
+        );
+        if let Some(unread) = unread {
+            assert_eq!(threads[0].unread, unread, "{sent}");
+        }
     }
 
     daemon.stop().await;
@@ -6314,6 +6384,7 @@ async fn provider_tests_and_prompt_enhancement_do_not_block_the_connection() {
         .await;
     let enhance_id = client
         .send(ClientRequest::EnhancePrompt {
+            review_guide: None,
             prompt: "rewrite this".into(),
             instructions: "Keep it concise.".into(),
             harness: HarnessKind::Codex,
@@ -6563,6 +6634,18 @@ async fn an_issue_write_checks_ownership_against_the_checkouts_not_a_cache() {
         .await
         .unwrap_err();
     assert_eq!(update.code, ProtoErrorCode::Forbidden);
+    let create = client
+        .request(ClientRequest::ForgeCreateIssue {
+            account_id: Some(account.account_id.clone()),
+            repo: repo("parent"),
+            issue: rein_protocol::NewIssue {
+                title: "Should be refused".into(),
+                ..rein_protocol::NewIssue::default()
+            },
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(create.code, ProtoErrorCode::Forbidden);
 
     // The read above cached a positive answer for acme. Moving origin to a
     // fork must refuse the very next write, not 30 seconds later.
@@ -6689,7 +6772,7 @@ async fn opening_a_linear_issue_reads_it_once() {
             linear,
             ..
         } => {
-            assert_eq!(capabilities.len(), 6, "only the six forges are listed");
+            assert_eq!(capabilities, rein_forge::capability_entries(false));
             let linear = linear.expect("Linear's row is in its own field");
             assert!(linear.issues.read);
             assert!(!linear.issues.write);
@@ -7192,6 +7275,123 @@ async fn opening_a_pr_from_a_thread_links_it() {
         }
         other => panic!("unexpected ListThreadPullRequests response: {other:?}"),
     }
+
+    daemon.stop().await;
+}
+
+/// A forge that opens the pull request but not as the draft asked for: the
+/// answer, the thread's link and the audit file all say what really exists.
+#[tokio::test]
+async fn a_draft_the_forge_did_not_make_is_linked_and_audited_as_open() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let pr = serde_json::json!({
+        "number": 7,
+        "title": "Add PR watch",
+        "state": "open",
+        "draft": false,
+        "user": {"login": "alice"},
+        "head": {"ref": "main", "sha": "sha-1", "repo": {"full_name": "acme/widget"}},
+        "base": {"ref": "main", "sha": "base"},
+        "updated_at": "2026-01-01T00:00:01Z",
+        "html_url": "https://github.com/acme/widget/pull/7",
+        "body": "",
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    Mock::given(method("POST"))
+        .and(path("/api/v3/repos/acme/widget/pulls"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(pr.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr))
+        .mount(&server)
+        .await;
+
+    let (daemon, data_dir) = boot_with_forge_account(&server.uri()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let host = host_id_for(&daemon).await;
+    let (workspace, _remote) = forge_workspace();
+    let created = client
+        .request(ClientRequest::CreateThread {
+            host,
+            harness: HarnessKind::ClaudeCode,
+            agent_id: None,
+            workspace_path: workspace.path().display().to_string(),
+            model: "fake-model".into(),
+            prompt: "first".into(),
+            attachments: Vec::new(),
+            runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,
+            reasoning_effort: None,
+            fast: false,
+            worktree: None,
+            start_from_origin: false,
+            chat: false,
+            start_id: None,
+            group: None,
+        })
+        .await
+        .expect("create thread");
+    let summary = match created {
+        ResponseBody::ThreadCreated { summary, .. } => summary,
+        other => panic!("unexpected CreateThread response: {other:?}"),
+    };
+
+    let opened = client
+        .request(ClientRequest::ForgeOpenPr {
+            thread_id: summary.thread_id.clone(),
+            repo: Some(rein_protocol::ForgeRepoRef {
+                forge: rein_protocol::ForgeKind::GitHub,
+                base_url: server.uri(),
+                owner: "acme".into(),
+                repo: "widget".into(),
+            }),
+            title: "Add PR watch".into(),
+            body: String::new(),
+            base: "main".into(),
+            draft: true,
+            expect: None,
+        })
+        .await
+        .expect("the pull request exists, so the open is no failure");
+    match opened {
+        ResponseBody::ForgePrOpened { pr } => {
+            assert_eq!(pr.summary.number, 7);
+            assert_eq!(pr.summary.state, rein_protocol::ForgePrState::Open);
+            assert!(!pr.summary.draft);
+        }
+        other => panic!("unexpected ForgeOpenPr response: {other:?}"),
+    }
+
+    let listed = client
+        .request(ClientRequest::ListThreadPullRequests {
+            thread_id: summary.thread_id.clone(),
+        })
+        .await
+        .expect("list the thread's pull requests");
+    match listed {
+        ResponseBody::ThreadPullRequests { pulls, .. } => {
+            assert_eq!(pulls.len(), 1, "it is linked all the same: {pulls:?}");
+            assert_eq!(pulls[0].number, 7);
+        }
+        other => panic!("unexpected ListThreadPullRequests response: {other:?}"),
+    }
+
+    let trail = std::fs::read_to_string(data_dir.path().join(rein_daemon::forge::AUDIT_FILE))
+        .expect("audit trail");
+    let opened = trail
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("audit line"))
+        .filter(|entry| entry["action"] == "pr.opened")
+        .collect::<Vec<_>>();
+    assert_eq!(opened.len(), 1, "{trail}");
+    assert_eq!(opened[0]["metadata"]["draft"], false);
+    assert_eq!(opened[0]["metadata"]["draft_requested"], true);
 
     daemon.stop().await;
 }
@@ -8795,6 +8995,7 @@ async fn project_config_is_scoped_to_served_folders_and_runs_only_once_approved(
             host: host.clone(),
             path: view.path.clone(),
             hash: Some("0".repeat(64)),
+            worktree_commands: false,
         })
         .await
         .expect_err("an approval must name the current content");
@@ -8804,6 +9005,7 @@ async fn project_config_is_scoped_to_served_folders_and_runs_only_once_approved(
             host: host.clone(),
             path: view.path.clone(),
             hash: Some(hash.clone()),
+            worktree_commands: false,
         })
         .await
         .expect("approve");

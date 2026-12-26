@@ -103,6 +103,7 @@ import { formatAge, formatList, formatNumber } from "@/lib/i18n";
 import { inboxForState, inboxOrder, isSnoozed, needsAttention, routeThreadId } from "@/lib/inbox";
 import type { CommandId } from "@/lib/keybindings";
 import { fold } from "@/lib/palette";
+import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { windowCaptureOffered } from "@/lib/platform/windowCapture";
 import { isSettingsRoute } from "@/lib/router";
@@ -1381,7 +1382,8 @@ export function SidebarReveal({ variant = "header" }: { variant?: "header" | "ra
   const layout = useApp((state) => state.ui.layout);
   const needsYou = useNeedsYouCount();
   const noComputer = useApp((state) => state.noComputer);
-  const shown = !layout.sidebarOpen;
+  // A window for one conversation has no sidebar to bring back.
+  const shown = !layout.sidebarOpen && !isConversationWindow();
   // Layout effect: the rail must give way before the first paint, or a
   // header's button and the rail's would both flash on screen.
   useLayoutEffect(() => {

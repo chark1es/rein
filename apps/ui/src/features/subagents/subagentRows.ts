@@ -134,11 +134,16 @@ function reinStatus(view: SubagentView): SubagentRowStatus {
   }
 }
 
+/** A child's name: the title it was given, else its task. */
+export function subagentTitle(view: SubagentView): string {
+  return view.launch?.title ?? view.task;
+}
+
 export function rowFromView(view: SubagentView): SubagentRow {
   const status = reinStatus(view);
   return {
     key: `sa:${view.subagent_id}`,
-    title: view.task,
+    title: subagentTitle(view),
     status,
     active: isActiveStatus(status),
     depth: Math.max(1, view.depth),

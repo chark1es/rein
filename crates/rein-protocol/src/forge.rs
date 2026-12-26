@@ -30,14 +30,27 @@ pub enum ForgeKind {
     /// codeberg.org or a self-hosted Forgejo instance.
     #[serde(rename = "forgejo")]
     Forgejo,
-    /// bitbucket.org (Bitbucket Cloud). Bitbucket Server and Data Center are
-    /// not supported.
+    /// bitbucket.org (Bitbucket Cloud).
     #[serde(rename = "bitbucket")]
     Bitbucket,
     /// dev.azure.com or a legacy `*.visualstudio.com` organization (Azure
     /// DevOps Services). Azure DevOps Server is not supported.
     #[serde(rename = "azure_devops")]
     AzureDevOps,
+    /// A Bitbucket Data Center server a company runs itself. It shares only a
+    /// name with Bitbucket Cloud: the API, the URLs and the tokens differ.
+    #[serde(rename = "bitbucket_data_center")]
+    BitbucketDataCenter,
+    /// git.cafe, or its staging host. GitCafe has no self-hosted installs.
+    #[serde(rename = "gitcafe")]
+    GitCafe,
+    /// Cursor Origin: Git on origin.cursor.com, pages on cursor.com/codebase.
+    #[serde(rename = "cursor_origin")]
+    CursorOrigin,
+    /// source.tanstack.com, a private beta. A daemon lists its capabilities
+    /// only when its operator turned the integration on.
+    #[serde(rename = "tanstack_source")]
+    TanStackSource,
 }
 
 impl ForgeKind {
@@ -51,6 +64,10 @@ impl ForgeKind {
             Self::Forgejo => "forgejo",
             Self::Bitbucket => "bitbucket",
             Self::AzureDevOps => "azure_devops",
+            Self::BitbucketDataCenter => "bitbucket_data_center",
+            Self::GitCafe => "gitcafe",
+            Self::CursorOrigin => "cursor_origin",
+            Self::TanStackSource => "tanstack_source",
         }
     }
 
@@ -63,13 +80,17 @@ impl ForgeKind {
             Self::Forgejo => "Forgejo",
             Self::Bitbucket => "Bitbucket Cloud",
             Self::AzureDevOps => "Azure DevOps",
+            Self::BitbucketDataCenter => "Bitbucket Data Center",
+            Self::GitCafe => "GitCafe",
+            Self::CursorOrigin => "Cursor Origin",
+            Self::TanStackSource => "TanStack Source",
         }
     }
 
     /// Whether the forge's API opens a pull request from a branch in another
-    /// repository (a fork) as `owner:branch`. GitLab, Bitbucket Cloud and
-    /// Azure DevOps name the source repository differently, and rein does not
-    /// open cross-repository requests there.
+    /// repository (a fork) as `owner:branch`. The other forges name the source
+    /// repository differently, and rein does not open cross-repository
+    /// requests there.
     pub fn opens_pr_from_fork(self) -> bool {
         matches!(self, Self::GitHub | Self::Gitea | Self::Forgejo)
     }
@@ -87,15 +108,22 @@ impl ForgeKind {
             "azure_devops" | "azure-devops" | "azuredevops" | "azure" | "azure devops" => {
                 Some(Self::AzureDevOps)
             }
+            "bitbucket_data_center"
+            | "bitbucket-data-center"
+            | "bitbucket data center"
+            | "bitbucket_server"
+            | "bitbucket server" => Some(Self::BitbucketDataCenter),
+            "gitcafe" | "git.cafe" => Some(Self::GitCafe),
+            "cursor_origin" | "cursor-origin" | "cursor origin" => Some(Self::CursorOrigin),
+            "tanstack_source" | "tanstack-source" | "tanstack source" => Some(Self::TanStackSource),
             _ => None,
         }
     }
 
     /// Whether the forge supports RFC 8628 device authorization.
     ///
-    /// GitHub does. GitLab, Gitea, Forgejo, Bitbucket Cloud and Azure DevOps
-    /// do not expose a device grant for this use case, so they use a personal
-    /// access token or OAuth access token the user creates.
+    /// GitHub does. The others do not expose a device grant for this use
+    /// case, so they use a token the user creates or a CLI's own login.
     pub fn supports_device_flow(self) -> bool {
         matches!(self, Self::GitHub)
     }
@@ -121,6 +149,14 @@ pub enum ForgeCredentialSource {
     /// A Bitbucket Cloud OAuth or workspace access token, sent as Bearer.
     #[serde(rename = "bitbucket_access_token")]
     BitbucketAccessToken,
+    /// Imported from the `cafe` CLI's stored login after the user asked.
+    CafeCli,
+    /// Imported from the `src` CLI's stored login after the user asked.
+    SrcCli,
+    /// The `origin` CLI's own login. rein holds no credential: Origin binds a
+    /// login to a key that stays with its CLI, so every request runs through
+    /// `origin api`.
+    OriginCli,
 }
 
 impl ForgeCredentialSource {
@@ -133,7 +169,15 @@ impl ForgeCredentialSource {
             Self::GlabCli => "glab CLI",
             Self::BitbucketApiToken => "Bitbucket API token (email + token)",
             Self::BitbucketAccessToken => "Bitbucket access token",
+            Self::CafeCli => "cafe CLI",
+            Self::SrcCli => "src CLI",
+            Self::OriginCli => "origin CLI",
         }
+    }
+
+    /// Whether the daemon stores a secret for the account.
+    pub fn stores_token(self) -> bool {
+        !matches!(self, Self::OriginCli)
     }
 }
 
@@ -162,14 +206,32 @@ pub struct ForgeCapabilities {
     /// GraphQL is used for review threads.
     pub graphql: bool,
     /// Failed checks can be re-run through the API (GitHub check suites, GitLab
-    /// pipelines). Gitea, Forgejo, Bitbucket Cloud and Azure DevOps expose no
-    /// equivalent for the PR surface.
+    /// pipelines). The other forges expose no equivalent for the PR surface,
+    /// or rein does not use it yet.
     pub rerun_checks: bool,
     /// PR detail is revalidated with a conditional GET (`ETag`/`304`) on every
     /// read, so an unchanged PR costs no extra request. The watch relies on it
     /// to stay inside the rate limit.
     #[serde(default)]
     pub conditional_poll: bool,
+    /// Pull requests can be merged, closed and changed. What works for one
+    /// pull request comes from `ForgeGetPrLifecycle`. A daemon built before
+    /// that request omits this, and a client then never sends it.
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub pull_request_actions: bool,
+    /// A pull request's text, comments, reactions, reviewers and labels can be
+    /// changed and reviews submitted. What works for one pull request comes
+    /// from `ForgeGetPrReviewTools`. A daemon built before that request omits
+    /// this, and a client then never sends it.
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub pull_request_review: bool,
+    /// CI artifacts of a pull request can be listed and opened. A daemon built
+    /// before those requests omits this, and a client then never sends them.
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub pull_request_artifacts: bool,
     /// What this forge's issue tracker can do. `read: false` hides Issues for
     /// the account; the rest hides actions that would not work.
     #[serde(default)]
@@ -207,13 +269,16 @@ pub struct ForgeAccount {
 /// derives the API URL from the forge kind. Azure DevOps keeps the
 /// organization in `base_url` (`https://dev.azure.com/acme`) and uses `owner`
 /// for the project, so [`ForgeRepoRef::web_url`] inserts the `/_git/` segment.
+/// Bitbucket Data Center keeps the path its server is mounted below in
+/// `base_url`, and `owner` is a project key, or `~user` for a personal project.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 pub struct ForgeRepoRef {
     /// Forge implementation.
     pub forge: ForgeKind,
     /// Public web base URL, no trailing slash.
     pub base_url: String,
-    /// Owner, GitLab namespace, or Azure DevOps project.
+    /// Owner, GitLab namespace, or Azure DevOps or Bitbucket Data Center
+    /// project.
     pub owner: String,
     /// Repository name without `.git`.
     pub repo: String,
@@ -228,25 +293,33 @@ impl ForgeRepoRef {
     /// Browser URL for the repository.
     pub fn web_url(&self) -> String {
         let base = self.base_url.trim_end_matches('/');
-        if self.forge == ForgeKind::AzureDevOps {
-            format!("{base}/{}/_git/{}", self.owner, self.repo)
-        } else {
-            format!("{base}/{}/{}", self.owner, self.repo)
+        match self.forge {
+            ForgeKind::AzureDevOps => format!("{base}/{}/_git/{}", self.owner, self.repo),
+            ForgeKind::BitbucketDataCenter => match self.owner.strip_prefix('~') {
+                Some(user) => format!("{base}/users/{user}/repos/{}", self.repo),
+                None => format!("{base}/projects/{}/repos/{}", self.owner, self.repo),
+            },
+            ForgeKind::TanStackSource => format!("{base}/@{}/{}", self.owner, self.repo),
+            _ => format!("{base}/{}/{}", self.owner, self.repo),
         }
     }
 
     /// Browser URL for one pull request or merge request.
     ///
-    /// GitHub, Gitea/Forgejo, Bitbucket Cloud and Azure DevOps use a
-    /// `/pull…` path; GitLab nests merge requests under
-    /// `/-/merge_requests/`.
+    /// Every forge uses some `/pull…` path except GitLab, which nests merge
+    /// requests under `/-/merge_requests/`.
     pub fn pr_web_url(&self, number: u32) -> String {
         let base = self.web_url();
         match self.forge {
-            ForgeKind::GitHub => format!("{base}/pull/{number}"),
+            ForgeKind::GitHub
+            | ForgeKind::GitCafe
+            | ForgeKind::CursorOrigin
+            | ForgeKind::TanStackSource => format!("{base}/pull/{number}"),
             ForgeKind::GitLab => format!("{base}/-/merge_requests/{number}"),
             ForgeKind::Gitea | ForgeKind::Forgejo => format!("{base}/pulls/{number}"),
-            ForgeKind::Bitbucket => format!("{base}/pull-requests/{number}"),
+            ForgeKind::Bitbucket | ForgeKind::BitbucketDataCenter => {
+                format!("{base}/pull-requests/{number}")
+            }
             ForgeKind::AzureDevOps => format!("{base}/pullrequest/{number}"),
         }
     }
@@ -958,9 +1031,9 @@ pub struct ForgeNewPr {
     pub head_repo: Option<ForgeRepoRef>,
     /// Target branch.
     pub base: String,
-    /// Open as a draft. GitHub, Bitbucket and Azure DevOps carry a draft field;
-    /// GitLab and Gitea have none, so the client marks the title with `Draft:`
-    /// or `WIP:` instead (and never prefixes one twice).
+    /// Open as a draft. GitLab and Gitea have no draft field, so the client
+    /// marks the title with `Draft:` or `WIP:` instead (and never prefixes one
+    /// twice); GitCafe makes the request a draft right after opening it.
     #[serde(default)]
     pub draft: bool,
 }
@@ -1156,8 +1229,13 @@ mod tests {
             ForgeKind::Forgejo,
             ForgeKind::Bitbucket,
             ForgeKind::AzureDevOps,
+            ForgeKind::BitbucketDataCenter,
+            ForgeKind::GitCafe,
+            ForgeKind::CursorOrigin,
+            ForgeKind::TanStackSource,
         ] {
             assert_eq!(ForgeKind::parse(kind.slug()), Some(kind));
+            assert_eq!(ForgeKind::parse(kind.display_name()), Some(kind));
             let json = serde_json::to_string(&kind).unwrap();
             assert_eq!(json, format!("\"{}\"", kind.slug()));
         }
@@ -1231,6 +1309,66 @@ mod tests {
         assert_eq!(
             azure.pr_web_url(12),
             "https://dev.azure.com/acme/project/_git/api/pullrequest/12"
+        );
+    }
+
+    #[test]
+    fn newer_forges_keep_their_own_addresses() {
+        let url = |forge, base_url: &str, owner: &str| {
+            ForgeRepoRef {
+                forge,
+                base_url: base_url.into(),
+                owner: owner.into(),
+                repo: "shop".into(),
+            }
+            .pr_web_url(7)
+        };
+        // The path the server is mounted below stays in front.
+        let server = "https://acme.test/bitbucket";
+        assert_eq!(
+            url(ForgeKind::BitbucketDataCenter, server, "WEB"),
+            "https://acme.test/bitbucket/projects/WEB/repos/shop/pull-requests/7"
+        );
+        assert_eq!(
+            url(ForgeKind::BitbucketDataCenter, server, "~ada"),
+            "https://acme.test/bitbucket/users/ada/repos/shop/pull-requests/7"
+        );
+        assert_eq!(
+            url(ForgeKind::GitCafe, "https://git.cafe", "acme"),
+            "https://git.cafe/acme/shop/pull/7"
+        );
+        assert_eq!(
+            url(
+                ForgeKind::CursorOrigin,
+                "https://cursor.com/codebase",
+                "acme"
+            ),
+            "https://cursor.com/codebase/acme/shop/pull/7"
+        );
+        assert_eq!(
+            url(
+                ForgeKind::TanStackSource,
+                "https://source.tanstack.com",
+                "acme"
+            ),
+            "https://source.tanstack.com/@acme/shop/pull/7"
+        );
+    }
+
+    #[test]
+    fn only_the_origin_cli_keeps_its_own_credential() {
+        for source in [
+            ForgeCredentialSource::Pat,
+            ForgeCredentialSource::GhCli,
+            ForgeCredentialSource::CafeCli,
+            ForgeCredentialSource::SrcCli,
+        ] {
+            assert!(source.stores_token(), "{source:?}");
+        }
+        assert!(!ForgeCredentialSource::OriginCli.stores_token());
+        assert_eq!(
+            serde_json::to_string(&ForgeCredentialSource::OriginCli).unwrap(),
+            "\"origin_cli\""
         );
     }
 

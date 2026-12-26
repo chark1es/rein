@@ -5,6 +5,7 @@ import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { ManagedFolderSettings } from "@/features/projects/ManagedFolderSettings";
 import {
+  type FieldSpec,
   type ScopedSettings,
   useComputerSetting,
   useScopedSettings,
@@ -19,7 +20,9 @@ import type { ScopeComputer } from "@/features/settingsScope/scope";
 import type { TrackedWorktree, WorktreeSettings as WorktreeSettingsValue } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { tildePath } from "@/lib/format";
+import { sliceFor, useApp } from "@/lib/store/appStore";
 
+import { BranchNamingSettings } from "./BranchNamingSettings";
 import { UNSEEN_REASON } from "./unseenReason";
 import { WorktreeCleanup } from "./WorktreeCleanup";
 import { MiddlePath } from "./WorktreePath";
@@ -94,14 +97,17 @@ export function WorktreeSettings() {
       <h1>{t("worktrees.title")}</h1>
       <p className="lead">{t("worktrees.lead")}</p>
       <BranchPrefixSetting />
+      <BranchNamingSettings />
       <EachComputer>{(part) => <ComputerWorktrees part={part} />}</EachComputer>
     </div>
   );
 }
 
+const PREFIX_FIELD: FieldSpec<WorktreeSettingsValue> = { policyKey: "worktrees.branchPrefix" };
+
 /** The branch prefix on every computer in scope, Mixed while they differ. */
 function BranchPrefixSetting() {
-  const scoped = useScopedSettings(worktreeSettingsResource);
+  const scoped = useScopedSettings(worktreeSettingsResource, PREFIX_FIELD);
   // A draft belongs to the computers it was typed for: another scope starts afresh.
   return (
     <BranchPrefixForm
@@ -116,7 +122,10 @@ function BranchPrefixForm({ scoped }: { scoped: ScopedSettings<WorktreeSettingsV
   const saved = scoped.value?.branch_prefix ?? null;
   const mixed = scoped.mixed((value) => value.branch_prefix);
   // `null` until typed in: an empty prefix is a real choice, not "untouched".
-  const [draft, setDraft] = useState<string | null>(null);
+  const [typed, setTyped] = useState<string | null>(null);
+  // Locked on every computer in scope: what they use shows, never a draft.
+  const draft = scoped.canEdit ? typed : null;
+  const disabled = saved === null || scoped.saving || !scoped.canEdit;
   if (scoped.writable.length === 0) return null;
   const shown = draft ?? (mixed ? "" : (saved ?? ""));
   const dirty = saved !== null && draft !== null && (mixed || draft !== saved);
@@ -151,24 +160,24 @@ function BranchPrefixForm({ scoped }: { scoped: ScopedSettings<WorktreeSettingsV
             id="worktree-branch-prefix"
             className="q-input q-mono"
             value={shown}
-            disabled={saved === null || scoped.saving}
+            disabled={disabled}
             placeholder={mixed ? "" : "rein/"}
             spellCheck={false}
             autoCapitalize="none"
             autoCorrect="off"
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={(event) => setTyped(event.target.value)}
           />
           <button
             type="button"
             className="q-btn primary"
-            disabled={saved === null || scoped.saving || !dirty}
+            disabled={disabled || !dirty}
             onClick={() => {
               if (draft === null) return;
               const sent = draft;
               // A refused save keeps the prefix to try again; a stored one is
               // cleared unless it was typed over meanwhile.
               void scoped.save({ branch_prefix: sent }).then((stored) => {
-                if (stored) setDraft((now) => (now === sent ? null : now));
+                if (stored) setTyped((now) => (now === sent ? null : now));
               });
             }}
           >
@@ -176,6 +185,7 @@ function BranchPrefixForm({ scoped }: { scoped: ScopedSettings<WorktreeSettingsV
           </button>
         </div>
       </div>
+      <OutdatedNote computers={[]} readOnly={scoped.readOnly} />
     </div>
   );
 }
@@ -183,12 +193,20 @@ function BranchPrefixForm({ scoped }: { scoped: ScopedSettings<WorktreeSettingsV
 /** Where new worktrees go on one computer: a path there, saved there alone. */
 function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
   const { t } = useTranslation(["settings", "common"]);
-  const { value, error, saving, save } = useComputerSetting(worktreeSettingsResource, computer);
+  const { value, error, saving, save } = useComputerSetting(worktreeSettingsResource, computer, {
+    policyKey: "worktrees.location",
+  });
+  // Who locks the location on this computer, or `null` when it can be changed.
+  const managedBy = useApp((state) => {
+    const policy = sliceFor(computer.key, state)?.managedPolicy;
+    return policy?.locked_settings.includes("worktrees.location") ? policy.organization : null;
+  });
   const saved = value?.location ?? "";
   // `null` until typed in: a refused save keeps what was typed to try again.
   const [typed, setTyped] = useState<string | null>(null);
-  const location = typed ?? saved;
-  const dirty = value !== null && typed !== null && typed.trim() !== saved;
+  const location = managedBy === null ? (typed ?? saved) : saved;
+  const dirty = managedBy === null && value !== null && typed !== null && typed.trim() !== saved;
+  const disabled = value === null || saving || managedBy !== null;
   const saveLocation = () => {
     const sent = typed;
     void save({ location: location.trim() === "" ? null : location.trim() }).then((stored) => {
@@ -210,11 +228,13 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
               components={{ code: <span className="q-mono" /> }}
             />{" "}
             <span className="q-faint" role="status">
-              {dirty
-                ? t("common:unsavedChanges")
-                : value !== null
-                  ? t("worktrees.saved", { computer: computer.name })
-                  : ""}
+              {managedBy !== null
+                ? t("managed.by", { organization: managedBy })
+                : dirty
+                  ? t("common:unsavedChanges")
+                  : value !== null
+                    ? t("worktrees.saved", { computer: computer.name })
+                    : ""}
             </span>
           </div>
           {error ? (
@@ -229,7 +249,7 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
             id={id}
             className="q-input q-mono"
             value={location}
-            disabled={value === null || saving}
+            disabled={disabled}
             placeholder="~/worktrees"
             spellCheck={false}
             autoCapitalize="none"
@@ -239,7 +259,7 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
           <button
             type="button"
             className="q-btn primary"
-            disabled={value === null || saving || !dirty}
+            disabled={disabled || !dirty}
             onClick={saveLocation}
           >
             {saving ? t("common:saving") : t("common:save")}

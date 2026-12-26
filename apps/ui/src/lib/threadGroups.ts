@@ -11,7 +11,7 @@
  * the requests and the components draw the rows.
  */
 import type { ThreadGroup, ThreadGroupRef, ThreadSummary } from "@/gen";
-import { isSettled, isUnread, isWorking, needsAttention } from "@/lib/inbox";
+import { isArchived, isSettled, isUnread, isWorking, needsAttention } from "@/lib/inbox";
 
 /** The longest group name, as the daemon checks it. */
 export const GROUP_NAME_MAX = 80;
@@ -40,7 +40,11 @@ export type MergedGroup = {
   /** The newest name any member carries. */
   name: string;
   namedAt: string;
-  /** Members on computers with the switch on, in the order they joined. */
+  /**
+   * Members on computers with the switch on, in the order they joined. An
+   * archived one keeps its group, so a rename or ungroup reaches it too; a
+   * count shown to the person uses `unarchivedMembers`.
+   */
   members: ThreadSummary[];
 };
 
@@ -88,6 +92,11 @@ export function mergeGroups(
   }
   for (const group of groups.values()) group.members.sort(byJoin);
   return groups;
+}
+
+/** The members a group's count names: archived ones are in no count (ADR-274). */
+export function unarchivedMembers(group: MergedGroup): ThreadSummary[] {
+  return group.members.filter((thread) => !isArchived(thread));
 }
 
 /** The group as a request names it, with its newest name. */
@@ -194,12 +203,12 @@ export function groupUrgency(rows: readonly ThreadSummary[], now: number): Group
 
 /**
  * The groups Add to group and Move to group offer: each with a thread that
- * is not settled, by name. A group whose threads are all settled hides
- * until one of them is reopened (T3).
+ * is not settled, by name. A group whose threads are all settled or archived
+ * hides until one of them is reopened (T3).
  */
 export function listedGroups(groups: ReadonlyMap<string, MergedGroup>): MergedGroup[] {
   return [...groups.values()]
-    .filter((group) => group.members.some((thread) => !isSettled(thread)))
+    .filter((group) => unarchivedMembers(group).some((thread) => !isSettled(thread)))
     .sort((left, right) => left.name.localeCompare(right.name) || (left.id < right.id ? -1 : 1));
 }
 

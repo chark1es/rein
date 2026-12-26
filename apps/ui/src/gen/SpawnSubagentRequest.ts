@@ -4,6 +4,7 @@ import type { HostId } from "./HostId";
 import type { SubagentBudget } from "./SubagentBudget";
 import type { SubagentContext } from "./SubagentContext";
 import type { SubagentIsolation } from "./SubagentIsolation";
+import type { SubagentLaunch } from "./SubagentLaunch";
 import type { ThreadId } from "./ThreadId";
 
 /**
@@ -74,4 +75,9 @@ context: SubagentContext,
 /**
  * Per-subagent limits; omitted fields use daemon defaults.
  */
-budget: SubagentBudget, };
+budget: SubagentBudget, 
+/**
+ * Title, role, permission limit, plan mode, configured agent and
+ * request id.
+ */
+launch?: SubagentLaunch, };

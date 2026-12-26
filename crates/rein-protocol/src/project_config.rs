@@ -71,6 +71,15 @@ pub struct ProjectAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub preview_url: Option<String>,
+    /// With `run_on_worktree_create`: the thread's first turn waits for this
+    /// action to end (`"async": false` in the file, ADR-280).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub blocks_first_turn: bool,
+    /// Launching the action opens `preview_url` (ADR-280).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub auto_open_preview: bool,
 }
 
 /// How a new worktree checks out submodules.
@@ -105,6 +114,24 @@ pub struct ProjectConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub submodules: Option<WorktreeSubmodules>,
+    /// `worktree.create`: the command that makes a thread's worktree instead
+    /// of rein's `git worktree add` (ADR-280). Runs only with its own
+    /// approval ([`ProjectConfigView::worktree_commands_approved`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub worktree_create: Option<String>,
+    /// `worktree.remove`: the command that removes a worktree rein made for a
+    /// thread. The same approval covers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub worktree_remove: Option<String>,
+}
+
+impl ProjectConfig {
+    /// Whether the file replaces how worktrees are made or removed.
+    pub fn has_worktree_commands(&self) -> bool {
+        self.worktree_create.is_some() || self.worktree_remove.is_some()
+    }
 }
 
 /// Why part of `rein.json` was ignored. The file still applies without it.
@@ -239,6 +266,12 @@ pub struct ProjectConfigView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<bool>")]
     pub has_approvals: bool,
+    /// Whether the file's `worktree.create` and `worktree.remove` may run.
+    /// Kept apart from `trust`: an app that does not know these commands can
+    /// approve the file without ever showing them (ADR-280).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub worktree_commands_approved: bool,
     /// The project's overrides on this computer.
     pub overrides: ProjectConfigOverrides,
     /// This computer's settings.
@@ -316,6 +349,10 @@ pub struct ProjectActionRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub preview_url: Option<String>,
+    /// The action asks for `preview_url` to open when it launches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub open_preview: bool,
     /// The project whose approval the run needed (its main checkout), so a
     /// client can say once for many threads that one file is not approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,6 +396,11 @@ mod tests {
         assert_eq!(action.icon, ProjectActionIcon::Play);
         assert!(!action.run_on_settle && !action.run_on_worktree_create);
         assert!(action.preview_url.is_none());
+        assert!(!action.blocks_first_turn && !action.auto_open_preview);
+        // Unset, the new fields stay off the wire for older apps.
+        let sent = serde_json::to_value(&action).unwrap();
+        assert!(sent.get("blocks_first_turn").is_none());
+        assert!(sent.get("auto_open_preview").is_none());
     }
 
     #[test]
@@ -388,6 +430,7 @@ mod tests {
             exit: None,
             skipped: None,
             preview_url: None,
+            open_preview: false,
             project_path: None,
             config_hash: None,
         };

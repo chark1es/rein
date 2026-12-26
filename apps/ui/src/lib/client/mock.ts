@@ -17,6 +17,7 @@ import type {
   AcpAgent,
   AcpAgentSpec,
   AgentState,
+  AgentToolSettings,
   Attachment,
   AutoResumePolicy,
   BlobInfo,
@@ -114,9 +115,11 @@ import type {
 } from "@/gen";
 import { sameIds, trimModelId } from "@/lib/model-id";
 import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind } from "./binary";
+import { mockProviderCatalog, mockRegistryAgents, mockRegistryPlan } from "./mockAcpRegistry";
 import type { MockComputer } from "./mockComputer";
 import { MockDevices } from "./mockDevices";
-import { MockForge } from "./mockForge";
+import { demoGuide, MockForge } from "./mockForge";
+import { MockHomeWidgets } from "./mockHomeWidgets";
 import {
   DEMO_APP,
   DEMO_APP_SERVER,
@@ -127,6 +130,8 @@ import {
 } from "./mockMcpApps";
 import { MockMemory } from "./mockMemory";
 import { MockProjectConfig } from "./mockProjectConfig";
+import { MockProjectFolders } from "./mockProjectFolders";
+import { MockVoiceWords } from "./mockVoiceWords";
 import type { MockWorkflows } from "./mockWorkflows";
 import type { Transport, TransportHandlers } from "./types";
 
@@ -138,6 +143,8 @@ type MockThread = {
   queued?: QueuedMessage[];
   /** The queue revision the mock last published. */
   queueRevision?: number;
+  /** Whether the thread was settled when it was archived, so Restore puts it back there. */
+  archivedFromSettled?: boolean;
 };
 
 type MockApproval = {
@@ -362,17 +369,48 @@ const TOTAL_USAGE: Usage = usage(3_000, 15_400, 252_000, 420_000);
 /** What a mock thread billed when its entry names nothing else. */
 const DEFAULT_THREAD_USAGE: Usage = usage(12_000, 3_400, 42_000, 31_000);
 
+/** Settled at `at`, which clears the pin, the order keys and the snooze, as the daemon does. */
+function mockSettled(summary: ThreadSummary, at: string): ThreadSummary {
+  const {
+    pinned_at: _pinnedAt,
+    pin_order_key: _pinKey,
+    active_order_key: _activeKey,
+    snooze_until: _snoozeUntil,
+    ...rest
+  } = summary;
+  return {
+    ...rest,
+    tab: "settled",
+    pinned: false,
+    snoozed_until: null,
+    settled_override: "settled",
+    settled_at: at,
+    section: "settled",
+  };
+}
+
 /**
- * The ADR-056 section a mock summary sits in, worked out from its stored
- * fields the way the daemon's `section` does (Snoozed, Settled, Pinned,
- * Working, Active).
+ * Un-settled at `at`. This ends the archive too: an archived thread is always
+ * settled (ADR-274).
  */
+function mockUnsettled(summary: ThreadSummary, at: string): ThreadSummary {
+  const { settled_at: _settledAt, archived_at: _archivedAt, ...rest } = summary;
+  return {
+    ...rest,
+    tab: summary.tab === "settled" ? "done" : summary.tab,
+    settled_override: "active",
+    unsettled_at: at,
+    section: summary.pinned ? "pinned" : "active",
+  };
+}
+
 /** A drag into Active: unpinned, un-settled and awake, at its key (`thread_lifecycle` 3). */
 function intoActive(summary: ThreadSummary, orderKey: string | undefined): ThreadSummary {
   const {
     pinned_at: _pinnedAt,
     pin_order_key: _pinKey,
     settled_at: _settledAt,
+    archived_at: _archivedAt,
     snooze_until: _snoozeUntil,
     snoozed_at: _snoozedAt,
     ...rest
@@ -388,6 +426,11 @@ function intoActive(summary: ThreadSummary, orderKey: string | undefined): Threa
   return { ...next, section: mockSection(next) };
 }
 
+/**
+ * The ADR-056 section a mock summary sits in, worked out from its stored
+ * fields the way the daemon's `section` does (Snoozed, Settled, Pinned,
+ * Working, Active).
+ */
 function mockSection(summary: ThreadSummary): ThreadSection {
   const until = summary.snoozed_until ? Date.parse(summary.snoozed_until) : 0;
   if (until > Date.now()) return "snoozed";
@@ -2685,6 +2728,20 @@ class MockDaemon {
   private gitForkPrs = false;
   /** Demo mode's Labs → Agent browser access (ADR-148). */
   private browserAgentAccess = false;
+  private browserAgentScripts = false;
+  /** Rein's tools per harness, and what else agents may do (both off by default). */
+  private agentTools: AgentToolSettings = {
+    enabled: { by_harness: [], by_machine: [] },
+    forge_actions: false,
+    thread_coordination: false,
+    project_management: false,
+    environment_management: false,
+    thread_moves: false,
+    app_appearance: false,
+    home_widgets: false,
+    issue_actions: false,
+    workflow_actions: false,
+  };
   private appearance: MachineAppearance = { color: null };
   private accountLimitsInterval: AccountLimitsInterval = "five_minutes";
   private usagePriceOverrides: Record<string, ModelPriceOverride> = {};
@@ -2768,6 +2825,8 @@ class MockDaemon {
   /** The demo's workflows load on the first workflow request (ADR-152). */
   private workflows: Promise<MockWorkflows> | null = null;
   private readonly projectConfig = new MockProjectConfig();
+  private readonly projectFolders = new MockProjectFolders();
+  private readonly voiceWords = new MockVoiceWords();
   private created = 0;
   private nextTerminal = 0;
   private readonly failLists: boolean;
@@ -2796,6 +2855,7 @@ class MockDaemon {
   private worktreeSettings: WorktreeSettings = {
     location: null,
     branch_prefix: "rein/",
+    naming: { style: "fixed" },
     cleanup: { after_days: null },
   };
   private proxyCatalogs = new Map<string, ProxyModelCatalog>();
@@ -2812,6 +2872,8 @@ class MockDaemon {
 
   /** Demo mode's simulators, emulators and Android phones (ADR-153). */
   private readonly deviceHub: MockDevices;
+  /** The phone widgets this computer's demo threads keep (ADR-276). */
+  private readonly homeWidgets: MockHomeWidgets;
 
   constructor(
     private readonly handlers: TransportHandlers,
@@ -2851,11 +2913,13 @@ class MockDaemon {
         this.worktreeSettings = {
           location: "/srv/worktrees",
           branch_prefix: "orion/",
+          naming: { style: "semantic" },
           cleanup: { after_days: 14 },
         };
         this.projectConfig.setDefaults({ submodules: "top_level" });
       }
     }
+    this.homeWidgets = new MockHomeWidgets((threadId) => this.threads.has(threadId));
     // Demo colours for the dev account's computers (ADR-150), so the sidebar
     // shows their marks; the plain mock daemon is atlas.
     this.appearance = { color: MOCK_COMPUTER_COLORS[computer?.host ?? "atlas"] ?? null };
@@ -3343,17 +3407,21 @@ class MockDaemon {
           hosts: this.hosts,
           computer_name: this.computerName(),
           daemon_timezone: "Europe/Berlin",
-          thread_lifecycle: 4,
+          thread_lifecycle: 6,
           account_limits: true,
           usage_prices: true,
           usage_hidden_models: true,
           prompt_enhancement: true,
           project_config: true,
+          project_folders: true,
+          voice_words: true,
           memory: true,
           workflows: true,
           usage_model_merges: true,
           local_servers: true,
           browser_agent: true,
+          home_widgets: true,
+          app_appearance: true,
           devices: this.deviceHub.enabled,
           thread_groups: this.lifecycleSettings.thread_groups === true,
           thread_moves: this.lifecycleSettings.thread_moves === true,
@@ -3380,6 +3448,7 @@ class MockDaemon {
           mcp_edits: true,
           thread_tail: true,
           idempotent_actions: true,
+          subagent_launch: true,
         });
         return;
       case "force_stop_agent": {
@@ -3547,6 +3616,7 @@ class MockDaemon {
         const thread: ThreadSummary = {
           thread_id: id,
           parent_thread_id: null,
+          ...(body.start_id ? { start_id: body.start_id } : {}),
           host: body.host,
           harness: body.harness,
           ...(body.agent_id ? { agent_id: body.agent_id } : {}),
@@ -3647,7 +3717,10 @@ class MockDaemon {
           steer_pending: false,
         });
         entry.summary = {
-          ...entry.summary,
+          // A message brings an archived thread back (ADR-274).
+          ...(entry.summary.archived_at != null
+            ? mockUnsettled(entry.summary, iso())
+            : entry.summary),
           tab: "working",
           agent_state: "thinking",
           unread: false,
@@ -3700,7 +3773,9 @@ class MockDaemon {
       case "enhance_prompt":
         this.ok(frame.id, {
           type: "prompt_enhanced",
-          text: `${body.prompt.trim()}\n\nExplain the changes and how to verify them.`,
+          text:
+            demoGuide(body.prompt) ??
+            `${body.prompt.trim()}\n\nExplain the changes and how to verify them.`,
         });
         return;
       case "transcribe_audio":
@@ -4383,6 +4458,33 @@ class MockDaemon {
         });
         return;
       }
+      case "archive_thread":
+      case "unarchive_thread": {
+        const entry = this.threads.get(body.thread_id);
+        this.ok(frame.id, { type: "ack" });
+        if (!entry || (entry.summary.archived_at != null) === (body.type === "archive_thread")) {
+          return;
+        }
+        // As the daemon does (ADR-274): an archived thread is always settled,
+        // and Restore returns it to Settled only if it was settled before.
+        const { archived_at: _, ...rest } = entry.summary;
+        const now = iso();
+        if (body.type === "archive_thread") {
+          entry.archivedFromSettled = rest.settled_override === "settled";
+          entry.summary = {
+            ...mockSettled(rest, now),
+            ...(entry.archivedFromSettled && rest.settled_at
+              ? { settled_at: rest.settled_at }
+              : {}),
+            archived_at: now,
+          };
+        } else {
+          entry.summary = entry.archivedFromSettled ? rest : mockUnsettled(rest, now);
+          entry.archivedFromSettled = false;
+        }
+        this.emit(body.thread_id, { type: "thread_upserted", ...entry.summary });
+        return;
+      }
       case "settle_thread":
       case "unsettle_thread":
       case "pin_thread":
@@ -4407,28 +4509,15 @@ class MockDaemon {
         };
         switch (body.type) {
           case "settle_thread":
-            entry.summary = {
-              ...without(current, "pinned_at", "pin_order_key", "active_order_key", "snooze_until"),
-              tab: "settled",
-              pinned: false,
-              snoozed_until: null,
-              settled_override: "settled",
-              settled_at: now,
-              section: "settled",
-            };
+            // Settling an archived thread changes nothing: it is settled already.
+            if (current.archived_at == null) entry.summary = mockSettled(current, now);
             break;
           case "unsettle_thread":
-            entry.summary = {
-              ...without(current, "settled_at"),
-              tab: current.tab === "settled" ? "done" : current.tab,
-              settled_override: "active",
-              unsettled_at: now,
-              section: current.pinned ? "pinned" : "active",
-            };
+            entry.summary = mockUnsettled(current, now);
             break;
           case "pin_thread": {
             const pinned: ThreadSummary = {
-              ...without(current, "settled_at", "snooze_until"),
+              ...without(current, "settled_at", "archived_at", "snooze_until"),
               tab: current.tab === "settled" ? "done" : current.tab,
               pinned: true,
               pinned_at: current.pinned_at ?? now,
@@ -4586,11 +4675,20 @@ class MockDaemon {
       case "browser": {
         // Demo mode's setting (ADR-148): its agents have no browser to drive.
         const request = body.request;
-        if (request.type === "get_settings" || request.type === "set_agent_access") {
+        if (
+          request.type === "get_settings" ||
+          request.type === "set_agent_access" ||
+          request.type === "set_agent_scripts"
+        ) {
           if (request.type === "set_agent_access") this.browserAgentAccess = request.enabled;
+          if (request.type === "set_agent_scripts") this.browserAgentScripts = request.enabled;
+          if (!this.browserAgentAccess) this.browserAgentScripts = false;
           this.ok(frame.id, {
             type: "browser_settings",
-            settings: { agent_access: this.browserAgentAccess },
+            settings: {
+              agent_access: this.browserAgentAccess,
+              scripts: this.browserAgentScripts,
+            },
             editable: true,
           });
         } else {
@@ -4598,6 +4696,27 @@ class MockDaemon {
         }
         return;
       }
+      case "home_widgets": {
+        const { view, changed } = this.homeWidgets.answer(body.request);
+        this.ok(frame.id, { type: "home_widgets", view });
+        if (changed && !this.disposed) {
+          this.handlers.onMessage(wire({ kind: "home_widgets_changed", view }));
+        }
+        return;
+      }
+      case "app_appearance":
+        // The app offers itself as to a real daemon. The demo's agents are
+        // scripted and never ask how it looks, so no reply is waited for.
+        if (body.request.type === "host") this.ok(frame.id, { type: "ack" });
+        else {
+          this.err(
+            frame.id,
+            "not_found",
+            "no agent call is waiting for this reply",
+            "The agent's call timed out; it can read the appearance again",
+          );
+        }
+        return;
       case "devices":
         this.deviceHub.handle(body.request, {
           ok: (response) => this.ok(frame.id, response),
@@ -4765,6 +4884,19 @@ class MockDaemon {
           this.advanceSubagent(next.subagent_id);
           return;
         }
+        const launch = request.request.launch;
+        // As the daemon: a resent request answers with the child it started.
+        const resent = launch?.request_id
+          ? [...this.subagents.values()].find(
+              (view) =>
+                view.parent_thread_id === request.request.parent_thread &&
+                view.launch?.request_id === launch.request_id,
+            )
+          : undefined;
+        if (resent) {
+          this.ok(frame.id, { type: "subagent", subagent: resent });
+          return;
+        }
         if (this.refusedAtSubagentLimit(frame.id, request.request.parent_thread)) return;
         const parent = this.threads.get(request.request.parent_thread);
         const task = request.request.task.trim() || "Untitled delegation";
@@ -4790,6 +4922,7 @@ class MockDaemon {
             max_wall_time_secs: request.request.budget.max_wall_time_secs ?? 900,
             max_tokens: request.request.budget.max_tokens ?? 50_000,
           },
+          ...(launch ? { launch } : {}),
           state: "starting",
           created_at: iso(),
           progress: {
@@ -5342,6 +5475,34 @@ class MockDaemon {
       case "list_project_clones":
         this.ok(frame.id, { type: "project_clones", clones: [...this.clones.values()] });
         return;
+      case "voice_words": {
+        const reply = this.voiceWords.answer(body.request);
+        if (!reply) {
+          this.err(
+            frame.id,
+            "not_found",
+            "no such text generator",
+            "The demo has no text generators to clean up a transcript with.",
+          );
+          return;
+        }
+        this.ok(frame.id, reply);
+        return;
+      }
+      case "project_folders": {
+        const view = this.projectFolders.answer(body.request);
+        if (!view) {
+          this.err(
+            frame.id,
+            "conflict",
+            "this project's folders changed somewhere else",
+            "Look at the current list, then make the change again.",
+          );
+          return;
+        }
+        this.ok(frame.id, { type: "project_folders", view });
+        return;
+      }
       case "get_project_config":
         this.ok(frame.id, {
           type: "project_config",
@@ -5349,7 +5510,7 @@ class MockDaemon {
         });
         return;
       case "set_project_config_trust": {
-        if (this.projectConfig.trust(body.path, body.hash) === "changed") {
+        if (this.projectConfig.trust(body.path, body.hash, body.worktree_commands) === "changed") {
           this.err(
             frame.id,
             "conflict",
@@ -5433,6 +5594,7 @@ class MockDaemon {
           terminal_id: info.terminal_id,
           started_at: iso(),
           ...(action.preview_url ? { preview_url: action.preview_url } : {}),
+          ...(action.auto_open_preview ? { open_preview: true } : {}),
         });
         this.ok(frame.id, { type: "project_action_run", run });
         return;
@@ -5570,6 +5732,61 @@ class MockDaemon {
             error: "The browser preview cannot start a local process.",
           },
         });
+        return;
+      }
+      case "list_provider_catalog":
+        this.ok(frame.id, {
+          type: "provider_catalog",
+          providers: mockProviderCatalog(this.acpAgents),
+        });
+        return;
+      case "list_acp_registry":
+        this.ok(frame.id, { type: "acp_registry", agents: mockRegistryAgents(this.acpAgents) });
+        return;
+      case "plan_acp_registry_install": {
+        const plan = mockRegistryPlan(body.registry_id, this.acpAgents);
+        if (!plan) {
+          this.err(
+            frame.id,
+            "not_found",
+            `the ACP registry has no agent \`${body.registry_id}\``,
+            null,
+          );
+          return;
+        }
+        this.ok(frame.id, { type: "acp_registry_plan", plan });
+        return;
+      }
+      case "install_acp_registry_agent": {
+        const plan = mockRegistryPlan(body.confirmation, this.acpAgents);
+        if (!plan) {
+          this.err(
+            frame.id,
+            "conflict",
+            "this install is no longer waiting to be confirmed",
+            "Open the agent again, check what it installs, and confirm that.",
+          );
+          return;
+        }
+        const saved = plan.agent.installed_as
+          ? this.acpSpecs.get(plan.agent.installed_as)
+          : undefined;
+        const spec: AcpAgentSpec = {
+          id: plan.instance_id,
+          name: saved?.name ?? plan.agent.name,
+          command: plan.program,
+          args: plan.args,
+          env: saved?.env ?? {},
+          working_dir: saved?.working_dir ?? { kind: "thread_workspace" },
+        };
+        const agent: AcpAgent = {
+          ...mockAcpAgent(spec),
+          installed: true,
+          registry_id: plan.agent.id,
+        };
+        this.acpAgents = [...this.acpAgents.filter((entry) => entry.id !== agent.id), agent];
+        this.acpSpecs.set(agent.id, spec);
+        this.ok(frame.id, { type: "acp_agent", agent });
         return;
       }
       case "list_worktrees":
@@ -6325,6 +6542,31 @@ class MockDaemon {
           shared_to: current.shared_to.filter((machine) => machine !== request.machine),
         };
         this.ok(id, { type: "ack" });
+        return;
+      }
+      case "agent_tools": {
+        this.ok(id, { type: "agent_tools", settings: this.agentTools });
+        return;
+      }
+      case "set_agent_tools_enabled": {
+        const { harness, enabled } = request;
+        const matrix = this.agentTools.enabled;
+        this.agentTools = {
+          ...this.agentTools,
+          enabled: {
+            ...matrix,
+            by_harness: [
+              ...matrix.by_harness.filter((entry) => entry.harness !== harness),
+              { harness, enabled },
+            ],
+          },
+        };
+        this.ok(id, { type: "agent_tools", settings: this.agentTools });
+        return;
+      }
+      case "set_agent_capability": {
+        this.agentTools = { ...this.agentTools, [request.capability]: request.enabled };
+        this.ok(id, { type: "agent_tools", settings: this.agentTools });
         return;
       }
       case "pending_approvals": {

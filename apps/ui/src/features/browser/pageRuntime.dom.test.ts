@@ -294,7 +294,7 @@ describe("an agent's hands on a page (ADR-259)", () => {
     const heard: string[] = [];
     list.addEventListener("change", () => heard.push(list.value));
     expect(String(run("snapshot").text)).toMatch(
-      /combobox "Colour" \[ref=e\d+\] value="Red" options: "Red", "Dark blue", …/,
+      /combobox "Colour" \[ref=e\d+\] value="Red" options=\["Red", "Dark blue", "Green" disabled\]/,
     );
     expect(type("Colour", "Dark blue")).toEqual({ ok: true });
     expect(type("Colour", "r")).toEqual({ ok: true });
@@ -444,12 +444,12 @@ describe("an agent's hands on a page (ADR-259)", () => {
     sized(page, 1000, 5000);
     sized(box, 100, 300);
     try {
-      expect(run("scroll", { direction: "down" })).toEqual({ ok: true, at: 850, end: 4000 });
-      expect(run("scroll", { direction: "bottom" })).toMatchObject({ at: 4000 });
-      expect(run("scroll", { ref: refOf("In"), direction: "down" })).toEqual({
+      expect(run("scroll", { direction: "down" })).toMatchObject({ ok: true, y: 850, maxY: 4000 });
+      expect(run("scroll", { direction: "bottom" })).toMatchObject({ y: 4000 });
+      expect(run("scroll", { ref: refOf("In"), direction: "down" })).toMatchObject({
         ok: true,
-        at: 85,
-        end: 200,
+        y: 85,
+        maxY: 200,
       });
       expect(page.scrollTop).toBe(4000);
       expect(run("scroll", { direction: "sideways" })).toEqual({ error: "bad_direction" });

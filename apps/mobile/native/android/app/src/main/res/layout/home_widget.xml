@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A widget an agent keeps (ADR-276). Keep HomeWidgetRules.fittingRows in
+     step with the heights here. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/home_widget"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/home_widget_background"
+    android:orientation="vertical"
+    android:padding="14dp">
+
+    <TextView
+        android:id="@+id/home_widget_title"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:ellipsize="end"
+        android:fontFamily="sans-serif-medium"
+        android:maxLines="1"
+        android:text="rein"
+        android:textColor="@color/home_widget_text"
+        android:textSize="13sp" />
+
+    <TextView
+        android:id="@+id/home_widget_value"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:ellipsize="end"
+        android:fontFamily="sans-serif-medium"
+        android:maxLines="1"
+        android:textColor="@color/home_widget_text"
+        android:textSize="20sp" />
+
+    <TextView
+        android:id="@+id/home_widget_detail"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:ellipsize="end"
+        android:maxLines="2"
+        android:textColor="@color/home_widget_muted"
+        android:textSize="12sp" />
+
+    <ProgressBar
+        android:id="@+id/home_widget_progress"
+        style="@android:style/Widget.Material.ProgressBar.Horizontal"
+        android:layout_width="match_parent"
+        android:layout_height="4dp"
+        android:layout_marginTop="6dp"
+        android:layout_marginBottom="4dp"
+        android:progressBackgroundTint="@color/home_widget_track"
+        android:progressTint="@color/home_widget_text"
+        android:visibility="gone" />
+
+    <LinearLayout
+        android:id="@+id/home_widget_rows"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:orientation="vertical" />
+
+    <TextView
+        android:id="@+id/home_widget_time"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:textColor="@color/home_widget_muted"
+        android:textSize="11sp" />
+</LinearLayout>

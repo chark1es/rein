@@ -1,4 +1,5 @@
-//! This machine's load warnings and force-stopping an agent (ADR-140).
+//! This machine's load warnings, its room for more work, and force-stopping
+//! an agent (ADR-140).
 
 use rein_protocol::{ClientRequest, ProtoError, ResponseBody, ServerFrame, Topic};
 use tokio::task::JoinHandle;
@@ -10,10 +11,14 @@ use crate::server::forward::{
 
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
-    matches!(request, ClientRequest::ForceStopAgent { .. })
+    matches!(
+        request,
+        ClientRequest::ForceStopAgent { .. } | ClientRequest::GetMachineCapacity
+    )
 }
 
-/// Handles one request. The scope gate (approve, as for Stop) already ran.
+/// Handles one request. The scope gate already ran: approve to stop an
+/// agent, as for Stop, and view to read.
 pub(super) async fn handle(
     conn: &Connection,
     request: ClientRequest,
@@ -29,6 +34,9 @@ pub(super) async fn handle(
             .await
             .map(|()| ResponseBody::Ack)
             .map_err(crate::threads::ManagerError::into_proto),
+        ClientRequest::GetMachineCapacity => Ok(ResponseBody::MachineCapacity {
+            capacity: conn.state.host_load.capacity(),
+        }),
         other => Err(crate::server::not_implemented(&other)),
     }
 }
@@ -48,7 +56,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
         },
         |load: rein_protocol::HostLoad, _last| {
             Some(ForwardFrame::transient(ServerFrame::HostLoadChanged {
-                load,
+                load: crate::host_load::HostLoadService::told(load),
             }))
         },
     ))

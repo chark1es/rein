@@ -29,15 +29,18 @@
 #![deny(missing_docs)]
 
 mod acp_agent;
+pub mod app_appearance;
 mod appearance;
 mod binary;
 mod blob;
+mod branch_naming;
 pub mod browser;
 mod client;
 mod common;
 pub mod compaction;
 pub mod computer_name;
 pub mod connect;
+pub mod device_providers;
 pub mod devices;
 pub mod forge;
 mod fs;
@@ -46,16 +49,20 @@ mod goals;
 mod guest;
 mod harness;
 mod harness_setup;
+pub mod home_widgets;
 mod host_load;
 mod host_update;
 mod ids;
 pub mod import;
 pub mod instructions;
 pub mod issues;
+pub mod jira;
 mod journal_space;
 pub mod legacy;
 pub mod library_sync;
 pub mod local_servers;
+pub mod local_speech;
+mod managed_policy;
 pub mod mcp;
 pub mod mcp_sync;
 pub mod memory;
@@ -63,13 +70,20 @@ pub mod memory_identity;
 pub mod memory_text;
 mod notifications;
 pub mod project_config;
+pub mod project_folders;
 pub mod projects;
+pub mod provider_catalog;
 mod proxy;
+pub mod pull_request_actions;
+pub mod pull_request_artifacts;
+pub mod pull_request_review;
+pub mod pull_request_stacks;
 mod relay_status;
 mod rewind;
 mod schedules;
 mod secrets;
 mod server;
+pub mod server_browser;
 pub mod skills;
 mod subagents;
 mod terminal;
@@ -97,11 +111,17 @@ mod ts {
 mod usage;
 pub mod vault_status;
 pub mod vault_sync;
+pub mod voice_words;
 pub mod workflows;
 mod worktrees;
 
 pub use acp_agent::{
     AcpAgent, AcpAgentMode, AcpAgentModel, AcpAgentProbe, AcpAgentSpec, AcpWorkingDir,
+};
+pub use app_appearance::{
+    APP_APPEARANCE_VERSION, AppAppearanceChange, AppAppearanceOp, AppAppearanceRequest,
+    AppAppearanceResult, AppAppearanceView, AppColorScheme, AppCustomTheme, AppSidebar,
+    AppSidebarChange, AppTheme, AppThemeColors, AppThemeMode, MAX_APP_THEME_NAME,
 };
 pub use appearance::{MachineAppearance, MachineColor};
 pub use binary::{
@@ -115,9 +135,16 @@ pub use blob::{
     AGENT_DISPLAY_INSTRUCTIONS, Attachment, BlobDownload, BlobInfo, BlobRange, MessageImage,
     MessageImageUnavailable, UploadState, UploadTicket,
 };
+pub use branch_naming::{
+    BranchNaming, BranchPrefixStyle, MAX_BRANCH_INSTRUCTIONS, SEMANTIC_BRANCH_TYPES,
+};
 pub use browser::{
-    BrowserAgentSettings, BrowserCallError, BrowserCallResult, BrowserOp, BrowserRequest,
-    BrowserScroll, MAX_BROWSER_IMAGE, MAX_BROWSER_TEXT,
+    BROWSER_HOST_VERSION, BROWSER_VIEWPORT_SIDE, BrowserActor, BrowserAgentSettings,
+    BrowserAppearance, BrowserButton, BrowserCallError, BrowserCallResult, BrowserDialog,
+    BrowserDialogKind, BrowserFile, BrowserModifier, BrowserOp, BrowserOrientation, BrowserRequest,
+    BrowserScroll, BrowserScrollTo, BrowserTabStatus, BrowserViewportPreset, MAX_BROWSER_IMAGE,
+    MAX_BROWSER_RECORDING, MAX_BROWSER_RECORDING_SECS, MAX_BROWSER_TEXT, MAX_BROWSER_UPLOAD,
+    MAX_BROWSER_UPLOAD_FILES, MAX_BROWSER_WAIT_MS,
 };
 pub use client::{ClientFrame, ClientRequest, QueueAction, QueueDirection};
 pub use common::{
@@ -145,10 +172,17 @@ pub use computer_name::{
     COMPUTER_NAME_MAX_BYTES, COMPUTER_NAME_MAX_CHARS, ComputerNameError, normalize_computer_name,
 };
 pub use connect::*;
+pub use device_providers::{
+    DEVICE_PROVIDER_SLOTS_MAX, DEVICE_PROVIDER_TOKEN_MAX, DEVICE_PROVIDERS_MAX, DeviceLease,
+    DeviceProviderConfig, DeviceProviderEntry, DeviceProviderSetup, DeviceProviderToken,
+    EAS_SESSION_MAX_MINUTES, SIMLOCK_LEASE_MAX_MINUTES,
+};
 pub use devices::{
-    DEVICE_FRAME_MAX_BYTES, DEVICE_FRAME_MAX_SIDE, DEVICE_MAX_FPS, DEVICE_TEXT_MAX, DeviceInput,
-    DeviceKey, DeviceKind, DevicePlatform, DeviceState, DeviceStreamEnd, DeviceSummary, DeviceTool,
-    DeviceToolState, DeviceToolStatus, DevicesRequest, DevicesSettingsView, DevicesView,
+    DEVICE_FRAME_MAX_BYTES, DEVICE_FRAME_MAX_SIDE, DEVICE_HOST_LABEL_MAX, DEVICE_HOSTS_MAX,
+    DEVICE_MAX_FPS, DEVICE_TEXT_MAX, DeviceHostConfig, DeviceHostState, DeviceHostView,
+    DeviceInput, DeviceKey, DeviceKind, DeviceOpen, DevicePlatform, DeviceState, DeviceStreamEnd,
+    DeviceSummary, DeviceTool, DeviceToolState, DeviceToolStatus, DevicesRequest,
+    DevicesSettingsView, DevicesView,
 };
 pub use forge::*;
 pub use fs::{
@@ -183,7 +217,11 @@ pub use harness_setup::{
     HarnessSetupEvent, HarnessSetupInfo, HarnessSetupOutcome, HarnessSetupStep,
     HarnessSignInMethod, HarnessSignInPrompt,
 };
-pub use host_load::{HostLoad, LoadAgent, LoadEpisodes, LoadKind, LoadLevel, LoadMeasure};
+pub use home_widgets::{HomeWidget, HomeWidgetRow, HomeWidgetsRequest, HomeWidgetsView};
+pub use host_load::{
+    CAPACITY_STALE_MS, HostLoad, LoadAgent, LoadEpisodes, LoadKind, LoadLevel, LoadMeasure,
+    MachineCapacity,
+};
 pub use host_update::{
     HostUpdateEvent, HostUpdateFailure, HostUpdateStage, SelfUpdate, SelfUpdateBlock,
     SelfUpdateMethod,
@@ -205,11 +243,13 @@ pub use instructions::{
     InstructionsRequest, ThreadInstructionStatus, ThreadInstructions,
 };
 pub use issues::*;
+pub use jira::*;
 pub use journal_space::JournalSpace;
 pub use local_servers::{
     LocalServer, LocalServerDiscovery, LocalServerSource, LocalServersRequest, LocalServersView,
     PreviewTunnelSettings, TUNNEL_CHUNK, TUNNEL_WINDOW, TunnelAvailability, TunnelCloseReason,
 };
+pub use managed_policy::{ManagedPolicySummary, ManagedUpdateMode};
 pub use mcp::{
     AgentToolSettings, McpAppCsp, McpAppDocument, McpAppPermissions, McpAppRef, McpAppToolInfo,
     McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle, McpImportCandidate,
@@ -252,11 +292,22 @@ pub use project_config::{
     ProjectConfigWarning, ProjectConfigWarningKind, ProjectSettingSource, ResolvedProjectSettings,
     WorktreeSubmodules,
 };
+pub use project_folders::{
+    PROJECT_FOLDER_NAME_MAX, PROJECT_FOLDERS_MAX, ProjectFolder, ProjectFolderAccess,
+    ProjectFolderInput, ProjectFoldersRequest, ProjectFoldersView, WorktreeFolders,
+};
 pub use projects::{
     CloneStage, CloneState, DirectoryEntry, DirectoryListing, Project, ProjectClone,
     ProjectCloneEvent, ProjectSettings, ProjectSource,
 };
+pub use provider_catalog::{
+    AcpRegistryAgent, AcpRegistryKind, AcpRegistryPlan, ProviderCatalogEntry, ProviderLimitation,
+};
 pub use proxy::*;
+pub use pull_request_actions::*;
+pub use pull_request_artifacts::*;
+pub use pull_request_review::*;
+pub use pull_request_stacks::*;
 pub use relay_status::{
     ConnectSignInConflict, ConnectSignInOutcome, RelayLinkError, RelayLinkState, RelayLinkStatus,
     RelaySignIn, RelaySignInError, RelaySignInState,
@@ -279,6 +330,12 @@ pub use server::{
     DirectDevice, Event, ProtoError, ProtoErrorCode, ResponseBody, SeqEvent, ServerFrame,
     THREAD_LIFECYCLE,
 };
+pub use server_browser::{
+    SERVER_BROWSER_NAME_MAX, SERVER_BROWSER_PROFILES_MAX, SERVER_BROWSER_TABS_MAX,
+    SERVER_BROWSER_TEXT_MAX, ServerBrowserInput, ServerBrowserPrefs, ServerBrowserProfile,
+    ServerBrowserRequest, ServerBrowserState, ServerBrowserStreamEnd, ServerBrowserTab,
+    ServerBrowserView, TypedText,
+};
 pub use skills::{
     SkillBundleFile, SkillConflict, SkillConflictResolution, SkillDetail, SkillDiff, SkillDiffFile,
     SkillDisabledAction, SkillDisabledEntry, SkillDuplicate, SkillEnablement, SkillFile,
@@ -294,8 +351,9 @@ pub use subagents::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, DEFAULT_MAX_WALL_TIME_SECS,
     NEW_FOLDER_WORKSPACE, NativeSubagent, NativeSubagentStatus, NativeSubagentTranscript,
     NativeTranscriptEntry, SpawnSubagentRequest, SubagentBudget, SubagentContext,
-    SubagentContextKind, SubagentCredential, SubagentFileChange, SubagentIsolation, SubagentNested,
-    SubagentProgress, SubagentRemote, SubagentRequest, SubagentResult, SubagentState, SubagentView,
+    SubagentContextKind, SubagentCredential, SubagentFileChange, SubagentIsolation,
+    SubagentLanding, SubagentLandingState, SubagentLaunch, SubagentNested, SubagentProgress,
+    SubagentRemote, SubagentRequest, SubagentResult, SubagentState, SubagentView,
 };
 pub use terminal::{
     CREDIT_MAX_BYTES, CREDIT_MAX_CHUNKS, TerminalExit, TerminalExitNotice, TerminalInfo,
@@ -313,11 +371,17 @@ pub use transport::{
     TransportStatus,
 };
 pub use usage::*;
+pub use voice_words::{
+    MAX_CLEANUP_CHARS, MAX_HEARD_AS, MAX_PREFERRED_SPELLINGS, MAX_SPELLING_CHARS,
+    PreferredSpelling, TranscriptCleanup, VoiceWordsRequest, VoiceWordsView,
+};
 pub use workflows::{
-    WORKFLOW_RUNS_PAGE_MAX, WorkflowAsk, WorkflowChangeReason, WorkflowDefinition,
-    WorkflowPayloadField, WorkflowRequest, WorkflowRunDetail, WorkflowRunId, WorkflowRunStatus,
-    WorkflowRunSummary, WorkflowSettings, WorkflowSettingsView, WorkflowStepInfo, WorkflowStepKind,
-    WorkflowStepRun, WorkflowStepStatus, WorkflowTrigger,
+    WORKFLOW_RUNS_PAGE_MAX, WORKFLOW_SUBJECT_MAX_CHARS, WORKFLOW_TAG_MAX_CHARS, WORKFLOW_TAGS_MAX,
+    WorkflowAsk, WorkflowChangeReason, WorkflowDefinition, WorkflowEventKind, WorkflowEventTrigger,
+    WorkflowPayloadField, WorkflowRequest, WorkflowRunDetail, WorkflowRunId, WorkflowRunParent,
+    WorkflowRunStatus, WorkflowRunSummary, WorkflowSettings, WorkflowSettingsView,
+    WorkflowSignalField, WorkflowSignalFieldKind, WorkflowSignalWait, WorkflowStepInfo,
+    WorkflowStepKind, WorkflowStepRun, WorkflowStepStatus, WorkflowTrigger,
 };
 pub use worktrees::{
     CleanedWorktree, DEFAULT_BRANCH_PREFIX, KeptWorktree, MAX_CLEANUP_DAYS, SkippedWorktree,

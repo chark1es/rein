@@ -11,7 +11,7 @@ import type {
 } from "@/gen";
 
 /**
- * The demo daemon's workflows (ADR-152): three definition files (one broken),
+ * The demo daemon's workflows (ADR-152): four definition files (one broken),
  * and runs in every interesting state. Starting, answering, cancelling and
  * retrying change them the way the daemon would. Labs → Workflows starts off,
  * as on a real computer.
@@ -101,6 +101,27 @@ const DEFINITIONS: WorkflowDefinition[] = [
     webhook: true,
     concurrency: 2,
     active_runs: 0,
+    queued_runs: 0,
+  },
+  {
+    name: "rollout",
+    file: "rollout.toml",
+    error: null,
+    version: 1,
+    title: "Roll out",
+    description: "Deploy, wait until the site reports it is live, let it settle, then triage.",
+    steps: [
+      { id: "deploy", kind: "shell", summary: "./deploy.sh", conditional: false, attempts: 3 },
+      { id: "live", kind: "signal", summary: "deploy.finished", conditional: false },
+      { id: "settle", kind: "sleep", summary: "10m", conditional: false },
+      { id: "after", kind: "workflow", summary: "triage", conditional: false },
+    ],
+    payload: [],
+    schedule: null,
+    next_run_at: null,
+    webhook: false,
+    concurrency: 1,
+    active_runs: 1,
     queued_runs: 0,
   },
   {
@@ -198,6 +219,54 @@ function seedRuns(): WorkflowRunDetail[] {
         }),
         step("held", "stop", "Held back", "pending"),
         step("tag", "shell", 'git tag "$TAG" && git push origin "$TAG"', "pending"),
+      ],
+    },
+    {
+      summary: {
+        run_id: "wfr_demo_rollout",
+        workflow: "rollout",
+        title: "Roll out",
+        version: 1,
+        trigger: "agent",
+        status: "waiting",
+        current_step: "live",
+        detail: null,
+        ask: null,
+        created_at: iso(9 * MINUTE),
+        updated_at: iso(6 * MINUTE),
+        finished_at: null,
+        subject: "app@v2.7.0",
+        tags: ["app", "production"],
+        signal: {
+          step_id: "live",
+          name: "deploy.finished",
+          fields: [
+            { name: "healthy", kind: "boolean", required: true },
+            { name: "retries", kind: "integer", required: false },
+            { name: "url", kind: "string", required: true },
+          ],
+          waiting_since: iso(6 * MINUTE),
+          expires_at: iso(-54 * MINUTE),
+        },
+        wake_at: iso(-54 * MINUTE),
+      },
+      payload: "{}",
+      steps: [
+        step("deploy", "shell", "./deploy.sh", "succeeded", {
+          output: "uploaded 214 files\n",
+          exit_code: 0,
+          attempt: 2,
+          attempts: 3,
+          started_at: iso(8 * MINUTE),
+          finished_at: iso(6 * MINUTE),
+        }),
+        step("live", "signal", "deploy.finished", "waiting", {
+          attempt: 1,
+          started_at: iso(6 * MINUTE),
+          wake_at: iso(-54 * MINUTE),
+        }),
+        step("settle", "sleep", "10m", "pending"),
+        step("after", "workflow", "triage", "pending"),
       ],
     },
     {
@@ -366,7 +435,9 @@ export class MockWorkflows {
           type: "workflow_runs",
           runs: this.runs
             .map((run) => run.summary)
-            .filter((run) => !request.workflow || run.workflow === request.workflow),
+            .filter((run) => !request.workflow || run.workflow === request.workflow)
+            .filter((run) => !request.subject || run.subject === request.subject)
+            .filter((run) => (request.tags ?? []).every((tag) => run.tags?.includes(tag))),
         });
         return;
       case "run": {
@@ -487,6 +558,43 @@ export class MockWorkflows {
         this.changed(hooks, run.summary.run_id, run.summary.workflow);
         return;
       }
+      case "signal": {
+        const run = this.find(request.run_id);
+        const signal = run?.summary.signal;
+        if (!run || !signal || signal.name !== request.name) {
+          hooks.err("invalid_request", `No run waits for \`${request.name}\`.`, null);
+          return;
+        }
+        const missing = signal.fields.find(
+          (field) => field.required && !(field.name in request.payload),
+        );
+        if (missing) {
+          hooks.err("invalid_request", `\`${missing.name}\` is required.`, null);
+          return;
+        }
+        const now = new Date().toISOString();
+        const wakeAt = iso(-10 * MINUTE);
+        run.steps = run.steps.map((entry) => {
+          if (entry.id === signal.step_id) {
+            const { wake_at: _, ...rest } = entry;
+            return {
+              ...rest,
+              status: "succeeded",
+              output: JSON.stringify(request.payload),
+              finished_at: now,
+            };
+          }
+          return entry.id === "settle"
+            ? { ...entry, status: "waiting", attempt: 1, started_at: now, wake_at: wakeAt }
+            : entry;
+        });
+        const { signal: _, ...summary } = run.summary;
+        run.summary = { ...summary, current_step: "settle", wake_at: wakeAt };
+        this.setStatus(run, "running", null);
+        hooks.ok({ type: "workflow_run", run });
+        this.changed(hooks, run.summary.run_id, run.summary.workflow);
+        return;
+      }
       case "cancel": {
         const run = this.find(request.run_id);
         if (!run || !["queued", "running", "waiting"].includes(run.summary.status)) {
@@ -498,7 +606,8 @@ export class MockWorkflows {
             ? { ...entry, status: "cancelled" }
             : entry,
         );
-        run.summary = { ...run.summary, ask: null };
+        const { signal: _, wake_at: __, ...summary } = run.summary;
+        run.summary = { ...summary, ask: null };
         this.setStatus(run, "cancelled", "Cancelled.");
         hooks.ok({ type: "workflow_run", run });
         this.changed(hooks, run.summary.run_id, run.summary.workflow);

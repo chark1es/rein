@@ -404,8 +404,26 @@ export const TOOL_HARNESSES: HarnessKind[] = [
   "acp",
 ];
 
-/** Whether rein's tools are on for each harness; a harness not listed is on. */
-export type ToolSwitches = Record<HarnessKind, boolean>;
+/** What a computer may also let its own agents do with rein's tools. */
+export const AGENT_CAPABILITIES = [
+  "forge_actions",
+  "thread_coordination",
+  "project_management",
+  "environment_management",
+  "thread_moves",
+  "app_appearance",
+  "home_widgets",
+  "issue_actions",
+  "workflow_actions",
+] as const;
+export type AgentCapability = (typeof AGENT_CAPABILITIES)[number];
+
+/**
+ * Whether rein's tools are on for each harness (a harness not listed is on),
+ * and what else the computer lets agents do (off until turned on). A daemon
+ * that predates a capability does not send it: the key is absent, never off.
+ */
+export type ToolSwitches = Record<HarnessKind, boolean> & Partial<Record<AgentCapability, boolean>>;
 
 function toolSwitches(response: ResponseBody): ToolSwitches {
   // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
@@ -416,12 +434,20 @@ function toolSwitches(response: ResponseBody): ToolSwitches {
       response.settings.enabled.by_harness.find((entry) => entry.harness === harness)?.enabled ??
       true;
   }
+  for (const capability of AGENT_CAPABILITIES) {
+    const enabled = response.settings[capability];
+    if (enabled !== undefined) switches[capability] = enabled;
+  }
   return switches;
 }
 
+function isCapability(key: string): key is AgentCapability {
+  return (AGENT_CAPABILITIES as readonly string[]).includes(key);
+}
+
 /**
- * Rein's tools per harness, as Settings edits them (ADR-159): together on
- * every computer in scope. A change sends one switch per harness changed.
+ * Rein's tools as Settings edits them (ADR-159): together on every computer
+ * in scope. A change sends one request per harness or capability changed.
  */
 export const agentToolsResource: ScopedResource<ToolSwitches> = {
   id: "agent-tools",
@@ -437,11 +463,24 @@ export const agentToolsResource: ScopedResource<ToolSwitches> = {
     ),
   write: async (client, next, patch) => {
     let stored = next;
-    for (const harness of Object.keys(patch) as HarnessKind[]) {
+    for (const key of Object.keys(patch) as (HarnessKind | AgentCapability)[]) {
+      if (isCapability(key)) {
+        const enabled = next[key] === true;
+        stored = toolSwitches(
+          (await client.request({
+            type: "mcp",
+            request: { type: "set_agent_capability", capability: key, enabled },
+          })) as ResponseBody,
+        );
+        // What an agent may do is never shown as changed on a reply that says otherwise.
+        // i18n-ignore-next-line: a daemon that answers ok without storing it is a bug
+        if (stored[key] !== enabled) throw new Error(`The daemon did not store \`${key}\`.`);
+        continue;
+      }
       stored = toolSwitches(
         (await client.request({
           type: "mcp",
-          request: { type: "set_agent_tools_enabled", harness, enabled: next[harness] },
+          request: { type: "set_agent_tools_enabled", harness: key, enabled: next[key] },
         })) as ResponseBody,
       );
     }

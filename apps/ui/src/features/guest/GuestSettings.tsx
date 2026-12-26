@@ -2,6 +2,7 @@ import { type ReactNode, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
 import { BrowserAgentSetting } from "@/features/browser/BrowserAgentSetting";
+import { ServerBrowserSettings } from "@/features/browser/ServerBrowserSettings";
 import { CompactionLabsSetting } from "@/features/compaction/CompactionLabsSetting";
 import { DevicesLabsGroup } from "@/features/devices/DevicesLabsGroup";
 import { MemoryLabsGroup } from "@/features/memory/MemorySettings";
@@ -59,6 +60,12 @@ export function GuestSettingsForm() {
   const skillsLabsSaving = useSkills((state) => Boolean(state.pending.labs));
   const skillsError = useSkills((state) => (state.inventory ? null : state.error));
   const localHost = useApp((state) => state.localHostId);
+  // Who locks the fork switch on the computer in front, or `null`.
+  const forkPrsManagedBy = useApp((state) =>
+    state.managedPolicy?.locked_settings.includes("git.forkPullRequests")
+      ? state.managedPolicy.organization
+      : null,
+  );
 
   useEffect(() => {
     void loadGuestSettings();
@@ -112,6 +119,7 @@ export function GuestSettingsForm() {
       <LabsSection title={t("labs.automation")}>
         <WorkflowsLabsGroup />
         <BrowserAgentSetting />
+        <ServerBrowserSettings />
         <DevicesLabsGroup />
         <div className="q-lab">
           <div className="q-field">
@@ -145,7 +153,9 @@ export function GuestSettingsForm() {
               <Switch
                 checked={forkPrs === true}
                 aria-label={t("labs.forkPrs")}
-                disabled={gitLabsLoading || gitLabsSaving || forkPrs === null}
+                disabled={
+                  gitLabsLoading || gitLabsSaving || forkPrs === null || forkPrsManagedBy !== null
+                }
                 onCheckedChange={() => void setForkPrsEnabled(forkPrs !== true)}
               />
             </div>
@@ -156,6 +166,9 @@ export function GuestSettingsForm() {
             </p>
           ) : null}
           <p className="q-field-note">{t("labs.forkPrsOffNote")}</p>
+          {forkPrsManagedBy !== null ? (
+            <p className="q-field-note">{t("managed.by", { organization: forkPrsManagedBy })}</p>
+          ) : null}
         </div>
       </LabsSection>
       <LabsSection title={t("labs.sharing")}>

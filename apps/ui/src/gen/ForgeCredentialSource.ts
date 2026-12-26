@@ -3,4 +3,4 @@
 /**
  * Where a stored credential came from.
  */
-export type ForgeCredentialSource = "pat" | "o_auth_device" | "gh_cli" | "glab_cli" | "bitbucket_api_token" | "bitbucket_access_token";
+export type ForgeCredentialSource = "pat" | "o_auth_device" | "gh_cli" | "glab_cli" | "bitbucket_api_token" | "bitbucket_access_token" | "cafe_cli" | "src_cli" | "origin_cli";

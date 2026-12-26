@@ -32,7 +32,7 @@ use rein_protocol::{
 use tokio::sync::{Mutex, broadcast};
 use tokio::time::Instant;
 
-use crate::harnesses::HarnessCatalog;
+use crate::harnesses::{HarnessCatalog, check_policy};
 use crate::hosts::HostInventory;
 use crate::threads::ThreadManager;
 
@@ -626,6 +626,11 @@ impl HarnessVersionService {
         let mut entries = Vec::with_capacity(4);
         let mut timed_out = Vec::new();
         for kind in crate::harnesses::all_harness_kinds() {
+            // Denied programs have no setup row and must not trigger
+            // local detection or a lookup at the package registry.
+            if self.catalog.policy_denial(kind).is_some() {
+                continue;
+            }
             let install = {
                 let mut last = self
                     .last_installs
@@ -647,14 +652,23 @@ impl HarnessVersionService {
                     }
                 }
             };
+            // A pinned program is the administrator's to update: rein neither
+            // offers a newer version nor asks a registry about one.
+            let managed = self.managed(kind);
             let method = match &install {
-                Some(install) => detect_update_method(kind, &install.path, Some(&install.version)),
-                None => HarnessUpdateMethod::Unavailable,
+                Some(install) if !managed => {
+                    detect_update_method(kind, &install.path, Some(&install.version))
+                }
+                _ => HarnessUpdateMethod::Unavailable,
             };
-            let package = registry_package(
-                kind,
-                install.as_ref().map(|install| install.version.as_str()),
-            );
+            let package = if managed {
+                None
+            } else {
+                registry_package(
+                    kind,
+                    install.as_ref().map(|install| install.version.as_str()),
+                )
+            };
             entries.push((kind, install, method, package));
         }
 
@@ -709,7 +723,12 @@ impl HarnessVersionService {
                 // A missing harness says whether Install can run here: only
                 // one this daemon runs has an installer it would use.
                 let offer = (install.is_none() && !version_timed_out).then(|| {
-                    match self.catalog.get(kind).and_then(|_| (self.installers)(kind)) {
+                    match self
+                        .catalog
+                        .get(kind)
+                        .filter(|harness| harness.managed_program().is_none())
+                        .and_then(|_| (self.installers)(kind))
+                    {
                         Some(command) => HarnessInstallOffer::Available { command },
                         None => HarnessInstallOffer::Unknown,
                     }
@@ -747,6 +766,17 @@ impl HarnessVersionService {
     /// `finished` (its own result, a refusal once its turn came, or the
     /// timeout), so no caller waits on one that never comes.
     pub async fn start_update(self: &Arc<Self>, kind: HarnessKind) -> Result<(), ProtoError> {
+        check_policy(self.catalog.as_ref(), kind)?;
+        if self.managed(kind) {
+            return Err(ProtoError::new(
+                ProtoErrorCode::Forbidden,
+                format!(
+                    "An administrator chose the {} this computer runs, so rein can't update it.",
+                    display_name(kind)
+                ),
+                "Ask them to update it.",
+            ));
+        }
         let install = self
             .catalog
             .detect(kind)
@@ -776,6 +806,13 @@ impl HarnessVersionService {
         }
         self.spawn_update(kind, ticket);
         Ok(())
+    }
+
+    /// Whether an administrator pinned the program `kind` runs.
+    fn managed(&self, kind: HarnessKind) -> bool {
+        self.catalog
+            .get(kind)
+            .is_some_and(|harness| harness.managed_program().is_some())
     }
 
     /// Refuses while a turn runs on `kind`: its CLI is in use.
@@ -1563,6 +1600,91 @@ mod tests {
             codex.path.as_deref(),
             Path::new("/usr/lib/node_modules/@openai/codex/bin/codex").to_str()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pinned_program_is_listed_but_never_updated() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("codex");
+        std::fs::write(&path, "#!/bin/sh\necho codex-cli 0.168.0\n").expect("script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let program = rein_harness::HarnessProgram::managed(
+            HarnessKind::Codex,
+            &path,
+            Vec::new(),
+            Default::default(),
+        )
+        .expect("a valid pin");
+        let runner = Arc::new(ScriptedRunner {
+            code: 0,
+            calls: StdMutex::new(Vec::new()),
+        });
+        let service = Arc::new(HarnessVersionService::new(
+            Arc::new(StaticHarnessCatalog::with(Arc::new(
+                rein_harness::CodexHarness::with_managed_program(program),
+            ))),
+            Arc::new(FixedRegistry(Some("9.9.9"))),
+            runner.clone(),
+            Arc::new(Busy(false)),
+        ));
+        let rows = service.list().await;
+        let codex = rows
+            .iter()
+            .find(|row| row.harness == HarnessKind::Codex)
+            .expect("codex row");
+        assert_eq!(codex.installed.as_deref(), Some("0.168.0"));
+        assert_eq!(codex.path.as_deref(), path.to_str());
+        assert_eq!(codex.method, HarnessUpdateMethod::Unavailable);
+        assert!(!codex.update_available);
+        let refused = service.start_update(HarnessKind::Codex).await.unwrap_err();
+        assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+        assert!(runner.calls.lock().expect("calls").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_update_of_a_denied_driver_is_forbidden_not_missing() {
+        let policy = Arc::new(
+            rein_managed_policy::ManagedPolicy::parse(
+                br#"{
+                    "schemaVersion": 1,
+                    "organization": "Example Corp",
+                    "providers": {"allowedDrivers": ["claude_code"]}
+                }"#,
+            )
+            .expect("a valid policy"),
+        );
+        let runner = Arc::new(ScriptedRunner {
+            code: 0,
+            calls: StdMutex::new(Vec::new()),
+        });
+        // Codex is installed and could be updated, were it allowed.
+        let service = Arc::new(HarnessVersionService::new(
+            crate::managed_policy::providers::restrict(
+                catalog_with(HarnessKind::Codex, Some(install("0.168.0"))),
+                &policy,
+            ),
+            Arc::new(FixedRegistry(Some("9.9.9"))),
+            runner.clone(),
+            Arc::new(Busy(false)),
+        ));
+        let rows = service.list().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].harness, HarnessKind::ClaudeCode);
+        assert!(rows[0].installed.is_none());
+        let refused = service.start_update(HarnessKind::Codex).await.unwrap_err();
+        assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+        assert!(refused.message.contains("administrator"), "{refused:?}");
+        let hint = refused.hint.expect("what to do about it");
+        assert!(!hint.to_lowercase().contains("install"), "{hint}");
+        // Allowed, but not here.
+        let missing = service
+            .start_update(HarnessKind::ClaudeCode)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, ProtoErrorCode::NotFound);
+        assert!(runner.calls.lock().expect("calls").is_empty());
     }
 
     #[tokio::test]

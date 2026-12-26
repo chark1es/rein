@@ -10,7 +10,7 @@ import {
 import { resetSettledTail, showMoreSettled } from "@/features/threads/settledTail";
 import type { ThreadSummary } from "@/gen";
 import { projectKey } from "@/lib/grouping";
-import { getState, store } from "@/lib/store/appStore";
+import { getState, navigate, openNewThread, store } from "@/lib/store/appStore";
 import { beginUndoClaim, resetThreadUndo, showUndoNotice } from "@/lib/threadUndo";
 import { renderedThreadOrder, runCommand, useKeyboardShortcuts } from "./use-keyboard-shortcuts";
 
@@ -176,6 +176,56 @@ describe("New thread shortcut", () => {
     expect(getState().ui.newThreadChooserOpen).toBe(false);
     press(getByLabelText("composer"), "N", true);
     expect(getState().ui.newThreadChooserOpen).toBe(true);
+  });
+});
+
+describe("in a window for one conversation", () => {
+  const before = getState();
+  const conversation = { kind: "thread", threadId: "a1" } as const;
+
+  beforeEach(() => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+      metadata: { currentWebview: { label: "conversation-0011223344556677" } },
+    };
+    store.setState({
+      ...before,
+      threads: { a1: row("a1", {}), a2: row("a2", {}) },
+      ui: {
+        ...before.ui,
+        route: conversation,
+        selectedThreadId: "a1",
+        newThreadOpen: false,
+        newThreadChooserOpen: false,
+        layout: { ...before.ui.layout, view: "thread" },
+      },
+    });
+  });
+  afterEach(() => {
+    delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    store.setState(before);
+  });
+
+  it("New thread opens neither the chooser nor a draft", () => {
+    runCommand("thread.new");
+    expect(openNewThread({ host: "h", chat: true })).toBe(false);
+    expect(getState().ui.newThreadChooserOpen).toBe(false);
+    expect(getState().ui.newThreadOpen).toBe(false);
+    expect(getState().ui.route).toEqual(conversation);
+  });
+
+  it("Next and Previous thread stay on the conversation", () => {
+    expect(runCommand("thread.next")).toBe(false);
+    expect(runCommand("thread.previous")).toBe(false);
+    expect(getState().ui.route).toEqual(conversation);
+  });
+
+  it("the IDE is the conversation's own view, never a page without it", () => {
+    navigate({ kind: "ide" });
+    expect(getState().ui.route).toEqual(conversation);
+    expect(getState().ui.layout.view).toBe("ide");
+    runCommand("view.toggle");
+    expect(getState().ui.route).toEqual(conversation);
+    expect(getState().ui.layout.view).toBe("thread");
   });
 });
 

@@ -7,6 +7,17 @@ use clap::{Parser, Subcommand};
 
 use crate::config::{Config, parse_addr};
 
+pub(crate) mod client;
+pub mod control;
+mod output;
+mod projects;
+pub(crate) mod theme;
+mod threads;
+mod trace;
+mod transcript;
+mod triage;
+mod usage;
+
 /// The rein per-host daemon.
 #[derive(Clone, Debug, Parser)]
 #[command(
@@ -77,6 +88,17 @@ pub enum Command {
     /// by the daemon itself.
     #[command(name = "__restart-watch", hide = true)]
     RestartWatch(crate::host_update::in_place::WatchArgs),
+    /// Run one call of the device command an agent was given for its thread
+    /// (ADR-153). The launcher `device_open` writes starts it.
+    #[command(name = "device-cli", hide = true)]
+    DeviceCli {
+        /// What the launcher is bound to.
+        #[arg(long, value_name = "FILE")]
+        target: PathBuf,
+        /// The call, for `agent-device`.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Print the local access token, optionally rotating it first.
     Token {
         /// Replace the token before printing it.
@@ -183,13 +205,16 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::service::ServiceCommand,
     },
-    /// List, start, follow and cancel workflows (Settings → Labs →
+    /// List, start, follow, signal and cancel workflows (Settings → Labs →
     /// Workflows must be on to start one).
     Workflow {
         /// What to do.
         #[command(subcommand)]
         command: crate::workflows::cli::WorkflowCommand,
     },
+    /// Threads, projects, usage, the theme, troubleshooting and traces.
+    #[command(flatten)]
+    Control(control::ControlCommand),
     /// Print the id this computer's daemon journal was created with, as its
     /// hello reports it (ADR-094), or nothing when there is no journal yet.
     /// The desktop app runs this to tell its own daemon apart (ADR-142).
@@ -378,6 +403,28 @@ fn choose_log_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_device_command_passes_its_call_on_untouched() {
+        let cli = Cli::try_parse_from([
+            "reind",
+            "device-cli",
+            "--target",
+            "/t.json",
+            "--",
+            "fill",
+            "@e5",
+            "--help",
+            "--",
+            "--data-dir",
+        ])
+        .unwrap();
+        let Some(Command::DeviceCli { target, args }) = cli.command else {
+            panic!("the device command");
+        };
+        assert_eq!(target, PathBuf::from("/t.json"));
+        assert_eq!(args, ["fill", "@e5", "--help", "--", "--data-dir"]);
+    }
 
     #[test]
     fn only_serve_writes_to_the_log_file() {

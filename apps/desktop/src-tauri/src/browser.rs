@@ -38,6 +38,8 @@
 //!   asked for (`browser_keys.rs`, ADR-259); no page script takes part.
 //! - Find on page asks the webview itself (`browser_find.rs`, ADR-271); the
 //!   view hears whether and how often the text is there, never the page's words.
+//! - A dialog an agent's page opens waits for the view's answer
+//!   (`browser_dialog.rs`) instead of showing one of the platform's own.
 //! - A tab of a thread on another computer may send its loopback names to a
 //!   SOCKS listener of the shell (`proxy`, ADR-216, `browser_socks.rs`), so
 //!   its pages keep their `localhost` address. WebView2 takes it as browser
@@ -61,6 +63,7 @@ use tauri::{AppHandle, Runtime};
 #[cfg(any(target_os = "macos", windows))]
 use tauri::{Emitter, EventTarget, Manager};
 
+use crate::browser_appearance::Scheme;
 use crate::browser_download::Downloads;
 #[cfg(any(target_os = "macos", windows))]
 use crate::browser_url;
@@ -95,6 +98,8 @@ const MAX_INIT_SCRIPT: usize = 64 * 1024;
 struct Tab {
     /// Where the tab's pages may go.
     policy: Policy,
+    /// It is an agent's (`ephemeral`), with storage of its own.
+    agent: bool,
     /// An agent's tab's own data folder (Windows), deleted when it closes.
     #[cfg_attr(not(windows), allow(dead_code))]
     scratch: Option<std::path::PathBuf>,
@@ -221,6 +226,12 @@ pub struct Capabilities {
     /// Whether an agent's tab can be kept from storing anything: the app
     /// hosts agents' tabs only where it can.
     pub private_tabs: bool,
+    /// Whether an agent's page's dialogs wait for an answer
+    /// (`browser_dialog`).
+    pub dialogs: bool,
+    /// Whether an agent's tab can be shown light or dark
+    /// (`browser_appearance`).
+    pub appearance: bool,
     /// Whether a tab can send its loopback names to a SOCKS listener
     /// (`browser_open`'s `proxy`, ADR-216): WebView2 always, macOS 14 and
     /// later.
@@ -252,6 +263,15 @@ pub enum TabEvent {
     Title {
         tab: String,
         title: String,
+    },
+    /// A page in an agent's tab opened a dialog, and waits for
+    /// `browser_dialog` with this `id`.
+    Dialog {
+        tab: String,
+        id: u64,
+        dialog: &'static str,
+        message: String,
+        default_text: Option<String>,
     },
     /// The page asked for a new window; the view may open a tab for it.
     NewWindow {
@@ -285,6 +305,7 @@ pub enum TabEvent {
     },
     /// How many matches the text of `browser_find` has, and which one the page
     /// shows, counted from 1 (Windows).
+    #[cfg(windows)]
     Found {
         tab: String,
         current: Option<u32>,
@@ -324,6 +345,8 @@ pub fn browser_capabilities<R: Runtime>(app: AppHandle<R>) -> Capabilities {
         supported: cfg!(any(target_os = "macos", windows)),
         screenshots: cfg!(any(target_os = "macos", windows)),
         private_tabs,
+        dialogs: cfg!(any(target_os = "macos", windows)),
+        appearance: cfg!(any(target_os = "macos", windows)),
         socks,
         socks_hosts: (socks && crate::browser_url::PROXY_NAMES_ONLY)
             .then(|| crate::browser_url::PROBED_HOSTS.to_vec()),
@@ -684,6 +707,7 @@ pub async fn browser_open<R: Runtime>(
                 tab.clone(),
                 Tab {
                     policy,
+                    agent: ephemeral,
                     scratch: scratch.clone(),
                     probing: false,
                     // A Mac sets the proxy before the first real page.
@@ -816,6 +840,25 @@ pub async fn browser_open<R: Runtime>(
             }
         };
         apply_layout(&webview, &layout);
+        if ephemeral {
+            let dialog_app = app.clone();
+            let dialog_tab = tab.clone();
+            // A tab whose dialogs cannot be hooked still opens: they then
+            // behave as the platform has them.
+            let _ = crate::browser_dialog::install(&webview, tab.clone(), move |opening| {
+                emit(
+                    &dialog_app,
+                    TabEvent::Dialog {
+                        tab: dialog_tab.clone(),
+                        id: opening.id,
+                        dialog: opening.kind,
+                        message: opening.message,
+                        default_text: opening.default_text,
+                    },
+                );
+            })
+            .await;
+        }
         crate::browser_keys::watch(&app, &webview, &tab);
         #[cfg(windows)]
         crate::browser_find::watch(&app, &webview, &tab);
@@ -825,6 +868,7 @@ pub async fn browser_open<R: Runtime>(
             if let Err(error) =
                 prepare_proxy(&state, &webview, &tab, &key, &forward, persistent).await
             {
+                crate::browser_dialog::forget(&app, &tab);
                 forget(&state, &tab);
                 let _ = webview.close();
                 return Err(error);
@@ -833,6 +877,7 @@ pub async fn browser_open<R: Runtime>(
                 state.end_quiet(&tab);
             }
             if let Err(error) = webview.navigate(url) {
+                crate::browser_dialog::forget(&app, &tab);
                 forget(&state, &tab);
                 let _ = webview.close();
                 return Err(error.to_string());
@@ -1144,6 +1189,53 @@ pub async fn browser_eval<R: Runtime>(
     }
 }
 
+/// Answers the dialog `id` an agent's page has open: OK (`accept`) or
+/// Cancel, with a prompt's `text` (its default when left out).
+#[tauri::command]
+pub async fn browser_dialog<R: Runtime>(
+    app: AppHandle<R>,
+    tab: String,
+    id: u64,
+    accept: bool,
+    text: Option<String>,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        tab_webview(&app, &tab)?;
+        crate::browser_dialog::answer(&app, tab, id, accept, text).await
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, tab, id, accept, text);
+        unsupported()
+    }
+}
+
+/// Shows an agent's page in light or dark mode, or as the desktop is. Only
+/// an agent's tab: on Windows the scheme is its profile's, which a person's
+/// tabs share.
+#[tauri::command]
+pub async fn browser_appearance<R: Runtime>(
+    app: AppHandle<R>,
+    state: tauri::State<'_, Browsers>,
+    tab: String,
+    scheme: Scheme,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let webview = tab_webview(&app, &tab)?;
+        if state.lock().get(&tab).is_none_or(|tab| !tab.agent) {
+            return Err("only an agent's tab has an appearance of its own".into());
+        }
+        crate::browser_appearance::apply(&webview, scheme).await
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, state, tab, scheme);
+        unsupported()
+    }
+}
+
 /// Finds `text` in a tab's page: a new search when `fresh` (the text
 /// changed, or the page did), else the next match, or the one before when
 /// `back`. Empty text ends the search. Answers whether there is one; nothing
@@ -1246,6 +1338,8 @@ pub fn browser_close<R: Runtime>(
 ) -> Result<(), String> {
     #[cfg(any(target_os = "macos", windows))]
     {
+        // Its dialog first: the page's script is still waiting for it.
+        crate::browser_dialog::forget(&app, &tab);
         forget(&state, &tab);
         if let Ok(webview) = tab_webview(&app, &tab) {
             webview.close().map_err(|error| error.to_string())?;
@@ -1275,6 +1369,7 @@ pub fn close_all<R: Runtime>(app: &AppHandle<R>, state: &Browsers) {
         state.keys().clear();
         let tabs: Vec<(String, Tab)> = state.lock().drain().collect();
         for (tab, _) in &tabs {
+            crate::browser_dialog::forget(app, tab);
             state.downloads().forget(tab);
         }
         for (tab, _) in &tabs {

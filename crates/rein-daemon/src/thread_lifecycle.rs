@@ -2,14 +2,18 @@
 //! one-time `lifecycle_v2` journal migration.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use rein_core::lifecycle::legacy::LegacyState;
 use rein_core::{ThreadEvent, ThreadState, apply_all};
+use rein_managed_policy::{ManagedPolicy, Section};
 use rein_protocol::{ThreadLifecycleSettings, ThreadTab};
 use tokio::sync::RwLock;
 
 use crate::journal::ThreadMeta;
+use crate::managed_policy::ManagedSettings;
+use crate::threads::ManagerError;
 
 /// Name of the one-time migration row in `daemon_migrations`.
 pub const LIFECYCLE_V2: &str = "lifecycle_v2";
@@ -27,6 +31,8 @@ pub struct ThreadLifecycleSettingsStore {
     /// `suggest_next_prompt`, readable without waiting: a harness adapter
     /// asks it from its reader task (ADR-143).
     suggest_next_prompt: std::sync::atomic::AtomicBool,
+    /// What an administrator set for this machine.
+    managed: ManagedSettings,
     /// The file held something this daemon could not read in full: the next
     /// save copies it aside before it replaces it.
     keep_aside: std::sync::atomic::AtomicBool,
@@ -41,11 +47,20 @@ impl ThreadLifecycleSettingsStore {
     /// ends watches and guest links. What can still be read of it is kept, and
     /// nothing settles on its own unless it says so.
     pub async fn load(path: PathBuf) -> Self {
-        let (value, unread) = match tokio::fs::read(&path).await {
-            Ok(bytes) => match serde_json::from_slice::<ThreadLifecycleSettings>(&bytes) {
+        Self::load_managed(path, &Arc::default())
+            .await
+            .expect("no policy to apply")
+    }
+
+    /// [`Self::load`] on a computer an administrator manages.
+    pub async fn load_managed(path: PathBuf, policy: &Arc<ManagedPolicy>) -> Result<Self, String> {
+        let managed = ManagedSettings::new(policy, Section::Threads);
+        let stored = tokio::fs::read(&path).await;
+        let (value, unread) = match &stored {
+            Ok(bytes) => match serde_json::from_slice::<ThreadLifecycleSettings>(bytes) {
                 Ok(settings) if settings.is_valid() => (settings, None),
-                Ok(_) => (salvage(&bytes), Some("a value is out of range".to_owned())),
-                Err(error) => (salvage(&bytes), Some(error.to_string())),
+                Ok(_) => (salvage(bytes), Some("a value is out of range".to_owned())),
+                Err(error) => (salvage(bytes), Some(error.to_string())),
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 (ThreadLifecycleSettings::default(), None)
@@ -59,14 +74,21 @@ impl ThreadLifecycleSettingsStore {
                 "the thread settings could not be read in full; threads settle on their own only where the file still says so"
             );
         }
-        Self {
+        let saved = if unread.is_some() {
+            Some(settling_as_chosen(stored.as_deref().unwrap_or_default()))
+        } else {
+            stored.ok()
+        };
+        let value = managed.effective(saved.as_deref(), with_stored_defaults(value, None))?;
+        Ok(Self {
             path: Some(path),
             keep_aside: std::sync::atomic::AtomicBool::new(unread.is_some()),
             suggest_next_prompt: std::sync::atomic::AtomicBool::new(value.suggests_next_prompt()),
-            value: RwLock::new(with_stored_defaults(value, None)),
+            value: RwLock::new(value),
             thread_groups: tokio::sync::broadcast::channel(8).0,
             thread_moves: tokio::sync::broadcast::channel(8).0,
-        }
+            managed,
+        })
     }
 
     /// Settings that live only in memory (tests).
@@ -78,6 +100,7 @@ impl ThreadLifecycleSettingsStore {
             value: RwLock::new(with_stored_defaults(value, None)),
             thread_groups: tokio::sync::broadcast::channel(8).0,
             thread_moves: tokio::sync::broadcast::channel(8).0,
+            managed: ManagedSettings::new(&Arc::default(), Section::Threads),
         }
     }
 
@@ -119,14 +142,14 @@ impl ThreadLifecycleSettingsStore {
     pub async fn set(
         &self,
         settings: ThreadLifecycleSettings,
-    ) -> Result<ThreadLifecycleSettings, String> {
+    ) -> Result<ThreadLifecycleSettings, ManagerError> {
         if !settings.is_valid() {
-            return Err(
+            return Err(ManagerError::InvalidRequest(
                 "auto-settle days must be between 1 and 90, or Never, there may be at most \
                  8 snooze options, each 1 minute to 30 days or a time from 00:00 to 23:59, and \
                  the subagent limit must be between 1 and 50, or 0 for none"
                     .into(),
-            );
+            ));
         }
         let mut value = self.value.write().await;
         let settings = with_stored_defaults(settings, Some(&value));
@@ -139,7 +162,7 @@ impl ThreadLifecycleSettingsStore {
     pub async fn set_thread_groups(
         &self,
         enabled: bool,
-    ) -> Result<ThreadLifecycleSettings, String> {
+    ) -> Result<ThreadLifecycleSettings, ManagerError> {
         let mut value = self.value.write().await;
         let settings = ThreadLifecycleSettings {
             thread_groups: Some(enabled),
@@ -155,7 +178,7 @@ impl ThreadLifecycleSettingsStore {
     pub(crate) async fn set_thread_moves(
         &self,
         enabled: bool,
-    ) -> Result<ThreadLifecycleSettings, String> {
+    ) -> Result<ThreadLifecycleSettings, ManagerError> {
         let mut value = self.value.write().await;
         let settings = ThreadLifecycleSettings {
             thread_moves: Some(enabled),
@@ -165,19 +188,29 @@ impl ThreadLifecycleSettingsStore {
     }
 
     /// Saves `settings` over `value` (whose write lock the caller holds) and
-    /// announces a change of the Thread groups switch.
+    /// announces a change of the Thread groups switch. Every save comes
+    /// through here, so this is where a locked setting is refused.
     async fn store(
         &self,
         value: &mut ThreadLifecycleSettings,
         settings: ThreadLifecycleSettings,
-    ) -> Result<ThreadLifecycleSettings, String> {
+    ) -> Result<ThreadLifecycleSettings, ManagerError> {
+        self.managed
+            .authorize(&settings)
+            .map_err(|error| match error.code {
+                rein_protocol::ProtoErrorCode::Forbidden => ManagerError::Forbidden(error.message),
+                _ => ManagerError::Internal(error.message),
+            })?;
         let groups_changed = settings.thread_groups != value.thread_groups;
         if let Some(path) = &self.path {
-            let bytes = serde_json::to_vec_pretty(&settings).map_err(|error| error.to_string())?;
+            let bytes = self
+                .managed
+                .encode(path, &settings)
+                .map_err(ManagerError::Internal)?;
             if let Some(parent) = path.parent() {
                 tokio::fs::create_dir_all(parent)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| ManagerError::Internal(error.to_string()))?;
             }
             if self
                 .keep_aside
@@ -196,8 +229,10 @@ impl ThreadLifecycleSettingsStore {
                 crate::text_generation::write_atomic(&target, &bytes)
             })
             .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| format!("could not save {}: {error}", path.display()))?;
+            .map_err(|error| ManagerError::Internal(error.to_string()))?
+            .map_err(|error| {
+                ManagerError::Internal(format!("could not save {}: {error}", path.display()))
+            })?;
         }
         self.suggest_next_prompt.store(
             settings.suggests_next_prompt(),
@@ -246,6 +281,18 @@ fn salvage(bytes: &[u8]) -> ThreadLifecycleSettings {
         }
     }
     kept
+}
+
+/// The file in `bytes`, which could not be read in full, as a policy sees it:
+/// what settles threads counts as chosen, so an administrator's default never
+/// replaces a **Never** that was lost. A locked value still applies.
+fn settling_as_chosen(bytes: &[u8]) -> Vec<u8> {
+    let mut stored: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(bytes).unwrap_or_default();
+    for name in ["auto_settle_after_days", "settle_on_merge"] {
+        stored.entry(name).or_insert(serde_json::Value::Null);
+    }
+    serde_json::Value::Object(stored).to_string().into_bytes()
 }
 
 /// `settings` with what it left out filled in: its snooze options and

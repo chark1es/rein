@@ -52,6 +52,8 @@
     "switchHarness": "在 {{host}} 上切换 harness 失败。",
     "rewind": "在 {{host}} 上回退失败。",
     "unsettle": "在 {{host}} 上取消了结对话失败。",
+    "archive": "在 {{host}} 上归档对话失败。",
+    "unarchive": "在 {{host}} 上从归档中恢复对话失败。",
     "autoSettle": "在 {{host}} 上更改对话的自动了结失败。",
     "reorder": "在 {{host}} 上恢复对话位置失败。",
     "continue": "在 {{host}} 上继续线程失败。",
@@ -184,6 +186,9 @@
     "readyBody": "下次打开 rein 时生效。",
     "restart": "重启",
     "applyFailed": "无法重启并应用更新。"
+  },
+  "projectFolders": {
+    "failed": "无法读取或保存项目的文件夹"
   },
   "errors": {
     "notConnected": {
@@ -414,6 +419,14 @@
       "message": "此守护进程暂不支持对会话执行该操作。",
       "hint": "请在那台机器上更新 rein，以重新生成标题、移动会话和开启旁聊。"
     },
+    "projectFoldersUnsupported": {
+      "message": "此电脑上的 rein 还不能在一个项目中使用多个文件夹。",
+      "hint": "请在那台电脑上更新 rein，然后重试。"
+    },
+    "subagentLaunchUnsupported": {
+      "message": "此电脑上的 rein 还不能限制或命名子智能体，因此没有启动任何任务。",
+      "hint": "请在那台电脑上更新 rein，然后重试。"
+    },
     "projectConfigUnsupported": {
       "message": "此电脑上的 rein 还无法读取 rein.json。",
       "hint": "请在那台电脑上更新 rein 以使用项目操作。"
@@ -422,9 +435,25 @@
       "message": "这台电脑还不能列出开发服务器。",
       "hint": "请在那台电脑上更新 rein，才能打开其线程启动的服务器。"
     },
+    "serverBrowserUnsupported": {
+      "message": "这台电脑还不能运行自己的浏览器。",
+      "hint": "请在那台电脑上更新 rein，以使用它自己的浏览器。"
+    },
     "browserAgentUnsupported": {
       "message": "这台电脑还不能让其智能体使用此浏览器。",
       "hint": "请在那台电脑上更新 rein，让其智能体可以使用浏览器。"
+    },
+    "localSpeechUnsupported": {
+      "message": "这台电脑还不能自己运行语音模型。",
+      "hint": "请在那台电脑上更新 rein，然后重新打开语音设置。"
+    },
+    "homeWidgetsUnsupported": {
+      "message": "这台电脑还不能保存手机小组件。",
+      "hint": "请在那台电脑上更新 rein，然后再让智能体创建。"
+    },
+    "appAppearanceUnsupported": {
+      "message": "这台电脑上的智能体还不能更改应用外观。",
+      "hint": "请在那台电脑上更新 rein，然后再让智能体更改。"
     },
     "machineAppearanceUnsupported": {
       "message": "这台电脑还不能保存颜色。",
@@ -479,6 +508,9 @@
     "readFailed": "此设备的安全存储没有响应。请稍后再试。"
   },
   "undo": {
+    "archived_other": "已归档 {{count, number}} 个对话",
+    "archivedWhere_other": "可在“设置 → 对话”中找到。",
+    "undone_archived_other": "已从归档中恢复 {{count, number}} 个对话",
     "settled_other": "已了结 {{count, number}} 个对话",
     "snoozed_other": "已让 {{count, number}} 个对话稍后提醒",
     "unpinned_other": "已取消置顶 {{count, number}} 个对话",
@@ -665,6 +697,16 @@
     "title": "外观已重置",
     "body": "已恢复 Quiet，并关闭自定义 CSS。你的主题和 CSS 仍会保留。"
   },
+  "agentAppearance": {
+    "unknownScheme": "未知的配色方案。",
+    "unknownTheme": "未知的主题。",
+    "invalidColor": "请使用 #rrggbb 格式指定每种主题颜色。",
+    "missingTheme": "尚无自定义主题。请提供 custom_theme 来创建主题。",
+    "unsupportedChange": "请更新 rein 以使用此外观设置。",
+    "colorError": "应用无法计算主题颜色。",
+    "title": "智能体更改了 rein 的外观",
+    "undo": "撤销"
+  },
   "machineColors": {
     "offline": "这台电脑未连接。"
   },
@@ -704,6 +746,10 @@
       "title": "已添加到线程草稿",
       "description": "在输入框中按下“发送”后才会发送。"
     }
+  },
+  "homeWidget": {
+    "choose": "长按并编辑以选择小组件",
+    "gone": "此小组件已被移除"
   },
   "glance": {
     "title": "智能体",

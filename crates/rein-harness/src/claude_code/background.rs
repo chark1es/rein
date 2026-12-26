@@ -33,18 +33,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
-use rein_protocol::WaitTaskKind;
+use rein_protocol::{NativeSubagentStatus, WaitTaskKind};
 use serde_json::Value;
 
-use crate::{HarnessEvent, NativeBackgroundTask, NativeCron};
+use super::subagents::terminal_status;
+use crate::{HarnessEvent, NativeBackgroundTask, NativeCron, NativeWorkflow};
 
 /// Claude Code's task types for background agents and workflows.
 const AGENT_TASK_TYPES: &[&str] = &[
     "local_agent",
     "remote_agent",
     "in_process_teammate",
-    "local_workflow",
+    WORKFLOW_TASK_TYPE,
 ];
+
+/// Claude Code's task type for a workflow: the coordinator of its own agents.
+const WORKFLOW_TASK_TYPE: &str = "local_workflow";
 
 /// Claude Code's task type for a background shell command or a Monitor.
 const COMMAND_TASK_TYPE: &str = "local_bash";
@@ -68,6 +72,9 @@ struct CronCall {
 #[derive(Debug, Default)]
 pub(crate) struct BackgroundTracker {
     tasks: BTreeMap<String, NativeBackgroundTask>,
+    /// The workflows this process reported, by task id. Ended ones stay (the
+    /// oldest ids go first past [`MAX_TASKS`]), so a stop can be confirmed.
+    workflows: BTreeMap<String, NativeWorkflow>,
     /// Tool-use ids of `Monitor` calls, so the task they start is a monitor.
     monitor_calls: HashSet<String>,
     /// Tool-use ids of `ScheduleWakeup` calls still waiting for their result.
@@ -265,6 +272,36 @@ impl BackgroundTracker {
         changed.then(|| self.snapshot())
     }
 
+    /// The workflows this process reported, ended ones included.
+    pub(crate) fn workflows(&self) -> &BTreeMap<String, NativeWorkflow> {
+        &self.workflows
+    }
+
+    /// Records a workflow Claude started.
+    fn workflow_started(&mut self, workflow: NativeWorkflow) {
+        if self.workflows.len() >= MAX_TASKS && !self.workflows.contains_key(&workflow.task_id) {
+            let ended = self
+                .workflows
+                .values()
+                .find(|known| known.status.is_terminal())
+                .map(|known| known.task_id.clone());
+            let Some(ended) = ended else {
+                return;
+            };
+            self.workflows.remove(&ended);
+        }
+        self.workflows.insert(workflow.task_id.clone(), workflow);
+    }
+
+    /// Records how a workflow ended. The first final status stands.
+    fn workflow_ended(&mut self, task_id: &str, status: NativeSubagentStatus) {
+        if let Some(workflow) = self.workflows.get_mut(task_id)
+            && !workflow.status.is_terminal()
+        {
+            workflow.status = status;
+        }
+    }
+
     /// The current roster as an event.
     fn snapshot(&self) -> HarnessEvent {
         HarnessEvent::BackgroundWork {
@@ -278,6 +315,7 @@ impl BackgroundTracker {
     fn may_carry_fact(&self, line: &str) -> bool {
         line.contains("\"task_started\"")
             || line.contains("\"task_notification\"")
+            || (!self.workflows.is_empty() && line.contains("\"task_updated\""))
             || line.contains("\"background_tasks_changed\"")
             || line.contains("\"ScheduleWakeup\"")
             || line.contains("\"Monitor\"")
@@ -309,15 +347,53 @@ impl BackgroundTracker {
                         .as_deref()
                         .is_some_and(|id| self.monitor_calls.contains(id)),
                 );
+                let label = string_field(frame, "description");
+                if frame.get("task_type").and_then(Value::as_str) == Some(WORKFLOW_TASK_TYPE) {
+                    self.workflow_started(NativeWorkflow {
+                        task_id: task_id.clone(),
+                        tool_call_id: tool_use_id,
+                        label: label.clone(),
+                        status: NativeSubagentStatus::Running,
+                    });
+                }
                 let task = NativeBackgroundTask {
                     task_id: task_id.clone(),
                     kind,
-                    label: string_field(frame, "description"),
+                    label,
                 };
                 self.tasks.insert(task_id, task.clone()) != Some(task)
             }
-            Some("task_notification") => string_field(frame, "task_id")
-                .is_some_and(|task_id| self.tasks.remove(&task_id).is_some()),
+            Some("task_updated") => {
+                let Some(task_id) = string_field(frame, "task_id") else {
+                    return false;
+                };
+                let status = frame
+                    .pointer("/patch/status")
+                    .and_then(Value::as_str)
+                    .and_then(terminal_status);
+                let (Some(status), true) = (status, self.workflows.contains_key(&task_id)) else {
+                    return false;
+                };
+                self.workflow_ended(&task_id, status);
+                // A stopped workflow brings no result, so nothing is left to
+                // wait for. One that finished holds the thread until its
+                // notification, which starts the turn that reads the result.
+                status == NativeSubagentStatus::Stopped && self.tasks.remove(&task_id).is_some()
+            }
+            Some("task_notification") => {
+                let Some(task_id) = string_field(frame, "task_id") else {
+                    return false;
+                };
+                // The notification is the task's last word; a status rein
+                // does not know still means it no longer runs.
+                let status = frame
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .and_then(terminal_status)
+                    .unwrap_or(NativeSubagentStatus::Stopped);
+                self.workflow_ended(&task_id, status);
+                self.tasks.remove(&task_id).is_some()
+            }
             Some("background_tasks_changed") => {
                 // The roster lists the opaque command tasks; agents keep their
                 // own task_started/task_notification lifecycle.
@@ -998,6 +1074,80 @@ mod tests {
         let (tasks, _) = background(&events).expect("roster");
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].kind, WaitTaskKind::Agent);
+    }
+
+    /// A workflow is known by its own task type, and its end is remembered so
+    /// a stop can be confirmed.
+    #[test]
+    fn workflows_are_told_apart_from_agents_and_remember_how_they_ended() {
+        let mut parser = ClaudeStreamParser::new();
+        for (id, kind) in [
+            ("a1", "local_agent"),
+            ("w1", "local_workflow"),
+            ("w2", "local_workflow"),
+        ] {
+            parser.push_line(&system(
+                "task_started",
+                serde_json::json!({"task_id": id, "task_type": kind, "tool_use_id": format!("toolu_{id}"), "description": id}),
+            ));
+        }
+        let ids: Vec<&str> = parser.workflows().keys().map(String::as_str).collect();
+        assert_eq!(ids, vec!["w1", "w2"]);
+        assert_eq!(
+            parser.workflows()["w1"].tool_call_id.as_deref(),
+            Some("toolu_w1")
+        );
+
+        // Killed: it stops holding the thread at once.
+        let events = parser.push_line(&system(
+            "task_updated",
+            serde_json::json!({"task_id": "w1", "patch": {"status": "killed"}}),
+        ));
+        let (tasks, _) = background(&events).expect("roster");
+        assert!(tasks.iter().all(|task| task.task_id != "w1"));
+        assert_eq!(
+            parser.workflows()["w1"].status,
+            NativeSubagentStatus::Stopped
+        );
+
+        // Completed: it holds the thread until its notification.
+        let events = parser.push_line(&system(
+            "task_updated",
+            serde_json::json!({"task_id": "w2", "patch": {"status": "completed"}}),
+        ));
+        assert!(background(&events).is_none());
+        assert_eq!(
+            parser.workflows()["w2"].status,
+            NativeSubagentStatus::Completed
+        );
+        let events = parser.push_line(&system(
+            "task_notification",
+            serde_json::json!({"task_id": "w2", "status": "completed"}),
+        ));
+        let (tasks, _) = background(&events).expect("roster");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].task_id, "a1");
+    }
+
+    #[test]
+    fn remembered_workflows_are_bounded_and_ended_ones_go_first() {
+        let mut tracker = BackgroundTracker::default();
+        let workflow = |id: usize| NativeWorkflow {
+            task_id: format!("w{id:03}"),
+            tool_call_id: None,
+            label: None,
+            status: NativeSubagentStatus::Running,
+        };
+        for id in 0..MAX_TASKS {
+            tracker.workflow_started(workflow(id));
+        }
+        tracker.workflow_started(workflow(MAX_TASKS));
+        assert!(!tracker.workflows().contains_key("w064"), "none has ended");
+        tracker.workflow_ended("w005", NativeSubagentStatus::Completed);
+        tracker.workflow_started(workflow(MAX_TASKS));
+        assert_eq!(tracker.workflows().len(), MAX_TASKS);
+        assert!(!tracker.workflows().contains_key("w005"));
+        assert!(tracker.workflows().contains_key("w064"));
     }
 
     #[test]

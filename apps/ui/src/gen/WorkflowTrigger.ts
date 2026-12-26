@@ -3,4 +3,4 @@
 /**
  * What started a run.
  */
-export type WorkflowTrigger = "manual" | "schedule" | "webhook";
+export type WorkflowTrigger = "manual" | "schedule" | "webhook" | "workflow" | "agent" | "issue" | "pull_request";

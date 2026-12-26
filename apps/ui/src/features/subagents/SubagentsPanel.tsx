@@ -18,13 +18,21 @@ import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { NativeSubagent, SubagentState, SubagentView, ThreadSummary } from "@/gen";
 import { glyphForAgentState } from "@/lib/agent";
-import { harnessLabel, harnessSeed, machineSeed, subagentSeed } from "@/lib/entities";
+import {
+  harnessLabel,
+  harnessSeed,
+  machineSeed,
+  subagentSeed,
+  threadHarnessLabel,
+} from "@/lib/entities";
 import { formatTokens } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
+import { modeLabel } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
 
 import { DelegateDialog } from "./DelegateDialog";
+import { landingOf, MovedSubagent } from "./MovedSubagent";
 import { NativeTranscript } from "./NativeTranscript";
 import {
   openSubagentThread,
@@ -40,7 +48,13 @@ import {
   stopNativeSubagent,
   stopNestedSubagent,
 } from "./subagentActions";
-import { elapsedLabel, rowFromView, rowStatusLabel, type SubagentRow } from "./subagentRows";
+import {
+  elapsedLabel,
+  rowFromView,
+  rowStatusLabel,
+  type SubagentRow,
+  subagentTitle,
+} from "./subagentRows";
 import {
   clearSubagentFocus,
   loadSubagents,
@@ -387,6 +401,9 @@ function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
   const { t } = useTranslation("thread");
   const hosts = useApp((state) => state.hosts);
   const machine = subagentMachine(view, via);
+  const launch = view.launch;
+  // Came with a thread that moved here (ADR-279): a record to read.
+  const moved = landingOf(view) !== null;
   const hostName = subagentComputer(machine, hosts).name;
   const unreachable = unreachableLabel(machine);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
@@ -412,11 +429,23 @@ function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
 
   return (
     <div className="q-insp-sec">
-      <h3>{view.task}</h3>
+      <h3>{subagentTitle(view)}</h3>
+      {launch?.title ? (
+        <details className="q-sub-text">
+          <summary>{t("subagents.native.task")}</summary>
+          <p className="q-sub-body">{view.task}</p>
+        </details>
+      ) : null}
       <dl className="q-kv">
+        {launch?.role ? (
+          <>
+            <dt>{t("subagents.details.role")}</dt>
+            <dd>{launch.role}</dd>
+          </>
+        ) : null}
         <dt>{t("subagents.details.runsOn")}</dt>
         <dd>
-          {hostName} · {harnessLabel(view.harness)}
+          {hostName} · {threadHarnessLabel(view.harness, launch?.agent_id)}
           {unreachable ? <span className="q-faint"> · {unreachable}</span> : null}
         </dd>
         <dt>{t("subagents.details.model")}</dt>
@@ -434,7 +463,9 @@ function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
           {view.isolation === "worktree"
             ? (view.branch ?? t("subagents.details.worktree"))
             : t("subagents.details.shared")}
-          <span className="q-faint q-mono"> · {view.workspace_path}</span>
+          {view.workspace_path ? (
+            <span className="q-faint q-mono"> · {view.workspace_path}</span>
+          ) : null}
         </dd>
         <dt>{t("subagents.details.budget")}</dt>
         <dd className="q-num">{budget || t("subagents.details.defaults")}</dd>
@@ -444,16 +475,27 @@ function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
           {t("subagents.tokens", { tokens: formatTokens(view.progress.tokens) })} ·{" "}
           {elapsedText(view.progress.elapsed_ms)}
         </dd>
-        <dt>{t("subagents.details.approvals")}</dt>
-        <dd>{t("subagents.details.inherited")}</dd>
-        <dt>{t("subagents.details.credential")}</dt>
-        <dd style={{ display: "flex", alignItems: "center", gap: 4 }}>
-          <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />{" "}
-          {view.credential.shared_with_parent
-            ? t("subagents.details.sharedWithParent", { label: view.credential.label })
-            : view.credential.label}
-        </dd>
+        {moved ? null : (
+          <>
+            <dt>{t("subagents.details.approvals")}</dt>
+            <dd>
+              {launch?.plan
+                ? modeLabel("plan")
+                : launch?.mode
+                  ? t("subagents.details.limited", { mode: modeLabel(launch.mode) })
+                  : t("subagents.details.inherited")}
+            </dd>
+            <dt>{t("subagents.details.credential")}</dt>
+            <dd style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />{" "}
+              {view.credential.shared_with_parent
+                ? t("subagents.details.sharedWithParent", { label: view.credential.label })
+                : view.credential.label}
+            </dd>
+          </>
+        )}
       </dl>
+      <MovedSubagent view={view} />
       <div style={{ display: "flex", gap: 6, marginTop: 14, flexWrap: "wrap" }}>
         <button
           type="button"
@@ -494,7 +536,7 @@ function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
           )
         ) : null}
       </div>
-      {isTerminal(view.state) && !via ? <FollowUp view={view} /> : null}
+      {isTerminal(view.state) && !via && !moved ? <FollowUp view={view} /> : null}
     </div>
   );
 }

@@ -13,7 +13,21 @@ import { Trans, useTranslation } from "react-i18next";
 
 import { pendingMcpApprovals, respondMcpApproval, useMcp } from "@/features/mcp/store";
 import { formatRelativeTime } from "@/lib/i18n";
-import { useApp } from "@/lib/store/appStore";
+import { hasLocalDaemon } from "@/lib/platform/phoneStart";
+import { sshAvailable } from "@/lib/platform/sshShell";
+import { ADD_COMPUTER_ROUTE, type Route } from "@/lib/router";
+import { navigate, useApp } from "@/lib/store/appStore";
+
+/** The app owns pairing and account administration. An approval never
+ * supplies a device id, code, or credential to the agent. */
+export function machineApprovalRoute(server: string, tool: string, canAdd: boolean): Route | null {
+  if (server !== "rein") return null;
+  if (tool === "machine_pair_request" && canAdd) return ADD_COMPUTER_ROUTE;
+  if (tool === "machine_pair_request" || tool === "machine_unlink") {
+    return { kind: "placeholder", surface: "settings", path: "/settings/hosts" };
+  }
+  return null;
+}
 
 export function McpApprovalCard() {
   const approvals = useMcp((state) => state.approvals);
@@ -36,7 +50,17 @@ export function McpApprovalCard() {
   const answer = (decision: "approve" | "deny") => {
     if (blocked) return;
     setSending(true);
-    void respondMcpApproval(first.approval_id, decision).finally(() => setSending(false));
+    void respondMcpApproval(first.approval_id, decision)
+      .then((sent) => {
+        if (!sent || decision !== "approve" || expiring) return;
+        const route = machineApprovalRoute(
+          first.server,
+          first.tool,
+          !hasLocalDaemon() || sshAvailable(),
+        );
+        if (route) navigate(route);
+      })
+      .finally(() => setSending(false));
   };
 
   return (

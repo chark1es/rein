@@ -16,14 +16,17 @@ const mock = vi.hoisted(() => {
     spawning: false,
     error: null as string | null,
   };
+  /** Whether the daemons read a delegation's launch choices. */
+  const launch = { supported: false };
   const projects: { byMachine: Record<string, unknown> } = { byMachine: {} };
   const request = vi.fn();
   // One client per computer, as the app keeps it: a store belongs to its client.
-  const clients = new Map<string, { request: typeof request }>();
+  const clients = new Map<string, { request: typeof request; subagentLaunch: boolean }>();
   return {
     state,
     subagents,
     projects,
+    launch,
     closeDelegate: vi.fn(),
     spawnSubagent: vi.fn(),
     request,
@@ -37,7 +40,14 @@ vi.mock("@/features/projects/store", () => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   clientFor: (key: string) => {
-    if (!mock.clients.has(key)) mock.clients.set(key, { request: mock.request });
+    if (!mock.clients.has(key)) {
+      mock.clients.set(key, {
+        request: mock.request,
+        get subagentLaunch() {
+          return mock.launch.supported;
+        },
+      });
+    }
     return mock.clients.get(key);
   },
   onClientChange: () => () => undefined,
@@ -53,9 +63,20 @@ vi.mock("./subagentActions", () => ({
   spawnSubagent: mock.spawnSubagent,
 }));
 
+import { type HarnessState, resetHarnessStoreForTests } from "@/features/harnesses/harnessStore";
 import { DelegateDialog } from "./DelegateDialog";
 
 await ensureNamespaces(["dialogs"]);
+
+const emptyUsage: ThreadSummary["usage"] = {
+  input_tokens: 0,
+  output_tokens: 0,
+  cached_input_tokens: 0,
+  cost_micros: 0,
+  duration_ms: 0,
+  generation_ms: 0,
+  tps: 0,
+};
 
 function thread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
   return {
@@ -74,7 +95,7 @@ function thread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
     snoozed_until: null,
     last_activity: "2026-01-01T00:00:00.000Z",
     agent_state: "idle",
-    usage: {},
+    usage: emptyUsage,
     ttft_ms: null,
     context_window: null,
     context_fill_percent: null,
@@ -89,6 +110,7 @@ describe("DelegateDialog draft", () => {
   beforeEach(() => {
     cleanup();
     for (const key of Object.keys(mock.state)) delete mock.state[key];
+    mock.state.threads = {};
     mock.state.hosts = {
       host_a: { host_id: "host_a", name: "atlas", online: true, harnesses: ["claude_code"] },
     };
@@ -96,6 +118,8 @@ describe("DelegateDialog draft", () => {
     mock.projects.byMachine = {};
     mock.subagents.delegateOpen = true;
     mock.subagents.spawning = false;
+    mock.launch.supported = false;
+    resetHarnessStoreForTests();
     mock.subagents.error = null;
     mock.closeDelegate.mockReset();
   });
@@ -412,14 +436,164 @@ describe("DelegateDialog draft", () => {
     });
   });
 
-  it("shows the permission mode as inherited from the parent, not a choice", () => {
+  it("offers no launch choices to an older daemon and says to update it", () => {
     render(<DelegateDialog thread={thread({ runtime_mode: "auto_accept_edits" })} />);
     const permissions = document.querySelector("[data-delegate-permissions]");
     expect(permissions?.textContent).toContain("Inherited from this thread · Auto-accept edits");
+    expect(permissions?.textContent).toContain("Update rein on atlas");
     expect(screen.queryByRole("combobox", { name: /Permissions/ })).toBeNull();
+    expect(screen.queryByLabelText("Title")).toBeNull();
+    expect(screen.queryByLabelText("Role")).toBeNull();
+  });
+
+  describe("on a daemon that reads launch choices", () => {
+    const agent = {
+      id: "deepseek",
+      name: "DeepSeek",
+      command: "deepseek",
+      env: {},
+      working_dir: { kind: "thread_workspace" },
+      installed: true,
+      models: [{ id: "deep-1", name: "Deep 1" }],
+      modes: [{ id: "ask", name: "Ask" }],
+      efforts: [],
+    };
+
+    /** Claude and Codex installed here, and `agents` configured and already checked. */
+    function harnesses(agents: Partial<typeof agent>[] = []) {
+      const rows = (["claude_code", "codex"] as const).map((harness) => ({
+        harness,
+        installed: "1.0.0",
+      }));
+      const configured = agents.map((overrides) => ({ ...agent, ...overrides }));
+      resetHarnessStoreForTests({
+        rows,
+        loaded: true,
+        agents: configured,
+        agentsLoaded: true,
+        probes: Object.fromEntries(
+          configured.map((entry) => [
+            entry.id,
+            {
+              id: entry.id,
+              installed: true,
+              models: entry.models,
+              modes: entry.modes,
+              efforts: [],
+            },
+          ]),
+        ),
+      } as unknown as Partial<HarnessState>);
+    }
+
+    async function pick(name: RegExp, option: RegExp) {
+      const picker = screen.getByRole("combobox", { name });
+      fireEvent.pointerDown(picker, { button: 0, ctrlKey: false, pointerType: "mouse" });
+      fireEvent.click(await screen.findByRole("option", { name: option }));
+    }
+
+    async function submitted() {
+      fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
+      await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
+      return mock.spawnSubagent.mock.calls[0]?.[0];
+    }
+
+    beforeEach(() => {
+      mock.launch.supported = true;
+      mock.state.hosts = {
+        host_a: {
+          host_id: "host_a",
+          name: "atlas",
+          online: true,
+          harnesses: ["claude_code", "codex"],
+        },
+      };
+      mock.spawnSubagent.mockResolvedValue(true);
+    });
+
+    it("sends the title, the role and a stricter mode", async () => {
+      harnesses();
+      render(<DelegateDialog thread={thread()} />);
+      fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Audit retries" } });
+      fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Retry audit" } });
+      fireEvent.change(screen.getByLabelText("Role"), { target: { value: "reviewer" } });
+      await pick(/Permissions/, /Approval required/);
+      expect((await submitted()).launch).toEqual({
+        title: "Retry audit",
+        role: "reviewer",
+        mode: "approval_required",
+      });
+    });
+
+    it("sends nothing the person did not choose", async () => {
+      harnesses();
+      render(<DelegateDialog thread={thread()} />);
+      fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Audit retries" } });
+      expect((await submitted()).launch).toEqual({});
+    });
+
+    it("asks again rather than drop plan mode for a harness without one", async () => {
+      harnesses();
+      render(<DelegateDialog thread={thread()} />);
+      fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Plan the port" } });
+      await pick(/Permissions/, /^Plan/);
+      await pick(/Harness/, /Codex/);
+      const submit = screen.getByRole("button", { name: "Delegate" }) as HTMLButtonElement;
+      await waitFor(() => expect(submit.disabled).toBe(true));
+      await pick(/Harness/, /Claude/);
+      await waitFor(() => expect(submit.disabled).toBe(false));
+      expect((await submitted()).launch).toEqual({ plan: true });
+    });
+
+    it("runs the child on a configured agent, in a mode that agent has", async () => {
+      harnesses([{}, { id: "gone", name: "Gone", installed: false }]);
+      render(<DelegateDialog thread={thread()} />);
+      fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Audit retries" } });
+      await pick(/Harness/, /DeepSeek/);
+      // It has no full access: the next stricter mode it has is shown and sent.
+      await screen.findByRole("combobox", { name: /Permissions: Approval required/ });
+      expect(await submitted()).toMatchObject({
+        harness: "acp",
+        launch: { mode: "approval_required", agent_id: "deepseek" },
+      });
+    });
+
+    it("starts on the parent's own agent and shares a fixed folder", async () => {
+      harnesses([{ working_dir: { kind: "fixed_path" } }]);
+      render(
+        <DelegateDialog
+          thread={thread({
+            harness: "acp",
+            agent_id: "deepseek",
+            model: "deep-1",
+            runtime_mode: "approval_required",
+          })}
+        />,
+      );
+      fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Audit retries" } });
+      expect(await submitted()).toMatchObject({
+        harness: "acp",
+        model: "deep-1",
+        isolation: "shared",
+        launch: { agent_id: "deepseek" },
+      });
+    });
   });
 
   it("says in the dialog why the subagent was refused, and keeps the draft", async () => {
+    resetHarnessStoreForTests({
+      loaded: true,
+      rows: [
+        {
+          harness: "claude_code",
+          installed: "1.0.0",
+          latest: null,
+          update_available: false,
+          method: { kind: "unavailable" },
+          path: null,
+        },
+      ],
+    });
     const refusal = "This thread has 2 subagents at work, and this computer allows 2 at once.";
     mock.spawnSubagent.mockImplementation(async () => {
       mock.subagents.error = refusal;
@@ -450,7 +624,7 @@ describe("DelegateDialog draft", () => {
           title: "Parent thread (renamed)",
           last_activity: "2026-01-01T00:05:00.000Z",
           agent_state: "thinking",
-          usage: { input_tokens: 120 },
+          usage: { ...emptyUsage, input_tokens: 120 },
         })}
       />,
     );

@@ -1,0 +1,52 @@
+{
+  "window": {
+    "open": "Abrir en otra ventana",
+    "openFailed": "No se pudo abrir la ventana",
+    "openFailedBody": "La conversación sigue abierta aquí. Inténtalo de nuevo en un momento.",
+    "noDraft": "Los hilos nuevos se empiezan en la ventana principal",
+    "awayLabel": "Ventana de conversación",
+    "awayTitle": "No hay ninguna conversación abierta",
+    "awayBody": "Esta ventana es para una sola conversación.",
+    "awayAction": "Mostrar la conversación",
+    "waitingTitle": "Esperando al ordenador",
+    "waitingBody": "La conversación se abrirá cuando su ordenador se conecte."
+  },
+  "timeline": {
+    "label": "Turnos de este hilo",
+    "previous": "Turno anterior",
+    "next": "Turno siguiente",
+    "earlier": "Cargar turnos anteriores",
+    "turn": "Turno {{number}}",
+    "turns": "Turnos {{first}} a {{last}}",
+    "about": "{{where}}: {{prompt}}"
+  },
+  "promptLink": {
+    "title": "¿Usar este prompt?",
+    "description": "Un enlace pide rellenar un hilo nuevo. Lee antes el prompt. No se envía nada hasta que pulses Iniciar.",
+    "prompt": "Prompt",
+    "cleaned": "Se quitaron de este prompt caracteres que no se ven.",
+    "repo": "Repositorio",
+    "model": "Modelo",
+    "modelOn": "{{model}} en {{harness}}",
+    "openIn": "Abrir en",
+    "pickProject": "Elige un proyecto",
+    "noProject": "Sin proyecto",
+    "looking": "Buscando en tus proyectos…",
+    "noMatch": "Ninguno de tus proyectos es claramente {{repo}}. Elige dónde abrir el prompt. rein no clona ni añade nada.",
+    "open": "Abrir borrador",
+    "noDraft": "No se pudo abrir un borrador. Comprueba que el ordenador esté conectado.",
+    "noHarness": "{{harness}} no está disponible en este ordenador. El borrador conserva su elección.",
+    "noModel": "No se pudo seleccionar {{model}}. El borrador conserva su modelo actual.",
+    "badTitle": "Este enlace de prompt no se puede usar",
+    "bad": {
+      "damaged": "Falta parte del enlace o está dañado. Pide uno nuevo.",
+      "empty": "El enlace no contiene ningún prompt.",
+      "tooLong": "El enlace es demasiado largo. Un enlace de prompt admite hasta {{max}} caracteres."
+    },
+    "copy": "Copiar enlace del prompt",
+    "copied": "Enlace del prompt copiado",
+    "copiedBody": "Contiene el prompt, el repositorio, el harness y el modelo elegido. No incluye archivos ni referencias.",
+    "copyTooLong": "Este prompt es demasiado largo para un enlace",
+    "copyFailed": "No se pudo copiar el enlace"
+  }
+}

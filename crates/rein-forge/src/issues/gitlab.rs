@@ -8,12 +8,12 @@
 use rein_protocol::{
     ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssueLinkedPr,
     ForgeIssuePage, ForgeIssuePerson, ForgeIssueState, ForgeIssueSummary, ForgeIssueUpdate,
-    ForgePrState, ForgeRepoRef,
+    ForgePrState, ForgeRepoRef, NewIssue,
 };
 use serde_json::{Value, json};
 use url::form_urlencoded;
 
-use super::state_from_closed;
+use super::{filing_error, prepared, state_from_closed};
 use crate::common::{
     encode_project_path, optional_deadline, optional_read, optional_text, parse_datetime,
     parse_optional_datetime, text, validate_repo,
@@ -172,6 +172,46 @@ pub(crate) async fn comment(
         )
         .await?;
     map_comment(&value).ok_or_else(|| ForgeError::Parse("GitLab returned no note".into()))
+}
+
+/// Files an issue. Assignees must be members of the project.
+pub(crate) async fn create(
+    http: &ForgeHttp,
+    api: &str,
+    repo: &ForgeRepoRef,
+    issue: &NewIssue,
+) -> Result<ForgeIssue> {
+    validate_repo(repo)?;
+    let issue = prepared(issue)?;
+    let base = project_url(api, repo);
+    let mut body = json!({"title": issue.title, "description": issue.body});
+    if !issue.labels.is_empty() {
+        body["labels"] = json!(issue.labels.join(","));
+    }
+    if !issue.assignees.is_empty() {
+        let mut ids = Vec::with_capacity(issue.assignees.len());
+        for login in &issue.assignees {
+            ids.push(member_id(http, &base, login).await?);
+        }
+        body["assignee_ids"] = json!(ids);
+    }
+    let value = http
+        .post_json(&format!("{base}/issues"), &body)
+        .await
+        .map_err(filing_error)?;
+    let summary = map_summary(repo, &value).ok_or_else(|| {
+        filing_error(ForgeError::Parse(
+            "GitLab returned an incomplete issue".into(),
+        ))
+    })?;
+    Ok(ForgeIssue {
+        summary,
+        body: text(&value, "description"),
+        created_at: parse_datetime(&value["created_at"], "created_at").ok(),
+        closed_at: None,
+        close_reason: None,
+        linked_pull_requests: Vec::new(),
+    })
 }
 
 /// Applies a partial update.

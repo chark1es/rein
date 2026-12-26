@@ -52,6 +52,8 @@
     "switchHarness": "{{host}} で harness を切り替えられませんでした。",
     "rewind": "{{host}} で巻き戻せませんでした。",
     "unsettle": "{{host}} でスレッドの整理を解除できませんでした。",
+    "archive": "{{host}} でスレッドをアーカイブできませんでした。",
+    "unarchive": "{{host}} でスレッドをアーカイブから復元できませんでした。",
     "autoSettle": "{{host}} でスレッドの自動整理を変更できませんでした。",
     "reorder": "{{host}} でスレッドの位置を戻せませんでした。",
     "continue": "{{host}} でスレッドを続行できませんでした。",
@@ -184,6 +186,9 @@
     "readyBody": "次に rein を開いたときに使われます。",
     "restart": "再起動",
     "applyFailed": "アップデートで再起動できませんでした。"
+  },
+  "projectFolders": {
+    "failed": "プロジェクトのフォルダーを読み込みまたは保存できませんでした"
   },
   "errors": {
     "notConnected": {
@@ -414,6 +419,14 @@
       "message": "このデーモンはまだスレッドに対するこの操作に対応していません。",
       "hint": "タイトルの再生成、スレッドの移動、サイドチャットを使うには、そのマシンの rein を更新してください。"
     },
+    "projectFoldersUnsupported": {
+      "message": "このコンピューターの rein は、1 つのプロジェクトで複数のフォルダーをまだ使えません。",
+      "hint": "そのコンピューターの rein を更新して、もう一度お試しください。"
+    },
+    "subagentLaunchUnsupported": {
+      "message": "このコンピューターの rein は、サブエージェントの制限や命名にまだ対応していないため、何も開始しませんでした。",
+      "hint": "そのコンピューターの rein を更新して、もう一度お試しください。"
+    },
     "projectConfigUnsupported": {
       "message": "このコンピューターの rein はまだ rein.json を読み取れません。",
       "hint": "プロジェクトのアクションを使うには、そのコンピューターの rein を更新してください。"
@@ -422,9 +435,25 @@
       "message": "このコンピューターはまだ開発サーバーを一覧できません。",
       "hint": "そのコンピューターの rein を更新すると、スレッドが起動したサーバーを開けます。"
     },
+    "serverBrowserUnsupported": {
+      "message": "このコンピューターはまだブラウザを動かせません。",
+      "hint": "そのコンピューターの rein を更新すると、専用のブラウザを使えます。"
+    },
     "browserAgentUnsupported": {
       "message": "このコンピューターのエージェントはまだこのブラウザを使えません。",
       "hint": "そのコンピューターの rein を更新すると、エージェントがブラウザを使えます。"
+    },
+    "localSpeechUnsupported": {
+      "message": "このコンピューターはまだ音声モデルを実行できません。",
+      "hint": "そのコンピューターの rein を更新してから、もう一度音声の設定を開いてください。"
+    },
+    "homeWidgetsUnsupported": {
+      "message": "このコンピューターはまだスマートフォンのウィジェットを保存できません。",
+      "hint": "そのコンピューターの rein を更新してから、もう一度エージェントに頼んでください。"
+    },
+    "appAppearanceUnsupported": {
+      "message": "このコンピューターのエージェントはまだアプリの外観を変更できません。",
+      "hint": "そのコンピューターの rein を更新してから、もう一度エージェントに頼んでください。"
     },
     "machineAppearanceUnsupported": {
       "message": "このコンピューターはまだ色を保存できません。",
@@ -479,6 +508,9 @@
     "readFailed": "このデバイスの安全なストレージが応答しませんでした。しばらくしてからもう一度お試しください。"
   },
   "undo": {
+    "archived_other": "{{count, number}} 件のスレッドをアーカイブしました",
+    "archivedWhere_other": "設定 → スレッドで確認できます。",
+    "undone_archived_other": "{{count, number}} 件のスレッドをアーカイブから復元しました",
     "settled_other": "{{count, number}} 件のスレッドを整理しました",
     "snoozed_other": "{{count, number}} 件のスレッドをスヌーズしました",
     "unpinned_other": "{{count, number}} 件のスレッドのピン留めを外しました",
@@ -665,6 +697,16 @@
     "title": "外観をリセットしました",
     "body": "Quiet に戻し、カスタム CSS をオフにしました。自分のテーマと CSS は残っています。"
   },
+  "agentAppearance": {
+    "unknownScheme": "不明な配色です。",
+    "unknownTheme": "不明なテーマです。",
+    "invalidColor": "テーマの各色は #rrggbb 形式で指定してください。",
+    "missingTheme": "カスタムテーマがありません。作成するには custom_theme を指定してください。",
+    "unsupportedChange": "この外観設定を使うには rein を更新してください。",
+    "colorError": "アプリでテーマの色を計算できませんでした。",
+    "title": "エージェントが rein の外観を変更しました",
+    "undo": "元に戻す"
+  },
   "machineColors": {
     "offline": "このコンピューターは接続されていません。"
   },
@@ -704,6 +746,10 @@
       "title": "スレッドの下書きに追加しました",
       "description": "コンポーザーで送信を押すと送信されます。"
     }
+  },
+  "homeWidget": {
+    "choose": "長押しして編集し、ウィジェットを選択",
+    "gone": "このウィジェットは削除されました"
   },
   "glance": {
     "title": "エージェント",

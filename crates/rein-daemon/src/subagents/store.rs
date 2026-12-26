@@ -70,6 +70,10 @@ pub struct StoredRecord {
     /// says what authority that wake would have run under.
     #[serde(default)]
     pub grant_recorded: bool,
+    /// What the request that started it asked for, hashed, when it named a
+    /// request id: a resend must ask for the same.
+    #[serde(default)]
+    pub request_hash: Option<String>,
     /// The child's last turn completed and the run waits for work it started
     /// (ADR-250). An older daemon that reads the record ends it failed at its
     /// next start, as it does any running child it does not continue.
@@ -255,6 +259,7 @@ mod tests {
             result: None,
             remote: None,
             nested: None,
+            launch: Default::default(),
         };
         store
             .upsert(&StoredRecord {
@@ -276,6 +281,7 @@ mod tests {
                 wake_owed: false,
                 wake_grant: None,
                 grant_recorded: true,
+                request_hash: None,
                 waiting: true,
                 answered: true,
             })
@@ -299,6 +305,7 @@ mod tests {
         fields.remove("grant_recorded");
         fields.remove("wake_grant");
         fields.remove("wake_owed");
+        fields.remove("request_hash");
         fields.remove("waiting");
         fields.remove("answered");
         let legacy: StoredRecord = serde_json::from_value(legacy).expect("legacy record");

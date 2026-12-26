@@ -11,7 +11,7 @@ import {
 import { COMPOSER_PICKERS, requestComposerPicker } from "@/lib/composerPickers";
 import { cycleFocus } from "@/lib/focusAreas";
 import { i18n } from "@/lib/i18n";
-import { isSettled, isSnoozed } from "@/lib/inbox";
+import { isArchived, isSettled, isSnoozed } from "@/lib/inbox";
 import {
   type CommandId,
   chordFromEvent,
@@ -20,6 +20,7 @@ import {
   formatChord,
   matchCommand,
 } from "@/lib/keybindings";
+import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { isSettingsRoute } from "@/lib/router";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
 import {
@@ -152,9 +153,10 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       navigate({ kind: "placeholder", surface: "library", path: "/library" });
       return true;
     case "thread.next":
-      return stepThread(state, 1);
     case "thread.previous":
-      return stepThread(state, -1);
+      // A window for one conversation has no list to step through.
+      if (isConversationWindow()) return false;
+      return stepThread(state, id === "thread.next" ? 1 : -1);
     case "thread.reply":
       if (!openId) return false;
       requestComposerFocus();
@@ -190,13 +192,14 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       );
       return true;
     case "thread.settle":
-      // T3's Settle shortcut: settles an unsettled thread, un-settles a settled one.
+      // T3's Settle shortcut: settles an unsettled thread, un-settles a settled
+      // one, and restores an archived one.
       if (!thread) return false;
       // Settling the open thread moves on to the next one (ADR-110).
       toggleSettleAndAdvance(thread.thread_id);
       return true;
     case "thread.snooze":
-      if (!thread) return false;
+      if (!thread || isArchived(thread)) return false;
       if (isSnoozed(thread, Date.now())) {
         void wakeThread(thread.thread_id);
         return true;

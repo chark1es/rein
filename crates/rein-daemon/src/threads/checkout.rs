@@ -265,10 +265,26 @@ impl ThreadManager {
     /// thread's worktree had.
     pub(super) async fn starts_on_foreign_code(&self, request: &NewThread) -> bool {
         let workspace = Path::new(&request.workspace_path);
-        if !request.start_from_origin && self.holds_foreign_code(workspace).await {
+        self.worktree_is_foreign(
+            workspace,
+            request.worktree.as_ref(),
+            request.start_from_origin,
+        )
+        .await
+    }
+
+    /// [`Self::starts_on_foreign_code`] for the `worktree` made from
+    /// `workspace`.
+    pub(super) async fn worktree_is_foreign(
+        &self,
+        workspace: &Path,
+        worktree: Option<&WorktreeRequest>,
+        start_from_origin: bool,
+    ) -> bool {
+        if !start_from_origin && self.holds_foreign_code(workspace).await {
             return true;
         }
-        let Some(branch) = request.worktree.as_ref().and_then(WorktreeRequest::branch) else {
+        let Some(branch) = worktree.and_then(WorktreeRequest::branch) else {
             return false;
         };
         let repositories: Vec<String> = self
@@ -918,6 +934,34 @@ impl Inner {
             }
         }
         Ok(())
+    }
+
+    /// Runs the setup of every worktree a new thread got: its own, unless
+    /// something else is there by now, and those of the project's `others`
+    /// (ADR-278). Its first turn waits until `first_turn` is dropped (ADR-280).
+    pub(super) async fn run_new_setups(
+        &self,
+        hook: Arc<dyn WorktreeHook>,
+        own: Option<Target>,
+        others: Vec<std::path::PathBuf>,
+        thread_id: &ThreadId,
+        first_turn: SetupHold,
+    ) {
+        let mut worktrees = Vec::with_capacity(others.len() + 1);
+        if let Some(target) = own {
+            let path = target.path.clone();
+            if tokio::task::spawn_blocking(move || target.is_own())
+                .await
+                .unwrap_or(false)
+            {
+                worktrees.push(path);
+            } else {
+                tracing::warn!(%thread_id, path = %path.display(), "no setup ran: something else is in the worktree's place");
+            }
+        }
+        worktrees.extend(others);
+        hook.worktrees_created(thread_id, worktrees, first_turn)
+            .await;
     }
 
     /// Runs the project's setup in the thread's worktree, unless something else

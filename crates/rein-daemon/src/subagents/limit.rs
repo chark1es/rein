@@ -256,6 +256,7 @@ mod tests {
             isolation: SubagentIsolation::Worktree,
             context: Default::default(),
             budget: Default::default(),
+            launch: Default::default(),
         };
         limit_to(&subagents, 1).await;
         // The folder is no repository: the start fails and holds nothing.

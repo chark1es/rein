@@ -7,4 +7,10 @@ export type BrowserAgentSettings = {
 /**
  * Whether agents get the `browser_*` tools. Off by default.
  */
-agent_access: boolean, };
+agent_access: boolean, 
+/**
+ * Whether agents may also run JavaScript in their tabs
+ * ([`BrowserOp::Evaluate`]). Off by default, and off whenever
+ * `agent_access` is. An older daemon omits it.
+ */
+scripts?: boolean, };

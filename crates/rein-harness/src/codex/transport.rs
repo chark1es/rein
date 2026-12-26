@@ -20,6 +20,14 @@ pub(super) struct Transport {
 }
 
 impl Transport {
+    /// A transport whose quoted stderr leaves `hidden` out.
+    pub fn hiding(hidden: crate::HiddenValues) -> Self {
+        Self {
+            stderr: StderrRing::hiding(hidden),
+            ..Self::default()
+        }
+    }
+
     pub fn register(&self, key: String, sender: oneshot::Sender<RpcReply>) -> bool {
         let mut pending = lock(&self.pending);
         if self.health.is_closed() {

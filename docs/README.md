@@ -19,10 +19,14 @@ in the [root README](../README.md).
 
 - [self-hosting.md](self-hosting.md): run the `rein-connect` relay yourself: compose, OIDC
   providers, every setting, upgrading an h4rn deployment.
+- [managed-deployments.md](managed-deployments.md): an administrator's file with default and locked
+  settings, allowed agents and the update policy for a computer.
 - [release.md](release.md): what a release ships, how a tag becomes one, update signing, the
   secrets it needs, and rollback.
 
 ## Using rein
+
+- [Drive rein from a terminal](cli-control.md) covers threads, projects, usage, themes and diagnostics.
 
 - [computers.md](computers.md): every computer on your account connected at once, one inbox,
   each computer's state, asleep laptops, adding a computer over SSH, and removing a computer on
@@ -35,10 +39,14 @@ in the [root README](../README.md).
   space or is overloaded, stopping the agents using the most, hiding it, and OOM protection.
 - [welcome.md](welcome.md): the Welcome page (install and sign in to agents, get the phone app,
   import projects), `reind up` for a headless computer, and new-device alerts and approval.
+- [desktop-navigation.md](desktop-navigation.md): a conversation in its own desktop window, the
+  minimap and turn buttons of a long thread, and links that fill in a new thread's prompt.
 - [composer.md](composer.md): the reply box: drafts, model and permission controls, `@` files,
   `/` commands, the queue and the offline outbox.
 - [worktrees.md](worktrees.md): start a thread in its own git checkout, from origin or a local
   branch.
+- [project-folders.md](project-folders.md): several repositories and folders as one project, what
+  agents may do in each, and choosing them for a worktree thread.
 - [project-config.md](project-config.md): `rein.json`: project actions, worktree defaults and an
   icon checked into the repository, and approving its commands per computer.
 - [diffs.md](diffs.md): the IDE's four diff sources (Uncommitted, Turn, Branch, Commits) and line
@@ -64,14 +72,17 @@ in the [root README](../README.md).
 - [scheduled-tasks.md](scheduled-tasks.md): run prompts on a schedule or from a webhook.
 - [workflows.md](workflows.md): multi-step runs from TOML files, resumed after a restart (Labs, off by default).
 - [text-generation.md](text-generation.md): thread titles written by a model.
-- [voice.md](voice.md): dictate into the composer, in the browser or transcribed on the host.
+- [voice.md](voice.md): dictate into the composer, in the browser or transcribed on the host, with
+  your own spellings and an optional cleanup model, and have replies read aloud.
+- [local-speech.md](local-speech.md): speech models the host downloads and runs itself.
 - [window-capture.md](window-capture.md): capture another app's window (and its app text) into
   your draft from the desktop app, the shortcut, and each platform's permissions.
 - [html-preview.md](html-preview.md): the sandboxed Preview tab for HTML an agent wrote.
 - [dev-servers.md](dev-servers.md): the Servers list in the Preview tab, opening a thread's dev
   server on any device through the preview tunnel, and the setting that turns it off.
-- [browser.md](browser.md): the Browser tab in the desktop app: tabs, viewports, the element
-  picker, drawing on a screenshot, and agents using a tab (Labs).
+- [browser.md](browser.md): the Browser tab in the desktop app, and a browser hosted by the computer itself: tabs, viewports, the element
+  picker, drawing on a screenshot, [profile preferences](browser.md#a-profiles-preferences-file)
+  and agents using a tab (Labs).
 - [devices.md](devices.md): the Device tab (Labs): watch and drive a computer's Android emulators,
   phones and iOS Simulators beside a thread, what to install, and the agents' device tools.
 - [thread-media.md](thread-media.md): images an agent shows in a thread, the image viewer, and
@@ -99,10 +110,16 @@ in the [root README](../README.md).
 
 - [forges.md](forges.md): pull requests and issues on GitHub, GitLab, Gitea, Forgejo, Bitbucket
   Cloud and Azure DevOps.
+- [additional-forges.md](additional-forges.md): Bitbucket Data Center, GitCafe, Cursor Origin and
+  the TanStack Source beta: how each connects, and what rein does not do there.
 - [mcp.md](mcp.md): the MCP hub every harness session gets, and sharing servers across machines.
 - [skills.md](skills.md): the skill registry and how each harness receives skills.
 - [cliproxyapi.md](cliproxyapi.md): putting CLIProxyAPI in front of harnesses.
 - [acp.md](acp.md): running any Agent Client Protocol command as a harness.
+- [Provider catalog](provider-catalog.md) covers setup, Pi and the public ACP registry.
+  - [Copilot](providers/copilot.md), [Cursor](providers/cursor.md) and [Muse Code](providers/muse.md)
+    explain how to sign in to each SDK and which permission levels it supports.
+  - [Kiro and fx](providers/kiro-fx.md) covers model selection, steering and subagents over ACP.
 - [secrets.md](secrets.md): 1Password `op://` references in MCP and agent settings, and private
   secret cards agents open in a thread.
 - [outside-agents.md](outside-agents.md): tools for agents rein runs, and OAuth access for agents
@@ -118,6 +135,8 @@ in the [root README](../README.md).
 - [metering.md](metering.md): the usage ledger, account limits and automatic resume after a rate
   limit.
 - [i18n.md](i18n.md): how strings are translated (en, zh-CN, es, ja) and the guard tests.
+- [telemetry.md](telemetry.md): send a computer's traces, metrics and logs to your own OpenTelemetry
+  collector (off by default), and what is never included.
 - [performance.md](performance.md): the performance budgets CI checks (thread fold, streaming
   render, startup bundle) and how the app stays fast.
 - [upstream-ui-sdk.md](upstream-ui-sdk.md): UI SDK bugs rein works around, and when to remove the

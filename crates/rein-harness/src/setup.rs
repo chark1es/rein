@@ -22,7 +22,7 @@
 //! rein never reads, stores or forwards a harness's credentials. Success is
 //! the CLI's own exit status and its own answer to "am I signed in".
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -32,7 +32,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::ChildStdout;
 use tokio::sync::mpsc;
 
-use crate::models::{ProbeChild, command_for, probe_dir, spawn_tree, stderr_summary};
+use crate::managed_program::HarnessProgram;
+use crate::models::{ProbeChild, probe_dir, spawn_tree, stderr_summary};
 use crate::versions::{UpdateLine, run_version};
 
 /// How long a sign-in may wait for the person before it is stopped.
@@ -255,8 +256,8 @@ pub fn parse_codex_login_status(code: Option<i32>, stdout: &str, stderr: &str) -
 }
 
 /// Runs a short CLI command off the runtime and returns its output.
-async fn run_quick(program: &Path, args: &[&str]) -> Option<std::process::Output> {
-    let mut command = command_for(program);
+async fn run_quick(program: &HarnessProgram, args: &[&str]) -> Option<std::process::Output> {
+    let mut command = program.command();
     command.args(args).current_dir(probe_dir());
     tokio::task::spawn_blocking(move || run_version(command, STATUS_TIMEOUT).ok())
         .await
@@ -264,9 +265,10 @@ async fn run_quick(program: &Path, args: &[&str]) -> Option<std::process::Output
         .flatten()
 }
 
-/// Whether the CLI at `program` says it is signed in. `None` when it cannot
-/// say (no such command, a timeout, a harness that has no way to ask).
-pub async fn signed_in(kind: HarnessKind, program: &Path) -> Option<bool> {
+/// Whether the CLI `program` starts says it is signed in. `None` when it
+/// cannot say (no such command, a timeout, a harness that has no way to ask).
+pub async fn signed_in(kind: HarnessKind, program: impl Into<HarnessProgram>) -> Option<bool> {
+    let program: &HarnessProgram = &program.into();
     match kind {
         HarnessKind::ClaudeCode => {
             let output = run_quick(program, &["auth", "status", "--json"]).await?;
@@ -386,11 +388,12 @@ impl From<&str> for SignInFailure {
 /// stops the CLI.
 pub async fn sign_in(
     kind: HarnessKind,
-    program: &Path,
+    program: impl Into<HarnessProgram>,
     same_machine: bool,
     updates: mpsc::UnboundedSender<SignInUpdate>,
     codes: mpsc::UnboundedReceiver<String>,
 ) -> Result<(), SignInFailure> {
+    let program: &HarnessProgram = &program.into();
     let flow = async {
         match kind {
             HarnessKind::ClaudeCode => claude_sign_in(program, same_machine, updates, codes).await,
@@ -451,7 +454,7 @@ fn valid_code(code: &str) -> bool {
 }
 
 async fn claude_sign_in(
-    program: &Path,
+    program: &HarnessProgram,
     same_machine: bool,
     updates: mpsc::UnboundedSender<SignInUpdate>,
     mut codes: mpsc::UnboundedReceiver<String>,
@@ -672,7 +675,7 @@ fn completion_is_ours(params: &Value, login_id: &str) -> bool {
 }
 
 async fn codex_sign_in(
-    program: &Path,
+    program: &HarnessProgram,
     same_machine: bool,
     updates: mpsc::UnboundedSender<SignInUpdate>,
 ) -> Result<(), SignInFailure> {

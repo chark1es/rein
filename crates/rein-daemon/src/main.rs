@@ -88,6 +88,8 @@ async fn async_main(
         tracing::info!(variables = ?appimage_cleaned, "removed the AppImage runtime from the environment child processes inherit");
     }
     rein_daemon::legacy::log_startup_notices();
+    // Read once, by the real process only, before any setting is.
+    rein_daemon::managed_policy::init(&command)?;
     let result = rein_daemon::run(config, command).await;
     // A git still waiting leads its own process group or job, out of the
     // desktop app's reach: end it on the way out, and start none after this

@@ -1543,7 +1543,11 @@ impl ScheduleService {
             worktree: None,
             start_from_origin: false,
             chat: false,
-            start_id: None,
+            start_id: Some(format!(
+                "{}schedule:{}",
+                crate::threads::AGENT_LAUNCH_PREFIX,
+                rein_protocol::ThreadId::new_uuid_v7()
+            )),
         };
         let manager = &self.inner.manager;
         let run = ScheduledRun {

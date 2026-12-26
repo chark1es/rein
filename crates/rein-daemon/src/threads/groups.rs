@@ -100,7 +100,6 @@ impl ThreadManager {
             .lifecycle_settings_store()
             .set_thread_groups(enabled)
             .await
-            .map_err(ManagerError::InvalidRequest)
     }
 
     /// The time a group join or name is stamped with: this computer's

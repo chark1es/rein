@@ -2,7 +2,8 @@
   "loading": "Buscando dispositivos…",
   "picker": {
     "label": "Elegir un dispositivo",
-    "lost": "{{name}} ya no está en este ordenador. Elige un dispositivo para ver."
+    "lost": "{{name}} ya no está en este ordenador. Elige un dispositivo para ver.",
+    "closed": "El agente cerró {{name}}. Elige un dispositivo para ver."
   },
   "kind": {
     "emulator": "Emulador",
@@ -43,7 +44,7 @@
     "label": "Pantalla de {{name}}. {{hint}}",
     "hint": "Haz clic para tocar, arrastra para deslizar y escribe con la pantalla enfocada.",
     "hintPhone": "Toca o arrastra en la pantalla para usar el dispositivo.",
-    "viewOnly": "Solo ver. Usa la app Simulator en ese Mac para tocar y escribir.",
+    "viewOnly": "Solo ver. Para tocar y escribir, ejecuta npm install -g serve-sim en ese Mac.",
     "viewOnlyAndroid": "Solo ver. Este dispositivo no acepta entradas de rein."
   },
   "tools": {
@@ -67,7 +68,21 @@
       "name": "Xcode Simulator (simctl)",
       "install": "Instala Xcode para usar los simuladores de iOS.",
       "unsupported": "Los simuladores de iOS necesitan un Mac."
+    },
+    "serve_sim": {
+      "name": "serve-sim",
+      "install": "Ejecuta npm install -g serve-sim para tocar y escribir en los simuladores de iOS.",
+      "unsupported": "Los simuladores de iOS necesitan un Mac."
+    },
+    "agent_device": {
+      "name": "agent-device",
+      "install": "Ejecuta npm install -g agent-device para que los agentes puedan abrir apps y enlaces y leer la pantalla.",
+      "unsupported": "No disponible en este ordenador."
     }
+  },
+  "hosts": {
+    "unreachable": "No se puede conectar con {{name}}: {{message}}",
+    "connecting": "Conectando con {{names}}…"
   },
   "setup": {
     "title": "Configurar dispositivos",
@@ -88,6 +103,21 @@
     "open": "Abrir Labs",
     "device": "{{name}} está apagado."
   },
+  "billed": {
+    "title": "¿Iniciar {{name}}?",
+    "body_one": "Este dispositivo en la nube se cobra a tu cuenta de Expo hasta que se detiene, durante {{count, number}} minuto como máximo.",
+    "body_many": "Este dispositivo en la nube se cobra a tu cuenta de Expo hasta que se detiene, durante {{count, number}} minutos como máximo.",
+    "body_other": "Este dispositivo en la nube se cobra a tu cuenta de Expo hasta que se detiene, durante {{count, number}} minutos como máximo.",
+    "idle_one": "También se detiene tras {{count, number}} minuto sin uso.",
+    "idle_many": "También se detiene tras {{count, number}} minutos sin uso.",
+    "idle_other": "También se detiene tras {{count, number}} minutos sin uso.",
+    "price": "rein no conoce el precio de tu plan. Cerrar esta pestaña no lo detiene.",
+    "confirm": "Iniciar y pagar"
+  },
+  "bootingLease": "{{name}} se está iniciando. Puede que antes espere en una cola. Detener lo cancela.",
+  "lease_one": "termina tras {{count, number}} minuto",
+  "lease_many": "termina tras {{count, number}} minutos",
+  "lease_other": "termina tras {{count, number}} minutos",
   "booting": "{{name}} se está iniciando. Puede tardar un minuto.",
   "unauthorized": "Permite la depuración USB en el teléfono y aparecerá aquí.",
   "offline": "adb ve este dispositivo pero no puede comunicarse con él. Vuelve a conectarlo y comprueba de nuevo.",

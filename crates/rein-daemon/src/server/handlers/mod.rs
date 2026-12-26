@@ -14,6 +14,7 @@ use crate::server::Connection;
 pub(super) mod account_limits;
 pub(super) mod acp_agents;
 pub(super) mod alerts;
+pub(super) mod app_appearance;
 pub(super) mod browser;
 pub(super) mod connect_sign_in;
 pub(super) mod devices;
@@ -24,22 +25,31 @@ pub(super) mod harness_commands;
 pub(super) mod harness_models;
 pub(super) mod harness_setup;
 pub(super) mod harness_versions;
+pub(super) mod home_widgets;
 pub(super) mod host_load;
 pub(super) mod host_update;
 pub(super) mod hosts;
 pub(super) mod import;
 pub(super) mod instructions;
+pub(super) mod jira;
 pub(super) mod local_servers;
+pub(super) mod local_speech;
 pub(super) mod machine_appearance;
 pub(super) mod mcp;
 pub(super) mod memory;
 pub(super) mod network_access;
+pub(super) mod pr_actions;
+pub(super) mod pr_artifacts;
+pub(super) mod pr_review;
+pub(super) mod pr_stacks;
 pub(super) mod project_config;
+pub(super) mod project_folders;
 pub(super) mod projects;
 pub(super) mod proxy;
 pub(super) mod relay_status;
 pub(super) mod schedules;
 pub(super) mod secrets;
+pub(super) mod server_browser;
 pub(super) mod skills;
 pub(super) mod subagents;
 pub(super) mod text_generation;
@@ -47,6 +57,7 @@ pub(super) mod thread_extras;
 pub(super) mod thread_lifecycle;
 pub(super) mod usage;
 pub(super) mod vault;
+pub(super) mod voice_words;
 pub(super) mod workflows;
 pub(super) mod worktrees;
 
@@ -102,6 +113,11 @@ macro_rules! declare_services {
 declare_services! {
     Proxy => proxy,
     Forge => forge,
+    Jira => jira,
+    PrActions => pr_actions,
+    PrReview => pr_review,
+    PrArtifacts => pr_artifacts,
+    PrStacks => pr_stacks,
     GitActions => git_actions,
     Skills => skills,
     Mcp => mcp,
@@ -119,11 +135,13 @@ declare_services! {
     AcpAgents => acp_agents,
     Worktrees => worktrees,
     Projects => projects,
+    ProjectFolders => project_folders,
     ProjectConfig => project_config,
     NetworkAccess => network_access,
     RelayStatus => relay_status,
     ConnectSignIn => connect_sign_in,
     TextGeneration => text_generation,
+    VoiceWords => voice_words,
     Guest => guest,
     Alerts => alerts,
     Schedules => schedules,
@@ -132,10 +150,14 @@ declare_services! {
     ThreadExtras => thread_extras,
     Hosts => hosts,
     LocalServers => local_servers,
+    LocalSpeech => local_speech,
     Browser => browser,
+    ServerBrowser => server_browser,
+    AppAppearance => app_appearance,
     Devices => devices,
     HostLoad => host_load,
     MachineAppearance => machine_appearance,
+    HomeWidgets => home_widgets,
     Workflows => workflows,
     Secrets => secrets,
 }

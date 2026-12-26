@@ -8,6 +8,24 @@ session so you can carry on where you left off.
 Nothing here writes to the harnesses' folders. rein only reads their transcripts,
 and removing an imported thread never touches them.
 
+## Import one conversation from a thread
+
+Turn on **Move and import threads** in Access settings for the computer
+that holds the conversation. Ask a full-access agent to find it with
+`conversation_import_scan`. The first call lists projects. A second call
+with the chosen `project_key` lists individual sessions. Pass that key and
+the exact `session_id` to `conversation_import`. Omitting the ID picks the
+most recent session in the project.
+
+A new thread starts with approvals required. An optional `prompt` continues
+the conversation, so finish any work in the original app first. Repeating
+the import reuses the thread but sends the prompt again. Omit the prompt
+when checking whether the import succeeded.
+
+The agent import tool skips sessions already used by rein, including those retired by a
+worktree move, rewind or provider switch. This history begins when the updated daemon first
+opens the journal. It cannot recover session IDs that had already been discarded.
+
 ## Where conversations come from
 
 - **Claude Code** reads `<CLAUDE_CONFIG_DIR>/projects/*/*.jsonl`, defaulting to

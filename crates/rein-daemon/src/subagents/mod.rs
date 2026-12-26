@@ -17,18 +17,25 @@
 //! The parent agent reaches the same operations through the `rein__…` MCP tools
 //! in [`provider`], scoped by the session token to its own thread.
 
+mod agents;
 mod capabilities;
 mod follow;
 mod followup;
+mod launch;
 mod limit;
+mod listing;
+mod machine_load;
 mod moves;
 pub mod provider;
 mod serve;
 mod store;
 pub mod wire;
+mod workflow;
 pub mod worktree;
 
 pub use follow::RemoteDial;
+pub use listing::{RemoteThreads, ThreadListing};
+pub use machine_load::RemoteLoad;
 pub use provider::SubagentProvider;
 pub use serve::PeerSubagents;
 use store::{StoredRecord, SubagentStore};
@@ -42,7 +49,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use rein_protocol::{
     AgentState, DEFAULT_MAX_DEPTH, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS,
-    DEFAULT_MAX_WALL_TIME_SECS, Event, HarnessKind, Item, MessageRole, ProtoError, ProtoErrorCode,
+    DEFAULT_MAX_WALL_TIME_SECS, Event, Item, MessageRole, ProtoError, ProtoErrorCode,
     SubagentBudget, SubagentContext, SubagentCredential, SubagentId, SubagentIsolation,
     SubagentProgress, SubagentResult, SubagentState, SubagentView, ThreadId, ToolCallStatus,
     TurnId, TurnStatus,
@@ -146,7 +153,7 @@ pub enum SubagentEvent {
 }
 
 /// Failures mapped to protocol errors with an actionable hint.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum SubagentError {
     /// The request is malformed or violates a policy.
     #[error("{0}")]
@@ -218,7 +225,9 @@ impl From<ManagerError> for SubagentError {
             ManagerError::NotFound(message) => Self::NotFound(message),
             ManagerError::Conflict(message) => Self::Conflict(message),
             ManagerError::Refused { message, .. } => Self::Conflict(message),
-            ManagerError::InvalidRequest(message) => Self::Invalid(message),
+            ManagerError::Forbidden(message) | ManagerError::InvalidRequest(message) => {
+                Self::Invalid(message)
+            }
             ManagerError::OriginUnavailable(message) => Self::Invalid(message),
             ManagerError::ModelRequired => Self::Invalid("Choose a model".into()),
             ManagerError::Unsupported(message) => Self::Unsupported(message),
@@ -254,12 +263,25 @@ struct Inner {
     closed: AtomicBool,
     /// Registered projects, for picking a peer's child's folder (ADR-157).
     projects: std::sync::OnceLock<Arc<crate::projects::ProjectService>>,
+    /// The person's switch for listing threads between computers, and what
+    /// the list is cleaned with. Unset lists nothing, either way.
+    listing: std::sync::OnceLock<ThreadListing>,
+    /// This computer's load sampler, for the account's other computers.
+    machine_load: std::sync::OnceLock<Arc<crate::host_load::HostLoadService>>,
     /// The links to other computers this daemon's subagents run on
     /// (ADR-157).
     followers: follow::Followers,
     /// The harnesses' model lists, which a target is checked against and
     /// the capabilities tool reports.
     models: std::sync::OnceLock<Arc<crate::harness_models::HarnessModelService>>,
+    /// The ACP agents configured here, which a child may name.
+    agents: std::sync::OnceLock<Arc<crate::acp_agents::AcpAgentService>>,
+    /// Spawns under way that named a request id, so a resend joins the one
+    /// it repeats. What they made is found by its record.
+    spawns: crate::thread_starts::StartRegistry<Result<SubagentId, SubagentError>>,
+    /// Children being started for the account's other computers, by subagent
+    /// id, so a request sent again joins the one it repeats (ADR-157).
+    peer_spawns: crate::thread_starts::StartRegistry<serve::PeerStart>,
     /// This computer's own name and machine id, which a spawn's `host` may
     /// use for it.
     here: std::sync::OnceLock<Here>,
@@ -379,6 +401,9 @@ struct Record {
     /// older daemon saved, until a follow-up starts a new run: its wake is
     /// dropped, never sent without knowing its authority (ADR-225).
     grant_recorded: bool,
+    /// What the request that started it asked for, hashed, when it named a
+    /// request id ([`launch::fingerprint`]).
+    request_hash: Option<String>,
 }
 
 impl Record {
@@ -416,6 +441,7 @@ impl Record {
             wake_owed: self.wake_owed,
             wake_grant: self.wake_grant.clone(),
             grant_recorded: self.grant_recorded,
+            request_hash: self.request_hash.clone(),
             waiting: self.waiting,
             answered: self.answered,
         }
@@ -481,8 +507,13 @@ impl SubagentManager {
                 watcher: std::sync::Mutex::new(None),
                 closed: AtomicBool::new(false),
                 projects: std::sync::OnceLock::new(),
+                listing: std::sync::OnceLock::new(),
+                machine_load: std::sync::OnceLock::new(),
                 followers: follow::Followers::default(),
                 models: std::sync::OnceLock::new(),
+                agents: std::sync::OnceLock::new(),
+                spawns: Default::default(),
+                peer_spawns: Default::default(),
                 here: std::sync::OnceLock::new(),
                 natives: Mutex::new(NativesCache::default()),
                 peer_vouches: std::sync::Mutex::new(HashMap::new()),
@@ -614,11 +645,20 @@ impl SubagentManager {
     }
 
     /// Spawns a child under the authority captured at the tool call's admission.
+    ///
+    /// A request that names a request id its parent used before answers with
+    /// the child that one started.
     pub async fn spawn_admitted(
         &self,
-        request: rein_protocol::SpawnSubagentRequest,
+        mut request: rein_protocol::SpawnSubagentRequest,
         admission: rein_mcp::provider::ToolAdmission,
     ) -> Result<SubagentView, SubagentError> {
+        request.launch = launch::checked(request.launch)?;
+        // This start runs apart from its caller already, and one that goes
+        // away keeps its child: the same request id answers with it.
+        if let Some(id) = request.launch.request_id.clone() {
+            return self.spawn_once(id, request, admission).await;
+        }
         // Run apart from the caller: one that goes away midway (its turn was
         // stopped, its connection dropped) must not leave a half-started
         // record behind that holds a place for good (ADR-273). A child nobody
@@ -659,6 +699,10 @@ impl SubagentManager {
             })
             .collect();
         drop(records);
+        // What a thread that moved here brought along (ADR-279).
+        if include_finished && let Some(parent) = parent_thread {
+            views.extend(self.inner.carried(parent).await.iter().cloned());
+        }
         views.sort_by_key(|view| std::cmp::Reverse(view.created_at));
         let mut filled = Vec::with_capacity(views.len());
         for view in views {
@@ -669,6 +713,9 @@ impl SubagentManager {
 
     /// Fetches one subagent.
     pub async fn get(&self, subagent_id: &SubagentId) -> Option<SubagentView> {
+        if let Some(view) = self.inner.carried_by_id(subagent_id).await {
+            return Some(view);
+        }
         let view = {
             let records = self.inner.records.lock().await;
             let record = records.get(subagent_id.as_str())?;
@@ -1042,6 +1089,7 @@ impl Inner {
                 answered,
                 wake_grant: stored.wake_grant,
                 grant_recorded: stored.grant_recorded,
+                request_hash: stored.request_hash,
             };
             if let Some(remote) = record.view.remote.as_mut() {
                 // A child on another computer kept running there while this
@@ -1205,12 +1253,6 @@ impl Inner {
             )));
         }
 
-        let harness = request.harness.unwrap_or(parent.harness);
-        // A subagent has no configured agent instance to run, and the bare
-        // `acp` kind is not startable. Reject before a thread row or worktree
-        // exists instead of failing later in `create_thread`.
-        reject_bare_acp(harness)?;
-
         // A thread bound to another computer's grant delegates nothing once
         // that grant closed here, not even to a helper on this computer
         // (ADR-157): the binding holds between turns as well.
@@ -1221,6 +1263,11 @@ impl Inner {
                 crate::threads::PEER_GRANT_UNCONFIRMED_MESSAGE.into(),
             ));
         }
+        let request_hash = request
+            .launch
+            .request_id
+            .is_some()
+            .then(|| launch::fingerprint(&request));
         // This computer named by its name or machine id is here.
         let mut request = request;
         if let Some(host) = &request.host
@@ -1228,18 +1275,44 @@ impl Inner {
         {
             request.host = None;
         }
+        let here = request
+            .host
+            .as_ref()
+            .is_none_or(|host| host == &parent.host);
+        let target = agents::Target::resolve(
+            request.harness,
+            request.launch.agent_id.as_deref(),
+            (parent.harness, parent.agent_id.as_deref()),
+            here,
+        )?;
+        request.launch.agent_id = target.agent_id.clone();
+        let harness = target.harness;
+        // The child inherits the calling turn's authority, and may be given
+        // less of it, never more.
+        let runtime_mode = launch::spawn_mode(
+            inherited_mode(parent.runtime_mode, admission.grant.as_ref()),
+            &request.launch,
+        )?;
         // Another computer runs the child itself and decides what it may run
         // there (ADR-157); this side only checks what it can see.
-        if let Some(host) = &request.host
-            && host != &parent.host
-        {
+        if !here {
             // No chains: work vouched for by another computer stays on this
             // one, so that computer's confirmation covers all of it.
             if is_peer_grant(admission.grant.as_ref()) {
                 return Err(SubagentError::Conflict(NO_CHAINS.into()));
             }
             return self
-                .spawn_remote(request, parent, depth, harness, admission)
+                .spawn_remote(
+                    request,
+                    parent,
+                    depth,
+                    agents::Settled {
+                        target,
+                        runtime_mode,
+                        request_hash,
+                    },
+                    admission,
+                )
                 .await;
         }
         if request.workspace.is_some() {
@@ -1249,7 +1322,8 @@ impl Inner {
                     .into(),
             ));
         }
-        if self.catalog.get(harness).is_none() {
+        // A configured agent that cannot run is refused by name below.
+        if target.agent_id.is_none() && self.catalog.get(harness).is_none() {
             let available: Vec<&str> = self
                 .catalog
                 .available()
@@ -1257,7 +1331,8 @@ impl Inner {
                 .map(|kind| kind.slug())
                 .collect();
             return Err(SubagentError::Unsupported(format!(
-                "no {harness:?} adapter is available in this daemon; available: {}",
+                "{}. Available drivers: {}",
+                self.catalog.unavailable_reason(harness),
                 if available.is_empty() {
                     "none".to_owned()
                 } else {
@@ -1268,7 +1343,16 @@ impl Inner {
 
         let chosen = capabilities::Chosen::of(&request);
         let host = request.host.unwrap_or(parent.host.clone());
-        let same_harness = harness == parent.harness;
+        let same_harness = target.same_as_parent;
+        // The target must run in this mode and place before anything is made.
+        self.check_runs(
+            &target,
+            runtime_mode,
+            request.isolation,
+            chosen,
+            request.reasoning_effort.as_deref(),
+        )
+        .await?;
         let model = child_model(request.model, &parent.model, same_harness);
         let (reasoning_effort, fast) = child_options(
             request.reasoning_effort,
@@ -1277,9 +1361,12 @@ impl Inner {
             same_harness,
         );
         // What the parent chose must be something this computer runs.
-        self.check_target(harness, &model, chosen, reasoning_effort.as_deref(), fast)
+        self.check_target(&target, &model, chosen, reasoning_effort.as_deref(), fast)
             .await?;
-        let prompt = compose_prompt(&task, &request.context, &parent.workspace_path)?;
+        let prompt = launch::with_role(
+            compose_prompt(&task, &request.context, &parent.workspace_path)?,
+            &request.launch,
+        );
         let budget = resolve_budget(&request.budget, &self.options.default_budget);
 
         // Its place among the parent's subagents (ADR-273): held while the
@@ -1341,6 +1428,11 @@ impl Inner {
                 label,
                 shared_with_parent: harness == parent.harness,
             },
+            // A configured agent signs in by itself.
+            None if target.agent_id.is_some() => SubagentCredential {
+                label: "the ACP agent's own sign-in".into(),
+                shared_with_parent: target.same_as_parent,
+            },
             None => SubagentCredential {
                 label: "parent session credential".into(),
                 shared_with_parent: true,
@@ -1371,6 +1463,7 @@ impl Inner {
             result: None,
             remote: None,
             nested: None,
+            launch: request.launch.clone(),
         };
         {
             let mut records = self.records.lock().await;
@@ -1407,6 +1500,7 @@ impl Inner {
                     // authority, never more (ADR-225).
                     wake_grant: admission.grant.clone(),
                     grant_recorded: true,
+                    request_hash,
                 },
             );
             // The record counts from here on, under the same lock.
@@ -1420,8 +1514,14 @@ impl Inner {
         // was admitted under, even if another turn has started since; this is
         // not a way out from under a supervised grant, and the child's first
         // dispatch re-checks the family like any other work that starts later.
-        let ceiling = grant.as_ref().and_then(|grant| grant.ceiling);
-        let runtime_mode = inherited_mode(parent.runtime_mode, grant.as_ref());
+        // A mode the caller chose is a ceiling of its own, so the first turn
+        // keeps to it whatever the thread is set to meanwhile.
+        let limited = request.launch.plan || request.launch.mode.is_some();
+        let ceiling = if limited {
+            Some(runtime_mode)
+        } else {
+            grant.as_ref().and_then(|grant| grant.ceiling)
+        };
         let created = self
             .threads
             .create_thread_for_work(
@@ -1431,7 +1531,7 @@ impl Inner {
                     subagent_id: Some(subagent_id.clone()),
                     host,
                     harness,
-                    agent_id: None,
+                    agent_id: target.agent_id.clone(),
                     workspace_path,
                     model,
                     prompt,
@@ -1469,11 +1569,17 @@ impl Inner {
             }
         };
 
+        self.name_child(&created.thread_id, &request.launch).await;
+
         let (view, cancelled_while_starting) = {
             let mut records = self.records.lock().await;
             let record = records
                 .get_mut(subagent_id.as_str())
                 .expect("the record was inserted before the thread");
+            if target.agent_id.is_some() {
+                // An agent can be configured to run in a folder of its own.
+                record.view.workspace_path = created.summary.workspace_path.clone();
+            }
             if !record.view.is_terminal() {
                 record.view.state = SubagentState::Running;
                 record.view.agent_state = AgentState::Thinking;
@@ -2350,7 +2456,13 @@ impl Inner {
             let ceiling = grant.as_ref().and_then(|grant| grant.ceiling);
             if let Err(error) = self
                 .threads
-                .send_automatic_message(parent, wake_message(&views), Vec::new(), ceiling, grant)
+                .send_wake(
+                    parent,
+                    crate::threads::workflow_turns::WakeKind::Background,
+                    wake_message(&views),
+                    ceiling,
+                    grant,
+                )
                 .await
             {
                 // The finish rows are on the parent's thread already; a parent
@@ -2374,7 +2486,7 @@ impl Inner {
 
     /// Folds a terminal turn into a result and cleans up the workspace.
     async fn finalize(&self, id: &str, status: TurnStatus) {
-        let (view, repo, worktree, parent, run_from, budget_error, cancelled, answered, waiting) = {
+        let (view, repo, worktree, parent, run_from, origin) = {
             let mut records = self.records.lock().await;
             let Some(record) = records.get_mut(id) else {
                 return;
@@ -2392,6 +2504,31 @@ impl Inner {
                 record.worktree.clone(),
                 record.view.parent_thread_id.clone(),
                 record.run_from,
+                record.origin.clone(),
+            )
+        };
+
+        // The start owns rollback until it returns. A retry can reuse the
+        // subagent's checkout path, so wait without the records lock and
+        // verify the child id below before collecting or removing anything.
+        if let Some(owner) = &origin
+            && self.ensure_owned(owner, &view.subagent_id).await.is_err()
+        {
+            return;
+        }
+
+        // Read after the wait: a stop or an overrun may have come meanwhile.
+        let (budget_error, cancelled, answered, waiting) = {
+            let records = self.records.lock().await;
+            // A cancelled peer launch may have rolled its record back
+            // since we set finalizing. A retried start can reuse the id.
+            let Some(record) = records.get(id) else {
+                return;
+            };
+            if record.view.child_thread_id != view.child_thread_id {
+                return;
+            }
+            (
                 record.budget_error.clone(),
                 record.cancel_requested,
                 record.answered,
@@ -2530,6 +2667,9 @@ impl Inner {
             let Some(record) = records.get_mut(id) else {
                 return;
             };
+            if record.view.child_thread_id != view.child_thread_id {
+                return;
+            }
             record.finalizing = false;
             record.waiting = false;
             record.continuing_until = None;
@@ -2550,10 +2690,6 @@ impl Inner {
             record.view.clone()
         };
 
-        let origin = {
-            let records = self.records.lock().await;
-            records.get(id).and_then(|record| record.origin.clone())
-        };
         if origin.is_some() {
             // The parent is on the computer that asked; it hears of the end
             // over the peer link. Only the child's own hands come down here.
@@ -2781,19 +2917,6 @@ fn depth_allowed(depth: u32, max_depth: u32) -> bool {
     depth <= max_depth
 }
 
-/// Refuses a delegation onto the bare `acp` kind.
-///
-/// The request has no agent instance, and `acp` alone is not startable, so the
-/// daemon says why instead of creating a child that cannot start.
-fn reject_bare_acp(harness: HarnessKind) -> Result<(), SubagentError> {
-    if harness == HarnessKind::Acp {
-        return Err(SubagentError::Invalid(
-            "a subagent cannot run on a local ACP agent; choose a built-in harness".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Fills omitted budget fields from the daemon defaults.
 fn resolve_budget(request: &SubagentBudget, defaults: &SubagentBudget) -> SubagentBudget {
     SubagentBudget {
@@ -2912,7 +3035,8 @@ fn wake_message(views: &[SubagentView]) -> String {
     let mut parts = vec![head];
     let mut fenced = false;
     for view in views {
-        let task = view.task.lines().next().unwrap_or("").trim();
+        let name = view.launch.title.as_deref().unwrap_or(&view.task);
+        let task = name.lines().next().unwrap_or("").trim();
         let task: String = if task.chars().count() > 80 {
             format!("{}…", task.chars().take(80).collect::<String>())
         } else {
@@ -3054,6 +3178,8 @@ fn child_model(requested: Option<String>, parent: &str, same_harness: bool) -> S
 
 #[cfg(test)]
 mod tests {
+    use rein_protocol::HarnessKind;
+
     use super::*;
 
     /// The nested-rows cache stays bounded, dropping finished threads first.
@@ -3249,6 +3375,7 @@ mod tests {
             isolation: SubagentIsolation::Shared,
             context: Default::default(),
             budget: Default::default(),
+            launch: Default::default(),
         };
         let same = subagents
             .spawn(spawn(HarnessKind::ClaudeCode))
@@ -3395,6 +3522,7 @@ mod tests {
                 isolation: SubagentIsolation::Shared,
                 context: Default::default(),
                 budget: Default::default(),
+                launch: Default::default(),
             })
             .await
             .expect("not refused for a list it could not read");
@@ -3526,12 +3654,6 @@ mod tests {
     }
 
     #[test]
-    fn a_delegation_never_starts_the_bare_acp_kind() {
-        assert!(reject_bare_acp(HarnessKind::Acp).is_err());
-        assert!(reject_bare_acp(HarnessKind::ClaudeCode).is_ok());
-    }
-
-    #[test]
     fn context_prompts_include_the_handoff() {
         let prompt = compose_prompt(
             "Fix it",
@@ -3583,7 +3705,17 @@ mod tests {
             }),
             remote: None,
             nested: None,
+            launch: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_wake_calls_a_child_by_its_title() {
+        let mut view = finished("sa_1", SubagentState::Completed, "done", None);
+        view.launch.title = Some("Retry audit".into());
+        let wake = wake_message(&[view]);
+        assert!(wake.contains("sa_1 (Retry audit)"), "{wake}");
+        assert!(!wake.contains("Review the diff"), "{wake}");
     }
 
     #[test]
@@ -3769,6 +3901,7 @@ mod tests {
             answered: false,
             wake_grant: None,
             grant_recorded: true,
+            request_hash: None,
         }
     }
 

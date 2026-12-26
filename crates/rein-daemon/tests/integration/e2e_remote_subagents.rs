@@ -405,6 +405,7 @@ fn spawn_on(
         isolation: SubagentIsolation::Shared,
         context: Default::default(),
         budget: Default::default(),
+        launch: Default::default(),
     }
 }
 
@@ -676,6 +677,48 @@ async fn a_child_runs_on_another_computer_and_reports_back() {
             if subagent_id == &id && host == &a.host)));
     assert!(events.iter().any(|wire| matches!(&wire.event,
         Event::SubagentFinished { subagent, .. } if subagent.subagent_id == id)));
+
+    // A stricter child is as strict there, on its follow-up too, under the
+    // title it was given; sent again, it is the same child.
+    let mut stricter = spawn_on(&parent, "Studio", HarnessKind::Codex, "reply again");
+    stricter.launch = rein_protocol::SubagentLaunch {
+        title: Some("Strict check".into()),
+        mode: Some(RuntimeMode::ApprovalRequired),
+        request_id: Some("strict-1".into()),
+        ..Default::default()
+    };
+    let strict = b
+        .subagents
+        .spawn(stricter.clone())
+        .await
+        .expect("a stricter child");
+    let strict_child = strict.child_thread_id.clone().expect("child thread");
+    let meta = a
+        .manager
+        .thread_meta(&strict_child)
+        .await
+        .expect("child on A");
+    assert_eq!(meta.runtime_mode, RuntimeMode::ApprovalRequired);
+    assert_eq!(meta.title, "Strict check");
+    let again = b.subagents.spawn(stricter).await.expect("sent again");
+    assert_eq!(again.subagent_id, strict.subagent_id);
+    wait_for(
+        &b.subagents,
+        &strict.subagent_id,
+        "the stricter child to finish",
+        |view| view.is_terminal(),
+    )
+    .await;
+    b.subagents
+        .follow_up(&strict.subagent_id, "once more", None)
+        .await
+        .expect("follow up");
+    let meta = a
+        .manager
+        .thread_meta(&strict_child)
+        .await
+        .expect("child on A");
+    assert_eq!(meta.runtime_mode, RuntimeMode::ApprovalRequired);
 
     // A computer the account does not have is refused with the list.
     let error = b
@@ -1493,6 +1536,7 @@ async fn a_remote_childs_own_subagents_nest_under_it_on_the_parent() {
             isolation: SubagentIsolation::Shared,
             context: Default::default(),
             budget: Default::default(),
+            launch: Default::default(),
         })
         .await
         .expect("the child spawns its own subagent");
@@ -1614,6 +1658,7 @@ async fn a_remote_childs_running_subagent_outlives_the_child() {
             isolation: SubagentIsolation::Shared,
             context: Default::default(),
             budget: Default::default(),
+            launch: Default::default(),
         })
         .await
         .expect("a grandchild on Studio");
@@ -1984,6 +2029,132 @@ async fn a_computer_that_does_not_know_this_one_refuses_its_subagents() {
     );
     assert!(b.subagents.list(Some(&parent), true).await.is_empty());
 
+    a.stop().await;
+    b.stop().await;
+}
+
+async fn allow_coordination(daemon: &TestDaemon, enabled: bool) {
+    daemon
+        .mcp
+        .handle(rein_protocol::McpRequest::SetAgentCapability {
+            capability: rein_protocol::mcp::AgentCapability::ThreadCoordination,
+            enabled,
+        })
+        .await
+        .expect("change the switch");
+}
+
+/// One computer lists another's threads only while both allow thread
+/// coordination, and sees what that computer's own agents could reach.
+#[tokio::test]
+async fn threads_are_listed_between_computers_only_while_both_allow_it() {
+    use rein_daemon::subagents::wire::RemoteThreadsQuery;
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let project = a.project.path().canonicalize().expect("project");
+    let there = create_parent(&a, &project).await;
+    let elsewhere = tempfile::tempdir().expect("elsewhere");
+    let other = create_parent(&a, elsewhere.path()).await;
+    // A child the laptop runs on Studio is not one of Studio's own threads.
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let child = b
+        .subagents
+        .spawn(spawn_on(&parent, "Studio", HarnessKind::Codex, "help"))
+        .await
+        .expect("spawn")
+        .child_thread_id
+        .expect("a child thread");
+
+    let query = |project: Option<&str>| RemoteThreadsQuery {
+        project: project.map(str::to_owned),
+        limit: 20,
+        ..RemoteThreadsQuery::default()
+    };
+    let list = |project: Option<&'static str>| b.subagents.remote_threads("Studio", query(project));
+
+    let error = list(None).await.expect_err("off on both").to_string();
+    assert!(!error.starts_with("Studio"), "{error}");
+    // Studio's switch alone does not let the laptop ask.
+    allow_coordination(&a, true).await;
+    let error = list(None).await.expect_err("off on the laptop").to_string();
+    assert!(!error.starts_with("Studio"), "{error}");
+    // Nor does the laptop's alone make Studio answer.
+    allow_coordination(&a, false).await;
+    allow_coordination(&b, true).await;
+    let error = list(None).await.expect_err("off on Studio").to_string();
+    assert!(error.starts_with("Studio: "), "{error}");
+
+    allow_coordination(&a, true).await;
+    let found = list(None).await.expect("both allow it");
+    assert_eq!(found.host, a.host);
+    assert_eq!(found.name, "Studio");
+    let ids: Vec<&ThreadId> = found
+        .page
+        .threads
+        .iter()
+        .map(|thread| &thread.thread_id)
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(&&there) && ids.contains(&&other), "{ids:?}");
+    assert!(!ids.contains(&&child), "{ids:?}");
+    assert_eq!(found.page.projects[0].name, "api");
+
+    let found = list(Some("api")).await.expect("one project");
+    assert_eq!(found.page.threads.len(), 1);
+    assert_eq!(found.page.threads[0].thread_id, there);
+
+    // Turning it off on Studio takes effect on the next request.
+    allow_coordination(&a, false).await;
+    assert!(list(None).await.is_err());
+
+    // So does Studio no longer counting the laptop as the account's.
+    allow_coordination(&a, true).await;
+    a.mcp.peers().replace_source("static", Vec::new());
+    assert!(list(None).await.is_err());
+
+    a.stop().await;
+    b.stop().await;
+}
+
+/// One computer reads another's free memory and CPU only while the person
+/// lets agents manage computers on both, and gets totals only.
+#[tokio::test]
+async fn load_is_read_between_computers_only_while_both_allow_it() {
+    async fn allow(daemon: &TestDaemon, enabled: bool) {
+        daemon
+            .mcp
+            .handle(rein_protocol::McpRequest::SetAgentCapability {
+                capability: rein_protocol::mcp::AgentCapability::EnvironmentManagement,
+                enabled,
+            })
+            .await
+            .expect("change the switch");
+    }
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let project = a.project.path().canonicalize().expect("project");
+    create_parent(&a, &project).await;
+    let read = || b.subagents.remote_machine_load("Studio");
+
+    // The laptop's own switch is off: Studio is not asked.
+    allow(&a, true).await;
+    let error = read().await.expect_err("off on the laptop").to_string();
+    assert!(!error.starts_with("Studio"), "{error}");
+    allow(&a, false).await;
+    allow(&b, true).await;
+    let error = read().await.expect_err("off on Studio").to_string();
+    assert!(error.starts_with("Studio: "), "{error}");
+
+    allow(&a, true).await;
+    let found = read().await.expect("both allow it");
+    assert_eq!(found.host, a.host);
+    assert_eq!(found.name, "Studio");
+    assert_eq!(found.load.platform, std::env::consts::OS);
+    let sent = serde_json::to_string(&found.load).expect("json");
+    assert!(!sent.contains(&project.display().to_string()), "{sent}");
+
+    // Studio no longer counts the laptop as the account's.
+    a.mcp.peers().replace_source("static", Vec::new());
+    assert!(read().await.is_err());
     a.stop().await;
     b.stop().await;
 }
@@ -2432,6 +2603,25 @@ async fn thread_move_has_one_live_copy_across_two_noise_daemons() {
     std::fs::write(source.join("untracked"), [0, 255, 1]).unwrap();
     let id = create_parent(&laptop, source).await;
     laptop.manager.pin_thread(&id, None).await.unwrap();
+    // A finished child in a worktree of its own travels as a record (ADR-279).
+    let child = laptop
+        .subagents
+        .spawn(SpawnSubagentRequest {
+            host: None,
+            workspace: None,
+            isolation: SubagentIsolation::Worktree,
+            ..spawn_on(&id, "", HarnessKind::ClaudeCode, "fix the parser")
+        })
+        .await
+        .unwrap();
+    wait_for(
+        &laptop.subagents,
+        &child.subagent_id,
+        "the child's end",
+        |view| view.is_terminal(),
+    )
+    .await;
+    laptop.subagents.note_result_read(&child.subagent_id).await;
     detection.time_out_detect(true);
     let unavailable = laptop.subagents.thread_move_options(&id).await.unwrap();
     assert_eq!(
@@ -2468,6 +2658,29 @@ async fn thread_move_has_one_live_copy_across_two_noise_daemons() {
     })
     .await
     .unwrap();
+    let carried = studio.subagents.list(Some(&arrived), true).await;
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].task, "fix the parser");
+    assert_eq!(carried[0].branch, child.branch);
+    assert_eq!(carried[0].parent_thread_id, arrived);
+    let landing = carried[0].result.as_ref().unwrap().landing.as_ref();
+    // It committed nothing, so its branch ends in the thread's own history.
+    assert_eq!(
+        landing.unwrap().state,
+        rein_protocol::SubagentLandingState::InThread
+    );
+    let record = &carried[0].subagent_id;
+    assert_eq!(
+        studio.subagents.get(record).await.as_ref(),
+        Some(&carried[0])
+    );
+    assert!(
+        studio
+            .subagents
+            .follow_up(record, "again", None)
+            .await
+            .is_err()
+    );
     let row = studio.manager.thread_summary(&arrived).await.unwrap();
     assert!(row.pinned);
     assert_eq!(row.runtime_mode, RuntimeMode::FullAccess);
@@ -2497,6 +2710,7 @@ async fn thread_move_has_one_live_copy_across_two_noise_daemons() {
     .unwrap();
     assert!(prompts.get()[0].contains("parent thread"));
     assert!(prompts.get()[0].contains("new checkout"));
+    assert!(prompts.get()[0].contains("fix the parser"));
     laptop.stop().await;
     studio.stop().await;
 }

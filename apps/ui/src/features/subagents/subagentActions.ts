@@ -17,10 +17,11 @@ import type {
   SubagentView,
   ThreadId,
 } from "@/gen";
-import { harnessLabel } from "@/lib/entities";
+import { threadHarnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
-import { getClient, pushToast, threadTarget } from "@/lib/store/appStore";
+import { getClient, newStartId, pushToast, threadTarget } from "@/lib/store/appStore";
 
+import type { LaunchChoices } from "./delegateLaunch";
 import { nestedId, type SubagentRow } from "./subagentRows";
 import { patch, remove, subagentStore, upsert } from "./subagentStore";
 
@@ -129,12 +130,31 @@ export type SpawnInput = {
   /** On another computer, the project there to run in (ADR-157). */
   workspace?: string | null;
   model: string | null;
+  reasoningEffort?: string;
+  fast?: boolean;
   isolation: SubagentIsolation;
   maxTurns: number | null;
   maxWallTimeSecs: number | null;
   maxTokens: number | null;
   contextSummary: string | null;
+  /** Title, role, limits and configured agent; only what the person chose. */
+  launch?: LaunchChoices;
 };
+
+/**
+ * Request ids of delegations that have not been answered with a child, by
+ * what they asked for. An error does not say whether the child started (the
+ * connection may have dropped after the request arrived), so the same
+ * request sent again carries the same id and the daemon starts it once. Any
+ * change to the request makes it another one, with an id of its own.
+ */
+const unanswered = new Map<string, string>();
+
+function requestIdFor(content: string): string {
+  const id = unanswered.get(content) ?? newStartId();
+  unanswered.set(content, id);
+  return id;
+}
 
 /** Spawns a child and folds the returned view into the panel. */
 export async function spawnSubagent(input: SpawnInput): Promise<boolean> {
@@ -148,6 +168,8 @@ export async function spawnSubagent(input: SpawnInput): Promise<boolean> {
     host: input.host,
     ...(input.workspace?.trim() ? { workspace: input.workspace.trim() } : {}),
     model: input.model?.trim() ? input.model.trim() : null,
+    ...(input.reasoningEffort ? { reasoning_effort: input.reasoningEffort } : {}),
+    ...(input.fast !== undefined ? { fast: input.fast } : {}),
     isolation: input.isolation,
     context: input.contextSummary?.trim()
       ? { kind: "summary", summary: input.contextSummary.trim() }
@@ -157,18 +179,27 @@ export async function spawnSubagent(input: SpawnInput): Promise<boolean> {
       max_wall_time_secs: input.maxWallTimeSecs,
       max_tokens: input.maxTokens,
     },
+    ...(input.launch && Object.keys(input.launch).length > 0 ? { launch: input.launch } : {}),
   };
+  const content = JSON.stringify(request);
   try {
-    const response = await getClient().request({
+    const client = getClient();
+    // An older daemon knows no request ids. Choices it would ignore are
+    // refused by the client rather than sent.
+    if (client.subagentLaunch) {
+      request.launch = { ...request.launch, request_id: requestIdFor(content) };
+    }
+    const response = await client.request({
       type: "subagent",
       request: { type: "spawn_subagent", request },
     });
     if (response.type !== "subagent") return false;
+    unanswered.delete(content);
     upsert(input.parentThread, response.subagent, { selected: true });
     pushToast({
       variant: "success",
       title: i18n.t("thread:subagents.toasts.delegated", {
-        harness: harnessLabel(response.subagent.harness),
+        harness: threadHarnessLabel(response.subagent.harness, response.subagent.launch?.agent_id),
       }),
     });
     return true;

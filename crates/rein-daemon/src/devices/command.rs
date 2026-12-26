@@ -31,8 +31,16 @@ impl ToolOutput {
 /// error (or output), so the view can show the tool's own words.
 pub async fn run(program: &Path, args: &[String], timeout: Duration) -> Result<ToolOutput, String> {
     let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    output(command, timeout).await
+}
+
+/// Runs a prepared `command` as [`run`] does.
+pub async fn output(
+    mut command: tokio::process::Command,
+    timeout: Duration,
+) -> Result<ToolOutput, String> {
     command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -42,7 +50,7 @@ pub async fn run(program: &Path, args: &[String], timeout: Duration) -> Result<T
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let name = program
+    let name = Path::new(command.as_std().get_program())
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -113,6 +121,8 @@ pub enum InputError {
     TooLong,
     /// Rotate is not built here; it reads the device's state first.
     Rotate,
+    /// A key a Simulator has no way to be sent.
+    Key,
 }
 
 fn coordinate(fraction: f64, size: u32) -> Result<String, InputError> {

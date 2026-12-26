@@ -4,6 +4,7 @@ import { loadBootWatchers } from "@/bootWatchersLoader";
 import { AppShell } from "@/components/shell/AppShell";
 import { AppErrorBoundary } from "@/components/shell/ErrorBoundaries";
 import { preloadPanes } from "@/components/shell/lazyPanes";
+import { startConversationWindow } from "@/features/conversationWindow/showConversation";
 import { startLocalComputerMachineWatch } from "@/features/remote/localDaemon";
 import { startMachineSync } from "@/features/remote/machineSync";
 import { initializeRemote } from "@/features/remote/remoteStore";
@@ -37,6 +38,8 @@ export function App() {
     initializeRemote();
     // Every enabled computer on the account stays connected (ADR-115).
     startMachineSync();
+    // A window opened for one conversation shows it once its computer is here.
+    const stopConversationWindow = startConversationWindow();
     // The toaster (a child) is listening by now: say why a link that opened
     // the app could not be used.
     reportLaunchLinkFailures();
@@ -46,7 +49,11 @@ export function App() {
     void startPhoneOta(undefined, phoneOtaReady);
     // Start non-visual background watchers right after first paint, retrying
     // if the chunk fetch fails transiently.
-    return loadBootWatchers();
+    const stopBootWatchers = loadBootWatchers();
+    return () => {
+      stopConversationWindow();
+      stopBootWatchers();
+    };
   }, []);
 
   // A render error no region caught shows a way back, not a blank window.

@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use rein_managed_policy::ManagedPolicy;
 use rein_protocol::{
     HostUpdateEvent, HostUpdateFailure, HostUpdateStage, SelfUpdate, SelfUpdateBlock,
     SelfUpdateMethod,
@@ -370,15 +371,29 @@ impl HostUpdateService {
     }
 
     /// The service this process runs: the desktop app's channel when the app
-    /// started it with one, otherwise the standalone updater.
-    pub async fn production(data_dir: &std::path::Path, turns: Arc<dyn ActiveTurns>) -> Arc<Self> {
+    /// started it with one, otherwise the standalone updater. Both are held
+    /// to the administrator's `policy`.
+    pub async fn production(
+        data_dir: &std::path::Path,
+        policy: &Arc<ManagedPolicy>,
+        turns: Arc<dyn ActiveTurns>,
+    ) -> Arc<Self> {
         let restart = Arc::new(RestartSignal::default());
         let launch = launch_env();
-        let backend: Arc<dyn Backend> = if launch.desktop_control {
-            desktop::DesktopChannel::spawn_stdio()
+        let backend: Option<Arc<dyn Backend>> = if launch.desktop_control {
+            Some(desktop::DesktopChannel::spawn_stdio())
+        } else if policy.allows_updates() {
+            let backend = standalone::StandaloneBackend::production(
+                data_dir,
+                &launch,
+                Arc::clone(&restart),
+                policy,
+            );
+            Some(backend.await)
         } else {
-            standalone::StandaloneBackend::production(data_dir, &launch, Arc::clone(&restart)).await
+            None
         };
+        let backend = crate::managed_policy::updates::restrict(backend, policy);
         Self::new(backend, turns, restart)
     }
 

@@ -211,6 +211,17 @@ export function useProjectConfig(
   return current;
 }
 
+/**
+ * Whether the file names worktree commands this computer has not approved
+ * (ADR-280). An approval of the file from an app that does not know them does
+ * not cover them, so the review is offered again.
+ */
+export function worktreeCommandsPending(view: ProjectConfigView): boolean {
+  const config = view.config;
+  if (!config?.worktree_create && !config?.worktree_remove) return false;
+  return !view.worktree_commands_approved;
+}
+
 /** Says a refused request in a toast, in the daemon's words. */
 export function failure(error: unknown): void {
   const words = errorWords(toProtoError(error));
@@ -312,6 +323,8 @@ export function runFailed(run: ProjectActionRun): boolean {
  */
 const loadNotices = () =>
   import("@/features/threads/ThreadExtrasDialogs").then((module) => module.noticeProjectActionRun);
+const loadRunPreview = () =>
+  import("@/features/threads/ThreadExtrasDialogs").then((module) => module.openRunPreview);
 
 /**
  * Every run's frame is recorded at once. An automatic run that just failed
@@ -321,6 +334,13 @@ onProjectActionFrame((event, source) => {
   const run = event.run;
   const before = state.runs[run.run_id];
   putRun(run, source as ReinClient);
+  // A setup step that serves a page opens it where its thread is on screen
+  // (ADR-280). A manual run opens it on the device that asked, not here.
+  if (!before && run.trigger === "worktree_create" && run.open_preview && !run.exit) {
+    void loadRunPreview()
+      .then((open) => open(run, source as ReinClient))
+      .catch(() => undefined);
+  }
   if (run.trigger === "manual" || !runFailed(run)) return;
   if (before && runFailed(before)) return;
   void loadNotices()

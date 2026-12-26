@@ -2,6 +2,8 @@ import { createCommandController } from "@ui-sdk/react/command";
 import {
   AlarmClockIcon,
   AlarmClockOffIcon,
+  ArchiveIcon,
+  ArchiveRestoreIcon,
   ArrowLeftRightIcon,
   BookMarkedIcon,
   ChartNoAxesColumnIcon,
@@ -76,7 +78,7 @@ import {
   turnChatIntoProject,
   useThreadExtras,
 } from "@/features/threads/extras";
-import { toggleSettleAndAdvance } from "@/features/threads/flow";
+import { archiveAndAdvance, toggleSettleAndAdvance } from "@/features/threads/flow";
 import { openGroupAssign, openGroupRename } from "@/features/threads/groupDialogs";
 import {
   groupById,
@@ -94,7 +96,7 @@ import { latestForkableTurn } from "@/lib/fork";
 import { hostEnabled } from "@/lib/host-switch";
 import { formatList, i18n } from "@/lib/i18n";
 import type enCommands from "@/lib/i18n/locales/en/commands.json";
-import { isWorking } from "@/lib/inbox";
+import { isArchived, isWorking } from "@/lib/inbox";
 import { commandName } from "@/lib/keybindingLabels";
 import type { CommandId } from "@/lib/keybindings";
 import { paletteScore } from "@/lib/palette";
@@ -116,6 +118,7 @@ import {
   setPanelTab,
   setThreadAutoSettle,
   snoozeThread,
+  threadArchiveFor,
   threadDaemonNow,
   threadLifecycleSupported,
   togglePanel,
@@ -124,6 +127,7 @@ import {
   toggleTerminal,
   toggleTheme,
   toggleView,
+  unarchiveThread,
   useApp,
   wakeThread,
 } from "@/lib/store/appStore";
@@ -306,6 +310,9 @@ export function CommandPalette() {
     current.parent_thread_id == null;
   const currentGroup = groupsHere ? (current?.group ?? null) : null;
   const lifecycle = useWhileOpen((state) => threadLifecycleSupported(state));
+  const archives = useWhileOpen((state) =>
+    state.ui.route.kind === "thread" ? threadArchiveFor(state.ui.route.threadId, state) : false,
+  );
   const now = Date.now();
   const currentMenu = current
     ? threadMenuModel(current, {
@@ -334,7 +341,10 @@ export function CommandPalette() {
     const all = Object.values(threads).filter((thread) => thread.side_chat_of == null);
     if (!searching) {
       return all
-        .filter((thread) => thread.thread_id !== currentId && !thread.parent_thread_id)
+        .filter(
+          (thread) =>
+            thread.thread_id !== currentId && !thread.parent_thread_id && !isArchived(thread),
+        )
         .sort((a, b) => Date.parse(b.last_activity) - Date.parse(a.last_activity))
         .slice(0, 2);
     }
@@ -626,19 +636,41 @@ export function CommandPalette() {
               }),
             ]
           : []),
-        paletteRow({
-          key: "settle",
-          row: currentMenu?.settle === "unsettle" ? item("unsettle") : item("settle"),
-          synonyms: "settle un-settle unsettle reopen done archive",
-          icon:
-            currentMenu?.settle === "unsettle" ? (
-              <RotateCcwIcon aria-hidden />
-            ) : (
-              <CircleCheckIcon aria-hidden />
-            ),
-          command: "thread.settle",
-          onSelect: () => close(() => toggleSettleAndAdvance(current.thread_id)),
-        }),
+        // Restore replaces the settle row on an archived thread, as in the menu.
+        currentMenu?.archive === "unarchive"
+          ? paletteRow({
+              key: "unarchive",
+              row: item("unarchive"),
+              synonyms: "restore unarchive archive settle un-settle unsettle reopen",
+              icon: <ArchiveRestoreIcon aria-hidden />,
+              command: "thread.settle",
+              onSelect: () => close(() => void unarchiveThread(current.thread_id)),
+            })
+          : paletteRow({
+              key: "settle",
+              row: currentMenu?.settle === "unsettle" ? item("unsettle") : item("settle"),
+              synonyms: "settle un-settle unsettle reopen done archive",
+              icon:
+                currentMenu?.settle === "unsettle" ? (
+                  <RotateCcwIcon aria-hidden />
+                ) : (
+                  <CircleCheckIcon aria-hidden />
+                ),
+              command: "thread.settle",
+              onSelect: () => close(() => toggleSettleAndAdvance(current.thread_id)),
+            }),
+        ...(archives && currentMenu?.archive === "archive"
+          ? [
+              paletteRow({
+                key: "archive",
+                row: item("archive"),
+                synonyms: "archive put away hide",
+                icon: <ArchiveIcon aria-hidden />,
+                disabled: settleRefused(current),
+                onSelect: () => close(() => void archiveAndAdvance(current.thread_id)),
+              }),
+            ]
+          : []),
         // Snooze offers T3's presets, as the thread menu does; Wake replaces
         // them while the thread is snoozed.
         ...(currentMenu?.snooze === "wake"

@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
+import { savePromptModel } from "@/features/text-generation/promptModel";
 import type {
   ClientRequest,
+  ForgeCapabilityEntry,
   ForgeChecks,
   ForgePrActions,
   ForgeRepoRef,
@@ -28,6 +30,8 @@ const mock = vi.hoisted(() => {
     focus: null as string | null,
     threads: {} as Record<string, unknown>,
     connection: { status: "ready" },
+    machines: {},
+    elsewhere: {},
     hosts: {},
     ui: { theme: "light", selectedThreadId: null as string | null },
     listeners: [] as Array<(payload: { event: unknown }) => void>,
@@ -188,6 +192,7 @@ vi.mock("@/lib/store/appStore", async () => ({
       useSyncExternalStore(subscribe, () => selector(mock.state));
   }),
   getClient: () => mock.client,
+  connectedMachines: () => ["local"],
   resolvedTheme: () => "light",
   pushToast: vi.fn(),
   navigate: vi.fn(),
@@ -200,6 +205,8 @@ import { pauseBeforeConfirming } from "@/test/twoStep";
 import { forgetAccountDrafts } from "./commentDrafts";
 import { PullRequestsPage } from "./PullRequestsPage";
 import { beginPrWrite, endPrWrite, resetPrWrites } from "./prWrites";
+import { reloadGuides } from "./review/guideStore";
+import { ACCOUNTS_KEY, accountChoiceKey, parseAccountChoices } from "./route/account";
 import { PR_ACTION_TIMEOUT_MS } from "./store";
 
 // The screen's own production preload list, not a hand-written superset.
@@ -219,7 +226,7 @@ afterEach(() => {
   mock.state.readyListeners = [];
   mock.state.threads = {};
   mock.state.ui.selectedThreadId = null;
-  forgetAccountDrafts("acct_1");
+  for (const id of ["acct_1", "acct_2", "acct_3"]) forgetAccountDrafts(id);
   resetPrWrites();
   mock.client.prActions = false;
   vi.mocked(pushToast).mockClear();
@@ -564,6 +571,385 @@ describe("PR detail tabs", () => {
     fireEvent.click(screen.getByRole("tab", { name: /Files/ }));
     expect(await screen.findByText("Loading the diff…")).toBeTruthy();
     expect(screen.queryByText("The diff did not load")).toBeNull();
+  });
+});
+
+const withActions: ForgeCapabilityEntry = {
+  forge: "github",
+  capabilities: {
+    device_flow: true,
+    review_threads: true,
+    resolve_threads: true,
+    nested_replies: true,
+    inline_review_comments: true,
+    checks: true,
+    pipelines: false,
+    diff_pagination: true,
+    graphql: true,
+    rerun_checks: true,
+    conditional_poll: true,
+    pull_request_actions: true,
+    issues: {
+      create: true,
+      read: true,
+      write: true,
+      comments: true,
+      labels: true,
+      assignees: true,
+      close_reason: true,
+      search: true,
+      assigned_filter: true,
+      created_filter: true,
+      mentioning_filter: true,
+      linked_pull_requests: true,
+    },
+  },
+};
+
+describe("PR actions", () => {
+  it("asks a daemon that does not announce them for nothing", async () => {
+    await openPr();
+    await waitFor(() => expect(requestsOfType("forge_list_checks")).toBe(1));
+    expect(requestsOfType("forge_get_pr_lifecycle")).toBe(0);
+  });
+
+  it("closes the PR shown and updates the header in place", async () => {
+    let closed = false;
+    const asked: ClientRequest[] = [];
+    mock.client.request.mockImplementation(async (request) => {
+      if (request.type === "forge_get_pr_lifecycle") {
+        return {
+          type: "forge_pr_lifecycle",
+          lifecycle: {
+            repo: request.repo,
+            number: 7,
+            head_sha: "abc123",
+            actions: closed ? ["reopen"] : ["close"],
+            merge_methods: [],
+            default_merge_method: null,
+            merge_blocked: null,
+            update_methods: [],
+            auto_merge: null,
+            merge_queue: null,
+            held_workflows: [],
+          },
+        };
+      }
+      if (request.type === "forge_apply_pr_lifecycle") {
+        asked.push(request);
+        closed = true;
+        return {
+          type: "forge_pr_lifecycle_applied",
+          outcome: { action: "close", commit: null, opened: null, in_progress: false },
+        };
+      }
+      const answer = await mock.defaultRequest(request);
+      if (answer.type === "forge_accounts") answer.capabilities = [withActions];
+      if (answer.type === "forge_pr" && closed) answer.pr.summary.state = "closed";
+      return answer;
+    });
+    await openPr();
+    fireEvent.click(await screen.findByRole("button", { name: "More pull request actions" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close pull request" }));
+
+    expect(await screen.findByText("Closed")).toBeTruthy();
+    expect(asked).toEqual([
+      {
+        type: "forge_apply_pr_lifecycle",
+        account_id: "acct_1",
+        repo,
+        number: 7,
+        expected_head: "abc123",
+        action: { type: "close" },
+      },
+    ]);
+    // Only the header's read ran again; the diff and commits did not change.
+    expect(requestsOfType("forge_get_pr_diff")).toBe(1);
+    expect(requestsOfType("forge_list_pr_commits")).toBe(1);
+  });
+});
+
+describe("two accounts on one host", () => {
+  const asOf = (type: string) =>
+    mock.client.request.mock.calls
+      .map(([request]) => request as ClientRequest)
+      .filter((request) => request.type === type);
+  /** The account of every request about pull requests, without repeats. */
+  const accountsNamed = () => [
+    ...new Set(
+      mock.client.request.mock.calls.flatMap(([request]) =>
+        "account_id" in request ? [request.account_id] : [],
+      ),
+    ),
+  ];
+  const choiceKey = accountChoiceKey("local", repo);
+  const picker = (username: string) =>
+    screen.findByRole("combobox", { name: `Account for acme/widget: ${username}` });
+  /** Picks another account from the page's own chooser. */
+  const pick = async (from: string, to: string) => {
+    const trigger = await picker(from);
+    // Radix listens for the pointer down, not the click.
+    fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(trigger);
+    const option = await screen.findByRole("option", { name: new RegExp(`^${to}`) });
+    await act(async () => {
+      fireEvent.click(option);
+    });
+  };
+  let connected = ["acct_1", "acct_2"];
+
+  beforeAll(() => {
+    // The Select expects pointer-capture APIs jsdom lacks.
+    Element.prototype.hasPointerCapture ??= () => false;
+    Element.prototype.setPointerCapture ??= () => undefined;
+    Element.prototype.releasePointerCapture ??= () => undefined;
+  });
+
+  beforeEach(() => {
+    connected = ["acct_1", "acct_2"];
+    savePromptModel("local", { harness: "claude_code", model: "haiku" });
+    mock.client.request.mockImplementation(async (request) => {
+      switch (request.type) {
+        case "forge_list_pr_artifacts":
+          return {
+            type: "forge_pr_artifacts",
+            artifacts: { repo, number: 7, revision: "abc123", artifacts: [], truncated: false },
+          };
+        case "forge_get_pr_diff":
+          return {
+            type: "forge_diff",
+            diff: { repo, number: 7, files: [], page: 1, per_page: 30, has_more: false },
+          };
+        case "forge_comment":
+          return {
+            type: "forge_comment_posted",
+            comment: {
+              comment_id: "c1",
+              author: "alice-work",
+              body: request.body,
+              created_at: "2026-01-02T00:00:00Z",
+              updated_at: null,
+              web_url: null,
+            },
+          };
+        default: {
+          const answer = await mock.defaultRequest(request);
+          const [account] = answer.type === "forge_accounts" ? answer.accounts : [];
+          if (answer.type !== "forge_accounts" || !account) return answer;
+          return {
+            ...answer,
+            accounts: [
+              account,
+              { ...account, account_id: "acct_2", username: "alice-work" },
+              { ...account, account_id: "acct_3", username: "alice-bot" },
+            ].filter((item) => connected.includes(item.account_id)),
+            capabilities: [
+              {
+                ...withActions,
+                capabilities: {
+                  ...withActions.capabilities,
+                  pull_request_actions: false,
+                  pull_request_artifacts: true,
+                },
+              },
+            ],
+          };
+        }
+      }
+    });
+  });
+  afterEach(() => {
+    savePromptModel("local", null);
+    window.localStorage.removeItem(ACCOUNTS_KEY);
+    reloadGuides();
+  });
+
+  it.each([null, "acct_1"])("requires a confirmed guide account with saved id %s", async (id) => {
+    if (id) window.localStorage.setItem(ACCOUNTS_KEY, JSON.stringify({ [choiceKey]: id }));
+    const serve = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request) => {
+      const answer = await serve(request);
+      if (answer.type !== "forge_accounts") return answer;
+      return {
+        ...answer,
+        accounts: answer.accounts.map((item) => ({ ...item, base_url: "https://other.test" })),
+      };
+    });
+    await openPr();
+    fireEvent.click(await screen.findByRole("tab", { name: "Guide" }));
+    expect(await screen.findByText(/confirm the account before using guides/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Write guide" })).toBeNull();
+  });
+
+  it("names the first account everywhere and says whose it is", async () => {
+    await openPr();
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(1));
+    expect(screen.getByText("As alice")).toBeTruthy();
+    expect(await screen.findByText("Markdown · posts to GitHub as alice")).toBeTruthy();
+    for (const type of [
+      "forge_list_prs",
+      "forge_get_pr",
+      "forge_list_pr_comments",
+      "forge_list_checks",
+      "forge_list_pr_commits",
+    ]) {
+      expect(requestsOfType(type)).toBe(1);
+    }
+    expect(accountsNamed()).toEqual(["acct_1"]);
+  });
+
+  it("reads and writes with the account picked, and keeps the choice", async () => {
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    mock.client.request.mockClear();
+    await pick("alice", "alice-work");
+    fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+    await screen.findByText("As alice-work");
+
+    const composer = await screen.findByRole("textbox", { name: "Comment on #7" });
+    fireEvent.change(composer, { target: { value: "Looks good" } });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(requestsOfType("forge_comment")).toBe(1));
+    expect(await screen.findByText("Looks good")).toBeTruthy();
+    expect(accountsNamed()).toEqual(["acct_2"]);
+    expect(parseAccountChoices(window.localStorage.getItem(ACCOUNTS_KEY))).toEqual({
+      [choiceKey]: "acct_2",
+    });
+
+    cleanup();
+    mock.client.request.mockClear();
+    render(<PullRequestsPage />);
+    await picker("alice-work");
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    expect(accountsNamed()).toEqual(["acct_2"]);
+  });
+
+  it("asks for no pull requests before the accounts are known", async () => {
+    let answer: () => void = () => {};
+    const serve = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request) => {
+      if (request.type === "forge_list_accounts") {
+        await new Promise<void>((resolve) => {
+          answer = resolve;
+        });
+      }
+      return serve(request);
+    });
+    render(<PullRequestsPage />);
+    await waitFor(() => expect(requestsOfType("forge_list_accounts")).toBe(1));
+    expect(requestsOfType("forge_list_prs")).toBe(0);
+    await act(async () => answer());
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    expect(accountsNamed()).toEqual(["acct_1"]);
+  });
+
+  it("drops the rows of the account before, even when they arrive late", async () => {
+    const late: Array<() => void> = [];
+    const serve = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request) => {
+      const answer = await serve(request);
+      if (request.type !== "forge_list_prs" || answer.type !== "forge_prs") return answer;
+      if (request.account_id === "acct_1") {
+        await new Promise<void>((resolve) => late.push(resolve));
+        return answer;
+      }
+      return { ...answer, prs: answer.prs.map((pr) => ({ ...pr, title: "Seen from work" })) };
+    });
+    render(<PullRequestsPage />);
+    await waitFor(() => expect(late).toHaveLength(1));
+    await pick("alice", "alice-work");
+    await screen.findByRole("button", { name: /Seen from work/ });
+    await act(async () => late[0]?.());
+    expect(screen.queryByRole("button", { name: /Fix the widget/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /Seen from work/ })).toBeTruthy();
+  });
+
+  it("asks again when the chosen account is gone instead of using another", async () => {
+    window.localStorage.setItem(ACCOUNTS_KEY, JSON.stringify({ [choiceKey]: "acct_2" }));
+    connected = ["acct_1", "acct_3"];
+    render(<PullRequestsPage />);
+    expect(await screen.findByText("Choose an account for acme/widget")).toBeTruthy();
+    expect(accountsNamed()).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Use alice-bot" }));
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    expect(accountsNamed()).toEqual(["acct_3"]);
+  });
+
+  it("reads pushed checks itself, since an update names no account", async () => {
+    await openPr();
+    await screen.findByText("1 of 1 passed");
+    const pushed = mock.checksPayload(repo);
+    pushed.checks = pushed.checks.map((check) => ({ ...check, name: "someone else's" }));
+    await act(async () => {
+      for (const listener of mock.state.listeners) {
+        listener({ event: { type: "forge_checks_updated", repo, number: 7, checks: pushed } });
+      }
+    });
+    await waitFor(() => expect(requestsOfType("forge_list_checks")).toBe(2));
+    expect(screen.queryByText("someone else's")).toBeNull();
+    expect(accountsNamed()).toEqual(["acct_1"]);
+  });
+
+  it.each(["older", "newer"])(
+    "keeps the latest checks when the %s account-specific read finishes first",
+    async (first) => {
+      await openPr();
+      fireEvent.click(screen.getByRole("tab", { name: /Checks/ }));
+      await screen.findAllByText("build");
+      const replies: Array<(value: ResponseBody) => void> = [];
+      const serve = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+      mock.client.request.mockImplementation(async (request) => {
+        if (request.type !== "forge_list_checks") return serve(request);
+        return new Promise<ResponseBody>((resolve) => replies.push(resolve));
+      });
+      const notify = (source: ForgeRepoRef) => {
+        for (const listener of mock.state.listeners) {
+          listener({
+            event: {
+              type: "forge_checks_updated",
+              repo: source,
+              number: 7,
+              checks: mock.checksPayload(source),
+            },
+          });
+        }
+      };
+      act(() => {
+        notify({ ...repo, base_url: "https://other.example.com" });
+        notify(repo);
+        notify(repo);
+      });
+      await waitFor(() => expect(replies).toHaveLength(2));
+      for (const index of first === "older" ? [0, 1] : [1, 0]) {
+        const checks = mock.checksPayload(repo);
+        const name = index === 0 ? "old build" : "new build";
+        checks.checks = checks.checks.map((check) => ({ ...check, name }));
+        await act(async () => replies[index]?.({ type: "forge_checks", checks }));
+      }
+      expect(await screen.findAllByText("new build")).not.toHaveLength(0);
+      expect(screen.queryByText("old build")).toBeNull();
+      expect(accountsNamed()).toEqual(["acct_1"]);
+    },
+  );
+
+  it("reads artifacts and the guide's diff with the account the page acts with", async () => {
+    await openPr();
+    fireEvent.click(await screen.findByRole("tab", { name: "Artifacts" }));
+    // The tab's code loads on first use.
+    await screen.findByText("No artifacts", undefined, { timeout: 5_000 });
+    expect(asOf("forge_list_pr_artifacts")).toEqual([
+      expect.objectContaining({ account_id: "acct_1" }),
+    ]);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Guide" }));
+    mock.client.request.mockClear();
+    fireEvent.click(await screen.findByRole("button", { name: "Write guide" }));
+    // Without a changed file it stops after the diff, before any model.
+    expect(await screen.findByText(/This pull request has no changed files/)).toBeTruthy();
+    for (const type of ["forge_get_pr", "forge_get_pr_diff"]) {
+      expect(asOf(type)).toEqual([expect.objectContaining({ account_id: "acct_1" })]);
+    }
   });
 });
 
@@ -1075,6 +1461,40 @@ describe("acting on a pull request", () => {
     await waitFor(() => expect(vi.mocked(pushToast).mock.calls[0]?.[0].title).toBe("Merged #7."));
   });
 
+  it("leaves merging and closing to the side column, and the rest to the header", async () => {
+    serve(allowed);
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_get_pr_lifecycle") {
+        return {
+          type: "forge_pr_lifecycle",
+          lifecycle: {
+            repo: request.repo,
+            number: 7,
+            head_sha: "abc123",
+            actions: ["merge", "close", "convert_to_draft"],
+            merge_methods: ["squash", "merge"],
+            default_merge_method: "squash",
+            merge_blocked: null,
+            update_methods: [],
+            auto_merge: null,
+            merge_queue: null,
+            held_workflows: [],
+          },
+        };
+      }
+      const answer = await served(request);
+      if (answer.type === "forge_accounts") answer.capabilities = [withActions];
+      return answer;
+    });
+    await openPr();
+    fireEvent.click(await screen.findByRole("button", { name: "More pull request actions" }));
+    expect(await screen.findByRole("menuitem", { name: "Convert to draft" })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: "Close pull request" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Choose how to merge" })).toBeNull();
+    expect(sent()).toHaveLength(0);
+  });
+
   it("takes the first click back with Cancel or Escape", async () => {
     serve(allowed);
     await openPr();
@@ -1581,7 +2001,7 @@ describe("acting on a pull request", () => {
       aside: true,
       carry: {
         text: "Look at this pull request and tell me what it still needs.",
-        pull: { repo, number: 7, headSha: "abc123", title: "Fix the widget" },
+        pull: { repo, number: 7, headSha: "abc123", title: "Fix the widget", accountId: "acct_1" },
       },
     });
   });

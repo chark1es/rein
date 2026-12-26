@@ -2947,7 +2947,13 @@ if [ -e kept ]; then mv kept "$index"; else mv "$index" kept; echo junk > "$inde
             crate::thread_move_git::unpack(&target, REPO, &branch, &bytes).expect("unpack");
         let project = target.to_str().expect("path");
         let id = there
-            .accept_move("move:laptop:move", project, snapshot, conversation)
+            .accept_move(
+                "move:laptop:move",
+                project,
+                snapshot,
+                conversation,
+                Default::default(),
+            )
             .await
             .expect("arrived");
 

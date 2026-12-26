@@ -42,11 +42,12 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 
 use crate::daemon::{self, DaemonState};
 use crate::diagnostics;
 use crate::lifecycle::Quitting;
+use crate::managed_updates;
 use crate::owned_children;
 use crate::shutdown::UpdateStopError;
 use crate::stall;
@@ -129,8 +130,9 @@ impl UpdateState {
     /// itself, and with the version of an update that did not apply.
     pub fn new(app: &AppHandle) -> Self {
         let current = app.package_info().version.to_string();
-        let enabled = updater_enabled(app);
-        let mut status = machine::initial(current.clone(), enabled, true);
+        let rules = managed_updates::rules();
+        let enabled = rules.allowed && updater_enabled(app);
+        let mut status = rules.apply(machine::initial(current.clone(), enabled, true));
         // A finished download of a newer version is taken up again once a
         // check offers that version (`download_held`).
         if let Some(dir) = update_dir(app) {
@@ -150,7 +152,9 @@ impl UpdateState {
                 "the update to {version} did not apply; still running {current}"
             ));
         }
-        if !enabled {
+        if !rules.allowed {
+            diagnostics::info("updates are off: an administrator manages this computer");
+        } else if !enabled {
             diagnostics::info("updates are off: this build has no updater endpoint or key");
         }
         Self {
@@ -193,7 +197,40 @@ fn updater_enabled(app: &AppHandle) -> bool {
         .and_then(|key| key.as_str())
         .unwrap_or_default()
         .trim();
-    !key.is_empty() && !key.starts_with("__") && app.updater().is_ok()
+    !key.is_empty() && !key.starts_with("__") && updater(app).is_ok()
+}
+
+/// The updater for this computer: the build's own endpoint, or only the
+/// administrator's feed when the policy names one. The signing key is the
+/// build's either way.
+fn updater(app: &AppHandle) -> Result<Updater, String> {
+    let Some(feed) = managed_updates::rules().feed() else {
+        return app.updater().map_err(|error| error.to_string());
+    };
+    let manifest = url::Url::parse(&feed.manifest_url()).map_err(|error| error.to_string())?;
+    let feed = feed.clone();
+    app.updater_builder()
+        .endpoints(vec![manifest])
+        .map_err(|error| error.to_string())?
+        .configure_client(move |client| client.redirect(managed_updates::within_feed(feed.clone())))
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+/// The release the endpoint offered, as the policy lets this app use it: none
+/// when the version is not allowed, and downloaded from the feed when the
+/// policy names one.
+fn allowed_offer(offer: Option<Update>) -> Result<Option<Update>, String> {
+    let Some(mut update) = offer else {
+        return Ok(None);
+    };
+    let rules = managed_updates::rules();
+    if let Some(refusal) = rules.version_refusal(&update.version) {
+        diagnostics::info(&format!("not offering an update: {refusal}"));
+        return Ok(None);
+    }
+    update.download_url = rules.download_url(&update.version, &update.download_url)?;
+    Ok(Some(update))
 }
 
 /// How long an old-version launch gives a running installer. Only the
@@ -343,9 +380,9 @@ fn offered(status: &UpdateStatus, update: &Update, checked_at: u64) -> UpdateSta
 }
 
 async fn check_endpoint(app: &AppHandle) -> Result<Option<Update>, String> {
-    let updater = app.updater().map_err(|error| error.to_string())?;
+    let updater = updater(app)?;
     match tokio::time::timeout(CHECK_TIMEOUT, updater.check()).await {
-        Ok(result) => result.map_err(|error| error.to_string()),
+        Ok(result) => allowed_offer(result.map_err(|error| error.to_string())?),
         Err(_) => Err("the check timed out".to_owned()),
     }
 }
@@ -410,6 +447,9 @@ async fn check_held(app: &AppHandle) -> Option<Update> {
 /// runs before a download, installs the crypto provider.
 fn download_client(update: &Update) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder().user_agent(USER_AGENT);
+    if let Some(feed) = managed_updates::rules().feed() {
+        builder = builder.redirect(managed_updates::within_feed(feed.clone()));
+    }
     if let Some(timeout) = update.timeout {
         builder = builder.timeout(timeout);
     }
@@ -1047,9 +1087,10 @@ pub async fn app_update_download(app: AppHandle) -> UpdateStatus {
     run_download(&app).await
 }
 
-/// Turns the background check on or off.
+/// Turns the background check on or off, unless an administrator decides it.
 #[tauri::command]
 pub fn app_update_set_auto(app: AppHandle, enabled: bool) -> UpdateStatus {
+    let enabled = managed_updates::rules().auto_check.unwrap_or(enabled);
     update_status(&app, |status| machine::with_auto_check(status, enabled))
 }
 

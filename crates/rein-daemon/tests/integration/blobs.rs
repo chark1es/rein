@@ -266,6 +266,7 @@ impl Client {
                 | ServerFrame::HostUpdateAvailable { .. }
                 | ServerFrame::HostLoadChanged { .. }
                 | ServerFrame::MachineAppearance { .. }
+                | ServerFrame::HomeWidgetsChanged { .. }
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. }
@@ -274,8 +275,12 @@ impl Client {
                 | ServerFrame::TunnelClosed { .. }
                 | ServerFrame::BrowserCall { .. }
                 | ServerFrame::BrowserAgentChanged { .. }
+                | ServerFrame::ServerBrowserChanged { .. }
+                | ServerFrame::ServerBrowserStreamEnded { .. }
+                | ServerFrame::AppAppearanceCall { .. }
                 | ServerFrame::DeviceStreamEnded { .. }
                 | ServerFrame::DevicesEnabled { .. }
+                | ServerFrame::DevicePanel { .. }
                 | ServerFrame::ThreadGroupsChanged { .. }
                 | ServerFrame::ThreadMovesChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
@@ -663,6 +668,7 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
     let off = client
         .request(ClientRequest::TranscribeAudio {
             blob: blob.id.clone(),
+            path: None,
         })
         .await
         .expect_err("dictation is off");
@@ -721,6 +727,7 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
     let answer = client
         .request(ClientRequest::TranscribeAudio {
             blob: blob.id.clone(),
+            path: None,
         })
         .await
         .expect("transcribe");

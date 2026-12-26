@@ -250,7 +250,14 @@ fi
     }
 
     fn service_at(&self, data: &Path, enabled: bool, interval: Duration) -> Arc<DeviceService> {
-        let service = DeviceService::new(data, self.env(), Timing { interval });
+        let service = DeviceService::new(
+            data,
+            self.env(),
+            Timing {
+                interval,
+                boot_poll: Duration::from_millis(20),
+            },
+        );
         if enabled {
             service.set_settings(Some(true), None).unwrap();
         }
@@ -755,6 +762,7 @@ async fn a_failed_simulator_listing_keeps_its_last_list_and_a_stopped_simulator_
         fake.mac_env(),
         Timing {
             interval: Duration::from_millis(20),
+            ..Timing::default()
         },
     );
     service.set_settings(Some(true), None).unwrap();
@@ -1563,4 +1571,645 @@ async fn the_settings_carry_a_revision_that_grows_with_each_change() {
     let (settings, now) = service.set_settings(None, Some(true)).unwrap();
     assert!(now > saved);
     assert_eq!(service.versioned(), (settings, now));
+}
+
+/// Turns both switches on.
+fn on(service: &Arc<DeviceService>) {
+    service.set_settings(Some(true), Some(true)).unwrap();
+}
+
+impl Fake {
+    /// Adds a fake `serve-sim` whose commands fail until `--detach` ran.
+    fn with_serve_sim(self) -> Self {
+        self.script(
+            "bin/serve-sim",
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' --- serve-sim "$@" >> '{log}'
+case "$1" in
+  --detach) : > '{dir}/sim-server'; echo '{{"url":"http://127.0.0.1:3100"}}' ;;
+  --kill) rm -f '{dir}/sim-server' ;;
+  *) if [ ! -f '{dir}/sim-server' ]; then echo 'No serve-sim server running. Run `serve-sim` first.' >&2; exit 1; fi ;;
+esac
+"#,
+                log = self.log_path().display(),
+                dir = self.dir.path().display(),
+            ),
+        );
+        self
+    }
+
+    /// Adds a fake `agent-device` at `rel` that logs its call and state
+    /// folder, exits 7 for `press`, and waits while `hold-agent` exists.
+    fn agent_device(&self, rel: &str) {
+        self.script(
+            rel,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' --- agent-device "$@" >> '{log}'
+printf '%s\n' "$AGENT_DEVICE_STATE_DIR|$AGENT_DEVICE_CONFIG" > '{dir}/agent-env'
+[ "$1" = press ] && exit 7
+{hold}
+hold agent
+exit 0
+"#,
+                log = self.log_path().display(),
+                dir = self.dir.path().display(),
+                hold = self.hold_fn(),
+            ),
+        );
+    }
+
+    /// Adds a fake `ssh` to a Mac with this fake's Simulators: it runs the
+    /// remote command here, with the Mac's own tools first on `PATH`. While
+    /// `ssh-down` exists it cannot connect.
+    fn with_mac_over_ssh(self) -> Self {
+        let dir = self.dir.path().display().to_string();
+        let log = self.log_path().display().to_string();
+        self.script(
+            "bin/ssh",
+            &format!(
+                r#"#!/bin/sh
+for last in "$@"; do :; done
+case " $* " in *" -N "*) exit 0 ;; esac
+printf '%s\n' "$*" >> '{dir}/ssh.log'
+if [ -f '{dir}/ssh-down' ]; then echo 'ssh: connect to host mini port 22: No route to host' >&2; exit 255; fi
+unset ANDROID_HOME ANDROID_SDK_ROOT
+HOME='{dir}/mac-home' PATH='{dir}/mac-bin:/usr/bin:/bin' exec sh -c "$last"
+"#
+            ),
+        );
+        // Its Android tools list nothing, and hide any this computer has.
+        self.script("mac-bin/adb", "#!/bin/sh\nexit 0\n");
+        self.script("mac-bin/emulator", "#!/bin/sh\nexit 0\n");
+        self.script("mac-bin/uname", "#!/bin/sh\necho Darwin\n");
+        self.script(
+            "mac-bin/xcrun",
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' --- mac-xcrun "$@" >> '{log}'
+case "$*" in
+  "simctl list -j devices") cat '{dir}/simctl.json' ;;
+  *" screenshot --type=jpeg "*/screen.jpg) cp '{dir}/screen.jpg' "$6" ;;
+  "simctl boot "*) sed 's/Shutdown/Booted/' '{dir}/simctl.json' > '{dir}/simctl.tmp' && mv '{dir}/simctl.tmp' '{dir}/simctl.json' ;;
+esac
+"#
+            ),
+        );
+        image::RgbImage::from_pixel(100, 200, image::Rgb([10, 20, 30]))
+            .save(self.dir.path().join("screen.jpg"))
+            .unwrap();
+        self
+    }
+
+    /// The calls that started with `tool`, without its name.
+    fn calls_of(&self, tool: &str) -> Vec<Vec<String>> {
+        self.calls()
+            .into_iter()
+            .filter(|call| call.first().map(String::as_str) == Some(tool))
+            .map(|call| call[1..].to_vec())
+            .collect()
+    }
+
+    fn ssh_calls(&self) -> usize {
+        std::fs::read_to_string(self.dir.path().join("ssh.log"))
+            .unwrap_or_default()
+            .matches("BatchMode=yes")
+            .count()
+    }
+
+    fn service_in(&self, data: &Path, env: ToolEnv) -> Arc<DeviceService> {
+        let service = DeviceService::new(
+            data,
+            env,
+            Timing {
+                interval: Duration::from_millis(20),
+                boot_poll: Duration::from_millis(20),
+            },
+        );
+        on(&service);
+        service
+    }
+}
+
+const WAIT: Duration = Duration::from_secs(20);
+
+fn thread(id: &str) -> ThreadId {
+    ThreadId::new(id)
+}
+
+#[tokio::test]
+async fn a_simulator_takes_input_through_serve_sim_whose_server_starts_once() {
+    let fake = Fake::new().with_serve_sim();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.mac_env());
+    let listing = service.list().await;
+    let simulator = listing.devices.iter().find(|d| d.id == SIMULATOR).unwrap();
+    assert!(simulator.accepts_input);
+
+    let tap = DeviceInput::Tap { x: 0.5, y: 0.25 };
+    service
+        .input(SIMULATOR, tap.clone(), InputOrigin::Person)
+        .await
+        .unwrap();
+    service
+        .input(SIMULATOR, tap, InputOrigin::Person)
+        .await
+        .unwrap();
+    let call = ["tap", "0.5", "0.25", "-d", SIMULATOR];
+    assert_eq!(
+        fake.calls_of("serve-sim"),
+        vec![
+            call.to_vec(),
+            vec!["--detach", SIMULATOR],
+            call.to_vec(),
+            call.to_vec()
+        ]
+    );
+
+    // Turning twice goes there and back.
+    for _ in 0..2 {
+        service
+            .input(SIMULATOR, DeviceInput::Rotate, InputOrigin::Person)
+            .await
+            .unwrap();
+    }
+    let turns: Vec<String> = fake
+        .calls_of("serve-sim")
+        .into_iter()
+        .filter(|call| call[0] == "rotate")
+        .map(|call| call[1].clone())
+        .collect();
+    assert_eq!(turns, ["landscape_left", "portrait"]);
+
+    let back = service
+        .input(
+            SIMULATOR,
+            DeviceInput::Key {
+                key: DeviceKey::Back,
+            },
+            InputOrigin::Person,
+        )
+        .await;
+    assert!(back.is_err(), "a Simulator has no Back key");
+
+    // The server rein started goes when Devices does.
+    service.set_settings(Some(false), None).unwrap();
+    eventually(|| {
+        fake.calls_of("serve-sim").last().unwrap() == &vec!["--kill".to_owned(), SIMULATOR.into()]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_simulator_without_serve_sim_is_view_only_and_says_what_to_install() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.mac_env());
+    let listing = service.list().await;
+    let simulator = listing.devices.iter().find(|d| d.id == SIMULATOR).unwrap();
+    assert!(!simulator.accepts_input);
+    let refused = service
+        .input(
+            SIMULATOR,
+            DeviceInput::Tap { x: 0.5, y: 0.5 },
+            InputOrigin::Person,
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.message.contains("serve-sim"), "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_device_hosts_devices_are_listed_watched_driven_and_stopped_over_ssh() {
+    let fake = Fake::new().with_mac_over_ssh();
+    fake.with_remote_serve_sim();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.env());
+    service.save_host(None, "Mac mini", "me@mini:2222").unwrap();
+    assert_eq!(fake.ssh_calls(), 0, "saving a host connects to nothing");
+
+    let id = format!("mac-mini/{SIMULATOR}");
+    let listing = service.list_waiting(WAIT).await;
+    assert_eq!(listing.hosts[0].state, DeviceHostState::Ready);
+    let simulator = listing.devices.last().unwrap();
+    assert_eq!(simulator.id, id);
+    assert_eq!(simulator.host.as_deref(), Some("mac-mini"));
+    assert!(simulator.accepts_input);
+    assert_eq!(
+        listing.devices[0].id, EMULATOR,
+        "this computer's come first"
+    );
+    let ssh = std::fs::read_to_string(fake.dir.path().join("ssh.log")).unwrap();
+    assert!(ssh.contains("StrictHostKeyChecking=yes"));
+    assert!(ssh.contains("-p 2222 -- me@mini"));
+
+    let still = service.screenshot(&id).await.unwrap();
+    assert_eq!((still.width, still.height), (100, 200));
+    service
+        .input(
+            &id,
+            DeviceInput::Text {
+                text: "it's; reboot $(id)".into(),
+            },
+            InputOrigin::Agent,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.calls_of("mac-serve-sim").last().unwrap(),
+        &vec!["type", "-d", SIMULATOR, "--", "it's; reboot $(id)"],
+        "the text crosses the login shell unchanged"
+    );
+    service.stop(&id, InputOrigin::Person).await.unwrap();
+    assert_eq!(
+        fake.calls_of("mac-xcrun").last().unwrap(),
+        &vec!["simctl", "shutdown", SIMULATOR]
+    );
+
+    service.remove_host("mac-mini").unwrap();
+    assert!(service.screenshot(&id).await.is_err());
+    assert!(service.list().await.hosts.is_empty());
+}
+
+impl Fake {
+    fn with_remote_serve_sim(&self) {
+        self.script(
+            "mac-bin/serve-sim",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' --- mac-serve-sim \"$@\" >> '{}'\n",
+                self.log_path().display()
+            ),
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_device_host_that_is_down_leaves_this_computers_devices_alone() {
+    let fake = Fake::new().with_mac_over_ssh();
+    fake.set("ssh-down", "");
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.env());
+    service.save_host(None, "Mac mini", "mini").unwrap();
+    let listing = service.list_waiting(WAIT).await;
+    assert_eq!(listing.devices[0].id, EMULATOR);
+    assert_eq!(listing.hosts[0].state, DeviceHostState::Unreachable);
+    assert!(
+        listing.hosts[0]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("No route to host")
+    );
+    // It is not dialed again on every poll.
+    let dialed = fake.ssh_calls();
+    service.list().await;
+    assert_eq!(fake.ssh_calls(), dialed);
+}
+
+#[tokio::test]
+async fn device_hosts_are_checked_and_survive_a_restart_and_a_switch() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.env());
+    assert!(service.save_host(None, "Bad", "-oProxyCommand=x").is_err());
+    assert!(service.save_host(None, " ", "mini").is_err());
+    service.save_host(None, "Mac mini", "mini").unwrap();
+    service
+        .save_host(Some("mac-mini"), "Desk Mac", "me@mini")
+        .unwrap();
+    assert!(service.save_host(Some("other"), "Other", "x").is_err());
+    service.set_settings(None, Some(false)).unwrap();
+    let again = fake.service(data.path(), false);
+    let hosts = again.hosts();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].id, "mac-mini");
+    assert_eq!(hosts[0].label, "Desk Mac");
+    assert_eq!(hosts[0].target, "me@mini");
+    assert!(!again.settings().agent_tools);
+}
+
+#[tokio::test]
+async fn opening_a_device_boots_it_shows_it_and_binds_a_command_to_the_thread() {
+    let fake = Fake::new().with_mac_over_ssh();
+    fake.agent_device("mac-bin/agent-device");
+    fake.set("simctl.json", &SIMCTL_DEVICES.replace("Booted", "Shutdown"));
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.env());
+    service.save_host(None, "Mini", "mini").unwrap();
+    let mut panels = service.subscribe_panels();
+    let id = format!("mini/{SIMULATOR}");
+
+    let outcome = service.open(&thread("t1"), &id, WAIT).await.unwrap();
+    let OpenOutcome::Open {
+        device,
+        command: Some(command),
+        ..
+    } = outcome
+    else {
+        panic!("open with a command: {outcome:?}");
+    };
+    assert_eq!(device.state, DeviceState::Running);
+    assert!(fake.calls_of("mac-xcrun").contains(&vec![
+        "simctl".into(),
+        "boot".into(),
+        SIMULATOR.into()
+    ]));
+    assert_eq!(
+        panels.recv().await.unwrap(),
+        PanelChange {
+            thread: thread("t1"),
+            device: id.clone(),
+            open: true
+        }
+    );
+    assert_eq!(service.opened().len(), 1);
+
+    // The launcher's target, run the way `reind device-cli` runs it.
+    let target = command.with_file_name("target.json");
+    let args = ["open", "com.app", "app://a b"].map(str::to_owned);
+    assert_eq!(agent_cli::run(&target, &args).await, Ok(0));
+    let call = fake.calls_of("agent-device").pop().unwrap();
+    assert_eq!(
+        call[..8],
+        [
+            "open",
+            "com.app",
+            "app://a b",
+            "--platform",
+            "ios",
+            "--udid",
+            SIMULATOR,
+            "--session"
+        ]
+    );
+    let environment = std::fs::read_to_string(fake.dir.path().join("agent-env")).unwrap();
+    assert!(
+        environment.contains("mac-home/.rein/device/agent-device|"),
+        "{environment}"
+    );
+    let failing = ["press", "@e1"].map(str::to_owned);
+    assert_eq!(agent_cli::run(&target, &failing).await, Ok(7));
+
+    // Another thread's agent cannot close it, and gets its own session.
+    assert!(
+        service
+            .close(&thread("t2"), Some(&id), false)
+            .await
+            .is_err()
+    );
+    let outcome = service.open(&thread("t2"), &id, WAIT).await.unwrap();
+    let OpenOutcome::Open {
+        command: Some(other),
+        shared_with: 1,
+        ..
+    } = outcome
+    else {
+        panic!("shared: {outcome:?}");
+    };
+    assert_ne!(other, command);
+    assert!(
+        service.close(&thread("t1"), Some(&id), true).await.is_err(),
+        "a device another thread uses is not turned off"
+    );
+
+    service.close(&thread("t2"), None, false).await.unwrap();
+    assert!(!other.exists());
+    assert_eq!(service.close(&thread("t1"), None, true).await.unwrap(), id);
+    assert_eq!(
+        fake.calls_of("mac-xcrun").last().unwrap(),
+        &vec!["simctl", "shutdown", SIMULATOR]
+    );
+    assert!(!command.exists(), "the command goes with the device");
+    assert!(agent_cli::run(&target, &args).await.is_err());
+    assert!(service.opened().is_empty());
+}
+
+#[tokio::test]
+async fn the_device_command_ends_with_agent_access_even_part_way() {
+    let fake = Fake::new();
+    fake.agent_device("bin/agent-device");
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.env());
+    let opened = service.open(&thread("t1"), EMULATOR, WAIT).await.unwrap();
+    let OpenOutcome::Open {
+        command: Some(command),
+        ..
+    } = opened
+    else {
+        panic!("open with a command: {opened:?}");
+    };
+    let target = command.with_file_name("target.json");
+    let text = std::fs::read_to_string(&command).unwrap();
+    assert!(text.contains("device-cli --target"), "{text}");
+
+    fake.hold("agent");
+    let running = tokio::spawn({
+        let target = target.clone();
+        async move { agent_cli::run(&target, &["snapshot".to_owned()]).await }
+    });
+    fake.held("agent").await;
+    service.set_settings(None, Some(false)).unwrap();
+    assert!(running.await.unwrap().is_err(), "the running call ended");
+    assert!(!command.exists());
+    fake.release("agent");
+}
+
+#[tokio::test]
+async fn the_device_command_refuses_a_serial_another_emulator_took() {
+    let fake = Fake::new();
+    fake.agent_device("bin/agent-device");
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.env());
+    let opened = service.open(&thread("t1"), EMULATOR, WAIT).await.unwrap();
+    let OpenOutcome::Open {
+        command: Some(command),
+        ..
+    } = opened
+    else {
+        panic!("open with a command: {opened:?}");
+    };
+    fake.set("avd-name", "Tablet_34");
+    let target = command.with_file_name("target.json");
+    assert!(
+        agent_cli::run(&target, &["snapshot".to_owned()])
+            .await
+            .is_err()
+    );
+    assert!(fake.calls_of("agent-device").is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_opens_and_closes_through_its_tools() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let (provider, host) = provider(&fake, data.path(), true);
+    let context = ToolCallContext::new(thread_scope(&host), "rein", Duration::from_secs(20));
+    let call = async |tool: &str, arguments: serde_json::Value| {
+        provider.call_tool(tool, arguments, &context).await
+    };
+    let opened = call(
+        "device_open",
+        serde_json::json!({"device_id": EMULATOR, "host_id": "local"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        opened.text_output().contains("npm install -g agent-device"),
+        "it opens without the command, and says why: {}",
+        opened.text_output()
+    );
+    let elsewhere = call(
+        "device_open",
+        serde_json::json!({"device_id": EMULATOR, "host_id": "nowhere"}),
+    )
+    .await;
+    assert!(elsewhere.is_err());
+    let listed = call("device_list", serde_json::json!({"host_id": "nowhere"})).await;
+    assert!(listed.is_err());
+
+    let closed = call("device_close", serde_json::json!({})).await.unwrap();
+    assert!(closed.text_output().contains("still running"));
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| call.iter().any(|arg| arg == "kill")),
+        "closing leaves it on"
+    );
+    assert!(
+        call("device_close", serde_json::json!({})).await.is_err(),
+        "nothing is open any more"
+    );
+}
+
+#[tokio::test]
+async fn an_emulator_a_person_stops_is_taken_from_the_threads_that_have_it_open() {
+    let fake = Fake::new();
+    fake.agent_device("bin/agent-device");
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.env());
+    let mut panels = service.subscribe_panels();
+    let opened = service.open(&thread("t1"), EMULATOR, WAIT).await.unwrap();
+    let OpenOutcome::Open {
+        command: Some(command),
+        ..
+    } = opened
+    else {
+        panic!("open with a command: {opened:?}");
+    };
+    assert!(panels.recv().await.unwrap().open);
+
+    service.stop(EMULATOR, InputOrigin::Person).await.unwrap();
+    assert!(service.opened().is_empty());
+    assert!(!command.exists());
+    assert!(!panels.recv().await.unwrap().open);
+    // Whatever has the serial next is not this thread's to turn off.
+    let kills = || {
+        let calls = fake.calls();
+        let kill = |call: &&Vec<String>| call.iter().any(|arg| arg == "kill");
+        calls.iter().filter(kill).count()
+    };
+    assert_eq!(kills(), 1);
+    assert!(service.close(&thread("t1"), None, true).await.is_err());
+    assert_eq!(kills(), 1);
+}
+
+#[tokio::test]
+async fn a_thread_cannot_turn_off_the_emulator_that_took_its_ones_serial() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.env());
+    service.open(&thread("t1"), EMULATOR, WAIT).await.unwrap();
+    // Replaced outside rein, which has not listed since.
+    fake.set("avd-name", "Tablet_34");
+    assert!(service.close(&thread("t1"), None, true).await.is_err());
+    assert!(service.opened().is_empty());
+    let killed = |call: &Vec<String>| call.iter().any(|arg| arg == "kill");
+    assert!(!fake.calls().iter().any(killed));
+}
+
+#[tokio::test]
+async fn a_listing_that_fails_takes_no_device_from_a_thread() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.env());
+    service.open(&thread("t1"), EMULATOR, WAIT).await.unwrap();
+    fake.set("fail-devices", "");
+    service.list().await;
+    assert_eq!(service.opened().len(), 1);
+}
+
+#[tokio::test]
+async fn an_emulator_that_does_not_say_its_avd_gets_no_command_and_stays_on() {
+    let fake = Fake::new();
+    fake.agent_device("bin/agent-device");
+    fake.set("avd-name", "");
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.env());
+    let opened = service.open(&thread("t1"), EMULATOR, WAIT).await.unwrap();
+    let OpenOutcome::Open {
+        command: None,
+        problem: Some(problem),
+        ..
+    } = opened
+    else {
+        panic!("open without a command: {opened:?}");
+    };
+    assert!(problem.contains("which virtual device"), "{problem}");
+
+    // A name that comes later may be another emulator's.
+    let killed = |call: &Vec<String>| call.iter().any(|arg| arg == "kill");
+    for name in ["", "Tablet_34"] {
+        fake.set("avd-name", name);
+        assert!(service.close(&thread("t1"), None, true).await.is_err());
+        assert_eq!(service.opened().len(), 1);
+    }
+    assert!(!fake.calls().iter().any(killed));
+
+    // Opened again, it is that one.
+    let opened = service.open(&thread("t1"), EMULATOR, WAIT).await.unwrap();
+    let OpenOutcome::Open {
+        command: Some(_), ..
+    } = opened
+    else {
+        panic!("open with a command: {opened:?}");
+    };
+    service.close(&thread("t1"), None, true).await.unwrap();
+    assert!(fake.calls().iter().any(killed));
+}
+
+#[tokio::test]
+async fn an_emulator_known_only_from_an_older_listing_is_asked_before_it_is_opened() {
+    let fake = Fake::new();
+    fake.agent_device("bin/agent-device");
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.env());
+    service.list().await;
+    fake.set("fail-devices", "");
+    fake.set("avd-name", "Tablet_34");
+    assert!(service.open(&thread("t1"), EMULATOR, WAIT).await.is_err());
+    assert!(service.opened().is_empty());
+}
+
+#[tokio::test]
+async fn input_for_an_emulator_is_not_sent_to_the_one_that_took_its_serial() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_in(data.path(), fake.env());
+    service.list().await;
+    let aim = service.aim(EMULATOR, InputOrigin::Person);
+    fake.set("avd-name", "Tablet_34");
+    service.list().await;
+    let home = || DeviceInput::Key {
+        key: DeviceKey::Home,
+    };
+    let late = service.input_at(EMULATOR, aim, home(), InputOrigin::Person);
+    assert!(late.await.is_err());
+    assert!(fake.inputs().is_empty());
+    service
+        .input(EMULATOR, home(), InputOrigin::Person)
+        .await
+        .unwrap();
+    assert_eq!(fake.inputs().len(), 1);
 }

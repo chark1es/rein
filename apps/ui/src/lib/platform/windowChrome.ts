@@ -40,6 +40,7 @@
  * `tauriInternals()` like every other shell call.
  */
 
+import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { secretShell } from "@/lib/platform/secrets";
 import { listenOnShell, tauriInternals } from "@/lib/platform/tauri";
 
@@ -83,7 +84,8 @@ export function windowPlatform(
 /** Which title bar this page draws, or `null` outside the desktop shell. */
 export function chromeKind(env: ChromeEnvironment = currentEnvironment()): ChromeKind | null {
   const platform = windowPlatform(env);
-  if (!platform) return null;
+  // A window that shows one conversation keeps the system's title bar.
+  if (!platform || isConversationWindow()) return null;
   return platform === "macos" ? "inset" : "controls";
 }
 

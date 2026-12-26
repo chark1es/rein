@@ -12,6 +12,7 @@
 mod claude;
 mod codex;
 mod record;
+mod session;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -22,7 +23,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rein_protocol::{
     HostId, ImportEvent, ImportProgress, ImportProject, ImportScan, ImportSource, MessageRole,
-    ProtoError, ProtoErrorCode,
+    ProtoError, ProtoErrorCode, ThreadId,
 };
 use tokio::sync::{Mutex, broadcast};
 
@@ -84,6 +85,9 @@ pub(crate) struct Peek {
     /// A rollout that only wrote setup metadata is not a conversation and must
     /// not use up a project's import quota.
     pub has_visible: bool,
+    /// The first line of the first request in the head, to tell conversations
+    /// apart before one is parsed.
+    pub first_prompt: Option<String>,
 }
 
 /// Why one conversation was left out.
@@ -556,6 +560,9 @@ pub struct ImportService {
     home_warnings: Vec<String>,
     events: broadcast::Sender<ImportEvent>,
     state: Arc<Mutex<ImportState>>,
+    /// Held while one conversation is imported on its own, so a repeated call
+    /// waits for the first and finds its thread instead of parsing again.
+    single: Mutex<()>,
 }
 
 struct ImportState {
@@ -626,6 +633,7 @@ impl ImportService {
                 progress: None,
                 running: false,
             })),
+            single: Mutex::new(()),
         }
     }
 
@@ -813,19 +821,14 @@ impl ImportRunner {
             progress.current_project = Some(group.name.clone());
             self.publish(&progress).await;
             if !registered.contains(&group.path.display().to_string())
-                && let Err(error) = self
-                    .projects
-                    .add(
-                        rein_protocol::ProjectSource::Existing {
-                            path: group.path.display().to_string(),
-                        },
-                        Some(group.name.clone()),
-                    )
-                    .await
+                && let Some(warning) = add_project(
+                    &self.projects,
+                    group.path.display().to_string(),
+                    &group.name,
+                )
+                .await
             {
-                progress
-                    .warnings
-                    .push(format!("Could not add {}: {}", group.name, error.message));
+                progress.warnings.push(warning);
             }
             for file in group.files {
                 if file.already_imported {
@@ -868,62 +871,8 @@ impl ImportRunner {
 
     /// Parses and creates one thread.
     async fn import_one(&self, file: &ConversationFile) -> Result<Imported, ImportFailure> {
-        // Parsing streams a whole transcript from disk. It runs off the async
-        // runtime, the same way a discovery scan does, so a long conversation
-        // cannot hold a worker thread that other requests need.
-        let path = file.path.clone();
-        let source = file.source;
-        let parsed = match parse_off_runtime(source, path).await {
-            Ok(parsed) => parsed,
-            Err(failure) => return Err(failure),
-        };
-        // The head named one folder; the full parser may have found another.
-        // Whatever it picked still has to stay out of `~/Downloads`.
-        if is_under_downloads(&parsed.cwd, &self.home) {
+        let Some(request) = prepare(file, &self.host, &self.home).await? else {
             return Ok(Imported::Nothing);
-        }
-        let title = rein_forge::redact(parsed.title.trim());
-        let messages = parsed
-            .messages
-            .iter()
-            .map(|message| ImportedThreadMessage {
-                role: message.role,
-                text: rein_forge::redact(&message.text),
-                at: message.at,
-            })
-            .collect::<Vec<_>>();
-        if messages.is_empty() {
-            return Ok(Imported::Nothing);
-        }
-        // The claim uses the identity the full parse found, not the scan's
-        // provisional one: a record the scan's head did not reach may name the
-        // conversation's session id, and two copies of it must still import
-        // once. The unique claim inside the import transaction is the last
-        // check, so a concurrent run cannot slip between them.
-        let claim_key = imported_key(
-            parsed.source,
-            parsed.session_id.as_deref(),
-            &file.path,
-            file.size,
-        );
-        let request = NewImportedThread {
-            host: self.host.clone(),
-            harness: file.source.harness(),
-            workspace_path: parsed.cwd.display().to_string(),
-            project_path: file.project_path.clone(),
-            model: parsed.model.unwrap_or_default(),
-            title: if title.trim().is_empty() {
-                "Imported thread".to_owned()
-            } else {
-                title
-            },
-            created_at: parsed.created_at,
-            last_active: parsed.last_active,
-            resume_id: parsed.session_id,
-            source: parsed.source,
-            source_path: parsed.path.display().to_string(),
-            source_key: claim_key,
-            messages,
         };
         self.threads
             .import_thread(request)
@@ -954,6 +903,84 @@ impl ImportRunner {
             progress: progress.clone(),
         });
     }
+}
+
+/// Adds a project an import found, or says why it could not.
+async fn add_project(projects: &ProjectService, path: String, name: &str) -> Option<String> {
+    projects
+        .add(
+            rein_protocol::ProjectSource::Existing { path },
+            Some(name.to_owned()),
+        )
+        .await
+        .err()
+        .map(|error| format!("Could not add {name}: {}", error.message))
+}
+
+/// Parses one transcript into the thread it becomes, with every check an
+/// import makes. `None` when it has nothing importable.
+async fn prepare(
+    file: &ConversationFile,
+    host: &HostId,
+    home: &Path,
+) -> Result<Option<NewImportedThread>, ImportFailure> {
+    // Parsing streams a whole transcript from disk. It runs off the async
+    // runtime, the same way a discovery scan does, so a long conversation
+    // cannot hold a worker thread that other requests need.
+    let path = file.path.clone();
+    let source = file.source;
+    let parsed = match parse_off_runtime(source, path).await {
+        Ok(parsed) => parsed,
+        Err(failure) => return Err(failure),
+    };
+    // The head named one folder; the full parser may have found another.
+    // Whatever it picked still has to stay out of `~/Downloads`.
+    if is_under_downloads(&parsed.cwd, home) {
+        return Ok(None);
+    }
+    let title = rein_forge::redact(parsed.title.trim());
+    let messages = parsed
+        .messages
+        .iter()
+        .map(|message| ImportedThreadMessage {
+            role: message.role,
+            text: rein_forge::redact(&message.text),
+            at: message.at,
+        })
+        .collect::<Vec<_>>();
+    if messages.is_empty() {
+        return Ok(None);
+    }
+    // The claim uses the identity the full parse found, not the scan's
+    // provisional one: a record the scan's head did not reach may name the
+    // conversation's session id, and two copies of it must still import
+    // once. The unique claim inside the import transaction is the last
+    // check, so a concurrent run cannot slip between them.
+    let claim_key = imported_key(
+        parsed.source,
+        parsed.session_id.as_deref(),
+        &file.path,
+        file.size,
+    );
+    Ok(Some(NewImportedThread {
+        host: host.clone(),
+        harness: file.source.harness(),
+        workspace_path: parsed.cwd.display().to_string(),
+        project_path: file.project_path.clone(),
+        model: parsed.model.unwrap_or_default(),
+        title: if title.trim().is_empty() {
+            "Imported thread".to_owned()
+        } else {
+            title
+        },
+        created_at: parsed.created_at,
+        last_active: parsed.last_active,
+        resume_id: parsed.session_id,
+        source: parsed.source,
+        source_path: parsed.path.display().to_string(),
+        source_key: claim_key,
+        messages,
+    }))
 }
 
 /// Parses one transcript on the blocking pool.
@@ -1007,6 +1034,8 @@ pub(crate) struct ImportedSources {
     /// already-imported source without reading its head again, which is what
     /// lets a full project stop early.
     by_path: HashMap<String, Vec<String>>,
+    /// The thread each claimed source became.
+    threads: HashMap<String, ThreadId>,
 }
 
 impl ImportedSources {
@@ -1018,6 +1047,7 @@ impl ImportedSources {
                 .entry(record.path)
                 .or_default()
                 .push(record.key.clone());
+            sources.threads.insert(record.key.clone(), record.thread_id);
             sources.keys.insert(record.key);
         }
         sources
@@ -1034,20 +1064,27 @@ impl ImportedSources {
             .unwrap_or(&[])
     }
 
-    /// Whether any claim stored for this path names its conversation, not its
-    /// file version.
+    /// The newest claim stored for this path that names its conversation, not
+    /// its file version.
     ///
     /// Only a session-id claim is matched by path. A path-keyed claim pins the
     /// file's size and content fingerprint, so a transcript that kept growing
     /// is a new conversation and must be offered again, just as the scan did
     /// before it looked at paths at all.
-    fn contains_path(&self, path: &Path) -> bool {
+    fn session_claim(&self, path: &Path) -> Option<&str> {
         self.keys_for_path(path)
             .iter()
-            .any(|key| !rein_protocol::path_keyed_source_key(key))
+            .rev()
+            .map(String::as_str)
+            .find(|key| !rein_protocol::path_keyed_source_key(key))
     }
 
-    /// Whether this transcript was already imported, however it was named.
+    #[cfg(test)]
+    fn contains_path(&self, path: &Path) -> bool {
+        self.session_claim(path).is_some()
+    }
+
+    /// The claim that already imported this transcript, however it was named.
     ///
     /// `head_key` is only what the cheap peek could compute. A transcript whose
     /// session id appears later in the file was claimed under its full-parse
@@ -1057,8 +1094,19 @@ impl ImportedSources {
     /// the path claim only hides it when that claim is the same id: a
     /// different id at the same path is another conversation, such as a
     /// transcript that was replaced in place.
+    fn claim<'a>(&'a self, path: &Path, head_key: &'a str, named_session: bool) -> Option<&'a str> {
+        if self.contains(head_key) {
+            Some(head_key)
+        } else if named_session {
+            None
+        } else {
+            self.session_claim(path)
+        }
+    }
+
+    #[cfg(test)]
     fn contains_transcript(&self, path: &Path, head_key: &str, named_session: bool) -> bool {
-        self.contains(head_key) || (!named_session && self.contains_path(path))
+        self.claim(path, head_key, named_session).is_some()
     }
 
     /// Whether a claim stored for this path already covers this exact file.
@@ -1099,25 +1147,7 @@ fn scan_blocking(
     registered: &HashSet<PathBuf>,
 ) -> ScanOutcome {
     let mut warnings = Vec::new();
-    let mut candidates = Vec::new();
-    candidates.extend(discover(
-        claude_home.join("projects"),
-        ImportSource::ClaudeCode,
-        false,
-        &mut warnings,
-    ));
-    candidates.extend(discover(
-        codex_home.join("sessions"),
-        ImportSource::Codex,
-        true,
-        &mut warnings,
-    ));
-    candidates.sort_by(|left, right| {
-        right
-            .mtime
-            .cmp(&left.mtime)
-            .then_with(|| left.path.cmp(&right.path))
-    });
+    let candidates = discover_all(claude_home, codex_home, &mut warnings);
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let mut identities: HashMap<PathBuf, Option<GitGroup>> = HashMap::new();
     // Claude keeps one folder per working directory, so once a project's quota
@@ -1128,13 +1158,6 @@ fn scan_blocking(
     #[cfg(test)]
     let mut peeks = 0u64;
     for candidate in candidates {
-        if candidate.size == 0 {
-            continue;
-        }
-        if candidate.size > MAX_FILE_BYTES {
-            warnings.push("A transcript larger than 4 GiB was skipped.".to_owned());
-            continue;
-        }
         let folder = candidate
             .path
             .parent()
@@ -1161,57 +1184,23 @@ fn scan_blocking(
         {
             peeks += 1;
         }
-        let peek = match candidate.source {
-            ImportSource::ClaudeCode => claude::peek(&candidate.path),
-            ImportSource::Codex => codex::peek(&candidate.path),
+        let located = match examine(&candidate, home, imported, &mut identities) {
+            Examined::Located(located) => *located,
+            Examined::Hidden => continue,
+            Examined::Unusable(warning) => {
+                warnings.push(warning);
+                continue;
+            }
         };
-        let Some(peek) = peek else {
-            warnings.push(format!("Could not read {}.", candidate.path.display()));
-            continue;
-        };
-        if !peek.has_visible {
-            // A session that only wrote setup metadata has no conversation to
-            // offer, and must not use up the project's quota.
-            continue;
-        }
-        if is_under_downloads(&peek.cwd, home) {
-            continue;
-        }
-        if !peek.cwd.is_dir() {
-            warnings.push(format!(
-                "A conversation ran in {}, which no longer exists.",
-                peek.cwd.display()
-            ));
-            continue;
-        }
-        let identity = identities
-            .entry(peek.cwd.clone())
-            .or_insert_with(|| git_group(&peek.cwd));
-        let (key, path, name, git, folded) = match identity {
-            Some(git) => (
-                git.key.clone(),
-                git.path.clone(),
-                git.name.clone(),
-                true,
-                (git.path != peek.cwd && normalise_path(&git.path) != normalise_path(&peek.cwd))
-                    .then(|| git.path.display().to_string()),
-            ),
-            None => (
-                format!("path:{}", peek.cwd.display()),
-                peek.cwd.clone(),
-                folder_name(&peek.cwd),
-                false,
-                None,
-            ),
-        };
-        let head_key = imported_key(
-            candidate.source,
-            peek.session_id.as_deref(),
-            &candidate.path,
-            candidate.size,
-        );
-        let already_imported =
-            imported.contains_transcript(&candidate.path, &head_key, peek.named_session);
+        let already_imported = located.claim.is_some();
+        let Located {
+            key,
+            path,
+            name,
+            git,
+            project_path,
+            ..
+        } = located;
         let group_key = key.clone();
         let group = groups.entry(key).or_insert_with(|| Group {
             key: group_key.clone(),
@@ -1264,7 +1253,7 @@ fn scan_blocking(
             path: candidate.path,
             size: candidate.size,
             already_imported,
-            project_path: folded,
+            project_path,
         });
     }
     let now = Utc::now();
@@ -1311,6 +1300,133 @@ fn scan_blocking(
         #[cfg(test)]
         peeks,
     }
+}
+
+/// Every transcript of both harnesses that is small enough to read, newest
+/// first.
+fn discover_all(
+    claude_home: &Path,
+    codex_home: &Path,
+    warnings: &mut Vec<String>,
+) -> Vec<Candidate> {
+    let mut candidates = discover(
+        claude_home.join("projects"),
+        ImportSource::ClaudeCode,
+        false,
+        warnings,
+    );
+    candidates.extend(discover(
+        codex_home.join("sessions"),
+        ImportSource::Codex,
+        true,
+        warnings,
+    ));
+    candidates.retain(|candidate| {
+        if candidate.size > MAX_FILE_BYTES {
+            warnings.push("A transcript larger than 4 GiB was skipped.".to_owned());
+            return false;
+        }
+        candidate.size > 0
+    });
+    candidates.sort_by(|left, right| {
+        right
+            .mtime
+            .cmp(&left.mtime)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    candidates
+}
+
+/// A transcript whose head was read, placed in its project.
+struct Located {
+    peek: Peek,
+    /// The project's grouping key.
+    key: String,
+    /// The project's main checkout or folder.
+    path: PathBuf,
+    name: String,
+    git: bool,
+    /// The project's folder, when the conversation ran in another one.
+    project_path: Option<String>,
+    /// The identity the head gives the conversation.
+    head_key: String,
+    /// The claim that already imported it.
+    claim: Option<String>,
+}
+
+/// What reading a transcript's head found.
+enum Examined {
+    Located(Box<Located>),
+    /// Nothing to offer, and nothing the person needs to hear about.
+    Hidden,
+    /// Not importable, and why.
+    Unusable(String),
+}
+
+/// Reads one transcript's head and decides whether it may be offered at all.
+fn examine(
+    candidate: &Candidate,
+    home: &Path,
+    imported: &ImportedSources,
+    identities: &mut HashMap<PathBuf, Option<GitGroup>>,
+) -> Examined {
+    let peek = match candidate.source {
+        ImportSource::ClaudeCode => claude::peek(&candidate.path),
+        ImportSource::Codex => codex::peek(&candidate.path),
+    };
+    let Some(peek) = peek else {
+        return Examined::Unusable(format!("Could not read {}.", candidate.path.display()));
+    };
+    // A session that only wrote setup metadata has no conversation to offer,
+    // and must not use up the project's quota.
+    if !peek.has_visible || is_under_downloads(&peek.cwd, home) {
+        return Examined::Hidden;
+    }
+    if !peek.cwd.is_dir() {
+        return Examined::Unusable(format!(
+            "A conversation ran in {}, which no longer exists.",
+            peek.cwd.display()
+        ));
+    }
+    let identity = identities
+        .entry(peek.cwd.clone())
+        .or_insert_with(|| git_group(&peek.cwd));
+    let (key, path, name, git, project_path) = match identity {
+        Some(git) => (
+            git.key.clone(),
+            git.path.clone(),
+            git.name.clone(),
+            true,
+            (git.path != peek.cwd && normalise_path(&git.path) != normalise_path(&peek.cwd))
+                .then(|| git.path.display().to_string()),
+        ),
+        None => (
+            format!("path:{}", peek.cwd.display()),
+            peek.cwd.clone(),
+            folder_name(&peek.cwd),
+            false,
+            None,
+        ),
+    };
+    let head_key = imported_key(
+        candidate.source,
+        peek.session_id.as_deref(),
+        &candidate.path,
+        candidate.size,
+    );
+    let claim = imported
+        .claim(&candidate.path, &head_key, peek.named_session)
+        .map(str::to_owned);
+    Examined::Located(Box::new(Located {
+        peek,
+        key,
+        path,
+        name,
+        git,
+        project_path,
+        head_key,
+        claim,
+    }))
 }
 
 /// Lists transcripts under one harness root.

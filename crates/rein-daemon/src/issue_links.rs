@@ -1,7 +1,8 @@
 //! Thread ↔ issue links.
 //!
 //! A link is durable metadata owned by the thread journal: the tracker scope
-//! (a forge repository or a Linear team) and the provider issue id. State is
+//! (a forge repository, a Linear team or a Jira project) and the provider
+//! issue id. State is
 //! always read live; a failed read is reported as such instead of being kept
 //! from the last success. Unlike pull requests, an issue link starts no watch.
 
@@ -11,6 +12,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rein_forge::ForgeError;
 use rein_protocol::issues::{IssueScope, LinearIssueSummary, LinkedIssueState, ThreadIssue};
+use rein_protocol::jira::JiraIssueSummary;
 use rein_protocol::{ForgeIssueSummary, ForgeRepoRef, ProtoError, ProtoErrorCode, ThreadId};
 use serde::{Deserialize, Serialize};
 
@@ -141,6 +143,18 @@ pub trait IssueSource: Send + Sync {
         team_id: &str,
         issue_id: &str,
     ) -> Result<LinearIssueSummary, IssueLinkError>;
+
+    /// Reads one Jira issue's summary.
+    async fn jira_issue(
+        &self,
+        account_id: &str,
+        issue_id: &str,
+    ) -> Result<JiraIssueSummary, IssueLinkError>;
+
+    /// The Jira service behind [`Self::jira_issue`], when there is one.
+    fn jira(&self) -> Option<&Arc<crate::jira::JiraService>> {
+        None
+    }
 }
 
 /// What links need from the thread manager.
@@ -231,7 +245,7 @@ impl IssueLinkService {
         let account_id = self.source.resolve_account(account_id, scope).await?;
         self.forget_state(&account_id, scope, issue_id);
         let state = self.read(&account_id, scope, issue_id).await?;
-        // A Linear link keeps what people search for, so a failed refresh can
+        // A Linear or Jira link keeps what people search for, so a failed refresh can
         // still name the issue instead of falling back to a provider UUID. A
         // forge link already has a readable number, so nothing is copied: its
         // title must stop showing once access to the repository is revoked.
@@ -239,6 +253,9 @@ impl IssueLinkService {
             LinkedIssueState::Forge { .. } => (None, None),
             LinkedIssueState::Linear { issue } => {
                 (Some(issue.identifier.clone()), Some(issue.title.clone()))
+            }
+            LinkedIssueState::Jira { issue } => {
+                (Some(issue.key.clone()), Some(issue.title.clone()))
             }
         };
         let record = IssueLinkRecord {
@@ -261,6 +278,38 @@ impl IssueLinkService {
             title: record.title,
             linked_at: record.linked_at,
         })
+    }
+
+    /// Links a forge issue the daemon has just read itself, such as the one a
+    /// workflow started for. Nothing is read again: a forge link stores only
+    /// where the issue is.
+    pub async fn attach_forge_issue(
+        &self,
+        thread_id: &ThreadId,
+        account_id: &str,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<(), IssueLinkError> {
+        if self.sink.thread_title(thread_id).await.is_none() {
+            return Err(IssueLinkError::ThreadNotFound(
+                thread_id.as_str().to_owned(),
+            ));
+        }
+        let record = IssueLinkRecord {
+            thread_id: thread_id.clone(),
+            account_id: account_id.to_owned(),
+            scope: IssueScope::Forge { repo: repo.clone() },
+            issue_id: number.to_string(),
+            identifier: None,
+            title: None,
+            linked_at: Utc::now(),
+        };
+        Ok(self.journal.upsert_issue_link(&record).await?)
+    }
+
+    /// The Jira service links are read with, for callers that also write.
+    pub(crate) fn jira(&self) -> Option<&Arc<crate::jira::JiraService>> {
+        self.source.jira()
     }
 
     /// Removes one link.
@@ -309,6 +358,14 @@ impl IssueLinkService {
             states.insert(key, (std::time::Instant::now(), state.clone()));
         }
         Ok(state)
+    }
+
+    /// A thread's links as they are stored, oldest first. Reads no tracker.
+    pub async fn records(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<IssueLinkRecord>, IssueLinkError> {
+        Ok(self.journal.issue_links_for_thread(thread_id).await?)
     }
 
     /// Lists a thread's links with the latest tracker state.
@@ -384,14 +441,18 @@ impl IssueLinkService {
                     .await?;
                 Ok(LinkedIssueState::Linear { issue })
             }
+            IssueScope::Jira { .. } => {
+                let issue = self.source.jira_issue(account_id, issue_id).await?;
+                Ok(LinkedIssueState::Jira { issue })
+            }
         }
     }
 }
 
 /// The message a failed refresh shows.
 ///
-/// Only a Linear miss is rewritten: the link names the issue from what it
-/// stored (`ENG-123`), never by the provider id the refresh asked with. Other
+/// Only a Linear or Jira miss is rewritten: the link names the issue from what
+/// it stored (`ENG-123`), never by the provider id the refresh asked with. Other
 /// forges already explain their own miss (for example, GitHub says the number
 /// is a pull request), so their message is kept.
 fn refresh_error(record: &IssueLinkRecord, error: &IssueLinkError) -> String {
@@ -402,14 +463,23 @@ fn refresh_error(record: &IssueLinkRecord, error: &IssueLinkError) -> String {
                 None => "the Linear issue was not found".into(),
             }
         }
+        (IssueScope::Jira { .. }, IssueLinkError::IssueNotFound(_)) => {
+            match record.identifier.as_deref() {
+                Some(key) => {
+                    format!("{key} was not found in Jira, or this account cannot see it")
+                }
+                None => error.to_string(),
+            }
+        }
         _ => error.to_string(),
     }
 }
 
-/// The real tracker source: forge accounts and Linear connections.
+/// The real tracker source: forge accounts, Linear and Jira connections.
 pub struct TrackerIssueSource {
     forge: Arc<crate::forge::ForgeService>,
     linear: Arc<crate::linear::LinearService>,
+    jira: Option<Arc<crate::jira::JiraService>>,
 }
 
 impl TrackerIssueSource {
@@ -418,7 +488,23 @@ impl TrackerIssueSource {
         forge: Arc<crate::forge::ForgeService>,
         linear: Arc<crate::linear::LinearService>,
     ) -> Self {
-        Self { forge, linear }
+        Self {
+            forge,
+            linear,
+            jira: None,
+        }
+    }
+
+    /// Reads Jira issues too.
+    pub fn with_jira(mut self, jira: Arc<crate::jira::JiraService>) -> Self {
+        self.jira = Some(jira);
+        self
+    }
+
+    fn connected_jira(&self) -> Result<&Arc<crate::jira::JiraService>, IssueLinkError> {
+        self.jira
+            .as_ref()
+            .ok_or_else(|| IssueLinkError::Tracker("Jira is not available here".into()))
     }
 }
 
@@ -449,6 +535,12 @@ impl IssueSource for TrackerIssueSource {
                     )),
                 }
             }
+            // The scope carries its site, so an account of another site can
+            // never read an issue that only shares its number.
+            IssueScope::Jira { site, .. } => Ok(self
+                .connected_jira()?
+                .account_for_site(account_id, site)?
+                .account_id),
         }
     }
 
@@ -470,6 +562,18 @@ impl IssueSource for TrackerIssueSource {
     ) -> Result<LinearIssueSummary, IssueLinkError> {
         let issue = self.linear.get_issue(account_id, issue_id, None).await?;
         Ok(issue.summary)
+    }
+
+    async fn jira_issue(
+        &self,
+        account_id: &str,
+        issue_id: &str,
+    ) -> Result<JiraIssueSummary, IssueLinkError> {
+        Ok(self.connected_jira()?.summary(account_id, issue_id).await?)
+    }
+
+    fn jira(&self) -> Option<&Arc<crate::jira::JiraService>> {
+        self.jira.as_ref()
     }
 }
 
@@ -599,6 +703,37 @@ mod tests {
                 url: "https://linear.app/acme/issue/ENG-1".into(),
             })
         }
+
+        async fn jira_issue(
+            &self,
+            _account_id: &str,
+            issue_id: &str,
+        ) -> Result<JiraIssueSummary, IssueLinkError> {
+            self.calls.lock().unwrap().push(format!("jira:{issue_id}"));
+            if *self.missing.lock().unwrap() {
+                return Err(ForgeServiceError::Forge(ForgeError::NotFound(
+                    "the Jira issue was not found".into(),
+                ))
+                .into());
+            }
+            Ok(JiraIssueSummary {
+                id: issue_id.into(),
+                key: "OPS-1".into(),
+                title: "Printer is on fire".into(),
+                status_name: "To Do".into(),
+                status_category: rein_protocol::JiraStatusCategory::ToDo,
+                issue_type: "Task".into(),
+                site: "https://acme.atlassian.net".into(),
+                jira_project_id: "10000".into(),
+                project_key: "OPS".into(),
+                service_desk: true,
+                author: "alice".into(),
+                assignees: Vec::new(),
+                labels: Vec::new(),
+                updated_at: Some(Utc::now()),
+                url: "https://acme.atlassian.net/browse/OPS-1".into(),
+            })
+        }
     }
 
     struct MockSink {
@@ -640,6 +775,31 @@ mod tests {
             source.calls.lock().unwrap().as_slice(),
             ["forge:12".to_owned(), "forge:12".to_owned()]
         );
+    }
+
+    /// A workflow's issue was just read by the trigger, so linking it asks the
+    /// tracker nothing, and linking it again adds nothing.
+    #[tokio::test]
+    async fn a_known_forge_issue_is_linked_without_a_read() {
+        let (service, source, _journal) = service().await;
+        let thread = ThreadId::new("th_1");
+        for _ in 0..2 {
+            service
+                .attach_forge_issue(&thread, "acc_1", &source.repo, 12)
+                .await
+                .unwrap();
+        }
+        assert!(source.calls.lock().unwrap().is_empty());
+        let records = service.records(&thread).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].issue_id, "12");
+        assert_eq!(records[0].account_id, "acc_1");
+        assert!(matches!(
+            service
+                .attach_forge_issue(&ThreadId::new("th_gone"), "acc_1", &source.repo, 12)
+                .await,
+            Err(IssueLinkError::ThreadNotFound(_))
+        ));
     }
 
     #[tokio::test]
@@ -788,6 +948,35 @@ mod tests {
             !error.contains("issue_uuid_1"),
             "the provider UUID must never reach the person: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_jira_link_survives_the_journal_and_names_a_missing_issue_by_its_key() {
+        let (service, source, _journal) = service().await;
+        let thread = ThreadId::new("th_1");
+        let scope = |site: &str| IssueScope::Jira {
+            site: site.into(),
+            jira_project_id: "10000".into(),
+        };
+        // Two sites number their issues alike; both links are kept.
+        let (acme, other) = (
+            scope("https://acme.atlassian.net"),
+            scope("https://other.atlassian.net"),
+        );
+        let linked = service.link(&thread, None, &acme, "10001").await.unwrap();
+        assert_eq!(linked.identifier.as_deref(), Some("OPS-1"));
+        service.link(&thread, None, &other, "10001").await.unwrap();
+        *source.missing.lock().unwrap() = true;
+        let listed = service.list(&thread).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].scope, acme);
+        let error = listed[0].error.as_deref().expect("the refresh reports why");
+        assert!(error.starts_with("OPS-1 was not found in Jira"), "{error}");
+
+        service.unlink(&thread, &acme, "10001").await.unwrap();
+        let left = service.records(&thread).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].scope, other);
     }
 
     #[tokio::test]

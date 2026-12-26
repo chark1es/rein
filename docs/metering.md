@@ -248,6 +248,32 @@ was named.
   actually hid (`changed`), and its Undo shows only those. An older daemon sends no `merged` and the page offers no
   merging. Account limits are never merged.
 
+## Year in review
+
+The end of Usage → Activity opens a year in review: the year's turns and tokens, its biggest month and
+day, the longest run of days with a turn, the harnesses and models used most, and how the work was
+split between computers. The code is in `apps/ui/src/features/usage/recap/`.
+
+- **Across computers.** A daemon's `global` report covers only its own ledger, so the app reads every
+  connected computer through that computer's own client and adds the answers up. A computer reached
+  two ways is read once. The computer picker narrows the review to one of them.
+- **Partial years are named.** The review says which computers are offline, failed to answer, are
+  still being read, or are on the account but not connected on this device. The picture then says "From
+  2 of 3 computers". It is not drawn until every online computer has answered or failed.
+- **Days are UTC**, like the report's day buckets, so the year's totals and its days hold the same
+  turns. The picker looks back up to ten years across online computers. In January the review opens
+  on the year that just ended if there is earlier activity.
+- **The line** is one strap with a row per month. Its thickness is the square root of a day's tokens, smoothed
+  into the days beside it, so it shows the shape of the year; **View as table** has the numbers.
+- **Sharing is local.** The picture is drawn on the device and goes nowhere until the person saves,
+  copies or shares it. It holds the totals, the harness used most and the number of computers. The model used
+  most and the estimated cost are added only when switched on. Models hidden from Usage on any
+  computer are never named, and a computer whose hidden list cannot be read counts as not read.
+  A long model name may be shortened in the picture. **Copy text** keeps the full name.
+- **Limit.** Two computers that poll the same CLIProxyAPI performance endpoint can each record a call
+  made by neither of them ([Dedupe rule](#dedupe-rule) works within one ledger), so such a call counts
+  once per computer.
+
 ## Limits and resets
 
 While Codex or OpenCode says it is retrying, rein shows the retry and lets the turn continue: a

@@ -10,6 +10,9 @@
  * app: the app controls everything inside its frame, so it never decides
  * those by itself. Every request names the thread and the tool call; the
  * computer finds the app's server and document in its own journal.
+ *
+ * A page the agent showed with `html_render` (ADR-277) runs here too, named by
+ * its title: it has no server, so it has no tools and no network.
  */
 import "@/styles/mcpApps.css";
 import "./strings";
@@ -60,6 +63,7 @@ import {
 } from "./bridge";
 import { APP_SANDBOX, appAllowAttribute, buildAppDocument, newDocumentProof } from "./document";
 import { attachAppDocumentLink } from "./documentLink";
+import { pageTitle } from "./page";
 
 type AskRequest =
   | { kind: "tool"; tool: string; title: string | null; args: string }
@@ -365,7 +369,10 @@ export default function McpAppFrame({
     return () => observer.disconnect();
   }, []);
 
-  const server = app.server;
+  const page = pageTitle(app);
+  const title = page === null ? null : page || t("page.untitled");
+  // What the person knows it by: a page's title, or an app's server.
+  const server = title ?? app.server;
   const loader = useMemo(
     () =>
       state.kind === "ready" && !state.url && isHostedWeb() ? withBase(MCP_APP_LOADER_PATH) : null,
@@ -374,15 +381,25 @@ export default function McpAppFrame({
 
   let body: ReactNode;
   if (state.kind === "loading") {
-    body = <p className="q-mcp-app-note">{t("mcpApp.loading", { server })}</p>;
+    body = (
+      <p className="q-mcp-app-note">
+        {title === null ? t("mcpApp.loading", { server }) : t("page.loading", { title })}
+      </p>
+    );
   } else if (state.kind === "failed") {
     const error = state.error;
     const text =
       error instanceof AppRequestError && error.kind === "outdated"
-        ? t("mcpApp.outdated", { server })
+        ? title === null
+          ? t("mcpApp.outdated", { server })
+          : t("page.outdated", { title })
         : error instanceof AppRequestError && error.kind === "offline"
-          ? t("mcpApp.offline", { server })
-          : t("mcpApp.failed", { server });
+          ? title === null
+            ? t("mcpApp.offline", { server })
+            : t("page.offline", { title })
+          : title === null
+            ? t("mcpApp.failed", { server })
+            : t("page.failed", { title });
     body = (
       <div className="q-mcp-app-note" role="alert">
         <span>{text}</span>
@@ -397,9 +414,11 @@ export default function McpAppFrame({
   } else if (state.kind === "stopped") {
     body = (
       <div className="q-mcp-app-note">
-        <span>{t("mcpApp.stopped", { server })}</span>
+        <span>
+          {title === null ? t("mcpApp.stopped", { server }) : t("page.stopped", { title })}
+        </span>
         <button type="button" className="q-btn ghost" onClick={() => setAttempt((n) => n + 1)}>
-          {t("mcpApp.show")}
+          {title === null ? t("mcpApp.show") : t("page.show")}
         </button>
       </div>
     );
@@ -407,13 +426,22 @@ export default function McpAppFrame({
     // Turned off on the thread's computer: a quiet line, nothing to retry.
     body = <p className="q-mcp-app-note">{t("mcpApp.off", { server })}</p>;
   } else if (state.kind === "gone") {
-    // The server that showed it was removed or replaced: nothing to retry.
-    body = <p className="q-mcp-app-note">{t("mcpApp.gone", { server })}</p>;
+    // The server that showed it was removed or replaced, or the computer no
+    // longer keeps the page: nothing to retry.
+    body = (
+      <p className="q-mcp-app-note">
+        {title === null ? t("mcpApp.gone", { server }) : t("page.gone", { title })}
+      </p>
+    );
   } else if (state.kind === "blocked") {
     body = (
       <div className="q-mcp-app-note" role="alert">
         <span>
-          {state.device ? t("mcpApp.deviceWebView") : t("mcpApp.scriptsBlocked", { server })}
+          {state.device
+            ? t("mcpApp.deviceWebView")
+            : title === null
+              ? t("mcpApp.scriptsBlocked", { server })
+              : t("page.scriptsBlocked", { title })}
         </span>
         <button type="button" className="q-btn ghost" onClick={() => setAttempt((n) => n + 1)}>
           {t("mcpApp.retry")}
@@ -426,7 +454,7 @@ export default function McpAppFrame({
         key={loader ? `loader-${attempt}` : `frame-${attempt}`}
         ref={frame}
         className="q-mcp-app-frame"
-        title={t("mcpApp.title", { server })}
+        title={title === null ? t("mcpApp.title", { server }) : t("page.title", { title })}
         sandbox={APP_SANDBOX}
         allow={appAllowAttribute(state.doc.permissions) || undefined}
         referrerPolicy="no-referrer"
@@ -440,7 +468,7 @@ export default function McpAppFrame({
     <div
       ref={box}
       className={cn("q-mcp-app", state.kind === "ready" && state.doc.prefersBorder && "bordered")}
-      data-mcp-app={server}
+      data-mcp-app={app.server}
     >
       {body}
       {/* Under the app, so asking never moves the frame under the cursor. */}

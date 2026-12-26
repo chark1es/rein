@@ -77,7 +77,8 @@ export function threadModeChoices(
   harness: HarnessKind,
   advertisedAgentModes?: readonly string[],
 ): ModeChoice[] {
-  const offered = HARNESS_MODES[harness];
+  // A newer daemon may advertise a harness this client cannot configure.
+  const offered = HARNESS_MODES[harness] ?? [];
   const labelled = (entries: readonly ModeEntry[]): ModeChoice[] =>
     entries.map((entry) => ({ ...entry, label: modeLabel(entry.value) }));
   if (harness !== "acp") {

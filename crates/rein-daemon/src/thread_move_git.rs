@@ -52,6 +52,38 @@ fn run(dir: &Path, args: &[&str]) -> Result<String, Failure> {
     output(command(dir).args(args))
 }
 
+// A paused operation can leave a clean index and a published HEAD.
+fn check_idle(dir: &Path) -> Result<(), Failure> {
+    let git_dir = git::run_path_with_timeout(dir, ["rev-parse", "--absolute-git-dir"], LIMIT)
+        .map_err(git_error)?;
+    if !crate::worktrees::operation_idle(&git_dir) {
+        return Err(Failure::Git);
+    }
+    Ok(())
+}
+
+/// A transfer carries the main repository only. A clean index is not
+/// enough for another checkout to stay behind: HEAD must also be reachable
+/// from at least one remote-tracking ref. Never fetch on the person's behalf.
+pub(crate) fn check_secondary(dir: &Path) -> Result<(), Failure> {
+    let readable = |args: &[&str]| run(dir, args).map_err(|_| Failure::SecondaryCheckout);
+    check_idle(dir).map_err(|_| Failure::SecondaryCheckout)?;
+    if !readable(&["rev-parse", "--show-prefix"])?.is_empty()
+        || !readable(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ])?
+        .is_empty()
+        || !readable(&["rev-list", "-1", "HEAD", "--not", "--remotes"])?.is_empty()
+    {
+        return Err(Failure::SecondaryCheckout);
+    }
+    Ok(())
+}
+
 pub(crate) fn repository(dir: &Path) -> Result<String, Failure> {
     let top = git::run_path_with_timeout(dir, ["rev-parse", "--show-toplevel"], LIMIT)
         .map_err(|e| explain(git_error(e), Failure::NotRoot))?;
@@ -252,19 +284,7 @@ pub(crate) fn pack(dir: &Path, repo: &str) -> Result<(String, Vec<u8>), Failure>
         },
     )
     .ok_or(Failure::Upstream)??;
-    let git_dir = run(dir, &["rev-parse", "--absolute-git-dir"])?;
-    if [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-merge",
-        "rebase-apply",
-    ]
-    .iter()
-    .any(|file| Path::new(&git_dir).join(file).exists())
-    {
-        return Err(Failure::Git);
-    }
+    check_idle(dir)?;
     check_changed_size(dir)?;
     let scratch = tempfile::tempdir().map_err(|_| Failure::Git)?;
     let tmp = scratch.path();
@@ -508,6 +528,35 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn secondary_with_an_unfinished_operation_cannot_be_left_behind() {
+        let (_tmp, a, _) = repos();
+        check_secondary(&a).unwrap();
+        let git_dir = run(&a, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        for name in ["rebase-merge", "sequencer"] {
+            let marker = Path::new(&git_dir).join(name);
+            fs::create_dir(&marker).unwrap();
+            assert_eq!(check_secondary(&a), Err(Failure::SecondaryCheckout));
+            fs::remove_dir(marker).unwrap();
+        }
+        fs::write(Path::new(&git_dir).join("BISECT_LOG"), "bisect start").unwrap();
+        assert_eq!(check_secondary(&a), Err(Failure::SecondaryCheckout));
+    }
+
+    #[test]
+    fn secondary_work_must_be_clean_and_on_a_remote_branch() {
+        let (_tmp, a, _) = repos();
+        check_secondary(&a).unwrap();
+        fs::write(a.join("untracked"), "local").unwrap();
+        assert_eq!(check_secondary(&a), Err(Failure::SecondaryCheckout));
+        run(&a, &["add", "untracked"]).unwrap();
+        assert_eq!(check_secondary(&a), Err(Failure::SecondaryCheckout));
+        commit(&a);
+        assert_eq!(check_secondary(&a), Err(Failure::SecondaryCheckout));
+        run(&a, &["update-ref", "refs/remotes/origin/topic", "HEAD"]).unwrap();
+        check_secondary(&a).unwrap();
     }
 
     #[test]

@@ -1,0 +1,72 @@
+/* CI artifacts of a pull request. Loaded with the tab. */
+.q-pr-art-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+.q-pr-art-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  border-bottom: 1px solid var(--line);
+}
+.q-pr-art-row > .grow,
+.q-pr-art-head > .grow {
+  flex: 1;
+  min-width: 0;
+}
+.q-pr-art-name {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.q-pr-art-meta,
+.q-pr-art-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-pr-art-note {
+  margin-top: 10px;
+}
+.q-pr-art-files {
+  max-height: 200px;
+  margin: 0 0 10px;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.q-pr-art-files li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-height: 24px;
+  font-size: 12px;
+}
+.q-pr-art-files .grow {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.q-pr-art-files [aria-current="true"] {
+  color: var(--fg);
+  font-weight: 600;
+}
+.q-pr-art-frame {
+  display: flex;
+  flex-direction: column;
+  height: min(72vh, 900px);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+@media (hover: none) {
+  .q-pr-art-files li {
+    min-height: 40px;
+    align-items: center;
+  }
+}

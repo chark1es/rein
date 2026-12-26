@@ -62,6 +62,8 @@ pub(super) struct SessionRules {
 
 #[derive(Default)]
 struct State {
+    /// Additional folders selected for this thread.
+    folders: Vec<Value>,
     /// None until the thread's session is open.
     thread: Option<Thread>,
     /// The agents as last read.
@@ -106,7 +108,21 @@ impl State {
     /// the agent's own.
     fn rules(&self, mode: RuntimeMode, agent: Option<&str>) -> (Vec<Value>, bool) {
         match self.agents.as_ref().and_then(|agents| agents.rules(agent)) {
-            Some(own) => (rules_for(mode, own), true),
+            Some(own) => {
+                let mut rules = rules_for(mode, own);
+                // Never grant an exception across an agent's own deny.
+                if mode != RuntimeMode::Plan
+                    && !own.iter().any(|rule| {
+                        rule["effect"] == "deny"
+                            && rule["action"]
+                                .as_str()
+                                .is_some_and(|action| matches_action(action, "external_directory"))
+                    })
+                {
+                    rules.extend(self.folders.iter().cloned());
+                }
+                (rules, true)
+            }
             None => (rules_unread(mode), false),
         }
     }
@@ -129,6 +145,11 @@ impl SessionRules {
             agents_wait: AGENTS_WAIT,
             state: tokio::sync::Mutex::default(),
         }
+    }
+
+    pub(super) fn with_project_folders(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
+        self.state.get_mut().folders = crate::extra_dirs::opencode_rules(&dirs);
+        self
     }
 
     /// Rules whose thread is already open as `session`, for tests.

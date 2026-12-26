@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::Router;
+use rein_managed_policy::ManagedPolicy;
 use rein_protocol::{PairScope, ProtoError, ProtoErrorCode};
 use rein_transport::keys::KEY_LEN;
 use rein_transport::server::SecureService;
@@ -68,6 +69,15 @@ pub fn read_enabled(data_dir: &Path) -> bool {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<NetworkAccessFile>(&bytes).ok())
         .is_some_and(|file| file.enabled)
+}
+
+/// What a person chose: `None` while the file does not exist, and "off" for
+/// one that cannot be read, as in [`read_enabled`].
+pub(crate) fn chosen(data_dir: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(network_access_path(data_dir)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        _ => Some(read_enabled(data_dir)),
+    }
 }
 
 /// Persists the setting, replacing the file atomically.
@@ -134,6 +144,7 @@ pub struct NetworkAccess {
     commands: mpsc::UnboundedSender<Command>,
     secure: Option<Arc<SecureService>>,
     devices: Arc<DeviceRegistry>,
+    policy: Arc<ManagedPolicy>,
 }
 
 impl NetworkAccess {
@@ -146,6 +157,7 @@ impl NetworkAccess {
         port: u16,
         secure: Option<Arc<SecureService>>,
         devices: Arc<DeviceRegistry>,
+        policy: Arc<ManagedPolicy>,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<Command>) {
         let (commands, receiver) = mpsc::unbounded_channel();
         (
@@ -156,6 +168,7 @@ impl NetworkAccess {
                 commands,
                 secure,
                 devices,
+                policy,
             }),
             receiver,
         )
@@ -209,13 +222,25 @@ impl NetworkAccess {
 
     /// Persists and applies a new setting without restarting the daemon.
     pub async fn set_enabled(&self, enabled: bool) -> Result<NetworkAccessSnapshot, ProtoError> {
-        write_enabled(&self.data_dir, enabled).map_err(|error| {
-            ProtoError::new(
-                ProtoErrorCode::Internal,
-                format!("the network access setting could not be saved: {error}"),
-                "Fix the daemon data directory, then try again",
-            )
-        })?;
+        let managed = crate::managed_policy::network_access(&self.policy, || Some(enabled));
+        if managed.locked && managed.enabled != enabled {
+            return Err(ProtoError::new(
+                ProtoErrorCode::Forbidden,
+                self.policy.locked_message("network.access"),
+                "Ask your administrator to change it",
+            ));
+        }
+        // Applying the locked value again may retry a failed bind, but
+        // must never overwrite the person's preference for after the lock.
+        if !managed.locked {
+            write_enabled(&self.data_dir, enabled).map_err(|error| {
+                ProtoError::new(
+                    ProtoErrorCode::Internal,
+                    format!("the network access setting could not be saved: {error}"),
+                    "Fix the daemon data directory, then try again",
+                )
+            })?;
+        }
         if !enabled {
             // A pairing window must not outlive the listener that serves it.
             self.close_direct_pairing();
@@ -245,6 +270,14 @@ impl NetworkAccess {
     ) -> Result<DirectPairingOffer, ProtoError> {
         let snapshot = self.snapshot();
         if !snapshot.enabled {
+            let access = crate::managed_policy::network_access(&self.policy, || None);
+            if access.locked && !access.enabled {
+                return Err(ProtoError::new(
+                    ProtoErrorCode::Forbidden,
+                    self.policy.locked_message("network.access"),
+                    "Ask your administrator about direct pairing",
+                ));
+            }
             return Err(ProtoError::new(
                 ProtoErrorCode::Conflict,
                 "Turn on network access first",
@@ -536,6 +569,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_locked_listener_keeps_the_previous_preference_and_refuses_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_enabled(dir.path(), true).unwrap();
+        let policy = ManagedPolicy::parse(
+            br#"{
+            "schemaVersion":1, "organization":"Acme",
+            "settings":{"network.access":{"value":false,"locked":true}}
+        }"#,
+        )
+        .unwrap();
+        let (network, mut commands) = NetworkAccess::new(
+            dir.path().to_path_buf(),
+            0,
+            None,
+            Arc::new(DeviceRegistry::in_memory()),
+            Arc::new(policy),
+        );
+        let apply = async {
+            let Command::Set { enabled, reply } = commands.recv().await.unwrap() else {
+                panic!("expected listener setting")
+            };
+            assert!(!enabled);
+            let _ = reply.send(());
+        };
+        let (saved, ()) = tokio::join!(network.set_enabled(false), apply);
+        assert!(!saved.unwrap().enabled);
+        assert_eq!(chosen(dir.path()), Some(true));
+        let refusal = network.create_direct_pairing(Vec::new(), None).unwrap_err();
+        assert_eq!(refusal.code, ProtoErrorCode::Forbidden);
+        assert!(refusal.message.contains("Acme"));
+    }
+
+    #[tokio::test]
     async fn a_pairing_offer_needs_network_access() {
         let dir = tempfile::tempdir().unwrap();
         let (network, _commands) = NetworkAccess::new(
@@ -543,6 +609,7 @@ mod tests {
             0,
             None,
             Arc::new(DeviceRegistry::in_memory()),
+            Arc::default(),
         );
         let error = network.create_direct_pairing(Vec::new(), None).unwrap_err();
         assert_eq!(error.code, ProtoErrorCode::Conflict);
@@ -566,6 +633,7 @@ mod tests {
             0,
             None,
             Arc::new(DeviceRegistry::in_memory()),
+            Arc::default(),
         );
         network.cancel_direct_pairing();
         assert!(!crate::remote::pairing::direct_pairing_path(dir.path()).exists());

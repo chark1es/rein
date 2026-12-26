@@ -31,6 +31,13 @@ describe("unread count", () => {
     expect(unreadCount(threads, now)).toBe(2);
   });
 
+  it("never counts an archived thread", () => {
+    const threads = [
+      thread({ section: "settled", unread: true, archived_at: "2026-12-06T00:00:00Z" }),
+    ] as ThreadSummary[];
+    expect(unreadCount(threads, now)).toBe(0);
+  });
+
   it("never counts a side chat, which has no row to clear it from", () => {
     const threads = [
       thread({ section: "active", unread: true }),

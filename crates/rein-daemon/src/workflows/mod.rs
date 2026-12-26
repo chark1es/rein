@@ -1,8 +1,8 @@
 //! Durable multi-stage workflows (ADR-152).
 //!
 //! A workflow is a TOML file in `<data dir>/workflows/` that chains `agent`,
-//! `shell`, `ask` and `stop` steps, each optionally guarded by an `if`. The
-//! daemon watches the folder and reloads a file as soon as it changes; a file
+//! `shell`, `ask`, `stop`, `workflow`, `sleep` and `signal` steps, each
+//! optionally guarded by an `if`. The daemon watches the folder and reloads a file as soon as it changes; a file
 //! that does not parse is listed with its error instead of being skipped
 //! silently.
 //!
@@ -20,7 +20,19 @@
 //!   continue on their own, ADR-117);
 //! - a shell step that was running is marked **Interrupted** and the run
 //!   **Failed**: whether the command finished is unknown, so it is never run
-//!   twice by itself. **Retry** runs it again.
+//!   twice by itself. **Retry** runs it again;
+//! - a sleep, a time limit and the pause before a step's next attempt are
+//!   stored as the moment they end, so the time the daemon was down counts;
+//! - a `workflow` step waits for the child run it already started.
+//!
+//! # Child runs
+//!
+//! A `workflow` step starts another workflow through that workflow's own
+//! queue. The child is stored with the step that waits for it, so it starts
+//! once. Cancelling a run cancels the runs below it in the same write. A
+//! workflow can never run itself, directly or through others: files that do
+//! are refused, and so is a child whose name is already among the runs above
+//! it (an older definition may still be running).
 //!
 //! # Concurrency
 //!
@@ -31,27 +43,38 @@
 //! # Trust
 //!
 //! Commands come only from files in the data directory. A client starts a run
-//! by name with a payload; a webhook supplies a payload. Payload values reach
+//! by name with a payload; a webhook, or an issue or pull request someone
+//! opened (see `forge_events`), supplies a payload. Payload values reach
 //! a shell step only as environment variables or standard input, never as
 //! command text, and reach an agent prompt wrapped as untrusted data when a
 //! webhook sent them.
 
 mod agent;
+mod agent_drive;
 pub mod cli;
 mod definition;
+mod forge_events;
+pub(crate) mod remote;
+mod result;
 mod settings;
 mod shell;
 mod store;
 mod template;
 #[cfg(test)]
 mod tests;
+mod withdraw;
+mod work;
 
-pub use agent::{AgentEnd, AgentHost, ManagerAgentHost};
+pub use agent::{AgentEnd, AgentHost, Launch, ManagerAgentHost};
 pub use definition::{Definition, parse as parse_definition};
+pub use forge_events::{
+    EventError, EventSource, ForgeEventSource, IssueAttacher, ListedItem, ListedPage,
+    OpenedBranches, OpenedItem, WatchedRepo,
+};
 pub use settings::WorkflowSettingsStore;
-pub use store::DB_FILE;
+pub use store::{DB_FILE, RunFilter};
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -60,20 +83,25 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use rein_protocol::{
     ProtoError, ProtoErrorCode, ThreadId, WorkflowAsk, WorkflowChangeReason, WorkflowDefinition,
-    WorkflowRunDetail, WorkflowRunId, WorkflowRunStatus, WorkflowRunSummary, WorkflowSettings,
-    WorkflowSettingsView, WorkflowStepRun, WorkflowStepStatus, WorkflowTrigger,
+    WorkflowRunDetail, WorkflowRunId, WorkflowRunParent, WorkflowRunStatus, WorkflowRunSummary,
+    WorkflowSettings, WorkflowSettingsView, WorkflowSignalField, WorkflowSignalFieldKind,
+    WorkflowSignalWait, WorkflowStepKind, WorkflowStepRun, WorkflowStepStatus, WorkflowTrigger,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::threads::Clock;
 
-use definition::{Action, ConditionOp};
+use definition::{Action, CallStep, ConditionOp, SleepStep, WaitLimit};
 #[cfg(test)]
 use store::TriggerRow;
-use store::{AnswerError, PendingStop, RunRow, ScheduleSlot, StepOutcome, StepRow, Store};
+use store::{
+    AnswerError, CancelledRun, NewSignal, ParentRef, PendingStop, RunRow, ScheduleSlot,
+    SignalError, SignalSpec, StepOutcome, StepRow, Store,
+};
 use template::{Context, Mode, StepValues};
+use work::AgentWork;
 
 /// The definitions folder inside the data directory.
 pub const DIR: &str = "workflows";
@@ -89,6 +117,24 @@ pub const WEBHOOK_PREFIX: &str = "/webhooks/workflows/";
 
 /// Largest value one start-form field may carry.
 pub const MAX_PAYLOAD_VALUE_BYTES: usize = 64 * 1024;
+
+/// Largest signal payload, as JSON.
+pub const MAX_SIGNAL_BYTES: usize = 64 * 1024;
+
+/// Longest key a sender may give a start or a signal.
+pub const MAX_SENDER_KEY_CHARS: usize = 128;
+
+/// How deep `workflow` steps may nest, the first run included.
+pub const MAX_NESTING: usize = 8;
+
+/// Values one workflow may keep in its store.
+pub const MAX_STORED_VALUES: u32 = 1000;
+
+/// Largest stored value.
+pub const MAX_STORED_VALUE_BYTES: usize = 64 * 1024;
+
+/// How often a parent looks whether a cancelled child has really stopped.
+const CHILD_STOP_CHECK: Duration = Duration::from_millis(250);
 
 /// A scheduled slot later than this (the daemon was down, or workflows were
 /// off) is skipped rather than run late.
@@ -251,6 +297,66 @@ struct StartOptions<'a> {
     slot: Option<ScheduleSlot>,
     /// A webhook delivery's path secret, checked again at admission.
     webhook_secret: Option<&'a str>,
+    /// Tags on top of the definition's.
+    tags: Vec<String>,
+    /// In place of the definition's subject.
+    subject: Option<String>,
+    /// The sender's key for this start.
+    key: Option<String>,
+    /// The step that starts it.
+    parent: Option<ParentRef>,
+}
+
+impl StartOptions<'_> {
+    fn new(trigger: WorkflowTrigger) -> Self {
+        Self {
+            trigger,
+            untrusted: false,
+            slot: None,
+            webhook_secret: None,
+            tags: Vec::new(),
+            subject: None,
+            key: None,
+            parent: None,
+        }
+    }
+}
+
+/// A start from the page, the CLI or an agent's tool.
+#[derive(Clone, Debug, Default)]
+pub struct StartRequest {
+    /// The workflow's name.
+    pub workflow: String,
+    /// Form values by field name.
+    pub values: BTreeMap<String, String>,
+    /// Tags on top of the definition's.
+    pub tags: Vec<String>,
+    /// What the run is about, in place of the definition's subject.
+    pub subject: Option<String>,
+    /// The sender's key: repeating a start with it answers with the run it
+    /// already started.
+    pub idempotency_key: Option<String>,
+    /// An agent asked for it, not the person.
+    pub from_agent: bool,
+    /// The values are not the person's own words, so agent prompts wrap them
+    /// as data, as they do a webhook's.
+    pub untrusted: bool,
+}
+
+/// A signal for a run.
+#[derive(Clone, Debug)]
+pub struct SignalRequest {
+    /// The run.
+    pub run_id: WorkflowRunId,
+    /// The signal's name.
+    pub name: String,
+    /// Its fields.
+    pub payload: Map<String, Value>,
+    /// The sender's id: sending it again changes nothing.
+    pub signal_id: Option<String>,
+    /// The fields are not the person's own words. The run counts as untrusted
+    /// from then on.
+    pub untrusted: bool,
 }
 
 /// Whether a folder event can change what the definitions say. Reads and
@@ -295,6 +401,8 @@ struct Inner {
     runner: Mutex<Option<JoinHandle<()>>>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     deliveries: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// Runs that start when an issue or pull request is opened.
+    forge_events: forge_events::ForgeEvents,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -345,6 +453,7 @@ impl WorkflowService {
                 runner: Mutex::default(),
                 watcher: Mutex::default(),
                 deliveries: Mutex::default(),
+                forge_events: forge_events::ForgeEvents::default(),
             }),
         };
         service.reload().await;
@@ -386,6 +495,7 @@ impl WorkflowService {
         }
         let service = self.clone();
         *lock(&self.inner.runner) = Some(tokio::spawn(async move { service.runner().await }));
+        self.start_forge_events();
         if self.enabled() {
             let service = self.clone();
             tokio::spawn(async move { service.resume_all().await });
@@ -400,6 +510,7 @@ impl WorkflowService {
         if let Some(runner) = lock(&self.inner.runner).take() {
             runner.abort();
         }
+        self.inner.forge_events.stop();
         lock(&self.inner.watcher).take();
         let drivers: Vec<Driver> = lock(&self.inner.drivers).drain().map(|(_, d)| d).collect();
         for mut driver in drivers {
@@ -484,6 +595,7 @@ impl WorkflowService {
             self.resume_all().await;
         }
         self.inner.runner_wake.notify_one();
+        self.inner.forge_events.wake();
         self.emit(WorkflowChangeReason::Settings, None, None, None);
         Ok(())
     }
@@ -527,6 +639,7 @@ impl WorkflowService {
         if changed {
             self.emit(WorkflowChangeReason::Definitions, None, None, None);
             self.inner.runner_wake.notify_one();
+            self.inner.forge_events.wake();
         }
         changed
     }
@@ -572,6 +685,7 @@ impl WorkflowService {
                     schedule_timezone: None,
                     next_run_at: None,
                     webhook: false,
+                    events: None,
                     concurrency: 0,
                     active_runs: active,
                     queued_runs: queued,
@@ -615,6 +729,7 @@ impl WorkflowService {
                         schedule_timezone: zone,
                         next_run_at,
                         webhook: definition.trigger.webhook,
+                        events: self.event_trigger_view(&definition),
                         concurrency: definition.concurrency,
                         active_runs: active,
                         queued_runs: queued,
@@ -630,7 +745,9 @@ impl WorkflowService {
     // ------------------------------------------------------------------
 
     fn ask_of(run: &RunRow, step: &StepRow) -> Option<WorkflowAsk> {
-        (step.status == Some(WorkflowStepStatus::Waiting)).then(|| WorkflowAsk {
+        let open = step.status == Some(WorkflowStepStatus::Waiting)
+            && step.kind == Some(WorkflowStepKind::Ask);
+        open.then(|| WorkflowAsk {
             run_id: run.run_id.clone(),
             workflow: run.workflow.clone(),
             workflow_title: run.title.clone(),
@@ -639,6 +756,21 @@ impl WorkflowService {
             body: step.ask_body.clone(),
             choices: step.ask_choices.clone(),
             asked_at: step.started_at.unwrap_or(run.updated_at),
+            expires_at: step.wake_at,
+        })
+    }
+
+    fn signal_of(run: &RunRow, step: &StepRow) -> Option<WorkflowSignalWait> {
+        let signal = step
+            .signal
+            .as_ref()
+            .filter(|_| step.status == Some(WorkflowStepStatus::Waiting))?;
+        Some(WorkflowSignalWait {
+            step_id: step.step_id.clone(),
+            name: signal.name.clone(),
+            fields: signal.fields.clone(),
+            waiting_since: step.started_at.unwrap_or(run.updated_at),
+            expires_at: step.wake_at,
         })
     }
 
@@ -660,19 +792,46 @@ impl WorkflowService {
             created_at: run.created_at,
             updated_at: run.updated_at,
             finished_at: run.finished_at,
+            subject: run.subject.clone(),
+            tags: run.tags.clone(),
+            parent: run.parent.as_ref().map(|parent| WorkflowRunParent {
+                run_id: parent.run_id.clone(),
+                step_id: parent.step_id.clone(),
+            }),
+            signal: step.as_ref().and_then(|step| Self::signal_of(run, step)),
+            wake_at: step.as_ref().and_then(|step| step.wake_at),
         })
     }
 
-    /// Recent runs, newest first, plus every active run.
+    /// Recent runs of one workflow or all, newest first, plus every active run.
     pub async fn runs(
         &self,
         workflow: Option<&str>,
         limit: Option<u32>,
     ) -> Result<Vec<WorkflowRunSummary>> {
+        let filter = RunFilter {
+            workflow: workflow.map(str::to_owned),
+            ..RunFilter::default()
+        };
+        self.find_runs(&filter, limit).await
+    }
+
+    /// Recent matching runs, newest first, plus every matching active run.
+    pub async fn find_runs(
+        &self,
+        filter: &RunFilter,
+        limit: Option<u32>,
+    ) -> Result<Vec<WorkflowRunSummary>> {
+        if filter.tags.len() > rein_protocol::WORKFLOW_TAGS_MAX {
+            return Err(WorkflowError::Invalid(format!(
+                "Look for at most {} tags at once.",
+                rein_protocol::WORKFLOW_TAGS_MAX
+            )));
+        }
         let limit = limit
             .unwrap_or(50)
             .clamp(1, rein_protocol::WORKFLOW_RUNS_PAGE_MAX);
-        let rows = self.inner.store.runs(workflow, limit).await?;
+        let rows = self.inner.store.find_runs(filter, limit).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             out.push(self.summary(row).await?);
@@ -680,13 +839,17 @@ impl WorkflowService {
         Ok(out)
     }
 
-    /// One run with every step, including the ones not reached.
-    pub async fn run(&self, run_id: &WorkflowRunId) -> Result<WorkflowRunDetail> {
-        let run = self.inner.store.run(run_id).await?.ok_or_else(|| {
+    async fn known_run(&self, run_id: &WorkflowRunId) -> Result<RunRow> {
+        self.inner.store.run(run_id).await?.ok_or_else(|| {
             WorkflowError::NotFound(format!(
                 "No workflow run `{run_id}` exists on this computer."
             ))
-        })?;
+        })
+    }
+
+    /// One run with every step, including the ones not reached.
+    pub async fn run(&self, run_id: &WorkflowRunId) -> Result<WorkflowRunDetail> {
+        let run = self.known_run(run_id).await?;
         let rows = self.inner.store.steps(run_id).await?;
         let definition = definition::parse(&run.workflow, &run.definition).ok();
         let mut steps = Vec::new();
@@ -702,10 +865,14 @@ impl WorkflowService {
                         .unwrap_or(WorkflowStepStatus::Pending),
                     output: row.and_then(|row| row.output.clone()),
                     exit_code: row.and_then(|row| row.exit_code),
-                    thread_id: row.and_then(|row| row.thread_id.clone()).map(ThreadId::new),
+                    thread_id: row.and_then(StepRow::local_thread).map(ThreadId::new),
                     error: row.and_then(|row| row.error.clone()),
                     started_at: row.and_then(|row| row.started_at),
                     finished_at: row.and_then(|row| row.finished_at),
+                    attempt: row.map(|row| row.attempt).filter(|attempt| *attempt > 0),
+                    attempts: step.retry.as_ref().map(|retry| retry.attempts),
+                    wake_at: row.and_then(|row| row.wake_at),
+                    child_run_id: row.and_then(|row| row.child_run_id.clone()),
                 });
             }
         }
@@ -739,16 +906,67 @@ impl WorkflowService {
     // Starting, answering, cancelling, retrying
     // ------------------------------------------------------------------
 
-    /// Starts a run from the start form or the CLI.
+    /// Starts a run by hand with only its form's values.
     pub async fn start_run(
         &self,
         workflow: &str,
         values: BTreeMap<String, String>,
     ) -> Result<WorkflowRunSummary> {
+        self.start_with(StartRequest {
+            workflow: workflow.to_owned(),
+            values,
+            ..StartRequest::default()
+        })
+        .await
+    }
+
+    /// Starts a run from the start form, the CLI or an agent's tool.
+    pub async fn start_with(&self, request: StartRequest) -> Result<WorkflowRunSummary> {
         self.require_on()?;
         self.rescan().await;
-        let (definition, source) = self.usable(workflow)?;
-        let mut payload = serde_json::Map::new();
+        let (definition, source) = self.usable(&request.workflow)?;
+        let payload = Self::form_payload(&definition, &request.values)?;
+        let tags = definition::check_tags(request.tags)
+            .map_err(|error| WorkflowError::Invalid(format!("Tags: {error}")))?;
+        let subject = match request.subject.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(subject)
+                if subject.chars().count() > rein_protocol::WORKFLOW_SUBJECT_MAX_CHARS
+                    || subject.chars().any(char::is_control) =>
+            {
+                return Err(WorkflowError::Invalid(format!(
+                    "A subject is one line of at most {} characters.",
+                    rein_protocol::WORKFLOW_SUBJECT_MAX_CHARS
+                )));
+            }
+            Some(subject) => Some(subject.to_owned()),
+        };
+        let trigger = if request.from_agent {
+            WorkflowTrigger::Agent
+        } else {
+            WorkflowTrigger::Manual
+        };
+        self.create_run(
+            &definition,
+            source,
+            Value::Object(payload),
+            StartOptions {
+                untrusted: request.untrusted,
+                tags,
+                subject,
+                key: sender_key("idempotency key", request.idempotency_key)?,
+                ..StartOptions::new(trigger)
+            },
+        )
+        .await
+    }
+
+    /// Checks start-form values against the form and fills in its defaults.
+    fn form_payload(
+        definition: &Definition,
+        values: &BTreeMap<String, String>,
+    ) -> Result<Map<String, Value>> {
+        let mut payload = Map::new();
         for key in values.keys() {
             if !definition.payload.iter().any(|field| &field.name == key) {
                 return Err(WorkflowError::Invalid(format!(
@@ -783,18 +1001,7 @@ impl WorkflowService {
                 None => {}
             }
         }
-        self.create_run(
-            &definition,
-            source,
-            Value::Object(payload),
-            StartOptions {
-                trigger: WorkflowTrigger::Manual,
-                untrusted: false,
-                slot: None,
-                webhook_secret: None,
-            },
-        )
-        .await
+        Ok(payload)
     }
 
     fn usable(&self, workflow: &str) -> Result<(Arc<Definition>, String)> {
@@ -815,7 +1022,7 @@ impl WorkflowService {
         }
     }
 
-    fn defaults(definition: &Definition) -> serde_json::Map<String, Value> {
+    fn defaults(definition: &Definition) -> Map<String, Value> {
         definition
             .payload
             .iter()
@@ -826,6 +1033,69 @@ impl WorkflowService {
                     .map(|value| (field.name.clone(), Value::String(value)))
             })
             .collect()
+    }
+
+    /// A queued run of `definition`, with its tags and subject settled.
+    fn new_run(
+        &self,
+        definition: &Definition,
+        source: String,
+        payload: Value,
+        start: &StartOptions<'_>,
+    ) -> RunRow {
+        let now = self.now();
+        let run_id = WorkflowRunId::generate();
+        let subject = start.subject.clone().or_else(|| {
+            let context = Context {
+                payload: payload.clone(),
+                run_id: run_id.0.clone(),
+                workflow: definition.name.clone(),
+                ..Context::default()
+            };
+            let rendered = context.render(definition.subject.as_deref()?, Mode::Plain);
+            definition::tidy_subject(&rendered.ok()?)
+        });
+        let mut tags = definition.tags.clone();
+        for tag in &start.tags {
+            if !tags.contains(tag) {
+                tags.push(tag.clone());
+            }
+        }
+        RunRow {
+            run_id,
+            workflow: definition.name.clone(),
+            version: definition.version,
+            title: definition.title.clone(),
+            definition: source,
+            trigger: start.trigger,
+            payload: payload.to_string(),
+            untrusted: start.untrusted,
+            status: WorkflowRunStatus::Queued,
+            step_index: 0,
+            detail: None,
+            created_at: now,
+            updated_at: now,
+            finished_at: None,
+            subject,
+            tags,
+            parent: start.parent.clone(),
+            idempotency_key: start.key.clone(),
+        }
+    }
+
+    /// Why the workflow's queue takes no more runs, when it does not. The
+    /// admission lock is held.
+    async fn queue_full(&self, definition: &Definition) -> Result<Option<String>> {
+        let (_, queued) = self.slots(&definition.name).await?;
+        let free = definition
+            .concurrency
+            .saturating_sub(self.active_count(&definition.name).await?);
+        Ok((queued >= free.saturating_add(MAX_QUEUED_RUNS)).then(|| {
+            format!(
+                "{queued} runs of {} are already waiting for a free slot. Try again when one finishes.",
+                definition.title
+            )
+        }))
     }
 
     /// Admits a new run through the one queue every start goes through.
@@ -841,23 +1111,7 @@ impl WorkflowService {
         start: StartOptions<'_>,
     ) -> Result<WorkflowRunSummary> {
         self.require_on()?;
-        let now = self.now();
-        let mut run = RunRow {
-            run_id: WorkflowRunId::generate(),
-            workflow: definition.name.clone(),
-            version: definition.version,
-            title: definition.title.clone(),
-            definition: source,
-            trigger: start.trigger,
-            payload: payload.to_string(),
-            untrusted: start.untrusted,
-            status: WorkflowRunStatus::Queued,
-            step_index: 0,
-            detail: None,
-            created_at: now,
-            updated_at: now,
-            finished_at: None,
-        };
+        let mut run = self.new_run(definition, source, payload, &start);
         let refused = {
             let _admission = self.inner.admit.lock().await;
             if let Some(secret) = start.webhook_secret {
@@ -876,16 +1130,19 @@ impl WorkflowService {
                     ));
                 }
             }
-            let (_, queued) = self.slots(&definition.name).await?;
-            let free = definition
-                .concurrency
-                .saturating_sub(self.active_count(&definition.name).await?);
-            let refused = (queued >= free.saturating_add(MAX_QUEUED_RUNS)).then(|| {
-                format!(
-                    "{queued} runs of {} are already waiting for a free slot. Try again when one finishes.",
-                    definition.title
-                )
-            });
+            if let Some(key) = &run.idempotency_key
+                && let Some(known) = self.inner.store.run_by_key(&run.workflow, key).await?
+            {
+                // The same start again: its run, whatever became of it.
+                if same_json(&known.payload, &run.payload) {
+                    return self.summary(&known).await;
+                }
+                return Err(WorkflowError::Conflict(format!(
+                    "The idempotency key `{key}` already started {} with other values.",
+                    known.run_id
+                )));
+            }
+            let refused = self.queue_full(definition).await?;
             let slot = start
                 .slot
                 .as_ref()
@@ -897,7 +1154,7 @@ impl WorkflowService {
                 Some(reason) if slot.is_some() => {
                     run.status = WorkflowRunStatus::Failed;
                     run.detail = Some(format!("This scheduled run did not start: {reason}"));
-                    run.finished_at = Some(now);
+                    run.finished_at = Some(run.created_at);
                     self.inner.store.insert_run_with_slot(&run, slot).await?;
                     // A schedule blocked for a night must not pile up rows
                     // past the history's limit.
@@ -954,41 +1211,155 @@ impl WorkflowService {
             }
             Err(AnswerError::Store(error)) => return Err(WorkflowError::Internal(error)),
         }
-        let workflow = self.inner.store.run(run_id).await?.map(|run| run.workflow);
-        let wake = lock(&self.inner.drivers)
-            .get(run_id)
-            .map(|driver| Arc::clone(&driver.wake));
-        match (wake, &workflow) {
-            (Some(wake), _) => wake.notify_one(),
-            (None, Some(workflow)) => self.spawn_driver(run_id.clone(), workflow.clone()),
-            (None, None) => {}
+        self.move_on(run_id).await
+    }
+
+    /// Lets a run whose wait just ended continue.
+    async fn move_on(&self, run_id: &WorkflowRunId) -> Result<()> {
+        let run = self.inner.store.run(run_id).await?;
+        // Only an admitted run may get a driver here: one for a queued run
+        // would be in the way of the driver its admission starts.
+        if !self.wake(run_id)
+            && let Some(run) = &run
+            && matches!(
+                run.status,
+                WorkflowRunStatus::Running | WorkflowRunStatus::Waiting
+            )
+        {
+            self.spawn_driver(run_id.clone(), run.workflow.clone());
         }
         self.emit(
             WorkflowChangeReason::Run,
-            workflow.as_deref(),
+            run.as_ref().map(|run| run.workflow.as_str()),
             Some(run_id),
             None,
         );
         Ok(())
     }
 
-    /// Cancels a run, ending its command or stopping its agent turn.
+    /// Makes a run's driver read its run again. False when it has none.
+    fn wake(&self, run_id: &WorkflowRunId) -> bool {
+        let wake = lock(&self.inner.drivers)
+            .get(run_id)
+            .map(|driver| Arc::clone(&driver.wake));
+        match wake {
+            Some(wake) => {
+                wake.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sends a run a signal. The payload is checked against the fields the
+    /// run's own definition gives. A signal that comes before its step is
+    /// reached, or while the run is queued, is kept for it.
+    pub async fn signal(&self, request: SignalRequest) -> Result<()> {
+        self.require_on()?;
+        let SignalRequest {
+            run_id,
+            name,
+            payload,
+            signal_id,
+            untrusted,
+        } = request;
+        let run = self.known_run(&run_id).await?;
+        let definition = definition::parse(&run.workflow, &run.definition).map_err(|error| {
+            WorkflowError::Conflict(format!(
+                "The definition this run started with cannot be read: {error}"
+            ))
+        })?;
+        let mut steps = Vec::new();
+        let mut fields: &[WorkflowSignalField] = &[];
+        for (index, step) in definition.steps.iter().enumerate() {
+            if let Action::Signal(signal) = &step.action
+                && signal.name == name
+            {
+                steps.push(index);
+                fields = &signal.fields;
+            }
+        }
+        if steps.is_empty() {
+            return Err(WorkflowError::Invalid(format!(
+                "{} waits for no signal called `{name}`.",
+                run.title
+            )));
+        }
+        check_signal(fields, &payload).map_err(WorkflowError::Invalid)?;
+        let payload = Value::Object(payload).to_string();
+        if payload.len() > MAX_SIGNAL_BYTES {
+            return Err(WorkflowError::Invalid(format!(
+                "The signal is larger than {} KiB.",
+                MAX_SIGNAL_BYTES / 1024
+            )));
+        }
+        let signal = NewSignal {
+            signal_id: sender_key("signal id", signal_id)?
+                .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
+            name,
+            payload,
+            untrusted,
+        };
+        match self
+            .inner
+            .store
+            .signal(&run_id, &signal, &steps, self.now())
+            .await
+        {
+            Ok(()) => self.move_on(&run_id).await,
+            Err(SignalError::NotWaiting) => Err(WorkflowError::Conflict(format!(
+                "This run has ended or is past every step that waits for `{}`.",
+                signal.name
+            ))),
+            Err(SignalError::AlreadySent) => Err(WorkflowError::Conflict(format!(
+                "`{}` was already sent and this run has not read it yet.",
+                signal.name
+            ))),
+            Err(SignalError::IdReused) => Err(WorkflowError::Conflict(format!(
+                "The signal id `{}` was already used for another signal.",
+                signal.signal_id
+            ))),
+            Err(SignalError::Store(error)) => Err(WorkflowError::Internal(error)),
+        }
+    }
+
+    /// Cancels a run and the runs it started, ending their commands or
+    /// stopping their agent turns.
     ///
-    /// The run is cancelled at once, but its slot stays taken until its
+    /// The runs are cancelled at once, but each slot stays taken until its
     /// driver has ended the command or the turn: the next run never starts
     /// beside a command that is still writing.
     pub async fn cancel(&self, run_id: &WorkflowRunId) -> Result<()> {
-        let run = self.inner.store.run(run_id).await?.ok_or_else(|| {
-            WorkflowError::NotFound(format!(
-                "No workflow run `{run_id}` exists on this computer."
-            ))
-        })?;
-        if self.inner.store.cancel(run_id, self.now()).await?.is_none() {
+        let run = self.known_run(run_id).await?;
+        let cancelled = self.inner.store.cancel(run_id, self.now()).await?;
+        if cancelled.is_empty() {
             return Err(WorkflowError::Conflict(
                 "This run has already ended.".into(),
             ));
         }
-        let driver = lock(&self.inner.drivers).get(run_id).map(|driver| {
+        let mut workflows = BTreeSet::new();
+        for ended in cancelled {
+            self.halt_cancelled(&ended).await;
+            self.emit(
+                WorkflowChangeReason::Run,
+                Some(&ended.workflow),
+                Some(&ended.run_id),
+                None,
+            );
+            workflows.insert(ended.workflow);
+        }
+        if let Some(parent) = &run.parent {
+            self.wake(&parent.run_id);
+        }
+        for workflow in workflows {
+            self.prune_and_pump(&workflow).await;
+        }
+        Ok(())
+    }
+
+    /// Ends what a run cancelled in the store is still doing.
+    async fn halt_cancelled(&self, run: &CancelledRun) {
+        let driver = lock(&self.inner.drivers).get(&run.run_id).map(|driver| {
             (
                 driver.cancel.clone(),
                 Arc::clone(&driver.wake),
@@ -999,35 +1370,31 @@ impl WorkflowService {
             shell_cancel.store(true, Ordering::SeqCst);
             let _ = cancel.send(true);
             wake.notify_one();
-        } else if let Some(step) = self.inner.store.step(run_id, run.step_index).await?
-            && let Some(thread_id) = step.thread_id
-            && step.kind == Some(rein_protocol::WorkflowStepKind::Agent)
-        {
-            // A held run (workflows off) has no driver; its agent turn may
-            // still be going.
-            if let Err(error) = self.inner.agents.stop(&ThreadId::new(thread_id)).await {
-                tracing::warn!(%error, run = %run_id, "could not stop a held workflow run's agent turn");
-            }
+            return;
         }
-        self.emit(
-            WorkflowChangeReason::Run,
-            Some(&run.workflow),
-            Some(run_id),
-            None,
-        );
-        self.prune_and_pump(&run.workflow).await;
-        Ok(())
+        // A held run (workflows off) has no driver; its agent turn may still
+        // be going.
+        let step = match self.inner.store.step(&run.run_id, run.step_index).await {
+            Ok(step) => step,
+            Err(error) => {
+                tracing::warn!(%error, run = %run.run_id, "could not read a cancelled workflow run's step");
+                return;
+            }
+        };
+        if let Some(step) = step
+            && step.kind == Some(WorkflowStepKind::Agent)
+            && let Some(work) = AgentWork::of(&step)
+            && let Err(error) = self.inner.agents.stop(&work).await
+        {
+            tracing::warn!(%error, run = %run.run_id, "could not stop a held workflow run's agent turn");
+        }
     }
 
     /// Runs a failed run's failed step again, through the same queue as a
     /// new start and within the same cap.
     pub async fn retry(&self, run_id: &WorkflowRunId) -> Result<()> {
         self.require_on()?;
-        let run = self.inner.store.run(run_id).await?.ok_or_else(|| {
-            WorkflowError::NotFound(format!(
-                "No workflow run `{run_id}` exists on this computer."
-            ))
-        })?;
+        let run = self.known_run(run_id).await?;
         {
             let _admission = self.inner.admit.lock().await;
             if run.status == WorkflowRunStatus::Failed {
@@ -1058,6 +1425,76 @@ impl WorkflowService {
             None,
         );
         Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // A workflow's stored values
+    // ------------------------------------------------------------------
+
+    /// One value a workflow keeps between runs.
+    pub async fn stored_value(&self, workflow: &str, key: &str) -> Result<Option<String>> {
+        self.known_workflow(workflow)?;
+        Ok(self.inner.store.value(workflow, key).await?)
+    }
+
+    /// A workflow's stored values whose keys start with `prefix`, by key.
+    pub async fn stored_values(
+        &self,
+        workflow: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>> {
+        self.known_workflow(workflow)?;
+        Ok(self.inner.store.values(workflow, prefix).await?)
+    }
+
+    /// Stores a value under a key, replacing the one it had.
+    pub async fn store_value(&self, workflow: &str, key: &str, value: &str) -> Result<()> {
+        self.require_on()?;
+        self.known_workflow(workflow)?;
+        let valid = (1..=MAX_SENDER_KEY_CHARS).contains(&key.len())
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'));
+        if !valid {
+            return Err(WorkflowError::Invalid(format!(
+                "A key is 1 to {MAX_SENDER_KEY_CHARS} letters, digits or - _ . / :."
+            )));
+        }
+        if value.len() > MAX_STORED_VALUE_BYTES {
+            return Err(WorkflowError::Invalid(format!(
+                "The value is larger than {} KiB.",
+                MAX_STORED_VALUE_BYTES / 1024
+            )));
+        }
+        let stored = self
+            .inner
+            .store
+            .set_value(workflow, key, value, MAX_STORED_VALUES, self.now())
+            .await?;
+        if !stored {
+            return Err(WorkflowError::Conflict(format!(
+                "{workflow} already keeps {MAX_STORED_VALUES} values. Delete one first."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Deletes a stored value. False when there was none.
+    pub async fn delete_stored_value(&self, workflow: &str, key: &str) -> Result<bool> {
+        self.require_on()?;
+        self.known_workflow(workflow)?;
+        Ok(self.inner.store.delete_value(workflow, key).await?)
+    }
+
+    /// Whether the folder has this workflow, usable or not.
+    fn known_workflow(&self, workflow: &str) -> Result<()> {
+        if lock(&self.inner.defs).contains_key(workflow) {
+            Ok(())
+        } else {
+            Err(WorkflowError::NotFound(format!(
+                "No workflow named `{workflow}` is in the workflows folder."
+            )))
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1093,14 +1530,16 @@ impl WorkflowService {
             }
         };
         for stop in stops {
-            let thread_id = ThreadId::new(stop.thread_id);
-            if !self.inner.agents.exists(&thread_id).await {
+            let work = AgentWork::read(&stop.thread_id, stop.work.as_deref());
+            // Another computer continues nothing of ours, and must not hold
+            // up the start of this one.
+            if work.computer.is_some() || !self.inner.agents.exists(&work).await {
                 continue;
             }
-            if let Err(error) = self.inner.agents.forget_restart(&thread_id).await {
+            if let Err(error) = self.inner.agents.forget_restart(&work).await {
                 tracing::warn!(%error, run = %stop.run_id, "a cancelled workflow turn may be continued after the restart");
             }
-            if let Err(error) = self.inner.agents.stop(&thread_id).await {
+            if let Err(error) = self.inner.agents.stop(&work).await {
                 tracing::warn!(%error, run = %stop.run_id, "a cancelled workflow turn could not be stopped");
             }
         }
@@ -1128,25 +1567,23 @@ impl WorkflowService {
         }
         // Held before the task runs, so a daemon that opens Workflows before
         // its ticker never fires the cancelled turn's resume (ADR-152).
-        self.inner
-            .agents
-            .hold_resumes(&ThreadId::new(stop.thread_id.clone()));
+        let work = AgentWork::read(&stop.thread_id, stop.work.as_deref());
+        self.inner.agents.hold_resumes(&work);
         let generation = self.inner.generations.fetch_add(1, Ordering::Relaxed);
         let (cancel, cancel_rx) = watch::channel(false);
         let service = self.clone();
         let task = {
             let stop = stop.clone();
             tokio::spawn(async move {
-                let thread_id = ThreadId::new(stop.thread_id.clone());
                 let agents = &service.inner.agents;
-                let settled = if agents.exists(&thread_id).await {
+                let settled = if agents.exists(&work).await {
                     // Forgotten before the stop is cleared, so the daemon's
                     // continuation never finds the mark once the slot is free.
-                    if let Err(error) = agents.forget_restart(&thread_id).await {
+                    if let Err(error) = agents.forget_restart(&work).await {
                         tracing::warn!(%error, run = %stop.run_id, "a cancelled workflow turn may be continued after the restart");
                     }
                     service
-                        .halt_agent(&stop.run_id, &stop.workflow, &thread_id, &cancel_rx)
+                        .halt_agent(&stop.run_id, &stop.workflow, &work, &cancel_rx, None)
                         .await
                 } else {
                     true
@@ -1158,7 +1595,7 @@ impl WorkflowService {
                     tracing::warn!(%error, run = %stop.run_id, "could not forget a finished workflow stop");
                 }
                 if settled {
-                    agents.release_resumes(&thread_id);
+                    agents.release_resumes(&work);
                 }
                 {
                     let mut drivers = lock(&service.inner.drivers);
@@ -1289,6 +1726,12 @@ impl WorkflowService {
                         return;
                     }
                 };
+                // Its slot is free, so a parent waiting for it can go on.
+                if let Ok(Some(run)) = service.inner.store.run(&run_id).await
+                    && let Some(parent) = &run.parent
+                {
+                    service.wake(&parent.run_id);
+                }
                 service.prune_and_pump(&workflow).await;
                 // A retry that landed while this driver was on its way out
                 // found it still registered and started nothing; pick the run
@@ -1382,7 +1825,7 @@ impl WorkflowService {
                         output: row.output.clone(),
                         exit_code: row.exit_code,
                         choice: row.choice.clone(),
-                        thread: row.thread_id.clone(),
+                        thread: row.local_thread(),
                         status: status.as_str().to_owned(),
                         error: row.error.clone(),
                     },
@@ -1452,6 +1895,317 @@ impl WorkflowService {
         Some(saved && !terminal)
     }
 
+    /// [`Self::finish_step`] for work a `retry` may run again: a failure with
+    /// attempts left saves when the next one starts instead of failing the
+    /// run.
+    async fn finish_attempt(
+        &self,
+        run: &RunRow,
+        row: &StepRow,
+        step: &definition::Step,
+        outcome: StepOutcome,
+    ) -> Option<bool> {
+        let policy = step.retry.as_ref().filter(|policy| {
+            outcome.run_status == WorkflowRunStatus::Failed && row.attempt < policy.attempts
+        });
+        let Some(policy) = policy else {
+            return self.finish_step(run, row, outcome).await;
+        };
+        let wake_at = later(self.now(), policy.pause_after(row.attempt));
+        let saved = self
+            .durably("retry", || {
+                self.inner
+                    .store
+                    .step_retry(&run.run_id, row, &outcome, wake_at, self.now())
+            })
+            .await?;
+        if saved {
+            self.emit(
+                WorkflowChangeReason::Run,
+                Some(&run.workflow),
+                Some(&run.run_id),
+                None,
+            );
+        }
+        Some(saved)
+    }
+
+    /// Checkpoints that a step started and tells clients. `None` when it
+    /// could not be saved, `Some(false)` when the run is no longer active.
+    async fn begin_step(&self, run: &RunRow, row: &StepRow) -> Option<bool> {
+        let started = self
+            .durably("step start", || {
+                self.inner.store.step_started(&run.run_id, row, self.now())
+            })
+            .await?;
+        if started {
+            self.emit(
+                WorkflowChangeReason::Run,
+                Some(&run.workflow),
+                Some(&run.run_id),
+                None,
+            );
+        }
+        Some(started)
+    }
+
+    /// Waits until the run should be read again: something woke it, it was
+    /// cancelled, or `until` came. The wall clock decides, and it is read at
+    /// least once a minute, so a computer that slept, or whose clock was set,
+    /// is not late by more. False when the driver is being dropped.
+    async fn pause(
+        &self,
+        cancel: &watch::Receiver<bool>,
+        wake: &Notify,
+        until: Option<DateTime<Utc>>,
+    ) -> bool {
+        let mut cancel = cancel.clone();
+        let nap = until
+            .and_then(|at| (at - self.now()).to_std().ok())
+            .unwrap_or_default()
+            .clamp(Duration::from_millis(1), IDLE_WAKE);
+        tokio::select! {
+            () = wake.notified() => true,
+            changed = cancel.changed() => changed.is_ok(),
+            () = tokio::time::sleep(nap), if until.is_some() => true,
+        }
+    }
+
+    /// Waits for the answer or the signal a step is open for, or ends the
+    /// step when its time is up. The run is read again after either; `Some`
+    /// ends the driver.
+    async fn wait_for_outside(
+        &self,
+        run: &RunRow,
+        row: &StepRow,
+        timed_out: impl FnOnce() -> StepOutcome,
+        cancel: &watch::Receiver<bool>,
+        wake: &Notify,
+    ) -> Option<DriveEnd> {
+        if row.wake_at.is_some_and(|at| self.now() >= at) {
+            // Refused by the store when an answer or a signal landed first.
+            return match self.finish_step(run, row, timed_out()).await {
+                Some(_) => None,
+                None => Some(DriveEnd::Stranded),
+            };
+        }
+        if self.pause(cancel, wake, row.wake_at).await {
+            None
+        } else {
+            Some(DriveEnd::Held)
+        }
+    }
+
+    /// How a wait that ran out ends its step.
+    fn waited_out(
+        step: &definition::Step,
+        limit: Option<WaitLimit>,
+        what: &str,
+        index: usize,
+    ) -> StepOutcome {
+        let error = match limit {
+            Some(limit) => format!("{what} within {}.", describe_duration(limit.timeout)),
+            None => format!("{what} in time."),
+        };
+        if limit.is_some_and(|limit| limit.carry_on) {
+            StepOutcome {
+                status: WorkflowStepStatus::Skipped,
+                error: Some(error),
+                ..Self::succeeded(None, None, index)
+            }
+        } else {
+            Self::failed(step, error, None, None, index)
+        }
+    }
+
+    /// When a `sleep` step ends.
+    fn sleep_end(
+        &self,
+        sleep: &SleepStep,
+        context: &Context,
+    ) -> std::result::Result<DateTime<Utc>, String> {
+        let now = self.now();
+        match sleep {
+            SleepStep::For(duration) => {
+                let duration = context.render(duration, Mode::Plain)?;
+                definition::parse_wait(duration.trim())
+                    .map(|wait| later(now, wait))
+                    .map_err(|error| format!("`duration`: {error}"))
+            }
+            SleepStep::Until(until) => {
+                let until = context.render(until, Mode::Plain)?;
+                let at = definition::parse_moment(&until)
+                    .map_err(|error| format!("`until`: {error}"))?;
+                if at > later(now, definition::MAX_WAIT) {
+                    return Err(format!(
+                        "`until`: {at} is more than {} days away.",
+                        definition::MAX_WAIT.as_secs() / 86_400
+                    ));
+                }
+                Ok(at)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Child runs
+    // ------------------------------------------------------------------
+
+    /// Starts a `workflow` step's child and checkpoints the step as waiting
+    /// for it. False when the run is no longer active.
+    async fn start_child(
+        &self,
+        run: &RunRow,
+        row: &mut StepRow,
+        call: &CallStep,
+        context: &Context,
+    ) -> Result<bool> {
+        let unsaved = || WorkflowError::Internal("the child run could not be saved".into());
+        // The person may have retried the last attempt's run itself. Its work
+        // counts: the step takes it over instead of starting everything again.
+        if let Some(last) = self
+            .inner
+            .store
+            .latest_child(&run.run_id, row.step_index)
+            .await?
+            && !matches!(
+                last.status,
+                WorkflowRunStatus::Failed | WorkflowRunStatus::Cancelled
+            )
+        {
+            row.child_run_id = Some(last.run_id);
+            return self.begin_step(run, row).await.ok_or_else(unsaved);
+        }
+        self.rescan().await;
+        let (definition, source) = self.usable(&call.workflow)?;
+        let above = self.names_above(run).await?;
+        if above.contains(&call.workflow) {
+            return Err(WorkflowError::Invalid(format!(
+                "`{}` would run itself ({} → {}).",
+                call.workflow,
+                above.join(" → "),
+                call.workflow
+            )));
+        }
+        if above.len() >= MAX_NESTING {
+            return Err(WorkflowError::Invalid(format!(
+                "Workflows may run each other at most {MAX_NESTING} deep."
+            )));
+        }
+        let mut values = BTreeMap::new();
+        for (key, template) in &call.payload {
+            let value = context
+                .render(template, Mode::Plain)
+                .map_err(|error| WorkflowError::Invalid(format!("`payload.{key}`: {error}")))?;
+            values.insert(key.clone(), value);
+        }
+        let payload = Self::form_payload(&definition, &values)?;
+        let parent = ParentRef {
+            run_id: run.run_id.clone(),
+            step_id: row.step_id.clone(),
+            step_index: row.step_index,
+        };
+        let mut child = self.new_run(
+            &definition,
+            source,
+            Value::Object(payload),
+            &StartOptions {
+                // What reached the parent can reach the child's prompts.
+                untrusted: run.untrusted,
+                tags: run.tags.clone(),
+                parent: Some(parent.clone()),
+                ..StartOptions::new(WorkflowTrigger::Workflow)
+            },
+        );
+        child.subject = child.subject.or_else(|| run.subject.clone());
+        {
+            let _admission = self.inner.admit.lock().await;
+            self.require_on()?;
+            if let Some(reason) = self.queue_full(&definition).await? {
+                return Err(WorkflowError::Conflict(reason));
+            }
+            row.child_run_id = Some(child.run_id.clone());
+            let row = &*row;
+            let saved = self
+                .durably("child run", || {
+                    self.inner
+                        .store
+                        .insert_child(&child, &parent, row, self.now())
+                })
+                .await
+                .ok_or_else(unsaved)?;
+            if !saved {
+                return Ok(false);
+            }
+            self.pump_locked(&definition.name).await;
+        }
+        for started in [&child, run] {
+            self.emit(
+                WorkflowChangeReason::Run,
+                Some(&started.workflow),
+                Some(&started.run_id),
+                None,
+            );
+        }
+        Ok(true)
+    }
+
+    /// The workflows of a run and of every run above it, the topmost first.
+    async fn names_above(&self, run: &RunRow) -> Result<Vec<String>> {
+        let mut names = vec![run.workflow.clone()];
+        let mut parent = run.parent.clone();
+        while let Some(above) = parent {
+            if names.len() > MAX_NESTING {
+                break;
+            }
+            // A run above can be gone when a child is retried by itself long
+            // after its parent ended.
+            let Some(above) = self.inner.store.run(&above.run_id).await? else {
+                break;
+            };
+            names.push(above.workflow);
+            parent = above.parent;
+        }
+        names.reverse();
+        Ok(names)
+    }
+
+    /// Whether a run, or a cancelled run below it, still has a command or a
+    /// turn to stop.
+    async fn still_stopping(&self, run_id: &WorkflowRunId) -> bool {
+        if lock(&self.inner.drivers).contains_key(run_id) {
+            return true;
+        }
+        self.child_still_stopping(run_id).await
+    }
+
+    async fn child_still_stopping(&self, run_id: &WorkflowRunId) -> bool {
+        match self.inner.store.cancelled_below(run_id).await {
+            Ok(below) => {
+                let drivers = lock(&self.inner.drivers);
+                below.iter().any(|run_id| drivers.contains_key(run_id))
+            }
+            Err(error) => {
+                tracing::warn!(%error, run = %run_id, "could not read the runs a workflow run started");
+                false
+            }
+        }
+    }
+
+    /// What a child run that ended well hands its parent: the reason it
+    /// stopped, or its last step's output.
+    async fn result_of(&self, child: &RunRow) -> Result<Option<String>> {
+        if child.status == WorkflowRunStatus::Stopped {
+            return Ok(child.detail.clone());
+        }
+        let steps = self.inner.store.steps(&child.run_id).await?;
+        Ok(steps
+            .into_iter()
+            .rev()
+            .filter(|step| step.status == Some(WorkflowStepStatus::Succeeded))
+            .find_map(|step| step.output))
+    }
+
     /// [`Self::finish_step`] for a step that ends the driver's work.
     async fn finish_and_end(&self, run: &RunRow, step: &StepRow, outcome: StepOutcome) -> DriveEnd {
         match self.finish_step(run, step, outcome).await {
@@ -1503,25 +2257,26 @@ impl WorkflowService {
         &self,
         run_id: &WorkflowRunId,
         workflow: &str,
-        thread_id: &ThreadId,
+        work: &AgentWork,
         cancel: &watch::Receiver<bool>,
+        lookup_error: Option<&str>,
     ) -> bool {
         let mut cancel = cancel.clone();
         let mut noted = false;
         // No resume continues the turn while it is being stopped, even one a
         // resync retry restores; the stop cancels it instead (ADR-152).
-        self.inner.agents.hold_resumes(thread_id);
+        self.inner.agents.hold_resumes(work);
         loop {
-            let stopped = self.inner.agents.stop(thread_id).await;
+            let stopped = self.inner.agents.stop(work).await;
             match self
                 .inner
                 .agents
-                .settle(thread_id, &mut cancel, STOP_PATIENCE)
+                .settle(work, &mut cancel, STOP_PATIENCE)
                 .await
             {
                 None => return false,
                 Some(true) => {
-                    self.inner.agents.release_resumes(thread_id);
+                    self.inner.agents.release_resumes(work);
                     if noted {
                         self.note(run_id, workflow, None).await;
                     }
@@ -1537,6 +2292,12 @@ impl WorkflowService {
                         }
                         Ok(()) => "The agent's turn has not stopped yet. The next run starts once it ends."
                             .to_owned(),
+                    };
+                    let detail = match lookup_error {
+                        Some(reason) => {
+                            format!("Could not confirm the agent's status: {reason}. {detail}")
+                        }
+                        None => detail,
                     };
                     self.note(run_id, workflow, Some(detail)).await;
                     noted = true;
@@ -1603,6 +2364,16 @@ impl WorkflowService {
             };
             let ended = DriveEnd::Ended(run.workflow.clone());
             if run.status.is_terminal() {
+                // A run cancelled with the runs it started keeps its slot
+                // until their commands and turns have ended too.
+                while run.status == WorkflowRunStatus::Cancelled
+                    && self.child_still_stopping(run_id).await
+                {
+                    if self.closed() {
+                        return DriveEnd::Held;
+                    }
+                    tokio::time::sleep(CHILD_STOP_CHECK).await;
+                }
                 return ended;
             }
             if run.status == WorkflowRunStatus::Queued {
@@ -1702,6 +2473,32 @@ impl WorkflowService {
                     }
                 }
             }
+
+            // A failed attempt with another to come: wait for its time, then
+            // start over as a new attempt.
+            let existing = match existing {
+                Some(failed)
+                    if step.retry.is_some()
+                        && failed.status == Some(WorkflowStepStatus::Waiting) =>
+                {
+                    if failed.wake_at.is_some_and(|at| self.now() < at) {
+                        if !self.pause(&cancel, &wake, failed.wake_at).await {
+                            return DriveEnd::Held;
+                        }
+                        continue;
+                    }
+                    row = StepRow {
+                        step_index: index,
+                        step_id: step.id.clone(),
+                        kind: Some(step.kind()),
+                        attempt: failed.attempt.max(1) + 1,
+                        ..StepRow::default()
+                    };
+                    None
+                }
+                existing => existing,
+            };
+            row.attempt = row.attempt.max(1);
 
             match &step.action {
                 Action::Stop { reason } => {
@@ -1811,9 +2608,15 @@ impl WorkflowService {
                     let end = tokio::task::spawn_blocking(move || shell::run_blocking(&job, &flag))
                         .await
                         .unwrap_or_else(|error| shell::ShellEnd::Failed(error.to_string()));
+                    // `continue_on_error` is for the last attempt; the ones
+                    // before it are worth trying again.
+                    let last = step
+                        .retry
+                        .as_ref()
+                        .is_none_or(|policy| row.attempt >= policy.attempts);
                     let outcome = match end {
                         shell::ShellEnd::Exited { code, output } => {
-                            if code == 0 || shell.continue_on_error {
+                            if code == 0 || (shell.continue_on_error && last) {
                                 Self::succeeded(Some(output), Some(code), index)
                             } else {
                                 Self::failed(
@@ -1840,102 +2643,23 @@ impl WorkflowService {
                             Self::failed(step, error, None, None, index)
                         }
                     };
-                    match self.finish_step(&run, &row, outcome).await {
+                    match self.finish_attempt(&run, &row, step, outcome).await {
                         Some(true) => {}
                         Some(false) => return ended,
                         None => return DriveEnd::Stranded,
                     }
                 }
                 Action::Agent(agent) => {
-                    let thread_id = match existing.as_ref().and_then(|row| row.thread_id.clone()) {
-                        Some(thread_id) => ThreadId::new(thread_id),
-                        None => {
-                            let thread_id = ThreadId::new_uuid_v7();
-                            row.thread_id = Some(thread_id.as_str().to_owned());
-                            row.status = Some(WorkflowStepStatus::Running);
-                            row.started_at = Some(self.now());
-                            let started = self
-                                .durably("step start", || {
-                                    self.inner.store.step_started(run_id, &row, self.now())
-                                })
-                                .await;
-                            match started {
-                                Some(true) => {}
-                                Some(false) => return ended,
-                                None => return DriveEnd::Stranded,
-                            }
-                            self.emit(
-                                WorkflowChangeReason::Run,
-                                Some(&run.workflow),
-                                Some(run_id),
-                                None,
-                            );
-                            thread_id
-                        }
+                    let turn = agent_drive::AgentTurn {
+                        run: &run,
+                        step,
+                        agent,
+                        context: &context,
+                        cancel: &cancel,
+                        shell_cancel: &shell_cancel,
                     };
-                    row.thread_id = Some(thread_id.as_str().to_owned());
-                    if Self::cancelled(&cancel, &shell_cancel) {
-                        // A resumed step's thread may already be working.
-                        if self.inner.agents.exists(&thread_id).await
-                            && !self
-                                .halt_agent(run_id, &run.workflow, &thread_id, &cancel)
-                                .await
-                        {
-                            return DriveEnd::Held;
-                        }
-                        return ended;
-                    }
-                    if !self.inner.agents.exists(&thread_id).await {
-                        let started = match context.render(&agent.prompt, Mode::Prompt) {
-                            Ok(prompt) => self.inner.agents.start(&thread_id, agent, prompt).await,
-                            Err(error) => Err(format!("`prompt`: {error}")),
-                        };
-                        if let Err(error) = started {
-                            return self
-                                .finish_and_end(
-                                    &run,
-                                    &row,
-                                    Self::failed(step, error, None, None, index),
-                                )
-                                .await;
-                        }
-                    }
-                    // The limit counts from the step's durable start, so a
-                    // restart (an update, say) never gives a resumed step its
-                    // full time again; the time the daemon was down counts.
-                    let remaining = remaining_time(agent.timeout, row.started_at, self.now());
-                    let end = self
-                        .inner
-                        .agents
-                        .wait(&thread_id, cancel.clone(), remaining)
-                        .await;
-                    if matches!(end, AgentEnd::TimedOut | AgentEnd::Cancelled)
-                        && !self
-                            .halt_agent(run_id, &run.workflow, &thread_id, &cancel)
-                            .await
-                    {
-                        return DriveEnd::Held;
-                    }
-                    let outcome = match end {
-                        AgentEnd::Replied(reply) => Self::succeeded(Some(reply), None, index),
-                        AgentEnd::Failed(error) => Self::failed(step, error, None, None, index),
-                        AgentEnd::TimedOut => Self::failed(
-                            step,
-                            format!(
-                                "The agent ran longer than its {} limit and its turn was stopped.",
-                                describe_duration(agent.timeout)
-                            ),
-                            None,
-                            None,
-                            index,
-                        ),
-                        AgentEnd::Cancelled => return ended,
-                        AgentEnd::Detached => return DriveEnd::Held,
-                    };
-                    match self.finish_step(&run, &row, outcome).await {
-                        Some(true) => {}
-                        Some(false) => return ended,
-                        None => return DriveEnd::Stranded,
+                    if let Some(end) = self.drive_agent(turn, existing.as_ref(), row).await {
+                        return end;
                     }
                 }
                 Action::Ask(ask) => {
@@ -1964,6 +2688,7 @@ impl WorkflowService {
                         row.ask_body = body;
                         row.ask_choices = ask.choices.clone();
                         row.started_at = Some(self.now());
+                        row.wake_at = ask.limit.map(|limit| later(self.now(), limit.timeout));
                         let started = self
                             .durably("question", || {
                                 self.inner.store.step_started(run_id, &row, self.now())
@@ -1985,27 +2710,214 @@ impl WorkflowService {
                     }
                     // Wait for an answer (the store moves the run on) or a
                     // cancel (the store ends it); either is re-read above.
-                    let mut cancel = cancel.clone();
-                    loop {
-                        tokio::select! {
-                            _ = wake.notified() => {}
-                            changed = cancel.changed() => {
-                                if changed.is_err() {
-                                    return DriveEnd::Held;
+                    let timed_out = || Self::waited_out(step, ask.limit, "Nobody answered", index);
+                    if let Some(end) = self
+                        .wait_for_outside(&run, &row, timed_out, &cancel, &wake)
+                        .await
+                    {
+                        return end;
+                    }
+                }
+                Action::Signal(signal) => {
+                    if existing.as_ref().and_then(|row| row.status)
+                        != Some(WorkflowStepStatus::Waiting)
+                    {
+                        row.status = Some(WorkflowStepStatus::Waiting);
+                        row.started_at = Some(self.now());
+                        row.wake_at = signal.limit.map(|limit| later(self.now(), limit.timeout));
+                        row.signal = Some(SignalSpec {
+                            name: signal.name.clone(),
+                            fields: signal.fields.clone(),
+                        });
+                        // One that came early is taken in the same write, so
+                        // the run is read again before it waits.
+                        match self.begin_step(&run, &row).await {
+                            Some(true) => continue,
+                            Some(false) => return ended,
+                            None => return DriveEnd::Stranded,
+                        }
+                    }
+                    let what = format!("The signal `{}` did not arrive", signal.name);
+                    let timed_out = || Self::waited_out(step, signal.limit, &what, index);
+                    if let Some(end) = self
+                        .wait_for_outside(&run, &row, timed_out, &cancel, &wake)
+                        .await
+                    {
+                        return end;
+                    }
+                }
+                Action::Sleep(sleep) => {
+                    let Some(until) = existing.as_ref().and_then(|row| row.wake_at) else {
+                        let until = match self.sleep_end(sleep, &context) {
+                            Ok(until) => until,
+                            Err(error) => {
+                                return self
+                                    .finish_and_end(
+                                        &run,
+                                        &row,
+                                        Self::failed(step, error, None, None, index),
+                                    )
+                                    .await;
+                            }
+                        };
+                        row.status = Some(WorkflowStepStatus::Waiting);
+                        row.started_at = Some(self.now());
+                        row.wake_at = Some(until);
+                        match self.begin_step(&run, &row).await {
+                            Some(true) => continue,
+                            Some(false) => return ended,
+                            None => return DriveEnd::Stranded,
+                        }
+                    };
+                    if self.now() < until {
+                        if !self.pause(&cancel, &wake, Some(until)).await {
+                            return DriveEnd::Held;
+                        }
+                        continue;
+                    }
+                    match self
+                        .finish_step(&run, &row, Self::succeeded(None, None, index))
+                        .await
+                    {
+                        Some(true) => {}
+                        Some(false) => return ended,
+                        None => return DriveEnd::Stranded,
+                    }
+                }
+                Action::Workflow(call) => {
+                    let Some(child_id) = existing.as_ref().and_then(|row| row.child_run_id.clone())
+                    else {
+                        row.status = Some(WorkflowStepStatus::Running);
+                        row.started_at = Some(self.now());
+                        row.wake_at = call.timeout.map(|limit| later(self.now(), limit));
+                        match self.start_child(&run, &mut row, call, &context).await {
+                            Ok(true) => continue,
+                            Ok(false) => return ended,
+                            Err(WorkflowError::Off) => return DriveEnd::Held,
+                            Err(WorkflowError::Internal(error)) => {
+                                tracing::warn!(%error, run = %run_id, "could not start a workflow's child run");
+                                return DriveEnd::Stranded;
+                            }
+                            Err(error) => {
+                                row.wake_at = None;
+                                let outcome =
+                                    Self::failed(step, error.to_string(), None, None, index);
+                                match self.finish_attempt(&run, &row, step, outcome).await {
+                                    Some(true) => continue,
+                                    Some(false) => return ended,
+                                    None => return DriveEnd::Stranded,
                                 }
                             }
                         }
-                        match self.inner.store.run(run_id).await {
-                            Ok(Some(current))
-                                if current.status == WorkflowRunStatus::Waiting
-                                    && current.step_index == index =>
+                    };
+                    let child = match self.inner.store.run(&child_id).await {
+                        Ok(child) => child,
+                        Err(error) => {
+                            tracing::warn!(%error, run = %run_id, "could not read a workflow's child run");
+                            return DriveEnd::Stranded;
+                        }
+                    };
+                    let overdue = row.wake_at.is_some_and(|at| self.now() >= at);
+                    let soon = later(self.now(), CHILD_STOP_CHECK);
+                    let ended_child = child
+                        .as_ref()
+                        .is_some_and(|child| child.status.is_terminal());
+                    if ended_child && self.still_stopping(&child_id).await {
+                        // The next step must not start beside a command or a
+                        // turn that is still being stopped.
+                        if !self.pause(&cancel, &wake, Some(soon)).await {
+                            return DriveEnd::Held;
+                        }
+                        continue;
+                    }
+                    let outcome = match child {
+                        None => Self::failed(
+                            step,
+                            format!("Its run {child_id} is no longer on this computer."),
+                            None,
+                            None,
+                            index,
+                        ),
+                        Some(child) if !child.status.is_terminal() => {
+                            let mut until = row.wake_at;
+                            if overdue {
+                                match self.cancel(&child_id).await {
+                                    // Ended, or it did by itself just now.
+                                    Ok(()) | Err(WorkflowError::Conflict(_)) => continue,
+                                    Err(error) => {
+                                        tracing::warn!(%error, run = %child_id, "could not cancel an overdue child run");
+                                        until = Some(soon);
+                                    }
+                                }
+                            }
+                            if !self.pause(&cancel, &wake, until).await {
+                                return DriveEnd::Held;
+                            }
+                            continue;
+                        }
+                        Some(child) => {
+                            // Saved first: once the step has its output, a
+                            // prompt could already read it.
+                            if child.untrusted
+                                && !run.untrusted
+                                && self
+                                    .durably("trust", || self.inner.store.mark_untrusted(run_id))
+                                    .await
+                                    .is_none()
                             {
-                                if self.closed() {
-                                    return DriveEnd::Held;
-                                }
+                                return DriveEnd::Stranded;
                             }
-                            _ => break,
+                            match child.status {
+                                WorkflowRunStatus::Cancelled if overdue => Self::failed(
+                                    step,
+                                    format!(
+                                        "{} ran longer than its {} limit and was cancelled.",
+                                        child.title,
+                                        describe_duration(call.timeout.unwrap_or_default())
+                                    ),
+                                    None,
+                                    None,
+                                    index,
+                                ),
+                                WorkflowRunStatus::Cancelled => {
+                                    // Someone's decision, not a failure to
+                                    // try again.
+                                    let error = format!("{} was cancelled.", child.title);
+                                    return self
+                                        .finish_and_end(
+                                            &run,
+                                            &row,
+                                            Self::failed(step, error, None, None, index),
+                                        )
+                                        .await;
+                                }
+                                WorkflowRunStatus::Failed => Self::failed(
+                                    step,
+                                    format!(
+                                        "{} failed. {}",
+                                        child.title,
+                                        child.detail.unwrap_or_default()
+                                    )
+                                    .trim_end()
+                                    .to_owned(),
+                                    None,
+                                    None,
+                                    index,
+                                ),
+                                _ => match self.result_of(&child).await {
+                                    Ok(output) => Self::succeeded(output, None, index),
+                                    Err(error) => {
+                                        tracing::warn!(%error, run = %child_id, "could not read a child run's result");
+                                        return DriveEnd::Stranded;
+                                    }
+                                },
+                            }
                         }
+                    };
+                    match self.finish_attempt(&run, &row, step, outcome).await {
+                        Some(true) => {}
+                        Some(false) => return ended,
+                        None => return DriveEnd::Stranded,
                     }
                 }
             }
@@ -2128,10 +3040,8 @@ impl WorkflowService {
                     source,
                     Value::Object(payload),
                     StartOptions {
-                        trigger: WorkflowTrigger::Schedule,
-                        untrusted: false,
                         slot: Some(slot.clone()),
-                        webhook_secret: None,
+                        ..StartOptions::new(WorkflowTrigger::Schedule)
                     },
                 )
                 .await;
@@ -2277,10 +3187,9 @@ impl WorkflowService {
             source,
             Value::Object(payload),
             StartOptions {
-                trigger: WorkflowTrigger::Webhook,
                 untrusted: true,
-                slot: None,
                 webhook_secret: Some(secret),
+                ..StartOptions::new(WorkflowTrigger::Webhook)
             },
         )
         .await
@@ -2302,6 +3211,75 @@ fn remaining_time(limit: Duration, started: Option<DateTime<Utc>>, now: DateTime
     };
     let spent = (now - started).to_std().unwrap_or(Duration::ZERO);
     limit.saturating_sub(spent)
+}
+
+/// `after` past `from`. The waits it is given are bounded far below what
+/// overflows a date.
+fn later(from: DateTime<Utc>, after: Duration) -> DateTime<Utc> {
+    chrono::Duration::from_std(after)
+        .ok()
+        .and_then(|after| from.checked_add_signed(after))
+        .unwrap_or(from)
+}
+
+/// Checks a key a sender chose; an empty one counts as none.
+fn sender_key(what: &str, key: Option<String>) -> Result<Option<String>> {
+    match key.map(|key| key.trim().to_owned()) {
+        Some(key)
+            if key.chars().count() > MAX_SENDER_KEY_CHARS || key.chars().any(char::is_control) =>
+        {
+            Err(WorkflowError::Invalid(format!(
+                "The {what} must be one line of at most {MAX_SENDER_KEY_CHARS} characters."
+            )))
+        }
+        key => Ok(key.filter(|key| !key.is_empty())),
+    }
+}
+
+/// Whether two JSON texts say the same, whatever the order of their keys.
+fn same_json(left: &str, right: &str) -> bool {
+    left == right
+        || matches!(
+            (
+                serde_json::from_str::<Value>(left),
+                serde_json::from_str::<Value>(right),
+            ),
+            (Ok(left), Ok(right)) if left == right
+        )
+}
+
+/// Checks a signal's payload against the fields its step declares.
+fn check_signal(
+    fields: &[WorkflowSignalField],
+    payload: &Map<String, Value>,
+) -> std::result::Result<(), String> {
+    if let Some(unknown) = payload
+        .keys()
+        .find(|key| !fields.iter().any(|field| &field.name == *key))
+    {
+        return Err(format!("`{unknown}` is not a field of this signal."));
+    }
+    for field in fields {
+        let value = match payload.get(&field.name) {
+            None if field.required => return Err(format!("`{}` is required.", field.name)),
+            None => continue,
+            Some(Value::Null) if !field.required => continue,
+            Some(value) => value,
+        };
+        let (fits, wanted) = match field.kind {
+            WorkflowSignalFieldKind::String => (value.is_string(), "text"),
+            WorkflowSignalFieldKind::Number => (value.is_number(), "a number"),
+            WorkflowSignalFieldKind::Integer => {
+                (value.is_i64() || value.is_u64(), "a whole number")
+            }
+            WorkflowSignalFieldKind::Boolean => (value.is_boolean(), "true or false"),
+            WorkflowSignalFieldKind::Json => (true, ""),
+        };
+        if !fits {
+            return Err(format!("`{}` must be {wanted}.", field.name));
+        }
+    }
+    Ok(())
 }
 
 fn describe_duration(duration: Duration) -> String {
@@ -2385,7 +3363,73 @@ fn read_definitions(dir: &Path) -> BTreeMap<String, Loaded> {
             },
         );
     }
+    check_calls(&mut out);
     out
+}
+
+/// Refuses a file whose `workflow` steps name a workflow that is not there,
+/// or lead back to itself. A child whose own file is broken is only reported
+/// on that file; the step fails until it is fixed.
+fn check_calls(loaded: &mut BTreeMap<String, Loaded>) {
+    let calls: BTreeMap<String, Vec<(String, String)>> = loaded
+        .iter()
+        .filter_map(|(name, entry)| {
+            let definition = entry.result.as_ref().ok()?;
+            let calls = definition
+                .steps
+                .iter()
+                .filter_map(|step| match &step.action {
+                    Action::Workflow(call) => Some((step.id.clone(), call.workflow.clone())),
+                    _ => None,
+                })
+                .collect();
+            Some((name.clone(), calls))
+        })
+        .collect();
+    for (name, steps) in &calls {
+        let problem = steps.iter().find_map(|(step, child)| {
+            if !loaded.contains_key(child) {
+                return Some(format!(
+                    "Step `{step}`: no workflow named `{child}` is in the workflows folder."
+                ));
+            }
+            let path = call_path(&calls, child, name)?;
+            Some(format!(
+                "Step `{step}`: the workflow would run itself ({name} → {}).",
+                path.join(" → ")
+            ))
+        });
+        if let Some(problem) = problem
+            && let Some(entry) = loaded.get_mut(name)
+        {
+            entry.result = Err(problem);
+        }
+    }
+}
+
+/// The workflows a chain of `workflow` steps goes through from `from` to
+/// `to`, both included.
+fn call_path(
+    calls: &BTreeMap<String, Vec<(String, String)>>,
+    from: &str,
+    to: &str,
+) -> Option<Vec<String>> {
+    let mut seen = HashSet::from([from.to_owned()]);
+    let mut paths = VecDeque::from([vec![from.to_owned()]]);
+    while let Some(path) = paths.pop_front() {
+        let last = path.last()?;
+        if last == to {
+            return Some(path);
+        }
+        for (_, child) in calls.get(last).into_iter().flatten() {
+            if seen.insert(child.clone()) {
+                let mut longer = path.clone();
+                longer.push(child.clone());
+                paths.push_back(longer);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -151,6 +151,7 @@ jobs:
               - 'crates/rein-port-forward/**'
               - 'crates/rein-shell-env/**'
               - 'crates/rein-log-file/**'
+              - 'crates/rein-managed-policy/**'
               # Interface updates: the publish script is checked with the
               # phone crate's verifier (ADR-120).
               - 'scripts/ota-fingerprint.mjs'
@@ -352,6 +353,23 @@ jobs:
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest@0.9.154
+      # Save the generator's output even if a later integration test fails.
+      # The freshness check below still requires committing the updated files.
+      - name: Generate TypeScript bindings
+        id: bindings
+        run: |
+          cargo nextest run -p rein-protocol --features ts --test bindings --locked --profile ci
+          if [ -n "$(git status --porcelain -- apps/ui/src/gen)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save updated TypeScript bindings
+        if: steps.bindings.outputs.changed == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: typescript-bindings
+          path: apps/ui/src/gen/*.ts
+          if-no-files-found: error
+          retention-days: 3
       # nextest runs each test in its own process, so without a prebuilt path
       # all 27 ACP fixture tests each invoke `cargo build` and contend on its
       # lock. Build the fixture once here and pass it via REIN_AGY_FIXTURE.
@@ -370,10 +388,6 @@ jobs:
         env:
           REIN_TEST_DATABASE_URL: postgres://rein:rein-test-password@127.0.0.1:5432/rein
       - run: cargo test --workspace --locked --doc
-      # The `bindings` test regenerates apps/ui/src/gen. Any change it leaves
-      # behind means the committed bindings are stale (what
-      # scripts/check-bindings.sh checks locally).
-      - run: cargo nextest run -p rein-protocol --features ts --test bindings --locked --profile ci
       - name: TypeScript bindings are current
         run: |
           if [ -n "$(git status --porcelain -- apps/ui/src/gen)" ]; then

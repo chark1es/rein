@@ -691,6 +691,66 @@ pub struct OutsideAgentSettings {
 pub struct AgentToolSettings {
     /// Per-harness overrides; a missing entry means enabled.
     pub enabled: McpEnabledMatrix,
+    /// Allow full-access agents to review and merge PRs in their checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub forge_actions: Option<bool>,
+    /// Allow local coordination and sharing thread lists with opted-in linked computers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thread_coordination: Option<bool>,
+    /// Register, create and update projects and checkouts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_management: Option<bool>,
+    /// Manage computer preferences, linked machines and MCP servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_management: Option<bool>,
+    /// Move conversations, transfer them between machines and import them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thread_moves: Option<bool>,
+    /// Change the app theme and sidebar preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub app_appearance: Option<bool>,
+    /// Publish content to home screen widgets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub home_widgets: Option<bool>,
+    /// Read and change tracker issues for this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub issue_actions: Option<bool>,
+    /// Allow access to durable workflows while the Labs switch is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_actions: Option<bool>,
+}
+
+/// Separate grants for tools that act beyond an individual conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentCapability {
+    /// Repository actions, including review and merge.
+    ForgeActions,
+    /// Read and control independent conversations.
+    ThreadCoordination,
+    /// Register, create and update projects and checkouts.
+    ProjectManagement,
+    /// Manage computer preferences, linked machines and MCP servers.
+    EnvironmentManagement,
+    /// Move conversations, transfer them between machines and import them.
+    ThreadMoves,
+    /// Change the app theme and sidebar preferences.
+    AppAppearance,
+    /// Publish content to home screen widgets.
+    HomeWidgets,
+    /// Read and change tracker issues for this project.
+    IssueActions,
+    /// Manage durable workflow runs and state.
+    WorkflowActions,
 }
 
 /// One MCP operation from the UI.
@@ -851,6 +911,13 @@ pub enum McpRequest {
         /// Harness whose sessions get the tools.
         harness: HarnessKind,
         /// New value.
+        enabled: bool,
+    },
+    /// Change one optional grant on this machine without changing the harness switches.
+    SetAgentCapability {
+        /// Which group of tools to change.
+        capability: AgentCapability,
+        /// Both groups are off by default.
         enabled: bool,
     },
     /// List outside-agent sign-ins waiting for the person's decision.

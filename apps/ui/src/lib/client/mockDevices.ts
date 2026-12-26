@@ -7,11 +7,15 @@
  * turns it on with none of the tools installed, the tab's setup state.
  * Added to `devices`: `devices-phone` plugs in an Android phone,
  * `devices-unplug` plugs one in and unplugs it a few seconds after the first
- * listing, and `devices-viewonly` is a device paired without terminal access.
+ * listing, `devices-viewonly` is a device paired without terminal access, and
+ * `devices-cloud` has an Expo provider whose device starts after the question
+ * about its cost.
  */
 
 import type {
+  DeviceHostConfig,
   DeviceInput,
+  DeviceProviderConfig,
   DeviceSummary,
   DevicesRequest,
   DevicesSettingsView,
@@ -66,7 +70,7 @@ export class MockDevices {
   private agentTools = false;
   private revision = 0;
   private readonly noTools: boolean;
-  private readonly devices: DeviceSummary[];
+  private devices: DeviceSummary[];
   private readonly screens = new Map<string, Screen>();
   private readonly watches = new Map<number, string>();
   private nextStream = 1;
@@ -80,6 +84,8 @@ export class MockDevices {
   /** When the plugged-in phone is unplugged, once the first listing set it. */
   private unplugAt: number | null = null;
   private readonly unplug: boolean;
+  private hosts: DeviceHostConfig[] = [];
+  private providers: DeviceProviderConfig[] = [];
 
   constructor(scenario: string) {
     const tokens = scenario.split(",");
@@ -135,6 +141,43 @@ export class MockDevices {
             accepts_input: false,
           },
         ];
+    if (tokens.includes("devices-cloud")) {
+      this.saveProvider({
+        id: "eas.demo",
+        label: "Expo",
+        setup: {
+          kind: "eas",
+          app_id: "a415eac6-231a-4b38-b481-3255a59f13b8",
+          max_minutes: 30,
+          idle_minutes: 10,
+          max_sessions: 1,
+          agents_may_start: false,
+        },
+      });
+    }
+  }
+
+  /** Saves a provider and lists one device of its own for it. */
+  private saveProvider(provider: DeviceProviderConfig): void {
+    this.providers = [...this.providers.filter((known) => known.id !== provider.id), provider];
+    this.devices = this.devices.filter((device) => device.host !== provider.id);
+    const { setup } = provider;
+    const billed = setup.kind === "eas";
+    this.devices.push({
+      id: `${provider.id}/ios-1`,
+      name: billed ? "Expo iPhone" : "iPhone 17",
+      platform: "ios",
+      kind: "simulator",
+      state: "off",
+      os_version: null,
+      accepts_input: false,
+      host: provider.id,
+      lease: {
+        billed,
+        max_minutes: setup.max_minutes,
+        ...(setup.kind === "eas" ? { idle_minutes: setup.idle_minutes } : {}),
+      },
+    });
   }
 
   dispose(): void {
@@ -150,11 +193,18 @@ export class MockDevices {
             { tool: "adb", state: tool(!this.noTools) },
             { tool: "emulator", state: tool(!this.noTools) },
             { tool: "simctl", state: tool(!this.noTools) },
+            { tool: "serve_sim", state: tool(!this.noTools) },
+            { tool: "agent_device", state: tool(!this.noTools) },
           ]
         : [],
       devices: this.enabled ? this.devices.map((device) => ({ ...device })) : [],
       problems: [],
       control: this.control,
+      hosts: [
+        ...this.hosts.map((host) => ({ ...host, state: "connecting" as const })),
+        ...this.providers.map((provider) => ({ ...provider, state: "ready" as const })),
+      ].map(({ id, label, state }) => ({ id, label, state, message: null, tools: [] })),
+      open: [],
     };
   }
 
@@ -165,6 +215,8 @@ export class MockDevices {
       revision: this.revision,
       control: this.control,
       editable: true,
+      hosts: [...this.hosts],
+      providers: this.providers.map((provider) => ({ provider, has_token: true })),
     };
   }
 
@@ -193,6 +245,32 @@ export class MockDevices {
         agent_tools: this.agentTools,
         revision: this.revision,
       });
+      call.ok({ type: "devices_settings", settings: this.settings() });
+      return;
+    }
+    if (request.type === "save_host") {
+      const id = request.id ?? `host-${this.hosts.length + 1}`;
+      const host = { id, label: request.label, target: request.target };
+      this.hosts = [...this.hosts.filter((known) => known.id !== id), host];
+      call.ok({ type: "devices_settings", settings: this.settings() });
+      return;
+    }
+    if (request.type === "remove_host") {
+      this.hosts = this.hosts.filter((host) => host.id !== request.id);
+      call.ok({ type: "devices_settings", settings: this.settings() });
+      return;
+    }
+    if (request.type === "save_provider") {
+      const id = request.id ?? `${request.setup.kind}.${this.providers.length + 1}`;
+      this.saveProvider({ id, label: request.label, setup: request.setup });
+      call.ok({ type: "devices_settings", settings: this.settings() });
+      return;
+    }
+    if (request.type === "remove_provider") {
+      const { id } = request;
+      this.providers = this.providers.filter((provider) => provider.id !== id);
+      for (const device of this.devices) if (device.host === id) this.endFor(device.id, call);
+      this.devices = this.devices.filter((device) => device.host !== id);
       call.ok({ type: "devices_settings", settings: this.settings() });
       return;
     }
@@ -238,18 +316,29 @@ export class MockDevices {
       );
       return;
     }
+    if (request.type === "start" && device.lease?.billed) {
+      call.err(
+        "conflict",
+        "This device is billed to your Expo account",
+        "Update this app, then start it and agree to the cost",
+      );
+      return;
+    }
     switch (request.type) {
       case "start":
+      case "start_billed":
         device.state = "booting";
         call.ok({ type: "ack" });
         call.later(2400, () => {
+          // Stopped while it was starting.
+          if (device.state !== "booting") return;
           // Like adb: a started AVD is listed by its emulator serial.
           if (device.id.startsWith("avd:")) {
             device.id = `emulator-${this.nextPort}`;
             this.nextPort += 2;
           }
           device.state = "running";
-          device.accepts_input = device.platform === "android";
+          device.accepts_input = true;
           if (device.platform === "android") device.os_version = "14";
         });
         return;
@@ -275,8 +364,8 @@ export class MockDevices {
         if (!device.accepts_input) {
           call.err(
             "unsupported",
-            "iOS Simulators are view-only in rein for now",
-            "Use the Simulator app on that Mac to tap and type",
+            "Input to an iOS Simulator needs serve-sim on its Mac",
+            "Run npm install -g serve-sim there, then try again",
           );
           return;
         }

@@ -6,20 +6,30 @@
 //! creates that exact thread or waits for the one that already exists. Turns
 //! the stop cut short continue on their own (ADR-117), so a resumed step waits
 //! for the thread to settle rather than starting a second one.
+//!
+//! A step can also continue a thread that exists, wait for the turns a pull
+//! request or background work starts later, and ask for a result that fits its
+//! schema. [`AgentWork`] names which turn is then the step's; work on another
+//! computer goes to [`RemoteAgents`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use rein_protocol::{Event, HostId, Item, MessageRole, ThreadId, TurnId, TurnStatus};
+use chrono::{DateTime, Utc};
+use rein_protocol::{Event, HostId, Item, MessageRole, ThreadId, ThreadWait, TurnId, TurnStatus};
 use tokio::sync::{broadcast, watch};
 
+use crate::threads::workflow_turns::{WakeKind, WorkflowMessage};
 use crate::threads::{
-    NewThread, ThreadManager, ThreadTurnState, restart_continue_item_id, resume_item_id,
+    NewThread, ThreadManager, ThreadTurnState, client_item_id, restart_continue_item_id,
+    resume_item_id,
 };
 
 use super::definition::AgentStep;
+use super::remote::RemoteAgents;
+use super::work::{AgentWork, Follow};
 
 /// How an agent step ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +38,9 @@ pub enum AgentEnd {
     Replied(String),
     /// The turn ended without finishing.
     Failed(String),
+    /// A peer refused a status lookup. The work may still be running,
+    /// so stop it before retrying the step or freeing its slot.
+    Unconfirmed(String),
     /// The time limit passed; the turn still has to be stopped.
     TimedOut,
     /// The run was cancelled; the turn still has to be stopped.
@@ -37,49 +50,97 @@ pub enum AgentEnd {
     Detached,
 }
 
+/// How starting an agent step's work went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Launch {
+    /// The work was started; the step waits for it.
+    Started,
+    /// Nothing was started, and why.
+    Refused(String),
+    /// The run was cancelled before anything was sent.
+    Dropped,
+    /// Looking for an answer about the start was cut short. The work may run,
+    /// so the step ends as a wait that ended this way does.
+    Unsettled(AgentEnd),
+}
+
 /// Where agent steps run. The daemon uses the thread manager; tests use a
 /// fake.
 #[async_trait]
 pub trait AgentHost: Send + Sync {
-    /// Whether the thread exists.
-    async fn exists(&self, thread_id: &ThreadId) -> bool;
-    /// Creates the thread with the step's first prompt.
-    async fn start(
+    /// Names the step's work, to be saved before anything starts. `continues`
+    /// is the existing thread a step with `thread` goes on in.
+    async fn place(
         &self,
-        thread_id: &ThreadId,
+        step: &AgentStep,
+        continues: Option<ThreadId>,
+    ) -> Result<AgentWork, String> {
+        Ok(AgentWork::new(continues, step.mode, step.follow))
+    }
+    /// Whether the work was started: its thread exists, or its message
+    /// reached the thread it continues.
+    async fn exists(&self, work: &AgentWork) -> bool;
+    /// Starts the work with the step's prompt: creates the thread, or sends
+    /// the prompt to the one it continues.
+    async fn start(&self, work: &AgentWork, step: &AgentStep, prompt: String)
+    -> Result<(), String>;
+    /// [`Self::start`] for work that may be on another computer, where a start
+    /// can go unanswered. `fresh` work was placed just now, so nothing of it
+    /// was ever sent; other work may have been started before a restart.
+    async fn launch(
+        &self,
+        work: &AgentWork,
+        _fresh: bool,
         step: &AgentStep,
         prompt: String,
-    ) -> Result<(), String>;
+        _cancel: watch::Receiver<bool>,
+        _timeout: Duration,
+    ) -> Launch {
+        match self.start(work, step, prompt).await {
+            Ok(()) => Launch::Started,
+            Err(error) => Launch::Refused(error),
+        }
+    }
+    /// When the answer just given was finished, where that is what tells the
+    /// next answer from it.
+    async fn finished_at(&self, _work: &AgentWork) -> Result<Option<DateTime<Utc>>, String> {
+        Ok(None)
+    }
+    /// Sends the correction `work` carries. Sending it again does nothing.
+    async fn correct(&self, _work: &AgentWork) -> Result<(), String> {
+        Ok(())
+    }
     /// Asks the thread's turn to stop, if one is running. An error means the
     /// stop did not reach the harness and the turn may still be running.
-    async fn stop(&self, thread_id: &ThreadId) -> Result<(), String>;
+    async fn stop(&self, work: &AgentWork) -> Result<(), String>;
     /// Makes sure nothing continues the step's turn after a restart
     /// (ADR-117): the run was cancelled, so its turn is over even if the
     /// restart cut its stop short.
-    async fn forget_restart(&self, _thread_id: &ThreadId) -> Result<(), String> {
+    async fn forget_restart(&self, _work: &AgentWork) -> Result<(), String> {
         Ok(())
     }
     /// Keeps any auto-resume on the thread from being delivered while a
     /// cancelled run's stop names it (ADR-152), until [`Self::release_resumes`].
-    fn hold_resumes(&self, _thread_id: &ThreadId) {}
+    fn hold_resumes(&self, _work: &AgentWork) {}
     /// Lets the thread's auto-resumes be delivered again once the stop has
     /// settled.
-    fn release_resumes(&self, _thread_id: &ThreadId) {}
+    fn release_resumes(&self, _work: &AgentWork) {}
     /// Waits at most `patience` for the thread to have no turn running.
     /// `Some(true)` once it has none, `Some(false)` when it still runs, and
     /// `None` when the run's driver went away (the daemon is stopping).
     async fn settle(
         &self,
-        thread_id: &ThreadId,
+        work: &AgentWork,
         cancel: &mut watch::Receiver<bool>,
         patience: Duration,
     ) -> Option<bool>;
-    /// Waits until the thread's turn settles, the run is cancelled or the
-    /// time limit passes. On cancel and timeout the turn is left running:
+    /// Waits until the work's turn settles, and what the step follows after it
+    /// ([`Follow`]) has gone quiet, the run is cancelled or the time limit
+    /// passes. On cancel and timeout the turn is left running:
     /// the caller stops it and keeps the run's slot until it has settled.
     async fn wait(
         &self,
-        thread_id: &ThreadId,
+        work: &AgentWork,
         cancel: watch::Receiver<bool>,
         timeout: Duration,
     ) -> AgentEnd;
@@ -93,15 +154,23 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(15);
 /// How often a waiting step re-reads the thread even without an event.
 const RECHECK: Duration = Duration::from_secs(2);
 
+/// How long a thread with nothing left to wait for must stay idle before a
+/// step that follows it is over: the turn a finished task or a merged pull
+/// request starts begins within this.
+const WAKE_GRACE: Duration = Duration::from_secs(15);
+
 /// [`AgentHost`] over the daemon's thread manager.
 ///
-/// A step owns the turn it started, never the thread: the thread's first turn,
-/// followed through rein's own continuations of it (see [`lineage`]). A
-/// follow-up the person queued, or anything else the thread runs after that
-/// turn, is never waited on, stopped or counted against the run's slot.
+/// A step owns the turn it started, never the thread: the thread's first turn
+/// or the one its own message opened, followed through rein's own
+/// continuations of it (see [`lineage`]) and, when the step asks for that,
+/// through the turns what it waits for starts. A follow-up the person queued,
+/// or anything else the thread runs after that turn, is never waited on,
+/// stopped or counted against the run's slot.
 pub struct ManagerAgentHost {
     manager: Arc<ThreadManager>,
     host: HostId,
+    remote: RemoteAgents,
 }
 
 /// The step's own work on its thread.
@@ -115,6 +184,8 @@ struct Lineage {
     /// How `tail` ended, once it has, and its reply (or, when it failed, the
     /// error it failed with; empty when none was reported).
     ended: Option<(TurnStatus, String)>,
+    /// How many of its turns something the step waited for started.
+    wakes: usize,
 }
 
 /// Where the step's turn stands right now.
@@ -125,6 +196,9 @@ enum Progress {
     Working,
     /// It ended, with its status and its reply or error ([`Lineage::ended`]).
     Ended(TurnStatus, String),
+    /// Its message is not in the thread and never opened a turn: it was taken
+    /// out of the queue, or never sent.
+    Unsent,
 }
 
 /// What the last [`ManagerAgentHost::progress`] read, so a recheck that finds
@@ -133,11 +207,14 @@ enum Progress {
 struct Seen {
     lineage: Option<Lineage>,
     state: Option<ThreadTurnState>,
+    /// A turn of the thread ended since, so the log is read again.
+    stale: bool,
 }
 
-/// The step's own work: the thread's first turn and rein's continuations of
-/// it, read from the thread's durable log so a restarted daemon finds the
-/// same turn.
+/// The step's own work: the thread's first turn, or the one the message
+/// `opener` opened, and rein's continuations of it, read from the thread's
+/// durable log so a restarted daemon finds the same turn. `None` while no such
+/// turn exists.
 ///
 /// A later turn continues the work only when rein started it for that work:
 /// the continuation of a turn a restart cut short (ADR-117, opened by
@@ -145,7 +222,10 @@ struct Seen {
 /// usage limit (opened by [`resume_item_id`], and started right after it: a
 /// pause is cancelled by any turn that starts in between). A message the
 /// person sends or queued is none of these.
-fn lineage(events: &[Event]) -> Option<Lineage> {
+///
+/// With `follow`, a turn that a watched pull request or finished background
+/// work started later is the step's too, whatever ran in between.
+fn lineage(events: &[Event], opener: Option<&str>, follow: Option<Follow>) -> Option<Lineage> {
     let mut started: Vec<&TurnId> = Vec::new();
     let mut seen: HashSet<&TurnId> = HashSet::new();
     let mut openers: HashMap<&TurnId, &str> = HashMap::new();
@@ -171,8 +251,40 @@ fn lineage(events: &[Event]) -> Option<Lineage> {
             _ => {}
         }
     }
-    let mut tail = 0;
-    for (index, turn) in started.iter().enumerate().skip(1) {
+    let mut tail = match opener {
+        None => 0,
+        // Usually the message that opened its turn. One the person sent into
+        // a running turn instead is answered by that turn.
+        Some(opener) => {
+            let turn = events.iter().find_map(|event| match event {
+                Event::ItemCompleted {
+                    turn_id,
+                    item: Item::Message { item_id, .. },
+                    ..
+                } if item_id == opener => Some(turn_id),
+                _ => None,
+            })?;
+            started.iter().position(|started| *started == turn)?
+        }
+    };
+    let mut wakes = 0;
+    for (index, turn) in started.iter().enumerate().skip(tail + 1) {
+        let kind = match openers.get(turn) {
+            // No message opened it: the harness started it by itself, for
+            // background work it ran or a wake-up it kept.
+            None => Some(WakeKind::Background),
+            Some(opener) => WakeKind::of_item(opener),
+        };
+        let followed = follow.is_some_and(|follow| match kind {
+            Some(WakeKind::PullRequest) => follow.pull_request,
+            Some(WakeKind::Background) => follow.background,
+            None => false,
+        });
+        if followed {
+            tail = index;
+            wakes += 1;
+            continue;
+        }
         let Some(opener) = openers.get(turn) else {
             continue;
         };
@@ -199,16 +311,85 @@ fn lineage(events: &[Event]) -> Option<Lineage> {
         latest: tail + 1 == started.len(),
         tail: turn,
         ended,
+        wakes,
     })
 }
 
 impl ManagerAgentHost {
     /// Wraps the manager; threads start on `host`.
     pub fn new(manager: Arc<ThreadManager>, host: HostId) -> Self {
-        Self { manager, host }
+        Self {
+            manager,
+            host,
+            remote: RemoteAgents::new(None),
+        }
     }
 
-    async fn lineage(&self, thread_id: &ThreadId) -> Result<Option<Lineage>, String> {
+    /// Lets steps with a `machine` run on the account's other computers, over
+    /// the links subagents use.
+    #[must_use]
+    pub fn with_computers(self, subagents: Arc<crate::subagents::SubagentManager>) -> Self {
+        self.with_links(subagents)
+    }
+
+    /// [`Self::with_computers`] over any links.
+    pub(super) fn with_links(mut self, computers: Arc<dyn super::remote::Computers>) -> Self {
+        self.remote = RemoteAgents::new(Some(computers));
+        self
+    }
+
+    /// Keeps the agent of a thread the step did not create from controlling
+    /// other threads while the step's work runs there.
+    fn hold(&self, work: &AgentWork) {
+        if work.continues {
+            self.manager.hold_for_workflow(&work.thread_id, &work.nonce);
+        }
+    }
+
+    fn release(&self, work: &AgentWork) {
+        if work.continues {
+            self.manager
+                .release_from_workflow(&work.thread_id, &work.nonce);
+        }
+    }
+
+    /// Whether the message that opens the work's current turn is neither
+    /// waiting nor on its way.
+    async fn unsent(&self, work: &AgentWork) -> Result<bool, String> {
+        let Some(message_id) = work.message_id() else {
+            return Ok(false);
+        };
+        self.manager
+            .workflow_message(&work.thread_id, &message_id)
+            .await
+            .map(|at| matches!(at, WorkflowMessage::Unsent | WorkflowMessage::Removed))
+            .map_err(|error| error.to_string())
+    }
+
+    /// How long nothing must have started before a step that follows its
+    /// thread is over; `None` while the first of what it waits for is still to
+    /// come.
+    async fn quiet(&self, work: &AgentWork, follow: Follow, wakes: usize) -> Option<Duration> {
+        let waiting = self
+            .manager
+            .workflow_waits(&work.thread_id)
+            .await
+            .iter()
+            .any(|wait| match wait {
+                ThreadWait::PullRequest { .. } => follow.pull_request,
+                ThreadWait::Subagents { .. }
+                | ThreadWait::Task { .. }
+                | ThreadWait::Wakeup { .. } => follow.background,
+            });
+        match (waiting, wakes) {
+            (false, _) => Some(follow.quiet.min(WAKE_GRACE)),
+            (true, 0) => None,
+            (true, _) => Some(follow.quiet),
+        }
+    }
+
+    async fn lineage(&self, work: &AgentWork) -> Result<Option<Lineage>, String> {
+        let thread_id = &work.thread_id;
         let snapshot = self
             .manager
             .get_thread(thread_id, 0)
@@ -219,7 +400,8 @@ impl ManagerAgentHost {
             .into_iter()
             .map(|event| event.event)
             .collect();
-        Ok(lineage(&events))
+        let opener = work.message_id().map(|id| client_item_id(&id));
+        Ok(lineage(&events, opener.as_deref(), work.following()))
     }
 
     /// Where the step's turn stands. `Ok(None)` when the thread is gone.
@@ -229,9 +411,10 @@ impl ManagerAgentHost {
     /// moves the step's turn on, and the read is taken again.
     async fn progress(
         &self,
-        thread_id: &ThreadId,
+        work: &AgentWork,
         seen: &mut Seen,
     ) -> Result<Option<Progress>, String> {
+        let thread_id = &work.thread_id;
         loop {
             let Some(state) = self.manager.thread_turn_state(thread_id).await else {
                 return Ok(None);
@@ -248,10 +431,27 @@ impl ManagerAgentHost {
                     seen.state = Some(state);
                     return Ok(Some(Progress::Working));
                 }
+                // A step can wait for hours on an idle thread; its log is not
+                // read again until a turn started or ended.
+                if work.following().is_some()
+                    && !seen.stale
+                    && state.active.is_none()
+                    && !state.resume_armed
+                    && seen.state.as_ref() == Some(&state)
+                    && let Some((status, reply)) = &known.ended
+                {
+                    return Ok(Some(Progress::Ended(*status, reply.clone())));
+                }
             }
-            let Some(before) = self.lineage(thread_id).await? else {
+            seen.stale = false;
+            let Some(before) = self.lineage(work).await? else {
                 // The first turn is journaled with the thread; a thread
-                // without one is still being created.
+                // without one is still being created. A message can wait
+                // behind another turn, or be gone. It is looked for once
+                // more: it may have started since the log was read.
+                if self.unsent(work).await? && self.lineage(work).await?.is_none() {
+                    return Ok(Some(Progress::Unsent));
+                }
                 return Ok(Some(Progress::Working));
             };
             let Some(state) = self.manager.thread_turn_state(thread_id).await else {
@@ -259,7 +459,7 @@ impl ManagerAgentHost {
             };
             let working = state.active.as_ref() == Some(&before.tail)
                 || (state.active.is_none() && state.resume_armed && before.latest);
-            let Some(after) = self.lineage(thread_id).await? else {
+            let Some(after) = self.lineage(work).await? else {
                 return Ok(Some(Progress::Working));
             };
             seen.state = Some(state);
@@ -359,15 +559,64 @@ fn describe(status: TurnStatus, error: &str) -> String {
 
 #[async_trait]
 impl AgentHost for ManagerAgentHost {
-    async fn exists(&self, thread_id: &ThreadId) -> bool {
-        self.manager.thread_meta(thread_id).await.is_some()
+    async fn place(
+        &self,
+        step: &AgentStep,
+        continues: Option<ThreadId>,
+    ) -> Result<AgentWork, String> {
+        if let Some(thread_id) = &continues {
+            self.manager
+                .check_workflow_target(thread_id)
+                .await
+                .map_err(|error| format!("The thread cannot be continued: {error}"))?;
+        }
+        let mut work = AgentWork::new(continues, step.mode, step.follow);
+        if let Some(machine) = &step.machine {
+            work.computer = self
+                .remote
+                .resolve(machine)
+                .await
+                .map_err(|error| format!("`machine`: {error}"))?;
+            // A path, name or id there is looked up there. Here it must be a
+            // folder, as it is for every other step.
+            if work.computer.is_none() {
+                super::definition::check_folder(&step.project)?;
+            }
+        }
+        Ok(work)
+    }
+
+    async fn exists(&self, work: &AgentWork) -> bool {
+        if work.computer.is_some() {
+            return self.remote.exists(work).await;
+        }
+        match work.first_message_id() {
+            Some(message_id) if work.continues => self
+                .manager
+                .workflow_message(&work.thread_id, &message_id)
+                .await
+                .is_ok_and(|at| at != WorkflowMessage::Unsent),
+            _ => self.manager.thread_meta(&work.thread_id).await.is_some(),
+        }
     }
 
     /// Stops the step's own turn, never a later one, and cancels the
     /// auto-resume that turn's usage limit armed, so nothing continues the
-    /// work once the run lets go of its slot.
-    async fn stop(&self, thread_id: &ThreadId) -> Result<(), String> {
-        let Some(lineage) = self.lineage(thread_id).await? else {
+    /// work once the run lets go of its slot. A message that still waits is
+    /// taken back, and a step that follows its thread ends what the thread
+    /// waits for.
+    async fn stop(&self, work: &AgentWork) -> Result<(), String> {
+        if work.computer.is_some() {
+            return self.remote.stop(work).await;
+        }
+        let thread_id = &work.thread_id;
+        if let Some(message_id) = work.message_id() {
+            self.manager
+                .unqueue_workflow_message(thread_id, &message_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let Some(lineage) = self.lineage(work).await? else {
             return Ok(());
         };
         let stopped = self
@@ -375,11 +624,17 @@ impl AgentHost for ManagerAgentHost {
             .interrupt_turn(thread_id, &lineage.tail)
             .await
             .map_err(|error| error.to_string())?;
+        if work.following().is_some()
+            && lineage.latest
+            && let Err(error) = self.manager.end_workflow_waits(thread_id).await
+        {
+            tracing::warn!(%thread_id, %error, "a workflow turn's waits could not be ended");
+        }
         // A turn parked for the pause is stopped first, so cancelling the
         // pause cannot release it; then the pause itself goes.
         let paused = || async {
             let state = self.manager.thread_turn_state(thread_id).await?;
-            let lineage = self.lineage(thread_id).await.ok()??;
+            let lineage = self.lineage(work).await.ok()??;
             (state.active.is_none() && state.resume_armed && lineage.latest).then_some(())
         };
         if paused().await.is_some() {
@@ -396,31 +651,171 @@ impl AgentHost for ManagerAgentHost {
 
     /// Drops the restart mark only when it names the step's own turn; a
     /// turn the person started on the thread keeps its continuation.
-    async fn forget_restart(&self, thread_id: &ThreadId) -> Result<(), String> {
-        let Some(lineage) = self.lineage(thread_id).await? else {
+    async fn forget_restart(&self, work: &AgentWork) -> Result<(), String> {
+        if work.computer.is_some() {
+            return Ok(());
+        }
+        let Some(lineage) = self.lineage(work).await? else {
             return Ok(());
         };
         self.manager
-            .drop_restart_mark(thread_id, &lineage.tail)
+            .drop_restart_mark(&work.thread_id, &lineage.tail)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
 
-    fn hold_resumes(&self, thread_id: &ThreadId) {
-        self.manager.hold_resumes(thread_id);
+    fn hold_resumes(&self, work: &AgentWork) {
+        if work.computer.is_none() {
+            self.manager.hold_resumes(&work.thread_id);
+        }
     }
 
-    fn release_resumes(&self, thread_id: &ThreadId) {
-        self.manager.release_resumes(thread_id);
+    fn release_resumes(&self, work: &AgentWork) {
+        if work.computer.is_none() {
+            self.manager.release_resumes(&work.thread_id);
+        }
     }
 
     async fn settle(
         &self,
-        thread_id: &ThreadId,
+        work: &AgentWork,
         cancel: &mut watch::Receiver<bool>,
         patience: Duration,
     ) -> Option<bool> {
+        if work.computer.is_some() {
+            return self.remote.settle(work, cancel, patience).await;
+        }
+        let settled = self.settle_here(work, cancel, patience).await;
+        if settled == Some(true) {
+            self.release(work);
+        }
+        settled
+    }
+
+    async fn start(
+        &self,
+        work: &AgentWork,
+        step: &AgentStep,
+        prompt: String,
+    ) -> Result<(), String> {
+        if work.computer.is_some() {
+            return Err("Work on another computer is launched, not started here.".into());
+        }
+        let thread_id = &work.thread_id;
+        if work.continues {
+            return self.send(work, prompt).await;
+        }
+        self.manager
+            .create_thread(NewThread {
+                thread_id: Some(thread_id.clone()),
+                parent_thread_id: None,
+                subagent_id: None,
+                host: self.host.clone(),
+                harness: step.harness.ok_or("The step names no harness.")?,
+                agent_id: step.agent_id.clone(),
+                workspace_path: super::expand_home(&step.project),
+                model: step.model.clone(),
+                prompt,
+                attachments: Vec::new(),
+                runtime_mode: step.mode,
+                reasoning_effort: None,
+                fast: false,
+                worktree: None,
+                start_from_origin: false,
+                chat: false,
+                // Started by itself: the agent coordinates no other threads.
+                start_id: Some(format!(
+                    "{}workflow:{}",
+                    crate::threads::AGENT_LAUNCH_PREFIX,
+                    thread_id
+                )),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("The agent could not start: {error}"))
+    }
+
+    async fn launch(
+        &self,
+        work: &AgentWork,
+        fresh: bool,
+        step: &AgentStep,
+        prompt: String,
+        cancel: watch::Receiver<bool>,
+        timeout: Duration,
+    ) -> Launch {
+        if work.computer.is_some() {
+            return self
+                .remote
+                .launch(work, fresh, step, prompt, cancel, timeout)
+                .await;
+        }
+        match self.start(work, step, prompt).await {
+            Ok(()) => Launch::Started,
+            Err(error) => Launch::Refused(error),
+        }
+    }
+
+    async fn finished_at(&self, work: &AgentWork) -> Result<Option<DateTime<Utc>>, String> {
+        if work.computer.is_some() {
+            return self.remote.finished_at(work).await.map(Some);
+        }
+        Ok(None)
+    }
+
+    /// On another computer the wait sends it, once it has seen that the
+    /// refused answer still stands.
+    async fn correct(&self, work: &AgentWork) -> Result<(), String> {
+        match &work.correction {
+            Some(message) if work.computer.is_none() => self.send(work, message.clone()).await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn wait(
+        &self,
+        work: &AgentWork,
+        cancel: watch::Receiver<bool>,
+        timeout: Duration,
+    ) -> AgentEnd {
+        if work.computer.is_some() {
+            return self.remote.wait(work, cancel, timeout).await;
+        }
+        self.hold(work);
+        let end = self.wait_here(work, cancel, timeout).await;
+        // A turn that must still be stopped, or that a restarted daemon waits
+        // for, keeps the thread held.
+        if matches!(end, AgentEnd::Replied(_) | AgentEnd::Failed(_)) {
+            self.release(work);
+        }
+        end
+    }
+}
+
+impl ManagerAgentHost {
+    /// Sends `text` as the message that opens the work's current turn.
+    async fn send(&self, work: &AgentWork, text: String) -> Result<(), String> {
+        let message_id = work.message_id().ok_or("The message has no name.")?;
+        self.hold(work);
+        let sent = self
+            .manager
+            .send_workflow_message(&work.thread_id, &message_id, text, work.mode)
+            .await;
+        if sent.is_err() {
+            self.release(work);
+        }
+        sent.map_err(|error| format!("The message could not be sent to the thread: {error}"))
+    }
+
+    /// [`AgentHost::settle`] for a thread on this computer.
+    async fn settle_here(
+        &self,
+        work: &AgentWork,
+        cancel: &mut watch::Receiver<bool>,
+        patience: Duration,
+    ) -> Option<bool> {
+        let thread_id = &work.thread_id;
         let mut events = self.manager.subscribe();
         let deadline = tokio::time::Instant::now() + patience;
         let mut seen = Seen::default();
@@ -429,8 +824,8 @@ impl AgentHost for ManagerAgentHost {
             // the turn's resume unseen until the ticker's retry restores it,
             // so nothing counts as settled until that read has landed.
             let known = self.manager.resume_schedules_known();
-            match self.progress(thread_id, &mut seen).await {
-                Ok(None) => return Some(true),
+            match self.progress(work, &mut seen).await {
+                Ok(None) | Ok(Some(Progress::Unsent)) => return Some(true),
                 Ok(Some(Progress::Ended(..))) if known => return Some(true),
                 Ok(Some(Progress::Ended(..) | Progress::Working)) => {
                     // A crash can leave the step's turn without its completion
@@ -470,10 +865,14 @@ impl AgentHost for ManagerAgentHost {
                                 &wire.event,
                                 Event::TurnCompleted { thread_id: ended, .. } if ended == thread_id
                             ) {
+                                seen.stale = true;
                                 break;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            seen.stale = true;
+                            break;
+                        }
                         Err(broadcast::error::RecvError::Closed) => return None,
                     },
                     _ = &mut recheck => break,
@@ -488,56 +887,62 @@ impl AgentHost for ManagerAgentHost {
         }
     }
 
-    async fn start(
+    /// [`AgentHost::wait`] for a thread on this computer.
+    async fn wait_here(
         &self,
-        thread_id: &ThreadId,
-        step: &AgentStep,
-        prompt: String,
-    ) -> Result<(), String> {
-        self.manager
-            .create_thread(NewThread {
-                thread_id: Some(thread_id.clone()),
-                parent_thread_id: None,
-                subagent_id: None,
-                host: self.host.clone(),
-                harness: step.harness,
-                agent_id: step.agent_id.clone(),
-                workspace_path: super::expand_home(&step.project),
-                model: step.model.clone(),
-                prompt,
-                attachments: Vec::new(),
-                runtime_mode: step.mode,
-                reasoning_effort: None,
-                fast: false,
-                worktree: None,
-                start_from_origin: false,
-                chat: false,
-                start_id: None,
-            })
-            .await
-            .map(|_| ())
-            .map_err(|error| format!("The agent could not start: {error}"))
-    }
-
-    async fn wait(
-        &self,
-        thread_id: &ThreadId,
+        work: &AgentWork,
         mut cancel: watch::Receiver<bool>,
         timeout: Duration,
     ) -> AgentEnd {
+        let thread_id = &work.thread_id;
         let mut events = self.manager.subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut interrupted_since: Option<Instant> = None;
+        // The turn after which the thread has been idle, and since when.
+        let mut idle: Option<(TurnId, Instant)> = None;
+        // The answer of a step that only waits for more to happen. Its time
+        // running out ends the wait, not the work, which is done.
+        let mut answer: Option<String> = None;
         let mut seen = Seen::default();
         loop {
             if *cancel.borrow() {
                 return AgentEnd::Cancelled;
             }
-            match self.progress(thread_id, &mut seen).await {
+            match self.progress(work, &mut seen).await {
                 Err(error) => return AgentEnd::Failed(error),
                 Ok(None) => return AgentEnd::Failed("The agent's thread was deleted.".into()),
+                Ok(Some(Progress::Unsent)) => {
+                    return AgentEnd::Failed(
+                        "The step's message was removed from the thread's queue before it started."
+                            .into(),
+                    );
+                }
                 Ok(Some(Progress::Ended(TurnStatus::Completed, reply))) => {
-                    return AgentEnd::Replied(reply);
+                    let Some(follow) = work.following() else {
+                        return AgentEnd::Replied(reply);
+                    };
+                    let (tail, wakes) = match &seen.lineage {
+                        Some(lineage) => (lineage.tail.clone(), lineage.wakes),
+                        None => return AgentEnd::Replied(reply),
+                    };
+                    let busy = seen
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.active.is_some());
+                    // A turn of the person's holds back what the step waits
+                    // for, so the quiet starts over after it.
+                    if busy || idle.as_ref().is_none_or(|(turn, _)| *turn != tail) {
+                        idle = Some((tail, Instant::now()));
+                    }
+                    let since = idle.as_ref().map_or(Duration::ZERO, |(_, at)| at.elapsed());
+                    if let Some(quiet) = self.quiet(work, follow, wakes).await
+                        && !busy
+                        && since >= quiet
+                    {
+                        return AgentEnd::Replied(reply);
+                    }
+                    interrupted_since = None;
+                    answer = Some(reply);
                 }
                 Ok(Some(Progress::Ended(TurnStatus::Interrupted, _))) => {
                     // A restart's continuation of this turn starts within the
@@ -550,7 +955,10 @@ impl AgentHost for ManagerAgentHost {
                 Ok(Some(Progress::Ended(status, error))) => {
                     return AgentEnd::Failed(describe(status, &error));
                 }
-                Ok(Some(Progress::Working)) => interrupted_since = None,
+                Ok(Some(Progress::Working)) => {
+                    interrupted_since = None;
+                    answer = None;
+                }
             }
             let recheck = tokio::time::sleep(RECHECK);
             tokio::pin!(recheck);
@@ -565,10 +973,14 @@ impl AgentHost for ManagerAgentHost {
                                 &wire.event,
                                 Event::TurnCompleted { thread_id: ended, .. } if ended == thread_id
                             ) {
+                                seen.stale = true;
                                 break;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            seen.stale = true;
+                            break;
+                        }
                         Err(broadcast::error::RecvError::Closed) => return AgentEnd::Detached,
                     },
                     _ = &mut recheck => break,
@@ -581,7 +993,9 @@ impl AgentHost for ManagerAgentHost {
                         }
                         break;
                     }
-                    _ = tokio::time::sleep_until(deadline) => return AgentEnd::TimedOut,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        return answer.map_or(AgentEnd::TimedOut, AgentEnd::Replied);
+                    }
                 }
             }
         }
@@ -592,6 +1006,11 @@ impl AgentHost for ManagerAgentHost {
 mod tests {
     use super::*;
     use rein_protocol::Usage;
+
+    /// The work of a step that created its thread.
+    fn lineage(events: &[Event]) -> Option<Lineage> {
+        super::lineage(events, None, None)
+    }
 
     fn turn(id: &str) -> TurnId {
         TurnId::new(id)
@@ -671,6 +1090,7 @@ mod tests {
                 tail: turn("t1"),
                 latest: true,
                 ended: Some((TurnStatus::Completed, "ok".to_owned())),
+                wakes: 0,
             })
         );
     }
@@ -778,6 +1198,7 @@ mod tests {
                 tail: turn("t1"),
                 latest: false,
                 ended: Some((TurnStatus::Completed, "done".to_owned())),
+                wakes: 0,
             })
         );
     }
@@ -802,5 +1223,79 @@ mod tests {
             opened("t3", resume_item_id(&turn("t3"))).into(),
         ]);
         assert_eq!(lineage(&theirs).expect("lineage").tail, turn("t1"));
+    }
+
+    #[test]
+    fn a_continued_thread_is_followed_from_the_steps_own_message() {
+        let opener = client_item_id("workflow-1-0");
+        let before = log(vec![
+            typed("t1").into(),
+            vec![said("t1", "old"), ended("t1", TurnStatus::Completed)],
+        ]);
+        assert_eq!(super::lineage(&before, Some(&opener), None), None);
+        let events = log(vec![
+            before,
+            opened("t2", opener.clone()).into(),
+            vec![ended("t2", TurnStatus::Interrupted)],
+            opened("t3", restart_continue_item_id(&turn("t2"))).into(),
+            vec![said("t3", "new"), ended("t3", TurnStatus::Completed)],
+            typed("t4").into(),
+        ]);
+        let found = super::lineage(&events, Some(&opener), None).expect("the step's turn");
+        assert_eq!(found.tail, turn("t3"));
+        assert_eq!(found.ended, Some((TurnStatus::Completed, "new".to_owned())));
+        assert!(!found.latest);
+    }
+
+    #[test]
+    fn a_message_sent_into_a_running_turn_is_answered_by_that_turn() {
+        let opener = client_item_id("workflow-1-0");
+        let events = log(vec![
+            typed("t1").into(),
+            vec![
+                opened("t1", opener.clone())[0].clone(),
+                said("t1", "both"),
+                ended("t1", TurnStatus::Completed),
+            ],
+        ]);
+        let found = super::lineage(&events, Some(&opener), None).expect("the turn");
+        assert_eq!(found.tail, turn("t1"));
+        assert_eq!(
+            found.ended,
+            Some((TurnStatus::Completed, "both".to_owned()))
+        );
+    }
+
+    #[test]
+    fn only_the_wakes_a_step_waits_for_are_its_turns() {
+        let follow = |pull_request, background| Follow {
+            pull_request,
+            background,
+            quiet: Duration::from_secs(60),
+        };
+        // A pull request wake after the person's own turn, then a turn the
+        // harness started by itself.
+        let events = log(vec![
+            typed("t1").into(),
+            vec![ended("t1", TurnStatus::Completed)],
+            typed("t2").into(),
+            vec![ended("t2", TurnStatus::Completed)],
+            opened("t3", "item_wake_pr_1".into()).into(),
+            vec![said("t3", "green"), ended("t3", TurnStatus::Completed)],
+            vec![
+                opened("t4", String::new())[1].clone(),
+                said("t4", "built"),
+                ended("t4", TurnStatus::Completed),
+            ],
+            typed("t5").into(),
+        ]);
+        let tail = |follow| {
+            let found = super::lineage(&events, None, follow).expect("a lineage");
+            (found.tail, found.wakes)
+        };
+        assert_eq!(tail(None), (turn("t1"), 0));
+        assert_eq!(tail(Some(follow(true, false))), (turn("t3"), 1));
+        assert_eq!(tail(Some(follow(false, true))), (turn("t4"), 1));
+        assert_eq!(tail(Some(follow(true, true))), (turn("t4"), 2));
     }
 }

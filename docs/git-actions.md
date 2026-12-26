@@ -444,7 +444,8 @@ tracks `origin/main` is still published as `origin/<branch>`. The check is a dry
 submodule recursion, so it has no side effects. The push result names the
 remote branch it wrote (sent as `upstream`, the protocol 1 key, so an older
 client still reads it); the branch's tracking upstream is set only when the
-request asked for it (`set_upstream`), and never moved off another remote. A push is **never forced**: when the
+request asked for it (`set_upstream`), and never moved off another remote. A push is **never forced**
+(only a [stack restack](forges.md#pull-request-stacks) replaces published commits): when the
 remote has commits the branch does not, the panel says so and asks you to pull
 or rebase. A rejected credential is reported as a credential problem, not a
 generic failure, and any credential-shaped text git prints — including the

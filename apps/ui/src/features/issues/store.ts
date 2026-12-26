@@ -14,13 +14,16 @@ import type {
   ForgeIssueUpdate,
   ForgeRepoRef,
   IssueScope,
+  JiraAccount,
   LinearAccount,
   LinearIssue,
   LinearIssueComment,
   LinearIssueSummary,
   LinearProjectTeam,
   LinearTeam,
+  NewIssue,
   ResponseBody,
+  SavedIssueFilter,
   ThreadIssue,
 } from "@/gen";
 import { formatDateTime, formatRelativeTime, i18n } from "@/lib/i18n";
@@ -32,7 +35,7 @@ export type IssueRow = {
   key: string;
   accountId: string;
   scope: IssueScope;
-  /** Forge number as a string, or the Linear issue id. */
+  /** Forge number as a string, or the Linear or Jira issue id. */
   id: string;
   number: string;
   title: string;
@@ -47,12 +50,14 @@ export type IssueRow = {
   repository: string | null;
 };
 
+export type TrackerKind = "forge" | "linear" | "jira";
+
 /** The tracker an Issues group belongs to. */
 export type TrackerGroup = {
   key: string;
   label: string;
   accountId: string;
-  kind: "forge" | "linear";
+  kind: TrackerKind;
   rows: IssueRow[];
   hasMore: boolean;
   loading: boolean;
@@ -62,7 +67,7 @@ export type TrackerGroup = {
 export class IssueApi {
   constructor(private readonly request: IssueRequest) {}
 
-  private async call<K extends ResponseBody["type"]>(
+  protected async call<K extends ResponseBody["type"]>(
     request: ClientRequest,
     type: K,
   ): Promise<Extract<ResponseBody, { type: K }>> {
@@ -160,6 +165,53 @@ export class IssueApi {
       "forge_issue",
     );
     return { issue: response.issue, readOnly: response.read_only };
+  }
+
+  async createForgeIssue(
+    accountId: string,
+    repo: ForgeRepoRef,
+    issue: NewIssue,
+  ): Promise<ForgeIssue> {
+    const response = await this.call(
+      { type: "forge_create_issue", account_id: accountId, repo, issue },
+      "forge_issue",
+    );
+    return response.issue;
+  }
+
+  async createLinearIssue(projectId: string, issue: NewIssue): Promise<LinearIssue> {
+    const response = await this.call(
+      { type: "linear_create_issue", project_id: projectId, issue },
+      "linear_issue",
+    );
+    return response.issue;
+  }
+
+  async issueFilters(): Promise<SavedIssueFilter[]> {
+    const response = await this.call({ type: "list_issue_filters" }, "issue_filters");
+    return response.filters;
+  }
+
+  /** Saves a new filter, or changes the one `filterId` names. */
+  async saveIssueFilter(
+    filterId: string | null,
+    name: string,
+    filter: ForgeIssueFilter,
+    query: string | null,
+  ): Promise<SavedIssueFilter[]> {
+    const response = await this.call(
+      { type: "save_issue_filter", filter_id: filterId, name, filter, query },
+      "issue_filters",
+    );
+    return response.filters;
+  }
+
+  async deleteIssueFilter(filterId: string): Promise<SavedIssueFilter[]> {
+    const response = await this.call(
+      { type: "delete_issue_filter", filter_id: filterId },
+      "issue_filters",
+    );
+    return response.filters;
   }
 
   async linearAccounts(): Promise<LinearAccount[]> {
@@ -324,11 +376,31 @@ export function linearIssueRow(accountId: string, issue: LinearIssueSummary): Is
   };
 }
 
+/** The names in a comma-separated field. */
+export function nameList(value: string): string[] {
+  return value
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+}
+
+/** The labels and assignees a new issue asked for that its tracker did not keep. */
+export function namesLeftOut(issue: NewIssue, row: IssueRow): string[] {
+  const kept = (names: string[]) => new Set(names.map((name) => name.toLowerCase()));
+  const labels = kept(row.labels.map((label) => label.name));
+  const assignees = kept(row.assignees);
+  return [
+    ...issue.labels.filter((name) => !labels.has(name.toLowerCase())),
+    ...issue.assignees.filter((name) => !assignees.has(name.toLowerCase())),
+  ];
+}
+
 /** Stable identity used to tell whether this issue is linked to the thread. */
 export function issueKey(scope: IssueScope, id: string): string {
   if (scope.tracker === "forge") {
     return `forge:${scope.repo.base_url}:${scope.repo.owner}/${scope.repo.repo}#${id}`;
   }
+  if (scope.tracker === "jira") return `jira:${scope.site}:${id}`;
   return `linear:${id}`;
 }
 
@@ -370,9 +442,13 @@ export function issueError(cause: unknown): string {
 
 /** One group per tracker account, in account order. */
 export function groupLabel(
-  kind: "forge" | "linear",
-  account: ForgeAccount | LinearAccount,
+  kind: TrackerKind,
+  account: ForgeAccount | LinearAccount | JiraAccount,
 ): string {
+  if (kind === "jira") {
+    const { site } = account as JiraAccount;
+    return `Jira · ${site.replace(/^https:\/\//, "")}`;
+  }
   if (kind === "linear") {
     const linear = account as LinearAccount;
     return `Linear · ${linear.name}`;
@@ -381,8 +457,13 @@ export function groupLabel(
   return `${forgeLabel(forge.forge)} · ${forge.username ?? forge.base_url}`;
 }
 
-/** A tracker key that never collides between a forge and Linear. */
-export function trackerKey(kind: "forge" | "linear", accountId: string): string {
+/** A Linear team as a place to file an issue. */
+export function linearTeamLabel(team: LinearProjectTeam): string {
+  return `Linear · ${team.team_name}`;
+}
+
+/** A tracker key that never collides between a forge, Linear and Jira. */
+export function trackerKey(kind: TrackerKind, accountId: string): string {
   return `${kind}:${accountId}`;
 }
 
@@ -398,6 +479,7 @@ const NO_ISSUE_CAPABILITIES: ForgeIssueCapabilities = {
   created_filter: false,
   mentioning_filter: false,
   linked_pull_requests: false,
+  create: false,
 };
 
 /** What the daemon says this connection's issue tracker can do. */

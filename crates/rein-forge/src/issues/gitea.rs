@@ -9,12 +9,12 @@ use std::collections::HashMap;
 
 use rein_protocol::{
     ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage,
-    ForgeIssueState, ForgeIssueSummary, ForgeIssueUpdate, ForgeRepoRef,
+    ForgeIssueState, ForgeIssueSummary, ForgeIssueUpdate, ForgeRepoRef, NewIssue,
 };
 use serde_json::{Value, json};
 use url::form_urlencoded;
 
-use super::{labels, people, state_from_closed};
+use super::{filing_error, labels, people, prepared, state_from_closed};
 use crate::common::{optional_text, parse_datetime, parse_optional_datetime, text, validate_repo};
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, header_u64, next_link};
@@ -208,6 +208,42 @@ pub(crate) async fn comment(
     map_comment(&value).ok_or_else(|| ForgeError::Parse("Gitea returned no comment".into()))
 }
 
+/// Files an issue. Labels are resolved to ids first, so an unknown one is
+/// refused before anything is filed.
+pub(crate) async fn create(
+    http: &ForgeHttp,
+    api: &str,
+    repo: &ForgeRepoRef,
+    issue: &NewIssue,
+) -> Result<ForgeIssue> {
+    validate_repo(repo)?;
+    let issue = prepared(issue)?;
+    let mut body = json!({"title": issue.title, "body": issue.body});
+    if !issue.labels.is_empty() {
+        body["labels"] = json!(label_ids(http, api, repo, None, &issue.labels).await?);
+    }
+    if !issue.assignees.is_empty() {
+        body["assignees"] = json!(issue.assignees);
+    }
+    let value = http
+        .post_json(&format!("{}/issues", repo_url(api, repo)), &body)
+        .await
+        .map_err(filing_error)?;
+    let summary = map_summary(repo, &value).ok_or_else(|| {
+        filing_error(ForgeError::Parse(
+            "Gitea returned an incomplete issue".into(),
+        ))
+    })?;
+    Ok(ForgeIssue {
+        summary,
+        body: text(&value, "body"),
+        created_at: parse_datetime(&value["created_at"], "created_at").ok(),
+        closed_at: None,
+        close_reason: None,
+        linked_pull_requests: Vec::new(),
+    })
+}
+
 /// Applies a partial update.
 pub(crate) async fn update(
     http: &ForgeHttp,
@@ -254,7 +290,7 @@ pub(crate) async fn update(
     // Gitea replaces labels through their own endpoint, by repository label
     // id; the issue PATCH body does not carry them.
     if let Some(names) = &update.labels {
-        let ids = label_ids(http, api, repo, number, names).await?;
+        let ids = label_ids(http, api, repo, Some(number), names).await?;
         http.put_json(
             &format!("{base}/issues/{number}/labels"),
             &json!({"labels": ids}),
@@ -264,7 +300,8 @@ pub(crate) async fn update(
     get(http, api, repo, number).await
 }
 
-/// Resolves the names in a label replacement to the ids Gitea accepts.
+/// Resolves label names to the ids Gitea accepts, for a replacement on issue
+/// `number` or, without one, for a new issue.
 ///
 /// The labels already on the issue come from the issue's own label list,
 /// which a repository-scoped token can read. That matters because a label may
@@ -275,20 +312,24 @@ pub(crate) async fn update(
 /// organization's catalogue. A `403` from the organization catalogue leaves
 /// repository labels resolved and names the organization labels that could
 /// not be found; no replacement is sent.
-async fn label_ids(
+pub(crate) async fn label_ids(
     http: &ForgeHttp,
     api: &str,
     repo: &ForgeRepoRef,
-    number: u32,
+    number: Option<u32>,
     names: &[String],
 ) -> Result<Vec<u64>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
     let mut resolved: HashMap<String, u64> = HashMap::new();
-    let applied = http
-        .get_json(&format!("{}/issues/{number}/labels", repo_url(api, repo)))
-        .await?;
+    let applied = match number {
+        Some(number) => {
+            http.get_json(&format!("{}/issues/{number}/labels", repo_url(api, repo)))
+                .await?
+        }
+        None => Value::Null,
+    };
     for label in applied.as_array().into_iter().flatten() {
         let Some(id) = label["id"].as_u64() else {
             continue;

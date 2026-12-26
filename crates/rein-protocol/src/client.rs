@@ -420,6 +420,12 @@ pub enum ClientRequest {
         #[ts(optional)]
         agent_id: Option<String>,
     },
+    /// How much memory and CPU this machine has free, for choosing which
+    /// computer a new thread starts on. Answered with
+    /// [`crate::ResponseBody::MachineCapacity`] from the daemon's last sample;
+    /// asking reads nothing. Sent only to a daemon whose
+    /// [`crate::HostLoad::answers_capacity`] is set.
+    GetMachineCapacity,
     /// Answer a harness approval request.
     RespondApproval {
         /// Thread raising the hand.
@@ -689,6 +695,31 @@ pub enum ClientRequest {
     /// Record that the person opened a thread; this clears `unread`.
     VisitThread {
         /// Thread that was opened.
+        thread_id: ThreadId,
+    },
+    /// Archive a thread (ADR-274): it keeps its whole history and leaves
+    /// every list until it is restored, or until a message, a pin or a
+    /// question brings it back.
+    ///
+    /// Refused when `SettleThread` would be, and for a subagent or a side
+    /// chat, which lists under its thread. A thread that is not settled
+    /// settles with it. Needs `thread_lifecycle >= 6`.
+    ArchiveThread {
+        /// Thread to archive.
+        thread_id: ThreadId,
+    },
+    /// Restore an archived thread: to Settled if it was settled when it was
+    /// archived, and to Active otherwise. Changes nothing on a thread that is
+    /// not archived. Needs `thread_lifecycle >= 6`.
+    UnarchiveThread {
+        /// Thread to restore.
+        thread_id: ThreadId,
+    },
+    /// Mark a thread's last finished turn as not seen yet, which sets
+    /// `unread` until the next `VisitThread`. Refused when no turn has
+    /// finished. Needs `thread_lifecycle >= 6`.
+    MarkThreadUnread {
+        /// Thread to mark.
         thread_id: ThreadId,
     },
     /// Read this machine's auto-settle settings.
@@ -1841,12 +1872,14 @@ pub enum ClientRequest {
         /// Opaque flow id returned by the start request.
         flow_id: String,
     },
-    /// Import a token the user already stored with `gh` or `glab`.
+    /// Connect through a login a forge's own CLI already holds.
     ///
     /// The daemon only runs this after an explicit client action; nothing is
-    /// imported at startup. The token is validated, stored, and never echoed.
+    /// imported at startup. A token is validated, stored, and never echoed.
+    /// Cursor Origin hands over no token: the account uses the CLI itself.
     ForgeImportCli {
-        /// Which CLI to read: GitHub (`gh`) or GitLab (`glab`).
+        /// Which CLI to read: GitHub (`gh`), GitLab (`glab`), GitCafe
+        /// (`cafe`), Cursor Origin (`origin`) or TanStack Source (`src`).
         forge: crate::forge::ForgeKind,
         /// Self-hosted hostname the CLI knows about, when not the public one.
         base_url: Option<String>,
@@ -1938,6 +1971,160 @@ pub enum ClientRequest {
         repo: crate::forge::ForgeRepoRef,
         /// PR number.
         number: u32,
+    },
+    /// Read what this account can do to a PR now: merge, close, update its
+    /// branch and the rest of its lifecycle. The daemon answers `unsupported`
+    /// for a forge it has no such actions for.
+    ForgeGetPrLifecycle {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+    },
+    /// Perform one lifecycle action on a PR.
+    ///
+    /// The daemon reads the PR's lifecycle again first and refuses an action
+    /// it no longer offers. An action decided from the code is also refused
+    /// once the head is no longer `expected_head`.
+    ForgeApplyPrLifecycle {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+        /// `ForgePrLifecycle.head_sha` as the person saw it.
+        expected_head: String,
+        /// The action.
+        action: crate::pull_request_actions::ForgePrLifecycleAction,
+    },
+    /// Read what this account can do to a PR's discussion now: edit its text
+    /// and comments, react, change reviewers and labels, review and resolve
+    /// threads. The daemon answers `unsupported` for a forge it cannot do
+    /// this on.
+    ForgeGetPrReviewTools {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+    },
+    /// List the reviewers or labels a PR can get.
+    ForgeListPrChoices {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+        /// Reviewers or labels.
+        kind: crate::pull_request_review::ForgePrChoiceKind,
+        /// Only matches of this text. The forge may ignore it.
+        query: String,
+    },
+    /// Change a PR's text, comments, reactions, reviewers or labels, submit a
+    /// review, or resolve a thread.
+    ///
+    /// The daemon reads what the change replaces or judges again first, and
+    /// refuses it with `conflict` when that is not what the person saw.
+    ForgeWritePr {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+        /// The change.
+        write: crate::pull_request_review::ForgePrWrite,
+    },
+    /// List the CI artifacts of one commit of a PR. The daemon answers
+    /// `unsupported` for a forge whose artifacts it does not read.
+    ForgeListPrArtifacts {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+        /// Full SHA of one of the PR's commits; `None` for its head.
+        revision: Option<String>,
+    },
+    /// List the files in one artifact, which downloads it to the daemon.
+    ForgeOpenPrArtifact {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+        /// `ForgeArtifacts.revision` it was listed under.
+        revision: String,
+        /// `ForgeArtifact.artifact_id`.
+        artifact_id: String,
+    },
+    /// Read one part of a file in an artifact.
+    ForgeReadPrArtifact {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+        /// `ForgeArtifacts.revision` it was listed under.
+        revision: String,
+        /// `ForgeArtifact.artifact_id`.
+        artifact_id: String,
+        /// `ForgeArtifactEntry.path`, or a path a page in it refers to.
+        path: String,
+        /// `0`, then each part's `next_offset`.
+        #[ts(type = "number")]
+        offset: u64,
+    },
+    /// Read the stack of open PRs that depend on each other around one PR. The
+    /// daemon answers `unsupported` where there is none to read.
+    ForgeGetPrStack {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// Any PR of the stack.
+        number: u32,
+    },
+    /// Rebase every layer of a stack onto the one below it and update their
+    /// branches on the forge, all of them or none.
+    ///
+    /// Needs a project on this host that checks the repository out. Refused
+    /// unless `pins` names every layer exactly as it is now.
+    ForgeRestackPrs {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// Any PR of the stack.
+        number: u32,
+        /// `ForgePrStack.base_branch` as the person saw it.
+        base_branch: String,
+        /// Every layer as the person saw it.
+        pins: Vec<crate::pull_request_stacks::ForgeStackPin>,
+    },
+    /// Merge the bottom layers of a stack, one after the other.
+    ///
+    /// It stops at the first layer that cannot merge. The answer says what
+    /// each layer became.
+    ForgeMergePrStack {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// `ForgePrStack.base_branch` as the person saw it.
+        base_branch: String,
+        /// The layers to merge as the person saw them, bottom first.
+        pins: Vec<crate::pull_request_stacks::ForgeStackPin>,
+        /// How each of them merges.
+        method: crate::pull_request_actions::ForgeLifecycleMergeMethod,
     },
     /// Reply in an existing review thread, or to a general comment.
     ///
@@ -2106,6 +2293,45 @@ pub enum ClientRequest {
         /// Fields to change; the rest stay as they are.
         update: crate::issues::ForgeIssueUpdate,
     },
+    /// File a new issue. Answered with
+    /// [`crate::ResponseBody::ForgeIssue`]; the tracker may leave out labels
+    /// or assignees the account cannot set, so the answer says what it kept.
+    ForgeCreateIssue {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository, which a project on this computer must own.
+        repo: crate::forge::ForgeRepoRef,
+        /// The issue.
+        issue: crate::issues::NewIssue,
+    },
+    /// File a new issue in the Linear team a project chose. Answered with
+    /// [`crate::ResponseBody::LinearIssue`].
+    LinearCreateIssue {
+        /// rein project id.
+        project_id: String,
+        /// The issue.
+        issue: crate::issues::NewIssue,
+    },
+    /// List this computer's saved issue filters.
+    ListIssueFilters,
+    /// Save a named issue filter, or change one. Answered with every filter.
+    SaveIssueFilter {
+        /// Filter to change; a new one when omitted.
+        #[serde(default)]
+        filter_id: Option<String>,
+        /// Its name. Two filters cannot share one.
+        name: String,
+        /// Which issues it lists.
+        filter: crate::issues::ForgeIssueFilter,
+        /// The tracker's own search text.
+        #[serde(default)]
+        query: Option<String>,
+    },
+    /// Delete a saved issue filter. Answered with the remaining ones.
+    DeleteIssueFilter {
+        /// Filter to delete.
+        filter_id: String,
+    },
     /// List connected Linear workspaces (never the keys).
     LinearListAccounts,
     /// Validate an API key against Linear and store it.
@@ -2165,6 +2391,112 @@ pub enum ClientRequest {
         /// Markdown body.
         body: String,
     },
+    /// List connected Jira Cloud accounts (never the tokens), with what Jira's
+    /// tracker can do.
+    JiraListAccounts,
+    /// Validate an API token against a Jira Cloud site and store it. The same
+    /// site and email again replaces that connection's token.
+    JiraConnect {
+        /// The site's address, or its name (`acme`).
+        site: String,
+        /// The Atlassian account's email.
+        email: String,
+        /// Atlassian API token.
+        api_token: String,
+    },
+    /// Forget a Jira connection, its token and the project choices using it.
+    JiraRemoveAccount {
+        /// Connection to remove.
+        account_id: String,
+    },
+    /// List the Jira projects one connection can browse.
+    JiraListProjects {
+        /// Connection to use.
+        account_id: String,
+    },
+    /// The Jira project chosen for each rein project.
+    JiraProjectBindings,
+    /// Attach a Jira project to a rein project, or detach it with
+    /// `choice: None`. Answered with every binding.
+    JiraSetProjectBinding {
+        /// rein project id.
+        project_id: String,
+        /// Chosen connection and Jira project.
+        #[serde(default)]
+        choice: Option<crate::jira::JiraProjectChoice>,
+    },
+    /// List the issue types a new issue can have in a project's Jira project.
+    JiraListIssueTypes {
+        /// rein project id.
+        project_id: String,
+    },
+    /// List the issues of a project's Jira project.
+    JiraListIssues {
+        /// rein project id.
+        project_id: String,
+        /// Which issues to return.
+        filter: crate::issues::ForgeIssueFilter,
+        /// Cursor returned by the previous page.
+        #[serde(default)]
+        cursor: Option<String>,
+        /// Words to search for. Never read as JQL.
+        #[serde(default)]
+        query: Option<String>,
+    },
+    /// Read one Jira issue, a page of its comments and its workflow moves.
+    JiraGetIssue {
+        /// Connection to read with.
+        account_id: String,
+        /// Jira issue id or key.
+        issue_id: String,
+        /// Continuation for the next comment page.
+        #[serde(default)]
+        comments_after: Option<String>,
+    },
+    /// File a new issue in a project's Jira project. Answered with
+    /// [`crate::ResponseBody::JiraIssue`].
+    JiraCreateIssue {
+        /// rein project id.
+        project_id: String,
+        /// The issue.
+        issue: crate::issues::NewIssue,
+        /// Issue type id or name; the project's `Task`, else its first type,
+        /// when omitted.
+        #[serde(default)]
+        issue_type: Option<String>,
+    },
+    /// Change a Jira issue's title, description, labels, assignee or state.
+    JiraUpdateIssue {
+        /// Connection to write with.
+        account_id: String,
+        /// Jira issue id or key.
+        issue_id: String,
+        /// Fields to change; the rest stay as they are.
+        update: crate::issues::ForgeIssueUpdate,
+    },
+    /// Move a Jira issue through one of its workflow's transitions.
+    JiraTransitionIssue {
+        /// Connection to write with.
+        account_id: String,
+        /// Jira issue id or key.
+        issue_id: String,
+        /// Transition id from [`crate::jira::JiraIssue::transitions`].
+        transition_id: String,
+    },
+    /// Comment on a Jira issue.
+    JiraCommentIssue {
+        /// Connection to comment with.
+        account_id: String,
+        /// Jira issue id or key.
+        issue_id: String,
+        /// Markdown body.
+        body: String,
+        /// Who may read it. A Jira Service Management issue refuses a comment
+        /// without one, and any other issue refuses a comment with one, so
+        /// nothing is ever posted for an audience nobody chose.
+        #[serde(default)]
+        visibility: Option<crate::jira::JiraCommentVisibility>,
+    },
     /// Link an issue to a thread. Linking reads it once so the answer carries
     /// its current state, and keeps the link in the journal across a restart.
     LinkIssue {
@@ -2174,7 +2506,7 @@ pub enum ClientRequest {
         account_id: Option<String>,
         /// Tracker coordinates.
         scope: crate::issues::IssueScope,
-        /// Forge issue number, or Linear issue id.
+        /// Forge issue number, or the Linear or Jira issue id.
         issue_id: String,
     },
     /// Remove an issue link from a thread.
@@ -2183,7 +2515,7 @@ pub enum ClientRequest {
         thread_id: ThreadId,
         /// Tracker coordinates.
         scope: crate::issues::IssueScope,
-        /// Forge issue number, or Linear issue id.
+        /// Forge issue number, or the Linear or Jira issue id.
         issue_id: String,
     },
     /// List a thread's linked issues with their latest tracker state.
@@ -2666,6 +2998,35 @@ pub enum ClientRequest {
         /// Instance id to probe.
         id: String,
     },
+    /// List the agents rein knows by name, and whether this host has them.
+    ///
+    /// Starts nothing. Answered with [`crate::ResponseBody::ProviderCatalog`].
+    ListProviderCatalog,
+    /// List the public ACP registry as it applies to this host.
+    ///
+    /// Asks the registry over the network, so it is admin-only like the
+    /// install. Answered with [`crate::ResponseBody::AcpRegistry`].
+    ListAcpRegistry {
+        /// Read it again instead of answering with a list read moments ago.
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Say exactly what installing one registry agent would download, run and
+    /// start. Installs nothing.
+    ///
+    /// Answered with [`crate::ResponseBody::AcpRegistryPlan`].
+    PlanAcpRegistryInstall {
+        /// Registry id.
+        registry_id: String,
+    },
+    /// Carry out a plan a person confirmed, and add its agent.
+    ///
+    /// A plan can be used once, for half an hour. Answered with
+    /// [`crate::ResponseBody::AcpAgent`] when the install finished.
+    InstallAcpRegistryAgent {
+        /// The plan's `confirmation`.
+        confirmation: String,
+    },
     // ------------------------------------------------------------------
     // Worktrees.
     // ------------------------------------------------------------------
@@ -2765,9 +3126,13 @@ pub enum ClientRequest {
         /// New settings.
         settings: crate::text_generation::DictationSettings,
     },
-    /// Rewrite an unsent draft. No thread, files or history are involved.
+    /// Generate text from one supplied record, without loading a workspace or thread.
     EnhancePrompt {
-        /// The text in the composer.
+        /// Use the PR guide instructions instead of the prompt editor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        review_guide: Option<bool>,
+        /// The text in the composer or a bounded pull request record.
         prompt: String,
         /// Editable rewrite instructions, separate from the unsent draft.
         instructions: String,
@@ -2788,6 +3153,11 @@ pub enum ClientRequest {
     TranscribeAudio {
         /// Content address of the uploaded recording.
         blob: AttachmentId,
+        /// Folder it was dictated for: its project's preferred spellings go
+        /// along as words to expect (ADR-282). An older daemon ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        path: Option<String>,
     },
     /// Delete an uploaded recording the person threw away before it was
     /// transcribed, so the host never keeps audio nobody asked it to read.
@@ -3099,6 +3469,12 @@ pub enum ClientRequest {
         /// The SHA-256 the person approved; `None` withdraws approval.
         #[serde(default)]
         hash: Option<String>,
+        /// The person was also shown the file's `worktree.create` and
+        /// `worktree.remove`, and approved them (ADR-280). An app that does
+        /// not know them leaves this out, and they do not run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(optional, as = "Option<bool>")]
+        worktree_commands: bool,
     },
     /// Replace the project's overrides on this computer.
     ///
@@ -3174,11 +3550,48 @@ pub enum ClientRequest {
         /// The operation.
         request: crate::browser::BrowserRequest,
     },
+    /// The browser on the computer itself (ADR-283). Only a daemon whose
+    /// `hello` reports `server_browser` understands it.
+    ServerBrowser {
+        /// The operation.
+        request: crate::server_browser::ServerBrowserRequest,
+    },
+    /// This app's theme and sidebar, for agents to read and change. Only a
+    /// daemon whose `hello` reports `app_appearance` understands it.
+    AppAppearance {
+        /// The operation.
+        request: crate::app_appearance::AppAppearanceRequest,
+    },
     /// Simulators, emulators and Android phones beside a thread (ADR-153).
     /// Only a daemon whose `hello` reports `devices` understands it.
     Devices {
         /// The operation.
         request: crate::devices::DevicesRequest,
+    },
+    /// Widgets agents made for the phone's home screen (ADR-276). Only a
+    /// daemon whose `hello` reports `home_widgets` understands it.
+    HomeWidgets {
+        /// The operation.
+        request: crate::home_widgets::HomeWidgetsRequest,
+    },
+    /// Speech models the computer downloads and runs itself. Only a daemon
+    /// whose `hello` reports `local_speech` understands it.
+    LocalSpeech {
+        /// The operation.
+        request: crate::local_speech::LocalSpeechRequest,
+    },
+    /// A project's other repositories and folders (ADR-278). Only a daemon
+    /// whose `hello` reports `project_folders` understands it.
+    ProjectFolders {
+        /// The operation.
+        request: crate::project_folders::ProjectFoldersRequest,
+    },
+    /// A project's preferred spellings and the transcript cleanup model
+    /// (ADR-282). Only a daemon whose `hello` reports `voice_words`
+    /// understands it.
+    VoiceWords {
+        /// The operation.
+        request: crate::voice_words::VoiceWordsRequest,
     },
     /// Sets this computer's colour (ADR-150), or clears it with `None`.
     ///
@@ -3279,6 +3692,7 @@ impl ClientRequest {
             | Self::GetHarnessSetup
             | Self::ListHarnessModels { .. }
             | Self::ListAcpAgents
+            | Self::ListProviderCatalog
             | Self::GetThreadQueue { .. }
             | Self::ListWorktrees
             | Self::GetWorktreeSettings
@@ -3296,6 +3710,13 @@ impl ClientRequest {
             | Self::ForgeListPrComments { .. }
             | Self::ForgeListChecks { .. }
             | Self::ForgeListPrCommits { .. }
+            | Self::ForgeGetPrLifecycle { .. }
+            | Self::ForgeGetPrReviewTools { .. }
+            | Self::ForgeListPrChoices { .. }
+            | Self::ForgeListPrArtifacts { .. }
+            | Self::ForgeOpenPrArtifact { .. }
+            | Self::ForgeReadPrArtifact { .. }
+            | Self::ForgeGetPrStack { .. }
             | Self::ForgePrActions { .. }
             | Self::ListThreadPullRequests { .. }
             | Self::ListPrThreads { .. }
@@ -3306,11 +3727,19 @@ impl ClientRequest {
             | Self::LinearListTeams { .. }
             | Self::LinearProjectTeams
             | Self::LinearListIssues { .. }
+            | Self::ListIssueFilters
             | Self::LinearGetIssue { .. }
+            | Self::JiraListAccounts
+            | Self::JiraListProjects { .. }
+            | Self::JiraProjectBindings
+            | Self::JiraListIssueTypes { .. }
+            | Self::JiraListIssues { .. }
+            | Self::JiraGetIssue { .. }
             | Self::ListThreadIssues { .. }
             | Self::ListProjects { .. }
             | Self::ListProjectClones { .. }
             | Self::GetProjectSettings { .. }
+            | Self::GetMachineCapacity
             | Self::ScanSessionImports { .. }
             | Self::SessionImportStatus { .. }
             | Self::GetProjectConfig { .. }
@@ -3358,6 +3787,9 @@ impl ClientRequest {
             | Self::ContinueThread { .. }
             | Self::SetThreadContinueAfterRestart { .. }
             | Self::VisitThread { .. }
+            | Self::ArchiveThread { .. }
+            | Self::UnarchiveThread { .. }
+            | Self::MarkThreadUnread { .. }
             | Self::SetThreadRuntimeMode { .. }
             | Self::SetThreadModel { .. }
             | Self::SetThreadReasoningEffort { .. }
@@ -3379,6 +3811,10 @@ impl ClientRequest {
             | Self::TranscribeAudio { .. }
             | Self::DiscardRecording { .. }
             | Self::ForgeRerunChecks { .. }
+            | Self::ForgeApplyPrLifecycle { .. }
+            | Self::ForgeWritePr { .. }
+            | Self::ForgeRestackPrs { .. }
+            | Self::ForgeMergePrStack { .. }
             | Self::ForgeReply { .. }
             | Self::ForgeComment { .. }
             | Self::ForgeActOnPr { .. }
@@ -3391,8 +3827,17 @@ impl ClientRequest {
             | Self::UnwatchPullRequest { .. }
             | Self::ForgeCommentIssue { .. }
             | Self::ForgeUpdateIssue { .. }
+            | Self::ForgeCreateIssue { .. }
+            | Self::LinearCreateIssue { .. }
+            | Self::SaveIssueFilter { .. }
+            | Self::DeleteIssueFilter { .. }
             | Self::LinearCommentIssue { .. }
             | Self::LinearSetProjectTeam { .. }
+            | Self::JiraSetProjectBinding { .. }
+            | Self::JiraCreateIssue { .. }
+            | Self::JiraUpdateIssue { .. }
+            | Self::JiraTransitionIssue { .. }
+            | Self::JiraCommentIssue { .. }
             | Self::LinkIssue { .. }
             | Self::UnlinkIssue { .. }
             | Self::RenameThread { .. }
@@ -3478,12 +3923,17 @@ impl ClientRequest {
             | Self::UpdateAcpAgent { .. }
             | Self::RemoveAcpAgent { .. }
             | Self::ProbeAcpAgent { .. }
+            | Self::ListAcpRegistry { .. }
+            | Self::PlanAcpRegistryInstall { .. }
+            | Self::InstallAcpRegistryAgent { .. }
             | Self::ForgeAddAccount { .. }
             | Self::ForgeRemoveAccount { .. }
             | Self::ForgeDeviceFlowStart { .. }
             | Self::ForgeDeviceFlowPoll { .. }
             | Self::LinearConnect { .. }
             | Self::LinearRemoveAccount { .. }
+            | Self::JiraConnect { .. }
+            | Self::JiraRemoveAccount { .. }
             | Self::PairingConfirmations
             | Self::ConfirmPairing { .. }
             | Self::SetNetworkAccess { .. }
@@ -3567,7 +4017,13 @@ impl ClientRequest {
             Self::Vault { request } => request.required_scope(),
             Self::Workflow { request } => request.required_scope(),
             Self::LocalServers { request } => request.required_scope(),
+            Self::HomeWidgets { request } => request.required_scope(),
+            Self::LocalSpeech { request } => request.required_scope(),
+            Self::ProjectFolders { request } => request.required_scope(),
+            Self::VoiceWords { request } => request.required_scope(),
             Self::Browser { request } => request.required_scope(),
+            Self::ServerBrowser { request } => request.required_scope(),
+            Self::AppAppearance { request } => request.required_scope(),
             Self::Devices { request } => request.required_scope(),
             Self::Subagent { request } => match request {
                 crate::subagents::SubagentRequest::ListSubagents { .. }
@@ -3873,8 +4329,115 @@ mod tests {
                 },
                 Approve,
             ),
-            // Reading what is possible is a view; acting on the forge, and
-            // starting an agent on a pull request, is an approval (ADR-266).
+            // Reading what can be done to a PR is a view; doing it is not.
+            (
+                ClientRequest::ForgeGetPrLifecycle {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                },
+                View,
+            ),
+            (
+                ClientRequest::ForgeApplyPrLifecycle {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                    expected_head: "0".repeat(40),
+                    action: crate::ForgePrLifecycleAction::Close,
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::ForgeGetPrStack {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                },
+                View,
+            ),
+            (
+                ClientRequest::ForgeRestackPrs {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                    base_branch: "main".into(),
+                    pins: Vec::new(),
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::ForgeMergePrStack {
+                    account_id: None,
+                    repo: repo(),
+                    base_branch: "main".into(),
+                    pins: Vec::new(),
+                    method: crate::ForgeLifecycleMergeMethod::Squash,
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::ForgeListPrArtifacts {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                    revision: None,
+                },
+                View,
+            ),
+            (
+                ClientRequest::ForgeOpenPrArtifact {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                    revision: "0".repeat(40),
+                    artifact_id: "1".into(),
+                },
+                View,
+            ),
+            (
+                ClientRequest::ForgeReadPrArtifact {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                    revision: "0".repeat(40),
+                    artifact_id: "1".into(),
+                    path: "index.html".into(),
+                    offset: 0,
+                },
+                View,
+            ),
+            // The same holds for the discussion.
+            (
+                ClientRequest::ForgeGetPrReviewTools {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                },
+                View,
+            ),
+            (
+                ClientRequest::ForgeListPrChoices {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                    kind: crate::ForgePrChoiceKind::Labels,
+                    query: String::new(),
+                },
+                View,
+            ),
+            (
+                ClientRequest::ForgeWritePr {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                    write: crate::ForgePrWrite::ResolveThread {
+                        thread_id: "T1".into(),
+                        resolved: true,
+                    },
+                },
+                Approve,
+            ),
             (
                 ClientRequest::ForgePrActions {
                     account_id: None,
@@ -3984,6 +4547,37 @@ mod tests {
                 Approve,
             ),
             (
+                ClientRequest::ForgeCreateIssue {
+                    account_id: None,
+                    repo: repo(),
+                    issue: crate::issues::NewIssue::default(),
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::LinearCreateIssue {
+                    project_id: "proj_1".into(),
+                    issue: crate::issues::NewIssue::default(),
+                },
+                Approve,
+            ),
+            (ClientRequest::ListIssueFilters, View),
+            (
+                ClientRequest::SaveIssueFilter {
+                    filter_id: None,
+                    name: "Mine".into(),
+                    filter: crate::issues::ForgeIssueFilter::Assigned,
+                    query: None,
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::DeleteIssueFilter {
+                    filter_id: "flt_1".into(),
+                },
+                Approve,
+            ),
+            (
                 ClientRequest::LinearCommentIssue {
                     account_id: "lin_1".into(),
                     issue_id: "iss_1".into(),
@@ -4030,6 +4624,55 @@ mod tests {
             (
                 ClientRequest::LinearConnect {
                     api_key: "k".into(),
+                },
+                Admin,
+            ),
+            // Jira follows Linear: reads are view, tracker writes and the
+            // project choice are approve, credentials are admin.
+            (ClientRequest::JiraListAccounts, View),
+            (
+                ClientRequest::JiraGetIssue {
+                    account_id: "jira_1".into(),
+                    issue_id: "10001".into(),
+                    comments_after: None,
+                },
+                View,
+            ),
+            (
+                ClientRequest::JiraCommentIssue {
+                    account_id: "jira_1".into(),
+                    issue_id: "10001".into(),
+                    body: "On it.".into(),
+                    visibility: Some(crate::jira::JiraCommentVisibility::Internal),
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::JiraTransitionIssue {
+                    account_id: "jira_1".into(),
+                    issue_id: "10001".into(),
+                    transition_id: "31".into(),
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::JiraSetProjectBinding {
+                    project_id: "proj_1".into(),
+                    choice: None,
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::JiraConnect {
+                    site: "acme".into(),
+                    email: "alice@example.test".into(),
+                    api_token: "t".into(),
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::JiraRemoveAccount {
+                    account_id: "jira_1".into(),
                 },
                 Admin,
             ),
@@ -4317,6 +4960,24 @@ mod tests {
                 },
                 Approve,
             ),
+            (
+                ClientRequest::ArchiveThread {
+                    thread_id: thread(),
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::UnarchiveThread {
+                    thread_id: thread(),
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::MarkThreadUnread {
+                    thread_id: thread(),
+                },
+                Approve,
+            ),
             (ClientRequest::GetThreadLifecycleSettings, View),
             // Rebuilding the history holds every thread up meanwhile.
             (ClientRequest::GetJournalSpace, View),
@@ -4420,6 +5081,20 @@ mod tests {
             ),
             (ClientRequest::RemoveAcpAgent { id: "demo".into() }, Admin),
             (ClientRequest::ProbeAcpAgent { id: "demo".into() }, Admin),
+            (ClientRequest::ListProviderCatalog, View),
+            (ClientRequest::ListAcpRegistry { refresh: false }, Admin),
+            (
+                ClientRequest::PlanAcpRegistryInstall {
+                    registry_id: "demo".into(),
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::InstallAcpRegistryAgent {
+                    confirmation: "plan".into(),
+                },
+                Admin,
+            ),
             (
                 ClientRequest::UpdateHarness {
                     harness: crate::common::HarnessKind::ClaudeCode,
@@ -4939,6 +5614,7 @@ mod tests {
         }))
         .unwrap();
         assert!(!row.capabilities.conditional_poll);
+        assert!(!row.capabilities.pull_request_actions);
     }
 
     #[test]

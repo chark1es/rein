@@ -40,6 +40,7 @@ pub(in crate::server) fn defers_reply(request: &ClientRequest) -> bool {
         ClientRequest::Devices {
             request: DevicesRequest::List
                 | DevicesRequest::Start { .. }
+                | DevicesRequest::StartBilled { .. }
                 | DevicesRequest::Stop { .. }
                 | DevicesRequest::Watch { .. }
                 | DevicesRequest::Input { .. }
@@ -76,6 +77,12 @@ async fn view(deferred: &Deferred) -> DevicesView {
             PairScope::Terminal,
         )
         .is_ok(),
+        hosts: listing.hosts,
+        open: if enabled {
+            service.opened()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -92,6 +99,8 @@ fn settings_view(
         revision,
         control: allowed(PairScope::Terminal),
         editable: allowed(PairScope::Admin),
+        hosts: allowed(PairScope::Admin).then(|| state.device_hub.hosts()),
+        providers: allowed(PairScope::Admin).then(|| state.device_hub.provider_entries()),
     }
 }
 
@@ -166,6 +175,20 @@ async fn answer(deferred: &Deferred, request: DevicesRequest) -> Result<Response
             audit("device.start", Some(&device_id), serde_json::json!({}));
             Ok(ResponseBody::Ack)
         }
+        DevicesRequest::StartBilled {
+            device_id,
+            approved_minutes,
+        } => {
+            service
+                .start_approved(&device_id, InputOrigin::Person, Some(approved_minutes))
+                .await?;
+            audit(
+                "device.start_billed",
+                Some(&device_id),
+                serde_json::json!({ "approved_minutes": approved_minutes }),
+            );
+            Ok(ResponseBody::Ack)
+        }
         DevicesRequest::Stop { device_id } => {
             service.stop(&device_id, InputOrigin::Person).await?;
             audit("device.stop", Some(&device_id), serde_json::json!({}));
@@ -175,7 +198,11 @@ async fn answer(deferred: &Deferred, request: DevicesRequest) -> Result<Response
         | DevicesRequest::Watch { .. }
         | DevicesRequest::Input { .. }
         | DevicesRequest::Settings
-        | DevicesRequest::SetSettings { .. } => {
+        | DevicesRequest::SetSettings { .. }
+        | DevicesRequest::SaveHost { .. }
+        | DevicesRequest::RemoveHost { .. }
+        | DevicesRequest::SaveProvider { .. }
+        | DevicesRequest::RemoveProvider { .. } => {
             Err(crate::server::not_implemented(&ClientRequest::Devices {
                 request,
             }))
@@ -184,7 +211,7 @@ async fn answer(deferred: &Deferred, request: DevicesRequest) -> Result<Response
 }
 
 /// Handles the requests that answer at once: unwatching, and reading or
-/// saving the switches, which never wait on a device tool.
+/// saving the switches and device hosts, which never wait on a device tool.
 pub(super) async fn handle(
     conn: &Connection,
     request: ClientRequest,
@@ -225,6 +252,87 @@ pub(super) async fn handle(
             })
         }
         ClientRequest::Devices {
+            request: DevicesRequest::SaveHost { id, label, target },
+        } => {
+            service.save_host(id.as_deref(), &label, &target)?;
+            record_audit(
+                &conn.state,
+                &conn.origin,
+                "devices.save_host",
+                Some("device_host"),
+                id.as_deref(),
+                serde_json::json!({ "label": label, "target": target }),
+            );
+            Ok(ResponseBody::DevicesSettings {
+                settings: settings_view(&conn.state, &conn.origin, service.versioned()),
+            })
+        }
+        ClientRequest::Devices {
+            request: DevicesRequest::RemoveHost { id },
+        } => {
+            service.remove_host(&id)?;
+            record_audit(
+                &conn.state,
+                &conn.origin,
+                "devices.remove_host",
+                Some("device_host"),
+                Some(&id),
+                serde_json::json!({}),
+            );
+            Ok(ResponseBody::DevicesSettings {
+                settings: settings_view(&conn.state, &conn.origin, service.versioned()),
+            })
+        }
+        ClientRequest::Devices {
+            request:
+                DevicesRequest::SaveProvider {
+                    id,
+                    label,
+                    setup,
+                    token,
+                },
+        } => {
+            // The address and limits, never the token.
+            let audited = serde_json::json!({
+                "label": label,
+                "setup": setup,
+                "new_token": token.is_some(),
+            });
+            service.save_provider(
+                id.as_deref(),
+                &label,
+                setup,
+                token.as_ref().map(|token| token.0.as_str()),
+            )?;
+            record_audit(
+                &conn.state,
+                &conn.origin,
+                "devices.save_provider",
+                Some("device_provider"),
+                id.as_deref(),
+                audited,
+            );
+            Ok(ResponseBody::DevicesSettings {
+                settings: settings_view(&conn.state, &conn.origin, service.versioned()),
+            })
+        }
+        ClientRequest::Devices {
+            request: DevicesRequest::RemoveProvider { id },
+        } => {
+            service.remove_provider(&id)?;
+            record_audit(
+                &conn.state,
+                &conn.origin,
+                "devices.remove_provider",
+                Some("device_provider"),
+                Some(&id),
+                serde_json::json!({}),
+            );
+            Ok(ResponseBody::DevicesSettings {
+                settings: settings_view(&conn.state, &conn.origin, service.versioned()),
+            })
+        }
+        ClientRequest::Devices {
             request: DevicesRequest::Unwatch { stream_id },
         } => {
             conn.devices.stop(stream_id);
@@ -235,10 +343,29 @@ pub(super) async fn handle(
 }
 
 /// Sends each later change of the Devices switch to this connection, on the
-/// `hosts` topic, so its Device tab appears or goes without a reconnect.
-/// Each watch's stills forward from their own task.
+/// `hosts` topic, so its Device tab appears or goes without a reconnect, and
+/// each device an agent opens or closes, so the tab can show it. Each watch's stills forward from their own task.
 pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
-    tokio::spawn(forward_loop(
+    let panels = forward_loop(
+        conn.state.device_hub.subscribe_panels(),
+        ForwardContext::for_connection(conn),
+        ForwardConfig {
+            label: "device panels",
+            topic: Some(Topic::Hosts),
+            // A listing says what is open, so a missed one is made good.
+            lag: LagPolicy::Skip,
+            full: FullPolicy::Wait,
+            after_replay: false,
+        },
+        |change: crate::devices::PanelChange, _last| {
+            Some(ForwardFrame::transient(ServerFrame::DevicePanel {
+                thread_id: change.thread,
+                device_id: change.device,
+                open: change.open,
+            }))
+        },
+    );
+    let switches = forward_loop(
         conn.state.device_hub.subscribe(),
         ForwardContext::for_connection(conn),
         ForwardConfig {
@@ -257,5 +384,9 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
                 revision,
             }))
         },
-    ))
+    );
+    // Both end with the connection or the daemon.
+    tokio::spawn(async move {
+        tokio::join!(switches, panels);
+    })
 }

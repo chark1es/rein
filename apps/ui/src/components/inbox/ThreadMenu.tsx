@@ -1,6 +1,8 @@
 import {
   AlarmClockIcon,
   AlarmClockOffIcon,
+  ArchiveIcon,
+  ArchiveRestoreIcon,
   ArrowDownIcon,
   ArrowDownUpIcon,
   ArrowUpIcon,
@@ -51,7 +53,7 @@ import {
   turnChatIntoProject,
   useThreadExtras,
 } from "@/features/threads/extras";
-import { settleAndAdvance } from "@/features/threads/flow";
+import { archiveAndAdvance, settleAndAdvance } from "@/features/threads/flow";
 import { openGroupAssign } from "@/features/threads/groupDialogs";
 import { setThreadsGroup, useGroupsFor } from "@/features/threads/groups";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
@@ -71,9 +73,11 @@ import {
   setThreadAutoSettle,
   setThreadContinueAfterRestart,
   snoozeThread,
+  threadArchiveFor,
   threadArrangeSupported,
   threadDaemonNow,
   threadLifecycleFor,
+  unarchiveThread,
   unsettleThread,
   useApp,
   wakeThread,
@@ -110,6 +114,7 @@ export function ThreadMenuItems({
   // daemon may be older or newer than the one in front.
   const lifecycle = useApp((state) => threadLifecycleFor(thread.thread_id, state));
   const arrange = useApp((state) => threadArrangeSupported(state));
+  const archives = useApp((state) => threadArchiveFor(thread.thread_id, state));
   // A subagent's child is never continued on its own: its parent decides.
   const restarts = useApp((state) => restartContinueSupported(state)) && !thread.parent_thread_id;
   const daemonNow = useApp((state) => threadDaemonNow(thread.thread_id, now, state));
@@ -230,7 +235,15 @@ export function ThreadMenuItems({
             {t("menu.arrange")}
           </MenuItem>
         ) : null}
-        {model.settle === "settle" ? (
+        {model.archive === "unarchive" ? (
+          <MenuItem
+            icon={<ArchiveRestoreIcon />}
+            command={shortcut("thread.settle")}
+            onSelect={() => void unarchiveThread(id)}
+          >
+            {t("menu.unarchive")}
+          </MenuItem>
+        ) : model.settle === "settle" ? (
           <MenuItem
             icon={<CircleCheckIcon />}
             command={shortcut("thread.settle")}
@@ -247,6 +260,15 @@ export function ThreadMenuItems({
             {t("menu.unsettle")}
           </MenuItem>
         )}
+        {archives && model.archive === "archive" ? (
+          <MenuItem
+            icon={<ArchiveIcon />}
+            disabled={settleRefused(thread)}
+            onSelect={() => void archiveAndAdvance(id)}
+          >
+            {t("menu.archive")}
+          </MenuItem>
+        ) : null}
         {model.snooze === "wake" ? (
           <MenuItem
             icon={<AlarmClockOffIcon />}

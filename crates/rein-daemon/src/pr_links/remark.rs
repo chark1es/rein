@@ -1,12 +1,25 @@
-//! What a pull-request comment says, for a watch wake.
+//! What a pull-request comment says, for a watch wake: the words a person
+//! sees of it, whether an edit changed them, and which review-bot messages
+//! only say that a review is under way.
 //!
 //! Review bots write for a web page: hidden HTML comments, tables, badges and
 //! collapsed sections. A wake quotes one line, so the markup is removed
 //! first. Bots also say "I am working on it" in a comment they later fill in
 //! with their findings: the first is no news, the edit is.
+//!
+//! The bot rules are deliberately narrow. A message counts as progress only
+//! when it has the shape the bot uses for it; anything else wakes the agent,
+//! because a missed finding costs more than one extra wake.
+
+use serde_json::Value;
 
 /// Longest quote, in characters.
 const EXCERPT_CHARS: usize = 160;
+/// Characters kept before the first change when an edit is quoted.
+const EDIT_LEAD_CHARS: usize = 40;
+
+const CODEX: &str = "chatgpt-codex-connector";
+const CODERABBIT: &str = "coderabbitai";
 
 /// HTML that GitHub, GitLab and Gitea render in a comment. Any other `<word>`
 /// is text, such as a type argument.
@@ -65,9 +78,97 @@ pub(super) fn excerpt(body: &str) -> String {
     if text.is_empty() {
         return "(no text)".into();
     }
-    match text.char_indices().nth(EXCERPT_CHARS) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text,
+    shorten(&text, 0)
+}
+
+/// The part of an edited comment that starts at the change. Both texts are
+/// [`meaningful_text`].
+pub(super) fn edit_excerpt(before: &str, after: &str) -> String {
+    let same = before
+        .chars()
+        .zip(after.chars())
+        .take_while(|(before, after)| before == after)
+        .count();
+    let length = after.chars().count();
+    if length <= EXCERPT_CHARS || same + EDIT_LEAD_CHARS <= EXCERPT_CHARS {
+        return shorten(after, 0);
+    }
+    // Text cut from the end leaves nothing at the change; show the new end.
+    let from = same
+        .min(length - 1)
+        .saturating_sub(EDIT_LEAD_CHARS)
+        .min(length - EXCERPT_CHARS);
+    shorten(after, from)
+}
+
+fn shorten(text: &str, from: usize) -> String {
+    let mut quoted = String::new();
+    if from > 0 {
+        quoted.push('…');
+    }
+    let mut left = text.chars().skip(from);
+    quoted.extend(left.by_ref().take(EXCERPT_CHARS));
+    if left.next().is_some() {
+        quoted.push('…');
+    }
+    quoted
+}
+
+/// The text two versions of a comment are compared by. Hidden markup, layout
+/// and ticking a task box do not make an edit news.
+pub(super) fn meaningful_text(body: &str) -> String {
+    readable(body)
+        .replace("[x] ", "[ ] ")
+        .replace("[X] ", "[ ] ")
+}
+
+/// Whether an edit only corrects slips: the same words, some of them one
+/// letter off or with two letters swapped. Both texts are
+/// [`meaningful_text`].
+pub(super) fn is_typo_fix(before: &str, after: &str) -> bool {
+    let before: Vec<&str> = before.split(' ').collect();
+    let after: Vec<&str> = after.split(' ').collect();
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(&after)
+            .all(|(before, after)| before == after || is_one_slip(before, after))
+}
+
+fn is_one_slip(before: &str, after: &str) -> bool {
+    let before: Vec<char> = before.chars().collect();
+    let after: Vec<char> = after.chars().collect();
+    // One character of a short word, a number or a piece of code can change
+    // what the comment asks for.
+    let word = |chars: &[char]| {
+        chars.len() >= 4
+            && chars
+                .iter()
+                .all(|ch| ch.is_alphabetic() || ".,;:!?'’".contains(*ch))
+    };
+    if !word(&before) || !word(&after) {
+        return false;
+    }
+    let shorter = before.len().min(after.len());
+    let start = before
+        .iter()
+        .zip(&after)
+        .take_while(|(before, after)| before == after)
+        .count();
+    let end = before
+        .iter()
+        .rev()
+        .zip(after.iter().rev())
+        .take(shorter - start)
+        .take_while(|(before, after)| before == after)
+        .count();
+    match (
+        &before[start..before.len() - end],
+        &after[start..after.len() - end],
+    ) {
+        ([], [_]) | ([_], []) | ([_], [_]) => true,
+        ([a, b], [c, d]) => a == d && b == c,
+        _ => false,
     }
 }
 
@@ -201,76 +302,137 @@ fn linked_image_len(text: &str) -> Option<usize> {
         .then(|| text.len() - target.len() + end + 1)
 }
 
-/// The bot's name without the suffix GitHub gives an app's login.
-fn bot_name(login: &str) -> String {
+/// A login without the `[bot]` suffix GitHub's REST API adds and its GraphQL
+/// API leaves out, in lower case.
+pub(super) fn bare_login(login: &str) -> String {
     let login = login.to_ascii_lowercase();
     login.strip_suffix("[bot]").unwrap_or(&login).to_owned()
 }
 
-/// Whether a bot wrote this. Only a bot reports by editing its own comment.
-pub(super) fn is_bot(login: &str) -> bool {
-    login.to_ascii_lowercase().ends_with("[bot]")
-        || matches!(
-            bot_name(login).as_str(),
-            // Ordinary accounts on forges that mark no bots.
-            "coderabbitai" | "chatgpt-codex-connector"
-        )
+/// Whether this is a review bot rein knows. They are ordinary accounts on
+/// forges that mark no bots.
+fn is_review_bot(login: &str) -> bool {
+    matches!(bare_login(login).as_str(), CODEX | CODERABBIT)
 }
 
-/// Whether a review bot only says that it started, or that it cannot review
-/// now. There is nothing to act on until it edits the comment.
+/// Whether a bot wrote this.
+pub(super) fn is_bot(login: &str) -> bool {
+    login.to_ascii_lowercase().ends_with("[bot]") || is_review_bot(login)
+}
+
+/// Whether edits to this author's general comments are a status display (a
+/// deploy or coverage table rewritten on every build) rather than review.
+pub(super) fn rewrites_status(login: &str) -> bool {
+    is_bot(login) && !is_review_bot(login)
+}
+
+/// The failed pre-merge checks a CodeRabbit comment lists, or `None`.
 ///
-/// `previous` is the same comment as the watch last saw it.
-pub(super) fn is_acknowledgement(login: &str, body: &str, previous: Option<&str>) -> bool {
-    match bot_name(login).as_str() {
-        "coderabbitai" => {
-            if body.contains("<!-- This is an auto-generated reply by CodeRabbit -->")
-                && review_triggered(&readable(body))
-            {
-                return true;
-            }
-            // The rate-limit marker also carries notices to act on, such as
-            // too many files.
-            let waiting = body.contains(
+/// CodeRabbit puts its progress notices above the last walkthrough, so a
+/// notice can be the first message that carries these findings.
+pub(super) fn pre_merge_failures(author: &str, body: &str) -> Option<String> {
+    if bare_login(author) != CODERABBIT {
+        return None;
+    }
+    let start = body.find("<!-- pre_merge_checks_walkthrough_start -->")?;
+    let section = &body[start..];
+    let section = section
+        .find("<!-- pre_merge_checks_walkthrough_end -->")
+        .map_or(section, |end| &section[..end]);
+    // The heading carries a count; a passed check can quote the bare words.
+    section
+        .match_indices("Failed checks")
+        .find(|(at, heading)| {
+            let after = &section[at + heading.len()..];
+            after
+                .strip_prefix(": ")
+                .or_else(|| after.strip_prefix(" ("))
+                .is_some_and(|count| count.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .map(|(at, _)| readable(&section[at..]))
+}
+
+/// Whether a general comment only says that a Codex or CodeRabbit review is
+/// queued, running, or paused by a limit. There is nothing to act on until
+/// the bot edits the comment, unless it also lists [`pre_merge_failures`].
+pub(super) fn is_progress_only(author: &str, body: &str) -> bool {
+    match bare_login(author).as_str() {
+        CODEX => codex_is_running(body),
+        CODERABBIT => coderabbit_acknowledges(body)
+            || body.contains(
                 "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->",
-            ) || (body.contains(
-                "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->",
-            ) && body.contains("## Review limit reached"));
-            // The notice sits above the last walkthrough, whose failed checks
-            // may be new.
-            waiting
-                && failed_checks(body)
-                    .is_none_or(|failed| previous.and_then(failed_checks) == Some(failed))
-        }
-        "chatgpt-codex-connector" => {
-            body.starts_with("<!-- codex-pull-request-review-summary -->")
-                && body.contains("<strong>Codex Review Summary</strong>: 🔄 Running")
-                && !body.contains(r#""has_any_findings":true"#)
-        }
+            )
+            || coderabbit_waits_for_its_limit(body),
         _ => false,
     }
 }
 
-/// CodeRabbit's answer to a review command: "Actions performed", then
-/// "Review triggered."
-fn review_triggered(text: &str) -> bool {
-    ["Actions performed", "Action performed"]
+/// Codex keeps one summary comment and states its progress in it as JSON.
+fn codex_is_running(body: &str) -> bool {
+    let Some(summary) = body
+        .trim_start()
+        .strip_prefix("<!-- codex-pull-request-review-summary -->")
+    else {
+        return false;
+    };
+    let state = summary
+        .trim_start()
+        .strip_prefix("<!-- codex-review-state:v1 ")
+        .and_then(|rest| rest.split_once(" -->"))
+        .and_then(|(state, _)| serde_json::from_str::<Value>(state).ok());
+    let Some(state) = state else {
+        return summary.contains("<strong>Codex Review Summary</strong>: 🔄 Running")
+            && !summary.contains(r#""has_any_findings":true"#);
+    };
+    let running = |review: &Value| {
+        review["status"] == "running"
+            && ["has_any_findings", "has_unresolved_findings"]
+                .iter()
+                .all(|field| review[*field].is_null() || review[*field] == false)
+    };
+    // A review that was not asked for is null, or an object of nulls.
+    let inactive = |review: &Value| match review {
+        Value::Null => true,
+        Value::Object(fields) => fields.values().all(Value::is_null),
+        _ => false,
+    };
+    let security = &state["security_review"];
+    running(&state["code_review"]) && (inactive(security) || running(security))
+}
+
+/// "Actions performed: Review triggered.", CodeRabbit's answer to a command.
+/// Any words before it are an answer to someone and count as a comment.
+fn coderabbit_acknowledges(body: &str) -> bool {
+    if !body.contains("<!-- This is an auto-generated reply by CodeRabbit -->") {
+        return false;
+    }
+    let text = readable(body);
+    ["Actions performed ", "Action performed "]
         .iter()
-        .filter_map(|done| text.split_once(done))
-        .any(|(_, rest)| {
-            let rest = rest.trim_start();
-            rest.starts_with("Review triggered.") || rest.starts_with("Full review triggered.")
+        .filter_map(|heading| text.split_once(heading))
+        .any(|(before, after)| {
+            !before.chars().any(char::is_alphabetic)
+                && (after.starts_with("Review triggered.")
+                    || after.starts_with("Full review triggered."))
         })
 }
 
-/// The failed pre-merge checks a CodeRabbit walkthrough lists.
-fn failed_checks(body: &str) -> Option<&str> {
-    let section = &body[body.find("Failed checks")?..];
-    Some(
-        section
-            .split_once("<!-- pre_merge_checks_walkthrough_end -->")
-            .map_or(section, |(section, _)| section),
-    )
+/// Whether CodeRabbit only says that it may not review yet. Other notices
+/// share the marker, such as "Too many files!", which the agent can act on.
+fn coderabbit_waits_for_its_limit(body: &str) -> bool {
+    let Some((_, notice)) = body
+        .split_once("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->")
+    else {
+        return false;
+    };
+    let notice: String = notice.chars().take(300).filter(|c| *c != '>').collect();
+    let notice = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+    [
+        "[!WARNING] ## Review limit reached",
+        "[!WARNING] ## Rate limit exceeded",
+    ]
+    .iter()
+    .any(|opening| notice.starts_with(opening))
 }
 
 #[cfg(test)]
@@ -335,49 +497,154 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
+    const RABBIT: &str = "coderabbitai[bot]";
+    const CODEX_BOT: &str = "chatgpt-codex-connector[bot]";
+
+    fn codex(code: &str, security: &str) -> String {
+        format!(
+            "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 \
+             {{\"code_review\":{code},\"security_review\":{security}}} -->\n<details>\n\
+             <summary><strong>Codex Review Summary</strong>: Running</summary>\n</details>"
+        )
+    }
+
     #[test]
-    fn only_a_start_notice_is_an_acknowledgement() {
-        let coderabbit = "coderabbitai[bot]";
-        let progress = "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\n> [!NOTE]\n> Currently processing new changes in this PR.";
-        let limit = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n> [!WARNING]\n> ## Review limit reached\n> Wait 5 minutes.";
-        let triggered = "<!-- This is an auto-generated reply by CodeRabbit -->\n<details>\n<summary>✅ Actions performed</summary>\n\nReview triggered.\n</details>";
-        let codex = "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"status\":\"running\"}} -->\n<details><summary><strong>Codex Review Summary</strong>: 🔄 Running</summary></details>";
-        for (login, body) in [
-            (coderabbit, progress),
-            ("CodeRabbitAI", progress),
-            (coderabbit, limit),
-            (coderabbit, triggered),
-            ("chatgpt-codex-connector[bot]", codex),
+    fn an_edit_that_changes_nothing_a_reader_sees_is_the_same_text() {
+        let before = "Please add a test.\n\n- [ ] unit\n<!-- state: 1 -->";
+        let after = "Please  add a test.\n- [x] unit\n<!-- state: 2 -->";
+        assert_eq!(meaningful_text(before), meaningful_text(after));
+        assert_ne!(
+            meaningful_text(before),
+            meaningful_text("Please add two tests.\n\n- [ ] unit")
+        );
+    }
+
+    #[test]
+    fn an_edited_excerpt_shows_the_change() {
+        let before = "word ".repeat(100);
+        let after = format!("{before}and drop the retry");
+        let quoted = edit_excerpt(before.trim(), &after);
+        assert!(quoted.starts_with('…'), "{quoted}");
+        assert!(quoted.ends_with("and drop the retry"), "{quoted}");
+        assert_eq!(edit_excerpt("old", "new"), "new");
+        // Text cut from the end still quotes something, on char boundaries.
+        let cut = edit_excerpt(&"é".repeat(400), &"é".repeat(300));
+        assert_eq!(cut.chars().count(), EXCERPT_CHARS + 1);
+    }
+
+    #[test]
+    fn only_a_slip_in_a_word_is_a_typo() {
+        for (before, after) in [
+            ("Lokos good", "Looks good"),
+            ("Pleas add a test.", "Please add a test."),
+            ("Rename thiss, please", "Rename this, please"),
         ] {
-            assert!(is_acknowledgement(login, body, None), "{login}: {body}");
+            assert!(is_typo_fix(before, after), "{before} / {after}");
         }
-        for (login, body) in [
-            ("alice", progress),
-            (coderabbit, "**Actionable comments posted: 2**"),
-            (
-                coderabbit,
-                "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n> [!WARNING]\n> ## Too many files!",
-            ),
-            (
-                "chatgpt-codex-connector[bot]",
-                "<!-- codex-pull-request-review-summary -->\n<summary><strong>Codex Review Summary</strong>: 2 findings</summary>",
-            ),
+        for (before, after) in [
+            ("Rename this.", "Rename this to `load`."),
+            ("Fix the lock.", "Fix the leak."),
+            ("Do it now", "Do it not"),
+            ("Wait 5000 ms", "Wait 6000 ms"),
+            ("Call `load1`", "Call `load2`"),
+            ("Remove the cache", "Keep the cache"),
         ] {
-            assert!(!is_acknowledgement(login, body, None), "{login}: {body}");
+            assert!(!is_typo_fix(before, after), "{before} / {after}");
         }
     }
 
     #[test]
-    fn a_notice_above_failed_checks_the_watch_has_not_seen_is_news() {
-        let notice = |checks: &str| {
+    fn only_a_start_notice_is_progress() {
+        let progress = "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\n> [!NOTE]\n> Currently processing new changes in this PR.";
+        let limit = |heading: &str| {
             format!(
-                "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\nFailed checks (1 warning)\n{checks}\n<!-- pre_merge_checks_walkthrough_end -->\nTips"
+                "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n\n> [!WARNING]\n> ## {heading}\n>\n> Wait 5 minutes."
             )
         };
-        let body = notice("Docstring coverage");
-        let login = "coderabbitai[bot]";
-        assert!(!is_acknowledgement(login, &body, None));
-        assert!(!is_acknowledgement(login, &body, Some(&notice("Title"))));
-        assert!(is_acknowledgement(login, &body, Some(&body)));
+        let triggered = "<!-- This is an auto-generated reply by CodeRabbit -->\n<details>\n<summary>✅ Actions performed</summary>\n\nReview triggered.\n\n> Note: CodeRabbit is an incremental review system.\n\n</details>";
+        let short = "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"status\":\"running\"}} -->\n<details><summary><strong>Codex Review Summary</strong>: 🔄 Running</summary></details>";
+        let stateless = "<!-- codex-pull-request-review-summary -->\n<details><summary><strong>Codex Review Summary</strong>: 🔄 Running</summary></details>";
+        for (login, body) in [
+            (RABBIT, progress),
+            ("CodeRabbitAI", progress),
+            (RABBIT, limit("Review limit reached").as_str()),
+            (RABBIT, limit("Rate limit exceeded").as_str()),
+            (RABBIT, triggered),
+            (CODEX_BOT, short),
+            (CODEX_BOT, stateless),
+        ] {
+            assert!(is_progress_only(login, body), "{login}: {body}");
+        }
+        for (login, body) in [
+            // Someone quoting the bot is not the bot.
+            ("alice", progress),
+            (RABBIT, "**Actionable comments posted: 2**"),
+            (
+                RABBIT,
+                "_⚠️ Potential issue_ | _🟠 Major_\n\n**Handle the error.**",
+            ),
+            (RABBIT, limit("Too many files!").as_str()),
+            (
+                RABBIT,
+                "<!-- This is an auto-generated reply by CodeRabbit -->\n`@me` the lock is still held here.\n<details><summary>✅ Actions performed</summary>\n\nReview triggered.</details>",
+            ),
+            (
+                RABBIT,
+                "<!-- This is an auto-generated reply by CodeRabbit -->\nThat fixes it, thanks.",
+            ),
+            (
+                CODEX_BOT,
+                "<!-- codex-pull-request-review-summary -->\n<summary><strong>Codex Review Summary</strong>: 2 findings</summary>",
+            ),
+            (CODEX_BOT, "Running into a nil here."),
+        ] {
+            assert!(!is_progress_only(login, body), "{login}: {body}");
+        }
+    }
+
+    #[test]
+    fn codex_progress_is_only_a_running_review_without_findings() {
+        let running =
+            r#"{"status":"running","has_any_findings":null,"has_unresolved_findings":false}"#;
+        let idle = r#"{"commit_sha":null,"status":null,"has_any_findings":null,"has_unresolved_findings":null}"#;
+        for security in ["null", idle, running] {
+            assert!(is_progress_only(CODEX_BOT, &codex(running, security)));
+        }
+        let found =
+            r#"{"status":"running","has_any_findings":true,"has_unresolved_findings":true}"#;
+        let done =
+            r#"{"status":"completed","has_any_findings":false,"has_unresolved_findings":false}"#;
+        assert!(!is_progress_only(CODEX_BOT, &codex(found, "null")));
+        assert!(!is_progress_only(CODEX_BOT, &codex(done, "null")));
+        assert!(!is_progress_only(CODEX_BOT, &codex(running, found)));
+        assert!(!is_progress_only(CODEX_BOT, &codex(running, done)));
+        assert!(!is_progress_only("alice", &codex(running, "null")));
+    }
+
+    #[test]
+    fn failed_pre_merge_checks_need_a_counted_heading() {
+        let section = |text: &str| {
+            format!(
+                "<!-- pre_merge_checks_walkthrough_start -->\n{text}\n\
+                 <!-- pre_merge_checks_walkthrough_end -->\nafter"
+            )
+        };
+        let failed = section("<summary>❌ Failed checks (1 warning)</summary> Docstrings");
+        let found = pre_merge_failures(RABBIT, &failed).expect("failures");
+        assert!(found.contains("Docstrings") && !found.contains("after"));
+        assert!(pre_merge_failures(RABBIT, &section("Failed checks: 2")).is_some());
+        assert!(pre_merge_failures(RABBIT, &section("No Failed checks here")).is_none());
+        assert!(pre_merge_failures("alice", &failed).is_none());
+        assert!(pre_merge_failures(RABBIT, "Failed checks (1)").is_none());
+    }
+
+    #[test]
+    fn only_unknown_bots_rewrite_status_comments() {
+        assert!(rewrites_status("vercel[bot]"));
+        assert!(!rewrites_status(RABBIT));
+        assert!(!rewrites_status(CODEX_BOT));
+        assert!(!rewrites_status("alice"));
+        assert!(is_bot("vercel[bot]") && is_bot("coderabbitai") && !is_bot("alice"));
+        assert_eq!(bare_login("CodeRabbitAI[bot]"), "coderabbitai");
     }
 }

@@ -362,5 +362,90 @@
     "checkDestination": "请勾选 {{name}} 以合并到其中。",
     "nothingToChange": "无需更改：这些模型已在该行中。",
     "pricesFor": "{{row}} 中模型的价格"
+  },
+  "recap": {
+    "title": "年度回顾",
+    "entry": "回顾这一年在已连接电脑上运行的回合。",
+    "open": "打开年度回顾",
+    "loadFailed": "无法加载年度回顾。",
+    "yearLabel": "年份",
+    "computersLabel": "电脑",
+    "allComputers": "所有电脑",
+    "chapter": "章节",
+    "place": "{{step}} / {{total}}",
+    "back": "上一步",
+    "next": "下一步",
+    "rank": "{{tokens}}（{{percent}}）",
+    "facts": {
+      "tokens": "Token",
+      "activeDays": "有回合的天数",
+      "activeTime": "智能体工作时长",
+      "cost": "估算费用"
+    },
+    "year": {
+      "title_other": "{{year}} 年你运行了 {{count, number}} 个回合",
+      "titleSoFar_other": "{{year}} 年至今 {{count, number}} 个回合",
+      "body": "这条线就是你的一年：每月一行，一月在最上方，来回蜿蜒。使用 token 越多的日子，线条越粗。",
+      "utc": "日期和年份按 UTC 计算。"
+    },
+    "busiest": {
+      "title": "{{month}}是你用量最多的月份",
+      "month": "使用了 {{tokens}} token，占全年的 {{percent}}。",
+      "day_other": "用量最多的一天是 {{date}}：{{count, number}} 个回合使用了 {{tokens}} token。"
+    },
+    "streak": {
+      "title_other": "连续 {{count, number}} 天",
+      "span": "从 {{from}}到 {{to}}，你每天至少运行了一个回合。",
+      "active_other": "全年有 {{count, number}} 天运行过回合。"
+    },
+    "tools": {
+      "title": "{{name}} 完成得最多",
+      "body": "它使用了你 {{percent}} 的 token。"
+    },
+    "computers": {
+      "title_other": "你的工作在 {{count, number}} 台电脑上运行",
+      "body": "每台电脑各自保存记录。你分享的内容中不会出现电脑名称。"
+    },
+    "figure": {
+      "label": "{{year}} 年每天使用的 token，每月一行。具体数字见表格。",
+      "month": "月份",
+      "turns": "回合"
+    },
+    "coverage": {
+      "reading": "仍在读取 {{names}}。",
+      "offline_other": "{{names}} 已离线，其回合未计入。",
+      "unconnected_other": "{{names}} 未在此设备上连接，其回合未计入。",
+      "failed_other": "无法读取 {{names}}，其回合未计入。"
+    },
+    "none": {
+      "title": "没有可读取的电脑",
+      "body": "请连接一台电脑，然后重试。"
+    },
+    "empty": {
+      "title": "{{year}} 年没有回合",
+      "body": "请选择其他年份或电脑。"
+    },
+    "share": {
+      "title": "分享你的 {{year}} 年",
+      "body": "图片在此设备上生成，在你保存、复制或分享之前不会离开这里。其中绝不包含对话、文件夹、提示词、账户或电脑名称。",
+      "model": "包含使用最多的模型",
+      "cost": "包含估算费用",
+      "save": "保存图片",
+      "copyImage": "复制图片",
+      "copyText": "复制为文本",
+      "shareText": "以文本分享",
+      "shareImage": "分享图片",
+      "failed": "无法在此设备上生成图片。你仍可使用文本。",
+      "copyFailed": "无法复制",
+      "shareFailed": "无法分享"
+    },
+    "card": {
+      "harness": "使用最多的 harness",
+      "model": "使用最多的模型",
+      "streak_other": "最长连续：{{count, number}} 天",
+      "partial": "来自 {{total}} 台电脑中的 {{read}} 台",
+      "computers_other": "来自 {{count, number}} 台电脑",
+      "row": "{{label}}：{{value}}"
+    }
   }
 }

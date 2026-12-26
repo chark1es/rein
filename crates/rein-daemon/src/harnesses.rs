@@ -10,12 +10,23 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rein_harness::{Detection, Harness, HarnessInstall};
-use rein_protocol::HarnessKind;
+use rein_protocol::{HarnessKind, ProtoError, ProtoErrorCode};
 
 /// The set of adapters this daemon can start.
 pub trait HarnessCatalog: Send + Sync {
     /// Returns the adapter for `kind` when it is registered.
     fn get(&self, kind: HarnessKind) -> Option<Arc<dyn Harness>>;
+
+    /// Why an administrator's policy keeps `kind` from running here; `None`
+    /// when no policy does. A harness that is only missing is not denied.
+    fn policy_denial(&self, _kind: HarnessKind) -> Option<String> {
+        None
+    }
+
+    /// Explain a failed lookup without guessing which policy the caller uses.
+    fn unavailable_reason(&self, kind: HarnessKind) -> String {
+        format!("no {kind:?} adapter is available in this daemon build")
+    }
 
     /// Harness kinds this build can run.
     fn available(&self) -> Vec<HarnessKind>;
@@ -28,6 +39,25 @@ pub trait HarnessCatalog: Send + Sync {
     fn detect_install(&self, kind: HarnessKind) -> Detection {
         self.detect(kind)
             .map_or(Detection::Missing, Detection::Installed)
+    }
+}
+
+/// What a person can do about a harness a policy denies.
+pub(crate) const POLICY_DENIAL_HINT: &str = "Use another agent, or ask them to allow this one.";
+
+/// Refuses `kind` when an administrator's policy denies it, before anything
+/// reports it as missing or offers to install it.
+pub(crate) fn check_policy(
+    catalog: &dyn HarnessCatalog,
+    kind: HarnessKind,
+) -> Result<(), ProtoError> {
+    match catalog.policy_denial(kind) {
+        Some(reason) => Err(ProtoError::new(
+            ProtoErrorCode::Forbidden,
+            format!("{reason}."),
+            POLICY_DENIAL_HINT,
+        )),
+        None => Ok(()),
     }
 }
 

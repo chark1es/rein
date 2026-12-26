@@ -81,6 +81,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::attachments::{self, AttachmentClass, AttachmentDelivery};
 use crate::claude_code::process::{GroupSignal, StderrRing, signal_group};
+use crate::managed_program::{HarnessProgram, ManagedProgram};
 use crate::{
     AttachmentRef, Harness, HarnessError, HarnessEvent, HarnessInstall, HarnessSession,
     SessionSpec, TurnReport, UserInput,
@@ -187,7 +188,7 @@ const DIAGNOSTIC_CHARS: usize = 400;
 ///
 /// A daemon started from an OpenCode session would otherwise pass that
 /// session's id, password or config content into every agent it launches.
-const SCRUBBED_ENV: &[&str] = &[
+pub(crate) const SCRUBBED_ENV: &[&str] = &[
     "OPENCODE_PASSWORD",
     SERVER_PASSWORD,
     "OPENCODE_SESSION_ID",
@@ -207,12 +208,15 @@ const REIN_ONLY_ENV: &[&str] = &[
     ENV_OPENCODE_MODELS,
     ENV_CLIPROXY_BASE_URL,
     ENV_CLIPROXY_API_KEY,
+    crate::extra_dirs::ENV_EXTRA_DIRS,
 ];
 
 /// The OpenCode adapter.
 #[derive(Clone, Debug, Default)]
 pub struct OpenCodeHarness {
     install: Option<HarnessInstall>,
+    /// The program an administrator pinned; nothing else is started then.
+    managed: Option<Arc<ManagedProgram>>,
 }
 
 impl OpenCodeHarness {
@@ -225,7 +229,26 @@ impl OpenCodeHarness {
     pub fn with_install(install: HarnessInstall) -> Self {
         Self {
             install: Some(install),
+            ..Self::default()
         }
+    }
+
+    /// Creates an adapter that starts only the program an administrator
+    /// pinned (docs/managed-deployments.md).
+    pub fn with_managed_program(program: HarnessProgram) -> Self {
+        Self {
+            managed: Some(ManagedProgram::new(
+                HarnessKind::Opencode,
+                program,
+                version_from,
+            )),
+            ..Self::default()
+        }
+    }
+
+    /// What starts `install`.
+    fn program(&self, install: &HarnessInstall) -> HarnessProgram {
+        crate::managed_program::program_for(self.managed.as_ref(), install)
     }
 }
 
@@ -236,21 +259,26 @@ impl Harness for OpenCodeHarness {
     }
 
     fn detect(&self) -> Option<HarnessInstall> {
-        self.install.clone().or_else(detect_opencode)
+        self.detect_install().install()
     }
 
     fn detect_install(&self) -> crate::Detection {
-        match &self.install {
-            Some(install) => crate::Detection::Installed(install.clone()),
-            None => detect_opencode_install(),
+        match (&self.managed, &self.install) {
+            (Some(managed), _) => managed.detect(),
+            (None, Some(install)) => crate::Detection::Installed(install.clone()),
+            (None, None) => detect_opencode_install(),
         }
+    }
+
+    fn managed_program(&self) -> Option<&HarnessProgram> {
+        self.managed.as_deref().map(ManagedProgram::program)
     }
 
     async fn list_models(
         &self,
         install: &HarnessInstall,
     ) -> Result<Vec<rein_protocol::HarnessModel>, HarnessError> {
-        crate::models::probe_opencode(&install.path, SCRUBBED_ENV).await
+        crate::models::probe_opencode(self.program(install), SCRUBBED_ENV).await
     }
 
     /// The OpenCode Go subscription's limits (ADR-065), read from
@@ -258,10 +286,15 @@ impl Harness for OpenCodeHarness {
     /// OpenCode out of the local account limits.
     async fn read_account_limits(
         &self,
-        _install: &HarnessInstall,
+        install: &HarnessInstall,
     ) -> Result<rein_protocol::AccountLimit, HarnessError> {
         use crate::account_limits::opencode_go;
-        let Some(env) = opencode_go::OpencodeGoEnv::from_process() else {
+        // The key OpenCode itself would use, a pinned one included.
+        let program = self.program(install);
+        let Some(env) = opencode_go::OpencodeGoEnv::from_lookup(
+            |name| program.lookup(name),
+            crate::account_limits::process_home(),
+        ) else {
             return Err(HarnessError::Unsupported {
                 harness: self.kind(),
                 feature: "OpenCode Go limits without a home folder".into(),
@@ -281,12 +314,18 @@ impl Harness for OpenCodeHarness {
         &self,
         spec: SessionSpec,
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
-        let install = crate::versions::detect_for_start(
-            self.kind(),
-            self.install.clone(),
-            probe_opencode_install,
-        )
-        .await?;
+        let install = match &self.managed {
+            Some(managed) => managed.detect_for_start().await?,
+            None => {
+                crate::versions::detect_for_start(
+                    self.kind(),
+                    self.install.clone(),
+                    probe_opencode_install,
+                )
+                .await?
+            }
+        };
+        let program = self.program(&install);
         if !spec.workspace.is_dir() {
             return Err(HarnessError::Spawn {
                 harness: self.kind(),
@@ -316,20 +355,23 @@ impl Harness for OpenCodeHarness {
             http,
             stderr: stderr_ring,
             stderr_task,
-        } = launch_with_retry(|| launch(&install, &spec)).await?;
+        } = launch_with_retry(|| launch(&program, &spec)).await?;
 
         let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
         let subagents = Arc::new(Mutex::new(subagents::OpenCodeSubagentTracker::default()));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (subscribed_tx, subscribed_rx) = tokio::sync::oneshot::channel();
-        let rules = Arc::new(permissions::SessionRules::new(
-            http.clone(),
-            base_url.clone(),
-            password.clone(),
-            spec.workspace.to_string_lossy().into_owned(),
-            events_tx.downgrade(),
-        ));
+        let rules = Arc::new(
+            permissions::SessionRules::new(
+                http.clone(),
+                base_url.clone(),
+                password.clone(),
+                spec.workspace.to_string_lossy().into_owned(),
+                events_tx.downgrade(),
+            )
+            .with_project_folders(crate::extra_dirs::writable(&spec.env_overrides)),
+        );
         let sse_task = stream::EventStream {
             ctx: stream::StreamContext {
                 http: http.clone(),
@@ -1427,7 +1469,7 @@ where
 }
 
 /// Spawns one `opencode serve` and waits until it answers.
-async fn launch(install: &HarnessInstall, spec: &SessionSpec) -> Result<Launched, LaunchError> {
+async fn launch(program: &HarnessProgram, spec: &SessionSpec) -> Result<Launched, LaunchError> {
     let kind = HarnessKind::Opencode;
     let port = reserve_port().map_err(|message| {
         LaunchError::Other(HarnessError::Spawn {
@@ -1437,10 +1479,10 @@ async fn launch(install: &HarnessInstall, spec: &SessionSpec) -> Result<Launched
     })?;
     let password = random_password();
     let base_url = format!("http://127.0.0.1:{port}");
-    let stderr_ring = StderrRing::new();
+    let stderr_ring = StderrRing::hiding(program.hidden_values());
 
     // An npm install is `opencode.cmd` on Windows.
-    let mut command = crate::models::command_for(&install.path);
+    let mut command = program.command();
     command
         .arg("serve")
         .arg("--hostname")
@@ -1460,6 +1502,9 @@ async fn launch(install: &HarnessInstall, spec: &SessionSpec) -> Result<Launched
             command.env(key, value);
         }
     }
+    // The administrator's value wins over the session's own. A pin never has
+    // the two below, which are rein's.
+    program.apply_env(&mut command);
     command.env(SERVER_PASSWORD, &password);
     command.env(ENV_OPENCODE_CONFIG, config_content_for(spec));
     if spec.foreign {
@@ -1469,7 +1514,7 @@ async fn launch(install: &HarnessInstall, spec: &SessionSpec) -> Result<Launched
     let mut child = crate::agent_process::spawn(command).map_err(|error| {
         LaunchError::Other(HarnessError::Spawn {
             harness: kind,
-            message: format!("failed to spawn {}: {error}", install.path.display()),
+            message: format!("failed to spawn {}: {error}", program.path().display()),
         })
     })?;
     let pid = child.id().ok_or_else(|| {
@@ -2253,11 +2298,16 @@ fn probe_version(
     path: &Path,
     timeout: std::time::Duration,
 ) -> Result<Option<String>, crate::versions::VersionError> {
-    let output = {
-        let mut command = cli_command(path);
-        command.arg("--version");
-        crate::versions::run_version(command, timeout)?
-    };
+    version_from(cli_command(path), timeout)
+}
+
+/// The version `command` reports when asked with `--version`.
+fn version_from(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, crate::versions::VersionError> {
+    command.arg("--version");
+    let output = crate::versions::run_version(command, timeout)?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -2357,17 +2407,14 @@ mod tests {
         let program = dir.path().join("opencode");
         let script = format!("#!/bin/sh\nenv > '{}'\nexit 1\n", log.display());
         crate::test_scripts::write_script(&program, &script);
-        let install = HarnessInstall {
-            path: program,
-            version: MINIMUM_OPENCODE_VERSION.into(),
-        };
+        let program = HarnessProgram::new(program);
         for foreign in [false, true] {
             for resume in [None, Some("ses_1")] {
                 let mut spec = spec();
                 spec.workspace = dir.path().to_path_buf();
                 spec.resume_id = resume.map(str::to_owned);
                 spec.foreign = foreign;
-                assert!(launch(&install, &spec).await.is_err(), "it only logs");
+                assert!(launch(&program, &spec).await.is_err(), "it only logs");
                 let env = std::fs::read_to_string(&log).expect("env");
                 for (name, value) in NO_PROJECT_CONFIG {
                     let set = env.lines().any(|line| line == format!("{name}={value}"));
@@ -3201,13 +3248,10 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let install = HarnessInstall {
-            path: script,
-            version: "2.6.4".into(),
-        };
+        let program = HarnessProgram::new(script);
         let mut spec = spec();
         spec.workspace = directory.path().to_path_buf();
-        match launch(&install, &spec).await {
+        match launch(&program, &spec).await {
             Err(LaunchError::DatabaseLocked(error)) => {
                 assert!(error.to_string().contains("database is locked"), "{error}");
             }

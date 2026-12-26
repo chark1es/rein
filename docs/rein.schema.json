@@ -32,6 +32,22 @@
           "description": "Shorthand for an action named Setup (icon configure) that runs when rein creates a worktree for a thread you started.",
           "minLength": 1,
           "maxLength": 8192
+        },
+        "setupAsync": {
+          "type": "boolean",
+          "description": "false makes the thread's first message wait until setup ends, for 10 minutes at most. Default: true."
+        },
+        "create": {
+          "type": "string",
+          "description": "Makes a thread's worktree instead of git worktree add. It must leave a worktree of this repository at $REIN_WORKTREE_PATH on the branch $REIN_WORKTREE_BRANCH (new when $REIN_WORKTREE_NEW_BRANCH is 1, from $REIN_WORKTREE_BASE). Runs only once approved in the review.",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "remove": {
+          "type": "string",
+          "description": "Removes a worktree rein made for a thread: the folder $REIN_WORKTREE_PATH must be gone afterwards. $REIN_WORKTREE_FORCE is 1 after Remove anyway. Runs only once approved in the review.",
+          "minLength": 1,
+          "maxLength": 8192
         }
       },
       "additionalProperties": true
@@ -64,6 +80,10 @@
             "type": "boolean",
             "description": "Runs when rein creates a worktree for a thread you started. Never for a subagent's or an outside agent's thread."
           },
+          "async": {
+            "type": "boolean",
+            "description": "With runOnWorktreeCreate: false makes the thread's first message wait until this action ends, for 10 minutes at most. Default: true."
+          },
           "runOnSettle": {
             "type": "boolean",
             "description": "Runs in the thread's worktree each time the thread settles. Never in a main checkout. Settle actions run one at a time and are stopped after 10 minutes."
@@ -77,6 +97,10 @@
             "format": "uri",
             "pattern": "^https?://",
             "description": "The page the action serves, shown in the review."
+          },
+          "autoOpenPreview": {
+            "type": "boolean",
+            "description": "Opens previewUrl when the action launches. Needs previewUrl."
           }
         },
         "additionalProperties": true

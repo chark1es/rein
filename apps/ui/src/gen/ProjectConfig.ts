@@ -22,4 +22,15 @@ base_branch?: string,
 /**
  * `worktree.submodules`.
  */
-submodules?: WorktreeSubmodules, };
+submodules?: WorktreeSubmodules, 
+/**
+ * `worktree.create`: the command that makes a thread's worktree instead
+ * of rein's `git worktree add` (ADR-280). Runs only with its own
+ * approval ([`ProjectConfigView::worktree_commands_approved`]).
+ */
+worktree_create?: string, 
+/**
+ * `worktree.remove`: the command that removes a worktree rein made for a
+ * thread. The same approval covers it.
+ */
+worktree_remove?: string, };

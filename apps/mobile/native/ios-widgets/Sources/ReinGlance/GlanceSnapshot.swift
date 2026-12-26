@@ -30,12 +30,7 @@ public struct GlanceRow: Codable, Hashable, Sendable, Identifiable {
   }
 
   /// The thread's link, only if it is one of rein's own.
-  public var link: URL? {
-    guard let link = URL(string: url), link.scheme == "rein", link.host == "thread" else {
-      return nil
-    }
-    return link
-  }
+  public var link: URL? { ThreadLink.url(url) }
 }
 
 /// The few words the extension draws that are not in a row.

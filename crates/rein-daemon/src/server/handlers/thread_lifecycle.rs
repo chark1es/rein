@@ -1,4 +1,4 @@
-//! Thread settlement, pins, order and visits (ADR-056), continuing turns a
+//! Thread settlement, the archive, pins, order and visits (ADR-056), continuing turns a
 //! restart cut short (ADR-117), and thread groups (ADR-145).
 //!
 //! Each request maps onto one [`crate::threads::ThreadManager`] command; the
@@ -28,6 +28,9 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::ContinueThread { .. }
             | ClientRequest::SetThreadContinueAfterRestart { .. }
             | ClientRequest::VisitThread { .. }
+            | ClientRequest::ArchiveThread { .. }
+            | ClientRequest::UnarchiveThread { .. }
+            | ClientRequest::MarkThreadUnread { .. }
             | ClientRequest::GetThreadLifecycleSettings
             | ClientRequest::SetThreadLifecycleSettings { .. }
             | ClientRequest::GetJournalSpace
@@ -133,6 +136,13 @@ pub(super) async fn handle(
             .set_thread_continue_after_restart(&thread_id, enabled)
             .await),
         ClientRequest::VisitThread { thread_id } => ack(manager.visit_thread(&thread_id).await),
+        ClientRequest::ArchiveThread { thread_id } => ack(manager.archive_thread(&thread_id).await),
+        ClientRequest::UnarchiveThread { thread_id } => {
+            ack(manager.unarchive_thread(&thread_id).await)
+        }
+        ClientRequest::MarkThreadUnread { thread_id } => {
+            ack(manager.mark_thread_unread(&thread_id).await)
+        }
         ClientRequest::GetThreadLifecycleSettings => {
             Ok(settings_body(manager.thread_lifecycle_settings().await))
         }

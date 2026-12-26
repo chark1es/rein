@@ -9,7 +9,7 @@ import { BinaryKind, decodeBinaryFrame, encodeBinaryFrame } from "@/lib/client/b
 import type { ReinClient } from "@/lib/client/client";
 import { ensureNamespaces } from "@/lib/i18n";
 import { DevicePanel, nothingInstalled, pickDevice } from "./DevicePanel";
-import { refreshDevices, resetDevicesStore } from "./devicesStore";
+import { noteDevicePanel, refreshDevices, resetDevicesStore } from "./devicesStore";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -45,6 +45,8 @@ const RUNNING: DevicesView = {
   ],
   problems: [],
   control: true,
+  hosts: [],
+  open: [],
 };
 
 const fake = vi.hoisted(() => {
@@ -228,6 +230,84 @@ describe("pickDevice", () => {
   });
 });
 
+const SIMULATOR: DeviceSummary = {
+  id: "mini/A1B2",
+  name: "iPhone 16",
+  platform: "ios",
+  kind: "simulator",
+  state: "running",
+  os_version: "iOS 18.2",
+  accepts_input: true,
+  host: "mini",
+};
+const WITH_HOST: DevicesView = {
+  ...RUNNING,
+  devices: [...RUNNING.devices, SIMULATOR],
+  hosts: [{ id: "mini", label: "Mac mini", state: "ready", message: null, tools: [] }],
+};
+
+describe("DevicePanel and an agent's device", () => {
+  const watched = () =>
+    fake.requests.filter((r) => r.request.type === "watch").map((r) => r.request.device_id);
+  const agent = async (deviceId: string, open: boolean) => {
+    await act(async () => noteDevicePanel(client, { threadId: "t1", deviceId, open }));
+    await flush();
+  };
+
+  it("shows the device the agent opens, then says it was closed instead of showing another", async () => {
+    fake.view = WITH_HOST;
+    await render();
+    expect(watched()).toEqual(["emulator-5554"]);
+
+    await agent("mini/A1B2", true);
+    expect(watched()).toEqual(["emulator-5554", "mini/A1B2"]);
+    expect(container.textContent).toContain("Mac mini");
+    // A Simulator has no Back or Recents.
+    expect(container.querySelector('button[aria-label="Home"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="Back"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="Recent apps"]')).toBeNull();
+
+    await agent("mini/A1B2", false);
+    expect(container.textContent).toContain("The agent closed iPhone 16.");
+    expect(watched()).toHaveLength(2);
+  });
+
+  it("waits for a device that is not listed yet", async () => {
+    await render();
+    fake.view = WITH_HOST;
+    await agent("mini/A1B2", true);
+    expect(watched().at(-1)).toBe("mini/A1B2");
+  });
+
+  it("leaves the tab alone when another thread's agent opens or closes a device", async () => {
+    fake.view = WITH_HOST;
+    await render();
+    await act(async () =>
+      noteDevicePanel(client, { threadId: "t2", deviceId: "mini/A1B2", open: true }),
+    );
+    await flush();
+    await agent("mini/A1B2", false);
+    expect(watched()).toEqual(["emulator-5554"]);
+  });
+
+  it("starts with what the agent had open before this app connected", async () => {
+    fake.view = { ...WITH_HOST, open: [{ thread_id: "t1", device_id: "mini/A1B2" }] };
+    await render();
+    expect(watched()).toEqual(["mini/A1B2"]);
+  });
+
+  it("names a device host that can't be reached", async () => {
+    fake.view = {
+      ...RUNNING,
+      hosts: [
+        { id: "mini", label: "Mac mini", state: "unreachable", message: "No route", tools: [] },
+      ],
+    };
+    await render();
+    expect(container.textContent).toContain("Mac mini can't be reached: No route");
+  });
+});
+
 describe("DevicePanel", () => {
   it("shows the setup state with each missing tool and how to install it", async () => {
     fake.view = {
@@ -332,6 +412,67 @@ describe("DevicePanel", () => {
     expect(fake.requests.some((r) => r.request.type === "start")).toBe(true);
   });
 
+  it("starts a billed device only once the person agreed to its limit", async () => {
+    const cloud: DeviceSummary = {
+      id: "eas.1/ios-1",
+      name: "Expo iPhone",
+      platform: "ios",
+      kind: "simulator",
+      state: "off",
+      os_version: null,
+      accepts_input: false,
+      host: "eas.1",
+      lease: { billed: true, max_minutes: 30, idle_minutes: 10 },
+    };
+    fake.view = { ...RUNNING, devices: [cloud] };
+    await render();
+    const started = () =>
+      fake.requests.filter((r) => ["start", "start_billed"].includes(String(r.request.type)));
+    const click = async (within: ParentNode | null, text: string) => {
+      const button = [...(within?.querySelectorAll("button") ?? [])].find(
+        (one) => one.textContent === text,
+      );
+      await act(async () => button?.click());
+      await flush();
+    };
+    const dialog = () => document.querySelector('[role="alertdialog"]');
+
+    await click(container, "Start");
+    expect(dialog()?.textContent).toContain("30 minutes at most");
+    expect(dialog()?.textContent).toContain("10 minutes without input");
+    expect(started()).toEqual([]);
+    await click(dialog(), "Cancel");
+    expect(started()).toEqual([]);
+
+    await click(container, "Start");
+    await click(dialog(), "Start and pay");
+    expect(started().map((r) => r.request)).toEqual([
+      { type: "start_billed", device_id: "eas.1/ios-1", approved_minutes: 30 },
+    ]);
+  });
+
+  it("offers Stop for a cloud device that is still starting", async () => {
+    const cloud: DeviceSummary = {
+      id: "eas.1/ios-1",
+      name: "Expo iPhone",
+      platform: "ios",
+      kind: "simulator",
+      state: "booting",
+      os_version: null,
+      accepts_input: false,
+      host: "eas.1",
+      lease: { billed: true, max_minutes: 30 },
+    };
+    fake.view = { ...RUNNING, devices: [cloud] };
+    await render();
+    const stop = [...container.querySelectorAll("button")].find((b) => b.textContent === "Stop");
+    await act(async () => stop?.click());
+    expect(fake.requests.map((r) => r.request)).toContainEqual({
+      type: "stop",
+      device_id: "eas.1/ios-1",
+    });
+  });
+
   it("shows a device paired without terminal access no screen and no controls that drive", async () => {
     fake.view = { ...RUNNING, control: false };
     await render();
@@ -361,7 +502,7 @@ describe("DevicePanel", () => {
     fake.view = { ...RUNNING, devices: [simulator] };
     await render();
     still(1);
-    expect(container.textContent).toContain("Use the Simulator app on that Mac");
+    expect(container.textContent).toContain("run npm install -g serve-sim on that Mac");
 
     act(() => root.unmount());
     root = createRoot(container);

@@ -36,4 +36,8 @@ choices: Array<string>,
 /**
  * When the run started waiting.
  */
-asked_at: string, };
+asked_at: string, 
+/**
+ * When the question times out; never when absent.
+ */
+expires_at?: string, };

@@ -56,6 +56,7 @@ export function needsAttention(thread: ThreadSummary, now: number): boolean {
   // A side chat has no row, so no count may point at it: its approval shows
   // in its parent's Side chat tab and alerts on its own (ADR-112).
   if (thread.side_chat_of != null) return false;
+  if (isArchived(thread)) return false;
   const daemonSays = isLegacySummary(thread)
     ? (thread.pending_guest_requests ?? 0) > 0
     : thread.needs_attention;
@@ -90,6 +91,14 @@ export function isSettled(
   thread: Pick<ThreadSummary, "section" | "tab" | "settled_override">,
 ): boolean {
   return isLegacySummary(thread) ? thread.tab === "settled" : thread.settled_override === "settled";
+}
+
+/**
+ * The thread is archived (ADR-274): in no section and no count, only in
+ * Settings → Threads and in search. A thread that is only settled is not.
+ */
+export function isArchived(thread: Pick<ThreadSummary, "archived_at">): boolean {
+  return thread.archived_at != null;
 }
 
 /** The daemon's Working predicate, including its 2-second exit grace. */
@@ -248,7 +257,10 @@ export type PartitionOptions = {
   inGroup?: (thread: ThreadSummary) => boolean;
 };
 
-/** Splits threads into the five sections and sorts each the way T3 does. */
+/**
+ * Splits threads into the five sections and sorts each the way T3 does.
+ * Archived threads are in none of them.
+ */
 export function partitionThreads(
   threads: readonly ThreadSummary[],
   options: PartitionOptions,
@@ -256,7 +268,7 @@ export function partitionThreads(
   const parts: InboxPartition = { pinned: [], active: [], working: [], snoozed: [], settled: [] };
   for (const thread of threads) {
     // A side chat lives under its thread, never as a row of its own (ADR-112).
-    if (thread.side_chat_of != null) continue;
+    if (thread.side_chat_of != null || isArchived(thread)) continue;
     const section = threadSection(thread, options.now, options.workingSection);
     parts[section === "working" && options.inGroup?.(thread) ? "active" : section].push(thread);
   }

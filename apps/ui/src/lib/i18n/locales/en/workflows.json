@@ -59,7 +59,8 @@
   "runs": {
     "title": "Recent runs",
     "empty": "No runs yet.",
-    "atStep": "At {{step}}"
+    "atStep": "At {{step}}",
+    "noMatch": "No runs match."
   },
   "run": {
     "title": "Run",
@@ -73,7 +74,9 @@
     "exitCode": "Exit code {{code}}",
     "openThread": "Open thread",
     "showOutput": "Show output",
-    "hideOutput": "Hide output"
+    "hideOutput": "Hide output",
+    "openParent": "Open the run that started it",
+    "attempt": "Attempt {{attempt, number}} of {{attempts, number}}"
   },
   "status": {
     "queued": "Queued",
@@ -97,12 +100,46 @@
   "trigger": {
     "manual": "Started by hand",
     "schedule": "On schedule",
-    "webhook": "From webhook"
+    "webhook": "From webhook",
+    "workflow": "From another workflow",
+    "agent": "Started by an agent",
+    "issue": "From a new issue",
+    "pull_request": "From a new pull request"
   },
   "kind": {
     "agent": "Agent",
     "shell": "Shell",
     "ask": "Question",
-    "stop": "Stop"
+    "stop": "Stop",
+    "workflow": "Workflow",
+    "sleep": "Sleep",
+    "signal": "Signal"
+  },
+  "filter": {
+    "label": "Filter runs by tag or subject",
+    "placeholder": "#tag or subject",
+    "clear": "Clear",
+    "showSame": "Show runs like this"
+  },
+  "signal": {
+    "state": "Waiting for a signal",
+    "waits": "Waits for the signal {{name}}",
+    "label": "Signal {{name}}",
+    "expires": "times out {{when}}",
+    "byHand": "Send by hand",
+    "send": "Send signal",
+    "yes": "Yes",
+    "no": "No",
+    "badNumber": "Enter a number.",
+    "badInteger": "Enter a whole number.",
+    "badJson": "Enter valid JSON."
+  },
+  "wait": {
+    "signal": "Waiting for its signal",
+    "sleep": "Sleeping",
+    "retry": "Trying again",
+    "wakes": "Wakes {{when}}",
+    "nextAttempt": "Next attempt {{when}}",
+    "timesOut": "Times out {{when}}"
   }
 }

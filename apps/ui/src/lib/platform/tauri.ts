@@ -22,11 +22,26 @@ export function tauriInternals(): TauriInternals | null {
     : null;
 }
 
+/** This page's webview label, as the shell set it, or null. */
+function windowLabel(): string | null {
+  const shell = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: { metadata?: { currentWebview?: { label?: unknown } } };
+    }
+  ).__TAURI_INTERNALS__;
+  const label = shell?.metadata?.currentWebview?.label;
+  return typeof label === "string" ? label : null;
+}
+
 /**
  * Subscribes to a shell event; resolves to an unsubscribe function.
  *
  * Tauri delivers `{ event, payload }` to the callback, so listeners receive
  * the payload alone.
+ *
+ * A window that shows one conversation listens as itself, because a listener
+ * for any target also hears what the shell sends the main view: sign-in
+ * callbacks, notification taps and captures are the main window's to handle.
  */
 export async function listenOnShell<T>(
   event: string,
@@ -35,9 +50,10 @@ export async function listenOnShell<T>(
   const shell = tauriInternals();
   if (!shell) return () => undefined;
   const handler = shell.transformCallback<{ payload: T }>((message) => listener(message.payload));
+  const label = windowLabel();
   const eventId = await shell.invoke<number>("plugin:event|listen", {
     event,
-    target: { kind: "Any" },
+    target: label === null || label === "main" ? { kind: "Any" } : { kind: "AnyLabel", label },
     handler,
   });
   return () => {

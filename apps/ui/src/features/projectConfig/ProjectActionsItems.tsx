@@ -31,6 +31,7 @@ import type {
 import { toProtoError } from "@/lib/client/errors";
 import { getClient } from "@/lib/store/appStore";
 import { failureTitle, showRunOutput } from "./notices";
+import { openRunPreview } from "./runPreview";
 import {
   configKey,
   failure,
@@ -42,6 +43,7 @@ import {
   runFailed,
   runsMark,
   useProjectConfigState,
+  worktreeCommandsPending,
 } from "./store";
 
 /** This thread's runs on the computer in front, newest first. */
@@ -101,6 +103,7 @@ export async function runProjectAction(
     });
     putRun(reply.run, client);
     showRunOutput(reply.run);
+    openRunPreview(reply.run, client);
   } catch (error) {
     const proto = toProtoError(error);
     // The file may have changed or its approval been withdrawn: read it again
@@ -175,13 +178,15 @@ export function ProjectActionsItems({
         {label ? <MenuGroupLabel>{t("projectActions.title")}</MenuGroupLabel> : null}
         {view.error ? (
           <MenuNote>{t("projectActions.unreadable")}</MenuNote>
-        ) : view.trust !== "trusted" ? (
+        ) : view.trust !== "trusted" || worktreeCommandsPending(view) ? (
           <MenuItem
             icon={<ShieldAlertIcon />}
             description={
               view.trust === "changed"
                 ? t("projectActions.trust.changed")
-                : t("projectActions.trust.untrusted")
+                : view.trust === "trusted"
+                  ? t("projectActions.trust.worktreeCommands")
+                  : t("projectActions.trust.untrusted")
             }
             onSelect={review}
           >

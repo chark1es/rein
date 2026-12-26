@@ -59,8 +59,8 @@ export type PreviewLoad = {
   watched: string[];
 };
 
-function documentTooLarge(size: number): PreviewFailure {
-  return { kind: "documentTooLarge", size, limit: PREVIEW_MAX_DOCUMENT_BYTES };
+function documentTooLarge(size: number, limit: number): PreviewFailure {
+  return { kind: "documentTooLarge", size, limit };
 }
 
 function pageTooLarge(size: number, limit: number): PreviewFailure {
@@ -89,9 +89,14 @@ export async function loadPreview(options: {
   read: PreviewReader;
   /** Total embedded-size bound; the production value is the exported cap. */
   maxTotalBytes?: number;
+  /** The largest single file, for a reader that is not bound to one frame. */
+  maxFileBytes?: number;
 }): Promise<PreviewLoad> {
   const { path, read } = options;
   const cap = options.maxTotalBytes ?? PREVIEW_MAX_TOTAL_BYTES;
+  const maxText = options.maxFileBytes ?? PREVIEW_MAX_TEXT_BYTES;
+  const maxDocument = options.maxFileBytes ?? PREVIEW_MAX_DOCUMENT_BYTES;
+  const maxAsset = options.maxFileBytes ?? PREVIEW_MAX_ASSET_BYTES;
   const none: PreviewLoad = { document: null, failure: null, watched: [] };
   if (!isHtmlPath(path)) return none;
 
@@ -99,7 +104,7 @@ export async function loadPreview(options: {
   try {
     // The selected file stays watched on every outcome, so recreating it (or
     // fixing an encoding) reloads the preview without closing the tab.
-    file = await read(path, false, PREVIEW_MAX_TEXT_BYTES);
+    file = await read(path, false, maxText);
   } catch (cause) {
     return {
       document: null,
@@ -108,12 +113,12 @@ export async function loadPreview(options: {
     };
   }
 
-  if (
-    file.truncated ||
-    file.content_omitted === "too_large" ||
-    file.size_bytes > PREVIEW_MAX_DOCUMENT_BYTES
-  ) {
-    return { document: null, failure: documentTooLarge(file.size_bytes), watched: [path] };
+  if (file.truncated || file.content_omitted === "too_large" || file.size_bytes > maxDocument) {
+    return {
+      document: null,
+      failure: documentTooLarge(file.size_bytes, maxDocument),
+      watched: [path],
+    };
   }
   if (file.content === null) {
     return {
@@ -125,8 +130,8 @@ export async function loadPreview(options: {
 
   const html = file.content;
   const htmlBytes = new TextEncoder().encode(html).length;
-  if (htmlBytes > PREVIEW_MAX_DOCUMENT_BYTES) {
-    return { document: null, failure: documentTooLarge(htmlBytes), watched: [path] };
+  if (htmlBytes > maxDocument) {
+    return { document: null, failure: documentTooLarge(htmlBytes, maxDocument), watched: [path] };
   }
 
   const scanned = scanPreviewReferences(html, path);
@@ -173,7 +178,7 @@ export async function loadPreview(options: {
     const asset = await read(
       item.path,
       item.kind === "bytes",
-      item.kind === "bytes" ? undefined : PREVIEW_MAX_TEXT_BYTES,
+      item.kind === "bytes" ? options.maxFileBytes : maxText,
     ).catch(() => null);
     if (!asset) continue;
     watched.add(item.path);
@@ -181,7 +186,7 @@ export async function loadPreview(options: {
 
     let loaded: PreviewAsset | null = null;
     if (item.kind === "bytes") {
-      if (!asset.bytes_base64 || asset.size_bytes > PREVIEW_MAX_ASSET_BYTES) continue;
+      if (!asset.bytes_base64 || asset.size_bytes > maxAsset) continue;
       loaded = {
         kind: "bytes",
         base64: asset.bytes_base64,

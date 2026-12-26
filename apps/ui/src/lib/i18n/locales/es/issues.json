@@ -14,6 +14,29 @@
     "created": "Abiertos por mí",
     "mentioning": "Me mencionan"
   },
+  "saved": {
+    "label": "Filtros guardados",
+    "save": "Guardar este filtro…",
+    "delete": "Eliminar «{{name}}»",
+    "title": "Guardar filtro",
+    "name": "Nombre",
+    "keeps": "Guarda «{{filter}}» para usarlo en cualquier proyecto.",
+    "keepsSearch": "Guarda «{{filter}}» y la búsqueda «{{query}}» para usarlos en cualquier proyecto.",
+    "replace": "Reemplazar",
+    "deleteFailed": "No se eliminó el filtro"
+  },
+  "create": {
+    "title": "Nuevo issue",
+    "description": "Se crea en el gestor, donde puede verlo cualquiera con acceso.",
+    "target": "Crear en",
+    "titleField": "Título",
+    "bodyField": "Descripción",
+    "assignee": "Asignado",
+    "assigneePlaceholder": "Nombre o correo",
+    "submit": "Crear issue",
+    "submitting": "Creando…",
+    "leftOut": "El issue se creó, pero el gestor omitió algunas etiquetas o asignados"
+  },
   "projects": {
     "label": "Proyectos",
     "none": "Aún no hay proyectos.",
@@ -24,7 +47,7 @@
   "noAccount": "<strong>{{name}}</strong>: ninguna cuenta de {{forge}} coincide con este repositorio.",
   "empty": {
     "title": "No hay issues que mostrar",
-    "body": "Añade un proyecto con un remoto de forja o elige un equipo de Linear en Ajustes → Control de versiones e incidencias."
+    "body": "Añade un proyecto con un remoto de forja o elige un equipo de Linear o un proyecto de Jira en Ajustes → Control de versiones e incidencias."
   },
   "loadMore": "Cargar más",
   "select": {
@@ -75,5 +98,24 @@
     "sending": "Enviando…",
     "comment": "Comentar",
     "rejected": "El gestor no aceptó el cambio."
+  },
+  "jira": {
+    "readOnly": "Este proyecto de Jira no está asociado a ningún proyecto de aquí, así que sus issues son de solo lectura. Elígelo para un proyecto en Ajustes → Control de versiones e incidencias.",
+    "issueType": "Tipo de issue",
+    "status": "Estado",
+    "moveTo": "Mover a…",
+    "descriptionLocked": "Esta descripción tiene partes que solo se pueden editar en Jira, como una imagen, una tabla o una mención.",
+    "audience": {
+      "label": "Quién puede leer este comentario",
+      "internal": "Interno",
+      "public": "Público"
+    },
+    "audienceHint": {
+      "none": "Elige quién puede leer este comentario.",
+      "internal": "Solo puede leerlo tu equipo. El cliente no lo ve.",
+      "public": "El cliente puede leerlo y quizá reciba un aviso."
+    },
+    "sendInternal": "Añadir nota interna",
+    "sendPublic": "Responder al cliente"
   }
 }

@@ -347,6 +347,9 @@ pub struct WslManager {
     desktop_version: String,
     windows_host: String,
     signed_release: bool,
+    /// Why the administrator's policy keeps this app from putting reind in a
+    /// distribution, if it does. One that is already there still starts.
+    install_refusal: Option<String>,
     stopping: AtomicBool,
     /// Goes up when supervision resumes after a stop, so a supervisor loop
     /// from before the stop ends instead of running beside the new one.
@@ -370,6 +373,7 @@ impl WslManager {
             desktop_version,
             windows_host,
             signed_release,
+            install_refusal: None,
             stopping: AtomicBool::new(false),
             supervisor_generation: AtomicU64::new(0),
             inner: Mutex::new(Inner {
@@ -1178,7 +1182,16 @@ impl WslManager {
         }
     }
 
+    /// The same manager, refusing to download reind for this reason.
+    pub fn with_install_refusal(mut self, refusal: Option<String>) -> Self {
+        self.install_refusal = refusal;
+        self
+    }
+
     fn install_binary(&self, distro: &str) -> Result<(), String> {
+        if let Some(refusal) = &self.install_refusal {
+            return Err(refusal.clone());
+        }
         // Dev-only override: install a locally built Linux reind binary instead
         // of downloading a published GitHub release. Never used in signed
         // release builds.
@@ -1962,13 +1975,17 @@ impl WslState {
         let desktop_version = app.package_info().version.to_string();
         let signed_release = is_signed_release(app);
         let runner = Arc::new(SystemWslRunner::new(signed_release));
-        let manager = Arc::new(WslManager::new(
-            runner,
-            config_path,
-            desktop_version,
-            platform::hostname(),
-            signed_release,
-        ));
+        let install_refusal = crate::managed_updates::rules().wsl_install_refusal(&desktop_version);
+        let manager = Arc::new(
+            WslManager::new(
+                runner,
+                config_path,
+                desktop_version,
+                platform::hostname(),
+                signed_release,
+            )
+            .with_install_refusal(install_refusal),
+        );
         Self { manager }
     }
 
@@ -3413,6 +3430,49 @@ mod tests {
             runner.probe_port_health(47801).unwrap().version,
             "2.6.0",
             "busy daemon must remain serving 2.6.0"
+        );
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn a_policy_refusal_downloads_nothing_and_keeps_the_running_daemon() {
+        let runner = FakeWslRunner::new(vec![WslDistroInfo {
+            name: "rein-test-1".into(),
+            is_default: true,
+            running: true,
+            wsl_version: 2,
+        }]);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "WORKBOX".into(),
+            false,
+        )
+        .with_install_refusal(Some("Example Corp manages rein updates".into()));
+        mgr.refresh();
+
+        // Nothing installed: refused before the installer runs.
+        let error = mgr.install_distro("rein-test-1", &|_| {}).unwrap_err();
+        assert!(error.contains("Example Corp"), "{error}");
+        assert!(runner.installed.lock().unwrap().is_empty());
+
+        // One that is already there and current still starts.
+        runner
+            .installed
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), "2.7.0".into());
+        let status = mgr.install_distro("rein-test-1", &|_| {}).unwrap();
+        assert_eq!(status.state, DistroInstallState::Running);
+        assert!(
+            runner
+                .scripts_run
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, script)| !script.contains("REIN_VERSION="))
         );
         mgr.stop_supervised();
     }

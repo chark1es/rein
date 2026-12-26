@@ -199,6 +199,20 @@
   color: var(--fg-2);
   font-size: 12px;
 }
+/* A comment customers can read must not look like one they cannot. */
+.q-issue-label[data-audience="public"] {
+  border-color: currentcolor;
+  color: var(--warn);
+}
+.q-issue-audience-hint {
+  margin: 0;
+  color: var(--fg-2);
+  font-size: 12px;
+  text-align: end;
+}
+.q-issue-audience-hint.q-danger {
+  color: var(--danger);
+}
 .q-issue-body-input,
 .q-issues-fields input,
 .q-issue-duplicate,

@@ -1,9 +1,11 @@
 import { observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDownIcon, CircleCheckIcon, RotateCcwIcon, XIcon } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
+import { TimelineNav } from "@/features/timeline/TimelineNav";
+import { type TimelinePlace, TimelineReader } from "@/features/timeline/timeline";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { harnessLabel } from "@/lib/entities";
@@ -390,20 +392,43 @@ export function ThreadStream({
     if (rows.length > 0) follow.request();
   }, [signature, rows.length, follow]);
 
-  useEffect(() => {
-    const handler = (event: Event) => {
-      const direction = (event as CustomEvent<{ direction: number }>).detail?.direction ?? 0;
-      const next = nextTurnIndex(realTurns, focusTurn.current, direction);
+  const goToTurn = useCallback(
+    (next: number) => {
       // The reader chose a turn: the next token must not pull them away. A
       // landing at the end follows again.
       follow.release({ cancel: false });
       focusTurn.current = next;
       focusTurnId.current = turnsRef.current[next]?.id ?? null;
       virtualizer.scrollToIndex(next, { align: "start" });
+    },
+    [virtualizer, follow],
+  );
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const direction = (event as CustomEvent<{ direction: number }>).detail?.direction ?? 0;
+      goToTurn(nextTurnIndex(realTurns, focusTurn.current, direction));
     };
     window.addEventListener("rein:turn", handler);
     return () => window.removeEventListener("rein:turn", handler);
-  }, [realTurns, virtualizer, follow]);
+  }, [realTurns, goToTurn]);
+
+  // The minimap and its step buttons, which start from where the reader is.
+  const [timeline] = useState(() => new TimelineReader());
+  const entries = useMemo(() => timeline.read(turns), [timeline, turns]);
+  const locate = useCallback((): TimelinePlace => {
+    const scroller = scrollRef.current;
+    if (!scroller) return { row: 0, inside: false, atEnd: true };
+    const offset = scroller.scrollTop;
+    // A pixel in: a row brought to the top can rest a fraction above it.
+    const top = virtualizer.getVirtualItemForOffset(offset + 1);
+    return {
+      row: top?.index ?? 0,
+      inside: top !== undefined && offset - top.start > 4,
+      atEnd: scroller.scrollHeight - scroller.clientHeight - offset <= 8,
+    };
+  }, [virtualizer]);
+  const loadEarlier = useCallback(() => void loadEarlierTurns(threadId), [threadId]);
 
   // Older turns arrive above the reader: the row they were reading keeps its
   // place on screen instead of being pushed down by what was added. The new
@@ -560,6 +585,14 @@ export function ThreadStream({
           </button>
         </div>
       ) : null}
+      <TimelineNav
+        entries={entries}
+        scroller={scrollRef}
+        locate={locate}
+        onJump={goToTurn}
+        onEarlier={earlierReady || earlierFailed ? loadEarlier : null}
+        compact={isPhone}
+      />
     </div>
   );
 }

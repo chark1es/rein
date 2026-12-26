@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 
 import { getState, store } from "@/lib/store/appStore";
-import { McpApprovalCard } from "./McpApprovalCard";
+import { McpApprovalCard, machineApprovalRoute } from "./McpApprovalCard";
 import { applyMcpEvent, getMcpState, resetMcpStore } from "./store";
 
 await ensureNamespaces(["library"]);
@@ -74,5 +74,23 @@ describe("McpApprovalCard", () => {
       approval: { ...approval, expires_at: "2000-01-01T00:00:00.000Z" },
     });
     expect(render()).toBe("");
+  });
+});
+
+describe("machine approval destinations", () => {
+  it("offers the computer flow only to clients that can add a host", () => {
+    expect(machineApprovalRoute("rein", "machine_pair_request", true)).toMatchObject({
+      path: "/add",
+    });
+    expect(machineApprovalRoute("rein", "machine_pair_request", false)).toMatchObject({
+      path: "/settings/hosts",
+    });
+    expect(machineApprovalRoute("rein", "machine_unlink", true)).toMatchObject({
+      path: "/settings/hosts",
+    });
+  });
+  it("ignores unrelated servers and other tool approvals", () => {
+    expect(machineApprovalRoute("external", "machine_pair_request", true)).toBeNull();
+    expect(machineApprovalRoute("rein", "mcp_server_update", true)).toBeNull();
   });
 });

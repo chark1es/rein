@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Provider-agnostic forge (GitHub, GitLab, Gitea, Forgejo, Bitbucket Cloud, Azure DevOps) operations"
+description = "Provider-agnostic forge (pull request and issue) operations"
 
 [dependencies]
 async-trait.workspace = true

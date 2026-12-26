@@ -81,6 +81,7 @@ import {
   watchSocks,
 } from "./socks";
 import {
+  type Appearance,
   addTab,
   type BrowserTab,
   findTab,
@@ -606,8 +607,11 @@ let lastStage: Rect | null = null;
 function hiddenLayout(tabId: string): TabLayout {
   const previous = placements.get(tabId);
   if (previous) return { ...previous, visible: false };
-  const size = lastStage ?? { x: 0, y: 0, ...DEFAULT_SIZE };
-  return { x: size.x, y: size.y, width: size.width, height: size.height, zoom: 1, visible: false };
+  const room = lastStage ?? { x: 0, y: 0, ...DEFAULT_SIZE };
+  const viewport = findTab(getTabs(), tabId)?.viewport ?? "fill";
+  // Out of sight a page still lays out at the viewport it was given.
+  const place = viewport === "fill" ? { ...room, zoom: 1 } : placePage(room, viewport);
+  return { ...place, visible: false };
 }
 
 /**
@@ -695,7 +699,14 @@ async function load(
       }
     }
     setTabs((state) => patchTab(state, tabId, { live: true }));
-    if (!current.live) relayout();
+    if (!current.live) {
+      // A page made again starts with the desktop's own scheme.
+      const { appearance } = findTab(getTabs(), tabId) ?? current;
+      if (appearance !== "system") {
+        await bridge.appearance(tabId, appearance).catch(() => undefined);
+      }
+      relayout();
+    }
   } catch (caught) {
     // A load the shell refused never arrives; a later load keeps its own,
     // and an earlier one that failed late says nothing about the tab now.
@@ -815,7 +826,34 @@ export async function reloadTab(tabId: string): Promise<void> {
 
 export function setViewport(tabId: string, viewport: Viewport): void {
   setTabs((state) => patchTab(state, tabId, { viewport }));
+  // A page out of sight is laid out anew too, not left at its last size.
+  placements.delete(tabId);
   relayout();
+}
+
+/** Shows an agent's page light, dark, or as the desktop is (ADR-275). */
+export async function setAppearance(tabId: string, appearance: Appearance): Promise<void> {
+  await browserBridge()?.appearance(tabId, appearance);
+  setTabs((state) => patchTab(state, tabId, { appearance }));
+}
+
+/**
+ * Answers the dialog a tab has open, when it is still the one meant (`id`).
+ * False when that dialog is gone.
+ */
+export async function answerDialog(
+  tabId: string,
+  id: number,
+  accept: boolean,
+  text: string | null = null,
+): Promise<boolean> {
+  const bridge = browserBridge();
+  if (!bridge || findTab(getTabs(), tabId)?.dialog?.id !== id) return false;
+  // Gone here first: the page runs on at once, and may open the next one
+  // before the shell's answer is back.
+  setTabs((state) => patchTab(state, tabId, { dialog: null }));
+  await bridge.dialog(tabId, id, accept, text);
+  return true;
 }
 
 // Placing pages.
@@ -888,6 +926,12 @@ function shownFor(tab: BrowserTab, loaded: string): string {
   return logicalUrl(loaded, history);
 }
 
+/** The address a tab's own page reports, as the thread knows it. */
+export function threadAddress(tabId: string, loaded: string): string {
+  const tab = findTab(getTabs(), tabId);
+  return tab ? shownFor(tab, loaded) : loaded;
+}
+
 function originOf(url: string): string | null {
   try {
     return new URL(url).origin;
@@ -938,10 +982,12 @@ function onShellEvent(event: TabEvent): void {
       // tab already shows that load's address.
       if (current(tab, "loading", event.url)) {
         noteArrival(tab, event.url);
+        // A new document is here, so nothing waits on the one before.
         setTabs((state) =>
           patchTab(state, tab.id, {
             loading: true,
             url: shownFor(tab, event.url),
+            dialog: null,
             download: null,
           }),
         );
@@ -961,6 +1007,18 @@ function onShellEvent(event: TabEvent): void {
       return;
     case "title":
       setTabs((state) => patchTab(state, tab.id, { title: event.title }));
+      return;
+    case "dialog":
+      setTabs((state) =>
+        patchTab(state, tab.id, {
+          dialog: {
+            id: event.id,
+            kind: event.dialog,
+            message: event.message,
+            defaultText: event.default_text ?? null,
+          },
+        }),
+      );
       return;
     case "new_window":
       // A page in an agent's tab opens no tabs of its own: the computer
@@ -1134,7 +1192,7 @@ async function applyLock(tabId: string, on: boolean): Promise<void> {
 export async function takeControl(tabId: string): Promise<void> {
   const tab = findTab(getTabs(), tabId);
   if (tab?.owner !== "agent" || tab.control === "person") return;
-  setTabs((state) => patchTab(state, tabId, { control: "person" }));
+  setTabs((state) => patchTab(state, tabId, { control: "person", personUsed: true }));
   await applyLock(tabId, false);
   await browserBridge()
     ?.focus(tabId)

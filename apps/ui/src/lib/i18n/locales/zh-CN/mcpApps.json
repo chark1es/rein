@@ -22,5 +22,17 @@
     "message": "消息",
     "showAll": "全部显示",
     "showLess": "收起"
+  },
+  "page": {
+    "title": "{{title}}",
+    "loading": "正在加载“{{title}}”…",
+    "failed": "无法加载“{{title}}”。",
+    "outdated": "“{{title}}”需要此线程所在电脑上更新版本的 rein。请更新后再查看。",
+    "offline": "连接到此线程所在的电脑以查看“{{title}}”。",
+    "stopped": "“{{title}}”离开了自己的页面，已停止。",
+    "show": "显示页面",
+    "scriptsBlocked": "“{{title}}”无法启动：此设备未运行它的脚本。",
+    "gone": "“{{title}}”已不在此线程所在的电脑上。请让智能体重新显示。",
+    "untitled": "页面"
   }
 }

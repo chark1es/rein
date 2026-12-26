@@ -388,6 +388,37 @@ is remembered for its project on this device, however you opened the draft. **St
 thread to the computer the draft is for; if the draft moved to another computer or folder after
 you pressed it, nothing is sent and a message asks you to check where it starts.
 
+### Choosing the computer by free memory and CPU
+
+Settings → Threads → **Computer for new threads** can choose instead. It is off at first, and each
+device keeps its own setting. With **Choose the computer automatically** on, **New thread** in a
+project folder starts on the project's online computer with the most room:
+
+- Room is the scarcer of free memory and free CPU, in absolute amounts: a large computer half in
+  use can still have more than a small idle one.
+- A computer with a load warning ([load-warnings.md](load-warnings.md)) comes after those without
+  one, and one that is nearly out comes last.
+- When two are close, the computer the project would start on anyway is kept, so a project does not
+  move back and forth.
+
+Each computer has a choice of its own: **Prefer** picks it first while it has no warning,
+**Automatic** lets room decide, and **Only when I choose it** never picks it for you. If every
+online computer is set to that, the project starts where it did before.
+
+The app asks each connected computer every 20 seconds, only while the setting is on, at least two
+computers are online and the app is on screen. An answer more than a minute old is not used. A
+computer whose load is not known (an older rein, or no answer) comes after every healthy one that
+is known; when none is known, the choice is the usual one above. An offline computer is never
+chosen.
+
+The choice is made once, as the draft opens. An open draft never moves by itself, and what you pick
+in its **Computer** menu stays. While the setting is on, that menu also shows each computer's room
+and has **Most free computer**, which chooses again. The new-thread chooser is not affected: there
+you pick a project on a computer.
+
+What a computer answers is its total and free memory, its cores and how busy they are, and its
+warning levels. It names no process, agent, thread or folder.
+
 A new chat starts on the computer you last chose (in the hosts menu, by opening a draft on it, in
 a draft's **Computer** choice, or by pressing **Start** on the start screen's own draft, whose
 computer nobody chose) while it is online, else on this computer, else on one of your computers

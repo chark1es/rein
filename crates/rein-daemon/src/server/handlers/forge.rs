@@ -51,6 +51,11 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::ForgeListIssueComments { .. }
             | ClientRequest::ForgeCommentIssue { .. }
             | ClientRequest::ForgeUpdateIssue { .. }
+            | ClientRequest::ForgeCreateIssue { .. }
+            | ClientRequest::LinearCreateIssue { .. }
+            | ClientRequest::ListIssueFilters
+            | ClientRequest::SaveIssueFilter { .. }
+            | ClientRequest::DeleteIssueFilter { .. }
             | ClientRequest::LinearListAccounts
             | ClientRequest::LinearConnect { .. }
             | ClientRequest::LinearRemoveAccount { .. }
@@ -407,7 +412,12 @@ pub(super) async fn handle(
                         pr.summary.repo.full_name(),
                         pr.summary.number
                     )),
-                    json!({"thread": thread_id, "base": base, "draft": draft}),
+                    json!({
+                        "thread": thread_id,
+                        "base": base,
+                        "draft": pr.summary.draft,
+                        "draft_requested": draft,
+                    }),
                 );
             }
             result
@@ -556,6 +566,63 @@ pub(super) async fn handle(
                 .await
                 .map(|issue| ResponseBody::ForgeIssue { issue, read_only })
                 .map_err(ForgeServiceError::into_proto)
+        }
+        ClientRequest::ForgeCreateIssue {
+            account_id,
+            repo,
+            issue,
+        } => {
+            if !repo_is_owned_fresh(conn, &repo).await {
+                return Err(read_only_repo(&repo));
+            }
+            conn.state
+                .forge
+                .create_issue(account_id.as_deref(), &repo, &issue)
+                .await
+                .map(|issue| ResponseBody::ForgeIssue {
+                    issue,
+                    read_only: false,
+                })
+                .map_err(ForgeServiceError::into_proto)
+        }
+        ClientRequest::LinearCreateIssue { project_id, issue } => {
+            if !project_is_known(conn, &project_id).await {
+                return Err(ProtoError::new(
+                    rein_protocol::ProtoErrorCode::NotFound,
+                    "that project is no longer on this computer",
+                    "Refresh the project list and choose another project",
+                ));
+            }
+            let result = conn.state.linear.create_issue(&project_id, &issue).await;
+            if let Ok(created) = &result {
+                conn.audit(
+                    "linear.issue_created",
+                    Some("linear_issue"),
+                    Some(&created.summary.identifier),
+                    json!({"project": project_id, "chars": issue.body.len()}),
+                );
+            }
+            result
+                .map(|issue| ResponseBody::LinearIssue {
+                    issue,
+                    read_only: false,
+                })
+                .map_err(ForgeServiceError::into_proto)
+        }
+        ClientRequest::ListIssueFilters => issue_filters(conn.state.forge.issue_filters().list()),
+        ClientRequest::SaveIssueFilter {
+            filter_id,
+            name,
+            filter,
+            query,
+        } => issue_filters(conn.state.forge.issue_filters().save(
+            filter_id.as_deref(),
+            &name,
+            filter,
+            query.as_deref(),
+        )),
+        ClientRequest::DeleteIssueFilter { filter_id } => {
+            issue_filters(conn.state.forge.issue_filters().delete(&filter_id))
         }
         ClientRequest::LinearListAccounts => Ok(ResponseBody::LinearAccounts {
             accounts: conn.state.linear.list_accounts(),
@@ -744,6 +811,15 @@ pub(super) async fn handle(
     }
 }
 
+/// The answer to every saved-filter request: the filters as they now are.
+fn issue_filters(
+    filters: Result<Vec<rein_protocol::SavedIssueFilter>, ForgeServiceError>,
+) -> Result<ResponseBody, ProtoError> {
+    filters
+        .map(|filters| ResponseBody::IssueFilters { filters })
+        .map_err(ForgeServiceError::into_proto)
+}
+
 /// Whether a registered project designates this repository for writes.
 ///
 /// An issue read through a repository no local project checks out is shown
@@ -795,22 +871,9 @@ async fn linear_issue_owned(
 }
 
 /// Whether a Linear team is attached to a project that still exists.
-///
-/// One team can be attached to several projects, so every matching mapping is
-/// checked: removing the first project must not take write access away while
-/// another project on the same host still uses that team.
 async fn linear_team_owned(conn: &Connection, account_id: &str, team_id: &str) -> bool {
     let projects = conn.state.projects.list().await;
-    conn.state
-        .linear
-        .project_teams()
-        .into_iter()
-        .filter(|mapping| mapping.account_id == account_id && mapping.team_id == team_id)
-        .any(|mapping| {
-            projects
-                .iter()
-                .any(|project| project.id == mapping.project_id)
-        })
+    conn.state.linear.team_owned(&projects, account_id, team_id)
 }
 
 /// Whether a registered project still exists.

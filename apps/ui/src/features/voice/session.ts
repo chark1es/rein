@@ -3,6 +3,8 @@ import { clientSource, toProtoError } from "@/lib/client/errors";
 import { getClient } from "@/lib/store/appStore";
 
 import { AttachmentUploader, describeUploadFailure } from "../attachments/upload";
+import { getLocalSpeech } from "../localSpeech/store";
+import { toSpeechWav } from "../localSpeech/wav";
 import { MAX_DICTATION_BYTES } from "./dictationStore";
 import {
   type DictationEngine,
@@ -62,6 +64,7 @@ export type DictationFailure =
   | { kind: "host"; message: string; hint: string | null; recording: Blob | null }
   /** The recording is larger than the host transcribes; nothing is kept. */
   | { kind: "tooLarge" }
+  | { kind: "unreadable" }
   /**
    * The connection went away while a finished recording was on its way to
    * the host: it is kept so it can be sent again once the host is back.
@@ -120,15 +123,20 @@ export function transientTranscribeError(error: ProtoError): boolean {
   );
 }
 
-/** Starts a session on `engine`. Callbacks stop once it finishes or is discarded. */
+/**
+ * Starts a session on `engine`. Callbacks stop once it finishes or is
+ * discarded. `path` is the folder it is dictated for: the host tells its
+ * speech model that project's spellings (ADR-282).
+ */
 export function startDictation(
   engine: DictationEngine,
   language: string,
   callbacks: DictationCallbacks,
+  path: string | null = null,
 ): DictationSession {
   return engine === "browser"
     ? startBrowserSession(language, callbacks)
-    : startHostSession(callbacks);
+    : startHostSession(callbacks, path);
 }
 
 function guard(callbacks: DictationCallbacks) {
@@ -277,6 +285,7 @@ function discardOnHost(blob: string): void {
 /** Uploads `recording` and asks the host to transcribe it. */
 async function transcribeOnHost(
   recording: Blob,
+  path: string | null,
   out: ReturnType<typeof guard>,
   onUploader: (uploader: AttachmentUploader) => void,
 ): Promise<void> {
@@ -290,9 +299,25 @@ async function transcribeOnHost(
     out.fail({ kind: "tooLarge" });
     return;
   }
-  const type = recording.type || "audio/webm";
-  const extension = type.includes("mp4") ? "mp4" : type.includes("ogg") ? "ogg" : "webm";
-  const file = new File([recording], `dictation.${extension}`, { type });
+  let audio = recording;
+  if (getLocalSpeech().view?.selected) {
+    // The host's own speech model reads only WAV.
+    try {
+      audio = await toSpeechWav(recording);
+    } catch {
+      out.fail({ kind: "unreadable" });
+      return;
+    }
+    if (out.over) return;
+    if (audio.size > MAX_DICTATION_BYTES) {
+      // WAV is not compressed, so a small recording can grow past the limit.
+      out.fail({ kind: "tooLarge" });
+      return;
+    }
+  }
+  const type = audio.type || "audio/webm";
+  const extension = ["wav", "mp4", "ogg"].find((candidate) => type.includes(candidate)) ?? "webm";
+  const file = new File([audio], `dictation.${extension}`, { type });
   const client = getClient();
   const uploader = new AttachmentUploader(client, file);
   onUploader(uploader);
@@ -321,7 +346,7 @@ async function transcribeOnHost(
       return;
     }
     const response = await client.request(
-      { type: "transcribe_audio", blob: blob.id },
+      { type: "transcribe_audio", blob: blob.id, ...(path ? { path } : {}) },
       { timeoutMs: HOST_TRANSCRIBE_TIMEOUT_MS },
     );
     out.text(response.type === "transcription" ? response.text : "");
@@ -346,10 +371,11 @@ async function transcribeOnHost(
 export function retryTranscription(
   recording: Blob,
   callbacks: DictationCallbacks,
+  path: string | null = null,
 ): DictationSession {
   const out = guard(callbacks);
   const upload: { current: AttachmentUploader | null } = { current: null };
-  void transcribeOnHost(recording, out, (started) => {
+  void transcribeOnHost(recording, path, out, (started) => {
     upload.current = started;
   });
   return {
@@ -368,7 +394,7 @@ export function retryTranscription(
 /** How long a recorder that failed gets to hand over its last data. */
 export const FINAL_DATA_MS = 2_000;
 
-function startHostSession(callbacks: DictationCallbacks): DictationSession {
+function startHostSession(callbacks: DictationCallbacks, path: string | null): DictationSession {
   const out = guard(callbacks);
   let stream: MediaStream | null = null;
   let recorder: MediaRecorder | null = null;
@@ -403,7 +429,7 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       out.fail({ kind: "disconnected", recording });
       return Promise.resolve();
     }
-    return transcribeOnHost(recording, out, (started) => {
+    return transcribeOnHost(recording, path, out, (started) => {
       uploader = started;
     });
   };

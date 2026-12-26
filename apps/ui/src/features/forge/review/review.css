@@ -1,0 +1,72 @@
+/* Reviewing a pull request: viewed files and the guide. Loaded with the page. */
+.q-pr-viewed {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-pr-viewed-sum {
+  margin: 0 0 10px;
+  font-size: 12px;
+}
+.q-pr-guide-empty p {
+  max-width: 52ch;
+}
+.q-pr-guide-head,
+.q-pr-guide-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.q-pr-guide-head p {
+  margin: 0;
+}
+.q-pr-guide-bar {
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+.q-pr-guide-text {
+  max-width: 72ch;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.q-pr-guide ol,
+.q-pr-guide ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.q-pr-guide-step {
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+.q-pr-guide-step h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+}
+.q-pr-guide-step.current h3 {
+  font-weight: 600;
+}
+.q-pr-guide-step h3 > button {
+  text-align: start;
+}
+.q-pr-guide-step ul > li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  font-size: 12px;
+}
+.q-pr-guide-step ul .q-mono {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.q-pr-guide-gap {
+  flex: none;
+  width: 16px;
+}

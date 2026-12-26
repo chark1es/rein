@@ -125,6 +125,8 @@
       "pin": "スレッドをピン留め",
       "settle": "スレッドを整理",
       "unsettle": "整理を解除",
+      "archive": "スレッドをアーカイブ",
+      "unarchive": "アーカイブから復元",
       "wake": "スヌーズを解除",
       "autoSettleNever": "このスレッドを自動整理しない",
       "autoSettleFollow": "このスレッドを設定どおり自動整理する",

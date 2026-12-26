@@ -128,6 +128,8 @@ export function detectedModel(
  */
 let epoch = 0;
 let catalogEpochs: Partial<Record<string, number>> = {};
+/** The connection whose full read last ended, in an answer or an error. */
+let readEpoch = -1;
 
 /**
  * Whether `next`, from connection `from`, should replace the stored copy:
@@ -147,6 +149,35 @@ function isNewer(
 /** A detection is still running (or has never finished) for this catalogue. */
 export function isDetecting(catalog: HarnessModelCatalog | undefined): boolean {
   return catalog !== undefined && (catalog.refreshing || catalog.status === "detecting");
+}
+
+/**
+ * How far one list has been read on the current connection:
+ *
+ * - `waiting`: nothing yet. Any copy held is another connection's, and may be
+ *   another computer's.
+ * - `detecting`: a copy that a running detection may still change.
+ * - `settled`: the current computer's list is ready.
+ * - `absent`: the read ended without a list from this computer. A cached
+ *   list from another connection cannot supply a prompt link's model.
+ *
+ * Stricter than {@link listDetecting}, which only decides placeholder rows: this
+ * is for saying that a model is not offered.
+ */
+export type ListProgress = "waiting" | "detecting" | "settled" | "absent";
+
+export function listProgress(
+  harness: HarnessKind,
+  agentId?: string | null,
+  value: ModelState = state,
+): ListProgress {
+  const key = catalogKey(harness, agentId);
+  const catalog = value.catalogs[key];
+  if (catalog && catalogEpochs[key] === epoch) {
+    return isDetecting(catalog) ? "detecting" : "settled";
+  }
+  // The daemon answered without this list, or could not answer.
+  return readEpoch === epoch ? "absent" : "waiting";
 }
 
 /** Applies one catalogue from an event, unless the store holds a newer copy. */
@@ -214,9 +245,12 @@ export async function loadModels(
       }
     }
     catalogEpochs = epochs;
+    if (options.harness === undefined) readEpoch = from;
     setState({ catalogs, loaded: true, error: null });
     if (options.rearm !== false) armStuckReread();
   } catch (error) {
+    if (from !== epoch) return;
+    if (options.harness === undefined) readEpoch = from;
     setState({ ...state, loaded: true, error: toProtoError(error) });
   }
 }
@@ -283,5 +317,6 @@ export function resetModelStoreForTests(overrides: Partial<ModelState> = {}): vo
     Object.keys(overrides.catalogs ?? {}).map((key) => [key, 0]),
   ) as Partial<Record<string, number>>;
   state = { ...initialState, ...overrides };
+  readEpoch = state.loaded || state.error !== null ? epoch : -1;
   for (const listener of listeners) listener();
 }

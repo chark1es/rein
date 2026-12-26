@@ -51,6 +51,17 @@
     "title": "新对话",
     "hostLocalOnly": "暂不支持：新对话只在这台主机上运行",
     "notOnComputer": "这个项目不在那台电脑上",
+    "auto": {
+      "label": "自动",
+      "choose": "最空闲的电脑",
+      "room": "空闲 {{memory}}，CPU {{cpu}}",
+      "memory": "空闲 {{memory}}",
+      "cpu": "空闲 CPU {{cpu}}",
+      "short": "资源不足",
+      "full": "资源即将耗尽",
+      "unknown": "负载未知",
+      "manual": "仅在你选择时"
+    },
     "noHarness": "未检测到 harness",
     "detectingHarnesses": "正在检测 harness…",
     "checkingModes": "正在检查权限模式…",
@@ -111,6 +122,15 @@
       "chatFolder": "在新文件夹中运行。",
       "fixed": "此智能体始终在 {{path}} 中运行。",
       "plain": "在 {{path}} 中运行。"
+    },
+    "folders": {
+      "trigger": "文件夹：{{chosen}}/{{total}}",
+      "title": "此对话中的其他文件夹",
+      "hint": "项目自身的仓库始终包含在内。",
+      "worktree": "创建自己的 worktree",
+      "inPlace": "在原位置使用，与其他工作共享",
+      "readOnly": "只读，在原位置使用",
+      "missing": "已不存在"
     },
     "origin": {
       "title": "无法从远程仓库开始。",
@@ -205,7 +225,9 @@
     "draft": "以草稿形式创建",
     "opening": "正在创建…",
     "open": "创建拉取请求",
-    "opened": "已创建 {{ref}}。"
+    "opened": "已创建 {{ref}}。",
+    "openedNotDraft": "已创建 {{ref}}，但不是草稿。",
+    "notDraftHint": "{{forge}} 未确认草稿状态，因此这个拉取请求可能已可供评审。它已经存在，请勿重复创建；请在 {{forge}} 上将其转为草稿。"
   },
   "gitButton": {
     "group": "Git 操作",
@@ -349,11 +371,16 @@
     "title": "委派子智能体",
     "description": "子任务会在你选择的电脑上拥有自己的线程，并向此线程汇报。审批仍会发到此线程。",
     "taskPlaceholder": "复现失败的认证测试，并报告竞态条件。",
+    "childTitle": "标题",
+    "childTitlePlaceholder": "默认以任务命名",
+    "role": "角色",
+    "rolePlaceholder": "安全审查员",
     "notOnAccount": "请在这台电脑上登录 rein-connect，才能委派给其他电脑",
     "otherNotOnAccount": "不在你的 rein-connect 账户中",
     "hostOff": "已关闭",
     "hostOffline": "离线",
     "noHarnesses": "那里没有安装任何智能体工具",
+    "agentNotInstalled": "未安装",
     "isolated": "独立的 worktree",
     "shared": "共享工作区",
     "maxTurns": "最大回合数",
@@ -366,9 +393,15 @@
     "folderNew": "在那里新建文件夹",
     "folderLoading": "正在读取 {{computer}} 上的项目",
     "worktreeNeedsProject": "需要一个项目",
+    "worktreeFixedFolder": "此智能体在自己的文件夹中运行",
     "permissions": "权限",
     "permissionsInherited": "继承自此线程 · {{mode}}",
-    "note": "在另一台电脑上，子任务会在该电脑上此仓库的检出中运行（没有则在那里新建文件夹），除非那台电脑设有限制，否则使用此线程的权限模式。留空的上限使用那台电脑的默认值（20 轮、15 分钟、5 万 token）。取消子任务会清理其 worktree。",
+    "permissionsChoose": "选择权限",
+    "permissionsKept": "后续消息以及子任务自己的子智能体都会保持此限制。",
+    "modeUnavailable": "{{name}} 没有此模式",
+    "planHint": "只读取和规划，不做任何更改",
+    "launchOlder": "请更新 {{computer}} 上的 rein，才能为子任务设置标题、角色或更严格的权限，或在 ACP 智能体上运行它。",
+    "note": "在另一台电脑上，子任务会在该电脑上此仓库的检出中运行（没有则在那里新建文件夹），除非那台电脑设有限制，否则使用上方的权限。留空的上限使用那台电脑的默认值（20 轮、15 分钟、5 万 token）。取消子任务会清理其 worktree。",
     "submit": "委派"
   },
   "addProject": {

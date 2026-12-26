@@ -1,0 +1,120 @@
+/* A long thread's minimap and step buttons. Like "Jump to latest", a
+   zero-height strip stuck to the scroller's bottom edge: it takes no room in
+   the thread, and sits in the 32px gutter beside the text. */
+.q-timeline {
+  position: sticky;
+  bottom: 0;
+  height: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+.q-timeline-steps,
+.q-timeline-marks {
+  position: absolute;
+  inset-inline-end: 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  pointer-events: auto;
+}
+.q-timeline-steps {
+  bottom: 12px;
+  gap: 2px;
+}
+.q-timeline-marks {
+  /* Above the two buttons. */
+  bottom: 76px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.q-timeline-step {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg-3);
+  cursor: pointer;
+}
+.q-timeline-step[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.4;
+}
+/* The target is the full 24px by 10px; the line is drawn inside it. */
+.q-timeline-mark {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 24px;
+  height: 10px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  cursor: pointer;
+}
+.q-timeline-mark::after {
+  content: "";
+  width: 10px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--fg-3);
+  opacity: 0.55;
+}
+.q-timeline-mark[aria-current="true"]::after {
+  width: 18px;
+  background: var(--accent);
+  opacity: 1;
+}
+@media (hover: hover) {
+  .q-timeline-step:not([aria-disabled="true"]):hover {
+    color: var(--fg);
+    background: var(--hover);
+  }
+  .q-timeline-mark:not([aria-current="true"]):hover::after {
+    width: 16px;
+    background: var(--fg-2);
+    opacity: 1;
+  }
+}
+.q-timeline-step:focus-visible,
+.q-timeline-mark:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .q-timeline-mark::after {
+    transition: width 120ms ease-out;
+  }
+}
+@media (forced-colors: active) {
+  .q-timeline-mark::after {
+    background: CanvasText;
+  }
+  .q-timeline-mark[aria-current="true"]::after {
+    background: Highlight;
+  }
+}
+/* A phone has no gutter: the buttons float over the text, sized for a finger. */
+@media (max-width: 639px) {
+  .q-timeline-steps {
+    inset-inline-end: 0;
+    gap: 6px;
+  }
+  .q-timeline-step {
+    width: 44px;
+    height: 44px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--bg-raised);
+    color: var(--fg-2);
+    box-shadow: var(--shadow-popup);
+  }
+  .q-timeline-step[aria-disabled="true"] {
+    opacity: 1;
+    color: var(--fg-3);
+  }
+}

@@ -362,5 +362,90 @@
     "checkDestination": "{{name}} を選ぶと、その行に統合できます。",
     "nothingToChange": "変更はありません。これらのモデルはすでにその行にあります。",
     "pricesFor": "{{row}} のモデルの価格"
+  },
+  "recap": {
+    "title": "1 年の振り返り",
+    "entry": "接続中のコンピューターで実行した 1 年分のターンを振り返ります。",
+    "open": "1 年の振り返りを開く",
+    "loadFailed": "1 年の振り返りを読み込めませんでした。",
+    "yearLabel": "年",
+    "computersLabel": "コンピューター",
+    "allComputers": "すべてのコンピューター",
+    "chapter": "章",
+    "place": "{{step}} / {{total}}",
+    "back": "戻る",
+    "next": "次へ",
+    "rank": "{{tokens}}（{{percent}}）",
+    "facts": {
+      "tokens": "トークン",
+      "activeDays": "ターンを実行した日数",
+      "activeTime": "エージェントの稼働時間",
+      "cost": "推定コスト"
+    },
+    "year": {
+      "title_other": "{{year}} 年は {{count, number}} ターンを実行しました",
+      "titleSoFar_other": "{{year}} 年はこれまでに {{count, number}} ターン",
+      "body": "この線があなたの 1 年です。1 行が 1 か月で、いちばん上の 1 月から折り返しながら続きます。トークンを多く使った日ほど太くなります。",
+      "utc": "日と年は UTC で数えています。"
+    },
+    "busiest": {
+      "title": "いちばん使った月は {{month}}",
+      "month": "{{tokens}} トークンを使い、1 年の {{percent}} を占めました。",
+      "day_other": "いちばん使った日は {{date}} で、{{count, number}} ターンで {{tokens}} トークンでした。"
+    },
+    "streak": {
+      "title_other": "{{count, number}} 日連続",
+      "span": "{{from}}から{{to}}まで、毎日 1 ターン以上実行しました。",
+      "active_other": "1 年でターンを実行した日は {{count, number}} 日です。"
+    },
+    "tools": {
+      "title": "いちばん働いたのは {{name}}",
+      "body": "トークンの {{percent}} を使いました。"
+    },
+    "computers": {
+      "title_other": "{{count, number}} 台のコンピューターで実行しました",
+      "body": "記録はコンピューターごとに保存されています。共有する内容にコンピューター名は含まれません。"
+    },
+    "figure": {
+      "label": "{{year}} 年の日ごとのトークン使用量。1 行が 1 か月です。数値は表で確認できます。",
+      "month": "月",
+      "turns": "ターン"
+    },
+    "coverage": {
+      "reading": "{{names}} を読み取り中です。",
+      "offline_other": "{{names}} はオフラインのため、そのターンは含まれていません。",
+      "unconnected_other": "{{names}} はこのデバイスで接続されていないため、そのターンは含まれていません。",
+      "failed_other": "{{names}} を読み取れなかったため、そのターンは含まれていません。"
+    },
+    "none": {
+      "title": "読み取れるコンピューターがありません",
+      "body": "コンピューターを接続して、もう一度お試しください。"
+    },
+    "empty": {
+      "title": "{{year}} 年のターンはありません",
+      "body": "別の年かコンピューターを選んでください。"
+    },
+    "share": {
+      "title": "{{year}} 年を共有",
+      "body": "画像はこのデバイスで作成され、保存、コピー、共有するまで外に出ることはありません。スレッド、フォルダー、プロンプト、アカウント、コンピューター名は含まれません。",
+      "model": "いちばん使ったモデルを含める",
+      "cost": "推定コストを含める",
+      "save": "画像を保存",
+      "copyImage": "画像をコピー",
+      "copyText": "テキストでコピー",
+      "shareText": "テキストで共有",
+      "shareImage": "画像を共有",
+      "failed": "このデバイスでは画像を作成できませんでした。テキストは使えます。",
+      "copyFailed": "コピーできませんでした",
+      "shareFailed": "共有できませんでした"
+    },
+    "card": {
+      "harness": "いちばん使った harness",
+      "model": "いちばん使ったモデル",
+      "streak_other": "最長連続記録: {{count, number}} 日",
+      "partial": "{{total}} 台中 {{read}} 台のコンピューターの集計",
+      "computers_other": "{{count, number}} 台のコンピューターの集計",
+      "row": "{{label}}: {{value}}"
+    }
   }
 }

@@ -3993,7 +3993,7 @@ mod watch_grant {
             rein_protocol::ForgeChecks {
                 repo: repo.clone(),
                 number,
-                head_sha: "sha-1".into(),
+                head_sha: format!("sha-{failures}"),
                 state: if failures > 0 {
                     rein_protocol::ForgeChecksState::Failing
                 } else {
@@ -4486,6 +4486,7 @@ async fn a_delegated_child_inherits_the_turns_ceiling_and_grant() {
         isolation: SubagentIsolation::Shared,
         context: SubagentContext::None,
         budget: SubagentBudget::default(),
+        launch: Default::default(),
     };
     let child = daemon.subagents.spawn(request()).await.expect("delegate");
     let child_id = child.child_thread_id.clone().expect("child thread");
@@ -4873,6 +4874,125 @@ async fn summary_until(
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// An agent stops a workflow Claude runs by itself, and the conversation around
+/// it, with the turn that asked, goes on.
+#[tokio::test]
+async fn an_agent_stops_a_claude_workflow_and_the_conversation_goes_on() {
+    use rein_daemon::mcp_server::{AgentToolsProvider, settings::AgentToolSettingsStore};
+    use rein_harness::NativeWorkflow;
+    use rein_mcp::provider::ToolProvider;
+    use rein_mcp::session::McpScope;
+    use rein_protocol::NativeSubagentStatus;
+
+    let (fake, workflows) = FakeHarness::new().with_native_workflows(vec![NativeWorkflow {
+        task_id: "w1".into(),
+        tool_call_id: Some("toolu_W".into()),
+        label: Some("review changes".into()),
+        status: NativeSubagentStatus::Running,
+    }]);
+    let (fake, shutdowns) = fake.with_shutdown_count();
+    let (fake, interrupts) = fake.with_interrupt_count();
+    let (fake, completion) = fake.with_later_completion_gate();
+    let daemon = boot_with(fake, None, None).await;
+    let workspace = git_repo_with_remote();
+    let thread_id = daemon
+        .manager
+        .create_thread(NewThread {
+            runtime_mode: RuntimeMode::FullAccess,
+            ..new_thread(&daemon.host, workspace.path(), "run a workflow")
+        })
+        .await
+        .expect("create thread")
+        .thread_id;
+    wait_for_turn_end(&daemon, &thread_id).await;
+
+    let journal = Arc::new(
+        rein_daemon::journal::SqliteJournal::in_memory()
+            .await
+            .expect("journal"),
+    );
+    let settings = Arc::new(AgentToolSettingsStore::open(
+        daemon.data_dir(),
+        daemon.host.clone(),
+    ));
+    settings
+        .set_capability(
+            rein_protocol::mcp::AgentCapability::ThreadCoordination,
+            true,
+        )
+        .expect("allow coordination");
+    let provider = AgentToolsProvider::new(
+        Arc::clone(&daemon.manager),
+        rein_daemon::pr_links::PrLinkService::new(
+            journal,
+            Arc::new(MockSource),
+            Arc::new(MockSink),
+        ),
+        rein_daemon::forge::ForgeService::open(daemon.data_dir()).expect("forge"),
+        settings,
+        Arc::new(rein_daemon::mcp_server::Redactor::new()),
+        daemon.host.clone(),
+    );
+    let scope = McpScope::harness(
+        HarnessKind::ClaudeCode,
+        daemon.host.clone(),
+        Some(thread_id.clone()),
+    );
+    // The agent calls the tool from inside a turn, which stays open.
+    daemon
+        .manager
+        .send_message(&thread_id, "stop that workflow".into(), Vec::new())
+        .await
+        .expect("send");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let turn_id = loop {
+        if let Some((turn_id, _)) = daemon.manager.active_turn_admission(&thread_id).await {
+            break turn_id;
+        }
+        assert!(Instant::now() < deadline, "the turn never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let context = rein_mcp::provider::ToolCallContext::new(scope, "rein", Duration::from_secs(10))
+        .with_admission(rein_mcp::provider::ToolAdmission {
+            turn_id: Some(turn_id.clone()),
+            grant: None,
+        });
+
+    let unknown = provider
+        .call_tool("claude_workflow_stop", json!({"task_id": "nope"}), &context)
+        .await
+        .expect_err("an id Claude never reported is refused");
+    assert!(
+        unknown.message.contains("w1 (review changes)"),
+        "{}",
+        unknown.message
+    );
+    assert!(workflows.stops().is_empty());
+
+    let stopped = provider
+        .call_tool("claude_workflow_stop", json!({"task_id": "w1"}), &context)
+        .await
+        .expect("stop");
+    let value = stopped.structured_content.as_ref().expect("json");
+    assert_eq!(value["status"], "stopped");
+    assert_eq!(value["thread_id"], json!(thread_id));
+    assert_eq!(workflows.stops(), vec!["w1"]);
+    assert_eq!(interrupts.get(), 0, "no turn is interrupted");
+    assert_eq!(shutdowns.get(), 0, "the conversation's session stays");
+    assert_eq!(
+        daemon
+            .manager
+            .active_turn_admission(&thread_id)
+            .await
+            .map(|(turn_id, _)| turn_id),
+        Some(turn_id),
+        "the turn that called the tool still runs"
+    );
+    completion.release();
+    wait_for_turn_end(&daemon, &thread_id).await;
+    assert!(!daemon.manager.turn_in_flight(&thread_id).await);
 }
 
 /// ADR-078: a turn that ends into a wait leaves the thread Waiting, and every
@@ -5576,4 +5696,129 @@ async fn recall_tools_follow_the_compaction_checkpoints_switch() {
         "no compaction yet: {checkpoint}"
     );
     daemon.stop().await;
+}
+
+/// Exercise the actual HTTP admission path. A cached tool list must never
+/// authorise a call after a preference changes or the calling turn ends.
+#[tokio::test]
+async fn privileged_agent_tools_require_their_own_live_grant() {
+    use rein_protocol::mcp::AgentCapability::{ForgeActions, ThreadCoordination};
+    let (fake, completion) = FakeHarness::new().with_completion_gate();
+    let daemon = boot_with(fake, None, None).await;
+    let repo = git_repo_with_remote();
+    let thread = daemon
+        .manager
+        .create_thread(NewThread {
+            runtime_mode: RuntimeMode::FullAccess,
+            ..new_thread(&daemon.host, repo.path(), "coordinate")
+        })
+        .await
+        .expect("start");
+    let injections = wait_for_injection(&daemon.mcp, 1).await;
+    let token = injections[0].token.as_deref().expect("harness token");
+    let client = http();
+    let url = daemon.mcp_url();
+    let configure = |capability, enabled| {
+        daemon.mcp_service.handle(McpRequest::SetAgentCapability {
+            capability,
+            enabled,
+        })
+    };
+    let list = || list_tools(&client, &url, token);
+    let invoke = || call_tool(&client, &url, token, "rein__threads_list", json!({}));
+    let refused = |v: &Value| v["error"].is_object() || v["result"]["isError"] == true;
+    let tools = list().await;
+    assert!(
+        !tools
+            .iter()
+            .any(|t| t == "rein__threads_list" || t == "rein__pull_request_read")
+    );
+    assert!(refused(&invoke().await));
+    configure(ThreadCoordination, true).await.unwrap();
+    let tools = list().await;
+    assert!(tools.iter().any(|t| t == "rein__threads_list"));
+    assert!(!tools.iter().any(|t| t == "rein__pull_request_read"));
+    let answer = invoke().await;
+    assert!(
+        answer["result"]["structuredContent"]["threads"].is_array(),
+        "{answer}"
+    );
+    configure(ForgeActions, true).await.unwrap();
+    configure(ThreadCoordination, false).await.unwrap();
+    let tools = list().await;
+    assert!(tools.iter().any(|t| t == "rein__pull_request_read"));
+    assert!(!tools.iter().any(|t| t == "rein__threads_list"));
+    assert!(refused(&invoke().await));
+    configure(ThreadCoordination, true).await.unwrap();
+    completion.release();
+    wait_for_turn_end(&daemon, &thread.thread_id).await;
+    let (status, body) = post_rpc(
+        &client,
+        &url,
+        token,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "rein__threads_list", "arguments": {}}
+        }),
+    )
+    .await;
+    assert!(
+        matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) || refused(&body),
+        "{status}: {body}"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn agent_started_and_restricted_turns_do_not_receive_privileged_tools() {
+    use rein_protocol::mcp::AgentCapability::{ForgeActions, ThreadCoordination};
+    for (runtime_mode, start_id) in [
+        (
+            RuntimeMode::FullAccess,
+            Some("agent-launch:example".to_owned()),
+        ),
+        (RuntimeMode::ApprovalRequired, None),
+    ] {
+        let (fake, completion) = FakeHarness::new().with_completion_gate();
+        let daemon = boot_with(fake, None, None).await;
+        let repo = git_repo_with_remote();
+        for capability in [ForgeActions, ThreadCoordination] {
+            daemon
+                .mcp_service
+                .handle(McpRequest::SetAgentCapability {
+                    capability,
+                    enabled: true,
+                })
+                .await
+                .unwrap();
+        }
+        daemon
+            .manager
+            .create_thread(NewThread {
+                runtime_mode,
+                start_id,
+                ..new_thread(&daemon.host, repo.path(), "limited")
+            })
+            .await
+            .expect("start");
+        let injections = wait_for_injection(&daemon.mcp, 1).await;
+        let token = injections[0].token.as_deref().expect("harness token");
+        let client = http();
+        let url = daemon.mcp_url();
+        let tools = list_tools(&client, &url, token).await;
+        assert!(
+            !tools
+                .iter()
+                .any(|t| t == "rein__threads_list" || t == "rein__pull_request_read")
+        );
+        for name in ["rein__threads_list", "rein__thread_transfer_status"] {
+            let answer = call_tool(&client, &url, token, name, json!({})).await;
+            assert!(
+                answer["error"].is_object() || answer["result"]["isError"] == true,
+                "{answer}"
+            );
+        }
+        completion.release();
+        daemon.stop().await;
+    }
 }

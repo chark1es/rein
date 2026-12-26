@@ -10,12 +10,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use rein_managed_policy::{ManagedPolicy, Section};
 use rein_protocol::GitSettings;
+
+use crate::managed_policy::ManagedSettings;
 
 /// The machine-wide git Labs switch, saved in `<data_dir>/git-settings.json`.
 pub struct GitSettingsStore {
     path: PathBuf,
     value: Arc<RwLock<GitSettings>>,
+    /// What an administrator set for this machine.
+    managed: ManagedSettings,
 }
 
 impl GitSettingsStore {
@@ -24,9 +29,16 @@ impl GitSettingsStore {
     /// An unreadable or malformed file falls back to the defaults (off) with a
     /// warning: a bad preference must not stop the daemon from starting.
     pub fn open(data_dir: &Path) -> Self {
+        Self::open_managed(data_dir, &Arc::default()).expect("no policy to apply")
+    }
+
+    /// [`Self::open`] on a computer an administrator manages.
+    pub fn open_managed(data_dir: &Path, policy: &Arc<ManagedPolicy>) -> Result<Self, String> {
+        let managed = ManagedSettings::new(policy, Section::Git);
         let path = data_dir.join("git-settings.json");
-        let value = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<GitSettings>(&bytes).unwrap_or_else(|error| {
+        let stored = std::fs::read(&path);
+        let value = match &stored {
+            Ok(bytes) => serde_json::from_slice::<GitSettings>(bytes).unwrap_or_else(|error| {
                 tracing::warn!(
                     %error,
                     path = %path.display(),
@@ -44,10 +56,12 @@ impl GitSettingsStore {
                 GitSettings::default()
             }
         };
-        Self {
+        let value = managed.effective(stored.as_deref().ok(), value)?;
+        Ok(Self {
             path,
             value: Arc::new(RwLock::new(value)),
-        }
+            managed,
+        })
     }
 
     /// An in-memory store for tests and embedders without a data directory.
@@ -55,6 +69,7 @@ impl GitSettingsStore {
         Self {
             path: PathBuf::new(),
             value: Arc::new(RwLock::new(GitSettings::default())),
+            managed: ManagedSettings::new(&Arc::default(), Section::Git),
         }
     }
 
@@ -71,11 +86,22 @@ impl GitSettingsStore {
         self.get().fork_prs
     }
 
+    /// Check administrator locks before handling a client request.
+    pub(crate) fn authorize_fork_prs(
+        &self,
+        enabled: bool,
+    ) -> Result<(), rein_protocol::ProtoError> {
+        self.managed.authorize(&GitSettings { fork_prs: enabled })
+    }
+
     /// Saves the fork switch, returning what was saved.
     pub fn set_fork_prs(&self, enabled: bool) -> Result<GitSettings, String> {
         let settings = GitSettings { fork_prs: enabled };
+        self.managed.check(&settings)?;
         if !self.path.as_os_str().is_empty() {
-            let bytes = serde_json::to_vec_pretty(&settings)
+            let bytes = self
+                .managed
+                .encode(&self.path, &settings)
                 .map_err(|error| format!("could not encode git settings: {error}"))?;
             crate::rewind::write_atomic(&self.path, &bytes)?;
         }

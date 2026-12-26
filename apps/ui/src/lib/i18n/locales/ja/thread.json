@@ -453,6 +453,8 @@
       "progress": "進捗",
       "approvals": "承認",
       "inherited": "親から継承",
+      "limited": "最大で {{mode}}",
+      "role": "役割",
       "credential": "認証情報",
       "sharedWithParent": "親と共有 · {{label}}",
       "openThread": "スレッドを開く",
@@ -495,6 +497,16 @@
       "truncated": "古いステップは省略しています。",
       "empty": "まだありません。",
       "unsupported": "OpenCode はまだサブエージェントの記録を rein と共有していません。行にはタスク、進捗、報告が残ります。"
+    },
+    "moved": {
+      "work": "作業内容",
+      "inThread": "このスレッドと一緒に移動済み",
+      "pushed": "このスレッドのブランチにはなく、{{ref}} にプッシュ済み",
+      "pushedSomewhere": "このスレッドのブランチにはなく、プッシュ済み",
+      "leftBehind": "{{computer}} にのみあり、このスレッドのブランチにはありません",
+      "missing": "スレッドの移動時にブランチは既にありませんでした",
+      "unknown": "不明（{{computer}} で実行）",
+      "note": "このサブエージェントはスレッドがここに移動する前に完了しました。会話は {{computer}} にあるため、ここからフォローアップはできません。"
     },
     "followUp": {
       "label": "フォローアップ",
@@ -645,7 +657,12 @@
     "copied": "コピーしました",
     "quote": "入力欄に引用",
     "share": "返信を共有",
-    "shareFailed": "共有シートを開けませんでした。代わりに返信をコピーしてください。"
+    "shareFailed": "共有シートを開けませんでした。代わりに返信をコピーしてください。",
+    "readAloud": "読み上げる",
+    "readAloudStop": "読み上げを停止",
+    "readAloudFailed": "読み上げできませんでした",
+    "readAloudVoice": "設定 → 音声 で別の音声を試してください。",
+    "readAloudNothing": "ここには読み上げる内容がありません"
   },
   "find": {
     "label": "スレッド内を検索",
@@ -661,7 +678,8 @@
     "unreadable": "rein.json を読み取れません。設定 → プロジェクトで確認してください。",
     "trust": {
       "changed": "承認後に変更されています",
-      "untrusted": "このコンピューターでは未承認です"
+      "untrusted": "このコンピューターでは未承認です",
+      "worktreeCommands": "ワークツリー用コマンドの承認が必要です"
     },
     "reviewEllipsis": "rein.json を確認…",
     "review": "確認",
@@ -697,11 +715,21 @@
       "approve": "承認",
       "approveAndRun": "承認して {{name}} を実行"
     },
+    "worktree": {
+      "commands": "ワークツリー用コマンド",
+      "create": "ワークツリーの作成",
+      "createWhen": "新しいワークツリーのスレッドごとに git worktree add の代わりに実行",
+      "remove": "ワークツリーの削除",
+      "removeWhen": "rein がスレッド用に作成したワークツリーを削除するときに実行",
+      "pending": "これらのワークツリー用コマンドは以前の承認に含まれていません。ここで承認するまで実行されません。"
+    },
     "flags": {
       "worktreeCreate": "ワークツリー作成時に実行",
       "settle": "スレッド完了時に実行",
       "stopOnSettle": "スレッド完了時に停止",
-      "preview": "{{url}} を提供"
+      "preview": "{{url}} を提供",
+      "blocksFirstTurn": "最初のメッセージは終了まで待機",
+      "opensPreview": "起動時に {{url}} を開く"
     },
     "warning": {
       "unknown_field": "不明なフィールド",

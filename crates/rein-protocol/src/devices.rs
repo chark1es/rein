@@ -7,12 +7,22 @@
 //! screen as JPEG stills in binary [`crate::BinaryKind::DeviceFrame`] frames on
 //! the returned stream id, at most [`DEVICE_MAX_FPS`] a second and only while
 //! some connection watches. Input (tap, swipe, text, keys, rotate) reaches
-//! Android devices through `adb shell input`; iOS Simulators are view-only.
+//! Android devices through `adb shell input` and iOS Simulators through
+//! `serve-sim`, when that is installed beside them.
+//!
+//! A person with admin access can add **device hosts**: other computers this
+//! one reaches over SSH. Their devices are listed with the local ones, with
+//! `<host id>/<device id>` as their id, so every request names a device with
+//! one string whichever computer it is on.
 //!
 //! Everything sits behind the computer's Labs switch **Devices**, off by
 //! default. A second switch, **Agents can use devices**, lists the
 //! `device_*` tools to the agents rein runs on this computer.
 
+use crate::device_providers::{
+    DeviceLease, DeviceProviderEntry, DeviceProviderSetup, DeviceProviderToken,
+};
+use crate::ids::ThreadId;
 use crate::ts::TS;
 use serde::{Deserialize, Serialize};
 
@@ -71,7 +81,8 @@ pub enum DeviceState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DeviceSummary {
     /// Stable id: the `adb` serial, the Simulator's UDID, or `avd:<name>`
-    /// for an Android Virtual Device that is not running.
+    /// for an Android Virtual Device that is not running. On a device host it
+    /// starts with the host's id and a slash.
     pub id: String,
     /// The name to show (the AVD or Simulator name, or the phone's model).
     pub name: String,
@@ -84,8 +95,8 @@ pub struct DeviceSummary {
     /// The OS version, when known (`15`, `iOS 18.2`).
     #[serde(default)]
     pub os_version: Option<String>,
-    /// Whether rein can send it taps, swipes, text and keys. iOS Simulators
-    /// are view-only.
+    /// Whether rein can send it taps, swipes, text and keys. An iOS
+    /// Simulator takes them only where `serve-sim` is installed.
     #[serde(default)]
     pub accepts_input: bool,
     /// The Android Virtual Device behind an emulator, running or not, so a
@@ -94,6 +105,74 @@ pub struct DeviceSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub avd: Option<String>,
+    /// The device host or provider it is on; absent for this computer's own
+    /// devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host: Option<String>,
+    /// How long it may run and whether that costs money, for a device
+    /// provider's device. Absent for any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub lease: Option<DeviceLease>,
+}
+
+/// Longest name of a device host, in characters.
+pub const DEVICE_HOST_LABEL_MAX: usize = 64;
+
+/// Most device hosts one computer keeps.
+pub const DEVICE_HOSTS_MAX: usize = 8;
+
+/// Another computer whose devices this one reaches over SSH, as a person with
+/// admin access saved it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceHostConfig {
+    /// The id its devices' ids start with. The daemon chooses it.
+    pub id: String,
+    /// The name to show.
+    pub label: String,
+    /// What `ssh` is given: `user@host`, `host:port` or an alias from the
+    /// SSH config of the account rein runs as. Never a password or a key.
+    pub target: String,
+}
+
+/// Whether a device host answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceHostState {
+    /// Its first listing has not finished.
+    Connecting,
+    /// Its last listing worked.
+    Ready,
+    /// `ssh` could not reach it, or it is not a Mac or Linux computer.
+    Unreachable,
+}
+
+/// One device host in a listing. Its address is left out: a connection that
+/// may only look at the list does not learn it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceHostView {
+    /// Its id, as in [`DeviceSummary::host`].
+    pub id: String,
+    /// The name to show.
+    pub label: String,
+    /// Whether it answers.
+    pub state: DeviceHostState,
+    /// Why it does not, in `ssh`'s own words.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Each tool and whether that computer has it; empty until it answers.
+    #[serde(default)]
+    pub tools: Vec<DeviceToolStatus>,
+}
+
+/// A device an agent opened in its thread's Device tab.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceOpen {
+    /// The thread.
+    pub thread_id: ThreadId,
+    /// The device.
+    pub device_id: String,
 }
 
 /// A command-line tool the device hub uses.
@@ -106,6 +185,10 @@ pub enum DeviceTool {
     Emulator,
     /// Xcode's `xcrun simctl`: iOS Simulators, macOS only.
     Simctl,
+    /// `serve-sim`: input to iOS Simulators, macOS only.
+    ServeSim,
+    /// `agent-device`: the command an agent drives an open device with.
+    AgentDevice,
 }
 
 /// Whether a tool is there.
@@ -154,6 +237,14 @@ pub struct DevicesView {
     /// (it holds the `terminal` scope).
     #[serde(default)]
     pub control: bool,
+    /// The device hosts, then the device providers, each in the order they
+    /// were added. `problems` names the host of a problem that is not this
+    /// computer's.
+    #[serde(default)]
+    pub hosts: Vec<DeviceHostView>,
+    /// The devices agents have open, oldest first for each thread.
+    #[serde(default)]
+    pub open: Vec<DeviceOpen>,
 }
 
 /// The Labs switches and what this connection may do with them, read
@@ -174,6 +265,16 @@ pub struct DevicesSettingsView {
     pub control: bool,
     /// Whether this connection may change the switches (`admin`).
     pub editable: bool,
+    /// The device hosts with their addresses, for a connection that may
+    /// change them. Absent for any other, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hosts: Option<Vec<DeviceHostConfig>>,
+    /// The device providers, for a connection that may change them. Absent
+    /// for any other, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub providers: Option<Vec<DeviceProviderEntry>>,
 }
 
 /// A key a device can be sent.
@@ -262,7 +363,18 @@ pub enum DevicesRequest {
         /// The device.
         device_id: String,
     },
-    /// Stop a running emulator or Simulator. A phone cannot be stopped.
+    /// Start a device provider's device that costs money (its
+    /// [`DeviceLease::billed`]), which [`Self::Start`] refuses. Answered as
+    /// [`Self::Start`] is.
+    StartBilled {
+        /// The device.
+        device_id: String,
+        /// The [`DeviceLease::max_minutes`] the person was shown and agreed
+        /// to. Refused when the provider's limit is longer by now.
+        approved_minutes: u32,
+    },
+    /// Stop a running emulator or Simulator. A phone cannot be stopped. A
+    /// device provider's device is given back, also while it is starting.
     Stop {
         /// The device.
         device_id: String,
@@ -280,7 +392,7 @@ pub enum DevicesRequest {
         /// The stream id from `DeviceWatch`.
         stream_id: u32,
     },
-    /// Send one input to a running Android device.
+    /// Send one input to a running device.
     Input {
         /// The device.
         device_id: String,
@@ -303,6 +415,48 @@ pub enum DevicesRequest {
         #[ts(optional)]
         agent_tools: Option<bool>,
     },
+    /// Add a device host, or change the one `id` names. Answered with
+    /// [`crate::ResponseBody::DevicesSettings`] once saved; nothing connects
+    /// until devices are listed.
+    SaveHost {
+        /// The host to change; left out to add one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        id: Option<String>,
+        /// The name to show, at most [`DEVICE_HOST_LABEL_MAX`] characters.
+        label: String,
+        /// As [`DeviceHostConfig::target`].
+        target: String,
+    },
+    /// Remove a device host: its screens end and rein stops connecting to it.
+    /// Its devices keep running. Answered with
+    /// [`crate::ResponseBody::DevicesSettings`].
+    RemoveHost {
+        /// The host.
+        id: String,
+    },
+    /// Add a device provider, or change the one `id` names. Answered with
+    /// [`crate::ResponseBody::DevicesSettings`] once saved; nothing starts.
+    SaveProvider {
+        /// The provider to change; left out to add one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        id: Option<String>,
+        /// The name to show, at most [`DEVICE_HOST_LABEL_MAX`] characters.
+        label: String,
+        /// Where its devices come from. The kind of a saved one stays.
+        setup: DeviceProviderSetup,
+        /// Its access token; left out to keep the saved one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "string")]
+        token: Option<DeviceProviderToken>,
+    },
+    /// Remove a device provider: its devices are given back and its token is
+    /// deleted. Answered with [`crate::ResponseBody::DevicesSettings`].
+    RemoveProvider {
+        /// The provider.
+        id: String,
+    },
 }
 
 impl DevicesRequest {
@@ -316,10 +470,16 @@ impl DevicesRequest {
         use crate::connect::PairScope::{Admin, Terminal, View};
         match self {
             Self::List | Self::Settings | Self::Unwatch { .. } => View,
-            Self::Watch { .. } | Self::Start { .. } | Self::Stop { .. } | Self::Input { .. } => {
-                Terminal
-            }
-            Self::SetSettings { .. } => Admin,
+            Self::Watch { .. }
+            | Self::Start { .. }
+            | Self::StartBilled { .. }
+            | Self::Stop { .. }
+            | Self::Input { .. } => Terminal,
+            Self::SetSettings { .. }
+            | Self::SaveHost { .. }
+            | Self::RemoveHost { .. }
+            | Self::SaveProvider { .. }
+            | Self::RemoveProvider { .. } => Admin,
         }
     }
 }
@@ -363,6 +523,33 @@ mod tests {
             .required_scope(),
             PairScope::Admin
         );
+        // A device host is a computer rein signs in to.
+        assert_eq!(
+            DevicesRequest::SaveHost {
+                id: None,
+                label: "Mac mini".into(),
+                target: "me@mini".into()
+            }
+            .required_scope(),
+            PairScope::Admin
+        );
+        assert_eq!(
+            DevicesRequest::RemoveHost { id: "mini".into() }.required_scope(),
+            PairScope::Admin
+        );
+        // A provider holds a token and can spend money.
+        assert_eq!(
+            DevicesRequest::RemoveProvider { id: "eas.1".into() }.required_scope(),
+            PairScope::Admin
+        );
+        assert_eq!(
+            DevicesRequest::StartBilled {
+                device_id: "eas.1/ios-1".into(),
+                approved_minutes: 30
+            }
+            .required_scope(),
+            PairScope::Terminal
+        );
     }
 
     #[test]
@@ -399,6 +586,11 @@ mod tests {
         .unwrap();
         assert_eq!(device.os_version, None);
         assert!(!device.accepts_input);
+        assert_eq!(device.host, None);
+        assert_eq!(device.lease, None);
+        let view: DevicesView =
+            serde_json::from_value(serde_json::json!({"enabled": true})).unwrap();
+        assert!(view.hosts.is_empty() && view.open.is_empty());
     }
 
     const _: () = assert!(DEVICE_FRAME_MAX_BYTES < 512 * 1024 - crate::BINARY_HEADER_LEN);

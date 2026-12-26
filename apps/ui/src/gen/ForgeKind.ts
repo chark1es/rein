@@ -3,4 +3,4 @@
 /**
  * A supported forge implementation.
  */
-export type ForgeKind = "github" | "gitlab" | "gitea" | "forgejo" | "bitbucket" | "azure_devops";
+export type ForgeKind = "github" | "gitlab" | "gitea" | "forgejo" | "bitbucket" | "azure_devops" | "bitbucket_data_center" | "gitcafe" | "cursor_origin" | "tanstack_source";

@@ -179,7 +179,7 @@ export function DelegatedLine({ item, threadId }: { item: DelegatedItem; threadI
   return (
     <Line
       rowKey={`sa:${item.subagentId}`}
-      title={view?.task ?? item.task}
+      title={row?.title ?? item.task}
       status={status}
       statusLabel={t(`subagents.state.${view?.state ?? item.state}`)}
       agentState={view?.agent_state ?? item.agentState}

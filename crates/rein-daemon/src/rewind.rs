@@ -11,7 +11,7 @@
 //! and only then publishes the new in-memory state. A crash between the apply
 //! and the commit is rolled back from the journal at the next startup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -255,6 +255,76 @@ pub(crate) fn removed_turns(prompts: &[LivePrompt], index: usize) -> Vec<TurnId>
         }
     }
     turns
+}
+
+/// Every turn a thread's rewinds removed, folded from its rows in journal order.
+///
+/// Turns are ordered by the first row that names them, as the transcript shows
+/// them, and a rewind removes the edited prompt's turn and every turn after it.
+/// Unlike [`removed_turn_ids`] this includes turns no person's message started,
+/// such as one the agent began on its own.
+///
+/// The order of turns decides, never a range of sequences: a prompt queued
+/// behind a running turn is journaled before that turn's reply, and the reply
+/// stays when the queued prompt is edited.
+#[derive(Debug, Default)]
+pub(crate) struct TurnCuts {
+    /// The turns still part of the thread, oldest first.
+    turns: Vec<TurnId>,
+    /// The turn of each of the person's messages, by item id.
+    prompts: HashMap<String, TurnId>,
+    removed: HashSet<TurnId>,
+}
+
+impl TurnCuts {
+    /// Reads one row. Only turn starts, completed items and rewinds matter.
+    pub(crate) fn apply(&mut self, event: &Event) {
+        match event {
+            Event::TurnStarted { turn_id, .. } => self.turn(turn_id),
+            Event::ItemCompleted { turn_id, item, .. } => {
+                self.turn(turn_id);
+                if let Item::Message {
+                    item_id,
+                    role: MessageRole::User,
+                    ..
+                } = item
+                {
+                    self.prompt(item_id, turn_id);
+                }
+            }
+            Event::ThreadRewound { before_item_id, .. } => self.rewound(before_item_id),
+            _ => {}
+        }
+    }
+
+    /// A row names `turn_id`. A late row never brings a removed turn back.
+    pub(crate) fn turn(&mut self, turn_id: &TurnId) {
+        // Newest first: a row nearly always belongs to the last turn.
+        if !self.removed.contains(turn_id) && !self.turns.iter().rev().any(|turn| turn == turn_id) {
+            self.turns.push(turn_id.clone());
+        }
+    }
+
+    /// `item_id` is a message the person sent in `turn_id`.
+    pub(crate) fn prompt(&mut self, item_id: &str, turn_id: &TurnId) {
+        self.prompts.insert(item_id.to_owned(), turn_id.clone());
+    }
+
+    /// The thread was rewound to before `before_item_id`.
+    pub(crate) fn rewound(&mut self, before_item_id: &str) {
+        let cut = self
+            .prompts
+            .get(before_item_id)
+            .and_then(|edited| self.turns.iter().position(|turn| turn == edited));
+        if let Some(cut) = cut {
+            self.removed.extend(self.turns.drain(cut..));
+        }
+    }
+
+    /// The removed turns.
+    pub(crate) fn into_removed(self) -> HashSet<TurnId> {
+        self.removed
+    }
 }
 
 /// What a file restore did.

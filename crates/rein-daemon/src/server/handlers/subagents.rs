@@ -63,7 +63,7 @@ pub(super) async fn handle(
         SubagentRequest::SpawnSubagent { request } => conn
             .state
             .subagents
-            .spawn(request)
+            .spawn(*request)
             .await
             .map(|subagent| ResponseBody::Subagent { subagent })
             .map_err(SubagentError::into_proto),

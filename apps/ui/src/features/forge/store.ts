@@ -4,6 +4,9 @@ import type {
   ForgeAccount,
   ForgeActionBlock,
   ForgeAgentTarget,
+  ForgeArtifactChunk,
+  ForgeArtifactContents,
+  ForgeArtifacts,
   ForgeCapabilities,
   ForgeCapabilityEntry,
   ForgeChecks,
@@ -17,13 +20,23 @@ import type {
   ForgeFileDiff,
   ForgeHandoff,
   ForgeKind,
+  ForgeLifecycleMergeMethod,
   ForgeMergeable,
   ForgeMergeMethod,
   ForgePrAction,
+  ForgePrActionOutcome,
   ForgePrActions,
+  ForgePrChoiceKind,
+  ForgePrChoices,
   ForgePrFilter,
+  ForgePrLifecycle,
+  ForgePrLifecycleAction,
   ForgePrNotice,
+  ForgePrReviewTools,
+  ForgePrStack,
   ForgePrState,
+  ForgePrWrite,
+  ForgePrWritten,
   ForgePullRequest,
   ForgeRemote,
   ForgeRepoInfo,
@@ -31,6 +44,8 @@ import type {
   ForgeReviewComment,
   ForgeReviewState,
   ForgeReviewThread,
+  ForgeStackOutcome,
+  ForgeStackPin,
   GitTarget,
   PrLinkedThread,
   ResponseBody,
@@ -52,6 +67,30 @@ export type ForgeRequest = (
 
 /** Each is several forge requests, and a merge can take the forge a while. */
 export const PR_ACTION_TIMEOUT_MS = 90_000;
+/** Finding a stack can take several pages of open pull requests. */
+const PR_STACK_TIMEOUT_MS = 60_000;
+/** Longer than the daemon's budget for each, so its answer always arrives. */
+const RESTACK_TIMEOUT_MS = 360_000;
+const MERGE_STACK_TIMEOUT_MS = 480_000;
+
+/**
+ * How long a discussion change may take. GitLab takes every line comment of a
+ * review in a request of its own, and the daemon paces itself.
+ */
+const PR_WRITE_TIMEOUT_MS = 180_000;
+
+/** Opening an artifact downloads it to the daemon first. */
+const ARTIFACT_TIMEOUT_MS = 150_000;
+
+/** One CI artifact, by the commit of the pull request it was listed under. */
+export type PrArtifactRef = {
+  repo: ForgeRepoRef;
+  number: number;
+  /** The account it was listed with, which also opens and reads it. */
+  accountId: string | null;
+  revision: string;
+  artifactId: string;
+};
 
 export type ForgeAccounts = {
   accounts: ForgeAccount[];
@@ -94,26 +133,31 @@ export class ForgeApi {
     repo: ForgeRepoRef,
     filter: ForgePrFilter,
     page = 1,
+    accountId: string | null = null,
   ): Promise<{ prs: ForgePullRequest["summary"][]; page: number; hasMore: boolean }> {
     const response = await this.call(
-      { type: "forge_list_prs", account_id: null, repo, filter, page },
+      { type: "forge_list_prs", account_id: accountId, repo, filter, page },
       "forge_prs",
     );
     return { prs: response.prs, page: response.page, hasMore: response.has_more };
   }
 
   /** The forge's default branch for `repo` and, for a fork, its parent. */
-  async repoInfo(repo: ForgeRepoRef): Promise<ForgeRepoInfo> {
+  async repoInfo(repo: ForgeRepoRef, accountId: string | null = null): Promise<ForgeRepoInfo> {
     const response = await this.call(
-      { type: "forge_repo_info", account_id: null, repo },
+      { type: "forge_repo_info", account_id: accountId, repo },
       "forge_repo_info",
     );
     return response.info;
   }
 
-  async getPr(repo: ForgeRepoRef, number: number): Promise<ForgePullRequest> {
+  async getPr(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null = null,
+  ): Promise<ForgePullRequest> {
     const response = await this.call(
-      { type: "forge_get_pr", account_id: null, repo, number },
+      { type: "forge_get_pr", account_id: accountId, repo, number },
       "forge_pr",
     );
     return response.pr;
@@ -124,11 +168,12 @@ export class ForgeApi {
     number: number,
     page = 1,
     perPage: number | null = null,
+    accountId: string | null = null,
   ): Promise<ForgeDiffPage> {
     const response = await this.call(
       {
         type: "forge_get_pr_diff",
-        account_id: null,
+        account_id: accountId,
         repo,
         number,
         page,
@@ -139,34 +184,50 @@ export class ForgeApi {
     return response.diff;
   }
 
-  async comments(repo: ForgeRepoRef, number: number): Promise<ForgeCommentPage> {
+  async comments(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null = null,
+  ): Promise<ForgeCommentPage> {
     const response = await this.call(
-      { type: "forge_list_pr_comments", account_id: null, repo, number },
+      { type: "forge_list_pr_comments", account_id: accountId, repo, number },
       "forge_comments",
     );
     return response.page;
   }
 
-  async checks(repo: ForgeRepoRef, number: number): Promise<ForgeChecks> {
+  async checks(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null = null,
+  ): Promise<ForgeChecks> {
     const response = await this.call(
-      { type: "forge_list_checks", account_id: null, repo, number },
+      { type: "forge_list_checks", account_id: accountId, repo, number },
       "forge_checks",
     );
     return response.checks;
   }
 
-  async commits(repo: ForgeRepoRef, number: number): Promise<ForgeCommits> {
+  async commits(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null = null,
+  ): Promise<ForgeCommits> {
     const response = await this.call(
-      { type: "forge_list_pr_commits", account_id: null, repo, number },
+      { type: "forge_list_pr_commits", account_id: accountId, repo, number },
       "forge_commits",
     );
     return response.commits;
   }
 
   /** What the account can do on the pull request now, and why not. */
-  async prActions(repo: ForgeRepoRef, number: number): Promise<ForgePrActions> {
+  async prActions(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null = null,
+  ): Promise<ForgePrActions> {
     const response = await this.call(
-      { type: "forge_pr_actions", account_id: null, repo, number },
+      { type: "forge_pr_actions", account_id: accountId, repo, number },
       "forge_pr_actions",
       { timeoutMs: PR_ACTION_TIMEOUT_MS },
     );
@@ -179,9 +240,10 @@ export class ForgeApi {
     number: number,
     headSha: string,
     action: ForgePrAction,
+    accountId: string | null = null,
   ): Promise<{ pr: ForgePullRequest | null; notice: ForgePrNotice | null }> {
     const response = await this.call(
-      { type: "forge_act_on_pr", account_id: null, repo, number, head_sha: headSha, action },
+      { type: "forge_act_on_pr", account_id: accountId, repo, number, head_sha: headSha, action },
       "forge_pr_acted",
       { timeoutMs: PR_ACTION_TIMEOUT_MS },
     );
@@ -189,12 +251,214 @@ export class ForgeApi {
   }
 
   /** Re-runs the failed checks; the answer is the refreshed checks snapshot. */
-  async rerunChecks(repo: ForgeRepoRef, number: number): Promise<ForgeChecks> {
+  async rerunChecks(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null = null,
+  ): Promise<ForgeChecks> {
     const response = await this.call(
-      { type: "forge_rerun_checks", account_id: null, repo, number },
+      { type: "forge_rerun_checks", account_id: accountId, repo, number },
       "forge_checks",
     );
     return response.checks;
+  }
+
+  /** What `accountId` can do to the PR now, freshly read from the forge. */
+  async prLifecycle(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null,
+  ): Promise<ForgePrLifecycle> {
+    const response = await this.call(
+      { type: "forge_get_pr_lifecycle", account_id: accountId, repo, number },
+      "forge_pr_lifecycle",
+    );
+    return response.lifecycle;
+  }
+
+  /** Performs one lifecycle action, decided from the commit `expectedHead`. */
+  async applyPrLifecycle(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null,
+    expectedHead: string,
+    action: ForgePrLifecycleAction,
+  ): Promise<ForgePrActionOutcome> {
+    const response = await this.call(
+      {
+        type: "forge_apply_pr_lifecycle",
+        account_id: accountId,
+        repo,
+        number,
+        expected_head: expectedHead,
+        action,
+      },
+      "forge_pr_lifecycle_applied",
+      { timeoutMs: PR_ACTION_TIMEOUT_MS },
+    );
+    return response.outcome;
+  }
+
+  /** The stack of dependent pull requests around one of them. */
+  async prStack(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null,
+  ): Promise<ForgePrStack> {
+    const response = await this.call(
+      { type: "forge_get_pr_stack", account_id: accountId, repo, number },
+      "forge_pr_stack",
+      { timeoutMs: PR_STACK_TIMEOUT_MS },
+    );
+    return response.stack;
+  }
+
+  /** Rebases every layer `pins` names, which must be the whole stack. */
+  async restackPrs(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null,
+    baseBranch: string,
+    pins: ForgeStackPin[],
+  ): Promise<ForgeStackOutcome> {
+    const response = await this.call(
+      {
+        type: "forge_restack_prs",
+        account_id: accountId,
+        repo,
+        number,
+        base_branch: baseBranch,
+        pins,
+      },
+      "forge_pr_stack_changed",
+      { timeoutMs: RESTACK_TIMEOUT_MS },
+    );
+    return response.outcome;
+  }
+
+  /** Merges the layers `pins` names, bottom first. */
+  async mergePrStack(
+    repo: ForgeRepoRef,
+    accountId: string | null,
+    baseBranch: string,
+    pins: ForgeStackPin[],
+    method: ForgeLifecycleMergeMethod,
+  ): Promise<ForgeStackOutcome> {
+    const response = await this.call(
+      {
+        type: "forge_merge_pr_stack",
+        account_id: accountId,
+        repo,
+        base_branch: baseBranch,
+        pins,
+        method,
+      },
+      "forge_pr_stack_changed",
+      { timeoutMs: MERGE_STACK_TIMEOUT_MS },
+    );
+    return response.outcome;
+  }
+
+  /** What `accountId` can do to the PR's discussion now. */
+  async prReviewTools(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null,
+  ): Promise<ForgePrReviewTools> {
+    const response = await this.call(
+      { type: "forge_get_pr_review_tools", account_id: accountId, repo, number },
+      "forge_pr_review_tools",
+      { timeoutMs: PR_ACTION_TIMEOUT_MS },
+    );
+    return response.tools;
+  }
+
+  /** The reviewers or labels the PR can get. */
+  async prChoices(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null,
+    kind: ForgePrChoiceKind,
+    query: string,
+  ): Promise<ForgePrChoices> {
+    const response = await this.call(
+      { type: "forge_list_pr_choices", account_id: accountId, repo, number, kind, query },
+      "forge_pr_choices",
+      { timeoutMs: PR_ACTION_TIMEOUT_MS },
+    );
+    return response.choices;
+  }
+
+  /** Makes one change to the PR's discussion. */
+  async writePr(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null,
+    write: ForgePrWrite,
+  ): Promise<ForgePrWritten> {
+    const response = await this.call(
+      { type: "forge_write_pr", account_id: accountId, repo, number, write },
+      "forge_pr_written",
+      { timeoutMs: PR_WRITE_TIMEOUT_MS },
+    );
+    return response.written;
+  }
+
+  /** The CI artifacts of one commit of a pull request, its head without one. */
+  async prArtifacts(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null,
+    revision: string | null,
+  ): Promise<ForgeArtifacts> {
+    const response = await this.call(
+      { type: "forge_list_pr_artifacts", account_id: accountId, repo, number, revision },
+      "forge_pr_artifacts",
+      { timeoutMs: ARTIFACT_TIMEOUT_MS },
+    );
+    return response.artifacts;
+  }
+
+  /** The files in one artifact. */
+  async openPrArtifact(artifact: PrArtifactRef): Promise<ForgeArtifactContents> {
+    const { repo, number, accountId, revision, artifactId } = artifact;
+    const response = await this.call(
+      {
+        type: "forge_open_pr_artifact",
+        account_id: accountId,
+        repo,
+        number,
+        revision,
+        artifact_id: artifactId,
+      },
+      "forge_pr_artifact_contents",
+      { timeoutMs: ARTIFACT_TIMEOUT_MS },
+    );
+    return response.contents;
+  }
+
+  /** The part of one file in an artifact that starts at `offset`. */
+  async readPrArtifact(
+    artifact: PrArtifactRef,
+    path: string,
+    offset: number,
+  ): Promise<ForgeArtifactChunk> {
+    const { repo, number, accountId, revision, artifactId } = artifact;
+    const response = await this.call(
+      {
+        type: "forge_read_pr_artifact",
+        account_id: accountId,
+        repo,
+        number,
+        revision,
+        artifact_id: artifactId,
+        path,
+        offset,
+      },
+      "forge_pr_artifact_chunk",
+      { timeoutMs: ARTIFACT_TIMEOUT_MS },
+    );
+    return response.chunk;
   }
 
   async reply(
@@ -203,11 +467,12 @@ export class ForgeApi {
     threadId: string | null,
     commentId: string,
     body: string,
+    accountId: string | null = null,
   ): Promise<ForgeReviewComment> {
     const response = await this.call(
       {
         type: "forge_reply",
-        account_id: null,
+        account_id: accountId,
         repo,
         number,
         thread_id: threadId,
@@ -219,9 +484,14 @@ export class ForgeApi {
     return response.comment;
   }
 
-  async comment(repo: ForgeRepoRef, number: number, body: string): Promise<ForgeComment> {
+  async comment(
+    repo: ForgeRepoRef,
+    number: number,
+    body: string,
+    accountId: string | null = null,
+  ): Promise<ForgeComment> {
     const response = await this.call(
-      { type: "forge_comment", account_id: null, repo, number, body },
+      { type: "forge_comment", account_id: accountId, repo, number, body },
       "forge_comment_posted",
     );
     return response.comment;
@@ -260,13 +530,14 @@ export class ForgeApi {
     number: number,
     threadId: string | null,
     target: ForgeAgentTarget | null,
+    accountId: string | null = null,
     /** Hands over this one conversation; the whole pull request when null. */
     reviewThreadId: string | null = null,
   ): Promise<ForgeHandoff> {
     const response = await this.call(
       {
         type: "forge_hand_pr_to_agent",
-        account_id: null,
+        account_id: accountId,
         repo,
         number,
         thread_id: threadId,
@@ -418,13 +689,6 @@ function normalizeBaseUrl(forge: ForgeKind, value: string): string {
   return trimmed;
 }
 
-export function accountForRepo(
-  accounts: ForgeAccount[],
-  repo: ForgeRepoRef,
-): ForgeAccount | undefined {
-  return accountsForRepo(accounts, repo)[0];
-}
-
 /**
  * Every account that can read `repo`.
  *
@@ -437,6 +701,11 @@ export function accountsForRepo(accounts: ForgeAccount[], repo: ForgeRepoRef): F
     (account) =>
       account.forge === repo.forge && baseUrlsMatch(account.forge, account.base_url, repo.base_url),
   );
+}
+
+/** What an account is called where the person tells several apart. */
+export function accountName(account: ForgeAccount): string {
+  return account.username ?? account.display_name ?? account.account_id;
 }
 
 export function forgeLabel(forge: ForgeKind): string {
@@ -453,6 +722,14 @@ export function forgeLabel(forge: ForgeKind): string {
       return "Bitbucket Cloud";
     case "azure_devops":
       return "Azure DevOps";
+    case "bitbucket_data_center":
+      return "Bitbucket Data Center";
+    case "gitcafe":
+      return "GitCafe";
+    case "cursor_origin":
+      return "Cursor Origin";
+    case "tanstack_source":
+      return "TanStack Source";
   }
 }
 
@@ -691,15 +968,32 @@ export function shortSha(sha: string): string {
   return sha.slice(0, 7);
 }
 
+/** The browser URL of a repository, as each forge writes it. */
+function repoWebUrl(repo: ForgeRepoRef): string {
+  const root = repo.base_url.replace(/\/$/, "");
+  switch (repo.forge) {
+    case "azure_devops":
+      return `${root}/${repo.owner}/_git/${repo.repo}`;
+    case "bitbucket_data_center":
+      // A personal project's key is `~` and the person's name.
+      return repo.owner.startsWith("~")
+        ? `${root}/users/${repo.owner.slice(1)}/repos/${repo.repo}`
+        : `${root}/projects/${repo.owner}/repos/${repo.repo}`;
+    case "tanstack_source":
+      return `${root}/@${repo.owner}/${repo.repo}`;
+    default:
+      return `${root}/${repo.owner}/${repo.repo}`;
+  }
+}
+
 /** The browser URL of one pull request or merge request. */
 export function prWebUrl(repo: ForgeRepoRef, number: number): string {
-  const root = repo.base_url.replace(/\/$/, "");
-  const base =
-    repo.forge === "azure_devops"
-      ? `${root}/${repo.owner}/_git/${repo.repo}`
-      : `${root}/${repo.owner}/${repo.repo}`;
+  const base = repoWebUrl(repo);
   switch (repo.forge) {
     case "github":
+    case "gitcafe":
+    case "cursor_origin":
+    case "tanstack_source":
       return `${base}/pull/${number}`;
     case "gitlab":
       return `${base}/-/merge_requests/${number}`;
@@ -707,6 +1001,7 @@ export function prWebUrl(repo: ForgeRepoRef, number: number): string {
     case "forgejo":
       return `${base}/pulls/${number}`;
     case "bitbucket":
+    case "bitbucket_data_center":
       return `${base}/pull-requests/${number}`;
     case "azure_devops":
       return `${base}/pullrequest/${number}`;
@@ -728,6 +1023,11 @@ function publicForgeForHost(host: string): ForgeKind | null {
       return "gitea";
     case "codeberg.org":
       return "forgejo";
+    case "git.cafe":
+    case "staging.git.cafe":
+      return "gitcafe";
+    case "source.tanstack.com":
+      return "tanstack_source";
     default:
       return null;
   }
@@ -737,20 +1037,37 @@ function publicForgeForHost(host: string): ForgeKind | null {
  * The workspace repository a URL belongs to, when its host is already known.
  *
  * Azure DevOps needs the organization path to match as well, because every
- * organization shares `dev.azure.com`.
+ * organization shares `dev.azure.com`. Bitbucket Data Center needs the port
+ * and the path its server is mounted below, which can hold something else.
  */
 function detectedRepo(known: ForgeRepoRef[], url: URL, host: string): ForgeRepoRef | undefined {
   return known.find((repo) => {
     try {
       const base = new URL(repo.base_url);
       if (base.hostname.toLowerCase() !== host) return false;
-      if (repo.forge !== "azure_devops") return true;
+      if (repo.forge === "bitbucket_data_center" && base.host !== url.host) return false;
+      if (repo.forge !== "azure_devops" && repo.forge !== "bitbucket_data_center") return true;
       const prefix = base.pathname.replace(/\/$/, "").toLowerCase();
       return prefix === "" || url.pathname.toLowerCase().startsWith(`${prefix}/`);
     } catch {
       return false;
     }
   });
+}
+
+/** `cursor.com/codebase/<owner>/<repo>/pull/<number>`. */
+function parseCursorOriginUrl(url: URL): LinkedPullReference | null {
+  const [section, owner, repo, page, id] = url.pathname
+    .split("/")
+    .filter(Boolean)
+    .map(decodeURIComponent);
+  const number = Number(id);
+  if (section !== "codebase" || page !== "pull" || !owner || !repo) return null;
+  if (!Number.isInteger(number) || number <= 0) return null;
+  return {
+    repo: { forge: "cursor_origin", base_url: "https://cursor.com/codebase", owner, repo },
+    number,
+  };
 }
 
 /**
@@ -774,6 +1091,8 @@ export function parsePullRequestUrl(
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
 
   const host = url.hostname.toLowerCase();
+  // Origin's pages live below cursor.com, which has every other page as well.
+  if (host === "cursor.com" || host === "www.cursor.com") return parseCursorOriginUrl(url);
   const origin = `${url.protocol}//${url.host}`;
   const detected = detectedRepo(known, url, host);
   const forge = detected?.forge ?? publicForgeForHost(host);
@@ -781,6 +1100,17 @@ export function parsePullRequestUrl(
 
   const segments = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
   const baseUrl = (detected?.base_url ?? origin).replace(/\/$/, "");
+
+  if (forge === "bitbucket_data_center") {
+    const mount = new URL(baseUrl).pathname.split("/").filter(Boolean).length;
+    const [section, owner, repos, repo, page, id] = segments.slice(mount);
+    const number = Number(id);
+    if ((section !== "projects" && section !== "users") || repos !== "repos") return null;
+    if (!owner || !repo || page !== "pull-requests") return null;
+    if (!Number.isInteger(number) || number <= 0) return null;
+    const project = section === "users" ? `~${owner}` : owner.toUpperCase();
+    return { repo: { forge, base_url: baseUrl, owner: project, repo }, number };
+  }
 
   if (forge === "azure_devops") {
     const git = segments.indexOf("_git");
@@ -794,10 +1124,19 @@ export function parsePullRequestUrl(
     return { repo: { forge, base_url: base, owner, repo }, number };
   }
 
+  // GitCafe used to write `/pulls/<number>` and still redirects it.
+  if (forge === "gitcafe" && segments[2] === "pulls") segments[2] = "pull";
+  if (forge === "tanstack_source") {
+    segments[0] = segments[0]?.replace(/^@/, "") ?? "";
+    // A private pull request's page belongs to the repository, not to the
+    // companion that holds its branch.
+    segments[1] = segments[1]?.replace(/\.private$/, "") ?? "";
+  }
+
   const marker =
     forge === "gitlab"
       ? "merge_requests"
-      : forge === "github"
+      : forge === "github" || forge === "gitcafe" || forge === "tanstack_source"
         ? "pull"
         : forge === "bitbucket"
           ? "pull-requests"

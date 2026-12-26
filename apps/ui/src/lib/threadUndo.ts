@@ -1,6 +1,6 @@
 /**
- * Undo for unpin, settle and snooze, ported from T3 Code's `threadUndo.ts`
- * and `showThreadUndoNotice.ts`.
+ * Undo for unpin, settle, snooze and archive, ported from T3 Code's
+ * `threadUndo.ts` and `showThreadUndoNotice.ts`.
  *
  * After one of those actions a notice offers Undo for five seconds. The plan
  * is taken from the thread as it was *before* the action, so Undo restores
@@ -47,7 +47,7 @@ export type UndoThreadState = {
   legacyTab?: LegacyTab | null;
 };
 
-export type UndoKind = "settle" | "snooze" | "pin";
+export type UndoKind = "settle" | "snooze" | "pin" | "archive";
 
 export function planThreadUndo(
   action: "settle" | "snooze" | "unpin",
@@ -155,7 +155,7 @@ export function invalidateUndo(kind: UndoKind, threadId: string): void {
 // ---------------------------------------------------------------------------
 
 /** What the notice says it can undo; the words come from the caller. */
-export type UndoNoticeAction = "settled" | "snoozed" | "unpinned";
+export type UndoNoticeAction = "settled" | "snoozed" | "unpinned" | "archived";
 
 export type UndoEntry = {
   action: UndoNoticeAction;

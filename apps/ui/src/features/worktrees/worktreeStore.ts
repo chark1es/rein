@@ -133,6 +133,8 @@ export const WORKTREE_SKIP_REASONS = {
     "has a git operation in progress",
     "has staged changes",
     "the registration could no longer be located",
+    // The project's own remove command (ADR-280): forced, rein removes it.
+    "rein.json sets its own worktree remove command, which is not approved on this computer",
     // What could not be looked at may hold something; the person can still decide.
     "could not check for nested checkouts",
     "could not read every worktree registration",
@@ -143,7 +145,12 @@ export const WORKTREE_SKIP_REASONS = {
    * `checkout is no longer on <branch>`: force removes it on the branch it is on
    * now.
    */
-  forceablePrefixes: ["checkout is no longer on", "has a ref of its own:", "git timed out"],
+  forceablePrefixes: [
+    "checkout is no longer on",
+    "has a ref of its own:",
+    "git timed out",
+    "the project's worktree remove command",
+  ],
   /**
    * What is inside, which goes with it. A daemon that refuses these with force as
    * well does not say yet which checkout a reason is about.

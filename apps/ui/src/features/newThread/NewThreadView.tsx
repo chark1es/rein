@@ -57,7 +57,7 @@ import {
   takeDraft,
   takeSent,
 } from "@/features/drafts/slot";
-import { acpEffortChoices, acpModeChoices, acpModelChoices } from "@/features/harnesses/acpForm";
+import { acpEffortChoices, acpModeChoices, acpModelChoices } from "@/features/harnesses/acpChoices";
 import {
   probeAcpAgent,
   useAcpAgents,
@@ -78,10 +78,14 @@ import {
   catalogKey,
   detectedModel,
   listDetecting,
+  listProgress,
   useHarnessModels,
   useModels,
 } from "@/features/models/modelStore";
+import { useDraftFolders } from "@/features/projectFolders/DraftFolders";
 import { shortPath, useProjects } from "@/features/projects/store";
+import { CopyPromptLinkButton } from "@/features/promptLinks/CopyPromptLinkButton";
+import { useAcceptedPromptLink } from "@/features/promptLinks/useAcceptedPromptLink";
 import { useProxy, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { EnhancePromptButton } from "@/features/text-generation/EnhancePromptButton";
 import { takeDraftSeed } from "@/features/threads/draftGroupDrop";
@@ -94,7 +98,14 @@ import {
 import { useThreadSettings } from "@/features/threads/settings";
 import { DictationButton } from "@/features/voice/DictationButton";
 import { wslDistroFromPlatform } from "@/features/wsl/wslPaths";
-import type { HarnessKind, HostId, ProtoError, RuntimeMode } from "@/gen";
+import type {
+  HarnessKind,
+  HarnessModel,
+  HostId,
+  ProtoError,
+  RuntimeMode,
+  WorktreeRequest,
+} from "@/gen";
 import { useIsPhone, useMediaQuery } from "@/hooks/use-media-query";
 import { draftPrompts } from "@/lib/composerHistory";
 import { type ComposerPicker, useComposerPicker } from "@/lib/composerPickers";
@@ -135,6 +146,7 @@ import {
 } from "@/lib/promptStash";
 import { type PullRequestStart, samePullStart } from "@/lib/pullStart";
 import {
+  clientFor,
   closeNewThread,
   getState,
   machineRef,
@@ -175,6 +187,9 @@ const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravi
 
 /** A draft has no thread yet, so `/` lists only the harness's own commands. */
 const NO_ACTIONS = [] as const;
+
+/** What a prompt link's model is looked up in before this computer's list is read. */
+const NO_LINK_MODELS: readonly HarnessModel[] = [];
 
 /** Every picker chord the draft answers. */
 const DRAFT_PICKERS: readonly ComposerPicker[] = [
@@ -897,23 +912,37 @@ export function NewThreadView() {
         (candidate) =>
           candidate.host === boundHost && folderKey(candidate.path) === folderKey(workspacePath),
       );
-  const gitProject =
-    !chat &&
-    fixedWorkspace === null &&
-    projects.some((candidate) => {
-      if (!candidate.git || candidate.host !== boundHost) return false;
-      // The daemon resolves the folder to its repository's top level, so a
-      // subfolder of a registered project is a valid place to start one too.
-      const projectPath = folderKey(candidate.path);
-      const folder = folderKey(workspacePath);
-      return folder === projectPath || folder.startsWith(`${projectPath}/`);
-    });
+  const projectsHere =
+    chat || fixedWorkspace !== null
+      ? []
+      : projects.filter((candidate) => {
+          if (candidate.host !== boundHost) return false;
+          // The daemon resolves the folder to its repository's top level, so a
+          // subfolder of a registered project is a valid place to start one too.
+          const projectPath = folderKey(candidate.path);
+          const folder = folderKey(workspacePath);
+          return folder === projectPath || folder.startsWith(`${projectPath}/`);
+        });
+  const gitProject = projectsHere.some((candidate) => candidate.git);
   useEffect(() => {
     if (!gitProject) {
       setEnvMode("local");
     }
   }, [gitProject]);
   const worktree = pull !== undefined || (gitProject && envMode === "worktree");
+  // The project's other repositories and folders (ADR-278); the innermost
+  // project's, as the daemon reads it.
+  const draftFolders = useDraftFolders({
+    client: clientFor(preset?.machine ?? getState().focus),
+    project: projectsHere.reduce<(typeof projectsHere)[number] | undefined>(
+      (inner, candidate) =>
+        inner && inner.path.length >= candidate.path.length ? inner : candidate,
+      undefined,
+    ),
+    // PR starts check out just the repository at the reviewed commit.
+    worktree: worktree && !pull,
+    disabled: starting,
+  });
   const offline = connection !== "online";
   // The draft keeps the pull request on a computer that cannot start on one,
   // and does not start: without it, the agent would work in the project's own
@@ -1032,6 +1061,34 @@ export function NewThreadView() {
   useEffect(() => {
     editor.reset();
   }, [boundHost, workspace, editor.reset]);
+
+  // The front's computer may have just changed with this draft: a link's model
+  // is looked up in this computer's list only, never the last one's.
+  const linkModels = useModels((value) =>
+    listProgress(harness, harness === "acp" ? agentId : null, value),
+  );
+  // A prompt link the person reviewed fills this draft in; Start stays theirs.
+  useAcceptedPromptLink({
+    target: preset,
+    ready: open && captureReady && !starting && savedStart === null,
+    text: prompt,
+    setText: (value) => {
+      editor.reset();
+      updatePrompt(value);
+    },
+    harness,
+    harnesses: harnessChoices,
+    harnessesKnown: harnessRows !== null && !hostDetecting,
+    harnessReady,
+    setHarness: (next) => {
+      setHarness(next);
+      setAgentId(null);
+    },
+    models: linkModels === "settled" || linkModels === "detecting" ? detected : NO_LINK_MODELS,
+    modelsKnown: linkModels === "settled" || linkModels === "absent",
+    pickedModel: modelPicked ? model : null,
+    setModel,
+  });
 
   // Leaving the draft (Back, navigating, Escape) keeps its attachments, like
   // its text: they come back with the draft, even after a reload (ADR-075).
@@ -1238,8 +1295,16 @@ export function NewThreadView() {
     preparing.current = true;
     const moves = slotMoves(slotOf(draft));
     let sent: Awaited<ReturnType<typeof attachments.prepareSubmit>>;
+    let worktreeRequest: WorktreeRequest | null = null;
     try {
       sent = await attachments.prepareSubmit();
+      if (sent !== null && pull) {
+        worktreeRequest = true;
+      } else if (sent !== null && worktree) {
+        worktreeRequest = await draftFolders.request();
+        // The project's folders could not be read, and a notice says so.
+        if (worktreeRequest === null) return;
+      }
     } finally {
       preparing.current = false;
     }
@@ -1291,7 +1356,7 @@ export function NewThreadView() {
       reasoningEffort: effortPicked ? reasoningEffort : null,
       fast,
       // The daemon names the worktree's branch.
-      worktree: worktree ? true : null,
+      worktree: worktreeRequest,
       startFromOrigin: worktree && !pull && origin,
       ...(pull ? { pull } : {}),
       chat,
@@ -2096,6 +2161,14 @@ export function NewThreadView() {
             updatePrompt(value);
           }}
         />
+        {isPhone ? null : (
+          <CopyPromptLinkButton
+            prompt={prompt}
+            repo={project ? (project.repo ?? project.name) : null}
+            harness={harness}
+            model={modelPicked ? model : null}
+          />
+        )}
         {/* The trailing group keeps Start and the mic whole: when the box is
             too narrow for one row, the group moves to a second row on the
             right instead of squeezing them. */}
@@ -2125,6 +2198,7 @@ export function NewThreadView() {
             // The box follows the host and folder slot; a recording started
             // for one slot never lands in another.
             scope={open ? `${boundHost}/${workspace}` : ""}
+            project={boundHost ? { host: boundHost, path: chat ? null : workspacePath } : null}
             target={textareaRef}
             onChange={updatePrompt}
             disabled={offline || !boundHost}
@@ -2236,6 +2310,7 @@ export function NewThreadView() {
             {workspacePicker || originSwitch || folderNote ? (
               <div className="q-draft-strip">
                 {workspacePicker}
+                {draftFolders.control}
                 {folderNote}
                 {originSwitch}
               </div>
@@ -2308,6 +2383,7 @@ export function NewThreadView() {
                 <>
                   <span className="q-draft-sep" aria-hidden />
                   {workspacePicker}
+                  {draftFolders.control}
                 </>
               ) : null}
               {folderNote}

@@ -475,6 +475,8 @@
       "progress": "Progress",
       "approvals": "Approvals",
       "inherited": "Inherited from parent",
+      "limited": "{{mode}} at most",
+      "role": "Role",
       "credential": "Credential",
       "sharedWithParent": "Shared with parent · {{label}}",
       "openThread": "Open thread",
@@ -517,6 +519,16 @@
       "truncated": "Older steps are left out.",
       "empty": "Nothing yet.",
       "unsupported": "OpenCode does not share its subagents’ transcripts with rein yet. The row keeps its task, progress and report."
+    },
+    "moved": {
+      "work": "Work",
+      "inThread": "Moved with this thread",
+      "pushed": "Not in this thread’s branch; pushed to {{ref}}",
+      "pushedSomewhere": "Not in this thread’s branch; pushed",
+      "leftBehind": "Only on {{computer}}, not in this thread’s branch",
+      "missing": "Its branch was already gone when the thread moved",
+      "unknown": "Not known; it ran on {{computer}}",
+      "note": "This subagent finished before the thread moved here. Its conversation is on {{computer}}, so you can’t follow it up here."
     },
     "followUp": {
       "label": "Follow up",
@@ -668,7 +680,12 @@
     "copied": "Copied",
     "quote": "Quote in composer",
     "share": "Share reply",
-    "shareFailed": "Couldn’t open the share sheet. Copy the reply instead."
+    "shareFailed": "Couldn’t open the share sheet. Copy the reply instead.",
+    "readAloud": "Read aloud",
+    "readAloudStop": "Stop reading",
+    "readAloudFailed": "Couldn’t read this aloud",
+    "readAloudVoice": "Try another voice in Settings → Voice.",
+    "readAloudNothing": "There’s nothing to read aloud here"
   },
   "find": {
     "label": "Find in thread",
@@ -684,7 +701,8 @@
     "unreadable": "rein.json can't be read. Check it in Settings → Projects.",
     "trust": {
       "changed": "Changed since you approved it",
-      "untrusted": "Not approved on this computer"
+      "untrusted": "Not approved on this computer",
+      "worktreeCommands": "Its worktree commands need approval"
     },
     "reviewEllipsis": "Review rein.json…",
     "review": "Review",
@@ -722,11 +740,21 @@
       "approve": "Approve",
       "approveAndRun": "Approve and run {{name}}"
     },
+    "worktree": {
+      "commands": "Worktree commands",
+      "create": "Create worktrees",
+      "createWhen": "Replaces git worktree add for every new worktree thread",
+      "remove": "Remove worktrees",
+      "removeWhen": "Runs when you remove a worktree rein made for a thread",
+      "pending": "These worktree commands were not part of your earlier approval. They run only after you approve them here."
+    },
     "flags": {
       "worktreeCreate": "Runs when a worktree is created",
       "settle": "Runs when the thread settles",
       "stopOnSettle": "Stops when the thread settles",
-      "preview": "Serves {{url}}"
+      "preview": "Serves {{url}}",
+      "blocksFirstTurn": "The first message waits for it",
+      "opensPreview": "Opens {{url}} when it launches"
     },
     "warning": {
       "unknown_field": "unknown field",

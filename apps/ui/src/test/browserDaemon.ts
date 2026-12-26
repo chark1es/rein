@@ -75,6 +75,7 @@ export class DaemonSocket implements Transport {
 
 export class BrowserDaemon {
   agentAccess: boolean;
+  scripts: boolean;
   readonly sockets: DaemonSocket[] = [];
   /** Every browser request, with the connection it came on. */
   readonly sent: { socket: DaemonSocket; request: BrowserRequest }[] = [];
@@ -86,8 +87,12 @@ export class BrowserDaemon {
   holdHosts = false;
   private readonly heldHosts: (() => void)[] = [];
 
-  constructor({ agentAccess = false }: { agentAccess?: boolean } = {}) {
+  constructor({
+    agentAccess = false,
+    scripts = false,
+  }: { agentAccess?: boolean; scripts?: boolean } = {}) {
     this.agentAccess = agentAccess;
+    this.scripts = agentAccess && scripts;
   }
 
   /** A real client of this daemon that reconnects at once after a drop. */
@@ -117,8 +122,15 @@ export class BrowserDaemon {
   setAccess(on: boolean): void {
     this.agentAccess = on;
     if (!on) this.hosts.length = 0;
+    this.setScripts(on && this.scripts);
+  }
+
+  /** Whether agents may run scripts changes on another device. */
+  setScripts(on: boolean): void {
+    this.scripts = on && this.agentAccess;
+    const settings = { agent_access: this.agentAccess, scripts: this.scripts };
     for (const socket of [...this.watchers]) {
-      socket.frame({ kind: "browser_agent_changed", settings: { agent_access: on } });
+      socket.frame({ kind: "browser_agent_changed", settings });
     }
   }
 
@@ -168,7 +180,7 @@ export class BrowserDaemon {
     const settings = (): ResponseBody =>
       ({
         type: "browser_settings",
-        settings: { agent_access: this.agentAccess },
+        settings: { agent_access: this.agentAccess, scripts: this.scripts },
         editable: true,
       }) as ResponseBody;
     switch (request.type) {
@@ -177,6 +189,9 @@ export class BrowserDaemon {
         return reply(settings());
       case "set_agent_access":
         this.setAccess(request.enabled);
+        return reply(settings());
+      case "set_agent_scripts":
+        this.setScripts(request.enabled);
         return reply(settings());
       case "host":
         if (request.enabled && this.holdHosts) {

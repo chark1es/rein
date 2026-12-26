@@ -80,6 +80,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::managed_program::{HarnessProgram, ManagedProgram};
 use crate::stop_gate::StopGate;
 use crate::{
     AttachmentRef, Harness, HarnessError, HarnessEvent, HarnessInstall, HarnessSession,
@@ -271,7 +272,7 @@ pub const CLAUDE_PARENT_ENV: &[&str] = &[
 ];
 
 /// Environment variables a nested Claude Code must not inherit.
-const SCRUBBED_ENV: &[&str] = CLAUDE_PARENT_ENV;
+pub(crate) const SCRUBBED_ENV: &[&str] = CLAUDE_PARENT_ENV;
 
 const REIN_ONLY_ENV: &[&str] = &[
     ENV_MCP_AUTH_TOKEN,
@@ -279,6 +280,7 @@ const REIN_ONLY_ENV: &[&str] = &[
     ENV_PERMISSION_MODE,
     ENV_PERMISSION_PROMPT_TOOL,
     ENV_SYSTEM_PROMPT_SNAPSHOT_OFF,
+    crate::extra_dirs::ENV_EXTRA_DIRS,
 ];
 
 const PERMISSION_MODES: &[&str] = &[
@@ -295,6 +297,8 @@ const PERMISSION_MODES: &[&str] = &[
 #[derive(Clone, Debug, Default)]
 pub struct ClaudeCodeHarness {
     install: Option<HarnessInstall>,
+    /// The program an administrator pinned; nothing else is started then.
+    managed: Option<Arc<ManagedProgram>>,
     /// Each session's cost total at its last result, for the process that
     /// resumes it (t3code #44311).
     cost_anchors: cost::CostAnchors,
@@ -313,8 +317,26 @@ impl ClaudeCodeHarness {
     pub fn with_install(install: HarnessInstall) -> Self {
         Self {
             install: Some(install),
-            cost_anchors: cost::CostAnchors::default(),
+            ..Self::default()
         }
+    }
+
+    /// Creates an adapter that starts only the program an administrator
+    /// pinned (docs/managed-deployments.md).
+    pub fn with_managed_program(program: HarnessProgram) -> Self {
+        Self {
+            managed: Some(ManagedProgram::new(
+                HarnessKind::ClaudeCode,
+                program,
+                version_from,
+            )),
+            ..Self::default()
+        }
+    }
+
+    /// What starts `install`.
+    fn program(&self, install: &HarnessInstall) -> HarnessProgram {
+        crate::managed_program::program_for(self.managed.as_ref(), install)
     }
 
     /// The parser for a process `spec` starts, primed with what rein knows of
@@ -346,14 +368,19 @@ impl Harness for ClaudeCodeHarness {
     }
 
     fn detect(&self) -> Option<HarnessInstall> {
-        self.install.clone().or_else(detect_claude)
+        self.detect_install().install()
     }
 
     fn detect_install(&self) -> crate::Detection {
-        match &self.install {
-            Some(install) => crate::Detection::Installed(install.clone()),
-            None => detect_claude_install(),
+        match (&self.managed, &self.install) {
+            (Some(managed), _) => managed.detect(),
+            (None, Some(install)) => crate::Detection::Installed(install.clone()),
+            (None, None) => detect_claude_install(),
         }
+    }
+
+    fn managed_program(&self) -> Option<&HarnessProgram> {
+        self.managed.as_deref().map(ManagedProgram::program)
     }
 
     fn native_fork_scope(&self) -> Option<crate::NativeFork> {
@@ -372,7 +399,7 @@ impl Harness for ClaudeCodeHarness {
         &self,
         install: &HarnessInstall,
     ) -> Result<Vec<rein_protocol::HarnessModel>, HarnessError> {
-        crate::models::probe_claude(&install.path, SCRUBBED_ENV).await
+        crate::models::probe_claude(self.program(install), SCRUBBED_ENV).await
     }
 
     async fn list_commands(
@@ -389,8 +416,8 @@ impl Harness for ClaudeCodeHarness {
         workspace: Option<&std::path::Path>,
     ) -> Result<crate::commands::CommandSet, HarnessError> {
         // Built-ins from the CLI; a failed read still lists the files.
-        let builtin = match crate::models::probe_claude_commands(&install.path, SCRUBBED_ENV).await
-        {
+        let program = self.program(install);
+        let builtin = match crate::models::probe_claude_commands(program, SCRUBBED_ENV).await {
             Ok(commands) => commands,
             Err(error) => {
                 tracing::debug!(%error, "claude did not list its built-in commands");
@@ -416,7 +443,7 @@ impl Harness for ClaudeCodeHarness {
         &self,
         install: &HarnessInstall,
     ) -> Result<rein_protocol::AccountLimit, HarnessError> {
-        crate::account_limits::probe_claude_limits(&install.path, SCRUBBED_ENV).await
+        crate::account_limits::probe_claude_limits(self.program(install), SCRUBBED_ENV).await
     }
 
     async fn start_session(
@@ -429,12 +456,18 @@ impl Harness for ClaudeCodeHarness {
                 feature: "that rewind boundary; Claude Code resumes at a message id".into(),
             });
         }
-        let install = crate::versions::detect_for_start(
-            self.kind(),
-            self.install.clone(),
-            probe_claude_install,
-        )
-        .await?;
+        let install = match &self.managed {
+            Some(managed) => managed.detect_for_start().await?,
+            None => {
+                crate::versions::detect_for_start(
+                    self.kind(),
+                    self.install.clone(),
+                    probe_claude_install,
+                )
+                .await?
+            }
+        };
+        let program = self.program(&install);
         // An older CLI refuses to start on `--prompt-suggestions`: it starts
         // without suggestions instead (ADR-143). The flag lasts for the
         // session, so the gate is asked once, here: a session that starts
@@ -520,7 +553,7 @@ impl Harness for ClaudeCodeHarness {
         // The daemon then sends the changed instructions in the next message.
         let snapshot_off = keep_snapshot_off(&mut spec, &install.version, instructions.is_some());
 
-        let mut command = std::process::Command::new(&install.path);
+        let mut command = program.command();
         command
             .arg("-p")
             .args([
@@ -564,6 +597,8 @@ impl Harness for ClaudeCodeHarness {
         if let Some((key, value)) = resume_env(&spec, |name| std::env::var_os(name).is_some()) {
             command.env(key, value);
         }
+        // Last: the administrator's value wins over the session's own.
+        program.apply_env(&mut command);
 
         let mut child =
             crate::agent_process::spawn(command).map_err(|error| HarnessError::Spawn {
@@ -588,7 +623,7 @@ impl Harness for ClaudeCodeHarness {
         let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (stdin_tx, stdin_rx) = mpsc::channel(STDIN_CHANNEL_CAPACITY);
         let shared = Arc::new(Mutex::new(SharedState::new()));
-        let stderr_ring = StderrRing::new();
+        let stderr_ring = StderrRing::hiding(program.hidden_values());
         let shutting_down = Arc::new(AtomicBool::new(false));
         let deliberate_shutdown = Arc::new(AtomicBool::new(false));
         let interrupt_requested = Arc::new(AtomicBool::new(false));
@@ -764,6 +799,8 @@ struct SharedState {
     cli_mode: Option<String>,
     /// The CLI's last `api_retry` in the running turn.
     api_retry: Option<ApiRetry>,
+    /// The workflows the CLI reported, by task id, ended ones included.
+    workflows: std::collections::BTreeMap<String, crate::NativeWorkflow>,
     /// Tagged prompts rein wrote that Claude has not started (ADR-214),
     /// oldest first.
     unstarted_prompts: std::collections::VecDeque<UnstartedPrompt>,
@@ -831,6 +868,7 @@ impl SharedState {
             permission_mode: None,
             cli_mode: None,
             api_retry: None,
+            workflows: std::collections::BTreeMap::new(),
             unstarted_prompts: std::collections::VecDeque::new(),
         }
     }
@@ -1379,6 +1417,10 @@ impl HarnessSession for ClaudeCodeSession {
         .await
     }
 
+    fn native_workflows(&self) -> Option<Vec<crate::NativeWorkflow>> {
+        Some(lock(&self.shared).workflows.values().cloned().collect())
+    }
+
     fn events(&mut self) -> BoxStream<'static, HarnessEvent> {
         match self.events_rx.take() {
             Some(receiver) => ReceiverStream::new(receiver).boxed(),
@@ -1802,6 +1844,9 @@ fn spawn_stdout_reader(
                 state.last_turn = parser.last_turn().cloned();
                 if state.api_retry.as_ref() != parser.last_api_retry() {
                     state.api_retry = parser.last_api_retry().cloned();
+                }
+                if state.workflows != *parser.workflows() {
+                    state.workflows = parser.workflows().clone();
                 }
                 let assistant = parser.last_assistant_uuid().map(str::to_string);
                 if assistant != state.last_assistant_uuid {
@@ -2440,6 +2485,9 @@ fn session_args(
         args.push("--permission-mode".into());
         args.push(mode);
     }
+    // The project's other folders (ADR-278). `--add-dir` takes every argument
+    // up to the next flag, so more flags must follow.
+    args.extend(crate::extra_dirs::claude_args(&spec.env_overrides));
     args.push("--permission-prompt-tool".into());
     args.push(prompt_tool(&spec.env_overrides));
     // The CLI predicts the next prompt after each turn and writes it as a
@@ -2647,11 +2695,16 @@ fn probe_version(
     path: &Path,
     timeout: std::time::Duration,
 ) -> Result<Option<String>, crate::versions::VersionError> {
-    let output = {
-        let mut command = cli_command(path);
-        command.arg("--version");
-        crate::versions::run_version(command, timeout)?
-    };
+    version_from(cli_command(path), timeout)
+}
+
+/// The version `command` reports when asked with `--version`.
+fn version_from(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, crate::versions::VersionError> {
+    command.arg("--version");
+    let output = crate::versions::run_version(command, timeout)?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -3414,6 +3467,59 @@ done
             harness.start_session(spec).await.expect("start session"),
             log,
         )
+    }
+
+    /// Claude answers `success` to a `stop_task` before the task is known to
+    /// have ended (2.1.358 does so even for an id it never had): only the
+    /// stream's own report ends the workflow here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_workflow_ends_when_claude_reports_it() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        // The model switch stands in for the turn that starts the workflow.
+        let reply = r#"      case "$line" in
+        *set_model*) printf '{"type":"system","subtype":"task_started","task_id":"w1","tool_use_id":"toolu_W","task_type":"local_workflow","description":"review changes"}\n' ;;
+        *set_permission_mode*) printf '{"type":"system","subtype":"task_notification","task_id":"w1","status":"stopped"}\n' ;;
+      esac
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid""#;
+        let (mut session, log) = effort_session(workspace.path(), reply).await;
+        assert_eq!(session.native_workflows(), Some(Vec::new()));
+        session.set_model("m2").await.expect("switch");
+        let running = crate::NativeWorkflow {
+            task_id: "w1".into(),
+            tool_call_id: Some("toolu_W".into()),
+            label: Some("review changes".into()),
+            status: rein_protocol::NativeSubagentStatus::Running,
+        };
+        assert_eq!(session.native_workflows(), Some(vec![running.clone()]));
+
+        session.stop_native_subagent("w1").await.expect("accepted");
+        assert_eq!(
+            session.native_workflows(),
+            Some(vec![running.clone()]),
+            "an accepted request is not a stopped workflow"
+        );
+        session
+            .set_runtime_mode(RuntimeMode::ApprovalRequired)
+            .await
+            .expect("the session still answers");
+        assert_eq!(
+            session.native_workflows(),
+            Some(vec![crate::NativeWorkflow {
+                status: rein_protocol::NativeSubagentStatus::Stopped,
+                ..running
+            }])
+        );
+        let requests = control_log(&log);
+        assert_eq!(requests[1]["request"]["subtype"], "stop_task");
+        assert_eq!(requests[1]["request"]["task_id"], "w1");
+        assert!(
+            requests
+                .iter()
+                .all(|request| request["request"]["subtype"] != "interrupt"),
+            "the conversation is not interrupted: {requests:?}"
+        );
+        session.shutdown().await.expect("shutdown");
     }
 
     #[cfg(unix)]

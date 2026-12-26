@@ -126,4 +126,44 @@ describe("Labs → Agent browser access", () => {
     expect(theSwitch().getAttribute("aria-checked")).toBe("false");
     client.stop();
   });
+
+  it("offers scripts only once browsing is on, and follows them too", async () => {
+    const computer = new BrowserDaemon({ agentAccess: false });
+    const client: ReinClient = computer.client();
+    client.start();
+    daemon.device = client;
+    render(<BrowserAgentSetting />);
+    const scripts = () => screen.queryByRole("switch", { name: "Agents can run JavaScript" });
+    await vi.waitFor(() => expect(theSwitch().hasAttribute("data-disabled")).toBe(false));
+    expect(scripts()).toBeNull();
+    await act(async () => {
+      fireEvent.click(theSwitch());
+    });
+    // Off until asked for.
+    await vi.waitFor(() => expect(scripts()?.getAttribute("aria-checked")).toBe("false"));
+    await act(async () => {
+      fireEvent.click(scripts() as HTMLElement);
+    });
+    await vi.waitFor(() => expect(scripts()?.getAttribute("aria-checked")).toBe("true"));
+    expect(computer.scripts).toBe(true);
+    // Taken back on another device, then gone with browsing itself.
+    await act(async () => {
+      computer.setScripts(false);
+    });
+    expect(scripts()?.getAttribute("aria-checked")).toBe("false");
+    await act(async () => {
+      computer.setAccess(false);
+    });
+    expect(scripts()).toBeNull();
+    client.stop();
+  });
+
+  it("shows no script switch for a computer that has no such setting", async () => {
+    daemon.on = true;
+    daemon.device = connect();
+    render(<BrowserAgentSetting />);
+    await settle();
+    expect(theSwitch().getAttribute("aria-checked")).toBe("true");
+    expect(screen.getAllByRole("switch")).toHaveLength(1);
+  });
 });

@@ -14,6 +14,29 @@
     "created": "Opened by me",
     "mentioning": "Mentioning me"
   },
+  "saved": {
+    "label": "Saved filters",
+    "save": "Save this filter…",
+    "delete": "Delete “{{name}}”",
+    "title": "Save filter",
+    "name": "Name",
+    "keeps": "Keeps “{{filter}}” for use in any project.",
+    "keepsSearch": "Keeps “{{filter}}” and the search “{{query}}” for use in any project.",
+    "replace": "Replace",
+    "deleteFailed": "The filter was not deleted"
+  },
+  "create": {
+    "title": "New issue",
+    "description": "It is filed on the tracker, where everyone with access can see it.",
+    "target": "File it in",
+    "titleField": "Title",
+    "bodyField": "Description",
+    "assignee": "Assignee",
+    "assigneePlaceholder": "Name or email",
+    "submit": "Create issue",
+    "submitting": "Creating…",
+    "leftOut": "The issue was created, but the tracker left out some labels or assignees"
+  },
   "projects": {
     "label": "Projects",
     "none": "No projects yet.",
@@ -24,7 +47,7 @@
   "noAccount": "<strong>{{name}}</strong>: No {{forge}} account matches this repository.",
   "empty": {
     "title": "No issues to show",
-    "body": "Add a project with a forge remote, or choose a Linear team in Settings → Source control & issues."
+    "body": "Add a project with a forge remote, or choose a Linear team or Jira project in Settings → Source control & issues."
   },
   "loadMore": "Load more",
   "select": {
@@ -75,5 +98,24 @@
     "sending": "Sending…",
     "comment": "Comment",
     "rejected": "The tracker did not accept that."
+  },
+  "jira": {
+    "readOnly": "This Jira project is not attached to a project here, so its issues are read-only. Choose it for a project in Settings → Source control & issues.",
+    "issueType": "Issue type",
+    "status": "Status",
+    "moveTo": "Move to…",
+    "descriptionLocked": "This description has parts that can only be edited in Jira, such as an image, a table or a mention.",
+    "audience": {
+      "label": "Who can read this comment",
+      "internal": "Internal",
+      "public": "Public"
+    },
+    "audienceHint": {
+      "none": "Choose who can read this comment.",
+      "internal": "Only your team can read it. The customer does not see it.",
+      "public": "The customer can read it and may be notified."
+    },
+    "sendInternal": "Add internal note",
+    "sendPublic": "Reply to customer"
   }
 }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import type {
+  ClientRequest,
   ForgeAccount,
   ForgeChecks,
   ForgeComment,
@@ -11,11 +12,12 @@ import type {
   ForgeRepoRef,
   ForgeReviewComment,
   ForgeReviewThread,
+  ResponseBody,
 } from "@/gen";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 import {
-  accountForRepo,
+  accountsForRepo,
   appendComment,
   checksLabel,
   ForgeApi,
@@ -106,17 +108,17 @@ describe("diff paging", () => {
 
 describe("account matching", () => {
   test("ignores a trailing slash on the host", () => {
-    expect(accountForRepo([account], repo)?.account_id).toBe("a1");
+    expect(accountsForRepo([account], repo)[0]?.account_id).toBe("a1");
   });
 
   test("does not match another forge on the same host", () => {
-    expect(accountForRepo([account], { ...repo, forge: "gitlab" })).toBeUndefined();
+    expect(accountsForRepo([account], { ...repo, forge: "gitlab" })).toEqual([]);
   });
 
   test("does not match a self-hosted account", () => {
-    expect(
-      accountForRepo([account], { ...repo, base_url: "https://ghe.example.com" }),
-    ).toBeUndefined();
+    expect(accountsForRepo([account], { ...repo, base_url: "https://ghe.example.com" })).toEqual(
+      [],
+    );
   });
 
   test("matches an Azure DevOps DefaultCollection alias in both directions", () => {
@@ -133,16 +135,16 @@ describe("account matching", () => {
     });
 
     expect(
-      accountForRepo(
+      accountsForRepo(
         [azure("https://acme.visualstudio.com/DefaultCollection")],
         azureRepo("https://acme.visualstudio.com"),
-      )?.base_url,
+      )[0]?.base_url,
     ).toBe("https://acme.visualstudio.com/DefaultCollection");
     expect(
-      accountForRepo(
+      accountsForRepo(
         [azure("https://acme.visualstudio.com")],
         azureRepo("https://acme.visualstudio.com/DefaultCollection/"),
-      )?.base_url,
+      )[0]?.base_url,
     ).toBe("https://acme.visualstudio.com");
   });
 
@@ -153,12 +155,12 @@ describe("account matching", () => {
       base_url: "https://ACME.VisualStudio.com/DefaultCollection",
     };
     expect(
-      accountForRepo([azure], {
+      accountsForRepo([azure], {
         forge: "azure_devops",
         base_url: "https://acme.visualstudio.com",
         owner: "platform",
         repo: "widget",
-      })?.account_id,
+      })[0]?.account_id,
     ).toBe("a1");
   });
 
@@ -169,12 +171,12 @@ describe("account matching", () => {
       base_url: "https://acme.visualstudio.com",
     };
     expect(
-      accountForRepo([azure], {
+      accountsForRepo([azure], {
         forge: "azure_devops",
         base_url: "https://acme.visualstudio.com/defaultcollection/",
         owner: "platform",
         repo: "widget",
-      })?.account_id,
+      })[0]?.account_id,
     ).toBe("a1");
   });
 
@@ -185,23 +187,50 @@ describe("account matching", () => {
       base_url: "https://ado.example.test/DefaultCollection",
     };
     expect(
-      accountForRepo([azure], {
+      accountsForRepo([azure], {
         forge: "azure_devops",
         base_url: "https://ado.example.test",
         owner: "platform",
         repo: "widget",
       }),
-    ).toBeUndefined();
+    ).toEqual([]);
+  });
+
+  test("keeps every account that serves the repository, in their order", () => {
+    const work = { ...account, account_id: "a2", username: "you-work" };
+    expect(accountsForRepo([account, work], repo)).toEqual([account, work]);
   });
 });
 
 describe("labels", () => {
   test("names every forge", () => {
     expect(
-      (["github", "gitlab", "gitea", "forgejo", "bitbucket", "azure_devops"] as const).map(
-        forgeLabel,
-      ),
-    ).toEqual(["GitHub", "GitLab", "Gitea", "Forgejo", "Bitbucket Cloud", "Azure DevOps"]);
+      (
+        [
+          "github",
+          "gitlab",
+          "gitea",
+          "forgejo",
+          "bitbucket",
+          "azure_devops",
+          "bitbucket_data_center",
+          "gitcafe",
+          "cursor_origin",
+          "tanstack_source",
+        ] as const
+      ).map(forgeLabel),
+    ).toEqual([
+      "GitHub",
+      "GitLab",
+      "Gitea",
+      "Forgejo",
+      "Bitbucket Cloud",
+      "Azure DevOps",
+      "Bitbucket Data Center",
+      "GitCafe",
+      "Cursor Origin",
+      "TanStack Source",
+    ]);
   });
 
   test("maps state to a tone", () => {
@@ -458,6 +487,27 @@ describe("ForgeApi commits and re-run", () => {
     expect(result.state).toBe("pending");
   });
 
+  test("names the page's account in every read and write", async () => {
+    const request = vi.fn(async (_request: ClientRequest): Promise<ResponseBody> => {
+      throw new Error("not answered");
+    });
+    const api = new ForgeApi(request);
+    await Promise.allSettled([
+      api.listPrs(repo, { type: "open" }, 1, "a2"),
+      api.getPr(repo, 7, "a2"),
+      api.getDiff(repo, 7, 1, null, "a2"),
+      api.comments(repo, 7, "a2"),
+      api.checks(repo, 7, "a2"),
+      api.commits(repo, 7, "a2"),
+      api.rerunChecks(repo, 7, "a2"),
+      api.reply(repo, 7, "t1", "c1", "Done", "a2"),
+      api.comment(repo, 7, "Done", "a2"),
+      api.handToAgent(repo, 7, "thread_1", null, "a2"),
+    ]);
+    expect(request).toHaveBeenCalledTimes(10);
+    for (const [sent] of request.mock.calls) expect(sent).toMatchObject({ account_id: "a2" });
+  });
+
   test("adds an account with the detected repository hint", async () => {
     const bitbucketRepo: ForgeRepoRef = {
       forge: "bitbucket",
@@ -661,6 +711,76 @@ describe("Bitbucket and Azure DevOps pull request links", () => {
         7,
       ),
     ).toBe("https://dev.azure.com/acme/Project/_git/api/pullrequest/7");
+  });
+});
+
+describe("links of the newer forges", () => {
+  const dataCenter = (owner: string) =>
+    ({
+      forge: "bitbucket_data_center",
+      base_url: "https://acme.test:8443/bitbucket",
+      owner,
+      repo: "shop",
+    }) as const;
+
+  test("a Data Center link needs a repository of its server", () => {
+    const url = "https://acme.test:8443/bitbucket/projects/web/repos/shop/pull-requests/7/overview";
+    // A company's server is never guessed from the shape of a URL.
+    expect(parsePullRequestUrl(url)).toBeNull();
+    const known = [dataCenter("API")];
+    expect(parsePullRequestUrl(url, known)).toEqual({ repo: dataCenter("WEB"), number: 7 });
+    expect(
+      parsePullRequestUrl(
+        "https://acme.test:8443/bitbucket/users/ada/repos/shop/pull-requests/7",
+        known,
+      ),
+    ).toEqual({ repo: dataCenter("~ada"), number: 7 });
+    for (const other of [
+      "https://acme.test/bitbucket/projects/WEB/repos/shop/pull-requests/7",
+      "https://acme.test:8443/projects/WEB/repos/shop/pull-requests/7",
+      "https://acme.test:8443/bitbucket/projects/WEB/repos/shop/commits/7",
+    ]) {
+      expect(parsePullRequestUrl(other, known)).toBeNull();
+    }
+  });
+
+  test("every link reads back as the pull request it was made for", () => {
+    const repos = [
+      dataCenter("WEB"),
+      dataCenter("~ada"),
+      { forge: "gitcafe", base_url: "https://git.cafe", owner: "acme", repo: "shop" },
+      {
+        forge: "cursor_origin",
+        base_url: "https://cursor.com/codebase",
+        owner: "acme",
+        repo: "shop",
+      },
+      {
+        forge: "tanstack_source",
+        base_url: "https://source.tanstack.com",
+        owner: "acme",
+        repo: "shop",
+      },
+    ] as const;
+    expect(repos.map((repo) => prWebUrl(repo, 7))).toEqual([
+      "https://acme.test:8443/bitbucket/projects/WEB/repos/shop/pull-requests/7",
+      "https://acme.test:8443/bitbucket/users/ada/repos/shop/pull-requests/7",
+      "https://git.cafe/acme/shop/pull/7",
+      "https://cursor.com/codebase/acme/shop/pull/7",
+      "https://source.tanstack.com/@acme/shop/pull/7",
+    ]);
+    for (const repo of repos) {
+      expect(parsePullRequestUrl(prWebUrl(repo, 7), [repo])).toEqual({ repo, number: 7 });
+    }
+  });
+
+  test("older and private spellings name the same pull request", () => {
+    expect(parsePullRequestUrl("https://git.cafe/acme/shop/pulls/7")?.number).toBe(7);
+    expect(
+      parsePullRequestUrl("https://source.tanstack.com/@acme/shop.private/pull/7")?.repo,
+    ).toMatchObject({ owner: "acme", repo: "shop" });
+    // Other pages of cursor.com are not Origin's.
+    expect(parsePullRequestUrl("https://cursor.com/docs/acme/shop/pull/7")).toBeNull();
   });
 });
 

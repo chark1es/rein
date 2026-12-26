@@ -45,6 +45,10 @@ path?: string,
  */
 version?: string, 
 /**
+ * The ACP registry entry rein installed this agent from, when it did.
+ */
+registry_id?: string, 
+/**
  * Models from the last successful probe, so a view-scoped device can
  * offer them without starting the agent.
  */

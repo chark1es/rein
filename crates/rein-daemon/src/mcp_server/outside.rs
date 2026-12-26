@@ -675,7 +675,8 @@ impl OutsideAgents {
                     return Err("`all_projects: false` needs a `project_id`".into());
                 }
                 filter.search = None;
-                let summaries = self.manager.list_threads(&filter).await;
+                let mut summaries = self.manager.list_threads(&filter).await;
+                summaries.retain(|thread| thread.lifecycle.archived_at.is_none());
                 let summaries: Vec<ThreadSummary> = match &workspace {
                     Some(workspace) => summaries
                         .into_iter()
@@ -903,7 +904,11 @@ impl OutsideAgents {
                             worktree: None,
                             start_from_origin: false,
                             chat: false,
-                            start_id: None,
+                            start_id: Some(format!(
+                                "{}outside:{}",
+                                crate::threads::AGENT_LAUNCH_PREFIX,
+                                rein_protocol::ThreadId::new_uuid_v7()
+                            )),
                         },
                         ceiling,
                         Some(work_grant),

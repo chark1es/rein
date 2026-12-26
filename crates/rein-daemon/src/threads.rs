@@ -294,6 +294,22 @@ pub trait WorktreeHook: Send + Sync {
     /// `thread_id` was created in the new worktree `worktree`. Runs in its
     /// own task; the thread's first turn does not wait for it.
     async fn worktree_created(self: Arc<Self>, thread_id: &ThreadId, worktree: &Path);
+
+    /// The new thread `thread_id` got `worktrees`, and its first turn waits
+    /// until `first_turn` is dropped (ADR-280).
+    async fn worktrees_created(
+        self: Arc<Self>,
+        thread_id: &ThreadId,
+        worktrees: Vec<std::path::PathBuf>,
+        first_turn: SetupHold,
+    ) {
+        drop(first_turn);
+        for worktree in worktrees {
+            Arc::clone(&self)
+                .worktree_created(thread_id, &worktree)
+                .await;
+        }
+    }
 }
 
 /// Whether a thread's agent has a dev server listening (ADR-203). The idle
@@ -689,13 +705,17 @@ impl Drop for WorktreeRollback {
 }
 
 pub(crate) mod action_ledger;
+pub(crate) mod agent_delivery;
+mod archive;
 mod bundle;
 mod checkout;
 pub use checkout::{RestoreChoice, WorktreeRestored};
 mod checkpoints;
+pub(crate) mod relocate;
 pub use checkpoints::CheckpointView;
 mod context;
 mod extras;
+mod folders;
 mod goals;
 mod groups;
 mod guarded;
@@ -706,11 +726,14 @@ mod nudge;
 mod recall;
 mod record_lock;
 mod resolved_approvals;
+mod setup_gate;
 mod upkeep;
 mod watchdog;
+pub(crate) mod workflow_turns;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
 pub(crate) use extras::same_folder;
 pub use native_tails::NativeTranscriptError;
+pub use setup_gate::SetupHold;
 pub(crate) use watchdog::DEFAULT_STALL_WINDOW;
 
 /// Test-only: makes the workspace conversion fail for a chosen workspace, so a
@@ -909,11 +932,14 @@ struct SendWork {
     /// watch wake), not typed by the person. It never ends a snooze
     /// (ADR-056).
     automatic: bool,
-    /// Record the attachment references this send takes under `item_id`.
+    /// A cross-thread send must honor a Stop even after it waits for the lock.
+    yields_to_stop: bool,
+    /// Record the attachment references this send takes under `item_id`, and
+    /// leave them for the caller to settle.
     ///
     /// Only a guest Send does: its recovery confirms or releases exactly
-    /// those references. A client's message id (ADR-093) names the item but
-    /// leaves attachments to the ordinary path.
+    /// those references. Any other send holds them under an id of its own and
+    /// settles them before it answers.
     hold_attachments: bool,
     /// The client's id for this message (ADR-093). Its answer is committed
     /// as a receipt with the append that accepts it.
@@ -1048,6 +1074,9 @@ pub enum ManagerError {
         /// What to do about it, when the refusal has an answer.
         hint: Option<String>,
     },
+    /// An administrator policy prevents the change.
+    #[error("{0}")]
+    Forbidden(String),
     /// The request is malformed.
     #[error("{0}")]
     InvalidRequest(String),
@@ -1075,6 +1104,20 @@ pub enum ManagerError {
     Internal(String),
 }
 
+/// How long a workflow stop waits for the harness to report the workflow
+/// ended before it answers that the stop is not confirmed yet.
+const WORKFLOW_STOP_CONFIRM: Duration = Duration::from_secs(5);
+
+/// What stopping one of a harness's own workflows came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeWorkflowStop {
+    /// The workflow as the harness last reported it. Still running means the
+    /// harness took the request and has not reported the end yet.
+    pub workflow: rein_harness::NativeWorkflow,
+    /// It had ended before this stop, so nothing was sent.
+    pub already_ended: bool,
+}
+
 /// A refused price, hidden-model or merge save as the wire says it.
 fn price_error(error: rein_meter::PriceError) -> ManagerError {
     match error {
@@ -1085,6 +1128,33 @@ fn price_error(error: rein_meter::PriceError) -> ManagerError {
         },
         rein_meter::PriceError::Store(error) => ManagerError::Internal(error.to_string()),
     }
+}
+
+/// The refusal for a harness an administrator's policy denies, if it does.
+fn policy_refusal(
+    catalog: &dyn crate::harnesses::HarnessCatalog,
+    kind: HarnessKind,
+) -> Option<ManagerError> {
+    catalog.policy_denial(kind).map(|reason| {
+        ManagerError::Forbidden(format!(
+            "{reason}. {}",
+            crate::harnesses::POLICY_DENIAL_HINT
+        ))
+    })
+}
+
+/// Why `kind` has no adapter: denied by policy, or not in this build.
+fn harness_unavailable(
+    catalog: &dyn crate::harnesses::HarnessCatalog,
+    kind: HarnessKind,
+) -> ManagerError {
+    policy_refusal(catalog, kind)
+        .unwrap_or_else(|| ManagerError::Unsupported(catalog.unavailable_reason(kind)))
+}
+
+/// A workflow was asked for on a harness that runs none of its own.
+fn no_native_workflows() -> ManagerError {
+    ManagerError::Unsupported("this thread's harness has no workflows of its own".into())
 }
 
 impl ManagerError {
@@ -1106,6 +1176,7 @@ impl ManagerError {
                 message,
                 hint,
             },
+            Self::Forbidden(message) => ProtoError::plain(ProtoErrorCode::Forbidden, message),
             Self::InvalidRequest(message) => ProtoError::new(
                 ProtoErrorCode::InvalidRequest,
                 message,
@@ -1308,6 +1379,9 @@ struct Inner {
     memory_boot: String,
     /// Thread worktrees, installed once by the daemon assembly.
     worktrees: std::sync::OnceLock<Arc<crate::worktrees::create::WorktreeCreator>>,
+    /// The projects' other folders and what each thread got (ADR-278),
+    /// installed once by the daemon assembly.
+    project_folders: std::sync::OnceLock<Arc<crate::project_folders::ProjectFolderService>>,
     /// The person's git settings each thread was told a fork's checkout goes
     /// without (`tell_left_out`).
     left_out_told: std::sync::Mutex<std::collections::HashMap<ThreadId, Vec<String>>>,
@@ -1331,6 +1405,8 @@ struct Inner {
     settle_hooks: std::sync::RwLock<Vec<Arc<dyn SettleHook>>>,
     /// Told when a person's thread gets a new worktree (ADR-147).
     worktree_hook: std::sync::OnceLock<Arc<dyn WorktreeHook>>,
+    /// Threads whose first turn waits for their worktree's setup (ADR-280).
+    setup_gates: setup_gate::SetupGates,
     /// Told when a thread's removed worktree is back (ADR-264).
     worktree_restored: std::sync::OnceLock<WorktreeRestored>,
     /// The machine's auto-settle settings (ADR-056).
@@ -1455,6 +1531,9 @@ struct Inner {
     /// run's saved stop names them (ADR-152). A fire leaves their attempt
     /// unclaimed, so whoever holds the thread cancels it instead.
     held_resumes: std::sync::Mutex<HashSet<String>>,
+    /// Threads a workflow step works on without having created them, and the
+    /// work that holds each (ADR-152).
+    workflow_holds: std::sync::Mutex<HashMap<String, HashSet<String>>>,
     /// When the failed startup resync may be retried, and how long to wait.
     ///
     /// A ledger read that keeps failing must not clear every thread's cached
@@ -1919,8 +1998,24 @@ struct SessionAccess {
     steer_mode: rein_protocol::SteerMode,
     interrupt: Option<rein_harness::InterruptHandle>,
     // A session-wide cancel must finish before another prompt can start.
-    // No settings, steer or provider request holds this fence.
+    // No settings or provider request holds this fence. A prompt and an
+    // agent's steer hold it only while their write starts.
     cancel: Mutex<()>,
+}
+
+// Serialize the first poll with Stop, then let cancel through while the
+// adapter waits for a receipt. No provider round trip holds the cancel lock.
+async fn start_before_cancel<F: std::future::Future>(
+    write: F,
+    fence: Option<tokio::sync::MutexGuard<'_, ()>>,
+) -> F::Output {
+    let mut write = std::pin::pin!(write);
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx))).await;
+    drop(fence);
+    match first {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => write.await,
+    }
 }
 
 impl std::ops::Deref for SessionAccess {
@@ -2170,7 +2265,7 @@ struct ThreadRecord {
     /// settlement of the turn it interrupted starts it even while a Stop holds
     /// the queue: the person asked for it now, not for the rows the Stop
     /// paused.
-    restart_steer: Option<QueuedMessageId>,
+    restart_steer: Option<agent_delivery::RestartSteer>,
     /// The quiet epoch the tick last found this thread unchanged under, while
     /// it was quiet (see [`ThreadRecord::is_quiet`]).
     quiet_since_epoch: Option<u64>,
@@ -4581,7 +4676,7 @@ impl Inner {
         window_hint: Option<u64>,
     ) -> Option<crate::instructions::SessionInstructions> {
         let service = self.instructions.get()?;
-        let (workspace, window, harness, delivery) = {
+        let (thread_id, workspace, window, harness, delivery) = {
             let mut record = handle.lock().await;
             if spec.resume_id.is_none() {
                 record.meta.instructions.conversation_replaced();
@@ -4591,6 +4686,7 @@ impl Inner {
                 record.meta.instructions.history_cut();
             }
             (
+                record.meta.thread_id.clone(),
                 record.meta.workspace_path.clone(),
                 // The window the meter fills for this thread's model (a
                 // reading for another model is not this one's), else the one
@@ -4600,7 +4696,8 @@ impl Inner {
                 record.meta.instructions.clone(),
             )
         };
-        let session = service.for_workspace(&workspace, window).await;
+        let mut session = service.for_workspace(&workspace, window).await;
+        self.note_folders(&thread_id, &mut session);
         if harness == HarnessKind::ClaudeCode || delivery.wants_channel(&session.composed) {
             spec.stable_instructions = Some(rein_harness::StableInstructions {
                 text: session.composed.block.clone(),
@@ -5188,6 +5285,7 @@ impl ThreadRecord {
             settled_override: state.settled_override,
             settled_at: state.settled_at,
             unsettled_at: state.unsettled_at,
+            archived_at: state.archived_at,
             pinned_at: state.pinned_at,
             pin_order_key: state.pin_order_key.clone(),
             active_order_key: state.active_order_key.clone(),
@@ -7918,6 +8016,7 @@ impl ThreadManager {
             stall_window: std::sync::OnceLock::new(),
             memory_boot: uuid::Uuid::now_v7().simple().to_string(),
             worktrees: std::sync::OnceLock::new(),
+            project_folders: std::sync::OnceLock::new(),
             left_out_told: std::sync::Mutex::default(),
             managed_root: std::sync::OnceLock::new(),
             reported_efforts: Arc::new(std::sync::OnceLock::new()),
@@ -7925,6 +8024,7 @@ impl ThreadManager {
             advertised_commands: std::sync::Mutex::new(AdvertisedCommands::default()),
             settle_hooks: std::sync::RwLock::new(Vec::new()),
             worktree_hook: std::sync::OnceLock::new(),
+            setup_gates: setup_gate::SetupGates::default(),
             worktree_restored: std::sync::OnceLock::new(),
             lifecycle_settings: std::sync::RwLock::new(Arc::new(
                 crate::thread_lifecycle::ThreadLifecycleSettingsStore::in_memory(
@@ -7972,6 +8072,7 @@ impl ThreadManager {
             last_schedule_check: std::sync::Mutex::new(None),
             resync_pending: AtomicBool::new(false),
             held_resumes: std::sync::Mutex::new(HashSet::new()),
+            workflow_holds: std::sync::Mutex::default(),
             resync_retry: std::sync::Mutex::new(ResyncRetry::default()),
             clock,
             append_pause: std::sync::Mutex::new(None),
@@ -8413,12 +8514,20 @@ impl ThreadManager {
         decision: ApprovalDecision,
         option_id: Option<String>,
         by_device: Option<DeviceId>,
+        by_agent: bool,
     ) -> Result<(), ManagerError> {
         let Some(sink) = self.inner.remote_approvals.get().cloned() else {
             return Err(ManagerError::Unsupported(
                 "this daemon cannot reach other computers".into(),
             ));
         };
+        // The peer protocol attributes replies to a person. Never turn an
+        // automated answer into a person's action on another computer.
+        if by_agent {
+            return Err(ManagerError::Unsupported(
+                "the person must answer questions on another computer".into(),
+            ));
+        }
         sink.respond(subagent, remote_id, decision, option_id.clone())
             .await?;
         let handle = self.inner.handle(thread_id).await?;
@@ -8431,7 +8540,7 @@ impl ThreadManager {
         let domain = vec![if pending.kind == ApprovalKind::Question {
             ThreadEvent::QuestionAnswered {
                 at: now,
-                automatic: false,
+                automatic: by_agent,
             }
         } else {
             ThreadEvent::ApprovalResolved { at: now }
@@ -8581,12 +8690,7 @@ impl ThreadManager {
         &self,
         settings: rein_protocol::ThreadLifecycleSettings,
     ) -> Result<rein_protocol::ThreadLifecycleSettings, ManagerError> {
-        let saved = self
-            .inner
-            .lifecycle_settings_store()
-            .set(settings)
-            .await
-            .map_err(ManagerError::InvalidRequest)?;
+        let saved = self.inner.lifecycle_settings_store().set(settings).await?;
         self.inner.request_settlement_sweep();
         if !saved.suggests_next_prompt() {
             self.inner.clear_prompt_suggestions().await;
@@ -9105,6 +9209,66 @@ impl ThreadManager {
             .append_failure
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((skip, message.into()));
+    }
+
+    /// Check a privileged MCP call against one consistent snapshot. Listing
+    /// tools can happen before a turn starts. Executing one always requires
+    /// the same active turn as the hub captured on receipt.
+    pub(crate) async fn permits_agent_control(
+        &self,
+        id: &ThreadId,
+        host: &HostId,
+        caller: Option<(HarnessKind, Option<&TurnId>)>,
+    ) -> bool {
+        let Ok(handle) = self.inner.handle(id).await else {
+            return false;
+        };
+        let record = handle.lock().await;
+        let meta = &record.meta;
+        if &meta.host != host
+            || meta.parent_thread_id.is_some()
+            || meta.subagent_id.is_some()
+            || meta.side_chat_of.is_some()
+            || record.peer_bound.is_some()
+            || record
+                .active
+                .as_ref()
+                .is_some_and(|turn| turn.dispatch.grant().is_some())
+        {
+            return false;
+        }
+        let Some((harness, admitted)) = caller else {
+            // Targets retain their own provider permissions. A coordinator
+            // may never raise them through the thread configuration tool.
+            return true;
+        };
+        if meta.harness != harness
+            || meta.runtime_mode != RuntimeMode::FullAccess
+            || meta
+                .start_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with(AGENT_LAUNCH_PREFIX))
+            || self.held_for_workflow(id)
+        {
+            return false;
+        }
+        if let Some(turn) = &record.active {
+            if turn
+                .dispatch
+                .ceiling()
+                .is_some_and(|limit| limit != RuntimeMode::FullAccess)
+            {
+                return false;
+            }
+        }
+        admitted.is_none_or(|id| {
+            record.active.as_ref().is_some_and(|turn| {
+                &turn.dispatch.turn_id == id && !turn.dispatch.stopping.load(Ordering::Acquire)
+            }) && record
+                .session_settings
+                .as_ref()
+                .is_none_or(|settings| settings.runtime_mode == RuntimeMode::FullAccess)
+        })
     }
 
     /// The outside grant whose turn is running, with that turn's ceiling.
@@ -10084,11 +10248,11 @@ impl ThreadManager {
             )));
         }
 
-        if !self.inner.harnesses.get(request.harness).is_some() {
-            return Err(ManagerError::Unsupported(format!(
-                "no {:?} adapter is available in this daemon build",
-                request.harness
-            )));
+        if self.inner.harnesses.get(request.harness).is_none() {
+            return Err(harness_unavailable(
+                self.inner.harnesses.as_ref(),
+                request.harness,
+            ));
         }
         // A generic ACP thread names the configured command it runs; a
         // built-in harness ignores any instance id.
@@ -10172,7 +10336,7 @@ impl ThreadManager {
             let root = self.chats_root().ok_or_else(|| {
                 ManagerError::Internal("this host has no home folder to keep chats in".into())
             })?;
-            let prompt = request.prompt.clone();
+            let prompt = agent_delivery::without_attribution(&request.prompt).to_owned();
             let folder = tokio::task::spawn_blocking(move || {
                 crate::chats::create_chat_folder(&root, &prompt)
             })
@@ -10228,6 +10392,11 @@ impl ThreadManager {
         // Only a thread a person started runs `rein.json`'s worktree setup
         // (ADR-147); a subagent's or an outside agent's never does, and
         // neither does one on a fork's code (ADR-266).
+        let person_started =
+            request.parent_thread_id.is_none() && request.subagent_id.is_none() && grant.is_none();
+        // The project's other folders (ADR-278), read while `workspace_path`
+        // still names the project.
+        let folder_start = self.plan_folders(&mut request, person_started).await?;
         let in_worktree = request
             .worktree
             .as_ref()
@@ -10250,10 +10419,7 @@ impl ThreadManager {
             }
         };
         let on_pull_request = foreign || pull.is_some();
-        let runs_setup = request.parent_thread_id.is_none()
-            && request.subagent_id.is_none()
-            && grant.is_none()
-            && !foreign;
+        let runs_setup = person_started && !foreign;
         let mut worktree_admission: Option<crate::worktrees::create::CreateAdmission> = None;
         let worktree_guard = if let Some(worktree) = request
             .worktree
@@ -10266,6 +10432,20 @@ impl ThreadManager {
                 ));
             };
             worktree_admission = Some(creator.admit().map_err(ManagerError::Conflict)?);
+            let prompt = agent_delivery::without_attribution(&request.prompt);
+            // The person's own naming rules, when they set any (ADR-280).
+            // Every checkout of this start then gets the same name. A pull
+            // request names its branch itself.
+            if let Some(service) = self
+                .inner
+                .text_generation
+                .get()
+                .filter(|_| person_started && pull.is_none())
+            {
+                creator
+                    .prepare_name(service.as_ref(), worktree, prompt, request.harness)
+                    .await;
+            }
             // A generated branch is named after the prompt, or the pull request.
             let (base, name) = match pull {
                 Some(pull) => {
@@ -10277,11 +10457,11 @@ impl ThreadManager {
                 }
                 None if request.start_from_origin => (
                     crate::worktrees::create::WorktreeBase::Origin,
-                    request.prompt.clone(),
+                    prompt.to_owned(),
                 ),
                 None => (
                     crate::worktrees::create::WorktreeBase::Head,
-                    request.prompt.clone(),
+                    prompt.to_owned(),
                 ),
             };
             let created = creator
@@ -10321,8 +10501,16 @@ impl ThreadManager {
         } else {
             WorktreeRollback(None)
         };
+        let folder_guard = self
+            .open_folders(
+                folder_start,
+                &thread_id,
+                &request.workspace_path,
+                &request.prompt,
+            )
+            .await?;
         let title_eligible = request.parent_thread_id.is_none() && request.subagent_id.is_none();
-        let title_prompt = request.prompt.clone();
+        let title_prompt = agent_delivery::without_attribution(&request.prompt).to_owned();
         let start_id = request.start_id.clone();
         // The default title mode uses this thread's own harness, so a prompt is
         // never handed to a different provider unasked.
@@ -10334,7 +10522,7 @@ impl ThreadManager {
             host: request.host,
             harness: request.harness,
             agent_id: request.agent_id,
-            title: self.redacted_title(&request.prompt, &request.workspace_path),
+            title: self.redacted_title(&title_prompt, &request.workspace_path),
             title_source: TitleSource::Prompt,
             workspace_path: request.workspace_path,
             model: request.model,
@@ -10565,15 +10753,22 @@ impl ThreadManager {
         #[cfg(test)]
         worktree_keep_pause::before_keep(thread_id.as_str()).await;
         worktree_guard.keep();
+        let other_worktrees = folder_guard.keep();
         drop(worktree_admission.take());
         if runs_setup
-            && let Some(worktree) = new_worktree
+            && (new_worktree.is_some() || !other_worktrees.is_empty())
             && let Some(hook) = self.inner.worktree_hook.get().cloned()
         {
             let thread_id = thread_id.clone();
+            // Taken before the session starts below, so a blocking step
+            // (ADR-280) can never lose the race to it.
+            let first_turn = self.inner.setup_gates.hold(&thread_id);
             let inner = Arc::clone(&self.inner);
             tokio::spawn(async move {
-                inner.run_worktree_setup(hook, &worktree, &thread_id).await;
+                // Each repository's own setup, one after the other.
+                inner
+                    .run_new_setups(hook, new_worktree, other_worktrees, &thread_id, first_turn)
+                    .await;
             });
         }
         if let Some(folder) = chat_folder {
@@ -10611,11 +10806,20 @@ impl ThreadManager {
     /// `Ok(false)` means another run had already claimed this source, so no
     /// thread was written.
     pub async fn import_thread(&self, request: NewImportedThread) -> Result<bool, ManagerError> {
+        self.import_thread_with_start(request, None).await
+    }
+
+    /// Import a single session, preserving agent provenance in the journal.
+    pub(crate) async fn import_thread_with_start(
+        &self,
+        request: NewImportedThread,
+        start_id: Option<String>,
+    ) -> Result<bool, ManagerError> {
         if self.inner.harnesses.get(request.harness).is_none() {
-            return Err(ManagerError::Unsupported(format!(
-                "no {:?} adapter is available in this daemon build",
-                request.harness
-            )));
+            return Err(harness_unavailable(
+                self.inner.harnesses.as_ref(),
+                request.harness,
+            ));
         }
         if !self.inner.local_host_is(&request.host) {
             return Err(ManagerError::Unsupported(format!(
@@ -10685,7 +10889,7 @@ impl ThreadManager {
             handoff_pending: !native_resume,
             switch_generation: 0,
             chat: false,
-            start_id: None,
+            start_id,
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             restart: Default::default(),
@@ -10702,12 +10906,14 @@ impl ThreadManager {
             source_key,
             claim_path,
             false,
+            Default::default(),
         )
         .await
     }
 
     /// The source claim, transcript, settings and placement are one journal
     /// transaction for both local imports and computer moves.
+    #[allow(clippy::too_many_arguments)]
     async fn commit_history(
         &self,
         meta: ThreadMeta,
@@ -10716,6 +10922,7 @@ impl ThreadManager {
         source_key: String,
         claim_path: String,
         pinned: bool,
+        work: moves::carried::Work,
     ) -> Result<bool, ManagerError> {
         let now = self.now();
         let thread_id = meta.thread_id.clone();
@@ -10755,11 +10962,16 @@ impl ThreadManager {
         };
         let state = apply_all(state, &import_domain);
         let mut wire = Vec::with_capacity(messages.len() + 1);
+        let mut last_turn = None;
         for message in &messages {
             let turn_id = TurnId::new_uuid_v7();
+            last_turn = Some(turn_id.clone());
             let role = match message.role {
                 MessageRole::User => "user",
                 MessageRole::Assistant => "assistant",
+                // The move's summary of completed work belongs in the next
+                // handoff. Ordinary system notices stay out of agent history.
+                MessageRole::System if meta.moves.project.is_some() => "move_note",
                 MessageRole::System => "system",
             };
             wire.push(Event::ItemCompleted {
@@ -10774,6 +10986,9 @@ impl ThreadManager {
                 at: Some(message.at),
             });
         }
+        // The finished subagents a moved thread brought (ADR-279).
+        let last_turn = last_turn.unwrap_or_else(TurnId::new_uuid_v7);
+        wire.extend(work.into_events(&thread_id, &last_turn));
         let record = ThreadRecord {
             file_rewind: Arc::clone(&self.inner.file_rewind),
             linked_worktree: crate::worktrees::git::is_linked_worktree(std::path::Path::new(
@@ -10940,7 +11155,19 @@ impl ThreadManager {
         thread_id: &ThreadId,
         turn_id: &TurnId,
     ) -> Result<ForkedThread, ManagerError> {
-        let mut forked = self.fork_thread_as(thread_id, turn_id, None).await?;
+        self.grouped_fork(thread_id, turn_id, false).await
+    }
+
+    /// Preserve who initiated a fork before any tool session can open.
+    pub(crate) async fn grouped_fork(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        by_agent: bool,
+    ) -> Result<ForkedThread, ManagerError> {
+        let mut forked = self
+            .fork_with_origin(thread_id, turn_id, None, by_agent)
+            .await?;
         // A fork joins its source's group (ADR-145); a side chat never does.
         if let Some(summary) = self.group_fork(thread_id, &forked.thread_id).await {
             forked.summary = summary;
@@ -10957,6 +11184,17 @@ impl ThreadManager {
         turn_id: &TurnId,
         side_title: Option<String>,
     ) -> Result<ForkedThread, ManagerError> {
+        self.fork_with_origin(thread_id, turn_id, side_title, false)
+            .await
+    }
+
+    async fn fork_with_origin(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        side_title: Option<String>,
+        by_agent: bool,
+    ) -> Result<ForkedThread, ManagerError> {
         let source = self.inner.handle(thread_id).await?;
         let (meta, active_turn) = {
             let record = source.lock().await;
@@ -10971,10 +11209,10 @@ impl ThreadManager {
             )
         };
         let Some(harness) = self.inner.harnesses.get(meta.harness) else {
-            return Err(ManagerError::Unsupported(format!(
-                "no {:?} adapter is available in this daemon build",
-                meta.harness
-            )));
+            return Err(harness_unavailable(
+                self.inner.harnesses.as_ref(),
+                meta.harness,
+            ));
         };
         if !self.inner.local_host_is(&meta.host) {
             return Err(ManagerError::Unsupported(format!(
@@ -11181,7 +11419,7 @@ impl ThreadManager {
             switch_generation: 0,
             // A fork runs in its source's folder, so a chat's fork is a chat too.
             chat: meta.chat,
-            start_id: None,
+            start_id: by_agent.then(|| format!("{AGENT_LAUNCH_PREFIX}fork:{thread_id}")),
             previous_harnesses: meta.previous_harnesses.clone(),
             side_chat_of: side_title.is_some().then(|| meta.thread_id.clone()),
             restart: Default::default(),
@@ -11755,6 +11993,9 @@ impl ThreadManager {
                 "the harness session is starting; try again in a moment".into(),
             ));
         }
+        if let Some(refusal) = policy_refusal(self.inner.harnesses.as_ref(), record.meta.harness) {
+            return Err(refusal);
+        }
         let adapter = self.inner.harnesses.get(record.meta.harness);
         let advertised = adapter
             .as_ref()
@@ -12061,6 +12302,9 @@ impl ThreadManager {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
             )));
+        }
+        if let Some(refusal) = policy_refusal(self.inner.harnesses.as_ref(), record.meta.harness) {
+            return Err(refusal);
         }
         let advertised = self
             .inner
@@ -12686,12 +12930,57 @@ impl ThreadManager {
     }
 
     /// [`Self::send_message_with`] with a grant's ceiling and identity.
+    ///
+    /// The files are taken into the thread before the checks that can still
+    /// refuse the send, such as a Stop pressed meanwhile. They are held until
+    /// the outcome is known: a definite refusal gives them back, and a message
+    /// that was accepted, or may have been delivered, keeps them.
     async fn send_message_with_work(
         &self,
         thread_id: &ThreadId,
         text: String,
         attachments: Vec<AttachmentId>,
         work: SendWork,
+    ) -> Result<AcceptedMessage, ManagerError> {
+        let mut files_in_use = false;
+        if attachments.is_empty() {
+            return self
+                .send_resolved_message(thread_id, text, Vec::new(), work, &mut files_in_use)
+                .await;
+        }
+        self.inner.handle(thread_id).await?;
+        // A guest Send's hold is settled by the guest service, whose recovery
+        // reads the answer from the journal.
+        let guest_holder = work.item_id.clone().filter(|_| work.hold_attachments);
+        let settles = guest_holder.is_none();
+        let holder = guest_holder.unwrap_or_else(crate::blobs::new_send_holder);
+        let resolved = self
+            .inner
+            .resolve_attachments(thread_id, &attachments, Some(&holder))
+            .await?;
+        let sent = self
+            .send_resolved_message(thread_id, text, resolved, work, &mut files_in_use)
+            .await;
+        if settles {
+            self.inner
+                .settle_attachments(&holder, sent.is_ok() || files_in_use)
+                .await;
+        }
+        sent
+    }
+
+    /// [`Self::send_message_with_work`] once its files are in the thread.
+    ///
+    /// `files_in_use` says, for a send that fails, whether something still
+    /// names the files: a steer that may have reached the agent, or a claim or
+    /// queue row left for the person.
+    async fn send_resolved_message(
+        &self,
+        thread_id: &ThreadId,
+        text: String,
+        resolved_attachments: Vec<Attachment>,
+        work: SendWork,
+        files_in_use: &mut bool,
     ) -> Result<AcceptedMessage, ManagerError> {
         let SendWork {
             mode,
@@ -12700,7 +12989,8 @@ impl ThreadManager {
             grant,
             item_id,
             automatic,
-            hold_attachments,
+            yields_to_stop,
+            hold_attachments: _,
             client_message_id,
             restart_of,
             replaces_binding,
@@ -12726,14 +13016,6 @@ impl ThreadManager {
             rein_core::MessageSource::User
         };
         let handle = self.inner.handle(thread_id).await?;
-        let resolved_attachments = self
-            .inner
-            .resolve_attachments(
-                thread_id,
-                &attachments,
-                item_id.as_deref().filter(|_| hold_attachments),
-            )
-            .await?;
         let harness_attachments = harness_refs(&resolved_attachments);
 
         let mut restart = None;
@@ -12743,6 +13025,7 @@ impl ThreadManager {
         {
             let active = {
                 let mut record = handle.lock().await;
+                record.check_person_stop(yields_to_stop)?;
                 self.before_move_send(&mut record).await?;
                 if record.closed {
                     return Err(ManagerError::NotFound(format!(
@@ -12819,6 +13102,7 @@ impl ThreadManager {
                     // order is session then record, the same as delivery.
                     {
                         let mut record = handle.lock().await;
+                        record.check_person_stop(yields_to_stop)?;
                         let still_active = record.active.as_ref().is_some_and(|active| {
                             active.turn_id == active_turn_id && record.steer_ready()
                         }) && record.session.is_live(&session);
@@ -12868,11 +13152,16 @@ impl ThreadManager {
                             promoted: false,
                             from_queue: false,
                         });
+                        // From here the claim names the files, whatever the
+                        // steer's outcome; only a definite refusal whose claim
+                        // is gone lets them go.
+                        *files_in_use = true;
                         if !self
                             .inner
                             .save_claim_change(&mut record, "a direct steer about to be sent")
                             .await
                         {
+                            *files_in_use = false;
                             record
                                 .meta
                                 .claimed
@@ -12892,28 +13181,60 @@ impl ThreadManager {
                     self.inner.pause_direct_steer().await;
                     // The last check under the session lock, with the write
                     // registered so a revoke cannot return while it lands.
-                    let steered = match (
-                        self.inner.steer_admit_confirmed(&grants, confirmation),
-                        guard,
-                    ) {
-                        (Ok(_), Err(_)) => Err(SteerFailure::Declined),
-                        (Ok(write_tickets), Ok(mut guard)) => {
-                            let steered = guard
-                                .steer_tagged(
-                                    UserInput {
-                                        text: text.clone(),
-                                        attachments: harness_attachments.clone(),
-                                    },
-                                    steer_tag.as_str(),
+                    let steered = {
+                        let fence = if yields_to_stop {
+                            Some(session.cancel.lock().await)
+                        } else {
+                            None
+                        };
+                        let stopped = if yields_to_stop {
+                            let record = handle.lock().await;
+                            record.check_person_stop(true).and_then(|()| {
+                                if record
+                                    .active
+                                    .as_ref()
+                                    .is_some_and(|a| a.turn_id == active_turn_id)
+                                    && record.steer_ready()
+                                    && record.session.is_live(&session)
+                                {
+                                    Ok(())
+                                } else {
+                                    Err(ManagerError::Conflict(
+                                        "that turn ended before the message could be steered"
+                                            .into(),
+                                    ))
+                                }
+                            })
+                        } else {
+                            Ok(())
+                        };
+                        match (
+                            stopped,
+                            self.inner.steer_admit_confirmed(&grants, confirmation),
+                            guard,
+                        ) {
+                            (Err(error), _, _) => Err(SteerFailure::Rejected(error)),
+                            (Ok(()), Ok(_), Err(_)) => Err(SteerFailure::Declined),
+                            (Ok(()), Ok(write_tickets), Ok(mut guard)) => {
+                                let steered = start_before_cancel(
+                                    guard.steer_tagged(
+                                        UserInput {
+                                            text: text.clone(),
+                                            attachments: harness_attachments.clone(),
+                                        },
+                                        steer_tag.as_str(),
+                                    ),
+                                    fence,
                                 )
                                 .await
                                 .map_err(steer_failure);
-                            drop(write_tickets);
-                            steered
+                                drop(write_tickets);
+                                steered
+                            }
+                            (Ok(()), Err(refused), _) => Err(SteerFailure::Rejected(
+                                ManagerError::Conflict(refused.into()),
+                            )),
                         }
-                        (Err(refused), _) => Err(SteerFailure::Rejected(ManagerError::Conflict(
-                            refused.into(),
-                        ))),
                     };
                     // The session lock is released here: an approval answer
                     // or a Stop never waits for the provider's receipt.
@@ -12993,7 +13314,9 @@ impl ThreadManager {
                                 .await?;
                             drop(record);
                             if starts {
-                                let _ = self.start_requeued_steer(handle, thread_id, &id).await;
+                                let _ = self
+                                    .start_requeued_steer(handle, thread_id, &id, yields_to_stop)
+                                    .await;
                             }
                             return Ok(AcceptedMessage {
                                 thread_id: thread_id.clone(),
@@ -13019,12 +13342,23 @@ impl ThreadManager {
                                 record.meta.claimed.retain(|claim| {
                                     &claim.message.message.message_id != message_id
                                 });
-                                self.inner
+                                let cleared = self
+                                    .inner
                                     .save_claim_change(
                                         &mut record,
                                         "a cleared refused direct steer",
                                     )
                                     .await;
+                                // A claim still in storage comes back as a row
+                                // after a restart, and a rewind may already
+                                // have put one in the queue: either needs its
+                                // files.
+                                *files_in_use = !cleared
+                                    || record
+                                        .meta
+                                        .queued
+                                        .iter()
+                                        .any(|row| &row.message.message_id == message_id);
                             }
                             return Err(error);
                         }
@@ -13235,6 +13569,7 @@ impl ThreadManager {
         }
 
         let mut record = handle.lock().await;
+        record.check_person_stop(yields_to_stop)?;
         self.before_move_send(&mut record).await?;
         if record.closed {
             return Err(ManagerError::NotFound(format!(
@@ -13349,7 +13684,7 @@ impl ThreadManager {
             let (_, seq) = emitted?;
             self.inner.cancel_released_limit(thread_id, released).await;
             if let Some(expected) = restart {
-                self.restart_after_queue(&handle, &expected, &queued.message_id)
+                self.restart_after_queue(&handle, &expected, &queued.message_id, yields_to_stop)
                     .await;
             }
             if release_pending {
@@ -13378,6 +13713,7 @@ impl ThreadManager {
         let switch_lock = handle.lock().await.switch_lock.clone();
         let _switch = switch_lock.lock().await;
         record = handle.lock().await;
+        record.check_person_stop(yields_to_stop)?;
         self.before_move_send(&mut record).await?;
         if record.closed {
             return Err(ManagerError::NotFound(format!(
@@ -13393,23 +13729,24 @@ impl ThreadManager {
             // a moment later.
             drop(record);
             drop(_switch);
-            return Box::pin(self.send_message_with_work(
+            return Box::pin(self.send_resolved_message(
                 thread_id,
                 text,
-                attachments,
+                resolved_attachments,
                 SendWork {
                     mode: SendMode::Queue,
                     ceiling,
                     grant,
                     item_id,
                     automatic,
-                    hold_attachments,
+                    yields_to_stop,
                     client_message_id: client_message_id.clone(),
                     replaces_binding,
                     goal,
                     scheduled,
                     ..SendWork::default()
                 },
+                files_in_use,
             ))
             .await;
         }
@@ -13870,36 +14207,41 @@ impl ThreadManager {
         message_id: &QueuedMessageId,
         action: QueueAction,
     ) -> Result<QueueUpdate, ManagerError> {
+        self.change_queue(thread_id, message_id, action, false)
+            .await
+    }
+
+    /// [`Self::queue_message`], for the person or for an agent. An agent's
+    /// delivery (`yields_to_stop`) is refused while the person's Stop stands,
+    /// and never ends it.
+    async fn change_queue(
+        &self,
+        thread_id: &ThreadId,
+        message_id: &QueuedMessageId,
+        action: QueueAction,
+        yields_to_stop: bool,
+    ) -> Result<QueueUpdate, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
 
         match action {
             QueueAction::Edit { text, attachments } => {
+                if attachments.is_empty() {
+                    return self
+                        .edit_queued(&handle, thread_id, message_id, text, Vec::new())
+                        .await;
+                }
+                // Held like a send's: the message may start while the files
+                // are taken, and a refused edit gives them back.
+                let holder = crate::blobs::new_send_holder();
                 let resolved = self
                     .inner
-                    .resolve_attachments(thread_id, &attachments, None)
+                    .resolve_attachments(thread_id, &attachments, Some(&holder))
                     .await?;
-                let mut record = handle.lock().await;
-                if record.closed {
-                    return Err(ManagerError::NotFound(format!(
-                        "thread {thread_id} is closed"
-                    )));
-                }
-                let index = queue_position(&record, message_id)?;
-                let previous = record.meta.queued.clone();
-                {
-                    let item = &mut record.meta.queued[index].message;
-                    item.text = text;
-                    item.attachments = resolved;
-                }
-                record.note_queue_change();
-                let (_, seq) = match self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
-                    Ok(emitted) => emitted,
-                    Err(error) => {
-                        record.meta.queued = previous;
-                        return Err(error);
-                    }
-                };
-                Ok(queue_update(thread_id, &record, seq))
+                let edited = self
+                    .edit_queued(&handle, thread_id, message_id, text, resolved)
+                    .await;
+                self.inner.settle_attachments(&holder, edited.is_ok()).await;
+                edited
             }
             QueueAction::Remove => {
                 let mut record = handle.lock().await;
@@ -13953,14 +14295,55 @@ impl ThreadManager {
                 Ok(queue_update(thread_id, &record, seq))
             }
             QueueAction::SendNow { turn_id } => {
-                self.send_queued(handle, thread_id, message_id, turn_id, false)
-                    .await
+                self.send_queued(
+                    handle,
+                    thread_id,
+                    message_id,
+                    turn_id,
+                    false,
+                    yields_to_stop,
+                )
+                .await
             }
             QueueAction::Steer { turn_id } => {
-                self.send_queued(handle, thread_id, message_id, turn_id, true)
+                self.send_queued(handle, thread_id, message_id, turn_id, true, yields_to_stop)
                     .await
             }
         }
+    }
+
+    /// Replaces a waiting message's text and files. An error leaves the queue,
+    /// in memory and in storage, as it was.
+    async fn edit_queued(
+        &self,
+        handle: &ThreadHandle,
+        thread_id: &ThreadId,
+        message_id: &QueuedMessageId,
+        text: String,
+        attachments: Vec<Attachment>,
+    ) -> Result<QueueUpdate, ManagerError> {
+        let mut record = handle.lock().await;
+        if record.closed {
+            return Err(ManagerError::NotFound(format!(
+                "thread {thread_id} is closed"
+            )));
+        }
+        let index = queue_position(&record, message_id)?;
+        let previous = record.meta.queued.clone();
+        {
+            let item = &mut record.meta.queued[index].message;
+            item.text = text;
+            item.attachments = attachments;
+        }
+        record.note_queue_change();
+        let (_, seq) = match self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
+            Ok(emitted) => emitted,
+            Err(error) => {
+                record.meta.queued = previous;
+                return Err(error);
+            }
+        };
+        Ok(queue_update(thread_id, &record, seq))
     }
 
     /// Reads one bounded page of a thread's queue.
@@ -14000,6 +14383,11 @@ impl ThreadManager {
     /// leaves the claim, because the message may already be in the turn. Either
     /// way it is delivered at most once, and a restart can never find it waiting
     /// again after the harness took it.
+    ///
+    /// With `yields_to_stop` an agent asked, not the person. The person's Stop
+    /// is then checked under every record lock that moves the message on, the
+    /// last one right before the adapter write, and the delivery leaves the
+    /// Stop as it is.
     async fn send_queued(
         &self,
         handle: ThreadHandle,
@@ -14007,6 +14395,7 @@ impl ThreadManager {
         message_id: &QueuedMessageId,
         turn_id: Option<TurnId>,
         steer_only: bool,
+        yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
         let (index, active, harness, live, ceiling, grant, bound) = {
             let record = handle.lock().await;
@@ -14016,6 +14405,7 @@ impl ThreadManager {
                 )));
             }
             let index = queue_position(&record, message_id)?;
+            record.check_queue_steer(message_id, yields_to_stop)?;
             let stored = &record.meta.queued[index];
             (
                 index,
@@ -14049,7 +14439,7 @@ impl ThreadManager {
                 ));
             }
             return self
-                .move_queued_to_front(handle, thread_id, message_id, index)
+                .move_queued_to_front(handle, thread_id, message_id, index, yields_to_stop)
                 .await;
         }
 
@@ -14065,10 +14455,21 @@ impl ThreadManager {
         {
             if session.steer_mode == rein_protocol::SteerMode::Restart {
                 let update = self
-                    .move_queued_to_front(handle.clone(), thread_id, message_id, index)
+                    .move_queued_to_front(
+                        handle.clone(),
+                        thread_id,
+                        message_id,
+                        index,
+                        yields_to_stop,
+                    )
                     .await?;
-                self.restart_after_queue(&handle, &active_turn_id, message_id)
+                self.restart_after_queue(&handle, &active_turn_id, message_id, yields_to_stop)
                     .await;
+                // A Stop in between held the row back; say so.
+                handle
+                    .lock()
+                    .await
+                    .check_steer_left_queue(message_id, yields_to_stop)?;
                 return Ok(update);
             }
             let now = self.now();
@@ -14082,7 +14483,14 @@ impl ThreadManager {
             // The row's own grant and the thread's peer binding (ADR-157).
             let grants = SteerGrants::new(grant.clone(), bound);
             let claimed = self
-                .claim_queued_for_steer(&handle, message_id, index, &active_turn_id, &grants)
+                .claim_queued_for_steer(
+                    &handle,
+                    message_id,
+                    index,
+                    &active_turn_id,
+                    &grants,
+                    yields_to_stop,
+                )
                 .await?;
             let Some(message) = claimed else {
                 // The turn ended, or its first prompt is not accepted yet,
@@ -14096,7 +14504,7 @@ impl ThreadManager {
                     ));
                 }
                 return self
-                    .move_queued_to_front(handle, thread_id, message_id, index)
+                    .move_queued_to_front(handle, thread_id, message_id, index, yields_to_stop)
                     .await;
             };
             // Mark the claim in flight before the `sending` save: from here
@@ -14138,7 +14546,7 @@ impl ThreadManager {
                 drop(record);
                 if starts {
                     return self
-                        .start_requeued_steer(handle, thread_id, message_id)
+                        .start_requeued_steer(handle, thread_id, message_id, yields_to_stop)
                         .await;
                 }
                 return Err(ManagerError::Internal(
@@ -14159,16 +14567,29 @@ impl ThreadManager {
                 // immediately before the adapter write. The first check runs
                 // before the `sending` append, so a family revoked in between
                 // would otherwise still deliver its work.
-                let still_active = {
+                // So is the person's Stop, for a steer an agent asked for. A
+                // Stop's cancel takes this fence, which is held from before
+                // the look until the write has started: a Stop either is seen
+                // here, or cancels the turn after the text went into it. It
+                // never waits for the provider's answer.
+                let fence = if yields_to_stop {
+                    Some(session.cancel.lock().await)
+                } else {
+                    None
+                };
+                let (stopped, still_active) = {
                     let record = handle.lock().await;
-                    record
+                    let still_active = record
                         .active
                         .as_ref()
                         .is_some_and(|active| active.turn_id == active_turn_id)
                         && record.steer_ready()
-                        && record.session.is_live(&session)
+                        && record.session.is_live(&session);
+                    (record.check_person_stop(yields_to_stop), still_active)
                 };
-                if !still_active {
+                if let Err(stopped) = stopped {
+                    Err(SteerFailure::Rejected(stopped))
+                } else if !still_active {
                     Err(SteerFailure::Rejected(ManagerError::Conflict(
                         "that turn ended before the message could be steered; try again".into(),
                     )))
@@ -14181,10 +14602,15 @@ impl ThreadManager {
                         // revoke returning cannot race this steer.
                         (Ok(_), Err(_)) => Err(SteerFailure::Declined),
                         (Ok(write_tickets), Ok(mut guard)) => {
-                            let steered = guard
-                                .steer_tagged(queued_input(&message.message), message_id.as_str())
-                                .await
-                                .map_err(steer_failure);
+                            let steered = start_before_cancel(
+                                guard.steer_tagged(
+                                    queued_input(&message.message),
+                                    message_id.as_str(),
+                                ),
+                                fence,
+                            )
+                            .await
+                            .map_err(steer_failure);
                             drop(write_tickets);
                             steered
                         }
@@ -14217,8 +14643,12 @@ impl ThreadManager {
                     record.note_queue_change();
                     // The person's Steer reached the provider: they wrote
                     // again, so their Stop holds nothing back now (ADR-225).
-                    record.meta.restart.stopped_at = None;
+                    // An agent's Steer is not the person writing.
+                    if !yields_to_stop {
+                        record.meta.restart.stopped_at = None;
+                    }
                     let (_, seq) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await?;
+                    record.check_steer_left_queue(message_id, yields_to_stop)?;
                     return Ok(queue_update(thread_id, &record, seq));
                 }
                 Ok(SteerWrite::Delivered) => {}
@@ -14250,7 +14680,7 @@ impl ThreadManager {
                     if starts {
                         drop(record);
                         return self
-                            .start_requeued_steer(handle, thread_id, message_id)
+                            .start_requeued_steer(handle, thread_id, message_id, yields_to_stop)
                             .await;
                     }
                     if let SteerFailure::Rejected(error) = failure {
@@ -14309,17 +14739,21 @@ impl ThreadManager {
             record.drop_queued_row(message_id);
             record.note_queue_change();
             // The person's Steer is in the turn, whoever wrote the row: they
-            // wrote again, so their Stop holds nothing back now (ADR-225).
-            record.meta.restart.stopped_at = None;
+            // wrote again, so their Stop holds nothing back now (ADR-225). An
+            // agent's Steer leaves a Stop that landed since the write.
+            if !yields_to_stop {
+                record.meta.restart.stopped_at = None;
+            }
             let mut domain = Vec::new();
             let released = self
                 .inner
                 .release_armed_limit(&mut record, false, &mut domain);
             self.inner.cancel_released_limit(thread_id, released).await;
             // The row's own source: an automatic prompt the person pushed
-            // ahead is still automatic, so it does not end a snooze.
+            // ahead is still automatic, so it does not end a snooze. Neither
+            // does a row an agent pushed ahead, nor does it lift a Stop.
             domain.push(ThreadEvent::MessageReceived {
-                source: if message.automatic {
+                source: if message.automatic || yields_to_stop {
                     rein_core::MessageSource::Automatic
                 } else {
                     rein_core::MessageSource::User
@@ -14438,7 +14872,7 @@ impl ThreadManager {
             });
         }
 
-        self.move_queued_to_front(handle, thread_id, message_id, index)
+        self.move_queued_to_front(handle, thread_id, message_id, index, yields_to_stop)
             .await
     }
 
@@ -14460,9 +14894,11 @@ impl ThreadManager {
         expected_index: usize,
         turn_id: &TurnId,
         grants: &SteerGrants,
+        yields_to_stop: bool,
     ) -> Result<Option<StoredQueuedMessage>, ManagerError> {
         let mut record = handle.lock().await;
         let current = queue_position(&record, message_id)?;
+        record.check_queue_steer(message_id, yields_to_stop)?;
         if current != expected_index {
             return Err(ManagerError::Conflict(
                 "the queue changed while that message was being sent".into(),
@@ -14531,6 +14967,7 @@ impl ThreadManager {
         thread_id: &ThreadId,
         message_id: &QueuedMessageId,
         index: usize,
+        yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
         let switch_lock = handle.lock().await.switch_lock.clone();
         let _switch = switch_lock.lock().await;
@@ -14541,12 +14978,13 @@ impl ThreadManager {
             )));
         }
         let current = queue_position(&record, message_id)?;
+        record.check_queue_steer(message_id, yields_to_stop)?;
         if current != index {
             return Err(ManagerError::Conflict(
                 "the queue changed while that message was being sent".into(),
             ));
         }
-        self.front_queued_message(&handle, thread_id, index, record)
+        self.front_queued_message(&handle, thread_id, index, record, yields_to_stop)
             .await
     }
 
@@ -14555,12 +14993,14 @@ impl ThreadManager {
     /// [`Inner::advance_queue`] only carries a turn that is already active, so
     /// without this the message would wait for the thread's next turn. What
     /// holds it back is read again under the locks that start the turn; then
-    /// it stays first in the queue.
+    /// it stays first in the queue. With `yields_to_stop` the person's Stop
+    /// does too: an agent's steer is not the person writing again.
     async fn start_requeued_steer(
         &self,
         handle: ThreadHandle,
         thread_id: &ThreadId,
         message_id: &QueuedMessageId,
+        yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
         let switch_lock = handle.lock().await.switch_lock.clone();
         let _switch = switch_lock.lock().await;
@@ -14570,7 +15010,8 @@ impl ThreadManager {
             let (_, seq) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await?;
             return Ok(queue_update(thread_id, &record, seq));
         }
-        self.front_queued_message(&handle, thread_id, index, record)
+        record.check_queue_steer(message_id, yields_to_stop)?;
+        self.front_queued_message(&handle, thread_id, index, record, yields_to_stop)
             .await
     }
 
@@ -14582,6 +15023,7 @@ impl ThreadManager {
         thread_id: &ThreadId,
         index: usize,
         mut record: record_lock::RecordGuard<'_>,
+        yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
         let now = self.now();
         let turn_is_running = record.active.is_some();
@@ -14619,12 +15061,15 @@ impl ThreadManager {
             return Ok(queue_update(thread_id, &record, seq));
         }
         let snapshot = snapshot.expect("an idle start snapshots the whole turn");
-        record.meta.restart.queue_held = false;
         // Send now is the person writing again, whoever wrote the row: a Stop
         // before it no longer holds back what rein starts here on its own
         // (ADR-225). Part of this start's append; a failed one restores it
-        // with the snapshot.
-        record.meta.restart.stopped_at = None;
+        // with the snapshot. An agent starts only its one row, and the rest
+        // of a held queue stays held.
+        if !yields_to_stop {
+            record.meta.restart.queue_held = false;
+            record.meta.restart.stopped_at = None;
+        }
         // The dispatch gate (ADR-144): a command for the harness's own goal
         // still waiting starts first, and this message, now at the front of
         // the queue, runs right after it.
@@ -15059,6 +15504,7 @@ impl ThreadManager {
         let handle = self.inner.handle(thread_id).await?;
         let (generation, running, dispatch, owed) = {
             let mut record = handle.lock().await;
+            let agent_id = record.resolve_forced_turn(agent_id)?;
             let Some(generation) = record.live_generation() else {
                 return Ok(());
             };
@@ -15430,15 +15876,24 @@ impl ThreadManager {
         handle: &ThreadHandle,
         expected: &TurnId,
         message_id: &QueuedMessageId,
+        yields_to_stop: bool,
     ) {
         {
             let mut record = handle.lock().await;
+            // The person's Stop landed after the row was queued: it waits
+            // with the rest of the held queue.
+            if record.check_person_stop(yields_to_stop).is_err() {
+                return;
+            }
             if record
                 .active
                 .as_ref()
                 .is_some_and(|active| &active.turn_id == expected)
             {
-                record.restart_steer = Some(message_id.clone());
+                record.restart_steer = Some(agent_delivery::RestartSteer {
+                    message_id: message_id.clone(),
+                    yields_to_stop,
+                });
             }
         }
         self.request_stop(handle.clone(), Some(expected), None)
@@ -15625,6 +16080,111 @@ impl ThreadManager {
         })
     }
 
+    /// The workflows a thread's live harness session reported, ended ones
+    /// included.
+    pub async fn native_workflows(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<rein_harness::NativeWorkflow>, ManagerError> {
+        let session = self.workflow_session(thread_id).await?;
+        let workflows = session.lock().await.native_workflows();
+        workflows.ok_or_else(no_native_workflows)
+    }
+
+    /// Stops one workflow a thread's harness runs by itself, named by its
+    /// coordinator's task id or by the tool call that launched it. The
+    /// conversation around it goes on: no turn is interrupted and the session
+    /// stays.
+    ///
+    /// Only a workflow the harness itself reported is stopped. Claude answers
+    /// a stop with success even for an id it never had, so its answer proves
+    /// nothing; the result says how the harness then reported the workflow.
+    pub async fn stop_native_workflow(
+        &self,
+        thread_id: &ThreadId,
+        id: &str,
+    ) -> Result<NativeWorkflowStop, ManagerError> {
+        self.stop_native_workflow_within(thread_id, id, WORKFLOW_STOP_CONFIRM)
+            .await
+    }
+
+    async fn stop_native_workflow_within(
+        &self,
+        thread_id: &ThreadId,
+        id: &str,
+        confirm: Duration,
+    ) -> Result<NativeWorkflowStop, ManagerError> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(ManagerError::InvalidRequest(
+                "name the workflow to stop".into(),
+            ));
+        }
+        let session = self.workflow_session(thread_id).await?;
+        let asked = {
+            // One lock from the lookup to the request, so the id is this
+            // session's own.
+            let mut live = session.lock().await;
+            let workflows = live.native_workflows().ok_or_else(no_native_workflows)?;
+            let workflow = workflows
+                .iter()
+                .find(|workflow| workflow.task_id == id)
+                .or_else(|| {
+                    workflows
+                        .iter()
+                        .find(|workflow| workflow.tool_call_id.as_deref() == Some(id))
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    ManagerError::NotFound(format!("thread {thread_id} runs no workflow `{id}`"))
+                })?;
+            if workflow.status.is_terminal() {
+                return Ok(NativeWorkflowStop {
+                    workflow,
+                    already_ended: true,
+                });
+            }
+            live.stop_native_subagent(&workflow.task_id)
+                .await
+                .map_err(|error| match error {
+                    rein_harness::HarnessError::Unsupported { feature, .. } => {
+                        ManagerError::Refused {
+                            message: format!("the harness did not stop the workflow: {feature}"),
+                            hint: None,
+                        }
+                    }
+                    other => ManagerError::Internal(other.to_string()),
+                })?;
+            workflow
+        };
+        // The lock is free between looks, so the conversation is never held up.
+        let ended = tokio::time::timeout(confirm, async {
+            loop {
+                let workflows = session.lock().await.native_workflows();
+                if let Some(ended) = workflows.into_iter().flatten().find(|workflow| {
+                    workflow.task_id == asked.task_id && workflow.status.is_terminal()
+                }) {
+                    return ended;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        Ok(NativeWorkflowStop {
+            workflow: ended.unwrap_or(asked),
+            already_ended: false,
+        })
+    }
+
+    async fn workflow_session(&self, thread_id: &ThreadId) -> Result<SharedSession, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let session = handle.lock().await.live_session().cloned();
+        session.ok_or_else(|| ManagerError::Refused {
+            message: format!("thread {thread_id} has no running session"),
+            hint: Some("A workflow ends with the session that runs it.".into()),
+        })
+    }
+
     /// Answers a pending approval or question.
     ///
     /// Approvals raised by a subagent are mirrored onto its parent. Answering
@@ -15637,6 +16197,29 @@ impl ThreadManager {
         decision: ApprovalDecision,
         option_id: Option<String>,
         by_device: Option<DeviceId>,
+    ) -> Result<(), ManagerError> {
+        self.answer_approval(
+            thread_id,
+            approval_id,
+            decision,
+            option_id,
+            by_device,
+            false,
+        )
+        .await
+    }
+
+    /// [`Self::respond_approval`], for the person or for an agent. An agent's
+    /// answer (`by_agent`) is refused while the person's Stop stands, and does
+    /// not count as the person acting on the thread.
+    async fn answer_approval(
+        &self,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        option_id: Option<String>,
+        by_device: Option<DeviceId>,
+        by_agent: bool,
     ) -> Result<(), ManagerError> {
         // What the person chose, before an option maps it: a resend of the
         // same choice after a dropped connection is answered `Ok` (ADR-210).
@@ -15652,6 +16235,7 @@ impl ThreadManager {
         // cue that owns it, which sends the answer over the peer link.
         let owner = {
             let record = handle.lock().await;
+            record.check_person_stop(by_agent)?;
             record
                 .pending_approvals
                 .get(approval_id)
@@ -15667,12 +16251,13 @@ impl ThreadManager {
                 .get(&owner.approval_id)
                 .is_some_and(|pending| pending.remote.is_some())
         {
-            Box::pin(self.respond_approval(
+            Box::pin(self.answer_approval(
                 &owner.thread_id,
                 &owner.approval_id,
                 decision,
                 option_id,
                 by_device,
+                by_agent,
             ))
             .await?;
             // The id the client answered is the copy's: a resend of the same
@@ -15716,6 +16301,7 @@ impl ThreadManager {
                 decision,
                 option_id,
                 by_device,
+                by_agent,
             )
             .await?;
             // The other computer took it: a resend of the same answer, on this
@@ -15736,7 +16322,7 @@ impl ThreadManager {
             let Some(pending) = record.pending_approvals.get(approval_id) else {
                 drop(record);
                 return self
-                    .answer_again(thread_id, approval_id, asked, by_device)
+                    .answer_again(thread_id, approval_id, asked, by_device, by_agent)
                     .await;
             };
             match (&pending.forward, pending.mirror) {
@@ -15766,17 +16352,23 @@ impl ThreadManager {
         for (_, gate) in &gates {
             _answers.push(gate.clone().lock_owned().await);
         }
+        if target_thread != *thread_id {
+            target.lock().await.check_person_stop(by_agent)?;
+        }
 
         // `_out_of_map` lives to the end, after the card is resolved or put
         // back.
         let (pending, target_approval, target_provider, target_generation, copies, _out_of_map) = {
             let mut record = handle.lock().await;
+            // Again, under the lock that takes the card: the answer may have
+            // waited for the gates.
+            record.check_person_stop(by_agent)?;
             let Some(pending) = record.pending_approvals.remove(approval_id) else {
                 // Another answer took it while this one waited for the gates.
                 drop(record);
                 drop(_answers);
                 return self
-                    .answer_again(thread_id, approval_id, asked, by_device)
+                    .answer_again(thread_id, approval_id, asked, by_device, by_agent)
                     .await;
             };
             // Taken out under the same lock a tail-first read holds, so the
@@ -15892,14 +16484,32 @@ impl ThreadManager {
                 None
             }
         };
+        let mut stopped = None;
         let response = match session {
-            Some(session) => Some(
-                session
-                    .lock()
-                    .await
-                    .respond_approval(&target_provider, decision, harness_option)
-                    .await,
-            ),
+            Some(session) => {
+                let mut adapter = session.lock().await;
+                let fence = if by_agent {
+                    let fence = session.cancel.lock().await;
+                    stopped = target.lock().await.check_person_stop(true).err();
+                    if stopped.is_none() && target_thread != *thread_id {
+                        stopped = handle.lock().await.check_person_stop(true).err();
+                    }
+                    Some(fence)
+                } else {
+                    None
+                };
+                if stopped.is_some() {
+                    None // Use the normal withdrawal and card restoration path.
+                } else {
+                    Some(
+                        start_before_cancel(
+                            adapter.respond_approval(&target_provider, decision, harness_option),
+                            fence,
+                        )
+                        .await,
+                    )
+                }
+            }
             None => None,
         };
 
@@ -15958,6 +16568,9 @@ impl ThreadManager {
                         .pending_approvals
                         .insert(approval_id.to_owned(), pending);
                 }
+                if let Some(error) = stopped {
+                    return Err(error);
+                }
                 match response {
                     // Written, but no confirmation came back: the answer may
                     // have reached the agent (ADR-210). The card stays
@@ -16002,7 +16615,7 @@ impl ThreadManager {
                 let domain = if kind == ApprovalKind::Question {
                     vec![ThreadEvent::QuestionAnswered {
                         at: now,
-                        automatic: false,
+                        automatic: by_agent,
                     }]
                 } else {
                     vec![ThreadEvent::ApprovalResolved { at: now }]
@@ -16025,7 +16638,7 @@ impl ThreadManager {
                     let domain = if kind == ApprovalKind::Question {
                         vec![ThreadEvent::QuestionAnswered {
                             at: now,
-                            automatic: false,
+                            automatic: by_agent,
                         }]
                     } else {
                         vec![ThreadEvent::ApprovalResolved { at: now }]
@@ -16128,6 +16741,7 @@ impl ThreadManager {
         approval_id: &str,
         asked: resolved_approvals::Answer,
         by_device: Option<DeviceId>,
+        by_agent: bool,
     ) -> Result<(), ManagerError> {
         let repeat = self
             .resolved_approvals()
@@ -16138,12 +16752,13 @@ impl ThreadManager {
                 // Closed when the first answer finished, whichever way: ask
                 // again, which reads it as taken or finds the card back.
                 let _ = first.changed().await;
-                Box::pin(self.respond_approval(
+                Box::pin(self.answer_approval(
                     thread_id,
                     approval_id,
                     asked.decision,
                     asked.option_id,
                     by_device,
+                    by_agent,
                 ))
                 .await
             }
@@ -16169,7 +16784,7 @@ impl ThreadManager {
         pinned: bool,
     ) -> Result<ThreadSummary, ManagerError> {
         match tab {
-            ThreadTab::Settled => self.settle_thread_with(thread_id, true).await,
+            ThreadTab::Settled => self.put_away(thread_id, PutAway::LegacySettle).await,
             ThreadTab::Done => {
                 let handle = self.inner.handle(thread_id).await?;
                 let mut record = handle.lock().await;
@@ -16203,7 +16818,7 @@ impl ThreadManager {
     /// snooze, turns off limit auto-resume, and tells the settle hooks, which
     /// end the guest link and stop pull-request watches.
     pub async fn settle_thread(&self, thread_id: &ThreadId) -> Result<ThreadSummary, ManagerError> {
-        self.settle_thread_with(thread_id, false).await
+        self.put_away(thread_id, PutAway::Settle).await
     }
 
     /// Records a settle without telling the settle hooks.
@@ -16231,14 +16846,19 @@ impl ThreadManager {
             .map(|(summary, _)| summary)
     }
 
-    async fn settle_thread_with(
+    async fn put_away(
         &self,
         thread_id: &ThreadId,
-        legacy: bool,
+        how: PutAway,
     ) -> Result<ThreadSummary, ManagerError> {
+        let legacy = how == PutAway::LegacySettle;
+        let archive = how == PutAway::Archive;
         let handle = self.inner.handle(thread_id).await?;
         let summary = {
             let mut record = handle.lock().await;
+            if archive {
+                record.check_archivable()?;
+            }
             if !legacy {
                 let paused = matches!(record.state.phase, rein_core::Phase::RateLimited);
                 let refusal = match rein_core::settle_refusal(&record.state) {
@@ -16263,8 +16883,9 @@ impl ThreadManager {
                     None => None,
                 };
                 if let Some(reason) = refusal {
+                    let verb = if archive { "be archived" } else { "settle" };
                     return Err(ManagerError::Conflict(format!(
-                        "thread {thread_id} cannot settle while {reason}"
+                        "thread {thread_id} cannot {verb} while {reason}"
                     )));
                 }
             }
@@ -16274,6 +16895,15 @@ impl ThreadManager {
                 // records no visit), so the visit is still owed here.
                 if legacy && visit_due(&record.state) {
                     let domain = vec![ThreadEvent::Visited { at: self.now() }];
+                    return self
+                        .inner
+                        .emit(&mut record, domain, Vec::new())
+                        .await
+                        .map(|(summary, _)| summary);
+                }
+                // Settling already ended everything that could start it again.
+                if archive && !record.state.is_archived() {
+                    let domain = vec![ThreadEvent::Archived { at: self.now() }];
                     return self
                         .inner
                         .emit(&mut record, domain, Vec::new())
@@ -16331,11 +16961,15 @@ impl ThreadManager {
             {
                 domain.push(ThreadEvent::Visited { at: woke.min(now) });
             }
-            domain.push(ThreadEvent::Settled {
-                settled_at: now,
-                auto: false,
-                migrated: false,
-                at: now,
+            domain.push(if archive {
+                ThreadEvent::Archived { at: now }
+            } else {
+                ThreadEvent::Settled {
+                    settled_at: now,
+                    auto: false,
+                    migrated: false,
+                    at: now,
+                }
             });
             if legacy {
                 domain.push(ThreadEvent::Visited { at: now });
@@ -16906,6 +17540,11 @@ impl ThreadManager {
         // Send from selecting a session until the old one has really ended.
         let settings_lock = handle.lock().await.settings_lock.clone();
         let _settings = settings_lock.lock().await;
+        // Before the target is asked anything: a denied ACP agent would fail
+        // the check below and send the person to its settings.
+        if let Some(refusal) = policy_refusal(self.inner.harnesses.as_ref(), request.harness) {
+            return Err(refusal);
+        }
         // A configured ACP agent names its modes and efforts only when it is
         // asked, so resolve the target's real catalogue before committing. This
         // runs outside the record lock: a probe starts a process, and holding
@@ -16991,12 +17630,10 @@ impl ThreadManager {
                     ManagerError::Unsupported(message)
                 }
             })?;
-            let harness = self.inner.harnesses.get(plan.harness).ok_or_else(|| {
-                ManagerError::Unsupported(format!(
-                    "no {:?} adapter is available in this daemon build",
-                    plan.harness
-                ))
-            })?;
+            let harness =
+                self.inner.harnesses.get(plan.harness).ok_or_else(|| {
+                    harness_unavailable(self.inner.harnesses.as_ref(), plan.harness)
+                })?;
             if plan.harness == HarnessKind::Acp {
                 let agent_id = plan.agent_id.as_deref().unwrap_or_default();
                 if !harness.has_instance(agent_id) {
@@ -17659,6 +18296,11 @@ impl ThreadManager {
                         "a snooze must end in the future".into(),
                     ));
                 }
+                if record.state.is_archived() {
+                    return Err(ManagerError::Conflict(format!(
+                        "thread {thread_id} is archived; restore it before snoozing it"
+                    )));
+                }
                 if !rein_core::can_snooze(&record.state, now) {
                     return Err(ManagerError::Conflict(format!(
                         "thread {thread_id} is waiting for you, so it cannot be snoozed now"
@@ -18096,8 +18738,13 @@ impl ThreadManager {
         for handle in handles {
             let record = handle.read().await;
             let workspace = record.meta.workspace_path.clone();
-            if !workspace.is_empty() && !paths.contains(&workspace) {
-                paths.push(workspace);
+            // The thread's checkouts of other project folders are its own
+            // too: nothing may sweep them as an unfinished create (ADR-278).
+            let checkouts = self.folder_checkouts(&record.meta.thread_id);
+            for path in std::iter::once(workspace).chain(checkouts) {
+                if !path.is_empty() && !paths.contains(&path) {
+                    paths.push(path);
+                }
             }
         }
         paths
@@ -19422,8 +20069,8 @@ impl Inner {
             ));
         };
         let resolved = match hold {
-            // A guest Send records exactly the references it takes, so an
-            // interrupted Send releases those and nothing an earlier message
+            // A send or a queue edit records exactly the references it takes,
+            // so a refused one releases those and nothing an earlier message
             // of the same thread already holds.
             Some(holder) => resolver.resolve_for(thread_id, ids, holder).await,
             None => resolver.resolve(thread_id, ids).await,
@@ -19434,6 +20081,32 @@ impl Inner {
             )),
             other => ManagerError::Internal(other.to_string()),
         })
+    }
+
+    /// Settles the references a send or a queue edit held under `holder`:
+    /// `keep` leaves them with the thread, otherwise they are given back.
+    ///
+    /// A release is tried again because nothing later would do it. A failure
+    /// never changes the send's own answer.
+    async fn settle_attachments(&self, holder: &str, keep: bool) {
+        const ATTEMPTS: usize = 3;
+        let Some(resolver) = &self.attachments else {
+            return;
+        };
+        for attempt in 1..=ATTEMPTS {
+            let settled = if keep {
+                resolver.confirm_hold(holder).await
+            } else {
+                resolver.release_hold(holder).await
+            };
+            let Err(error) = settled else {
+                return;
+            };
+            tracing::warn!(%error, attempt, keep, "a message's file references were not settled");
+            if attempt < ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
     }
 
     /// The harness process of every thread whose session is live (ADR-158).
@@ -20123,6 +20796,7 @@ impl Inner {
                 event,
                 ThreadEvent::TurnCompleted { .. }
                     | ThreadEvent::Settled { .. }
+                    | ThreadEvent::Archived { .. }
                     | ThreadEvent::Unpinned { .. }
                     | ThreadEvent::AutoSettleSet { .. }
             )
@@ -20403,8 +21077,10 @@ impl Inner {
         let task = handle.clone();
         let future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
             Box::pin(async move {
+                // Whose steer it was is not known here, and need not be: a
+                // person's lifted their Stop as the provider took it.
                 if let Err(error) = manager
-                    .start_requeued_steer(task, &thread_id, &message_id)
+                    .start_requeued_steer(task, &thread_id, &message_id, true)
                     .await
                 {
                     tracing::warn!(%thread_id, %error, "a declined steer was not started");
@@ -20887,6 +21563,18 @@ impl Inner {
             })?
             .into_iter()
             .collect();
+        // The turns a rewind removed, found before any row is kept: a late
+        // delta, completion or tool row of one must not put back text the
+        // person edited away (search and run history leave them out too).
+        let mut cuts = crate::rewind::TurnCuts::default();
+        for wire in &events {
+            // A turn first named by a streamed row holds its place as well.
+            if let Some(turn_id) = history_turn(&wire.event) {
+                cuts.turn(turn_id);
+            }
+            cuts.apply(&wire.event);
+        }
+        let removed = cuts.into_removed();
         let fallback = self.now();
         // A message is grouped by the turn that delivered it, and turns are
         // ordered by when they were first seen. A message queued while another
@@ -20897,29 +21585,15 @@ impl Inner {
         let mut entries: Vec<(usize, HistoryMessage)> = Vec::new();
         let mut ranks: HashMap<TurnId, usize> = HashMap::new();
         let mut next_rank = 0usize;
-        // Which turn each sent user message belongs to, so a rewind can cut the
-        // gathered history at exactly the edited prompt.
-        let mut prompts: Vec<(String, TurnId)> = Vec::new();
         // Keep one slot per stream. A completion replaces its deltas, while a
         // process interrupted before completing still leaves its visible text.
         let mut streams: HashMap<(TurnId, String), usize> = HashMap::new();
         let mut outcomes: HashMap<(TurnId, String), usize> = HashMap::new();
         for wire in events {
+            if history_turn(&wire.event).is_some_and(|turn_id| removed.contains(turn_id)) {
+                continue;
+            }
             let (turn_id, item_id, role, text, at) = match wire.event {
-                Event::ThreadRewound { before_item_id, .. } => {
-                    let cut = prompts
-                        .iter()
-                        .find(|(item_id, _)| item_id == &before_item_id)
-                        .and_then(|(_, turn)| ranks.get(turn).copied());
-                    if let Some(cut) = cut {
-                        prompts.retain(|(_, turn)| ranks.get(turn).is_some_and(|rank| *rank < cut));
-                        entries.retain(|(rank, _)| *rank < cut);
-                        // The cut may have shifted indices of earlier turns.
-                        streams.clear();
-                        outcomes.clear();
-                    }
-                    continue;
-                }
                 Event::MessageDelta {
                     turn_id,
                     item_id,
@@ -20945,7 +21619,9 @@ impl Inner {
                     turn_id,
                     at,
                     ..
-                } if role != MessageRole::System && !pending.contains(&item_id) => {
+                } if (role != MessageRole::System || item_id.starts_with("item_move_note_"))
+                    && !pending.contains(&item_id) =>
+                {
                     if role == MessageRole::Assistant
                         && let Some(index) = streams.remove(&(turn_id.clone(), item_id.clone()))
                     {
@@ -20990,9 +21666,6 @@ impl Inner {
                 next_rank += 1;
                 rank
             });
-            if role == MessageRole::User {
-                prompts.push((item_id.clone(), turn_id.clone()));
-            }
             entries.push((
                 rank,
                 HistoryMessage {
@@ -21776,6 +22449,14 @@ impl Inner {
             });
             drop(record.take_transport_report(turn_id));
         }
+        if let Some(active) = record.active.as_ref() {
+            let took = now - active.meter.started_at();
+            crate::telemetry::turn_finished(
+                record.meta.harness,
+                status,
+                took.to_std().unwrap_or_default(),
+            );
+        }
         // Nothing the turn left open outlives it (ADR-196): its own approvals
         // are resolved and its running tool calls stopped, in this same
         // append, before its completion.
@@ -21997,11 +22678,19 @@ impl Inner {
         // Read, not taken: a failed attempt is retried from its snapshot. The
         // id names one message, so once that row has started it matches
         // nothing.
-        let restart_row = record.restart_steer.as_ref().and_then(|id| {
+        let restart_row = record.restart_steer.as_ref().and_then(|steer| {
             record.meta.queued.iter().position(|entry| {
-                &entry.message.message_id == id && !entry.message.delivery_unknown
+                entry.message.message_id == steer.message_id && !entry.message.delivery_unknown
             })
         });
+        // An agent asked for that restart and the person's Stop landed since:
+        // its row waits with the rest of the queue, held for the person.
+        let restart_row = if restart_row.is_some() && record.restart_steer_stopped() {
+            record.meta.restart.queue_held = true;
+            None
+        } else {
+            restart_row
+        };
         let promotable = (gate_open
             && !control_next
             && !control_held
@@ -22535,6 +23224,14 @@ impl Inner {
             let _ =
                 tokio::time::timeout(RETIRING_SESSION_WAIT, retiring.wait_for(|done| *done)).await;
         }
+        // A new worktree's blocking setup steps end before its agent starts
+        // (ADR-280). Later startups find no hold and pass at once.
+        if !self
+            .await_worktree_setup(&handle, &thread_id, generation)
+            .await
+        {
+            return;
+        }
         // Keep the durable turn in its startup slot under host pressure.
         // No fork window, MCP token, session lock or process is held while
         // waiting. A Stop, restart or shutdown still invalidates this claim.
@@ -22727,7 +23424,7 @@ impl Inner {
                     handle,
                     Some(generation),
                     turn,
-                    format!("no {harness_kind:?} adapter is available in this daemon build"),
+                    self.harnesses.unavailable_reason(harness_kind),
                     None,
                 )
                 .await;
@@ -22966,6 +23663,8 @@ impl Inner {
             self.learned_context_window(record.meta.harness, &record.meta.model)
         }
         .or(context_window);
+        // Before the instructions, which tell the agent about these folders.
+        self.hand_over_folders(&handle, &mut spec).await;
         let instructions = self
             .session_instructions(&handle, &mut spec, window_hint)
             .await;
@@ -24419,7 +25118,10 @@ impl Inner {
             // carry the instruction slot.
             let instruction_request = self.instructions.get().is_some().then(|| {
                 (
-                    record.meta.workspace_path.clone(),
+                    (
+                        record.meta.thread_id.clone(),
+                        record.meta.workspace_path.clone(),
+                    ),
                     record.resolved_context_window(),
                     record.meta.harness == HarnessKind::ClaudeCode,
                 )
@@ -24513,8 +25215,10 @@ impl Inner {
             .as_ref()
             .is_some_and(|(_, _, claude)| *claude);
         let instruction_session = match (instruction_request, self.instructions.get()) {
-            (Some((workspace, window, _)), Some(service)) => {
-                Some(service.for_workspace(&workspace, window).await)
+            (Some(((thread_id, workspace), window, _)), Some(service)) => {
+                let mut session = service.for_workspace(&workspace, window).await;
+                self.note_folders(&thread_id, &mut session);
+                Some(session)
             }
             _ => None,
         };
@@ -30296,6 +31000,17 @@ fn resume_after_fingerprint_change(
     }
 }
 
+/// How [`ThreadManager::put_away`] takes a thread out of the way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PutAway {
+    /// Settle it.
+    Settle,
+    /// The old client's move to Settled, which nothing refuses.
+    LegacySettle,
+    /// Archive it, settling it first when it is not settled.
+    Archive,
+}
+
 /// Whether opening the thread would record a visit newer than its last event.
 fn visit_due(state: &ThreadState) -> bool {
     state
@@ -30761,6 +31476,16 @@ fn native_entry_id(item: &Item) -> &str {
     }
 }
 
+/// The turn a row that [`Inner::journaled_history`] reads text from belongs to.
+fn history_turn(event: &Event) -> Option<&TurnId> {
+    match event {
+        Event::MessageDelta { turn_id, .. }
+        | Event::ItemCompleted { turn_id, .. }
+        | Event::ToolCall { turn_id, .. } => Some(turn_id),
+        _ => None,
+    }
+}
+
 /// `entry` withheld (ADR-157): its id, kind of speaker and time, nothing it
 /// said or ran.
 fn withheld_native_entry(
@@ -31138,16 +31863,19 @@ mod restore_probe_tests {
 
 #[cfg(test)]
 mod tests {
+    mod attachment_holds;
     mod checkout;
     mod compaction;
     mod context;
     mod extras;
+    mod folders;
     mod fork_memory;
     mod goals;
     mod groups;
     mod idempotent_actions;
     mod lifecycle;
     mod moves;
+    mod native_workflows;
     mod peer_grants;
     mod queue_hold;
     mod recall;
@@ -53378,6 +54106,7 @@ mod tests {
                 0,
                 &created.turn_id,
                 &SteerGrants::default(),
+                false,
             )
             .await
             .expect("claim")
@@ -56482,6 +57211,7 @@ mod tests {
                 0,
                 &created.turn_id,
                 &SteerGrants::default(),
+                false,
             )
             .await
             .expect("claim")
@@ -59698,6 +60428,103 @@ mod tests {
         manager.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn late_rows_of_a_rewound_turn_stay_out_of_the_readable_history() {
+        let manager = open_test_manager(FakeHarness::new(), HostId::new("host_test")).await;
+        let thread_id = ThreadId::new("th_late_rows");
+        let a = TurnId::new("turn_a");
+        let b = TurnId::new("turn_b");
+        // The agent began this one on its own: no prompt names it.
+        let own = TurnId::new("turn_own");
+        let c = TurnId::new("turn_c");
+        let started = |turn: &TurnId| Event::TurnStarted {
+            thread_id: thread_id.clone(),
+            turn_id: turn.clone(),
+            started_at: manager.now(),
+            harness: None,
+        };
+        let delta = |turn: &TurnId, item: &str, text: &str| Event::MessageDelta {
+            thread_id: thread_id.clone(),
+            turn_id: turn.clone(),
+            item_id: item.into(),
+            text: text.into(),
+        };
+        let message =
+            |turn: &TurnId, item: &str, role: MessageRole, text: &str| Event::ItemCompleted {
+                thread_id: thread_id.clone(),
+                turn_id: turn.clone(),
+                item: Item::Message {
+                    item_id: item.into(),
+                    role,
+                    text: text.into(),
+                    attachments: Vec::new(),
+                },
+                at: None,
+            };
+        let tool = |turn: &TurnId| Event::ToolCall {
+            thread_id: thread_id.clone(),
+            turn_id: turn.clone(),
+            tool_call: rein_protocol::ToolCall {
+                tool_call_id: "late_tool".into(),
+                name: "Bash".into(),
+                status: ToolCallStatus::Failed,
+                input: None,
+                output: Some("removed output".into()),
+                summary: "removed command".into(),
+                started_at: manager.now(),
+                completed_at: None,
+                stats: None,
+                is_command: None,
+                mcp_app: None,
+            },
+        };
+        let wire = vec![
+            started(&a),
+            message(&a, "item_a", MessageRole::User, "A"),
+            delta(&a, "reply_a", "reply "),
+            started(&b),
+            message(&b, "item_b", MessageRole::User, "B"),
+            delta(&b, "reply_b", "removed "),
+            started(&own),
+            Event::ThreadRewound {
+                thread_id: thread_id.clone(),
+                before_item_id: "item_b".into(),
+                files_restored: false,
+                restore_id: None,
+                at: manager.now(),
+            },
+            // Rows of the removed turns that arrive after the cut.
+            delta(&b, "reply_b", "delta"),
+            message(&b, "reply_b", MessageRole::Assistant, "removed reply"),
+            message(&b, "steer_b", MessageRole::User, "removed steer"),
+            tool(&b),
+            delta(&own, "reply_own", "removed text"),
+            message(&own, "reply_own", MessageRole::Assistant, "removed text"),
+            // The kept turn still finishes the reply it was streaming.
+            delta(&a, "reply_a", "to A"),
+            message(&a, "reply_a", MessageRole::Assistant, "reply to A"),
+            started(&c),
+            message(&c, "item_c", MessageRole::User, "B, edited"),
+        ];
+        manager
+            .inner
+            .journal
+            .append_wire(&thread_id, &wire)
+            .await
+            .expect("seed the wire log");
+        let history = manager
+            .inner
+            .journaled_history(&thread_id)
+            .await
+            .expect("read the history");
+        let texts: Vec<&str> = history
+            .iter()
+            .map(|entry| entry.message.text.as_str())
+            .collect();
+        assert_eq!(texts, ["A", "reply to A", "B, edited"]);
+        manager.shutdown().await;
+    }
+
     /// Runs two completed turns and returns the first and second turn ids.
     async fn two_completed_turns(
         manager: &ThreadManager,
@@ -61586,6 +62413,7 @@ mod tests {
             result: None,
             remote: None,
             nested: None,
+            launch: Default::default(),
         };
         let usage = Usage {
             input_tokens: 20,
@@ -65503,6 +66331,115 @@ mod tests {
             agent_id: None,
             model: "next-model".into(),
         }
+    }
+
+    /// A driver the policy denies is Forbidden wherever a thread would run
+    /// it; one that is allowed but not in this build stays Unsupported.
+    #[tokio::test]
+    async fn a_denied_harness_is_forbidden_not_unsupported() {
+        fn forbidden<T: std::fmt::Debug>(what: &str, result: Result<T, ManagerError>) {
+            let error = result.expect_err(what);
+            assert!(
+                matches!(&error, ManagerError::Forbidden(message)
+                    if message.contains("administrator") && message.contains("another agent")),
+                "{what}: {error:?}"
+            );
+            assert_eq!(error.into_proto().code, ProtoErrorCode::Forbidden, "{what}");
+        }
+
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        // A thread from before the policy.
+        let before =
+            open_test_manager_with_journal(FakeHarness::new(), host.clone(), Arc::clone(&journal))
+                .await;
+        let mut events = before.subscribe();
+        let created = before
+            .create_thread(new_thread(host.clone(), workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), next_turn_status(&mut events))
+                .await
+                .expect("the first turn completed"),
+            TurnStatus::Completed
+        );
+        before.shutdown().await;
+
+        let policy = Arc::new(
+            rein_managed_policy::ManagedPolicy::parse(
+                br#"{
+                    "schemaVersion": 1,
+                    "organization": "Example Corp",
+                    "providers": {"allowedDrivers": ["codex"]}
+                }"#,
+            )
+            .expect("a valid policy"),
+        );
+        let manager = ThreadManager::open(
+            journal,
+            crate::managed_policy::providers::restrict(
+                Arc::new(StaticHarnessCatalog::with(Arc::new(FakeHarness::new()))),
+                &policy,
+            ),
+            host.clone(),
+            ThreadManagerOptions {
+                tick_interval: Duration::from_secs(3600),
+                ..ThreadManagerOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect("manager");
+
+        forbidden(
+            "create",
+            manager
+                .create_thread(new_thread(host.clone(), workspace.path(), "second"))
+                .await
+                .map(|created| created.thread_id),
+        );
+        forbidden(
+            "import",
+            manager
+                .import_thread(list_test_import(&host, workspace.path(), "denied"))
+                .await,
+        );
+        forbidden(
+            "fork",
+            manager
+                .fork_thread(&created.thread_id, &created.turn_id)
+                .await
+                .map(|forked| forked.summary.thread_id),
+        );
+        forbidden(
+            "plan a rewind",
+            manager
+                .rewind_plan(&created.thread_id, "earlier-prompt")
+                .await,
+        );
+        // ACP is denied before its missing agent is looked at.
+        for harness in [HarnessKind::ClaudeCode, HarnessKind::Acp] {
+            forbidden(
+                "switch",
+                manager
+                    .switch_thread_harness(&created.thread_id, switch_request(harness))
+                    .await
+                    .map(|_| ()),
+            );
+        }
+
+        let mut allowed = new_thread(host, workspace.path(), "third");
+        allowed.harness = HarnessKind::Codex;
+        let error = manager
+            .create_thread(allowed)
+            .await
+            .map(|created| created.thread_id)
+            .expect_err("no Codex adapter here");
+        assert!(matches!(error, ManagerError::Unsupported(_)), "{error:?}");
+        manager.shutdown().await;
     }
 
     /// Every refusal case leaves the thread on its old harness.
@@ -69723,3 +70660,6 @@ mod tests {
         manager.shutdown().await;
     }
 }
+
+/// Agent-created threads cannot recursively coordinate other threads.
+pub(crate) const AGENT_LAUNCH_PREFIX: &str = "agent-launch:";

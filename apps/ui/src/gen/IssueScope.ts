@@ -12,4 +12,12 @@ repo: ForgeRepoRef, } | { "tracker": "linear",
 /**
  * Team id.
  */
-team_id: string, };
+team_id: string, } | { "tracker": "jira", 
+/**
+ * The site's address, without a path.
+ */
+site: string, 
+/**
+ * Jira's own project id.
+ */
+jira_project_id: string, };

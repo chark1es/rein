@@ -1,4 +1,5 @@
-//! Finding `adb`, `emulator` and `xcrun` (ADR-153).
+//! Finding `adb`, `emulator`, `xcrun`, `serve-sim` and `agent-device`
+//! (ADR-153).
 //!
 //! Detection reads only the environment it is given, so tests point it at a
 //! folder with a fake `adb` instead of changing the process's own `PATH`. It
@@ -98,8 +99,25 @@ impl ToolEnv {
     }
 
     fn on_path(&self, name: &str) -> Option<PathBuf> {
+        self.first_on_path(&self.exes(name))
+    }
+
+    /// A program npm installs: a script, which on Windows is a `.cmd`.
+    fn npm_tool(&self, name: &str) -> Option<PathBuf> {
+        self.first_on_path(&[if self.os == "windows" {
+            format!("{name}.cmd")
+        } else {
+            name.to_owned()
+        }])
+    }
+
+    /// The system `ssh`, for device hosts.
+    pub fn ssh(&self) -> Option<PathBuf> {
+        self.on_path("ssh")
+    }
+
+    fn first_on_path(&self, exes: &[String]) -> Option<PathBuf> {
         let path = self.path.as_ref()?;
-        let exes = self.exes(name);
         exes.iter().find_map(|exe| {
             std::env::split_paths(path)
                 .map(|dir| dir.join(exe))
@@ -130,6 +148,10 @@ pub struct Toolchain {
     pub emulator: Option<PathBuf>,
     /// `xcrun` (macOS only).
     pub xcrun: Option<PathBuf>,
+    /// `serve-sim` (macOS only): input to Simulators.
+    pub serve_sim: Option<PathBuf>,
+    /// `agent-device`: the command an agent drives an open device with.
+    pub agent_device: Option<PathBuf>,
     /// Whether this is a Mac.
     pub macos: bool,
 }
@@ -154,6 +176,8 @@ impl Toolchain {
                         .or_else(|| Some(PathBuf::from("/usr/bin/xcrun")).filter(|p| is_file(p)))
                 })
                 .flatten(),
+            serve_sim: macos.then(|| env.npm_tool("serve-sim")).flatten(),
+            agent_device: env.npm_tool("agent-device"),
             macos,
         }
     }
@@ -183,6 +207,18 @@ impl Toolchain {
                 } else {
                     DeviceToolState::Unsupported
                 },
+            },
+            DeviceToolStatus {
+                tool: DeviceTool::ServeSim,
+                state: if self.macos {
+                    found(&self.serve_sim)
+                } else {
+                    DeviceToolState::Unsupported
+                },
+            },
+            DeviceToolStatus {
+                tool: DeviceTool::AgentDevice,
+                state: found(&self.agent_device),
             },
         ]
     }
@@ -290,7 +326,9 @@ mod tests {
             vec![
                 DeviceToolState::Missing,
                 DeviceToolState::Missing,
-                DeviceToolState::Unsupported
+                DeviceToolState::Unsupported,
+                DeviceToolState::Unsupported,
+                DeviceToolState::Missing
             ]
         );
         let mac = Toolchain {
@@ -298,5 +336,33 @@ mod tests {
             ..Toolchain::default()
         };
         assert_eq!(mac.statuses()[2].state, DeviceToolState::Missing);
+        assert_eq!(mac.statuses()[3].state, DeviceToolState::Missing);
+    }
+
+    #[test]
+    fn serve_sim_is_only_looked_for_on_a_mac_and_npm_tools_are_cmd_files_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["serve-sim", "agent-device", "agent-device.cmd"] {
+            touch(&dir.path().join(name));
+        }
+        let detect = |os| {
+            Toolchain::detect(&ToolEnv {
+                path: Some(std::env::join_paths([dir.path()]).unwrap()),
+                ..env(os)
+            })
+        };
+        assert_eq!(
+            detect("macos").serve_sim,
+            Some(dir.path().join("serve-sim"))
+        );
+        assert_eq!(detect("linux").serve_sim, None);
+        assert_eq!(
+            detect("linux").agent_device,
+            Some(dir.path().join("agent-device"))
+        );
+        assert_eq!(
+            detect("windows").agent_device,
+            Some(dir.path().join("agent-device.cmd"))
+        );
     }
 }

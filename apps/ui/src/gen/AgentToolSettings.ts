@@ -8,4 +8,40 @@ export type AgentToolSettings = {
 /**
  * Per-harness overrides; a missing entry means enabled.
  */
-enabled: McpEnabledMatrix, };
+enabled: McpEnabledMatrix, 
+/**
+ * Allow full-access agents to review and merge PRs in their checkout.
+ */
+forge_actions?: boolean, 
+/**
+ * Allow local coordination and sharing thread lists with opted-in linked computers.
+ */
+thread_coordination?: boolean, 
+/**
+ * Register, create and update projects and checkouts.
+ */
+project_management?: boolean, 
+/**
+ * Manage computer preferences, linked machines and MCP servers.
+ */
+environment_management?: boolean, 
+/**
+ * Move conversations, transfer them between machines and import them.
+ */
+thread_moves?: boolean, 
+/**
+ * Change the app theme and sidebar preferences.
+ */
+app_appearance?: boolean, 
+/**
+ * Publish content to home screen widgets.
+ */
+home_widgets?: boolean, 
+/**
+ * Read and change tracker issues for this project.
+ */
+issue_actions?: boolean, 
+/**
+ * Allow access to durable workflows while the Labs switch is on.
+ */
+workflow_actions?: boolean, };

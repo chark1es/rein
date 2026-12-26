@@ -7,6 +7,7 @@ type Slice = {
   connection: { status: string; transport: string };
   hosts: Record<string, { name: string }>;
   localHostId: string | null;
+  managedPolicy?: { organization: string; locked_settings: string[] };
 };
 
 /**
@@ -180,6 +181,32 @@ describe("This computer is the desktop's own daemon, proven (ADR-142)", () => {
     setOwnDaemonShellForTests(async () => ({ journal_id: null }));
     const mock = wayIn({ mock: true }, "jrn_mock");
     expect(ownDaemonClient()).toBe(mock.client as ReinClient);
+  });
+
+  it("disables network access when this computer's administrator locks it", async () => {
+    app.slices.local = {
+      ...online("direct", "atlas"),
+      managedPolicy: { organization: "Acme", locked_settings: ["network.access"] },
+    };
+    const own = wayIn({ token: "t" }, OWN_JOURNAL);
+    own.request.mockImplementation(async (body) =>
+      body.type === "get_network_access"
+        ? {
+            type: "network_access",
+            enabled: false,
+            listening: false,
+            port: 47810,
+            addresses: [],
+            error: null,
+          }
+        : { type: "direct_devices", devices: [] },
+    );
+    await proveOwnDaemon();
+    render(<NetworkAccessSettings />);
+    await screen.findByText("Managed by Acme");
+    await waitFor(() => expect(own.request).toHaveBeenCalledWith({ type: "get_network_access" }));
+    expect(screen.getByRole("switch")).toHaveProperty("disabled", true);
+    expect(screen.queryByText("Turn on network access first.")).toBeNull();
   });
 
   it("reaches the proven own daemon behind the SSH computer, and names its own host", async () => {

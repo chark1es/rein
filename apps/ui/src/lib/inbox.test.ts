@@ -562,6 +562,20 @@ describe("visibleInboxOrder", () => {
   };
   const allOpen = { working: true, snoozed: true, settled: true };
 
+  it("leaves archived threads out of every section and count, but not settled ones", () => {
+    const settled = stored({
+      thread_id: "done",
+      section: "settled",
+      settled_override: "settled",
+      agent_state: "error",
+    });
+    const archived = { ...settled, thread_id: "gone", archived_at: "2026-01-01T11:00:00.000Z" };
+    const split = partitionThreads([settled, archived], { now: NOW, workingSection: true });
+    expect(ids(inboxOrder(split))).toEqual(["done"]);
+    expect(needsAttention(settled, NOW)).toBe(true);
+    expect(needsAttention(archived, NOW)).toBe(false);
+  });
+
   it("walks only the rows the list renders: closed sections show only the open thread", () => {
     const closed = { working: false, snoozed: false, settled: false };
     expect(

@@ -110,6 +110,12 @@ pub struct WorktreeSettings {
     /// absent, while an explicit empty string is kept.
     #[serde(default = "default_branch_prefix")]
     pub branch_prefix: String,
+    /// Semantic prefixes and custom naming rules (ADR-280). A daemon always
+    /// answers with it; one that leaves it out is older. A save that leaves
+    /// it out keeps what is stored, so an older app never clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub naming: Option<crate::BranchNaming>,
     /// The automatic cleanup (ADR-267). A daemon that has it always sends it,
     /// so its absence says an older daemon; a save without it, from an older
     /// app, keeps what is stored.
@@ -123,6 +129,7 @@ impl Default for WorktreeSettings {
         Self {
             location: None,
             branch_prefix: default_branch_prefix(),
+            naming: None,
             cleanup: Some(WorktreeCleanup::default()),
         }
     }

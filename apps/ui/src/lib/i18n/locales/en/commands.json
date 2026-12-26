@@ -125,6 +125,8 @@
       "pin": "Pin thread",
       "settle": "Settle thread",
       "unsettle": "Un-settle thread",
+      "archive": "Archive thread",
+      "unarchive": "Restore from archive",
       "wake": "Wake thread",
       "autoSettleNever": "Never auto-settle this thread",
       "autoSettleFollow": "Auto-settle this thread by the settings",

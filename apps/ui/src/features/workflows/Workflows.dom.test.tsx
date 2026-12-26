@@ -37,7 +37,9 @@ vi.mock("@/features/notifications/channel", () => ({
 
 import {
   loadRuns,
+  parseRunFilter,
   resetWorkflowsPageForTests,
+  runFilterText,
   startRun,
   useWorkflowsPage,
   type WorkflowsPageState,
@@ -370,6 +372,112 @@ describe("the Workflows page", () => {
     expect(getWorkflowsState().asks).toEqual([]);
     expect(await started).toBeNull();
     expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("narrows the runs to a tag and a subject, and back", async () => {
+    await turnOn();
+    render(<WorkflowsPage path="/library/workflows" />);
+    const runs = await screen.findByRole("region", { name: "Recent runs" });
+    expect(await within(runs).findByText("Triage new issues")).toBeTruthy();
+    const field = within(runs).getByRole("textbox", { name: "Filter runs by tag or subject" });
+    fireEvent.change(field, { target: { value: "#app app@v2.7.0" } });
+    fireEvent.submit(field);
+    await waitFor(() => expect(within(runs).queryByText("Triage new issues")).toBeNull());
+    expect(within(runs).getByText("Roll out")).toBeTruthy();
+    expect(within(runs).getByText("Waiting for a signal")).toBeTruthy();
+    expect(requests).toContainEqual({
+      type: "runs",
+      workflow: null,
+      limit: 50,
+      tags: ["app"],
+      subject: "app@v2.7.0",
+    });
+    fireEvent.click(within(runs).getByRole("button", { name: "Clear" }));
+    expect(await within(runs).findByText("Triage new issues")).toBeTruthy();
+  });
+
+  it("reads `#tag` words as tags and the rest as the subject", () => {
+    const filter = parseRunFilter("  #app my   subject #app # ");
+    expect(filter).toEqual({ tags: ["app"], subject: "my subject #" });
+    expect(parseRunFilter(runFilterText(filter))).toEqual(filter);
+    expect(parseRunFilter(" ")).toEqual({ tags: [], subject: null });
+  });
+
+  it("sends the signal a run waits for with typed fields", async () => {
+    await turnOn();
+    render(<WorkflowsPage path="/library/workflows/runs/wfr_demo_rollout" />);
+    const card = await screen.findByRole("region", { name: "Signal deploy.finished" });
+    // A signal is not a question for the person.
+    expect(screen.queryByText("Needs you")).toBeNull();
+    const steps = screen.getByRole("region", { name: "Steps" });
+    expect(within(steps).getByText("Attempt 2 of 3")).toBeTruthy();
+    expect(within(steps).getByText("Waiting for its signal")).toBeTruthy();
+    fireEvent.click(within(card).getByRole("button", { name: "Send by hand" }));
+    const submit = within(card).getByRole("button", { name: "Send signal" }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    fireEvent.change(within(card).getByLabelText("url"), { target: { value: "https://x.test" } });
+    fireEvent.click(within(card).getByRole("radio", { name: "Yes" }));
+    expect(submit.disabled).toBe(false);
+    const retries = within(card).getByLabelText(/^retries/);
+    fireEvent.change(retries, { target: { value: "1.5" } });
+    expect(within(card).getByText("Enter a whole number.")).toBeTruthy();
+    expect(submit.disabled).toBe(true);
+    fireEvent.change(retries, { target: { value: "2" } });
+    fireEvent.click(submit);
+    await waitFor(() =>
+      expect(requests).toContainEqual({
+        type: "signal",
+        run_id: "wfr_demo_rollout",
+        name: "deploy.finished",
+        payload: { healthy: true, retries: 2, url: "https://x.test" },
+      }),
+    );
+    expect(await within(steps).findByText("Sleeping")).toBeTruthy();
+    expect(within(steps).getByText("Wakes in 10 minutes")).toBeTruthy();
+  });
+
+  it("links a child run and its parent, and shows runs with the same tag", async () => {
+    await turnOn();
+    const answer = (request: WorkflowRequest) =>
+      new Promise<ResponseBody>((resolve, reject) =>
+        backend.handle(request, {
+          ok: resolve,
+          err: (code, message, hint) => reject(new ReinRequestError({ code, message, hint })),
+          transient: () => {},
+        }),
+      );
+    setWorkflowRequesterForTests(async (request) => {
+      requests.push(request);
+      const body = await answer(request);
+      if (body.type !== "workflow_run") return body;
+      const { run } = body;
+      return {
+        ...body,
+        run: {
+          ...run,
+          summary: { ...run.summary, parent: { run_id: "wfr_top", step_id: "call" } },
+          steps: run.steps.map((entry) =>
+            entry.kind === "workflow" ? { ...entry, child_run_id: "wfr_below" } : entry,
+          ),
+        },
+      };
+    });
+    render(<WorkflowsPage path="/library/workflows/runs/wfr_demo_rollout" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open the run that started it" }));
+    const opened = (path: string) => ({ kind: "placeholder", surface: "library", path });
+    expect(navigate).toHaveBeenLastCalledWith(opened("/library/workflows/runs/wfr_top"));
+    fireEvent.click(screen.getByRole("button", { name: "Open run" }));
+    expect(navigate).toHaveBeenLastCalledWith(opened("/library/workflows/runs/wfr_below"));
+    fireEvent.click(screen.getByRole("button", { name: "#production" }));
+    expect(navigate).toHaveBeenLastCalledWith(opened("/library/workflows"));
+    await waitFor(() =>
+      expect(requests).toContainEqual({
+        type: "runs",
+        workflow: null,
+        limit: 50,
+        tags: ["production"],
+      }),
+    );
   });
 
   it("names a run's address", () => {

@@ -141,6 +141,54 @@ async fn check_the_child_environment() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_runs_the_pinned_program_with_its_arguments_and_environment() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let path = workspace.path().join("claude");
+    let dump = workspace.path().join("dump.txt");
+    crate::test_scripts::write_script(
+        &path,
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *--version*) echo 2.1.352; exit 0;; esac\n\
+             printf '%s\\n' \"$@\" > '{dump}'\nenv >> '{dump}'\nexit 0\n",
+            dump = dump.display()
+        ),
+    );
+    let program = HarnessProgram::managed(
+        HarnessKind::ClaudeCode,
+        &path,
+        vec!["--settings=$HOME/acme.json".into()],
+        BTreeMap::from([(
+            ENV_ANTHROPIC_BASE_URL.to_owned(),
+            "https://gateway.example".to_owned(),
+        )]),
+    )
+    .expect("a valid pin");
+    let harness = ClaudeCodeHarness::with_managed_program(program);
+    let mut spec = super::cost_session_tests::spec(workspace.path(), None);
+    spec.env_overrides
+        .insert(ENV_ANTHROPIC_BASE_URL.into(), "http://127.0.0.1:1".into());
+    let mut session = harness.start_session(spec).await.expect("start");
+    let mut events = session.events();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while futures::StreamExt::next(&mut events).await.is_some() {}
+    })
+    .await
+    .expect("the stream ends once the CLI exits");
+    drop(events);
+    session.shutdown().await.expect("shutdown");
+    let dump = std::fs::read_to_string(&dump).expect("dump");
+    let mut lines = dump.lines();
+    assert_eq!(lines.next(), Some("--settings=$HOME/acme.json"), "{dump}");
+    assert_eq!(lines.next(), Some("-p"), "{dump}");
+    assert!(
+        dump.lines()
+            .any(|line| line == "ANTHROPIC_BASE_URL=https://gateway.example"),
+        "{dump}"
+    );
+}
+
 #[test]
 fn the_auto_memory_switch_is_passed_to_the_cli_not_kept_by_rein() {
     assert_eq!(ENV_DISABLE_AUTO_MEMORY, "CLAUDE_CODE_DISABLE_AUTO_MEMORY");

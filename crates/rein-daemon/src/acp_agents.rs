@@ -5,17 +5,25 @@
 //! daemon user's privileges; rein launches it directly with a literal argument
 //! list and never through a shell.
 //!
-//! Nothing here downloads or updates an agent. "Installed" is only whether the
-//! configured command resolves to an executable file on this host, and a
-//! version is shown only when the agent itself reported one in an ACP
-//! `initialize` handshake. Settings therefore says "Managed outside rein".
+//! "Installed" is only whether the configured command resolves to an executable
+//! file on this host, and a version is shown only when the agent itself
+//! reported one in an ACP `initialize` handshake. A command someone typed is
+//! theirs to install and update, so Settings says "Managed outside rein".
+//! `registry` is the one part that downloads an agent, after a person
+//! confirmed exactly what; `providers` lists the agents rein knows by name.
 
+mod providers;
+mod registry;
+mod sdk;
+
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rein_harness::{
     AcpAgentConfigSource, is_home_relative_command, probe_acp_agent, resolve_acp_command,
 };
+use rein_managed_policy::ManagedPolicy;
 use rein_protocol::{
     AcpAgent, AcpAgentProbe, AcpAgentSpec, AcpWorkingDir, ProtoError, ProtoErrorCode,
 };
@@ -58,11 +66,40 @@ struct StoredAgent {
     /// a record written before the daemon asked.
     #[serde(default)]
     resumes: Option<bool>,
+    /// The variables the last registry install set by itself, as it set them.
+    /// A saved variable that still equals its entry here is a default the next
+    /// update may replace; any other is the person's. Never holds a value of
+    /// theirs. Empty for a record written before the daemon kept this.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    registry_env: BTreeMap<String, String>,
     /// Which configuration this is, for this run of the daemon: every add or
     /// edit takes a new one, so a fact remembered about an older
     /// configuration can tell it is stale. Not persisted.
     #[serde(skip)]
     revision: u64,
+    /// Whether the administrator's policy defines this agent. It is never
+    /// saved, changed or removed here.
+    #[serde(skip)]
+    managed: bool,
+}
+
+impl StoredAgent {
+    /// A configuration nothing is known about yet.
+    fn new(spec: AcpAgentSpec) -> Self {
+        Self {
+            spec,
+            version: None,
+            models: Vec::new(),
+            modes: Vec::new(),
+            efforts: Vec::new(),
+            current_model: None,
+            current_effort: None,
+            resumes: None,
+            registry_env: BTreeMap::new(),
+            revision: next_revision(),
+            managed: false,
+        }
+    }
 }
 
 /// The source of [`StoredAgent::revision`], shared by every agent list so a
@@ -77,8 +114,14 @@ fn next_revision() -> u64 {
 pub struct AcpAgentService {
     path: PathBuf,
     agents: Mutex<Vec<StoredAgent>>,
+    /// The person's agents the administrator's policy leaves out. They stay
+    /// in the file, and come back when the policy allows them again.
+    withheld: Vec<StoredAgent>,
+    policy: Arc<ManagedPolicy>,
     /// Fires after every saved change (an edit, or a probe's new result).
     changes: tokio::sync::broadcast::Sender<()>,
+    /// The public ACP registry and the installs made from it.
+    registry: registry::AcpRegistry,
 }
 
 fn invalid(message: impl Into<String>, hint: impl Into<String>) -> ProtoError {
@@ -88,13 +131,20 @@ fn invalid(message: impl Into<String>, hint: impl Into<String>) -> ProtoError {
 impl AcpAgentService {
     /// Loads the list from `data_dir`, treating a missing file as empty.
     pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
+        Self::open_managed(data_dir, &Arc::default())
+    }
+
+    /// [`Self::open`] on a computer an administrator manages: their agents
+    /// come first, an agent of the person's under the same id gives way, and
+    /// a policy without user agents leaves out all of theirs.
+    pub fn open_managed(data_dir: &Path, policy: &Arc<ManagedPolicy>) -> anyhow::Result<Self> {
         let path = data_dir.join(FILE);
         let file: AgentsFile = crate::atomic_file::read_json(&path)?.unwrap_or_default();
         // A hand-edited file can hold an entry the add/update path would have
         // refused (a NUL in an argument, an empty command). Validate on load so
         // that entry is dropped here instead of panicking the spawn later.
         let mut seen = std::collections::HashSet::new();
-        let agents = file
+        let stored: Vec<StoredAgent> = file
             .agents
             .into_iter()
             .filter_map(|agent| match validated(agent.spec.clone()) {
@@ -129,10 +179,45 @@ impl AcpAgentService {
                 }
             })
             .collect();
+        let mut agents = Vec::new();
+        for spec in crate::managed_policy::providers::managed_agents(policy) {
+            let id = spec.id.clone();
+            let spec = validated(spec).map_err(|error| {
+                anyhow::anyhow!("the managed policy's agent `{id}`: {}", error.message)
+            })?;
+            agents.push(StoredAgent {
+                managed: true,
+                ..StoredAgent::new(spec)
+            });
+        }
+        let user_agents = crate::managed_policy::providers::allows_user_agents(policy);
+        let (theirs, withheld): (Vec<_>, Vec<_>) = stored.into_iter().partition(|agent| {
+            user_agents
+                && !agents
+                    .iter()
+                    .any(|managed| managed.spec.id == agent.spec.id)
+        });
+        agents.extend(theirs);
+        // Refresh the bundled driver after a daemon upgrade. No npm commands
+        // or vendor code run here, and a missing package can be repaired later.
+        for agent in &agents {
+            if let Err(error) = sdk::prepare(&path, &agent.spec) {
+                tracing::warn!(id = %agent.spec.id, %error, "could not refresh provider SDK driver");
+            }
+        }
+        // A withheld agent comes back with the policy, so its install stays.
+        let installs: Vec<AcpAgentSpec> = agents
+            .iter()
+            .chain(&withheld)
+            .map(|agent| agent.spec.clone())
+            .collect();
         Ok(Self {
             path,
             agents: Mutex::new(agents),
+            withheld,
+            policy: Arc::clone(policy),
             changes: tokio::sync::broadcast::channel(16).0,
+            registry: registry::AcpRegistry::open(data_dir, &installs),
         })
     }
 
@@ -151,28 +236,36 @@ impl AcpAgentService {
 
     /// Adds one agent. The id must not be in use.
     pub fn add(&self, spec: AcpAgentSpec) -> Result<AcpAgent, ProtoError> {
+        self.insert(spec, BTreeMap::new(), |_| Ok(()))
+    }
+
+    /// [`Self::add`], when `check` accepts the list as it is at that moment.
+    fn insert(
+        &self,
+        spec: AcpAgentSpec,
+        registry_env: BTreeMap<String, String>,
+        check: impl FnOnce(&[StoredAgent]) -> Result<(), ProtoError>,
+    ) -> Result<AcpAgent, ProtoError> {
+        if !crate::managed_policy::providers::allows_user_agents(&self.policy) {
+            return Err(self.refused("ACP agents"));
+        }
         let spec = validated(spec)?;
         let mut agents = lock(&self.agents);
+        check(&agents)?;
         if agents.iter().any(|agent| agent.spec.id == spec.id) {
             return Err(invalid(
                 format!("an ACP agent with id `{}` already exists", spec.id),
                 "Choose another instance id, or edit the existing agent.",
             ));
         }
+        sdk::prepare_for_save(&self.path, &spec)?;
         let mut next = agents.clone();
         next.push(StoredAgent {
-            spec,
-            version: None,
-            models: Vec::new(),
-            modes: Vec::new(),
-            efforts: Vec::new(),
-            current_model: None,
-            current_effort: None,
-            resumes: None,
-            revision: next_revision(),
+            registry_env,
+            ..StoredAgent::new(spec)
         });
         // Persist first: a failed save must leave the live list unchanged.
-        save(&self.path, &next)?;
+        self.save(&next)?;
         let added = view(next.last().expect("the agent was just pushed"));
         *agents = next;
         let _ = self.changes.send(());
@@ -181,6 +274,18 @@ impl AcpAgentService {
 
     /// Replaces one agent's configuration.
     pub fn update(&self, id: &str, spec: AcpAgentSpec) -> Result<AcpAgent, ProtoError> {
+        self.replace(id, spec, None, |_| Ok(()))
+    }
+
+    /// [`Self::update`], when `check` accepts the list as it is at that moment.
+    /// A registry install also says which variables it set by itself.
+    fn replace(
+        &self,
+        id: &str,
+        spec: AcpAgentSpec,
+        registry_env: Option<BTreeMap<String, String>>,
+        check: impl FnOnce(&[StoredAgent]) -> Result<(), ProtoError>,
+    ) -> Result<AcpAgent, ProtoError> {
         let spec = validated(spec)?;
         if spec.id != id {
             return Err(invalid(
@@ -189,9 +294,14 @@ impl AcpAgentService {
             ));
         }
         let mut agents = lock(&self.agents);
+        check(&agents)?;
         let Some(index) = agents.iter().position(|agent| agent.spec.id == id) else {
             return Err(not_found(id));
         };
+        if agents[index].managed {
+            return Err(self.refused(&format!("the agent `{id}`")));
+        }
+        sdk::prepare_for_save(&self.path, &spec)?;
         let mut next = agents.clone();
         // Any edit invalidates the version the old configuration reported: the
         // editor may have changed the command, its arguments, its environment
@@ -204,9 +314,12 @@ impl AcpAgentService {
         next[index].current_model = None;
         next[index].current_effort = None;
         next[index].resumes = None;
+        if let Some(registry_env) = registry_env {
+            next[index].registry_env = registry_env;
+        }
         next[index].spec = spec;
         next[index].revision = next_revision();
-        save(&self.path, &next)?;
+        self.save(&next)?;
         let updated = view(&next[index]);
         *agents = next;
         let _ = self.changes.send(());
@@ -216,15 +329,44 @@ impl AcpAgentService {
     /// Removes one agent. Threads keep their history and their stored events.
     pub fn remove(&self, id: &str) -> Result<(), ProtoError> {
         let mut agents = lock(&self.agents);
+        if agents
+            .iter()
+            .any(|agent| agent.managed && agent.spec.id == id)
+        {
+            return Err(self.refused(&format!("the agent `{id}`")));
+        }
         let mut next = agents.clone();
         next.retain(|agent| agent.spec.id != id);
         if next.len() == agents.len() {
             return Err(not_found(id));
         }
-        save(&self.path, &next)?;
+        self.save(&next)?;
         *agents = next;
         let _ = self.changes.send(());
         Ok(())
+    }
+
+    /// Saves the person's own agents: never the administrator's, and with
+    /// the ones the policy leaves out.
+    fn save(&self, agents: &[StoredAgent]) -> Result<(), ProtoError> {
+        let own: Vec<StoredAgent> = agents
+            .iter()
+            .filter(|agent| !agent.managed)
+            .chain(&self.withheld)
+            .cloned()
+            .collect();
+        save(&self.path, &own)
+    }
+
+    fn refused(&self, what: &str) -> ProtoError {
+        ProtoError::new(
+            ProtoErrorCode::Forbidden,
+            format!(
+                "{} manages {what} on this computer",
+                self.policy.organization().unwrap_or("An administrator")
+            ),
+            "Ask your administrator to change it",
+        )
     }
 
     /// Starts one agent, reports what it advertises, and stops it.
@@ -237,6 +379,7 @@ impl AcpAgentService {
         let Some(spec) = self.spec(id) else {
             return Err(not_found(id));
         };
+        sdk::prepare_for_save(&self.path, &spec)?;
         let fingerprint = spec_fingerprint(&spec);
         // The probe starts the agent, so its `op://` values are read for it
         // like for a session (ADR-151); the saved spec keeps the references.
@@ -313,7 +456,7 @@ impl AcpAgentService {
         agent.current_model = probe.current_model.clone();
         agent.current_effort = probe.current_effort.clone();
         agent.resumes = Some(probe.resumes);
-        if let Err(error) = save(&self.path, &next) {
+        if let Err(error) = self.save(&next) {
             tracing::warn!(error = %error.message, "could not persist an ACP agent's probe result");
         } else {
             *agents = next;
@@ -459,6 +602,8 @@ fn view(agent: &StoredAgent) -> AcpAgent {
         installed: path.is_some(),
         path: path.map(|path| path.display().to_string()),
         version: agent.version.clone(),
+        registry_id: rein_harness::acp_providers::registry_install_of(&agent.spec)
+            .map(str::to_owned),
         models: agent.models.clone(),
         modes: agent.modes.clone(),
         efforts: agent.efforts.clone(),
@@ -662,8 +807,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
 
     fn spec(id: &str) -> AcpAgentSpec {

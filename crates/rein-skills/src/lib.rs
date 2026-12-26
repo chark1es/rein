@@ -51,7 +51,7 @@ use rein_protocol::{
 use tokio::sync::{Notify, broadcast};
 
 pub use error::SkillError;
-pub use install::{ManagedMarker, SkillLayout, detect_layouts};
+pub use install::{HarnessAccess, ManagedMarker, SkillLayout, detect_layouts};
 pub use model::{SkillBundle, read_bundle};
 pub use sync::{LibrarySwitch, SkillSyncApi};
 
@@ -204,11 +204,23 @@ impl SkillsService {
         host: HostId,
         sync_api: Option<Arc<dyn SkillSyncApi>>,
     ) -> Result<Self, SkillError> {
+        Self::open_managed(data_dir, host, sync_api, &HarnessAccess::default()).await
+    }
+
+    /// [`Self::open`] on a managed computer: only the harnesses `access`
+    /// allows count as detected, and a pinned one by its pin alone.
+    pub async fn open_managed(
+        data_dir: &Path,
+        host: HostId,
+        sync_api: Option<Arc<dyn SkillSyncApi>>,
+        access: &HarnessAccess,
+    ) -> Result<Self, SkillError> {
         let home = home_dir().ok_or_else(|| {
             SkillError::InvalidSource("could not resolve the user home directory".to_owned())
         })?;
-        let mut service =
-            Self::with_layouts(data_dir, host, detect_layouts(&home, None), sync_api).await?;
+        let mut layouts = detect_layouts(&home, None);
+        access.apply(&mut layouts);
+        let mut service = Self::with_layouts(data_dir, host, layouts, sync_api).await?;
         service.skills_sh_lock = Some(install::skills_sh_lock(&home));
         *service.npx.get_mut().unwrap_or_else(|p| p.into_inner()) = skillssh::find_npx();
         Ok(service)
@@ -224,9 +236,22 @@ impl SkillsService {
         sync_api: Option<Arc<dyn SkillSyncApi>>,
         home: &Path,
     ) -> Result<Self, SkillError> {
-        let service =
-            Self::with_layouts(data_dir, host, install::sandbox_layouts(home), sync_api).await?;
-        Ok(service)
+        Self::open_sandbox_managed(data_dir, host, sync_api, home, &HarnessAccess::default()).await
+    }
+
+    /// [`Self::open_sandbox`] on a managed computer (see
+    /// [`Self::open_managed`]). A harness `access` says nothing about counts
+    /// as present, as in every sandbox.
+    pub async fn open_sandbox_managed(
+        data_dir: &Path,
+        host: HostId,
+        sync_api: Option<Arc<dyn SkillSyncApi>>,
+        home: &Path,
+        access: &HarnessAccess,
+    ) -> Result<Self, SkillError> {
+        let mut layouts = install::sandbox_layouts(home);
+        access.apply(&mut layouts);
+        Self::with_layouts(data_dir, host, layouts, sync_api).await
     }
 
     /// Opens the registry with explicit layouts (tests and alternate homes).
@@ -2817,6 +2842,60 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    /// Rows, readers and folders follow the policy: Claude Code is denied and
+    /// Codex's pinned program is missing, so a skill goes to neither.
+    #[tokio::test]
+    async fn a_managed_service_places_skills_only_for_harnesses_that_run() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let access = HarnessAccess {
+            allowed: Some(vec![HarnessKind::Codex, HarnessKind::Antigravity]),
+            programs: HashMap::from([(HarnessKind::Codex, home.path().join("gone"))]),
+        };
+        let service = SkillsService::open_sandbox_managed(
+            data.path(),
+            HostId::new("host_test"),
+            None,
+            home.path(),
+            &access,
+        )
+        .await
+        .unwrap();
+        assert_eq!(service.detected_harnesses(), vec![HarnessKind::Antigravity]);
+        for root in service.roots() {
+            assert!(
+                root.readers
+                    .iter()
+                    .all(|reader| *reader == HarnessKind::Antigravity),
+                "{root:?}"
+            );
+        }
+
+        let folder = make_skill(source.path(), "demo", "one");
+        let added = service
+            .add(
+                &SkillSource::LocalFolder {
+                    path: folder.display().to_string(),
+                },
+                &[HarnessKind::Antigravity],
+                None,
+            )
+            .await
+            .unwrap();
+        let summary = service.set_on(&added.id, true).await.unwrap();
+        for state in &summary.installs {
+            assert_eq!(
+                state.enabled,
+                state.harness == HarnessKind::Antigravity,
+                "{:?}",
+                state.harness
+            );
+        }
+        assert!(!home.path().join(".claude/skills/demo").exists());
+        assert!(!home.path().join(".codex/skills/demo").exists());
     }
 
     /// What rein recorded as placed at `path`, if anything.

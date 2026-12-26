@@ -45,7 +45,8 @@ pub(super) fn follow_up_text(message: &str) -> Result<String, SubagentError> {
 /// Who a follow-up's new run answers to (ADR-157): the mode it inherits from
 /// the calling turn, and the grant whose work it is.
 pub(super) struct RunAuthority {
-    /// The mode the run takes: the parent's now, never an earlier run's.
+    /// The mode the run takes: the parent's now, never an earlier run's,
+    /// held to the limit the child was launched with.
     pub(super) mode: RuntimeMode,
     /// The outside grant the calling turn ran under, when one did.
     pub(super) grant: Option<WorkGrant>,
@@ -67,7 +68,7 @@ impl SubagentManager {
     /// and the record follows the new turn. `admission` is the calling tool's
     /// turn, whose authority the new turn inherits, as a spawn's does; the
     /// person's request has none. Either way the run takes the parent's
-    /// mode as it is now.
+    /// mode as it is now, or the stricter one the child was launched with.
     pub async fn follow_up(
         &self,
         subagent_id: &SubagentId,
@@ -75,7 +76,8 @@ impl SubagentManager {
         admission: Option<rein_mcp::provider::ToolAdmission>,
     ) -> Result<SubagentView, SubagentError> {
         let message = follow_up_text(message)?;
-        let (remote, parent, origin) = {
+        super::moves::work::refuse_carried(subagent_id)?;
+        let (remote, parent, origin, launch) = {
             let records = self.inner.records.lock().await;
             let record = records
                 .get(subagent_id.as_str())
@@ -84,6 +86,7 @@ impl SubagentManager {
                 record.view.remote.is_some(),
                 record.view.parent_thread_id.clone(),
                 record.origin.clone(),
+                record.view.launch.clone(),
             )
         };
         if let Some(origin) = origin {
@@ -114,7 +117,10 @@ impl SubagentManager {
             ));
         }
         let authority = RunAuthority {
-            mode: super::inherited_mode(parent.runtime_mode, grant.as_ref()),
+            mode: super::launch::later_mode(
+                super::inherited_mode(parent.runtime_mode, grant.as_ref()),
+                &launch,
+            ),
             grant,
             owns_grant: false,
             replaces_binding: false,

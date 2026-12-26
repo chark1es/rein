@@ -211,6 +211,7 @@ pub(super) fn multipart_body(
     boundary: &str,
     model: &str,
     language: Option<&str>,
+    hint: Option<&str>,
     extension: &str,
     mime: &str,
     audio: &[u8],
@@ -228,6 +229,9 @@ pub(super) fn multipart_body(
     text_part("response_format", "json");
     if let Some(language) = language {
         text_part("language", language);
+    }
+    if let Some(hint) = hint {
+        text_part("prompt", hint);
     }
     let content_type = mime.split(';').next().unwrap_or(mime).trim();
     body.extend_from_slice(
@@ -255,17 +259,29 @@ impl TextGenerationService {
     /// `mime` is the blob's sniffed type. An empty transcript is a valid
     /// answer: the recording held no speech.
     pub async fn transcribe(&self, audio: &[u8], mime: &str) -> Result<String, DictationError> {
-        self.transcribe_within(audio, mime, TRANSCRIBE_TIMEOUT)
+        self.transcribe_hinted(audio, mime, None).await
+    }
+
+    /// [`Self::transcribe`] with words the recording may hold, which the
+    /// speech model then spells that way (`prompt` in OpenAI's API).
+    pub async fn transcribe_hinted(
+        &self,
+        audio: &[u8],
+        mime: &str,
+        hint: Option<&str>,
+    ) -> Result<String, DictationError> {
+        self.transcribe_within(audio, mime, hint, TRANSCRIBE_TIMEOUT)
             .await
     }
 
-    /// [`Self::transcribe`] with one deadline, `budget` from now, for the
+    /// [`Self::transcribe_hinted`] with one deadline, `budget` from now, for the
     /// whole provider call: sending the recording and reading the reply share
     /// it, so a slow provider never gets the budget twice.
     async fn transcribe_within(
         &self,
         audio: &[u8],
         mime: &str,
+        hint: Option<&str>,
         budget: Duration,
     ) -> Result<String, DictationError> {
         let deadline = tokio::time::Instant::now() + budget;
@@ -305,6 +321,7 @@ impl TextGenerationService {
             &boundary,
             &model,
             settings.language.as_deref(),
+            hint,
             extension,
             mime,
             audio,
@@ -702,13 +719,30 @@ mod tests {
             .await
             .expect("save");
         let result = service
-            .transcribe_within(&webm_bytes(), "video/webm", Duration::from_millis(500))
+            .transcribe_within(
+                &webm_bytes(),
+                "video/webm",
+                None,
+                Duration::from_millis(500),
+            )
             .await;
         assert!(
             matches!(result, Err(DictationError::Timeout)),
             "a provider slower than the budget is a timeout, got {result:?}"
         );
         server.abort();
+    }
+
+    #[test]
+    fn a_projects_words_go_out_as_the_prompt() {
+        let body = |hint| {
+            let bytes = multipart_body("b", "speech", None, hint, "webm", "audio/webm", b"x");
+            String::from_utf8(bytes).expect("text")
+        };
+        assert!(
+            body(Some("PostgreSQL, rein")).contains("name=\"prompt\"\r\n\r\nPostgreSQL, rein\r\n")
+        );
+        assert!(!body(None).contains("prompt"));
     }
 
     #[test]

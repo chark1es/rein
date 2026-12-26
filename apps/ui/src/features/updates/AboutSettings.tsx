@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
+import { ManagedPolicyRows } from "@/features/managedPolicy/ManagedPolicyRows";
 import { formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
 import type { AppUpdateState } from "@/lib/platform/appUpdate";
 import { updateShell } from "@/lib/platform/appUpdate";
@@ -27,7 +28,12 @@ export function aboutStatus(
   pending: "check" | "download" | "install" | null,
 ): string {
   const t = i18n.t.bind(i18n);
-  if (!update.enabled) return t("settings:about.disabled");
+  if (update.policyUnreadable) return t("settings:about.policyUnreadable");
+  if (!update.enabled) {
+    return update.managedBy
+      ? t("settings:about.managedOff", { organization: update.managedBy })
+      : t("settings:about.disabled");
+  }
   const ready = readyVersion(update);
   if (ready && pending === "install") return t("shell:update.restarting");
   if (ready && update.errorContext === "install") {
@@ -100,6 +106,7 @@ export function AboutSettings({ children }: { children?: ReactNode }) {
             <span className="q-num q-muted">{daemonVersion ?? "—"}</span>
           </div>
         </div>
+        <ManagedPolicyRows />
         <div className="q-field">
           <div className="lab">
             <div className="t">{t("about.updates")}</div>
@@ -190,12 +197,16 @@ export function AboutSettings({ children }: { children?: ReactNode }) {
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("about.checkAutomatically")}</div>
-          <div className="s">{t("about.checkAutomaticallyHint")}</div>
+          <div className="s">
+            {update.autoCheckLocked && update.managedBy
+              ? t("about.managedCheck", { organization: update.managedBy })
+              : t("about.checkAutomaticallyHint")}
+          </div>
         </div>
         <div className="ctl">
           <Switch
             checked={update.autoCheck}
-            disabled={!update.enabled}
+            disabled={!update.enabled || update.autoCheckLocked === true}
             aria-label={t("about.checkAutomaticallyLabel")}
             onCheckedChange={() => void setAutoCheck(!update.autoCheck)}
           />
@@ -209,6 +220,7 @@ export function AboutSettings({ children }: { children?: ReactNode }) {
           <span className="q-num q-muted">{daemonVersion ?? "—"}</span>
         </div>
       </div>
+      <ManagedPolicyRows />
       {children}
     </div>
   );

@@ -55,11 +55,12 @@ import { publishHostSwitches } from "@/lib/host-switch";
 import { setLocalePreference } from "@/lib/i18n";
 import { inboxForState, threadSection } from "@/lib/inbox";
 import { buildListItems, planDrop, resolveDropTarget } from "@/lib/threadDrop";
-import { resetThreadUndo, undoLatestThreadAction } from "@/lib/threadUndo";
+import { currentUndoNotice, resetThreadUndo, undoLatestThreadAction } from "@/lib/threadUndo";
 import { longThreadEvents } from "@/test/longThread";
 import { lastToast, shownToasts } from "@/test/toasts";
 import {
   applyEvent,
+  archiveThread,
   createThread,
   discardUnsentMessage,
   dropThread,
@@ -113,6 +114,8 @@ import {
   TAIL_TURNS,
   threadArrangeSupported,
   togglePin,
+  toggleSettle,
+  unarchiveThread,
   unpinThread,
   unsettleThread,
   WORKTREE_START_TIMEOUT_MS,
@@ -1416,6 +1419,64 @@ describe("stored lifecycle (ADR-056)", () => {
     expect(
       sent().filter((request) => !["list_threads", "get_thread"].includes(request.type)),
     ).toEqual([]);
+  });
+
+  it("restores an archived thread from the settle toggle, never un-settling it", async () => {
+    seed("thread_away", { settled_override: "settled", section: "settled" }, 6);
+    toggleSettle("thread_away");
+    seed(
+      "thread_away",
+      { settled_override: "settled", section: "settled", archived_at: "2026-01-01T00:00:00.000Z" },
+      6,
+    );
+    toggleSettle("thread_away");
+    await vi.waitFor(() => expect(sent()).toHaveLength(2));
+    expect(sent()).toEqual([
+      { type: "unsettle_thread", thread_id: "thread_away", restore: false },
+      { type: "unarchive_thread", thread_id: "thread_away" },
+    ]);
+  });
+
+  it("undoes an archive by restoring the thread, in the one Undo notice", async () => {
+    seed("thread_arch_a", {}, 6);
+    seed("thread_arch_b", {}, 6);
+    await archiveThread("thread_arch_a");
+    expect(lastToast()?.title).toBe("Archived 1 thread");
+    expect(lastToast()?.description).toBe("Find it in Settings → Threads.");
+    await archiveThread("thread_arch_b");
+    expect(lastToast()?.title).toBe("Archived 2 threads");
+    fake.request.mockClear();
+    expect(undoLatestThreadAction()).toBe(true);
+    await vi.waitFor(() => expect(sent()).toHaveLength(2));
+    expect(sent()).toEqual(
+      expect.arrayContaining([
+        { type: "unarchive_thread", thread_id: "thread_arch_a" },
+        { type: "unarchive_thread", thread_id: "thread_arch_b" },
+      ]),
+    );
+  });
+
+  it("archiving takes down an older Undo, and a later placement takes down the archive's", async () => {
+    seed("thread_arch", {}, 6);
+    await snoozeThread("thread_arch", "2999-01-01T00:00:00.000Z");
+    await archiveThread("thread_arch");
+    expect(currentUndoNotice()).toEqual({ action: "archived", count: 1 });
+    for (const act of [unarchiveThread, unsettleThread, pinThread]) {
+      await archiveThread("thread_arch");
+      expect(currentUndoNotice()).toEqual({ action: "archived", count: 1 });
+      await act("thread_arch");
+      expect(currentUndoNotice()).toBeNull();
+    }
+    await archiveThread("thread_arch");
+    await settleThread("thread_arch");
+    expect(currentUndoNotice()).toEqual({ action: "settled", count: 1 });
+  });
+
+  it("offers no Undo for an archive the daemon refused", async () => {
+    seed("thread_arch_refused", {}, 6);
+    fake.request.mockRejectedValueOnce(new Error("a turn is running"));
+    expect(await archiveThread("thread_arch_refused")).toBe(false);
+    expect(currentUndoNotice()).toBeNull();
   });
 
   it("offers no Undo for an action the daemon refused", async () => {

@@ -1174,6 +1174,14 @@ impl Forge for AzureDevOpsClient {
         crate::issues::azure::comment(&self.http, &self.api, repo, number, body).await
     }
 
+    async fn create_issue(
+        &self,
+        repo: &ForgeRepoRef,
+        issue: &rein_protocol::NewIssue,
+    ) -> Result<ForgeIssue> {
+        crate::issues::azure::create(&self.http, &self.api, repo, issue).await
+    }
+
     async fn update_issue(
         &self,
         repo: &ForgeRepoRef,

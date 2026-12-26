@@ -48,6 +48,7 @@ import {
 import { loadForgeContext } from "@/features/git-actions/useGitRepoState";
 import type { ForgeRepoRef, GitThreadStatus, ThreadSummary } from "@/gen";
 import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
+import { openExternalUrl } from "@/lib/platform/openExternal";
 import { pushToast, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -58,6 +59,9 @@ import { cn } from "@/lib/utils";
 function shownError(error: string, t: (key: "git.failed") => string): string {
   return error === NO_MESSAGE ? t("git.failed") : error;
 }
+
+/** Long enough to read what a half-finished open left behind. */
+const PARTIAL_TOAST_MS = 15_000;
 
 /**
  * Whether a dialog is on screen, for an answer that outlives it: an error with
@@ -805,12 +809,24 @@ export function CreatePullRequestDialog({
             }
           : null,
       );
-      pushToast({
-        title: t("pullRequest.opened", {
-          ref: `${pr.summary.repo.owner}/${pr.summary.repo.repo}#${pr.summary.number}`,
-        }),
-        variant: "success",
-      });
+      const ref = `${pr.summary.repo.owner}/${pr.summary.repo.repo}#${pr.summary.number}`;
+      if (draft && !pr.summary.draft) {
+        // The request exists, only not as a draft. The dialog still closes,
+        // so nobody opens it a second time from here.
+        const forge = forgeLabel(pr.summary.repo.forge);
+        pushToast({
+          title: t("pullRequest.openedNotDraft", { ref }),
+          description: t("pullRequest.notDraftHint", { forge }),
+          variant: "info",
+          ttlMs: PARTIAL_TOAST_MS,
+          action: {
+            label: t("gitButton.viewPr"),
+            onClick: () => void openExternalUrl(pr.summary.web_url),
+          },
+        });
+      } else {
+        pushToast({ title: t("pullRequest.opened", { ref }), variant: "success" });
+      }
       written.clear(sent);
       onPushed?.();
       onOpenChange(false);

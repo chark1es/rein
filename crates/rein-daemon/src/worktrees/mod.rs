@@ -19,10 +19,12 @@
 //! stored. Clearing removes checkouts from disk and, for owned entries, the
 //! `rein/` branch rein created.
 
+mod branch_naming;
 pub mod cleanup;
 pub mod create;
 pub(crate) mod git;
 pub(crate) mod ownership;
+mod remove_command;
 pub mod settings;
 mod store;
 #[cfg(test)]
@@ -129,6 +131,8 @@ struct Inner {
     /// This machine's worktree settings, for the location a clear's trash
     /// folder may sit in (ADR-208).
     settings: std::sync::Mutex<Option<Arc<settings::WorktreeSettingsStore>>>,
+    /// Approvals of the projects' own remove commands (ADR-280).
+    project_config: std::sync::Mutex<Option<Arc<crate::project_config::ProjectConfigStore>>>,
     closed: AtomicBool,
     /// The Settings listing, keyed by a fingerprint of everything it reads
     /// outside git (threads, their state, subagents, recorded observations):
@@ -496,6 +500,7 @@ impl WorktreeTracker {
                 terminals: std::sync::Mutex::new(None),
                 watcher: std::sync::Mutex::new(None),
                 settings: std::sync::Mutex::new(None),
+                project_config: std::sync::Mutex::new(None),
                 closed: AtomicBool::new(false),
                 // A listing that timed out or failed is never reused.
                 listing: Arc::new(Coalescer::with_reusable(LISTING_TTL, 4, |(_, complete)| {
@@ -515,6 +520,13 @@ impl WorktreeTracker {
         if let Some(location) = self.inner.location() {
             trash::sweep(&[location]);
         }
+    }
+
+    /// Installs the `rein.json` approvals, so a project's own approved remove
+    /// command removes the worktrees rein made for its threads (ADR-280).
+    /// Without them every worktree is removed by rein.
+    pub fn set_project_config(&self, store: Arc<crate::project_config::ProjectConfigStore>) {
+        *lock(&self.inner.project_config) = Some(store);
     }
 
     /// Installs the schedule service so an enabled task protects its thread's
@@ -1191,13 +1203,19 @@ impl Inner {
         let mut threads = Vec::new();
         for summary in self.threads.list_threads(&thread_filter()).await {
             let working_now = self.threads.working_without_grace(&summary.thread_id).await;
-            threads.push(ThreadInfo {
-                thread_id: summary.thread_id,
-                title: summary.title,
-                workspace: summary.workspace_path,
-                working: is_busy(summary.pinned, summary.agent_state, working_now),
-                last_activity: summary.last_activity,
-            });
+            let working = is_busy(summary.pinned, summary.agent_state, working_now);
+            // Its checkouts of other project folders (ADR-278) are its
+            // workspaces too: listed, and kept by a bulk clear.
+            let checkouts = self.threads.folder_checkouts(&summary.thread_id);
+            for workspace in std::iter::once(summary.workspace_path).chain(checkouts) {
+                threads.push(ThreadInfo {
+                    thread_id: summary.thread_id.clone(),
+                    title: summary.title.clone(),
+                    workspace,
+                    working,
+                    last_activity: summary.last_activity,
+                });
+            }
         }
         let mut stored = match self.store.load().await {
             Ok(stored) => stored,
@@ -1309,13 +1327,25 @@ impl Inner {
         let mut workspace_thread = false;
         let threads = self.threads.list_threads(&thread_filter()).await;
         let listed = PathBuf::from(&entry.path);
+        let threads: Vec<_> = threads
+            .into_iter()
+            .map(|summary| {
+                let checkouts = self.threads.folder_checkouts(&summary.thread_id);
+                (summary, checkouts)
+            })
+            .collect();
         let inside = tokio::task::spawn_blocking(move || {
             threads
                 .into_iter()
-                .filter(|summary| {
-                    let forms = workspace_forms(Path::new(&summary.workspace_path));
-                    workspace_inside(&forms, &listed) || workspace_inside(&forms, &target)
+                .filter(|(summary, checkouts)| {
+                    std::iter::once(&summary.workspace_path)
+                        .chain(checkouts)
+                        .any(|workspace| {
+                            let forms = workspace_forms(Path::new(workspace));
+                            workspace_inside(&forms, &listed) || workspace_inside(&forms, &target)
+                        })
                 })
+                .map(|(summary, _)| summary)
                 .collect::<Vec<_>>()
         })
         .await
@@ -2122,6 +2152,18 @@ const OPERATION_STATE: [&str; 8] = [
     "AUTO_MERGE",
 ];
 
+/// A move and a removal must agree on what counts as unfinished work.
+/// Refuse unreadable state and dangling links as well as ordinary markers.
+pub(crate) fn operation_idle(admin: &Path) -> bool {
+    admin.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+        && OPERATION_STATE.iter().all(|name| {
+            matches!(
+                admin.join(name).symlink_metadata(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        })
+}
+
 /// Refuses a registered checkout (existing or missing) whose own admin dir
 /// shows a git operation in progress. Blocking.
 ///
@@ -2136,15 +2178,8 @@ const OPERATION_STATE: [&str; 8] = [
 fn verify_no_operation(snapshot: &git::RegistrationSnapshot, path: &Path) -> Result<(), String> {
     let admins = own_admin_dirs(snapshot, path, OPERATION_IN_PROGRESS)?;
     for admin in admins {
-        if !admin.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        if !operation_idle(admin) {
             return Err(OPERATION_IN_PROGRESS.into());
-        }
-        for name in OPERATION_STATE {
-            match admin.join(name).symlink_metadata() {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                // Present, or unknown: either way not provably idle.
-                _ => return Err(OPERATION_IN_PROGRESS.into()),
-            }
         }
     }
     Ok(())
@@ -3026,6 +3061,7 @@ where
     inner.note_checkouts(&path).await;
     let data_dir = inner.data_dir.clone();
     let trash_roots = inner.trash_roots();
+    let project_config = lock(&inner.project_config).clone();
     // A shell left at its prompt in the checkout outlives the thread's view
     // (ADR-258) and would only make the clear say the folder is in use.
     let terminals = lock(&inner.terminals).clone();
@@ -3033,6 +3069,13 @@ where
         terminals.close_idle_in(Path::new(&path)).await;
     }
     match tokio::task::spawn_blocking(move || {
+        let prepared = remove_command::remove_first(
+            &entry,
+            force,
+            prepared,
+            project_config.as_ref(),
+            &commons,
+        )?;
         execute(
             &entry,
             force,

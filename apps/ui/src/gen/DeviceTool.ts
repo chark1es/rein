@@ -3,4 +3,4 @@
 /**
  * A command-line tool the device hub uses.
  */
-export type DeviceTool = "adb" | "emulator" | "simctl";
+export type DeviceTool = "adb" | "emulator" | "simctl" | "serve_sim" | "agent_device";

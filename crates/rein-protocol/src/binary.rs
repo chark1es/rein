@@ -10,7 +10,8 @@
 //! 3       1     kind        BinaryKind (1 = pty_output, 2 = pty_snapshot,
 //!                           3 = pty_input, 4 = blob_chunk, 5 = ack,
 //!                           6 = resize, 7 = tunnel_data,
-//!                           8 = tunnel_ack, 9 = device_frame, 10 = pty_snapshot_part)
+//!                           8 = tunnel_ack, 9 = device_frame, 10 = pty_snapshot_part,
+//!                           11 = browser_frame)
 //! 4       4     stream_id   u32
 //! 8       8     seq         u64, per-stream monotonic
 //! 16      ...   payload     rest of the message
@@ -158,6 +159,10 @@ pub enum BinaryKind {
     /// the slice's byte offset and the snapshot's total size as little-endian
     /// u32s ([`SNAPSHOT_PART_HEADER_LEN`] bytes), then the slice.
     PtySnapshotPart = 10,
+    /// One JPEG still of a watched tab of the computer's own browser, daemon
+    /// to client (ADR-283); `seq` counts the stills on that stream. The
+    /// client answers with an empty one carrying the `seq` it drew.
+    BrowserFrame = 11,
 }
 
 impl BinaryKind {
@@ -174,6 +179,7 @@ impl BinaryKind {
             8 => Some(Self::TunnelAck),
             9 => Some(Self::DeviceFrame),
             10 => Some(Self::PtySnapshotPart),
+            11 => Some(Self::BrowserFrame),
             _ => None,
         }
     }
@@ -295,6 +301,7 @@ mod tests {
             BinaryKind::TunnelData,
             BinaryKind::TunnelAck,
             BinaryKind::DeviceFrame,
+            BinaryKind::BrowserFrame,
         ] {
             let frame = BinaryFrame {
                 kind,

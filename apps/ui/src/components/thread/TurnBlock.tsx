@@ -23,6 +23,7 @@ import { McpAppSlot } from "@/features/mcpApps/McpAppSlot";
 import { SecretCard } from "@/features/secrets/SecretCard";
 import { placeSubagentLines } from "@/features/subagents/subagentRows";
 import { useRevealedTool } from "@/features/threadFind/store";
+import { ReadAloudButton } from "@/features/voice/ReadAloudButton";
 import type { AgentState, PlanStep, ProviderRetry, ThreadSummary } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { useSmoothText } from "@/hooks/use-smooth-text";
@@ -85,6 +86,7 @@ function AssistantMessage({
       {streaming ? null : (
         <div className="q-msg-foot">
           <MessageCopyButton text={item.text} />
+          <ReadAloudButton threadId={threadId} itemId={item.itemId} text={item.text} />
           {shareTitle !== undefined ? (
             <MessageShareButton text={item.text} title={shareTitle || undefined} />
           ) : null}

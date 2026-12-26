@@ -12,7 +12,7 @@
 //! costs one bounded read per request.
 //!
 //! A message a rewind removed is never a hit (ADR-263): it is gone from the
-//! thread, and the text edited away may be a secret.
+//! thread, and the text edited away may be a secret someone took back.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -267,7 +267,8 @@ pub async fn search(
     let mut found = 0usize;
     let mut cursor = before_seq;
     let mut scanned = 0usize;
-    // The turns rewinds removed from each thread a message matched in.
+    // The turns rewinds removed from each thread a message matched in, read
+    // once per thread.
     let mut removed: HashMap<ThreadId, HashSet<TurnId>> = HashMap::new();
     loop {
         if found >= limit || scanned >= MAX_SCANNED_MESSAGES {
@@ -296,7 +297,8 @@ pub async fn search(
                     unknown.insert(journal.removed_turns(&message.thread_id).await?)
                 }
             };
-            // An older message still in the thread can be its hit instead.
+            // Before the thread counts as seen: an older message still in the
+            // thread can be its hit instead.
             if rewound.contains(&message.turn_id) {
                 continue;
             }
@@ -401,6 +403,62 @@ mod tests {
                 },
                 at: None,
             }
+        }
+
+        /// A message of thread `th` in a turn of its own.
+        fn said(turn: &str, item_id: &str, role: MessageRole, text: &str) -> Event {
+            Event::ItemCompleted {
+                thread_id: ThreadId::new("th"),
+                turn_id: TurnId::new(turn),
+                item: Item::Message {
+                    item_id: item_id.to_owned(),
+                    role,
+                    text: text.to_owned(),
+                    attachments: Vec::new(),
+                },
+                at: None,
+            }
+        }
+
+        fn asked(turn: &str, item_id: &str, text: &str) -> Event {
+            said(turn, item_id, MessageRole::User, text)
+        }
+
+        fn replied(turn: &str, text: &str) -> Event {
+            said(turn, &format!("reply_{turn}"), MessageRole::Assistant, text)
+        }
+
+        fn started(turn: &str) -> Event {
+            Event::TurnStarted {
+                thread_id: ThreadId::new("th"),
+                turn_id: TurnId::new(turn),
+                started_at: Utc::now(),
+                harness: None,
+            }
+        }
+
+        /// The snippet a search of thread `th` answers, if it finds one.
+        async fn hit(journal: &SqliteJournal, query: &str, before: Option<u64>) -> Option<String> {
+            let page = search(journal, &visible(&["th"]), query, before, None)
+                .await
+                .unwrap();
+            assert!(page.hits.len() <= 1, "{page:?}");
+            page.hits.into_iter().next().map(|hit| hit.snippet)
+        }
+
+        /// The turns of `th` rewinds removed, sorted. The SQL reader and the
+        /// one a journal without SQL uses must agree.
+        async fn removed(journal: &SqliteJournal) -> Vec<String> {
+            let thread = ThreadId::new("th");
+            let turns = journal.removed_turns(&thread).await.unwrap();
+            let mut cuts = crate::rewind::TurnCuts::default();
+            for wire in journal.read_wire_since(&thread, 0).await.unwrap() {
+                cuts.apply(&wire.event);
+            }
+            assert_eq!(turns, cuts.into_removed());
+            let mut turns: Vec<String> = turns.iter().map(ToString::to_string).collect();
+            turns.sort();
+            turns
         }
 
         fn delta(thread: &str, text: &str) -> Event {
@@ -577,6 +635,117 @@ mod tests {
             append(&journal, "th_r", vec![rewound("th_r", "t1_prompt")]).await;
             assert!(found("hunter2").await.is_empty());
             assert!(found("alpha").await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn never_finds_a_message_that_was_edited_away() {
+            let journal = SqliteJournal::in_memory().await.unwrap();
+            append(
+                &journal,
+                "th",
+                vec![
+                    asked("t1", "u1", "deploy the kept plan"),
+                    started("t1"),
+                    replied("t1", "kept answer"),
+                    asked("t2", "u2", "deploy with hunter2"),
+                    started("t2"),
+                    replied("t2", "used hunter2 to deploy"),
+                ],
+            )
+            .await;
+            assert!(hit(&journal, "hunter2", None).await.is_some());
+            assert!(removed(&journal).await.is_empty());
+
+            append(
+                &journal,
+                "th",
+                vec![
+                    rewound("th", "u2"),
+                    // A row that arrives late does not bring its turn back.
+                    said("t2", "late", MessageRole::Assistant, "hunter2 again"),
+                ],
+            )
+            .await;
+            assert_eq!(removed(&journal).await, ["t2"]);
+            assert_eq!(hit(&journal, "hunter2", None).await, None);
+            // Nor does a cursor an app or an agent took before the edit.
+            for before in 1..10 {
+                assert_eq!(hit(&journal, "hunter2", Some(before)).await, None);
+            }
+            // The thread is still found by the older message it kept.
+            assert_eq!(
+                hit(&journal, "deploy", None).await.as_deref(),
+                Some("deploy the kept plan")
+            );
+
+            // What was sent after the edit is found, until it is edited too.
+            append(
+                &journal,
+                "th",
+                vec![asked("t3", "u3", "deploy with a vault")],
+            )
+            .await;
+            assert_eq!(
+                hit(&journal, "deploy", None).await.as_deref(),
+                Some("deploy with a vault")
+            );
+            append(&journal, "th", vec![rewound("th", "u3")]).await;
+            assert_eq!(removed(&journal).await, ["t2", "t3"]);
+            assert_eq!(hit(&journal, "vault", None).await, None);
+        }
+
+        #[tokio::test]
+        async fn keeps_the_reply_an_edited_prompt_was_queued_behind() {
+            let journal = SqliteJournal::in_memory().await.unwrap();
+            append(
+                &journal,
+                "th",
+                vec![
+                    asked("t1", "u1", "first"),
+                    started("t1"),
+                    // Queued while t1 ran, so it is journaled before t1's reply.
+                    asked("t2", "u2", "queued zebra"),
+                    replied("t1", "kept walrus"),
+                    started("t2"),
+                    replied("t2", "zebra done"),
+                    rewound("th", "u2"),
+                ],
+            )
+            .await;
+            assert_eq!(removed(&journal).await, ["t2"]);
+            assert_eq!(hit(&journal, "zebra", None).await, None);
+            assert_eq!(
+                hit(&journal, "walrus", None).await.as_deref(),
+                Some("kept walrus")
+            );
+        }
+
+        #[tokio::test]
+        async fn removes_later_turns_that_no_prompt_started() {
+            let journal = SqliteJournal::in_memory().await.unwrap();
+            append(
+                &journal,
+                "th",
+                vec![
+                    asked("t1", "u1", "first"),
+                    started("t1"),
+                    started("t2"),
+                    replied("t2", "kept walrus"),
+                    asked("t3", "u3", "second"),
+                    started("t3"),
+                    // The agent went on by itself.
+                    started("t4"),
+                    replied("t4", "zebra done"),
+                    rewound("th", "u3"),
+                ],
+            )
+            .await;
+            assert_eq!(removed(&journal).await, ["t3", "t4"]);
+            assert_eq!(hit(&journal, "zebra", None).await, None);
+            assert_eq!(
+                hit(&journal, "walrus", None).await.as_deref(),
+                Some("kept walrus")
+            );
         }
 
         #[tokio::test]

@@ -3,7 +3,11 @@ import { useTranslation } from "react-i18next";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import { type FieldSpec, useScopedSettings } from "@/features/settingsScope/resource";
+import {
+  type FieldSpec,
+  type ScopedSettings,
+  useScopedSettings,
+} from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote, ScopedSwitch } from "@/features/settingsScope/ScopedControls";
 import {
   AUTO_SETTLE_DEFAULT_DAYS,
@@ -134,16 +138,25 @@ function CountField({
   );
 }
 
+const INACTIVE_FIELD: FieldSpec<ThreadLifecycleSettings> = {
+  policyKey: "threads.autoSettleAfterDays",
+};
+const KEEP_FIELD: FieldSpec<ThreadLifecycleSettings> = {
+  policyKey: "threads.keepPullRequests",
+};
 /** Settling on a merge: a daemon from ADR-056's fourth lifecycle version on. */
 const MERGE_FIELD: FieldSpec<ThreadLifecycleSettings> = {
+  policyKey: "threads.settleOnMerge",
   supports: (slice) => slice.threadLifecycle >= 4,
 };
 /** Continuing after restarts: a daemon whose hello says how it is set (ADR-117). */
 const RESTART_FIELD: FieldSpec<ThreadLifecycleSettings> = {
+  policyKey: "threads.continueAfterRestart",
   supports: (slice) => slice.continueAfterRestart !== null,
 };
 /** Suggest next prompt: a daemon that sends the value at all (ADR-143). */
 const SUGGEST_FIELD: FieldSpec<ThreadLifecycleSettings> = {
+  policyKey: "threads.suggestNextPrompt",
   present: (value) => value.suggest_next_prompt !== undefined,
 };
 /** Keep awake: a daemon that can do it where it runs sends the value (ADR-262). */
@@ -156,6 +169,23 @@ const SUBAGENTS_FIELD: FieldSpec<ThreadLifecycleSettings> = {
 };
 
 /**
+ * Whether any computer in scope is new enough for the field. One whose
+ * administrator locks it has it too, though it is never a write target.
+ */
+function hasField(field: ScopedSettings<ThreadLifecycleSettings>): boolean {
+  return field.skipped.length < field.writable.length;
+}
+
+/** Who locks a setting on the computer in front, or `null` when it can be changed. */
+function useFrontManagedBy(policyKey: string): string | null {
+  return useApp((state) =>
+    state.managedPolicy?.locked_settings.includes(policyKey)
+      ? state.managedPolicy.organization
+      : null,
+  );
+}
+
+/**
  * Settings → Threads → Auto-settle: the daemon's machine-wide rules. They
  * run on the daemon every minute, so they apply while the apps are closed.
  * Settings edits them on the computers in its scope (ADR-159).
@@ -163,11 +193,14 @@ const SUBAGENTS_FIELD: FieldSpec<ThreadLifecycleSettings> = {
 export function AutoSettleSettings() {
   const { t } = useTranslation(["settings", "common"]);
   const scoped = useScopedSettings(lifecycleResource);
+  // An administrator locks each rule on its own, so each has its own targets.
+  const inactive = useScopedSettings(lifecycleResource, INACTIVE_FIELD);
+  const keep = useScopedSettings(lifecycleResource, KEEP_FIELD);
   // Settling on a merge needs a newer daemon: the switch shows, mixes and
   // writes only the computers that have it, and names the others (ADR-159).
   const merge = useScopedSettings(lifecycleResource, MERGE_FIELD);
-  const settlesFromPullRequests = merge.targets.length > 0;
-  const { value: settings, loading, saving, error, mixed, save } = scoped;
+  const settlesFromPullRequests = hasField(merge);
+  const { value: settings, loading, error, mixed } = scoped;
 
   if (scoped.writable.length === 0) {
     // Every computer in scope is older than ADR-056 (an unreachable one shows
@@ -204,8 +237,14 @@ export function AutoSettleSettings() {
       </div>
     );
   }
-  const days = settings.auto_settle_after_days;
-  const inactiveMixed = mixed((value) => value.auto_settle_after_days === null);
+  const days = inactive.value?.auto_settle_after_days ?? null;
+  const inactiveMixed = inactive.mixed((value) => value.auto_settle_after_days === null);
+  const inactiveDisabled = inactive.saving || !inactive.canEdit;
+  // Keeping threads with a pull request matters wherever inactive ones settle,
+  // also on a computer whose day count is locked.
+  const settlesInactive =
+    settings.auto_settle_after_days !== null ||
+    mixed((value) => value.auto_settle_after_days === null);
   return (
     <div className="q-group">
       <h2>{t("threads.autoSettle.title")}</h2>
@@ -215,55 +254,63 @@ export function AutoSettleSettings() {
           <div className="t">{t("threads.autoSettle.inactive")}</div>
           <div className="s">{t("threads.autoSettle.inactiveHint")}</div>
         </div>
-        <div className="ctl">
-          <ScopedSwitch
-            checked={days !== null}
-            mixed={inactiveMixed}
-            label={t("threads.autoSettle.inactive")}
-            disabled={saving}
-            onChange={(on) =>
-              void save({
-                auto_settle_after_days: on ? (days ?? AUTO_SETTLE_DEFAULT_DAYS) : null,
-              })
-            }
-          />
-        </div>
+        {inactive.value ? (
+          <div className="ctl">
+            <ScopedSwitch
+              checked={days !== null}
+              mixed={inactiveMixed}
+              label={t("threads.autoSettle.inactive")}
+              disabled={inactiveDisabled}
+              onChange={(on) =>
+                void inactive.save({
+                  auto_settle_after_days: on ? (days ?? AUTO_SETTLE_DEFAULT_DAYS) : null,
+                })
+              }
+            />
+          </div>
+        ) : null}
       </div>
       {days !== null || inactiveMixed ? (
-        <>
-          <div className="q-field">
-            <div className="lab">
-              <div className="t">{t("threads.autoSettle.days")}</div>
-              <div className="s">{t("threads.autoSettle.daysHint")}</div>
-            </div>
-            <div className="ctl">
-              <CountField
-                value={days ?? AUTO_SETTLE_DEFAULT_DAYS}
-                min={AUTO_SETTLE_MIN_DAYS}
-                max={AUTO_SETTLE_MAX_DAYS}
-                label={t("threads.autoSettle.days")}
-                unit={(count) => t("threads.autoSettle.daysUnit", { count })}
-                mixed={mixed((value) => value.auto_settle_after_days)}
-                disabled={saving}
-                onCommit={(next) => void save({ auto_settle_after_days: next })}
-              />
-            </div>
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("threads.autoSettle.days")}</div>
+            <div className="s">{t("threads.autoSettle.daysHint")}</div>
           </div>
+          <div className="ctl">
+            <CountField
+              value={days ?? AUTO_SETTLE_DEFAULT_DAYS}
+              min={AUTO_SETTLE_MIN_DAYS}
+              max={AUTO_SETTLE_MAX_DAYS}
+              label={t("threads.autoSettle.days")}
+              unit={(count) => t("threads.autoSettle.daysUnit", { count })}
+              mixed={inactive.mixed((value) => value.auto_settle_after_days)}
+              disabled={inactiveDisabled}
+              onCommit={(next) => void inactive.save({ auto_settle_after_days: next })}
+            />
+          </div>
+        </div>
+      ) : null}
+      <OutdatedNote computers={[]} readOnly={inactive.readOnly} />
+      {settlesInactive ? (
+        <>
           <div className="q-field">
             <div className="lab">
               <div className="t">{t("threads.autoSettle.keepPullRequests")}</div>
               <div className="s">{t("threads.autoSettle.keepPullRequestsHint")}</div>
             </div>
-            <div className="ctl">
-              <ScopedSwitch
-                checked={settings.keep_pull_requests}
-                mixed={mixed((value) => value.keep_pull_requests)}
-                label={t("threads.autoSettle.keepPullRequests")}
-                disabled={saving}
-                onChange={(next) => void save({ keep_pull_requests: next })}
-              />
-            </div>
+            {keep.value ? (
+              <div className="ctl">
+                <ScopedSwitch
+                  checked={keep.value.keep_pull_requests}
+                  mixed={keep.mixed((value) => value.keep_pull_requests)}
+                  label={t("threads.autoSettle.keepPullRequests")}
+                  disabled={keep.saving || !keep.canEdit}
+                  onChange={(next) => void keep.save({ keep_pull_requests: next })}
+                />
+              </div>
+            ) : null}
           </div>
+          <OutdatedNote computers={[]} readOnly={keep.readOnly} />
         </>
       ) : null}
       <div className="q-field">
@@ -283,12 +330,16 @@ export function AutoSettleSettings() {
             checked={settlesFromPullRequests && merge.value?.settle_on_merge === true}
             mixed={settlesFromPullRequests && merge.mixed((value) => value.settle_on_merge)}
             label={t("threads.autoSettle.merged")}
-            disabled={!settlesFromPullRequests || merge.value === null || merge.saving}
+            disabled={
+              !settlesFromPullRequests || merge.value === null || merge.saving || !merge.canEdit
+            }
             onChange={(next) => void merge.save({ settle_on_merge: next })}
           />
         </div>
       </div>
-      {settlesFromPullRequests ? <OutdatedNote computers={merge.skipped} /> : null}
+      {settlesFromPullRequests ? (
+        <OutdatedNote computers={merge.skipped} readOnly={merge.readOnly} />
+      ) : null}
       <p className="q-field-note">{t("threads.autoSettle.note")}</p>
     </div>
   );
@@ -302,7 +353,7 @@ export function AutoSettleSettings() {
 export function RestartSettings() {
   const { t } = useTranslation("settings");
   const restart = useScopedSettings(lifecycleResource, RESTART_FIELD);
-  const supported = restart.targets.length > 0;
+  const supported = hasField(restart);
   const { value: settings, saving, mixed } = restart;
   if (restart.writable.length === 0) return null;
   if (!supported) {
@@ -330,12 +381,12 @@ export function RestartSettings() {
             checked={enabled}
             mixed={mixed((value) => value.continue_after_restart !== false)}
             label={t("threads.restarts.continue")}
-            disabled={saving}
+            disabled={saving || !restart.canEdit}
             onChange={(next) => void restart.save({ continue_after_restart: next })}
           />
         </div>
       </div>
-      <OutdatedNote computers={restart.skipped} />
+      <OutdatedNote computers={restart.skipped} readOnly={restart.readOnly} />
     </div>
   );
 }
@@ -463,9 +514,9 @@ export function SuggestionSettings() {
   // A daemon that predates suggestions sends no value: it is named and left
   // out of the write. One still answering is written to, and shown once it has.
   const suggest = useScopedSettings(lifecycleResource, SUGGEST_FIELD);
-  const { value: settings, saving, mixed, writable, targets, skipped } = suggest;
+  const { value: settings, saving, mixed, writable, skipped } = suggest;
   if (writable.length === 0) return null;
-  if (targets.length === 0) {
+  if (!hasField(suggest)) {
     return (
       <div className="q-group">
         <h2>{t("threads.suggestions.title")}</h2>
@@ -489,12 +540,12 @@ export function SuggestionSettings() {
             checked={enabled}
             mixed={mixed((value) => value.suggest_next_prompt === true)}
             label={t("threads.suggestions.suggest")}
-            disabled={saving}
+            disabled={saving || !suggest.canEdit}
             onChange={(next) => void suggest.save({ suggest_next_prompt: next })}
           />
         </div>
       </div>
-      <OutdatedNote computers={skipped} />
+      <OutdatedNote computers={skipped} readOnly={suggest.readOnly} />
     </div>
   );
 }
@@ -549,6 +600,7 @@ export function ThreadGroupsSetting() {
   const computer = useApp((state) =>
     state.focus ? machineName(state.focus, state.machines[state.focus]?.name) : "",
   );
+  const managedBy = useFrontManagedBy("threads.groups");
   const [saving, setSaving] = useState(false);
   const older = enabled === null;
   return (
@@ -562,7 +614,7 @@ export function ThreadGroupsSetting() {
           <Switch
             checked={enabled === true}
             aria-label={t("labs.threadGroups")}
-            disabled={older || saving}
+            disabled={older || saving || managedBy !== null}
             onCheckedChange={async () => {
               // Only the switch is sent: every other lifecycle setting stays
               // as that computer stored it (ADR-145).
@@ -578,6 +630,9 @@ export function ThreadGroupsSetting() {
           ? t("labs.threadGroupsOlder", { computer })
           : t("labs.threadGroupsNote", { computer })}
       </p>
+      {managedBy !== null ? (
+        <p className="q-field-note">{t("managed.by", { organization: managedBy })}</p>
+      ) : null}
     </>
   );
 }
@@ -617,6 +672,7 @@ export function ThreadMovesSetting() {
   const computer = useApp((state) =>
     state.focus ? machineName(state.focus, state.machines[state.focus]?.name) : "",
   );
+  const managedBy = useFrontManagedBy("threads.moves");
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   async function save(next: boolean) {
@@ -650,13 +706,16 @@ export function ThreadMovesSetting() {
           <Switch
             aria-label={t("labs.threadMoves")}
             checked={enabled === true}
-            disabled={enabled == null || saving}
+            disabled={enabled == null || saving || managedBy !== null}
             onCheckedChange={() => void save(!enabled)}
           />
         </div>
       </div>
       {enabled === null ? (
         <p className="q-field-note">{t("labs.threadMovesOlder", { computer })}</p>
+      ) : null}
+      {managedBy !== null ? (
+        <p className="q-field-note">{t("managed.by", { organization: managedBy })}</p>
       ) : null}
       {failed ? (
         <p role="alert" className="q-field-note">

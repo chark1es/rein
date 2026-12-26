@@ -6,9 +6,9 @@
 //! persists the list in its data directory; these types are the wire shape the
 //! settings screen and the new-thread picker read.
 //!
-//! Nothing here downloads or manages an agent. A configured command is
-//! third-party code that runs with the daemon user's privileges, which is why
-//! every write needs the `admin` scope.
+//! A configured command is third-party code that runs with the daemon user's
+//! privileges, which is why every write needs the `admin` scope. Installing
+//! one from the public registry is in [`crate::provider_catalog`].
 
 use std::collections::BTreeMap;
 
@@ -77,6 +77,10 @@ pub struct AcpAgent {
     #[serde(default)]
     #[ts(optional)]
     pub version: Option<String>,
+    /// The ACP registry entry rein installed this agent from, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub registry_id: Option<String>,
     /// Models from the last successful probe, so a view-scoped device can
     /// offer them without starting the agent.
     #[serde(default)]

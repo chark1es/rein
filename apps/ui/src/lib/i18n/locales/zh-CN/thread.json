@@ -453,6 +453,8 @@
       "progress": "进度",
       "approvals": "审批",
       "inherited": "继承自父对话",
+      "limited": "最高为{{mode}}",
+      "role": "角色",
       "credential": "凭据",
       "sharedWithParent": "与父对话共享 · {{label}}",
       "openThread": "打开对话",
@@ -495,6 +497,16 @@
       "truncated": "较早的步骤已省略。",
       "empty": "暂无内容。",
       "unsupported": "OpenCode 尚未与 rein 共享其子代理的记录。该行仍保留其任务、进度和报告。"
+    },
+    "moved": {
+      "work": "工作成果",
+      "inThread": "已随此对话迁移",
+      "pushed": "不在此对话的分支中；已推送到 {{ref}}",
+      "pushedSomewhere": "不在此对话的分支中；已推送",
+      "leftBehind": "仅在 {{computer}} 上，不在此对话的分支中",
+      "missing": "对话迁移时其分支已不存在",
+      "unknown": "未知；它在 {{computer}} 上运行",
+      "note": "此子智能体在对话迁移到这里之前已完成。它的对话保留在 {{computer}} 上，因此无法在这里继续跟进。"
     },
     "followUp": {
       "label": "后续",
@@ -645,7 +657,12 @@
     "copied": "已复制",
     "quote": "引用到输入框",
     "share": "分享回复",
-    "shareFailed": "无法打开分享面板。请改为复制回复。"
+    "shareFailed": "无法打开分享面板。请改为复制回复。",
+    "readAloud": "朗读",
+    "readAloudStop": "停止朗读",
+    "readAloudFailed": "无法朗读",
+    "readAloudVoice": "请在 设置 → 语音 中换一个语音试试。",
+    "readAloudNothing": "这里没有可朗读的内容"
   },
   "find": {
     "label": "在线程中查找",
@@ -661,7 +678,8 @@
     "unreadable": "无法读取 rein.json。请在“设置 → 项目”中检查。",
     "trust": {
       "changed": "批准后已更改",
-      "untrusted": "尚未在此电脑上批准"
+      "untrusted": "尚未在此电脑上批准",
+      "worktreeCommands": "其工作树命令需要批准"
     },
     "reviewEllipsis": "检查 rein.json…",
     "review": "检查",
@@ -697,11 +715,21 @@
       "approve": "批准",
       "approveAndRun": "批准并运行 {{name}}"
     },
+    "worktree": {
+      "commands": "工作树命令",
+      "create": "创建工作树",
+      "createWhen": "为每个新的工作树线程代替 git worktree add",
+      "remove": "移除工作树",
+      "removeWhen": "在你移除 rein 为线程创建的工作树时运行",
+      "pending": "这些工作树命令不在你之前的批准范围内。只有在此处批准后才会运行。"
+    },
     "flags": {
       "worktreeCreate": "创建工作树时运行",
       "settle": "线程归档时运行",
       "stopOnSettle": "线程归档时停止",
-      "preview": "提供 {{url}}"
+      "preview": "提供 {{url}}",
+      "blocksFirstTurn": "第一条消息会等待它完成",
+      "opensPreview": "启动时打开 {{url}}"
     },
     "warning": {
       "unknown_field": "未知字段",

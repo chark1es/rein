@@ -1,11 +1,12 @@
 //! Durable multi-stage workflows (ADR-152).
 //!
 //! A workflow is a TOML file in the daemon's `workflows` folder that chains
-//! agent turns, shell commands, questions for the person and conditional
-//! stops. The daemon owns the definitions, the runs and every checkpoint;
-//! these types are the wire view of them. Clients start, answer, cancel and
-//! retry runs; they never send a definition, so a step's command only ever
-//! comes from a file on the computer itself.
+//! agent turns, shell commands, questions for the person, other workflows,
+//! durable waits, signals and conditional stops. The daemon owns the
+//! definitions, the runs and every checkpoint; these types are the wire view
+//! of them. Clients start, answer, signal, cancel and retry runs; they never
+//! send a definition, so a step's command only ever comes from a file on the
+//! computer itself.
 //!
 //! Workflows ship behind Settings → Labs → Workflows, per computer and off by
 //! default. While it is off, reads still answer (so the page can explain what
@@ -21,6 +22,15 @@ use crate::ids::ThreadId;
 
 /// Most runs one `Runs` request returns.
 pub const WORKFLOW_RUNS_PAGE_MAX: u32 = 200;
+
+/// Most tags a start request, or a definition file, may give.
+pub const WORKFLOW_TAGS_MAX: usize = 10;
+
+/// Longest run tag, in characters.
+pub const WORKFLOW_TAG_MAX_CHARS: usize = 64;
+
+/// Longest run subject, in characters.
+pub const WORKFLOW_SUBJECT_MAX_CHARS: usize = 200;
 
 /// A durable run id (`wfr_` followed by a UUID v7, so ids sort by start).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
@@ -81,6 +91,63 @@ pub enum WorkflowStepKind {
     Ask,
     /// End the run here.
     Stop,
+    /// Run another workflow as a child run and wait for it.
+    Workflow,
+    /// Wait for a length of time or until a moment.
+    Sleep,
+    /// Wait for a named signal with typed fields from outside the run.
+    Signal,
+}
+
+/// The type of one signal field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowSignalFieldKind {
+    /// Text.
+    String,
+    /// Any JSON number.
+    Number,
+    /// A whole number.
+    Integer,
+    /// `true` or `false`.
+    Boolean,
+    /// Any JSON value.
+    Json,
+}
+
+/// One field a signal carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkflowSignalField {
+    /// The field's key in the signal's payload.
+    pub name: String,
+    /// Its type.
+    pub kind: WorkflowSignalFieldKind,
+    /// Whether a signal without it is refused.
+    pub required: bool,
+}
+
+/// A signal a run is waiting for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkflowSignalWait {
+    /// The `signal` step.
+    pub step_id: String,
+    /// The signal's name, which a sender gives.
+    pub name: String,
+    /// The fields its payload takes, in name order.
+    pub fields: Vec<WorkflowSignalField>,
+    /// When the run started waiting.
+    pub waiting_since: DateTime<Utc>,
+    /// When the step stops waiting; never when absent.
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// The run and step that started a child run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkflowRunParent {
+    /// The parent run.
+    pub run_id: WorkflowRunId,
+    /// Its `workflow` step.
+    pub step_id: String,
 }
 
 /// One input on the start form.
@@ -110,6 +177,53 @@ pub struct WorkflowStepInfo {
     pub summary: String,
     /// Whether it carries an `if` condition.
     pub conditional: bool,
+    /// How often the step may run in all, when it retries on its own.
+    #[serde(default)]
+    #[ts(optional)]
+    pub attempts: Option<u32>,
+}
+
+/// Something that happens on a forge and can start a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowEventKind {
+    /// Someone opened an issue.
+    IssueOpened,
+    /// Someone opened a pull request.
+    PullRequestOpened,
+}
+
+impl WorkflowEventKind {
+    /// The spelling in files and in storage.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IssueOpened => "issue_opened",
+            Self::PullRequestOpened => "pull_request_opened",
+        }
+    }
+
+    /// Reads that spelling.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "issue_opened" => Self::IssueOpened,
+            "pull_request_opened" => Self::PullRequestOpened,
+            _ => return None,
+        })
+    }
+}
+
+/// The repository events a workflow starts on. The daemon looks for them with
+/// the forge account it already has; no webhook is involved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkflowEventTrigger {
+    /// The events.
+    pub events: Vec<WorkflowEventKind>,
+    /// The folder whose repository is watched, as the file gives it.
+    pub project: String,
+    /// That repository as `owner/name`, once the daemon has found it.
+    pub repo: Option<String>,
+    /// Why the last look failed, in plain words.
+    pub error: Option<String>,
 }
 
 /// One definition file, parsed or not.
@@ -149,6 +263,10 @@ pub struct WorkflowDefinition {
     pub next_run_at: Option<DateTime<Utc>>,
     /// Whether the file turns its webhook on.
     pub webhook: bool,
+    /// The repository events that start it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub events: Option<WorkflowEventTrigger>,
     /// How many runs may be active at once.
     pub concurrency: u32,
     /// Runs running or waiting for an answer.
@@ -165,7 +283,8 @@ pub enum WorkflowRunStatus {
     Queued,
     /// A step is running, or the next one is about to.
     Running,
-    /// An `ask` step waits for the person.
+    /// An `ask` step waits for the person, or a `signal` step for its signal.
+    /// The summary's `ask` or `signal` says which.
     Waiting,
     /// Every step finished.
     Succeeded,
@@ -222,11 +341,13 @@ pub enum WorkflowStepStatus {
     Pending,
     /// Running now.
     Running,
-    /// An `ask` waiting for the person.
+    /// An `ask` waiting for the person, a `signal` waiting for its signal, a
+    /// `sleep`, or a failed step waiting for its next attempt.
     Waiting,
     /// Finished and checkpointed.
     Succeeded,
-    /// Its `if` condition was false.
+    /// Its `if` condition was false, or its wait timed out and the file says
+    /// to carry on.
     Skipped,
     /// It ran and failed.
     Failed,
@@ -277,6 +398,14 @@ pub enum WorkflowTrigger {
     Schedule,
     /// A POST to the workflow's webhook path.
     Webhook,
+    /// A `workflow` step of another run.
+    Workflow,
+    /// An agent, through rein's own tools.
+    Agent,
+    /// An issue someone opened.
+    Issue,
+    /// A pull request someone opened.
+    PullRequest,
 }
 
 impl WorkflowTrigger {
@@ -286,6 +415,10 @@ impl WorkflowTrigger {
             Self::Manual => "manual",
             Self::Schedule => "schedule",
             Self::Webhook => "webhook",
+            Self::Workflow => "workflow",
+            Self::Agent => "agent",
+            Self::Issue => "issue",
+            Self::PullRequest => "pull_request",
         }
     }
 
@@ -295,6 +428,10 @@ impl WorkflowTrigger {
             "manual" => Self::Manual,
             "schedule" => Self::Schedule,
             "webhook" => Self::Webhook,
+            "workflow" => Self::Workflow,
+            "agent" => Self::Agent,
+            "issue" => Self::Issue,
+            "pull_request" => Self::PullRequest,
             _ => return None,
         })
     }
@@ -319,6 +456,10 @@ pub struct WorkflowAsk {
     pub choices: Vec<String>,
     /// When the run started waiting.
     pub asked_at: DateTime<Utc>,
+    /// When the question times out; never when absent.
+    #[serde(default)]
+    #[ts(optional)]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// One run in a list.
@@ -348,6 +489,27 @@ pub struct WorkflowRunSummary {
     pub updated_at: DateTime<Utc>,
     /// When it ended.
     pub finished_at: Option<DateTime<Utc>>,
+    /// What the run is about (`app@v2.7.0`), for lookup.
+    #[serde(default)]
+    #[ts(optional)]
+    pub subject: Option<String>,
+    /// The run's tags: the definition's, the start's and a parent run's.
+    #[serde(default)]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub tags: Vec<String>,
+    /// The run whose `workflow` step started this one.
+    #[serde(default)]
+    #[ts(optional)]
+    pub parent: Option<WorkflowRunParent>,
+    /// The signal it is waiting for.
+    #[serde(default)]
+    #[ts(optional)]
+    pub signal: Option<WorkflowSignalWait>,
+    /// When its current step moves on by itself: a sleep ends, the next
+    /// attempt starts or a wait times out.
+    #[serde(default)]
+    #[ts(optional)]
+    pub wake_at: Option<DateTime<Utc>>,
 }
 
 /// One step of one run.
@@ -368,12 +530,30 @@ pub struct WorkflowStepRun {
     pub exit_code: Option<i32>,
     /// An agent step's thread.
     pub thread_id: Option<ThreadId>,
-    /// Why it failed or was interrupted.
+    /// Why it failed or was interrupted. While a step waits for its next
+    /// attempt, why the last one failed.
     pub error: Option<String>,
     /// When it started.
     pub started_at: Option<DateTime<Utc>>,
     /// When it ended.
     pub finished_at: Option<DateTime<Utc>>,
+    /// Which attempt this is, from 1. Absent before the step starts.
+    #[serde(default)]
+    #[ts(optional)]
+    pub attempt: Option<u32>,
+    /// How often the step may run in all, when it retries on its own.
+    #[serde(default)]
+    #[ts(optional)]
+    pub attempts: Option<u32>,
+    /// When the step moves on by itself: a sleep ends, the next attempt
+    /// starts or a wait times out.
+    #[serde(default)]
+    #[ts(optional)]
+    pub wake_at: Option<DateTime<Utc>>,
+    /// A `workflow` step's child run.
+    #[serde(default)]
+    #[ts(optional)]
+    pub child_run_id: Option<WorkflowRunId>,
 }
 
 /// A run with every step.
@@ -425,6 +605,14 @@ pub enum WorkflowRequest {
         #[serde(default)]
         #[ts(optional = nullable)]
         limit: Option<u32>,
+        /// Only runs that carry every one of these tags.
+        #[serde(default)]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        tags: Vec<String>,
+        /// Only runs with exactly this subject.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        subject: Option<String>,
     },
     /// One run with its steps.
     Run {
@@ -441,6 +629,19 @@ pub enum WorkflowRequest {
         /// step only as environment variables or standard input.
         #[serde(default)]
         payload: BTreeMap<String, String>,
+        /// Tags on top of the definition's, up to [`WORKFLOW_TAGS_MAX`].
+        #[serde(default)]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        tags: Vec<String>,
+        /// What the run is about, in place of the definition's `subject`.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        subject: Option<String>,
+        /// The sender's own key for this start. The same key for the same
+        /// workflow answers with the run it already started.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        idempotency_key: Option<String>,
     },
     /// Answer a run's question.
     Answer {
@@ -451,7 +652,25 @@ pub enum WorkflowRequest {
         /// One of the step's choices.
         choice: String,
     },
-    /// Cancel a run: a running command is ended and an agent turn is stopped.
+    /// Send a run a signal one of its `signal` steps waits for, now or later.
+    Signal {
+        /// The run.
+        run_id: WorkflowRunId,
+        /// The signal's name.
+        name: String,
+        /// The signal's fields. They are checked against the types the
+        /// definition gives.
+        #[serde(default)]
+        #[ts(type = "Record<string, unknown>")]
+        payload: serde_json::Map<String, serde_json::Value>,
+        /// The sender's own id for this signal. Sending the same id again
+        /// changes nothing.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        signal_id: Option<String>,
+    },
+    /// Cancel a run: a running command is ended, an agent turn is stopped and
+    /// the runs it started are cancelled with it.
     Cancel {
         /// The run.
         run_id: WorkflowRunId,
@@ -477,19 +696,21 @@ pub enum WorkflowRequest {
 impl WorkflowRequest {
     /// The pairing scope a device needs.
     ///
-    /// Reading is `view`. Starting, answering, cancelling and retrying are
-    /// `approve`: the steps are fixed by a file on the computer, and the
-    /// request only supplies data or a decision, like answering an agent's
-    /// approval. The Labs switch and the webhook secret are `admin`.
+    /// Reading is `view`. Starting, answering, signalling, cancelling and
+    /// retrying are `approve`: the steps are fixed by a file on the computer,
+    /// and the request only supplies data or a decision, like answering an
+    /// agent's approval. The Labs switch and the webhook secret are `admin`.
     pub fn required_scope(&self) -> crate::connect::PairScope {
         use crate::connect::PairScope::{Admin, Approve, View};
         match self {
             Self::GetSettings | Self::List | Self::Runs { .. } | Self::Run { .. } | Self::Asks => {
                 View
             }
-            Self::Start { .. } | Self::Answer { .. } | Self::Cancel { .. } | Self::Retry { .. } => {
-                Approve
-            }
+            Self::Start { .. }
+            | Self::Answer { .. }
+            | Self::Signal { .. }
+            | Self::Cancel { .. }
+            | Self::Retry { .. } => Approve,
             Self::SetSettings { .. } | Self::WebhookUrl { .. } | Self::RotateWebhook { .. } => {
                 Admin
             }
@@ -536,6 +757,19 @@ mod tests {
             WorkflowRequest::Start {
                 workflow: "w".into(),
                 payload: BTreeMap::new(),
+                tags: Vec::new(),
+                subject: None,
+                idempotency_key: None,
+            }
+            .required_scope(),
+            PairScope::Approve
+        );
+        assert_eq!(
+            WorkflowRequest::Signal {
+                run_id: WorkflowRunId("wfr_1".into()),
+                name: "deployed".into(),
+                payload: serde_json::Map::new(),
+                signal_id: None,
             }
             .required_scope(),
             PairScope::Approve
@@ -565,8 +799,72 @@ mod tests {
             request,
             WorkflowRequest::Start {
                 workflow: "w".into(),
-                payload: BTreeMap::new()
+                payload: BTreeMap::new(),
+                tags: Vec::new(),
+                subject: None,
+                idempotency_key: None,
             }
         );
+    }
+
+    /// Requests and runs from a peer that predates tags, signals and child
+    /// runs still read.
+    #[test]
+    fn older_requests_and_runs_still_parse() {
+        let request: WorkflowRequest = serde_json::from_value(
+            serde_json::json!({ "type": "runs", "workflow": "w", "limit": 5 }),
+        )
+        .expect("runs");
+        assert_eq!(
+            request,
+            WorkflowRequest::Runs {
+                workflow: Some("w".into()),
+                limit: Some(5),
+                tags: Vec::new(),
+                subject: None,
+            }
+        );
+        let summary: WorkflowRunSummary = serde_json::from_value(serde_json::json!({
+            "run_id": "wfr_1", "workflow": "w", "title": "W", "version": 1,
+            "trigger": "manual", "status": "running", "current_step": "a",
+            "detail": null, "ask": null,
+            "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+            "finished_at": null
+        }))
+        .expect("summary");
+        assert!(summary.tags.is_empty());
+        assert_eq!(summary.subject, None);
+        assert_eq!(summary.parent, None);
+        assert_eq!(summary.signal, None);
+        let step: WorkflowStepRun = serde_json::from_value(serde_json::json!({
+            "id": "a", "kind": "shell", "summary": "ls", "status": "running",
+            "output": null, "exit_code": null, "thread_id": null, "error": null,
+            "started_at": null, "finished_at": null
+        }))
+        .expect("step");
+        assert_eq!(step.attempt, None);
+        assert_eq!(step.child_run_id, None);
+    }
+
+    #[test]
+    fn triggers_round_trip_their_stored_spelling() {
+        for trigger in [
+            WorkflowTrigger::Manual,
+            WorkflowTrigger::Schedule,
+            WorkflowTrigger::Webhook,
+            WorkflowTrigger::Workflow,
+            WorkflowTrigger::Agent,
+            WorkflowTrigger::Issue,
+            WorkflowTrigger::PullRequest,
+        ] {
+            assert_eq!(WorkflowTrigger::parse(trigger.as_str()), Some(trigger));
+        }
+        for kind in [
+            WorkflowEventKind::IssueOpened,
+            WorkflowEventKind::PullRequestOpened,
+        ] {
+            assert_eq!(WorkflowEventKind::parse(kind.as_str()), Some(kind));
+            assert_eq!(serde_json::json!(kind), serde_json::json!(kind.as_str()));
+        }
     }
 }

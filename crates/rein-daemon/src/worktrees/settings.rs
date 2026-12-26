@@ -9,7 +9,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
+use rein_managed_policy::{ManagedPolicy, Section};
 use rein_protocol::{MAX_CLEANUP_DAYS, WorktreeSettings};
+
+use crate::managed_policy::ManagedSettings;
 
 /// A validated `WorktreeSettings`, shared by the protocol edge and the
 /// worktree creator.
@@ -21,6 +24,8 @@ pub struct WorktreeSettingsStore {
     order: Arc<Mutex<SaveOrder>>,
     /// Held by one ordered save at a time, across its write and fsync.
     writing: Arc<Mutex<()>>,
+    /// What an administrator set for this machine.
+    managed: ManagedSettings,
 }
 
 /// Keeps saves in the order they were asked for, though each checks the
@@ -39,9 +44,17 @@ impl WorktreeSettingsStore {
     /// An unreadable or malformed file falls back to the defaults with a
     /// warning: a bad preference must not stop the daemon from starting.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
+        Self::open_managed(data_dir, &Arc::default())
+    }
+
+    /// [`Self::open`] on a computer an administrator manages. A policy value
+    /// that is no valid setting is an error: it cannot be enforced.
+    pub fn open_managed(data_dir: &Path, policy: &Arc<ManagedPolicy>) -> Result<Self, String> {
+        let managed = ManagedSettings::new(policy, Section::Worktrees);
         let path = data_dir.join("worktree-settings.json");
-        let value = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<WorktreeSettings>(&bytes) {
+        let stored = std::fs::read(&path);
+        let mut value = match &stored {
+            Ok(bytes) => match serde_json::from_slice::<WorktreeSettings>(bytes) {
                 // A value that no longer validates (saved before a check
                 // existed, or edited by hand) must not stop the daemon: the
                 // defaults are used and the next `set` fixes the file.
@@ -74,11 +87,18 @@ impl WorktreeSettingsStore {
                 WorktreeSettings::default()
             }
         };
+        if managed.active() {
+            value = managed
+                .effective(stored.as_deref().ok(), value)
+                .and_then(normalize)
+                .map_err(|error| format!("the managed policy: {error}"))?;
+        }
         Ok(Self {
             path,
             value: Arc::new(RwLock::new(value)),
             order: Arc::default(),
             writing: Arc::default(),
+            managed,
         })
     }
 
@@ -89,6 +109,7 @@ impl WorktreeSettingsStore {
             value: Arc::new(RwLock::new(WorktreeSettings::default())),
             order: Arc::default(),
             writing: Arc::default(),
+            managed: ManagedSettings::new(&Arc::default(), Section::Worktrees),
         }
     }
 
@@ -98,6 +119,14 @@ impl WorktreeSettingsStore {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Check administrator locks before a client request inspects the filesystem.
+    pub(crate) fn authorize(
+        &self,
+        settings: &WorktreeSettings,
+    ) -> Result<(), rein_protocol::ProtoError> {
+        self.managed.authorize(settings)
     }
 
     /// A ticket for one save, taken when the request arrives.
@@ -138,14 +167,25 @@ impl WorktreeSettingsStore {
     }
 
     /// Validates and saves new settings, returning what was saved.
+    ///
+    /// Without `naming` the stored choice stays: an app older than it saves
+    /// the settings it knows and must not clear the rest (ADR-280). The same
+    /// goes for `cleanup` (ADR-267).
     pub fn set(&self, mut settings: WorktreeSettings) -> Result<WorktreeSettings, String> {
-        // An older app does not know the cleanup, so it says nothing about it.
+        if settings.naming.is_none() {
+            settings.naming = self.get().naming;
+        }
         if settings.cleanup.is_none() {
             settings.cleanup = self.get().cleanup;
         }
         let settings = normalize(settings)?;
+        self.managed.check(&settings)?;
         if !self.path.as_os_str().is_empty() {
-            write_atomic(&self.path, &settings)?;
+            let bytes = self
+                .managed
+                .encode(&self.path, &settings)
+                .map_err(|error| format!("could not serialise worktree settings: {error}"))?;
+            write_atomic(&self.path, &bytes)?;
         }
         *self
             .value
@@ -168,6 +208,9 @@ fn normalize(mut settings: WorktreeSettings) -> Result<WorktreeSettings, String>
         }
     };
     validate_prefix(&settings.branch_prefix)?;
+    if let Some(naming) = &mut settings.naming {
+        super::branch_naming::normalize(naming)?;
+    }
     // Always sent, so a client knows this daemon has the cleanup (ADR-267).
     let cleanup = settings.cleanup.unwrap_or_default();
     if cleanup
@@ -242,15 +285,13 @@ pub fn expand_location(location: &str, home: Option<&Path>) -> Result<PathBuf, S
     Ok(PathBuf::from(location))
 }
 
-/// Writes `settings` to `path` through a temporary file beside it, so a reader
+/// Writes the settings' `bytes` to `path` through a temporary file beside it, so a reader
 /// sees either the old file or the new one.
-fn write_atomic(path: &Path, settings: &WorktreeSettings) -> Result<(), String> {
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
-    let bytes = serde_json::to_vec_pretty(settings)
-        .map_err(|error| format!("could not serialise worktree settings: {error}"))?;
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -266,7 +307,7 @@ fn write_atomic(path: &Path, settings: &WorktreeSettings) -> Result<(), String> 
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&temporary, path)?;
@@ -283,6 +324,43 @@ mod tests {
     use rein_protocol::WorktreeCleanup;
 
     use super::*;
+
+    #[test]
+    fn a_save_without_naming_keeps_the_stored_naming() {
+        use rein_protocol::{BranchNaming, BranchPrefixStyle};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = WorktreeSettingsStore::open(dir.path()).expect("open");
+        let naming = BranchNaming {
+            style: BranchPrefixStyle::Semantic,
+            instructions: Some(" ticket first ".into()),
+        };
+        store
+            .set(WorktreeSettings {
+                naming: Some(naming),
+                ..WorktreeSettings::default()
+            })
+            .expect("save");
+        // What an older app sends.
+        let saved = store
+            .set(WorktreeSettings {
+                branch_prefix: "team/".into(),
+                ..WorktreeSettings::default()
+            })
+            .expect("save");
+        let kept = saved.naming.expect("naming kept");
+        assert_eq!(kept.style, BranchPrefixStyle::Semantic);
+        assert_eq!(kept.instructions.as_deref(), Some("ticket first"));
+        let reopened = WorktreeSettingsStore::open(dir.path()).expect("open");
+        assert_eq!(reopened.get().naming, Some(kept));
+        // The person turns it off.
+        let cleared = store
+            .set(WorktreeSettings {
+                naming: Some(BranchNaming::default()),
+                ..WorktreeSettings::default()
+            })
+            .expect("save");
+        assert_eq!(cleared.naming, Some(BranchNaming::default()));
+    }
 
     #[test]
     fn saves_checked_out_of_order_still_end_as_the_last_one_asked_for() {

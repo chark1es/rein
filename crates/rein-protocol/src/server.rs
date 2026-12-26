@@ -14,7 +14,7 @@ use crate::subagents::SubagentView;
 use crate::terminal::{TerminalExitNotice, TerminalInfo, TerminalShell};
 
 /// The thread-lifecycle model this protocol speaks (ADR-056).
-pub const THREAD_LIFECYCLE: u32 = 5;
+pub const THREAD_LIFECYCLE: u32 = 6;
 
 fn legacy_thread_lifecycle() -> u32 {
     1
@@ -151,6 +151,13 @@ pub enum ServerFrame {
         /// What is saved now.
         appearance: crate::MachineAppearance,
     },
+    /// The computer's home-screen widgets changed (ADR-276), on the `hosts`
+    /// topic. Not replayed; a reconnecting client reads the list with
+    /// [`crate::ClientRequest::HomeWidgets`].
+    HomeWidgetsChanged {
+        /// The whole list.
+        view: crate::home_widgets::HomeWidgetsView,
+    },
     /// One harness's model list changed, outside the durable log.
     ///
     /// A reconnecting client re-reads every list with
@@ -226,6 +233,33 @@ pub enum ServerFrame {
         /// The new setting.
         settings: crate::browser::BrowserAgentSettings,
     },
+    /// The computer's own browser changed: its switch, a profile or a tab
+    /// (ADR-283), on the `hosts` topic. It carries no address or title; a
+    /// client that shows the browser reads it again.
+    ServerBrowserChanged {
+        /// The change's number, as in
+        /// [`crate::server_browser::ServerBrowserView::revision`].
+        #[ts(type = "number")]
+        revision: u64,
+    },
+    /// A tab of the computer's own browser this connection watched stopped
+    /// coming (ADR-283). Its stream id is not reused.
+    ServerBrowserStreamEnded {
+        /// The watch's stream id.
+        stream_id: u32,
+        /// Why.
+        reason: crate::server_browser::ServerBrowserStreamEnd,
+    },
+    /// An agent reads or changes this app's theme and sidebar. Answer it with
+    /// `app_appearance` `reply` and the same `call_id`. Not replayed: a call
+    /// waits only for the connection it was sent to.
+    AppAppearanceCall {
+        /// The call's id, unique on the daemon.
+        #[ts(type = "number")]
+        call_id: u64,
+        /// What to do.
+        op: crate::app_appearance::AppAppearanceOp,
+    },
     /// A tunnel this connection opened closed (ADR-158). Its stream id is
     /// not reused on the connection.
     TunnelClosed {
@@ -245,6 +279,17 @@ pub enum ServerFrame {
         /// [`crate::devices::DevicesSettingsView::revision`].
         #[ts(type = "number")]
         revision: u64,
+    },
+    /// An agent opened a device in its thread's Device tab, or closed it
+    /// (ADR-153), on the `hosts` topic. Not replayed: a listing's
+    /// [`crate::devices::DevicesView::open`] says what is open.
+    DevicePanel {
+        /// The agent's thread.
+        thread_id: ThreadId,
+        /// The device.
+        device_id: String,
+        /// `true` to show it, `false` to take it off the tab.
+        open: bool,
     },
     /// A device screen this connection watched stopped coming (ADR-153). Its
     /// stream id is not reused on the connection.
@@ -327,7 +372,9 @@ pub enum ResponseBody {
         /// `ThreadLifecycleSettings`. `4` settles threads from their linked
         /// pull requests' merges and closes, honouring `settle_on_merge`.
         /// `5` makes `CreateThread` idempotent by its `start_id` and echoes
-        /// the id on the new thread's summary (ADR-062).
+        /// the id on the new thread's summary (ADR-062). `6` adds
+        /// `ArchiveThread`, `UnarchiveThread` and `MarkThreadUnread`, and
+        /// `archived_at` on the summary (ADR-274).
         #[serde(default = "legacy_thread_lifecycle")]
         #[ts(as = "Option<u32>", optional)]
         thread_lifecycle: u32,
@@ -487,12 +534,50 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_servers: bool,
+        /// Whether the daemon answers `HomeWidgets` requests (ADR-276). An
+        /// older daemon omits it (`false`) and has no widgets to show.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        home_widgets: bool,
+        /// Whether the daemon answers `LocalSpeech` requests: speech models
+        /// it downloads and runs itself. An older daemon omits it (`false`).
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        local_speech: bool,
+        /// Whether the daemon answers `ProjectFolders` and reads the object
+        /// form of `CreateThread.worktree` (ADR-278). An older daemon omits
+        /// it (`false`); a client then offers the project's own folder only.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        project_folders: bool,
+        /// Whether the daemon answers `VoiceWords` (ADR-282). An older daemon
+        /// omits it (`false`); a client then dictates without a project's
+        /// spellings and offers no transcript cleanup.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        voice_words: bool,
         /// Whether the daemon answers `Browser` requests: the agent browser
         /// setting and hosting agents' tabs (ADR-148). An older daemon omits
         /// it (`false`); a client then says the computer needs an update.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         browser_agent: bool,
+        /// Whether the daemon answers `ServerBrowser` requests: a browser on
+        /// the computer itself (ADR-283). An older daemon omits it (`false`).
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        server_browser: bool,
+        /// Whether the daemon takes `AppAppearance` requests, so its agents
+        /// can read and change this app's theme and sidebar. An older daemon
+        /// omits it (`false`), and an app offers it nothing.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        app_appearance: bool,
+        /// The administrator's policy this computer runs under. Absent on an
+        /// unmanaged computer and from an older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        managed_policy: Option<crate::ManagedPolicySummary>,
         /// This machine's Labs → **Devices** switch, from a daemon that
         /// answers `Devices` requests and sends `device_frame` binary frames
         /// (ADR-153). Later changes come as [`ServerFrame::DevicesEnabled`] on
@@ -617,6 +702,14 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         idempotent_actions: bool,
+        /// Whether the daemon reads `SpawnSubagentRequest::launch`: a child's
+        /// title, role, stricter mode, plan mode, configured agent and
+        /// request id. An older daemon omits it (`false`) and would ignore
+        /// the field, so the child would run with more than was asked for; a
+        /// client never sends those choices there.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        subagent_launch: bool,
         /// Whether the daemon answers `ForgePrActions`, `ForgeActOnPr` and
         /// `StartOnPullRequest` (ADR-266). An older daemon omits it, and a
         /// client offers none of them.
@@ -802,6 +895,35 @@ pub enum ResponseBody {
     RewindPlan {
         /// The planned method and whether file restore is available.
         plan: crate::RewindPlan,
+    },
+    /// The home-screen widgets, answering `HomeWidgets` (ADR-276).
+    HomeWidgets {
+        /// The whole list.
+        view: crate::home_widgets::HomeWidgetsView,
+    },
+    /// The computer's speech models, answering `LocalSpeech`.
+    LocalSpeech {
+        /// The models, the choice and any download.
+        view: crate::local_speech::LocalSpeechView,
+    },
+    /// A project's other folders, answering `ProjectFolders` (ADR-278).
+    ProjectFolders {
+        /// The whole list.
+        view: crate::project_folders::ProjectFoldersView,
+    },
+    /// A project's spellings and the cleanup model, answering `VoiceWords`
+    /// (ADR-282).
+    VoiceWords {
+        /// The words as they are now.
+        view: crate::voice_words::VoiceWordsView,
+    },
+    /// This machine's free memory and CPU (`GetMachineCapacity`).
+    MachineCapacity {
+        /// The last sample; absent until the first one, or while the machine
+        /// cannot be read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        capacity: Option<crate::MachineCapacity>,
     },
     /// This computer's look after a `SetMachineAppearance` (ADR-150).
     MachineAppearance {
@@ -1148,6 +1270,56 @@ pub enum ResponseBody {
         /// The commits, oldest first.
         commits: crate::forge::ForgeCommits,
     },
+    /// What can be done to a PR now.
+    ForgePrLifecycle {
+        /// The actions and their options.
+        lifecycle: crate::pull_request_actions::ForgePrLifecycle,
+    },
+    /// A PR lifecycle action was performed.
+    ForgePrLifecycleApplied {
+        /// What it did.
+        outcome: crate::pull_request_actions::ForgePrActionOutcome,
+    },
+    /// What can be done to a PR's discussion now.
+    ForgePrReviewTools {
+        /// Permissions, reactions, reviewers and verdicts.
+        tools: crate::pull_request_review::ForgePrReviewTools,
+    },
+    /// Reviewers or labels a PR can get.
+    ForgePrChoices {
+        /// The list that was asked for; the other one is empty.
+        choices: crate::pull_request_review::ForgePrChoices,
+    },
+    /// A PR's discussion was changed.
+    ForgePrWritten {
+        /// What the change did.
+        written: crate::pull_request_review::ForgePrWritten,
+    },
+    /// The CI artifacts of one commit of a PR.
+    ForgePrArtifacts {
+        /// The artifacts and their commit.
+        artifacts: crate::pull_request_artifacts::ForgeArtifacts,
+    },
+    /// The files in one artifact.
+    ForgePrArtifactContents {
+        /// The files.
+        contents: crate::pull_request_artifacts::ForgeArtifactContents,
+    },
+    /// One part of a file in an artifact.
+    ForgePrArtifactChunk {
+        /// The part.
+        chunk: crate::pull_request_artifacts::ForgeArtifactChunk,
+    },
+    /// The stack a PR belongs to.
+    ForgePrStack {
+        /// The stack.
+        stack: crate::pull_request_stacks::ForgePrStack,
+    },
+    /// A stack was restacked, or its bottom layers merged.
+    ForgePrStackChanged {
+        /// What happened to each layer.
+        outcome: crate::pull_request_stacks::ForgeStackOutcome,
+    },
     /// A general comment was posted.
     ForgeCommentPosted {
         /// The new comment.
@@ -1205,6 +1377,11 @@ pub enum ResponseBody {
         /// The new comment.
         comment: crate::issues::ForgeIssueComment,
     },
+    /// This computer's saved issue filters, in name order.
+    IssueFilters {
+        /// Filters.
+        filters: Vec<crate::issues::SavedIssueFilter>,
+    },
     /// Connected Linear workspaces.
     LinearAccounts {
         /// Connections, oldest first.
@@ -1240,6 +1417,53 @@ pub enum ResponseBody {
     LinearIssueCommentPosted {
         /// The new comment.
         comment: crate::issues::LinearIssueComment,
+    },
+    /// Connected Jira Cloud accounts. Only a daemon that supports Jira answers
+    /// with this, so the capabilities travel here.
+    JiraAccounts {
+        /// Connections, oldest first.
+        accounts: Vec<crate::jira::JiraAccount>,
+        /// What Jira's tracker can do.
+        capabilities: crate::issues::ForgeIssueCapabilities,
+    },
+    /// Jira projects one connection can browse.
+    JiraProjects {
+        /// Projects, by key.
+        projects: Vec<crate::jira::JiraProject>,
+        /// The site has more projects than were read.
+        has_more: bool,
+    },
+    /// The Jira project attached to each rein project.
+    JiraProjectBindings {
+        /// Bindings.
+        bindings: Vec<crate::jira::JiraProjectBinding>,
+    },
+    /// Issue types a new Jira issue can have.
+    JiraIssueTypes {
+        /// Types, in Jira's order.
+        types: Vec<crate::jira::JiraIssueType>,
+    },
+    /// One page of Jira issues.
+    JiraIssues {
+        /// Matching issues.
+        issues: Vec<crate::jira::JiraIssueSummary>,
+        /// Cursor for the next page.
+        next_cursor: Option<String>,
+        /// The project is no longer on this computer, so writes are off.
+        read_only: bool,
+    },
+    /// One Jira issue with its comments and workflow moves.
+    JiraIssue {
+        /// Detail.
+        issue: crate::jira::JiraIssue,
+        /// The issue's Jira project is not attached to a project here, so
+        /// writes are off.
+        read_only: bool,
+    },
+    /// A comment was posted on a Jira issue.
+    JiraIssueCommentPosted {
+        /// The new comment, with the visibility Jira confirmed.
+        comment: crate::jira::JiraIssueComment,
     },
     /// One thread's linked issues, with their latest tracker state.
     ThreadIssues {
@@ -1711,6 +1935,21 @@ pub enum ResponseBody {
         /// The probe result.
         probe: crate::AcpAgentProbe,
     },
+    /// The agents rein knows by name, as this host has them.
+    ProviderCatalog {
+        /// In the order Settings shows them.
+        providers: Vec<crate::ProviderCatalogEntry>,
+    },
+    /// The public ACP registry, as it applies to this host.
+    AcpRegistry {
+        /// Listed agents, by name.
+        agents: Vec<crate::AcpRegistryAgent>,
+    },
+    /// What installing one registry agent would do.
+    AcpRegistryPlan {
+        /// The plan to confirm.
+        plan: crate::AcpRegistryPlan,
+    },
     /// Tracked git worktrees.
     Worktrees {
         /// Active first, then orphaned, then settled; newest first within each.
@@ -1840,7 +2079,8 @@ pub enum ResponseBody {
         /// The rewritten prompt.
         text: String,
     },
-    /// The text of one recording, from [`crate::ClientRequest::TranscribeAudio`].
+    /// The text of one recording, from [`crate::ClientRequest::TranscribeAudio`],
+    /// or a transcript cleaned up by [`crate::VoiceWordsRequest::Clean`].
     Transcription {
         /// What was said, trimmed. Empty when the recording held no speech.
         text: String,
@@ -2000,6 +2240,22 @@ pub enum ResponseBody {
         /// Whether this connection may change it.
         #[serde(default = "editable_by_default")]
         editable: bool,
+    },
+    /// The computer's own browser (ADR-283), answering `ServerBrowser`.
+    ServerBrowser {
+        /// The browser as this connection sees it.
+        view: crate::server_browser::ServerBrowserView,
+    },
+    /// The tab a `ServerBrowser` `open` opened.
+    ServerBrowserTab {
+        /// The tab, whose page may still be loading.
+        tab: crate::server_browser::ServerBrowserTab,
+    },
+    /// A tab is being watched, answering `ServerBrowser` `watch`. Stills
+    /// arrive as `browser_frame` binary frames on `stream_id`.
+    ServerBrowserWatch {
+        /// The binary stream id for this watch, unique on the connection.
+        stream_id: u32,
     },
     /// The agent browser setting (ADR-148).
     BrowserSettings {
@@ -2813,6 +3069,9 @@ mod tests {
                 project_config,
                 machine_appearance,
                 appearance,
+                home_widgets,
+                project_folders,
+                voice_words,
                 guarded_delete,
                 guarded_revert,
                 fs_search_cancel,
@@ -2824,9 +3083,11 @@ mod tests {
                 mcp_edits,
                 idempotent_actions,
                 pr_actions,
+                subagent_launch,
                 ..
             } => {
-                // ... and cannot act on a pull request (ADR-266).
+                // ... and ignores what a spawn says about the child's limits.
+                assert!(!subagent_launch);
                 assert!(!pr_actions);
                 // ... and cannot parse the MCP editor's create or update.
                 assert!(!mcp_edits);
@@ -2850,6 +3111,12 @@ mod tests {
                 assert!(!guarded_revert);
                 // ... and reads no rein.json (ADR-147).
                 assert!(!project_config);
+                // ... and keeps no home-screen widgets (ADR-276).
+                assert!(!home_widgets);
+                // ... and keeps one folder per project (ADR-278).
+                assert!(!project_folders);
+                // ... and keeps no spellings for dictation (ADR-282).
+                assert!(!voice_words);
                 // ... and keeps no computer colour (ADR-150).
                 assert!(!machine_appearance);
                 assert_eq!(appearance, crate::MachineAppearance::default());

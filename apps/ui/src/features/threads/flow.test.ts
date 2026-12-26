@@ -4,6 +4,8 @@ import type { ThreadSummary } from "@/gen";
 
 const actions = vi.hoisted(() => ({
   settle: vi.fn(async (_id: string) => true),
+  unarchive: vi.fn(async (_id: string) => true),
+  unsettle: vi.fn(async (_id: string) => true),
   /** When set, the settled projection arrives only after the request resolves. */
   delayProjection: false,
 }));
@@ -29,6 +31,8 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
   return {
     ...original,
     settleThread: vi.fn(settle),
+    unarchiveThread: actions.unarchive,
+    toggleSettle: actions.unsettle,
     settleThreads: vi.fn(async (ids: readonly string[]) => {
       const settled = new Set<string>();
       for (const id of ids) if (await settle(id)) settled.add(id);
@@ -285,6 +289,48 @@ describe("settle then next", () => {
     seed([], "a1");
     actions.settle.mockImplementation(async (id: string) => id !== "a1");
     await settleManyAndAdvance(["a1", "a2"]);
+    expect(routeId()).toBe("a1");
+  });
+});
+
+describe("the Settle shortcut on a thread that is put away", () => {
+  const settled = { settled_override: "settled", section: "settled" } as const;
+
+  beforeEach(() => {
+    actions.unarchive.mockClear();
+    actions.unsettle.mockClear();
+  });
+
+  it("restores an archived thread instead of un-settling it, and stays on it", () => {
+    seed([row("gone", { ...settled, archived_at: "2026-01-01T11:00:00.000Z" })], "gone");
+    runCommand("thread.settle");
+    expect(actions.unarchive).toHaveBeenCalledWith("gone");
+    expect(actions.unsettle).not.toHaveBeenCalled();
+    expect(actions.settle).not.toHaveBeenCalled();
+    expect(routeId()).toBe("gone");
+  });
+
+  it("un-settles a thread that is only settled", () => {
+    seed([row("done", settled)], "done");
+    runCommand("thread.settle");
+    expect(actions.unsettle).toHaveBeenCalledWith("done");
+    expect(actions.unarchive).not.toHaveBeenCalled();
+  });
+});
+
+describe("in a window for one conversation", () => {
+  afterEach(() => {
+    delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  });
+
+  it("settles and sends without moving on", async () => {
+    seed([], "a1");
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+      metadata: { currentWebview: { label: "conversation-0011223344556677" } },
+    };
+    expect(planSendAndNext("a1")).toBeNull();
+    await settleAndAdvance("a1");
+    expect(actions.settle).toHaveBeenCalledWith("a1");
     expect(routeId()).toBe("a1");
   });
 });

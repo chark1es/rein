@@ -19,17 +19,17 @@ use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axum::Json;
 use axum::body::Bytes;
+use axum::extract::connect_info::Connected;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{
     HeaderMap, StatusCode,
     header::{HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL},
 };
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Router, serve};
+use axum::{Extension, Json, Router, serve};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use rein_protocol::{
     BINARY_HEADER_LEN, BinaryFrame, BinaryKind, ClientFrame, ClientRequest, DeviceId, DeviceInfo,
@@ -53,6 +53,7 @@ use crate::remote::{RemoteAudit, SessionOrigin};
 use crate::terminal::{OpenSpec, QueryReply, TerminalManager, Viewer};
 use crate::threads::ThreadManager;
 
+mod cli_appearance;
 mod forward;
 mod handlers;
 mod thread_watch;
@@ -85,8 +86,16 @@ pub struct AppState {
     pub rewind_settings: Arc<crate::rewind::RewindSettingsStore>,
     /// This machine's Labs switch for git actions (fork pull requests).
     pub git_settings: Arc<crate::git_settings::GitSettingsStore>,
+    /// What this computer's administrator set.
+    pub managed_policy: Arc<rein_managed_policy::ManagedPolicy>,
     /// This computer's colour (ADR-150).
     pub machine_appearance: Arc<crate::machine_appearance::MachineAppearanceStore>,
+    /// Widgets agents made for the phone's home screen (ADR-276).
+    pub home_widgets: Arc<crate::home_widgets::HomeWidgetStore>,
+    /// Speech models this computer runs itself.
+    pub local_speech: Arc<crate::local_speech::LocalSpeechService>,
+    /// Each project's other repositories and folders (ADR-278).
+    pub project_folders: Arc<crate::project_folders::ProjectFolderService>,
     /// Secret cards and their delivered files (ADR-151).
     pub secret_requests: Arc<crate::secret_requests::SecretRequests>,
     /// Host inventory.
@@ -109,6 +118,8 @@ pub struct AppState {
     pub pr_links: Arc<crate::pr_links::PrLinkService>,
     /// Connected Linear workspaces, teams and issue reads.
     pub linear: Arc<crate::linear::LinearService>,
+    /// Connected Jira Cloud accounts, project bindings and issue work.
+    pub jira: Arc<crate::jira::JiraService>,
     /// Thread ↔ issue links.
     pub issue_links: Arc<crate::issue_links::IssueLinkService>,
     /// Skill registry, installers and connect sync (ADR-034, ADR-035).
@@ -177,6 +188,10 @@ pub struct AppState {
     pub local_servers: Arc<crate::local_servers::LocalServerService>,
     /// Agents using the built-in browser of a desktop app (ADR-148).
     pub browser_agent: Arc<crate::browser_agent::BrowserAgentService>,
+    /// The browser on this computer itself (ADR-283).
+    pub server_browser: Arc<crate::server_browser::ServerBrowserService>,
+    /// Apps whose theme and sidebar agents can read and change.
+    pub app_appearance: Arc<crate::app_appearance::AppAppearanceService>,
     /// Simulators, emulators and Android phones (ADR-153).
     pub device_hub: Arc<crate::devices::DeviceService>,
     /// Server boot time, for `/healthz`.
@@ -268,6 +283,7 @@ pub fn router(state: AppState) -> Router {
     let mcp = mcp_router(state.clone());
     core_routes()
         .route("/loopback-proof", get(loopback_proof))
+        .route(crate::cli::theme::PATH, post(cli_appearance::handle))
         .route("/webhooks/{secret}", post(webhook_post))
         .route("/webhooks/workflows/{secret}", post(workflow_webhook_post))
         .merge(guest_router())
@@ -324,7 +340,11 @@ fn operator_router(state: AppState, bound: SocketAddr) -> Router {
         .route("/webhooks/{secret}", post(webhook_post))
         .route("/webhooks/workflows/{secret}", post(workflow_webhook_post));
     let app = if serves_direct_guest(bound) {
-        app.merge(guest_router())
+        // These handlers each require a loopback peer, including when
+        // the local CLI reaches this socket via a wildcard bind.
+        app.route("/loopback-proof", get(loopback_proof))
+            .route(crate::cli::theme::PATH, post(cli_appearance::handle))
+            .merge(guest_router())
     } else {
         app
     };
@@ -1032,14 +1052,71 @@ pub(crate) fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     out
 }
 
+/// Both ends of an accepted connection, as the daemon's own socket has them.
+#[derive(Clone, Copy, Debug)]
+struct ConnectionEnds {
+    peer: SocketAddr,
+    /// The address the peer reached, which a wildcard bind does not say.
+    local: Option<SocketAddr>,
+}
+
+impl Connected<serve::IncomingStream<'_, TcpListener>> for ConnectionEnds {
+    fn connect_info(stream: serve::IncomingStream<'_, TcpListener>) -> Self {
+        Self {
+            peer: *stream.remote_addr(),
+            local: stream.io().local_addr().ok(),
+        }
+    }
+}
+
+/// Gives the handlers the peer address they ask for by its plain type.
+async fn with_peer_address(
+    ConnectInfo(ends): ConnectInfo<ConnectionEnds>,
+    mut request: Request,
+) -> Request {
+    request.extensions_mut().insert(ConnectInfo(ends.peer));
+    request
+}
+
+/// Signs a loopback proof for the one TCP connection it is given on.
+///
+/// `proof` is the `rein-loopback-proof-v1` tag, which covers everything else in
+/// the answer. A program that took the daemon's port can pass a challenge on to
+/// the real daemon, but only over a connection of its own: its two addresses
+/// differ from the ones the client sees, so the tag it gets back is no use.
+pub(crate) fn connection_proof(
+    token: &[u8],
+    nonce: &str,
+    client: SocketAddr,
+    daemon: SocketAddr,
+    proof: &str,
+) -> String {
+    // A dual-stack socket names an IPv4 peer as `::ffff:127.0.0.1`.
+    let plain = |addr: SocketAddr| SocketAddr::new(addr.ip().to_canonical(), addr.port());
+    hmac_sha256_hex(
+        token,
+        format!(
+            "rein-loopback-proof-v2:{nonce}:{}>{}:{proof}",
+            plain(client),
+            plain(daemon)
+        )
+        .as_bytes(),
+    )
+}
+
 /// Loopback-only challenge/response identity proof (ADR-179).
 ///
 /// Proves that the listener on `127.0.0.1:<port>` possesses this daemon's local
 /// access token and journal id before a client discloses the bearer token on
 /// `/ws` (initial connect or automatic redial). Never exposes the token itself.
+///
+/// `proof` alone says that a daemon answered, not that it is the other end of
+/// the client's connection. `connection_proof` says that too, for a client that
+/// goes on to use the same connection.
 async fn loopback_proof(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    ends: Option<Extension<ConnectInfo<ConnectionEnds>>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if !peer_is_loopback(peer) {
@@ -1096,19 +1173,22 @@ async fn loopback_proof(
         "rein-loopback-proof-v1:{nonce}:{journal_id}:{version}:{active_turns}:{running_installs}:{uptime_ms}"
     );
     let proof = hmac_sha256_hex(token.as_bytes(), payload.as_bytes());
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "ok",
-            "version": version,
-            "journal_id": journal_id,
-            "active_turns": active_turns,
-            "running_installs": running_installs,
-            "uptime_ms": uptime_ms,
-            "proof": proof,
-        })),
-    )
-        .into_response()
+    let mut answer = json!({
+        "status": "ok",
+        "version": version,
+        "journal_id": journal_id,
+        "active_turns": active_turns,
+        "running_installs": running_installs,
+        "uptime_ms": uptime_ms,
+        "proof": proof,
+    });
+    if let Some(Extension(ConnectInfo(ends))) = ends
+        && let Some(local) = ends.local
+    {
+        answer["connection_proof"] =
+            connection_proof(token.as_bytes(), nonce, ends.peer, local, &proof).into();
+    }
+    (StatusCode::OK, Json(answer)).into_response()
 }
 
 async fn ws_handler(
@@ -1982,6 +2062,16 @@ async fn create_thread_recorded(
             .worktrees
             .register_thread_worktree(&created.thread_id, &created.summary.workspace_path)
             .await;
+        // So are its checkouts of the project's other folders (ADR-278).
+        for checkout in state.manager.folder_checkouts(&created.thread_id) {
+            if let Err(error) = state.fs.allow_root(&checkout) {
+                tracing::warn!(%checkout, %error, "IDE root not authorised");
+            }
+            state
+                .worktrees
+                .register_thread_worktree(&created.thread_id, &checkout)
+                .await;
+        }
     }
     record_audit(
         state,
@@ -2064,6 +2154,7 @@ async fn handle_socket<S, E>(
     S: Sink<Message, Error = E> + Stream<Item = Result<Message, E>> + Unpin + Send + 'static,
     E: std::fmt::Debug + Send + 'static,
 {
+    let _open = crate::telemetry::connection_opened();
     let (sink, mut stream) = socket.split();
     let (tx, rx) = mpsc::channel::<Outbound>(OUTBOUND_CAPACITY);
     let (tunnel_tx, tunnel_rx) = mpsc::channel::<Outbound>(TUNNEL_QUEUE_CAPACITY);
@@ -2206,6 +2297,15 @@ async fn handle_socket<S, E>(
         .state
         .browser_agent
         .forget(connection.browser_connection);
+    // The tabs of the computer's own browser stay; only the stills end.
+    connection
+        .state
+        .server_browser
+        .forget(connection.browser_connection);
+    connection
+        .state
+        .app_appearance
+        .forget(connection.browser_connection);
     // Ends this connection's device watches, and with the last watcher a
     // device's capture loop (ADR-153).
     connection.devices.close();
@@ -2340,7 +2440,12 @@ impl Connection {
             return match self.accept_chunk(chunk) {
                 Ok(Some(assembled)) => self.handle_frame(&assembled).await,
                 Ok(None) => None,
-                Err(error) => Some(error_frame(id, error)),
+                Err(error) => {
+                    let mut timer = crate::telemetry::RequestTimer::start();
+                    let reply = refused(&mut timer, id, error);
+                    timer.finish(true);
+                    Some(reply)
+                }
             };
         }
         self.handle_frame(text).await
@@ -2392,10 +2497,24 @@ impl Connection {
     }
 
     async fn handle_frame(&mut self, text: &str) -> Option<String> {
+        let mut timer = crate::telemetry::RequestTimer::start();
+        // Keep the full request dispatcher out of every caller's future,
+        // including connections that handle both ordinary and chunked frames.
+        let reply = Box::pin(self.answer_frame(text, &mut timer)).await;
+        timer.finish(reply.is_some());
+        reply
+    }
+
+    async fn answer_frame(
+        &mut self,
+        text: &str,
+        timer: &mut crate::telemetry::RequestTimer,
+    ) -> Option<String> {
         let frame: ClientFrame = match serde_json::from_str(text) {
             Ok(frame) => frame,
             Err(error) => {
-                return Some(error_frame(
+                return Some(refused(
+                    timer,
                     0,
                     ProtoError::new(
                         ProtoErrorCode::InvalidRequest,
@@ -2408,6 +2527,7 @@ impl Connection {
         let id = frame.id;
         let reply_id = id;
         let body = frame.body;
+        timer.name(&body);
         // A thread page and the thread list are the bulk the daemon composes;
         // their replies may be compressed on a paired session (ADR-211).
         self.bulk_reply = matches!(
@@ -2420,7 +2540,8 @@ impl Connection {
         }
 
         if !self.hello_done && !matches!(&body, ClientRequest::Hello { .. }) {
-            return Some(error_frame(
+            return Some(refused(
+                timer,
                 id,
                 ProtoError::new(
                     ProtoErrorCode::Unauthorized,
@@ -2444,13 +2565,13 @@ impl Connection {
                 None,
                 serde_json::json!({"needs": body.required_scope().as_str()}),
             );
-            return Some(error_frame(id, error));
+            return Some(refused(timer, id, error));
         }
 
         // An action the client may send again after a dropped connection
         // runs once for its id (ADR-210).
         if let ClientRequest::Once { action_id, request } = body {
-            return Some(self.handle_once(id, action_id, *request).await);
+            return Some(self.handle_once(id, action_id, *request, timer).await);
         }
 
         // Text generation can take tens of seconds. Run it in its own task so
@@ -2557,11 +2678,28 @@ impl Connection {
             return None;
         }
 
+        // A browser takes seconds to start and a page to answer (ADR-283).
+        // Inputs join their tab's queue here, in the order they came.
+        if handlers::server_browser::defers_reply(&body) {
+            handlers::server_browser::spawn_deferred(
+                id,
+                body,
+                handlers::server_browser::Deferred {
+                    state: self.state.clone(),
+                    origin: self.origin.clone(),
+                    connection: self.browser_connection,
+                    tx: self.tx.clone(),
+                    frame_limit: self.frame_limit(),
+                },
+            );
+            return None;
+        }
+
         // Adding a skills.sh package runs the skills CLI, which downloads;
         // answer it from its own task so this socket keeps serving frames.
         if let Some(host) = handlers::skills::defers_reply(&body) {
             if let Some(error) = self.local_host_error(host) {
-                return Some(error_frame(id, error));
+                return Some(refused(timer, id, error));
             }
             let skills = Arc::clone(&self.state.skills);
             let tx = self.tx.clone();
@@ -2581,7 +2719,7 @@ impl Connection {
         // task so this socket keeps serving frames (ADR-125).
         if let Some(host) = git_backed_fs_host(&body) {
             if let Some(error) = self.local_host_error(host) {
-                return Some(error_frame(id, error));
+                return Some(refused(timer, id, error));
             }
             let fs = Arc::clone(&self.state.fs);
             let tx = self.tx.clone();
@@ -2707,6 +2845,70 @@ impl Connection {
                 });
                 return None;
             }
+            // A PR action is several forge calls, and a merge can wait for the
+            // forge to work out whether it is allowed.
+            Some(_) if handlers::pr_actions::defers_reply(&body) => {
+                let state = self.state.clone();
+                let origin = self.origin.clone();
+                let tx = self.tx.clone();
+                let frame_limit = self.frame_limit();
+                tokio::spawn(async move {
+                    let frame =
+                        match handlers::pr_actions::handle_deferred(&state, &origin, body).await {
+                            Ok(body) => response_frame(id, body, frame_limit),
+                            Err(error) => error_frame(id, error),
+                        };
+                    let _ = tx.send(Outbound::Text(frame)).await;
+                });
+                return None;
+            }
+            // A restack fetches, rebases and pushes; a stack merge is one
+            // guarded merge after the other.
+            Some(_) if handlers::pr_stacks::defers_reply(&body) => {
+                let state = self.state.clone();
+                let origin = self.origin.clone();
+                let tx = self.tx.clone();
+                let frame_limit = self.frame_limit();
+                tokio::spawn(async move {
+                    let frame =
+                        match handlers::pr_stacks::handle_deferred(&state, &origin, body).await {
+                            Ok(body) => response_frame(id, body, frame_limit),
+                            Err(error) => error_frame(id, error),
+                        };
+                    let _ = tx.send(Outbound::Text(frame)).await;
+                });
+                return None;
+            }
+            // Opening an artifact downloads it from the forge.
+            Some(_) if handlers::pr_artifacts::defers_reply(&body) => {
+                let state = self.state.clone();
+                let tx = self.tx.clone();
+                let frame_limit = self.frame_limit();
+                tokio::spawn(async move {
+                    let frame = match handlers::pr_artifacts::handle_deferred(&state, body).await {
+                        Ok(body) => response_frame(id, body, frame_limit),
+                        Err(error) => error_frame(id, error),
+                    };
+                    let _ = tx.send(Outbound::Text(frame)).await;
+                });
+                return None;
+            }
+            // So is a review: every line comment can be a request of its own.
+            Some(_) if handlers::pr_review::defers_reply(&body) => {
+                let state = self.state.clone();
+                let origin = self.origin.clone();
+                let tx = self.tx.clone();
+                let frame_limit = self.frame_limit();
+                tokio::spawn(async move {
+                    let frame =
+                        match handlers::pr_review::handle_deferred(&state, &origin, body).await {
+                            Ok(body) => response_frame(id, body, frame_limit),
+                            Err(error) => error_frame(id, error),
+                        };
+                    let _ = tx.send(Outbound::Text(frame)).await;
+                });
+                return None;
+            }
             Some(_) if handlers::acp_agents::defers_reply(&body) => {
                 let state = self.state.clone();
                 let tx = self.tx.clone();
@@ -2790,9 +2992,20 @@ impl Connection {
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
                             local_servers: true,
+                            home_widgets: true,
+                            local_speech: true,
+                            project_folders: true,
+                            voice_words: true,
                             browser_agent: true,
+                            server_browser: true,
+                            app_appearance: true,
+                            managed_policy: crate::managed_policy::summary(
+                                &self.state.managed_policy,
+                            ),
                             devices: Some(self.state.device_hub.settings().enabled),
-                            host_load: Some(self.state.host_load.current()),
+                            host_load: Some(crate::host_load::HostLoadService::told(
+                                self.state.host_load.current(),
+                            )),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
                             thread_moves: if crate::remote::account_or_admin(
                                 &self.state.devices,
@@ -2818,6 +3031,7 @@ impl Connection {
                             mcp_edits: true,
                             thread_tail: true,
                             idempotent_actions: true,
+                            subagent_launch: true,
                             pr_actions: true,
                         })
                     }
@@ -3105,12 +3319,15 @@ impl Connection {
                     settings: self.state.git_settings.get(),
                 }),
                 ClientRequest::SetGitForkPrsEnabled { enabled } => {
-                    match self.state.git_settings.set_fork_prs(enabled) {
-                        Ok(settings) => Ok(ResponseBody::GitSettings { settings }),
-                        Err(error) => Err(ProtoError::plain(
-                            ProtoErrorCode::Internal,
-                            format!("could not save the fork pull request switch: {error}"),
-                        )),
+                    match self.state.git_settings.authorize_fork_prs(enabled) {
+                        Err(refusal) => Err(refusal),
+                        Ok(()) => match self.state.git_settings.set_fork_prs(enabled) {
+                            Ok(settings) => Ok(ResponseBody::GitSettings { settings }),
+                            Err(error) => Err(ProtoError::plain(
+                                ProtoErrorCode::Internal,
+                                format!("could not save the fork pull request switch: {error}"),
+                            )),
+                        },
                     }
                 }
                 ClientRequest::GetRewindSettings => Ok(ResponseBody::RewindSettings {
@@ -3414,7 +3631,7 @@ impl Connection {
                     max_bytes,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
+                        return Some(refused(timer, id, error));
                     }
                     let fs = Arc::clone(&self.state.fs);
                     let frame_limit = self.frame_limit();
@@ -3433,7 +3650,7 @@ impl Connection {
                     base_etag,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
+                        return Some(refused(timer, id, error));
                     }
                     let fs = Arc::clone(&self.state.fs);
                     let device = self.device_id().map(|id| id.as_str().to_owned());
@@ -3467,7 +3684,7 @@ impl Connection {
                     kind,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
+                        return Some(refused(timer, id, error));
                     }
                     let fs = Arc::clone(&self.state.fs);
                     let device = self.device_id().map(|id| id.as_str().to_owned());
@@ -3484,7 +3701,7 @@ impl Connection {
                     to,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
+                        return Some(refused(timer, id, error));
                     }
                     let fs = Arc::clone(&self.state.fs);
                     let device = self.device_id().map(|id| id.as_str().to_owned());
@@ -3502,7 +3719,7 @@ impl Connection {
                     base_etag,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
+                        return Some(refused(timer, id, error));
                     }
                     let fs = Arc::clone(&self.state.fs);
                     let device = self.device_id().map(|id| id.as_str().to_owned());
@@ -3524,7 +3741,7 @@ impl Connection {
                     trash_id,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
+                        return Some(refused(timer, id, error));
                     }
                     let fs = Arc::clone(&self.state.fs);
                     let device = self.device_id().map(|id| id.as_str().to_owned());
@@ -3544,7 +3761,7 @@ impl Connection {
                     max_results,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
+                        return Some(refused(timer, id, error));
                     }
                     let fs = Arc::clone(&self.state.fs);
                     let searched = tokio::task::spawn_blocking(move || {
@@ -3560,9 +3777,10 @@ impl Connection {
                     .await;
                     let (search_id, rx) = match searched {
                         Ok(Ok(value)) => value,
-                        Ok(Err(error)) => return Some(error_frame(id, error.into_proto())),
+                        Ok(Err(error)) => return Some(refused(timer, id, error.into_proto())),
                         Err(error) => {
-                            return Some(error_frame(
+                            return Some(refused(
+                                timer,
                                 id,
                                 ProtoError::plain(
                                     ProtoErrorCode::Internal,
@@ -3598,16 +3816,17 @@ impl Connection {
                     batch,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
+                        return Some(refused(timer, id, error));
                     }
                     let fs = Arc::clone(&self.state.fs);
                     let requested = workspace.clone();
                     let watched = tokio::task::spawn_blocking(move || fs.watch(&requested)).await;
                     let (root, lease) = match watched {
                         Ok(Ok(value)) => value,
-                        Ok(Err(error)) => return Some(error_frame(id, error.into_proto())),
+                        Ok(Err(error)) => return Some(refused(timer, id, error.into_proto())),
                         Err(error) => {
-                            return Some(error_frame(
+                            return Some(refused(
+                                timer,
                                 id,
                                 ProtoError::plain(
                                     ProtoErrorCode::Internal,
@@ -3717,7 +3936,7 @@ impl Connection {
                     turn_id,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
+                        return Some(refused(timer, id, error));
                     }
                     let fs = Arc::clone(&self.state.fs);
                     fs_block(fs, move |fs| {
@@ -3747,7 +3966,7 @@ impl Connection {
                                 .commit_upload(owner, &upload_id, &blake3)
                                 .await
                         }
-                        Err(error) => return Some(error_frame(reply_id, error)),
+                        Err(error) => return Some(refused(timer, reply_id, error)),
                     };
                     committed
                         .map(|blob| ResponseBody::UploadCommitted { blob })
@@ -3815,6 +4034,7 @@ impl Connection {
             },
         };
 
+        timer.outcome(&result);
         Some(match result {
             Ok(body) => response_frame(id, body, self.frame_limit()),
             Err(error) => error_frame(id, error),
@@ -3900,9 +4120,16 @@ impl Connection {
     /// Runs a client action sent wrapped in `once` at most once for its id
     /// (ADR-210): the first copy runs, and every later copy, on this socket or
     /// another, gets that copy's answer without running it again.
-    async fn handle_once(&self, id: u64, action_id: String, request: ClientRequest) -> String {
+    async fn handle_once(
+        &self,
+        id: u64,
+        action_id: String,
+        request: ClientRequest,
+        timer: &mut crate::telemetry::RequestTimer,
+    ) -> String {
         if !runs_once(&request) {
-            return error_frame(
+            return refused(
+                timer,
                 id,
                 ProtoError::new(
                     ProtoErrorCode::InvalidRequest,
@@ -3925,6 +4152,7 @@ impl Connection {
             {
                 crate::threads::action_ledger::Claim::Run(running) => break running,
                 crate::threads::action_ledger::Claim::Done(outcome) => {
+                    timer.outcome(&*outcome);
                     return outcome_frame(id, *outcome, self.frame_limit());
                 }
                 crate::threads::action_ledger::Claim::Wait(mut first) => {
@@ -3932,7 +4160,8 @@ impl Connection {
                     let _ = first.changed().await;
                 }
                 crate::threads::action_ledger::Claim::Mismatch => {
-                    return error_frame(
+                    return refused(
+                        timer,
                         id,
                         ProtoError::new(
                             ProtoErrorCode::InvalidRequest,
@@ -3947,6 +4176,7 @@ impl Connection {
             Some(service) => service.handle(self, request).await,
             None => self.thread_action(request).await,
         };
+        timer.outcome(&outcome);
         running.finish(&outcome);
         outcome_frame(id, outcome, self.frame_limit())
     }
@@ -4105,12 +4335,19 @@ impl Connection {
                 self.devices.ack(frame.stream_id, frame.seq);
                 None
             }
+            // The same for a tab of the computer's own browser (ADR-283).
+            BinaryKind::BrowserFrame if frame.payload.is_empty() => {
+                self.state
+                    .server_browser
+                    .drew(self.browser_connection, frame.stream_id, frame.seq);
+                None
+            }
             other => Some(Outbound::Text(binary_error_frame(
                 seq,
                 ProtoError::new(
                     ProtoErrorCode::InvalidRequest,
                     format!("binary {other:?} frames are not accepted from clients"),
-                    "Clients send only pty_input, blob_chunk, tunnel_data, tunnel_ack and an empty device_frame; output is daemon-to-client",
+                    "Clients send only pty_input, blob_chunk, tunnel_data, tunnel_ack and an empty device_frame or browser_frame; output is daemon-to-client",
                 ),
             ))),
         }
@@ -4850,6 +5087,9 @@ fn runs_once(request: &ClientRequest) -> bool {
             | ClientRequest::UnpinThread { .. }
             | ClientRequest::SettleThread { .. }
             | ClientRequest::UnsettleThread { .. }
+            | ClientRequest::ArchiveThread { .. }
+            | ClientRequest::UnarchiveThread { .. }
+            | ClientRequest::MarkThreadUnread { .. }
             | ClientRequest::SetThreadTab { .. }
             | ClientRequest::RenameThread { .. }
             | ClientRequest::SetThreadRuntimeMode { .. }
@@ -4859,6 +5099,13 @@ fn runs_once(request: &ClientRequest) -> bool {
             | ClientRequest::SetThreadAutoSettle { .. }
             | ClientRequest::SetThreadContinueAfterRestart { .. }
     )
+}
+
+/// The error frame for a request answered early, with the error's class noted
+/// in the request's telemetry.
+fn refused(timer: &mut crate::telemetry::RequestTimer, id: u64, error: ProtoError) -> String {
+    timer.refused(&error);
+    error_frame(id, error)
 }
 
 fn error_frame(id: u64, error: ProtoError) -> String {
@@ -4914,6 +5161,17 @@ fn request_name(request: &ClientRequest) -> &'static str {
         ClientRequest::ForgeListChecks { .. } => "forge_list_checks",
         ClientRequest::ForgeListPrCommits { .. } => "forge_list_pr_commits",
         ClientRequest::ForgeRerunChecks { .. } => "forge_rerun_checks",
+        ClientRequest::ForgeGetPrLifecycle { .. } => "forge_get_pr_lifecycle",
+        ClientRequest::ForgeApplyPrLifecycle { .. } => "forge_apply_pr_lifecycle",
+        ClientRequest::ForgeGetPrReviewTools { .. } => "forge_get_pr_review_tools",
+        ClientRequest::ForgeListPrChoices { .. } => "forge_list_pr_choices",
+        ClientRequest::ForgeWritePr { .. } => "forge_write_pr",
+        ClientRequest::ForgeListPrArtifacts { .. } => "forge_list_pr_artifacts",
+        ClientRequest::ForgeOpenPrArtifact { .. } => "forge_open_pr_artifact",
+        ClientRequest::ForgeReadPrArtifact { .. } => "forge_read_pr_artifact",
+        ClientRequest::ForgeGetPrStack { .. } => "forge_get_pr_stack",
+        ClientRequest::ForgeRestackPrs { .. } => "forge_restack_prs",
+        ClientRequest::ForgeMergePrStack { .. } => "forge_merge_pr_stack",
         ClientRequest::ForgePrActions { .. } => "forge_pr_actions",
         ClientRequest::ForgeActOnPr { .. } => "forge_act_on_pr",
         ClientRequest::StartOnPullRequest { .. } => "start_on_pull_request",
@@ -4949,9 +5207,10 @@ pub async fn serve_listener(
 ) -> std::io::Result<()> {
     // `ConnectInfo` is what lets `/ws` reject non-loopback peers and force
     // them onto the Noise transport.
+    let app = app.layer(axum::middleware::map_request(with_peer_address));
     serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        app.into_make_service_with_connect_info::<ConnectionEnds>(),
     )
     .with_graceful_shutdown(shutdown)
     .await
@@ -6292,6 +6551,93 @@ mod tests {
         }
     }
 
+    /// A request answered early is counted under its error's class, not as a
+    /// failure nobody can name (`docs/telemetry.md`).
+    #[tokio::test]
+    async fn an_early_answer_notes_its_outcome_for_telemetry() {
+        async fn noted(
+            connection: &mut Connection,
+            text: &str,
+        ) -> (&'static str, Option<&'static str>) {
+            let mut timer = crate::telemetry::RequestTimer::noting();
+            let reply = connection.answer_frame(text, &mut timer).await;
+            assert!(reply.is_some(), "{text} is answered");
+            timer.noted()
+        }
+        let frame = |body: serde_json::Value| json!({"id": 1, "body": body}).to_string();
+        let once = |action_id: &str, request: serde_json::Value| {
+            frame(json!({"type": "once", "action_id": action_id, "request": request}))
+        };
+
+        let (_data, state, thread) = replay_fixture().await;
+        wait_for_turn_end(&state, &thread).await;
+        let rename = |title: &str| json!({"type": "rename_thread", "thread_id": thread.as_str(), "title": title});
+        let (mut connection, _rx) = replay_connection(&state, 8);
+
+        assert_eq!(
+            noted(&mut connection, "not a frame").await,
+            ("invalid", Some("invalid_request"))
+        );
+        connection.hello_done = false;
+        assert_eq!(
+            noted(&mut connection, &frame(json!({"type": "list_hosts"}))).await,
+            ("list_hosts", Some("unauthorized"))
+        );
+        connection.hello_done = true;
+
+        // Another computer's files: one request answered from its own task,
+        // one on the connection's lane.
+        for (request, method) in [
+            (
+                json!({"type": "fs_list", "host": "host_elsewhere", "workspace": "/w", "path": ""}),
+                "fs_list",
+            ),
+            (
+                json!({
+                    "type": "fs_turn_changes",
+                    "host": "host_elsewhere",
+                    "workspace": "/w",
+                    "thread_id": thread.as_str(),
+                    "turn_id": "tu_none",
+                }),
+                "fs_turn_changes",
+            ),
+        ] {
+            assert_eq!(
+                noted(&mut connection, &frame(request)).await,
+                (method, Some("unsupported"))
+            );
+        }
+
+        // The first copy, its resend, the id reused, and a request that may
+        // not be sent once.
+        for (text, expected) in [
+            (once("act_1", rename("One")), ("rename_thread", Some("ok"))),
+            (once("act_1", rename("One")), ("rename_thread", Some("ok"))),
+            (
+                once("act_1", rename("Two")),
+                ("rename_thread", Some("invalid_request")),
+            ),
+            (
+                once("act_2", json!({"type": "list_hosts"})),
+                ("list_hosts", Some("invalid_request")),
+            ),
+        ] {
+            assert_eq!(noted(&mut connection, &text).await, expected, "{text}");
+        }
+
+        let key = [23u8; 32];
+        state
+            .devices
+            .insert_scoped("viewer".to_owned(), key, vec![PairScope::View])
+            .unwrap();
+        connection.origin = SessionOrigin::secure(key);
+        assert_eq!(
+            noted(&mut connection, &frame(rename("Three"))).await,
+            ("rename_thread", Some("forbidden"))
+        );
+    }
+
     /// ADR-210: a resent rename or mode change carries the first copy's id,
     /// so it is answered with the first copy's answer and never undoes a
     /// change another device made in between.
@@ -6299,7 +6645,7 @@ mod tests {
     async fn a_resent_action_never_undoes_a_change_made_in_between() {
         use rein_protocol::RuntimeMode;
 
-        let (_data, state, thread) = replay_fixture().await;
+        let (_data, state, thread) = Box::pin(replay_fixture()).await;
         wait_for_turn_end(&state, &thread).await;
         let rename = |title: &str| ClientRequest::RenameThread {
             thread_id: thread.clone(),
@@ -6343,20 +6689,28 @@ mod tests {
         let summary = state.manager.thread_summary(&thread).await.expect("thread");
         assert_eq!(summary.runtime_mode, RuntimeMode::ApprovalRequired);
 
+        check_invalid_resends(&state, &thread, rename).await;
+    }
+
+    async fn check_invalid_resends(
+        state: &AppState,
+        thread: &rein_protocol::ThreadId,
+        rename: impl Fn(&str) -> ClientRequest,
+    ) {
         // The same id for another request is refused, never answered.
-        let reused = send_once(&state, 6, "act_mode", rename("Something else")).await;
+        let reused = send_once(state, 6, "act_mode", rename("Something else")).await;
         assert!(
             matches!(&reused, Err(error) if error.code == ProtoErrorCode::InvalidRequest),
             "{reused:?}"
         );
         // Only thread actions, a Stop and an approval answer run once.
-        let read = send_once(&state, 7, "act_read", ClientRequest::ListHosts).await;
+        let read = send_once(state, 7, "act_read", ClientRequest::ListHosts).await;
         assert!(
             matches!(&read, Err(error) if error.code == ProtoErrorCode::InvalidRequest),
             "{read:?}"
         );
         let nested = send_once(
-            &state,
+            state,
             8,
             "act_nested",
             ClientRequest::Once {
@@ -6369,7 +6723,7 @@ mod tests {
             matches!(&nested, Err(error) if error.code == ProtoErrorCode::InvalidRequest),
             "{nested:?}"
         );
-        let summary = state.manager.thread_summary(&thread).await.expect("thread");
+        let summary = state.manager.thread_summary(thread).await.expect("thread");
         assert_eq!(summary.title, "From the desktop");
     }
 
@@ -7910,6 +8264,8 @@ mod tests {
             .as_bytes(),
         );
         assert_eq!(body["proof"], expected);
+        // Without a real socket there is no connection to vouch for.
+        assert!(body.get("connection_proof").is_none());
 
         // Bad / short nonce is rejected.
         let mut bad_req = Request::builder()
@@ -7944,5 +8300,98 @@ mod tests {
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55555))));
         let net_resp = net_app.oneshot(net_req).await.unwrap();
         assert_eq!(net_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn a_connection_proof_holds_for_one_connection_only() {
+        let addr = |text: &str| text.parse::<SocketAddr>().unwrap();
+        let (client, daemon) = (addr("127.0.0.1:50000"), addr("127.0.0.1:47800"));
+        let sign = |nonce: &str, client, daemon| {
+            connection_proof(b"owner-token", nonce, client, daemon, "v1-tag")
+        };
+        let proof = sign("aa", client, daemon);
+        assert_ne!(proof, sign("bb", client, daemon));
+        assert_ne!(proof, sign("aa", addr("127.0.0.1:50001"), daemon));
+        assert_ne!(proof, sign("aa", client, addr("127.0.0.1:47801")));
+        // The same port reached on another address of a wildcard bind.
+        assert_ne!(proof, sign("aa", client, addr("127.0.0.2:47800")));
+        assert_ne!(proof, sign("aa", daemon, client));
+        assert_ne!(
+            proof,
+            connection_proof(b"other-token", "aa", client, daemon, "v1-tag")
+        );
+        assert_ne!(
+            proof,
+            connection_proof(b"owner-token", "aa", client, daemon, "another")
+        );
+        // A dual-stack listener sees the same connection in mapped form.
+        assert_eq!(
+            proof,
+            sign(
+                "aa",
+                addr("[::ffff:127.0.0.1]:50000"),
+                addr("[::ffff:127.0.0.1]:47800")
+            )
+        );
+    }
+
+    /// The CLI's order of events against the real listener: the proof names
+    /// this connection's two ends, and `/ws` then opens on the same one.
+    #[tokio::test]
+    async fn the_proven_connection_is_the_one_that_carries_the_token() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (_data, state, _thread_id) = replay_fixture().await;
+        let token = state.tokens.load_or_create().expect("token");
+        let nonce = "0123456789abcdef0123456789abcdef";
+        for bind in ["127.0.0.1:0", "0.0.0.0:0"] {
+            let listener = TcpListener::bind(bind).await.unwrap();
+            let bound = listener.local_addr().unwrap();
+            let app = ListenerKind::for_bind(bound).router(state.clone(), bound);
+            let server = tokio::spawn(serve_listener(listener, app, std::future::pending::<()>()));
+
+            let target = SocketAddr::from(([127, 0, 0, 1], bound.port()));
+            let mut stream = tokio::net::TcpStream::connect(target).await.unwrap();
+            stream
+                .write_all(
+                    format!("GET /loopback-proof?nonce={nonce} HTTP/1.1\r\nhost: {target}\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut read = Vec::new();
+            let body = within("the proof", async {
+                loop {
+                    assert_ne!(stream.read_buf(&mut read).await.unwrap(), 0, "{bind}");
+                    let text = String::from_utf8_lossy(&read);
+                    if let Some((_, body)) = text.split_once("\r\n\r\n")
+                        && let Ok(body) = serde_json::from_str::<serde_json::Value>(body)
+                    {
+                        break body;
+                    }
+                }
+            })
+            .await;
+            assert_eq!(
+                body["connection_proof"],
+                connection_proof(
+                    token.as_bytes(),
+                    nonce,
+                    stream.local_addr().unwrap(),
+                    target,
+                    body["proof"].as_str().unwrap()
+                ),
+                "{bind}"
+            );
+
+            let (_socket, response) = within(
+                "the upgrade",
+                tokio_tungstenite::client_async(format!("ws://{target}/ws?token={token}"), stream),
+            )
+            .await
+            .expect("the proven connection takes the upgrade");
+            assert_eq!(response.status().as_u16(), 101, "{bind}");
+            server.abort();
+        }
     }
 }

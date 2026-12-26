@@ -65,6 +65,13 @@ function view(overrides: Partial<SubagentView>): SubagentView {
 /** A thread with a turn running, so live harness subagents stay live. */
 const running = { active_turn_id: "turn_1", agent_state: "thinking" } as ThreadSummary;
 
+describe("a delegated child's name", () => {
+  it("is its title, else its task", () => {
+    expect(rowFromView(view({})).title).toBe("Delegated work");
+    expect(rowFromView(view({ launch: { title: "Retry audit" } })).title).toBe("Retry audit");
+  });
+});
+
 describe("grouping every subagent of a thread", () => {
   it("puts live and waiting work on top, newest first, and finished work apart", () => {
     const rows = [

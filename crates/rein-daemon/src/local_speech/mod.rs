@@ -1,0 +1,773 @@
+//! Speech models this computer downloads and runs itself.
+//!
+//! A person picks a model from a fixed list ([`catalog`]) in Settings → Voice.
+//! The daemon downloads it with the program that runs it, checks every file
+//! against its pinned digest, and from then on can transcribe dictation
+//! without sending the audio anywhere. Nothing is bundled and nothing
+//! downloads until a person asks for it. See `docs/local-speech.md`.
+//!
+//! Everything lives in `<data_dir>/local-speech`:
+//!
+//! - `settings.json`: the picked model and language.
+//! - `models/<id>/`: one finished model.
+//! - `runtime/<version>/`: the program, there while any model is.
+//! - `tmp/`: downloads and recordings in progress. It is emptied on start, and
+//!   each download and recording deletes its own part when it ends.
+//!
+//! A download is complete in `tmp/` before it is renamed into place, so a
+//! folder under `models/` or `runtime/` is always whole.
+
+mod catalog;
+mod download;
+mod engine;
+#[cfg(test)]
+mod tests;
+mod wav;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use rein_protocol::local_speech::{
+    LocalSpeechDownload, LocalSpeechFailure, LocalSpeechModel, LocalSpeechModelState,
+    LocalSpeechView,
+};
+use rein_protocol::{ProtoError, ProtoErrorCode};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedRwLockWriteGuard, oneshot};
+
+use catalog::{Model, ModelKind, Runtime};
+use download::disk;
+
+/// Folder inside the data directory.
+const DIR: &str = "local-speech";
+/// The settings file inside it.
+const SETTINGS: &str = "settings.json";
+/// Finished models.
+const MODELS: &str = "models";
+/// The program, by version.
+const RUNTIME: &str = "runtime";
+/// Work in progress.
+const TMP: &str = "tmp";
+
+/// How long one transcription may take, waiting for another included. A
+/// client waits a little longer than this for the answer.
+const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a server may take to accept a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a download may go without a byte.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Why a local speech request did nothing.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LocalSpeechError {
+    /// There is no program for this system and processor.
+    #[error("local speech models do not run on this computer's system")]
+    Unsupported,
+    /// The request names a model that is not in the list.
+    #[error("there is no such speech model")]
+    UnknownModel,
+    /// Something else is using what the request would change.
+    #[error("{0}")]
+    Busy(String),
+    /// The model is not downloaded.
+    #[error("the speech model is not downloaded on this computer")]
+    NotReady,
+    /// The model does not take that language.
+    #[error("the speech model does not know that language")]
+    UnknownLanguage,
+    /// The recording is not one a model can read.
+    #[error("{0}")]
+    InvalidAudio(String),
+    /// A file could not be downloaded, or was not the one expected.
+    #[error("{0}")]
+    Download(String),
+    /// The program failed.
+    #[error("{0}")]
+    Engine(String),
+    /// The transcription took too long.
+    #[error("the speech model took too long")]
+    Timeout,
+    /// The data folder could not be read or written.
+    #[error("{0}")]
+    Local(String),
+}
+
+impl From<LocalSpeechError> for ProtoError {
+    fn from(error: LocalSpeechError) -> Self {
+        use LocalSpeechError as E;
+        let (code, hint) = match &error {
+            E::Unsupported => (
+                ProtoErrorCode::Unsupported,
+                "Pick a text generator for dictation in Settings → Voice instead.",
+            ),
+            E::UnknownModel => (
+                ProtoErrorCode::NotFound,
+                "Update rein on this computer, or pick another model.",
+            ),
+            E::Busy(_) => (ProtoErrorCode::Conflict, "Try again when it is done."),
+            E::NotReady => (
+                ProtoErrorCode::NotFound,
+                "Download it in Settings → Voice, or pick another way to transcribe.",
+            ),
+            E::UnknownLanguage => (
+                ProtoErrorCode::InvalidRequest,
+                "Pick a language from the list, or let the model detect it.",
+            ),
+            E::InvalidAudio(_) => (
+                ProtoErrorCode::InvalidRequest,
+                "Reload or update the app you recorded with, then record again.",
+            ),
+            E::Download(_) => (
+                ProtoErrorCode::Internal,
+                "Check this computer's internet connection, then try again.",
+            ),
+            E::Engine(_) => (
+                ProtoErrorCode::Internal,
+                "Try another model, or remove this one and download it again.",
+            ),
+            E::Timeout => (
+                ProtoErrorCode::Internal,
+                "Pick a smaller model in Settings → Voice, or record less at a time.",
+            ),
+            E::Local(_) => (
+                ProtoErrorCode::Internal,
+                "Check the disk rein keeps its data on, then try again.",
+            ),
+        };
+        Self::new(code, error.to_string(), hint)
+    }
+}
+
+/// What a person picked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Saved {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+}
+
+/// The download running now.
+struct Active {
+    id: uuid::Uuid,
+    model: &'static str,
+    received: Arc<AtomicU64>,
+    total: u64,
+    /// Dropping it stops the download.
+    _stop: oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct State {
+    saved: Saved,
+    download: Option<Active>,
+    failure: Option<LocalSpeechFailure>,
+}
+
+/// What one download fetches.
+struct Job {
+    id: uuid::Uuid,
+    model: Model,
+    /// The model's files are missing.
+    with_model: bool,
+    /// The program, when it is missing.
+    runtime: Option<Runtime>,
+    received: Arc<AtomicU64>,
+    staging: PathBuf,
+}
+
+/// The computer's speech models.
+pub struct LocalSpeechService {
+    root: PathBuf,
+    http: reqwest::Client,
+    models: Vec<Model>,
+    runtime: Option<Runtime>,
+    state: Mutex<State>,
+    /// Read while a recording is transcribed, written while files come or go.
+    /// Waiting for it is only allowed before taking `state`: a transcription
+    /// reads `state` while it holds this. With `state` held, only try.
+    files: Arc<tokio::sync::RwLock<()>>,
+    /// One transcription at a time: each uses half the processor.
+    turn: tokio::sync::Semaphore,
+}
+
+impl std::fmt::Debug for LocalSpeechService {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalSpeechService")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalSpeechService {
+    /// Opens `<data_dir>/local-speech` and clears what an interrupted run
+    /// left in it. Downloads nothing.
+    ///
+    /// # Errors
+    /// Only when the HTTP client cannot be built. A folder that cannot be
+    /// read must not stop the daemon: it reads as no models.
+    pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
+        let http = reqwest::Client::builder()
+            .user_agent(format!("reind/{}", crate::version()))
+            // Redirects included: the hosts hand files over to their CDNs.
+            .https_only(true)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(IDLE_TIMEOUT)
+            .build()?;
+        Ok(Self::with_catalog(
+            data_dir.join(DIR),
+            http,
+            catalog::models(),
+            catalog::runtime_for(std::env::consts::OS, std::env::consts::ARCH),
+        ))
+    }
+
+    fn with_catalog(
+        root: PathBuf,
+        http: reqwest::Client,
+        models: Vec<Model>,
+        runtime: Option<Runtime>,
+    ) -> Self {
+        remove_tree(&root.join(TMP));
+        // A program from another version of rein is no use to this one.
+        if let Ok(entries) = std::fs::read_dir(root.join(RUNTIME)) {
+            for entry in entries.flatten() {
+                let current = runtime
+                    .as_ref()
+                    .is_some_and(|runtime| entry.file_name() == *runtime.version);
+                if !current {
+                    remove_tree(&entry.path());
+                }
+            }
+        }
+        let path = root.join(SETTINGS);
+        let saved = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                tracing::warn!(%error, path = %path.display(), "ignoring unreadable local speech settings");
+                Saved::default()
+            }),
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, path = %path.display(), "could not read the local speech settings");
+                }
+                Saved::default()
+            }
+        };
+        Self {
+            root,
+            http,
+            models,
+            runtime,
+            state: Mutex::new(State {
+                saved,
+                ..State::default()
+            }),
+            files: Arc::new(tokio::sync::RwLock::new(())),
+            turn: tokio::sync::Semaphore::new(1),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn model(&self, id: &str) -> Result<&Model, LocalSpeechError> {
+        self.models
+            .iter()
+            .find(|model| model.id == id)
+            .ok_or(LocalSpeechError::UnknownModel)
+    }
+
+    fn model_dir(&self, id: &str) -> PathBuf {
+        self.root.join(MODELS).join(id)
+    }
+
+    fn runtime_dir(&self, runtime: &Runtime) -> PathBuf {
+        self.root.join(RUNTIME).join(&runtime.version)
+    }
+
+    fn has_model(&self, model: &Model) -> bool {
+        let dir = self.model_dir(model.id);
+        model
+            .files
+            .iter()
+            .all(|file| has_size(&dir.join(file.name), file.size))
+    }
+
+    fn has_runtime(&self) -> bool {
+        self.runtime.as_ref().is_some_and(|runtime| {
+            let dir = self.runtime_dir(runtime);
+            dir.join(runtime.program).is_file()
+                && has_size(&dir.join(runtime.detector.name), runtime.detector.size)
+        })
+    }
+
+    fn ready(&self, model: &Model) -> bool {
+        self.has_runtime() && self.has_model(model)
+    }
+
+    /// The models, the choice and any download.
+    pub fn view(&self) -> LocalSpeechView {
+        self.view_of(&self.lock())
+    }
+
+    fn view_of(&self, state: &State) -> LocalSpeechView {
+        let has_runtime = self.has_runtime();
+        let runtime_size = match &self.runtime {
+            Some(runtime) if !has_runtime => runtime.size(),
+            _ => 0,
+        };
+        LocalSpeechView {
+            supported: self.runtime.is_some(),
+            models: self
+                .models
+                .iter()
+                .map(|model| {
+                    let size = model.size();
+                    let (state, model_bytes) = match (self.has_model(model), has_runtime) {
+                        (true, true) => (LocalSpeechModelState::Ready, 0),
+                        (true, false) => (LocalSpeechModelState::NeedsRuntime, 0),
+                        (false, _) => (LocalSpeechModelState::Absent, size),
+                    };
+                    LocalSpeechModel {
+                        id: model.id.to_owned(),
+                        name: model.name.to_owned(),
+                        license: model.license.to_owned(),
+                        source: model.source.clone(),
+                        languages: model
+                            .languages
+                            .iter()
+                            .map(|&code| code.to_owned())
+                            .collect(),
+                        picks_language: model.kind == ModelKind::Whisper,
+                        size_bytes: size,
+                        download_bytes: model_bytes + runtime_size,
+                        state,
+                    }
+                })
+                .collect(),
+            selected: state.saved.model.clone(),
+            language: state.saved.language.clone(),
+            download: state.download.as_ref().map(|active| LocalSpeechDownload {
+                model_id: active.model.to_owned(),
+                received_bytes: active.received.load(Ordering::Relaxed),
+                total_bytes: active.total,
+            }),
+            failure: state.failure.clone(),
+        }
+    }
+
+    /// Whether dictation uses a model here. True even when the model cannot
+    /// run any more: the recording then fails rather than going to a service
+    /// the person did not pick.
+    pub fn is_selected(&self) -> bool {
+        self.lock().saved.model.is_some()
+    }
+
+    /// Starts downloading a model, with the program when it is missing.
+    ///
+    /// # Errors
+    /// When the model is unknown, cannot run here, or another is downloading.
+    pub fn download(self: &Arc<Self>, id: &str) -> Result<LocalSpeechView, LocalSpeechError> {
+        let runtime = self.runtime.clone().ok_or(LocalSpeechError::Unsupported)?;
+        let model = self.model(id)?.clone();
+        let mut state = self.lock();
+        if state.download.is_some() {
+            return Err(LocalSpeechError::Busy(
+                "another speech model is still downloading".into(),
+            ));
+        }
+        let with_model = !self.has_model(&model);
+        let runtime = (!self.has_runtime()).then_some(runtime);
+        state.failure = None;
+        if !with_model && runtime.is_none() {
+            return Ok(self.view_of(&state));
+        }
+        let total =
+            runtime.as_ref().map_or(0, Runtime::size) + if with_model { model.size() } else { 0 };
+        let received = Arc::new(AtomicU64::new(0));
+        let (stop, stopped) = oneshot::channel();
+        let uuid = uuid::Uuid::now_v7();
+        state.download = Some(Active {
+            id: uuid,
+            model: model.id,
+            received: Arc::clone(&received),
+            total,
+            _stop: stop,
+        });
+        let job = Job {
+            id: uuid,
+            model,
+            with_model,
+            runtime,
+            received,
+            staging: self
+                .root
+                .join(TMP)
+                .join(format!("download-{}", uuid.simple())),
+        };
+        let view = self.view_of(&state);
+        drop(state);
+        tokio::spawn(Arc::clone(self).run_download(job, stopped));
+        Ok(view)
+    }
+
+    /// Stops the running download, whose files are then deleted.
+    pub fn cancel_download(&self) -> LocalSpeechView {
+        let mut state = self.lock();
+        state.download = None;
+        self.view_of(&state)
+    }
+
+    async fn run_download(self: Arc<Self>, job: Job, mut stopped: oneshot::Receiver<()>) {
+        let fetched = tokio::select! {
+            // Ends when the sender is dropped: a cancel.
+            _ = &mut stopped => None,
+            result = self.fetch_all(&job) => Some(result),
+        };
+        let job = Arc::new(job);
+        let unpacked = match fetched {
+            // Never cut short, so nothing still writes to the staging folder
+            // when it is deleted below.
+            Some(Ok(())) => {
+                let job = Arc::clone(&job);
+                let unpacked = tokio::task::spawn_blocking(move || unpack_runtime(&job))
+                    .await
+                    .unwrap_or_else(|error| Err(LocalSpeechError::Local(error.to_string())));
+                Some(unpacked)
+            }
+            other => other,
+        };
+        let ready = match unpacked {
+            // A recording may take minutes to transcribe: waiting for it
+            // blocks no thread, and a cancel ends the wait.
+            Some(Ok(())) => tokio::select! {
+                _ = stopped => None,
+                files = Arc::clone(&self.files).write_owned() => Some(Ok(files)),
+            },
+            Some(Err(error)) => Some(Err(error)),
+            None => None,
+        };
+        let service = Arc::clone(&self);
+        let finishing = Arc::clone(&job);
+        let finished = tokio::task::spawn_blocking(move || {
+            if let Some(ready) = ready {
+                service.finish_download(&finishing, ready);
+            }
+            remove_tree(&finishing.staging);
+            service.drop_unused_runtime();
+        })
+        .await;
+        if let Err(error) = finished {
+            tracing::error!(%error, "a speech model download ended badly");
+            // The user may have cancelled and started a new download.
+            self.finish_download(&job, Err(LocalSpeechError::Local(error.to_string())));
+        }
+    }
+
+    async fn fetch_all(&self, job: &Job) -> Result<(), LocalSpeechError> {
+        // Each holds only downloaded files until everything has arrived.
+        let model = job.staging.join(MODELS);
+        let runtime = job.staging.join(RUNTIME);
+        let archives = job.staging.join("archives");
+        for dir in [&model, &runtime, &archives] {
+            tokio::fs::create_dir_all(dir).await.map_err(disk)?;
+        }
+        if let Some(program) = &job.runtime {
+            for file in &program.archives {
+                download::fetch(&self.http, file, &archives.join(file.name), &job.received).await?;
+            }
+            let detector = &program.detector;
+            download::fetch(
+                &self.http,
+                detector,
+                &runtime.join(detector.name),
+                &job.received,
+            )
+            .await?;
+        }
+        if job.with_model {
+            for file in &job.model.files {
+                download::fetch(&self.http, file, &model.join(file.name), &job.received).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts a finished download in place, unless it was cancelled meanwhile.
+    /// `ready` holds the files, locked before the state is, or says why the
+    /// download failed.
+    fn finish_download(
+        &self,
+        job: &Job,
+        ready: Result<OwnedRwLockWriteGuard<()>, LocalSpeechError>,
+    ) {
+        let mut state = self.lock();
+        if state
+            .download
+            .as_ref()
+            .is_none_or(|active| active.id != job.id)
+        {
+            return;
+        }
+        let result = ready.and_then(|_files| {
+            if let Some(runtime) = &job.runtime {
+                install(&job.staging.join(RUNTIME), &self.runtime_dir(runtime))?;
+            }
+            if job.with_model {
+                install(&job.staging.join(MODELS), &self.model_dir(job.model.id))?;
+            }
+            Ok(())
+        });
+        state.download = None;
+        if let Err(error) = result {
+            tracing::warn!(%error, model = job.model.id, "a speech model download failed");
+            state.failure = Some(LocalSpeechFailure {
+                model_id: job.model.id.to_owned(),
+                message: error.to_string(),
+            });
+        }
+    }
+
+    /// Deletes the program once no model needs it.
+    fn drop_unused_runtime(&self) {
+        let state = self.lock();
+        let used = state.download.is_some()
+            || self
+                .models
+                .iter()
+                .any(|model| self.model_dir(model.id).exists());
+        if !used && let Ok(_files) = self.files.try_write() {
+            remove_tree(&self.root.join(RUNTIME));
+        }
+    }
+
+    /// Deletes a model, and the program with the last one. Blocks on the
+    /// disk.
+    ///
+    /// # Errors
+    /// While the model downloads, or while a recording is transcribed.
+    pub fn remove(&self, id: &str) -> Result<LocalSpeechView, LocalSpeechError> {
+        let model = self.model(id)?.id;
+        let mut state = self.lock();
+        if state
+            .download
+            .as_ref()
+            .is_some_and(|active| active.model == model)
+        {
+            return Err(LocalSpeechError::Busy(
+                "the speech model is still downloading".into(),
+            ));
+        }
+        let files = self.files.try_write().map_err(|_| {
+            LocalSpeechError::Busy("a recording is being transcribed right now".into())
+        })?;
+        // First, so a failure below never leaves a deleted model picked.
+        if state.saved.model.as_deref() == Some(model) {
+            let saved = Saved {
+                model: None,
+                ..state.saved.clone()
+            };
+            self.save(&saved)?;
+            state.saved = saved;
+        }
+        let dir = self.model_dir(model);
+        if dir.exists() {
+            // Moved aside first: a deletion that stops half-way leaves no
+            // half model, only something the next start clears.
+            let gone = self
+                .root
+                .join(TMP)
+                .join(format!("removed-{}", uuid::Uuid::now_v7().simple()));
+            std::fs::create_dir_all(self.root.join(TMP)).map_err(disk)?;
+            std::fs::rename(&dir, &gone).map_err(disk)?;
+            remove_tree(&gone);
+        }
+        if state
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.model_id == model)
+        {
+            state.failure = None;
+        }
+        drop(files);
+        drop(state);
+        self.drop_unused_runtime();
+        Ok(self.view())
+    }
+
+    /// Picks the model dictation uses, or none. Blocks on the disk.
+    ///
+    /// # Errors
+    /// When the model is not ready or does not take the language.
+    pub fn configure(
+        &self,
+        id: Option<&str>,
+        language: Option<&str>,
+    ) -> Result<LocalSpeechView, LocalSpeechError> {
+        let language = language.map(str::trim).filter(|code| !code.is_empty());
+        let mut state = self.lock();
+        let saved = match id {
+            None => Saved {
+                model: None,
+                language: state.saved.language.clone(),
+            },
+            Some(id) => {
+                let model = self.model(id)?;
+                if !self.ready(model) {
+                    return Err(LocalSpeechError::NotReady);
+                }
+                if language.is_some_and(|code| !model.languages.contains(&code)) {
+                    return Err(LocalSpeechError::UnknownLanguage);
+                }
+                Saved {
+                    model: Some(model.id.to_owned()),
+                    language: language.map(str::to_owned),
+                }
+            }
+        };
+        self.save(&saved)?;
+        state.saved = saved;
+        Ok(self.view_of(&state))
+    }
+
+    fn save(&self, saved: &Saved) -> Result<(), LocalSpeechError> {
+        let bytes = serde_json::to_vec_pretty(saved)
+            .map_err(|error| LocalSpeechError::Local(error.to_string()))?;
+        std::fs::create_dir_all(&self.root).map_err(disk)?;
+        crate::text_generation::write_atomic(&self.root.join(SETTINGS), &bytes).map_err(disk)
+    }
+
+    /// Transcribes one recording with the picked model. Empty when it holds
+    /// no speech.
+    ///
+    /// # Errors
+    /// When no model is picked or ready, the recording is not a 16 kHz mono
+    /// WAV, or the program fails or takes over two minutes.
+    pub async fn transcribe(self: &Arc<Self>, audio: &[u8]) -> Result<String, LocalSpeechError> {
+        let deadline = tokio::time::Instant::now() + TRANSCRIBE_TIMEOUT;
+        let audio = wav::prepare(audio)?;
+        let _turn = tokio::time::timeout_at(deadline, self.turn.acquire())
+            .await
+            .map_err(|_| LocalSpeechError::Timeout)?
+            .map_err(|error| LocalSpeechError::Local(error.to_string()))?;
+        let _files = self.files.read().await;
+        let saved = self.lock().saved.clone();
+        let model = self
+            .model(saved.model.as_deref().ok_or(LocalSpeechError::NotReady)?)?
+            .clone();
+        let runtime = self.runtime.clone().ok_or(LocalSpeechError::Unsupported)?;
+        if !self.ready(&model) {
+            return Err(LocalSpeechError::NotReady);
+        }
+        let service = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let limit = deadline.saturating_duration_since(tokio::time::Instant::now());
+            service.run_model(&model, &runtime, saved.language.as_deref(), &audio, limit)
+        })
+        .await
+        .map_err(|error| LocalSpeechError::Engine(error.to_string()))?
+    }
+
+    fn run_model(
+        &self,
+        model: &Model,
+        runtime: &Runtime,
+        language: Option<&str>,
+        audio: &[u8],
+        limit: Duration,
+    ) -> Result<String, LocalSpeechError> {
+        let tmp = self.root.join(TMP);
+        std::fs::create_dir_all(&tmp).map_err(disk)?;
+        // Only this user can read it, and it is deleted when this returns.
+        let folder = format!("recording-{}", uuid::Uuid::now_v7().simple());
+        let work = WorkDir::create(tmp.join(&folder))?;
+        std::fs::write(work.0.join("recording.wav"), audio).map_err(disk)?;
+        engine::Run {
+            root: &self.root,
+            runtime: &format!("{RUNTIME}/{}", runtime.version),
+            program: runtime.program,
+            detector: runtime.detector.name,
+            model: &format!("{MODELS}/{}", model.id),
+            kind: model.kind,
+            language: language.filter(|code| model.languages.contains(code)),
+            recording: &format!("{TMP}/{folder}/recording.wav"),
+        }
+        .transcribe(limit)
+    }
+}
+
+/// A private folder deleted when dropped.
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn create(path: PathBuf) -> Result<Self, LocalSpeechError> {
+        let builder = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+
+        builder.create(&path).map_err(disk)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        remove_tree(&self.0);
+    }
+}
+
+fn has_size(path: &Path, size: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|found| found.is_file() && found.len() == size)
+}
+
+/// Unpacks a downloaded program beside its detector.
+fn unpack_runtime(job: &Job) -> Result<(), LocalSpeechError> {
+    let Some(runtime) = &job.runtime else {
+        return Ok(());
+    };
+    let into = job.staging.join(RUNTIME);
+    for archive in &runtime.archives {
+        let archive = job.staging.join("archives").join(archive.name);
+        download::unpack(&archive, &into, runtime.program)?;
+    }
+    if into.join(runtime.program).is_file() {
+        Ok(())
+    } else {
+        Err(LocalSpeechError::Local(
+            "the download did not hold the speech program".into(),
+        ))
+    }
+}
+
+/// Moves a complete folder into place, over an incomplete one.
+fn install(from: &Path, to: &Path) -> Result<(), LocalSpeechError> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(disk)?;
+    }
+    remove_tree(to);
+    std::fs::rename(from, to).map_err(disk)
+}
+
+/// Deletes a folder that may not exist. Tries a few times: Windows refuses
+/// while a cancelled write is still closing its file.
+fn remove_tree(path: &Path) {
+    for attempt in 0..5 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) if attempt == 4 => {
+                tracing::warn!(%error, path = %path.display(), "could not delete local speech files; the next start tries again");
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}

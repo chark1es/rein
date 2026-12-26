@@ -102,6 +102,7 @@ impl Fixture {
             commit,
             self.data.path(),
             |_| rein_protocol::WorktreeSubmodules::Recursive,
+            |_| Ok(None),
             &crate::process_tree::Cancel::new(),
         )
     }
@@ -301,6 +302,7 @@ fn a_cancelled_restore_keeps_the_branch_and_nothing_else() {
         None,
         fixture.data.path(),
         |_| rein_protocol::WorktreeSubmodules::Recursive,
+        |_| Ok(None),
         &cancel,
     )
     .expect_err("cancelled");

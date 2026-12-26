@@ -125,6 +125,8 @@
       "pin": "Fijar el hilo",
       "settle": "Resolver el hilo",
       "unsettle": "Reabrir el hilo",
+      "archive": "Archivar el hilo",
+      "unarchive": "Restaurar del archivo",
       "wake": "Reactivar el hilo",
       "autoSettleNever": "No resolver nunca este hilo automáticamente",
       "autoSettleFollow": "Resolver este hilo según los ajustes",

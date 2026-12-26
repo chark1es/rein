@@ -14,7 +14,8 @@
 //!   "hosts": [
 //!     { "host": "ghe.example.com", "forge": "github", "base_url": "https://ghe.example.com" },
 //!     { "host": "gitlab.example.com", "forge": "gitlab", "base_url": "https://gitlab.example.com" },
-//!     { "host": "code.example.com", "forge": "forgejo", "base_url": "https://code.example.com" }
+//!     { "host": "code.example.com", "forge": "forgejo", "base_url": "https://code.example.com" },
+//!     { "host": "ssh.example.com", "forge": "bitbucket_data_center", "base_url": "https://example.com/bitbucket" }
 //!   ]
 //! }
 //! ```
@@ -86,9 +87,25 @@ impl Default for ForgeHosts {
         for (host, kind, base_url) in BUILT_IN_HOSTS {
             hosts.insert(host, *kind, base_url);
         }
+        for host in GITCAFE_HOSTS {
+            hosts.insert(host, ForgeKind::GitCafe, &format!("https://{host}"));
+        }
+        // Git is served from its own host; the pages are on cursor.com.
+        hosts.insert(
+            "origin.cursor.com",
+            ForgeKind::CursorOrigin,
+            crate::CURSOR_ORIGIN_BASE_URL,
+        );
+        // TanStack Source is a private beta: a daemon with it turned on adds
+        // its host itself.
         hosts
     }
 }
+
+/// GitCafe's production and staging hosts, the only ones it has.
+const GITCAFE_HOSTS: [&str; 2] = ["git.cafe", "staging.git.cafe"];
+/// TanStack Source's only host.
+const TANSTACK_SOURCE_HOST: &str = "source.tanstack.com";
 
 impl ForgeHosts {
     /// An empty mapping; every host is then unknown.
@@ -110,6 +127,20 @@ impl ForgeHosts {
                 base_url,
             },
         );
+    }
+
+    /// Recognises TanStack Source remotes, for a daemon with the beta on.
+    pub fn insert_tanstack_source(&mut self) {
+        self.insert(
+            TANSTACK_SOURCE_HOST,
+            ForgeKind::TanStackSource,
+            &format!("https://{TANSTACK_SOURCE_HOST}"),
+        );
+    }
+
+    /// Drops every host of one forge.
+    pub fn remove_kind(&mut self, kind: ForgeKind) {
+        self.hosts.retain(|_, host| host.kind != kind);
     }
 
     /// Looks up one host.
@@ -190,14 +221,23 @@ impl ForgeHosts {
     }
 }
 
-/// Rejects a Bitbucket or Azure DevOps base URL that is not the cloud service.
+/// Rejects a base URL that is not the service itself, for a forge that only
+/// exists as one.
 ///
-/// Both are cloud-only in this crate: their on-premises products use different
-/// APIs and hosts. The URL must also be a plain HTTPS origin (plus, for Azure,
+/// Bitbucket Cloud and Azure DevOps Services have on-premises siblings with
+/// other APIs; GitCafe, Cursor Origin and TanStack Source have no other
+/// installs. The URL must also be a plain HTTPS origin (plus, for Azure,
 /// at most one organization segment), without credentials, a query or a
 /// fragment. Errors never echo the input, because it may carry a password.
 pub fn validate_cloud_base_url(kind: ForgeKind, base_url: &str) -> Result<()> {
-    if !matches!(kind, ForgeKind::Bitbucket | ForgeKind::AzureDevOps) {
+    if !matches!(
+        kind,
+        ForgeKind::Bitbucket
+            | ForgeKind::AzureDevOps
+            | ForgeKind::GitCafe
+            | ForgeKind::CursorOrigin
+            | ForgeKind::TanStackSource
+    ) {
         return Ok(());
     }
     let display = kind.display_name();
@@ -219,19 +259,47 @@ pub fn validate_cloud_base_url(kind: ForgeKind, base_url: &str) -> Result<()> {
             "{display} base URLs must not include a query or fragment"
         )));
     }
-    if kind == ForgeKind::Bitbucket && parsed.path() != "/" && !parsed.path().is_empty() {
+    let is_origin = matches!(
+        kind,
+        ForgeKind::Bitbucket | ForgeKind::GitCafe | ForgeKind::TanStackSource
+    );
+    if is_origin && parsed.path() != "/" && !parsed.path().is_empty() {
         // A path can carry a secret; say the rule without repeating the input,
         // the way Azure DevOps does.
-        return Err(ForgeError::InvalidRequest(
-            "the Bitbucket Cloud base URL must be the host with no path".into(),
-        ));
+        return Err(ForgeError::InvalidRequest(format!(
+            "the {display} base URL must be the host with no path"
+        )));
     }
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let has_port = parsed.port().is_some();
     match kind {
         ForgeKind::Bitbucket if host != "bitbucket.org" => Err(ForgeError::InvalidRequest(
-            "Bitbucket Server and Data Center are not supported; use Bitbucket Cloud (bitbucket.org)"
+            "Bitbucket Cloud is only at bitbucket.org; for a server your company runs, choose \
+             Bitbucket Data Center"
                 .into(),
         )),
+        ForgeKind::GitCafe if has_port || !GITCAFE_HOSTS.contains(&host.as_str()) => {
+            Err(ForgeError::InvalidRequest(format!(
+                "GitCafe is only at {}",
+                GITCAFE_HOSTS.join(" and ")
+            )))
+        }
+        ForgeKind::TanStackSource if has_port || host != TANSTACK_SOURCE_HOST => {
+            Err(ForgeError::InvalidRequest(format!(
+                "TanStack Source is only at {TANSTACK_SOURCE_HOST}"
+            )))
+        }
+        ForgeKind::CursorOrigin
+            if !base_url
+                .trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(crate::CURSOR_ORIGIN_BASE_URL) =>
+        {
+            Err(ForgeError::InvalidRequest(format!(
+                "Cursor Origin is only at {}",
+                crate::CURSOR_ORIGIN_BASE_URL
+            )))
+        }
         ForgeKind::AzureDevOps
             if host != "dev.azure.com" && !host.ends_with(".visualstudio.com") =>
         {
@@ -269,11 +337,19 @@ pub fn validate_base_url(value: &str) -> Result<String> {
 
 /// Validates a public base URL for one forge.
 ///
-/// Only Azure DevOps keeps a path in its base URL: the organization for
+/// Azure DevOps keeps a path in its base URL: the organization for
 /// `https://dev.azure.com/acme`, or `DefaultCollection` on the legacy
-/// `https://acme.visualstudio.com/DefaultCollection` host. Every other forge
-/// must be hosted at the origin.
+/// `https://acme.visualstudio.com/DefaultCollection` host. So does Bitbucket
+/// Data Center, whose server may be mounted below one. Cursor Origin has a
+/// single address. Every other forge must be hosted at the origin.
 pub fn validate_base_url_for(kind: ForgeKind, value: &str) -> Result<String> {
+    if kind == ForgeKind::BitbucketDataCenter {
+        return validate_data_center_url(value);
+    }
+    if kind == ForgeKind::CursorOrigin {
+        return validate_cloud_base_url(kind, value)
+            .map(|()| crate::CURSOR_ORIGIN_BASE_URL.to_owned());
+    }
     if kind == ForgeKind::Bitbucket {
         // Bitbucket Cloud is an origin, like Azure DevOps: errors describe the
         // rule and never echo the input, whose path may hold a secret.
@@ -338,6 +414,49 @@ pub fn validate_base_url_for(kind: ForgeKind, value: &str) -> Result<String> {
         ));
     }
     Ok(trimmed.to_owned())
+}
+
+/// Validates the address a person opens their Bitbucket server at. Errors
+/// describe the rule and never echo the input.
+fn validate_data_center_url(value: &str) -> Result<String> {
+    let refuse = |rule: &str| {
+        Err(ForgeError::InvalidRequest(format!(
+            "the Bitbucket Data Center base URL {rule}"
+        )))
+    };
+    let Ok(parsed) = Url::parse(value.trim()) else {
+        return refuse("must be a full URL, such as https://bitbucket.example.com");
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return refuse("must use http or https");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return refuse("must not include a username or password");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return refuse("must not include a query or fragment");
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host.is_empty() {
+        return refuse("has no host");
+    }
+    if host == "bitbucket.org" || host.ends_with(".bitbucket.org") {
+        return refuse("must be your own server; bitbucket.org is Bitbucket Cloud");
+    }
+    let path = parsed.path().trim_end_matches('/');
+    // A page's address instead of the server's would build wrong API paths.
+    if ["/projects/", "/users/", "/scm/", "/rest/"]
+        .iter()
+        .any(|page| format!("{path}/").contains(page))
+    {
+        return refuse("must be the server's address, not the address of a page on it");
+    }
+    let mut base = format!("{}://{host}", parsed.scheme());
+    if let Some(port) = parsed.port() {
+        base.push_str(&format!(":{port}"));
+    }
+    base.push_str(path);
+    Ok(base)
 }
 
 /// Whether two account base URLs name the same forge account.
@@ -405,14 +524,17 @@ pub fn api_base_url(kind: ForgeKind, base_url: &str) -> String {
                 "https://api.bitbucket.org/2.0".to_owned()
             } else {
                 // An explicit Cloud-compatible endpoint (tests and proxies).
-                // Bitbucket Server and Data Center use a different API and are
-                // not supported.
                 format!("{base}/2.0")
             }
         }
         // Azure DevOps paths are built from the organization base, not a
         // separate API host.
         ForgeKind::AzureDevOps => base.to_owned(),
+        ForgeKind::BitbucketDataCenter => format!("{base}/rest/api/latest"),
+        ForgeKind::GitCafe => format!("{base}/api"),
+        // Reached through the `origin` CLI, never by an HTTP client here.
+        ForgeKind::CursorOrigin => "https://api.cursor.com/v1/origin".to_owned(),
+        ForgeKind::TanStackSource => format!("{base}/api/v1"),
     }
 }
 
@@ -435,26 +557,42 @@ pub fn detect_remote(remote: &str, url: &str, hosts: &ForgeHosts) -> Option<Forg
     if host.kind == ForgeKind::AzureDevOps {
         return detect_azure_remote(remote, url, &parsed, &host);
     }
+    if host.kind == ForgeKind::BitbucketDataCenter {
+        return detect_data_center_remote(remote, url, &parsed, &host);
+    }
     // Other forges keep the lenient path handling they have always had: empty
     // segments collapse (GitLab's `team//repo` resolves like `team/repo`) and
     // no percent-decoding or traversal check happens here. The strict rules
     // belong to Azure DevOps, whose project and repository names are decoded
     // and encoded again.
-    let segments: Vec<&str> = parsed
+    let mut segments: Vec<&str> = parsed
         .path
         .split('/')
         .filter(|part| !part.is_empty())
         .collect();
+    // Origin also serves clones below its older `/git/` path.
+    if host.kind == ForgeKind::CursorOrigin && segments.len() == 3 && segments[0] == "git" {
+        segments.remove(0);
+    }
     if segments.len() < 2 || segments.iter().any(|part| *part == "." || *part == "..") {
         return None;
     }
-    let repo = segments.last()?.to_string();
-    let owner = segments[..segments.len() - 1].join("/");
+    let mut repo = segments.last()?.to_string();
+    let mut owner = segments[..segments.len() - 1].join("/");
+    if host.kind == ForgeKind::TanStackSource {
+        // The web writes an owner as `@owner`. A private pull request's branch
+        // is pushed to the companion `<repo>.private`, but its number and page
+        // belong to the repository.
+        for mark in ["@", "%40"] {
+            owner = owner.strip_prefix(mark).unwrap_or(&owner).to_owned();
+        }
+        repo = repo.strip_suffix(".private").unwrap_or(&repo).to_owned();
+    }
     if owner.is_empty() || repo.is_empty() {
         return None;
     }
-    // GitHub, Gitea, Forgejo and Bitbucket Cloud have exactly two path
-    // segments. GitLab is the only supported forge with nested namespaces.
+    // GitLab is the only supported forge with nested namespaces; the others
+    // have exactly two path segments.
     if host.kind != ForgeKind::GitLab && segments.len() != 2 {
         return None;
     }
@@ -464,6 +602,62 @@ pub fn detect_remote(remote: &str, url: &str, hosts: &ForgeHosts) -> Option<Forg
             forge: host.kind,
             base_url: host.base_url.clone(),
             owner,
+            repo,
+        },
+        url: redact_url(url),
+    })
+}
+
+/// Parses the remotes of a Bitbucket Data Center server.
+///
+/// HTTP clones are at `<server>/scm/<project>/<repo>.git`, below any path the
+/// server is mounted at; SSH clones at `<project>/<repo>.git`, often on a port
+/// of their own.
+fn detect_data_center_remote(
+    remote: &str,
+    url: &str,
+    parsed: &ParsedRemote,
+    host: &ForgeHost,
+) -> Option<ForgeRemote> {
+    let path = match Url::parse(url.trim()) {
+        Ok(http) if matches!(http.scheme(), "http" | "https") => {
+            let base = Url::parse(&host.base_url).ok()?;
+            // Another port on the host is another server.
+            if http.host_str() != base.host_str()
+                || http.port_or_known_default() != base.port_or_known_default()
+            {
+                return None;
+            }
+            let mount = base.path().trim_matches('/');
+            let path = parsed.path.strip_prefix(mount)?.trim_start_matches('/');
+            path.strip_prefix("scm/")?.to_owned()
+        }
+        _ => parsed.path.clone(),
+    };
+    let (project, repo) = path.split_once('/')?;
+    let (project, repo) = (percent_decode(project)?, percent_decode(repo)?);
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && !name.bytes().all(|byte| byte == b'.')
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    if !is_name(project.strip_prefix('~').unwrap_or(&project)) || !is_name(&repo) {
+        return None;
+    }
+    Some(ForgeRemote {
+        remote: remote.to_owned(),
+        repo: ForgeRepoRef {
+            forge: ForgeKind::BitbucketDataCenter,
+            base_url: host.base_url.clone(),
+            // Clone URLs write a project key in lower case, everything else in
+            // upper case. A personal project is `~` and the person's name.
+            owner: if project.starts_with('~') {
+                project
+            } else {
+                project.to_ascii_uppercase()
+            },
             repo,
         },
         url: redact_url(url),
@@ -757,7 +951,7 @@ fn azure_path_segments(path: &str) -> Option<Vec<String>> {
 }
 
 /// Decodes `%XX` escapes in one path segment.
-fn percent_decode(segment: &str) -> Option<String> {
+pub(crate) fn percent_decode(segment: &str) -> Option<String> {
     if !segment.contains('%') {
         return Some(segment.to_owned());
     }
@@ -1153,6 +1347,133 @@ mod tests {
             validate_cloud_base_url(ForgeKind::AzureDevOps, "https://acme.visualstudio.com")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn data_center_remotes_name_their_web_address() {
+        let mut hosts = ForgeHosts::default();
+        let server = "https://acme.test/bitbucket";
+        for host in ["acme.test", "ssh.acme.test"] {
+            hosts.insert(host, ForgeKind::BitbucketDataCenter, server);
+        }
+        for url in [
+            "https://acme.test/bitbucket/scm/web/shop.git",
+            "https://ada@acme.test:443/bitbucket/scm/web/shop.git",
+            "ssh://git@ssh.acme.test:7999/web/shop.git",
+            "git@ssh.acme.test:web/shop.git",
+            "ssh://git@acme.test:7999/WEB/shop.git",
+        ] {
+            let detected = detect_remote("origin", url, &hosts).expect(url);
+            assert_eq!(detected.repo.forge, ForgeKind::BitbucketDataCenter, "{url}");
+            assert_eq!(detected.repo.base_url, server);
+            assert_eq!(detected.repo.full_name(), "WEB/shop", "{url}");
+        }
+        let personal = "ssh://git@acme.test:7999/~Ada.L/dotfiles.git";
+        let personal = detect_remote("origin", personal, &hosts).unwrap();
+        assert_eq!(personal.repo.owner, "~Ada.L");
+        for url in [
+            // Not below the path the server is mounted at, or on another port.
+            "https://acme.test/scm/web/shop.git",
+            "https://acme.test:8443/bitbucket/scm/web/shop.git",
+            "https://acme.test/bitbucket/projects/WEB/repos/shop",
+            "ssh://git@acme.test:7999/a/b/c.git",
+            "https://acme.test/bitbucket/scm/web/%2E%2E",
+        ] {
+            assert!(detect_remote("origin", url, &hosts).is_none(), "{url}");
+        }
+        // A company's server is never guessed from its name.
+        assert!(detect("https://bitbucket.example.com/scm/web/shop.git").is_none());
+    }
+
+    #[test]
+    fn hosted_forges_are_recognised_by_their_own_hosts() {
+        let gitcafe = detect("ssh@git.cafe:acme/widget.git").unwrap();
+        assert_eq!(gitcafe.repo.forge, ForgeKind::GitCafe);
+        assert_eq!(gitcafe.repo.base_url, "https://git.cafe");
+        for url in [
+            "https://origin.cursor.com/acme/widget.git",
+            "https://origin.cursor.com/git/acme/widget.git",
+        ] {
+            let origin = detect(url).unwrap();
+            assert_eq!(origin.repo.forge, ForgeKind::CursorOrigin);
+            assert_eq!(
+                origin.repo.web_url(),
+                "https://cursor.com/codebase/acme/widget"
+            );
+        }
+    }
+
+    #[test]
+    fn tanstack_source_is_unknown_until_it_is_turned_on() {
+        let url = "https://source.tanstack.com/@acme/widget.git";
+        assert!(detect(url).is_none());
+        let mut hosts = hosts();
+        hosts.insert_tanstack_source();
+        for url in [
+            url,
+            "https://source.tanstack.com/acme/widget.git",
+            "https://source.tanstack.com/%40acme/widget.private.git",
+        ] {
+            let detected = detect_remote("origin", url, &hosts).expect(url);
+            assert_eq!(detected.repo.forge, ForgeKind::TanStackSource);
+            assert_eq!(detected.repo.full_name(), "acme/widget", "{url}");
+        }
+        hosts.remove_kind(ForgeKind::TanStackSource);
+        assert!(detect_remote("origin", url, &hosts).is_none());
+        assert!(hosts.get("github.com").is_some());
+    }
+
+    #[test]
+    fn data_center_urls_keep_their_path_and_refuse_the_cloud() {
+        let valid = |url| validate_base_url_for(ForgeKind::BitbucketDataCenter, url);
+        assert_eq!(
+            valid("https://ACME.test/bitbucket/").unwrap(),
+            "https://acme.test/bitbucket"
+        );
+        assert_eq!(
+            valid("http://bitbucket.internal:7990").unwrap(),
+            "http://bitbucket.internal:7990"
+        );
+        for url in [
+            "https://bitbucket.org",
+            "https://api.bitbucket.org/2.0",
+            "https://acme.test/bitbucket/projects/WEB/placeholder-secret",
+            "https://ada:placeholder-secret@acme.test",
+            "https://acme.test?placeholder-secret=1",
+            "ftp://acme.test/placeholder-secret",
+            "placeholder-secret",
+        ] {
+            let error = valid(url).unwrap_err().to_string();
+            assert!(!error.contains("placeholder-secret"), "{error}");
+        }
+        // And the other way round, the cloud account names the right choice.
+        let error = validate_cloud_base_url(ForgeKind::Bitbucket, "https://acme.test")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Bitbucket Data Center"), "{error}");
+    }
+
+    #[test]
+    fn hosted_forges_accept_only_their_own_address() {
+        for (forge, url) in [
+            (ForgeKind::GitCafe, "https://git.cafe"),
+            (ForgeKind::GitCafe, "https://staging.git.cafe/"),
+            (ForgeKind::CursorOrigin, "https://cursor.com/codebase"),
+            (ForgeKind::TanStackSource, "https://source.tanstack.com"),
+        ] {
+            assert!(validate_cloud_base_url(forge, url).is_ok(), "{url}");
+        }
+        for (forge, url) in [
+            (ForgeKind::GitCafe, "https://git.cafe.example.com"),
+            (ForgeKind::GitCafe, "http://git.cafe"),
+            (ForgeKind::GitCafe, "https://git.cafe:8443"),
+            (ForgeKind::CursorOrigin, "https://origin.cursor.com"),
+            (ForgeKind::CursorOrigin, "https://cursor.com/codebase/acme"),
+            (ForgeKind::TanStackSource, "https://tanstack.com"),
+            (ForgeKind::TanStackSource, "https://source.tanstack.com/api"),
+        ] {
+            assert!(validate_cloud_base_url(forge, url).is_err(), "{url}");
+        }
     }
 
     #[test]

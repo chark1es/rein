@@ -52,8 +52,11 @@ const EXCLUDED: Record<string, string> = {
   // hosts and forge data are sample content standing in for what a daemon or
   // forge would send.
   "src/lib/client/mock.ts": "the demo daemon's sample threads, hosts and replies",
+  "src/lib/client/mockDevices.ts": "the demo daemon’s sample device providers and devices",
+  "src/lib/client/mockHomeWidgets.ts": "widget titles and readings supplied by demo agents",
   "src/lib/client/mockForge.ts": "the demo forge's sample pull requests and issues",
   "src/lib/client/mockMemory.ts": "the demo daemon's sample memories and its error replies",
+  "src/lib/client/mockAcpRegistry.ts": "the demo daemon's sample ACP registry entries",
   "src/lib/client/mockWorkflows.ts": "the demo daemon's sample workflows, runs and error replies",
   "src/lib/client/mockMcpApps.ts":
     "the demo daemon's sample MCP App, its chart data and math reply",
@@ -114,6 +117,7 @@ const PRODUCT_NAMES = new Set([
   "Anthropic",
   "Cron",
   "Linear",
+  "Jira",
 ]);
 
 const READ_ATTRIBUTES = new Set([

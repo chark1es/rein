@@ -11,6 +11,7 @@
 //! it installs the TLS provider every daemon installs, and no test needs it unset.
 
 mod antigravity_threads;
+mod app_appearance;
 mod blobs;
 mod compaction;
 mod connect_reliability;
@@ -24,6 +25,7 @@ mod fs;
 mod generic_acp_threads;
 mod git_diff;
 mod guest;
+mod home_widgets;
 mod import;
 mod instructions;
 mod local_servers;

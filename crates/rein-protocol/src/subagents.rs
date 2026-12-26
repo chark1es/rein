@@ -11,7 +11,7 @@ use crate::ts::TS;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::common::{AgentState, HarnessKind, Usage};
+use crate::common::{AgentState, HarnessKind, RuntimeMode, Usage};
 use crate::ids::{HostId, SubagentId, ThreadId};
 
 /// Lifecycle state of one subagent.
@@ -130,6 +130,53 @@ pub struct SubagentBudget {
     pub max_tokens: Option<u64>,
 }
 
+/// How the caller shaped a child beyond its task and target: what it is
+/// called, how much it may do, and which configured agent runs it.
+///
+/// Everything is optional, and an empty value is what a caller that knows
+/// none of it sends: the child then takes its parent's mode, as before.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SubagentLaunch {
+    /// The child thread's title, one line. Absent: the task's first line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
+    /// What the child is for ("security reviewer"), one line. The child is
+    /// told it with its first prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub role: Option<String>,
+    /// The most the child may do, never more than its parent's turn: a wider
+    /// mode is refused. It holds for follow-ups too. Absent: the parent's
+    /// mode. Never `plan`, which `plan` asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mode: Option<RuntimeMode>,
+    /// Run the child in its harness's plan mode: it reads and plans, and
+    /// changes nothing. Refused where the harness has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub plan: bool,
+    /// The configured ACP agent that runs the child, by its instance id on
+    /// the child's computer. Only for [`HarnessKind::Acp`], which it implies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<String>,
+    /// The caller's own id for this request. The same id again from the same
+    /// parent answers with the child it already started; with other fields
+    /// it is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+}
+
+impl SubagentLaunch {
+    /// Whether the caller asked for nothing here.
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 /// Live counters rendered beside the child's budget bar.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SubagentProgress {
@@ -169,6 +216,51 @@ pub struct SubagentResult {
     pub files_changed: Vec<SubagentFileChange>,
     /// Redacted failure message, when the child failed or exceeded a budget.
     pub error: Option<String>,
+    /// Where its work was when its thread moved to this computer (ADR-279).
+    /// Only a record that came with a moved thread has one: that child ran
+    /// before the move and can only be read here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub landing: Option<SubagentLanding>,
+}
+
+/// Where a child's work was when its thread moved to another computer
+/// (ADR-279). The branch itself is the view's `branch`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SubagentLanding {
+    /// Where the work is.
+    pub state: SubagentLandingState,
+    /// The branch's last commit, when it was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub commit: Option<String>,
+    /// The remote branch that holds the commit (`origin/feature`), for
+    /// [`SubagentLandingState::Pushed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remote_ref: Option<String>,
+    /// The name of the computer the child worked on.
+    #[serde(default)]
+    pub computer: String,
+}
+
+/// Where the work of a child that came with a moved thread is (ADR-279).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentLandingState {
+    /// In the thread's own checkout, so it moved with the thread.
+    InThread,
+    /// Not in the thread's branch, but on a remote branch.
+    Pushed,
+    /// Only on its branch on the computer it ran on. It did not move.
+    LeftBehind,
+    /// Its branch no longer existed.
+    Missing,
+    /// Not known: git could not say, the child ran on a third computer, or
+    /// a newer rein gave a state this one does not know.
+    #[default]
+    #[serde(other)]
+    Unknown,
 }
 
 /// Which credential a child used, for the detail panel.
@@ -239,6 +331,11 @@ pub struct SubagentView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub nested: Option<SubagentNested>,
+    /// What the caller chose for the child: title, role, limits and agent.
+    /// Absent on a record from before rein took any of it.
+    #[serde(default, skip_serializing_if = "SubagentLaunch::is_empty")]
+    #[ts(optional, as = "Option<SubagentLaunch>")]
+    pub launch: SubagentLaunch,
 }
 
 /// The subagents a child on this computer runs itself (ADR-157).
@@ -477,6 +574,11 @@ pub struct SpawnSubagentRequest {
     /// Per-subagent limits; omitted fields use daemon defaults.
     #[serde(default)]
     pub budget: SubagentBudget,
+    /// Title, role, permission limit, plan mode, configured agent and
+    /// request id.
+    #[serde(default, skip_serializing_if = "SubagentLaunch::is_empty")]
+    #[ts(optional, as = "Option<SubagentLaunch>")]
+    pub launch: SubagentLaunch,
 }
 
 /// One subagent operation (ADR-038).
@@ -508,7 +610,7 @@ pub enum SubagentRequest {
     /// Spawn a child thread (the UI Delegate button and the MCP tool).
     SpawnSubagent {
         /// Fields of the new child.
-        request: SpawnSubagentRequest,
+        request: Box<SpawnSubagentRequest>,
     },
     /// Stop a subagent the thread's harness runs by itself (ADR-155).
     StopNativeSubagent {
@@ -583,6 +685,31 @@ mod tests {
         assert_eq!(value["paths"][0], "src/lib.rs");
         assert_eq!(context.kind(), SubagentContextKind::Files);
         assert_eq!(context.paths(), ["src/lib.rs".to_owned()]);
+    }
+
+    #[test]
+    fn a_request_without_launch_fields_reads_and_writes_as_before() {
+        let old = serde_json::json!({"parent_thread": "th_1", "task": "x"});
+        let request: SpawnSubagentRequest = serde_json::from_value(old).unwrap();
+        assert!(request.launch.is_empty());
+        let written = serde_json::to_value(&request).unwrap();
+        assert!(written.get("launch").is_none(), "{written}");
+
+        let request: SpawnSubagentRequest = serde_json::from_value(serde_json::json!({
+            "parent_thread": "th_1",
+            "task": "x",
+            "launch": {"mode": "approval_required", "plan": true, "agent_id": "deepseek"}
+        }))
+        .unwrap();
+        assert_eq!(request.launch.mode, Some(RuntimeMode::ApprovalRequired));
+        assert!(request.launch.plan);
+        let written = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            written["launch"],
+            serde_json::json!({
+                "mode": "approval_required", "plan": true, "agent_id": "deepseek"
+            })
+        );
     }
 
     #[test]

@@ -422,7 +422,7 @@ impl WsClient {
 
 #[tokio::test]
 async fn the_socket_lists_creates_and_reads_history_without_exposing_the_secret() {
-    let daemon = boot().await;
+    let daemon = Box::pin(boot()).await;
     let mut client = WsClient::connect(&daemon).await;
     client.hello().await;
 
@@ -460,6 +460,25 @@ async fn the_socket_lists_creates_and_reads_history_without_exposing_the_secret(
         other => panic!("unexpected list answer: {other:?}"),
     }
 
+    check_clock_history(&daemon, &mut client).await;
+
+    // The secret is still revealable through the explicit admin request.
+    let revealed = client
+        .request(ClientRequest::GetScheduleWebhookUrl {
+            task_id: webhook_task.task_id,
+        })
+        .await
+        .expect("reveal");
+    match revealed {
+        ResponseBody::ScheduleWebhookUrl { path, .. } => {
+            assert_eq!(path, Some(format!("/webhooks/{secret}")));
+        }
+        other => panic!("unexpected reveal answer: {other:?}"),
+    }
+    daemon.stop().await;
+}
+
+async fn check_clock_history(daemon: &HttpDaemon, client: &mut WsClient) {
     // A clock task runs by hand, and its history comes back over the socket.
     let mut clock_draft = webhook_draft(&daemon.host, daemon.workspace.path());
     clock_draft.schedule = ScheduleSpec::Every {
@@ -494,21 +513,6 @@ async fn the_socket_lists_creates_and_reads_history_without_exposing_the_secret(
         }
         other => panic!("unexpected history answer: {other:?}"),
     }
-
-    // The secret is still revealable through the explicit admin request.
-    let revealed = client
-        .request(ClientRequest::GetScheduleWebhookUrl {
-            task_id: webhook_task.task_id,
-        })
-        .await
-        .expect("reveal");
-    match revealed {
-        ResponseBody::ScheduleWebhookUrl { path, .. } => {
-            assert_eq!(path, Some(format!("/webhooks/{secret}")));
-        }
-        other => panic!("unexpected reveal answer: {other:?}"),
-    }
-    daemon.stop().await;
 }
 
 #[tokio::test]

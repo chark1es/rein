@@ -382,5 +382,112 @@
     "checkDestination": "Marca {{name}} para combinar con ella.",
     "nothingToChange": "Nada que cambiar: estos modelos ya están en esa fila.",
     "pricesFor": "Precios de los modelos de {{row}}"
+  },
+  "recap": {
+    "title": "Resumen del año",
+    "entry": "Tu año de turnos en los ordenadores que tienes conectados.",
+    "open": "Abrir el resumen del año",
+    "loadFailed": "No se pudo cargar el resumen del año.",
+    "yearLabel": "Año",
+    "computersLabel": "Ordenadores",
+    "allComputers": "Todos los ordenadores",
+    "chapter": "Capítulo",
+    "place": "{{step}} de {{total}}",
+    "back": "Atrás",
+    "next": "Siguiente",
+    "rank": "{{tokens}} ({{percent}})",
+    "facts": {
+      "tokens": "Tokens",
+      "activeDays": "Días con algún turno",
+      "activeTime": "Tiempo de trabajo de los agentes",
+      "cost": "Coste estimado"
+    },
+    "year": {
+      "title_one": "Ejecutaste {{count, number}} turno en {{year}}",
+      "title_many": "Ejecutaste {{count, number}} de turnos en {{year}}",
+      "title_other": "Ejecutaste {{count, number}} turnos en {{year}}",
+      "titleSoFar_one": "{{count, number}} turno en lo que va de {{year}}",
+      "titleSoFar_many": "{{count, number}} de turnos en lo que va de {{year}}",
+      "titleSoFar_other": "{{count, number}} turnos en lo que va de {{year}}",
+      "body": "La línea es tu año: una fila por mes, con enero arriba, que va y vuelve. Es más gruesa los días en que se usaron más tokens.",
+      "utc": "Los días y los años se cuentan en UTC."
+    },
+    "busiest": {
+      "title": "Tu mes más intenso fue {{month}}",
+      "month": "Usó {{tokens}} tokens, el {{percent}} del año.",
+      "day_one": "Tu día más intenso fue el {{date}}: {{tokens}} tokens en {{count, number}} turno.",
+      "day_many": "Tu día más intenso fue el {{date}}: {{tokens}} tokens en {{count, number}} de turnos.",
+      "day_other": "Tu día más intenso fue el {{date}}: {{tokens}} tokens en {{count, number}} turnos."
+    },
+    "streak": {
+      "title_one": "{{count, number}} día seguido",
+      "title_many": "{{count, number}} de días seguidos",
+      "title_other": "{{count, number}} días seguidos",
+      "span": "Del {{from}} al {{to}} ejecutaste al menos un turno cada día.",
+      "active_one": "En todo el año ejecutaste turnos en {{count, number}} día.",
+      "active_many": "En todo el año ejecutaste turnos en {{count, number}} de días.",
+      "active_other": "En todo el año ejecutaste turnos en {{count, number}} días."
+    },
+    "tools": {
+      "title": "{{name}} hizo la mayor parte",
+      "body": "Usó el {{percent}} de tus tokens."
+    },
+    "computers": {
+      "title_one": "Tu trabajo se ejecutó en {{count, number}} ordenador",
+      "title_many": "Tu trabajo se ejecutó en {{count, number}} de ordenadores",
+      "title_other": "Tu trabajo se ejecutó en {{count, number}} ordenadores",
+      "body": "Cada ordenador lleva su propio registro. Los nombres de los ordenadores no aparecen en nada de lo que compartas."
+    },
+    "figure": {
+      "label": "Tokens usados cada día de {{year}}, una fila por mes. La tabla tiene las cifras.",
+      "month": "Mes",
+      "turns": "Turnos"
+    },
+    "coverage": {
+      "reading": "Aún se está leyendo {{names}}.",
+      "offline_one": "{{names}} está sin conexión, así que sus turnos no se cuentan.",
+      "offline_many": "{{names}} están sin conexión, así que sus turnos no se cuentan.",
+      "offline_other": "{{names}} están sin conexión, así que sus turnos no se cuentan.",
+      "unconnected_one": "{{names}} no está conectado en este dispositivo, así que sus turnos no se cuentan.",
+      "unconnected_many": "{{names}} no están conectados en este dispositivo, así que sus turnos no se cuentan.",
+      "unconnected_other": "{{names}} no están conectados en este dispositivo, así que sus turnos no se cuentan.",
+      "failed_one": "No se pudo leer {{names}}, así que sus turnos no se cuentan.",
+      "failed_many": "No se pudieron leer {{names}}, así que sus turnos no se cuentan.",
+      "failed_other": "No se pudieron leer {{names}}, así que sus turnos no se cuentan."
+    },
+    "none": {
+      "title": "No se pudo leer ningún ordenador",
+      "body": "Conecta un ordenador y vuelve a intentarlo."
+    },
+    "empty": {
+      "title": "Ningún turno en {{year}}",
+      "body": "Elige otro año u otro ordenador."
+    },
+    "share": {
+      "title": "Comparte tu {{year}}",
+      "body": "La imagen se crea en este dispositivo y no sale de él hasta que la guardes, la copies o la compartas. Nunca incluye hilos, carpetas, prompts, cuentas ni nombres de ordenadores.",
+      "model": "Incluir el modelo más usado",
+      "cost": "Incluir el coste estimado",
+      "save": "Guardar imagen",
+      "copyImage": "Copiar imagen",
+      "copyText": "Copiar como texto",
+      "shareText": "Compartir como texto",
+      "shareImage": "Compartir imagen",
+      "failed": "No se pudo crear la imagen en este dispositivo. Aún puedes usar el texto.",
+      "copyFailed": "No se pudo copiar",
+      "shareFailed": "No se pudo compartir"
+    },
+    "card": {
+      "harness": "Harness más usado",
+      "model": "Modelo más usado",
+      "streak_one": "Racha más larga: {{count, number}} día",
+      "streak_many": "Racha más larga: {{count, number}} de días",
+      "streak_other": "Racha más larga: {{count, number}} días",
+      "partial": "De {{read}} de {{total}} ordenadores",
+      "computers_one": "De {{count, number}} ordenador",
+      "computers_many": "De {{count, number}} de ordenadores",
+      "computers_other": "De {{count, number}} ordenadores",
+      "row": "{{label}}: {{value}}"
+    }
   }
 }

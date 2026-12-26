@@ -69,6 +69,7 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
     let mut cwd: Option<PathBuf> = None;
     let mut session_id: Option<String> = None;
     let mut has_visible = false;
+    let mut first_prompt: Option<String> = None;
     loop {
         let outcome = records.next::<TranscriptRecord>();
         count += 1;
@@ -92,6 +93,9 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
         if !has_visible && record.is_visible_message() {
             has_visible = true;
         }
+        if first_prompt.is_none() {
+            first_prompt = record.prompt_title();
+        }
     }
     let cwd = cwd?;
     Some(Peek {
@@ -99,6 +103,7 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
         named_session: session_id.is_some(),
         session_id,
         has_visible,
+        first_prompt,
     })
 }
 
@@ -193,6 +198,19 @@ impl TranscriptRecord {
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
+    }
+
+    /// The first line of what the person asked, from a canonical user event:
+    /// a response copy may hold setup context instead.
+    fn prompt_title(&self) -> Option<String> {
+        let payload = self.payload.as_ref()?;
+        if self.kind.as_deref() != Some("event_msg")
+            || payload.kind.as_deref() != Some("user_message")
+        {
+            return None;
+        }
+        Some(derive_codex_title(payload.message.as_deref()?))
+            .filter(|title| !title.trim().is_empty())
     }
 
     fn is_visible_message(&self) -> bool {

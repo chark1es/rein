@@ -3,4 +3,4 @@
 /**
  * What a step does.
  */
-export type WorkflowStepKind = "agent" | "shell" | "ask" | "stop";
+export type WorkflowStepKind = "agent" | "shell" | "ask" | "stop" | "workflow" | "sleep" | "signal";

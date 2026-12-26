@@ -764,8 +764,25 @@ impl WorktreeCreator {
         move |project| {
             project_config
                 .as_ref()
-                .map(|store| ProjectWorktreeOptions::resolve(store, project).submodules)
+                .map(|store| {
+                    store
+                        .resolve(&crate::project_config::read_folder(project))
+                        .submodules
+                })
                 .unwrap_or_default()
+        }
+    }
+
+    /// The project's own create command (ADR-280), or why its worktree may not
+    /// be made: one that is not approved is never replaced by git quietly.
+    fn create_command(
+        &self,
+    ) -> impl Fn(&Path) -> Result<Option<WorktreeCommand>, String> + Send + use<> {
+        let project_config = self.project_config.clone();
+        move |project| match &project_config {
+            Some(store) => worktree_commands::resolve(store, project, WorktreeStep::Create)
+                .map_err(|_| CREATE_NOT_APPROVED.to_owned()),
+            None => Ok(None),
         }
     }
 
@@ -850,21 +867,28 @@ impl WorktreeCreator {
         let cancel = running.cancel.clone();
         let data_dir = self.data_dir.clone();
         let submodules = self.submodules();
+        let create_command = self.create_command();
         let restored = tokio::task::spawn_blocking(move || {
             // Held to the end even when nobody waits for the answer any more:
             // a shutdown and the next restore wait for the rollback.
             let (folder, _admission) = (folder, admission);
             let left = || target.interrupted().is_some();
-            let created =
-                restore_blocking(&target, commit.as_deref(), &data_dir, submodules, &cancel)
-                    .map_err(|error| match error {
-                        RestoreError::Failed { error, branch, .. } => RestoreError::Failed {
-                            error,
-                            branch,
-                            left: left(),
-                        },
-                        refused => refused,
-                    })?;
+            let created = restore_blocking(
+                &target,
+                commit.as_deref(),
+                &data_dir,
+                submodules,
+                create_command,
+                &cancel,
+            )
+            .map_err(|error| match error {
+                RestoreError::Failed { error, branch, .. } => RestoreError::Failed {
+                    error,
+                    branch,
+                    left: left(),
+                },
+                refused => refused,
+            })?;
             let branch = Some(created.branch.clone());
             if cancel.is_cancelled() {
                 let why = created.rollback_and_say();
@@ -920,7 +944,7 @@ fn folders_of(dest: &Path) -> Option<(&Path, &Path, &str)> {
 }
 
 /// The folder whose settings say how `common`'s submodules are checked out.
-fn project_folder(common: &Path) -> PathBuf {
+pub(super) fn project_folder(common: &Path) -> PathBuf {
     git::repo_of(common).unwrap_or_else(|| common.to_path_buf())
 }
 
@@ -1087,12 +1111,14 @@ fn commit_exists(repo: &Path, commit: &str) -> bool {
 }
 
 /// [`WorktreeCreator::restore`] as a blocking call. `submodules` answers how
-/// the project in a folder checks its submodules out.
+/// the project in a folder checks its submodules out, and `create_command` which
+/// command of its own makes its worktrees.
 fn restore_blocking(
     target: &Target,
     commit: Option<&str>,
     data_dir: &Path,
     submodules: impl FnOnce(&Path) -> WorktreeSubmodules,
+    create_command: impl FnOnce(&Path) -> Result<Option<WorktreeCommand>, String>,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<CreatedWorktree, RestoreError> {
     let refused = |plan: Plan| RestoreError::Refused(plan.describe(target).into());
@@ -1101,15 +1127,24 @@ fn restore_blocking(
     if !before.comes_back(commit) {
         return Err(refused(before));
     }
+    let project = project_folder(&target.common_dir);
+    // A stranger's code runs nothing, and a command that is not approved stops
+    // the restore before anything changed.
+    let command = if target.foreign {
+        None
+    } else {
+        create_command(&project).map_err(RestoreError::early)?
+    };
     // `<location>/<project>/<branch>`, as for every checkout rein makes.
     let dest = target.path.clone();
-    let Some((parent, location, project)) = folders_of(&dest) else {
+    let Some((parent, location, project_name)) = folders_of(&dest) else {
         return Err(RestoreError::early(format!(
             "{} is not a folder rein puts worktrees in",
             dest.display()
         )));
     };
-    let claim_lock = ClaimLock::acquire(location, project, &dest).map_err(RestoreError::early)?;
+    let claim_lock =
+        ClaimLock::acquire(location, project_name, &dest).map_err(RestoreError::early)?;
     // And again under it: a create may have used the folder or the branch.
     let now = plan(target, data_dir);
     if !now.comes_back(commit) {
@@ -1174,8 +1209,9 @@ fn restore_blocking(
             submodules: if target.foreign {
                 rein_protocol::WorktreeSubmodules::None
             } else {
-                submodules(&project_folder(&target.common_dir))
+                submodules(&project)
             },
+            create_command: command.as_ref(),
             owner: target.restoring.clone().unwrap_or_else(new_token),
             moving: false,
             foreign: target.foreign,

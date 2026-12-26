@@ -1439,6 +1439,7 @@ fn gitlab_mr_detail() -> Value {
     value["reviewers"] = json!([{"username": "carol"}]);
     value["head_pipeline"] = json!({
         "id": 900,
+        "sha": "abc123",
         "status": "failed",
         "web_url": "https://gitlab.com/acme/widget/-/pipelines/900"
     });

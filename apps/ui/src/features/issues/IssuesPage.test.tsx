@@ -14,6 +14,7 @@ import type {
   ForgeIssueCapabilities,
   ForgeRepoRef,
   ResponseBody,
+  SavedIssueFilter,
 } from "@/gen";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
@@ -39,6 +40,7 @@ function issueCapabilities(
     created_filter: true,
     mentioning_filter: true,
     linked_pull_requests: true,
+    create: true,
     ...overrides,
   };
 }
@@ -128,6 +130,8 @@ const mock = vi.hoisted(() => {
     repos: {} as Record<string, unknown>,
     mappings: [] as unknown[],
     linearAccounts: [] as unknown[],
+    /** Whether the project has a Jira project; otherwise the daemon has no Jira. */
+    jira: false,
     linked: false,
     commentsCursor: null as string | null,
     /** Repositories whose first page reports another page. */
@@ -153,6 +157,10 @@ const mock = vi.hoisted(() => {
     closed: false,
     /** Whether the read reported a repository no project owns. */
     readOnly: false,
+    /** Labels the tracker stores on a new issue, when it drops some. */
+    storedLabels: null as string[] | null,
+    /** The daemon's saved filters; null is a daemon that keeps none. */
+    filters: null as SavedIssueFilter[] | null,
   };
   const issue = (target: ForgeRepoRef, title = "Dark mode flickers"): ForgeIssue => ({
     summary: {
@@ -192,6 +200,70 @@ const mock = vi.hoisted(() => {
           capabilities: state.capabilities as ForgeCapabilityEntry[],
           // An older daemon omits the field rather than sending null.
           ...(state.linearCapabilities ? { linear: state.linearCapabilities } : {}),
+        };
+      case "jira_list_accounts":
+        if (!state.jira) throw new Error("unknown request");
+        return {
+          type: "jira_accounts",
+          accounts: [
+            {
+              account_id: "jira_1",
+              site: "https://acme.atlassian.net",
+              email: "alice@example.test",
+              name: "Alice Example",
+              created_at: "2026-01-01T00:00:00Z",
+            },
+          ],
+          capabilities: {
+            read: true,
+            write: true,
+            comments: true,
+            labels: true,
+            assignees: true,
+            close_reason: false,
+            search: true,
+            assigned_filter: true,
+            created_filter: true,
+            mentioning_filter: false,
+            linked_pull_requests: true,
+            create: true,
+          },
+        };
+      case "jira_project_bindings":
+        return {
+          type: "jira_project_bindings",
+          bindings: [
+            {
+              project_id: "proj_1",
+              account_id: "jira_1",
+              project: { id: "10000", key: "OPS", name: "Operations", service_desk: true },
+            },
+          ],
+        };
+      case "jira_list_issues":
+        return {
+          type: "jira_issues",
+          issues: [
+            {
+              id: request.cursor === null ? "10001" : "10002",
+              key: request.cursor === null ? "OPS-1" : "OPS-2",
+              title: request.cursor === null ? "Printer is on fire" : "Older ticket",
+              status_name: "To Do",
+              status_category: "to_do",
+              issue_type: "Task",
+              site: "https://acme.atlassian.net",
+              jira_project_id: "10000",
+              project_key: "OPS",
+              service_desk: true,
+              author: "Bo Example",
+              assignees: [],
+              labels: [],
+              updated_at: "2026-01-02T00:00:00Z",
+              url: "https://acme.atlassian.net/browse/OPS-1",
+            },
+          ],
+          next_cursor: request.cursor === null ? "page-2" : null,
+          read_only: false,
         };
       case "linear_list_accounts":
         return {
@@ -388,6 +460,60 @@ const mock = vi.hoisted(() => {
         next.close_reason = request.update.close_reason ?? null;
         return { type: "forge_issue", issue: next, read_only: false };
       }
+      case "forge_create_issue": {
+        const created = issue(request.repo, request.issue.title);
+        created.summary.number = 31;
+        created.summary.labels = (state.storedLabels ?? request.issue.labels).map((name) => ({
+          name,
+          color: null,
+        }));
+        created.summary.assignees = request.issue.assignees.map((login) => ({
+          login,
+          name: null,
+        }));
+        return { type: "forge_issue", issue: created, read_only: false };
+      }
+      case "linear_create_issue":
+        return {
+          type: "linear_issue",
+          issue: {
+            summary: {
+              id: "iss_new",
+              identifier: "ENG-31",
+              title: request.issue.title,
+              state_name: "Todo",
+              state_type: "unstarted",
+              team_id: "team_1",
+              team_key: "ENG",
+              assignees: [],
+              labels: [],
+              updated_at: "2026-01-02T00:00:00Z",
+              url: "https://linear.app/acme/issue/ENG-31",
+            },
+            description: request.issue.body,
+            created_at: "2026-01-02T00:00:00Z",
+            comments: [],
+            comments_next_cursor: null,
+            linked_pull_requests: [],
+          },
+          read_only: false,
+        };
+      case "list_issue_filters":
+        if (!state.filters) throw new Error("the frame could not be read");
+        return { type: "issue_filters", filters: state.filters };
+      case "save_issue_filter": {
+        const saved = {
+          id: request.filter_id ?? "flt_new",
+          name: request.name,
+          filter: request.filter,
+          query: request.query,
+        };
+        state.filters = [...(state.filters ?? []).filter((known) => known.id !== saved.id), saved];
+        return { type: "issue_filters", filters: state.filters };
+      }
+      case "delete_issue_filter":
+        state.filters = (state.filters ?? []).filter((known) => known.id !== request.filter_id);
+        return { type: "issue_filters", filters: state.filters };
       case "forge_comment_issue":
         return {
           type: "forge_issue_comment_posted",
@@ -456,6 +582,7 @@ vi.mock("@/features/projects/store", () => ({
   useProjects: (selector: (state: { projects: unknown[] }) => unknown) => selector(mock.state),
 }));
 
+import { pushToast } from "@/lib/store/appStore";
 import { IssuesPage } from "./IssuesPage";
 import { issueCapabilitiesFor, linearIssueRow } from "./store";
 
@@ -513,6 +640,9 @@ function resetTracker(
   mock.state.failPage2 = false;
   mock.state.closed = false;
   mock.state.readOnly = options.readOnly ?? false;
+  mock.state.storedLabels = null;
+  mock.state.filters = null;
+  mock.state.jira = false;
 }
 
 beforeEach(() => {
@@ -1887,5 +2017,215 @@ describe("the Issues page in another language", () => {
     render(<IssuesPage />);
     const note = await screen.findByText(/ninguna cuenta de GitHub coincide con este repositorio/);
     expect(note.querySelector("strong")?.textContent).toBe("widget");
+  });
+});
+
+const ENG_TEAM = {
+  mappings: [
+    {
+      project_id: "proj_1",
+      account_id: "lin_1",
+      team_id: "team_1",
+      team_key: "ENG",
+      team_name: "Engineering",
+    },
+  ],
+  linearAccounts: [
+    { account_id: "lin_1", name: "Acme", email: null, created_at: "2026-01-01T00:00:00Z" },
+  ],
+};
+
+describe("filing an issue", () => {
+  async function openDialog() {
+    render(<IssuesPage />);
+    await screen.findByText("GitHub · alice");
+    fireEvent.click(await screen.findByRole("button", { name: "New issue" }));
+    return screen.findByRole("dialog", { name: "New issue" });
+  }
+
+  it("sends the project's account and opens what the tracker stored", async () => {
+    const dialog = await openDialog();
+    const submit = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Create issue" });
+    expect(submit.disabled).toBe(true);
+    fireEvent.change(within(dialog).getByLabelText("Title"), {
+      target: { value: " Rows overlap " },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Description"), {
+      target: { value: "On a phone." },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Labels"), { target: { value: "bug, ui," } });
+    fireEvent.click(submit);
+    await waitFor(() => expect(requestsOfType("forge_create_issue")).toHaveLength(1));
+    expect(requestsOfType("forge_create_issue")[0]).toEqual({
+      type: "forge_create_issue",
+      account_id: "acct_1",
+      repo,
+      issue: {
+        title: "Rows overlap",
+        body: "On a phone.",
+        labels: ["bug", "ui"],
+        assignees: [],
+      },
+    });
+    await waitFor(() =>
+      expect(requestsOfType("forge_get_issue").at(-1)).toMatchObject({ number: 31 }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("names what the tracker left out", async () => {
+    mock.state.storedLabels = ["bug"];
+    vi.mocked(pushToast).mockClear();
+    const dialog = await openDialog();
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Overlap" } });
+    fireEvent.change(within(dialog).getByLabelText("Labels"), { target: { value: "bug, ui" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create issue" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ description: "ui" })),
+    );
+  });
+
+  it("keeps the draft when the tracker refuses it", async () => {
+    mock.state.fail = "forge_create_issue";
+    const dialog = await openDialog();
+    const title = within(dialog).getByLabelText<HTMLInputElement>("Title");
+    fireEvent.change(title, { target: { value: "Overlap" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create issue" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("briefly unavailable");
+    expect(title.value).toBe("Overlap");
+  });
+
+  it("files in a Linear team when the project has no forge repository", async () => {
+    resetTracker({ ...ENG_TEAM, repos: {} });
+    render(<IssuesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "New issue" }));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Overlap" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create issue" }));
+    await waitFor(() =>
+      expect(requestsOfType("linear_create_issue")[0]).toMatchObject({
+        project_id: "proj_1",
+        issue: { title: "Overlap" },
+      }),
+    );
+    expect(requestsOfType("forge_create_issue")).toHaveLength(0);
+  });
+
+  it("is not offered by a daemon or tracker that cannot file one", async () => {
+    // An older daemon sends no `create` field at all.
+    const older = issueCapabilities();
+    delete (older as Partial<ForgeIssueCapabilities>).create;
+    resetTracker({ capabilities: [capabilityEntry("github", older)] });
+    render(<IssuesPage />);
+    await screen.findByText("GitHub · alice");
+    expect(screen.queryByRole("button", { name: "New issue" })).toBeNull();
+  });
+});
+
+describe("saved filters", () => {
+  const crashes: SavedIssueFilter = {
+    id: "flt_1",
+    name: "Crashes",
+    filter: "closed",
+    query: "crash",
+  };
+
+  async function openMenu() {
+    fireEvent.click(await screen.findByRole("button", { name: "Saved filters" }));
+    return screen.findByRole("menu");
+  }
+
+  it("lists every tracker with the chosen filter's state and search in one query", async () => {
+    mock.state.filters = [crashes];
+    render(<IssuesPage />);
+    await screen.findByText("GitHub · alice");
+    mock.request.mockClear();
+    fireEvent.click(within(await openMenu()).getByRole("menuitemradio", { name: "Crashes" }));
+    await waitFor(() => expect(requestsOfType("forge_list_issues")).toHaveLength(1));
+    expect(requestsOfType("forge_list_issues")[0]).toMatchObject({
+      filter: "closed",
+      query: "crash",
+    });
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Search issues" }).value).toBe(
+      "crash",
+    );
+  });
+
+  it("opens the save dialog from the keyboard", async () => {
+    mock.state.filters = [];
+    render(<IssuesPage />);
+    const trigger = await screen.findByRole("button", { name: "Saved filters" });
+    trigger.focus();
+    await act(async () => {
+      fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    });
+    const save = await screen.findByRole("menuitem", { name: "Save this filter…" });
+    await waitFor(() => expect(document.activeElement).toBe(save));
+    await act(async () => {
+      fireEvent.keyDown(save, { key: "Enter" });
+    });
+    expect(await screen.findByRole("dialog", { name: "Save filter" })).toBeTruthy();
+  });
+
+  it("saves what the page lists, and replaces a filter whose name is taken", async () => {
+    mock.state.filters = [crashes];
+    render(<IssuesPage />);
+    await screen.findByText("GitHub · alice");
+    fireEvent.click(within(await openMenu()).getByRole("menuitem", { name: "Save this filter…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Save filter" });
+    const name = within(dialog).getByLabelText("Name");
+    fireEvent.change(name, { target: { value: "Mine" } });
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeTruthy();
+    fireEvent.change(name, { target: { value: "crashes" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Replace" }));
+    await waitFor(() =>
+      expect(requestsOfType("save_issue_filter")[0]).toEqual({
+        type: "save_issue_filter",
+        filter_id: "flt_1",
+        name: "crashes",
+        filter: "open",
+        query: null,
+      }),
+    );
+  });
+
+  it("deletes the filter in use", async () => {
+    mock.state.filters = [{ ...crashes, filter: "open", query: null }];
+    render(<IssuesPage />);
+    await screen.findByText("GitHub · alice");
+    fireEvent.click(within(await openMenu()).getByRole("menuitem", { name: "Delete “Crashes”" }));
+    await waitFor(() =>
+      expect(requestsOfType("delete_issue_filter")[0]).toMatchObject({ filter_id: "flt_1" }),
+    );
+    expect(within(await openMenu()).queryByRole("menuitemradio")).toBeNull();
+  });
+
+  it("is not offered by a daemon that keeps no filters", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("GitHub · alice");
+    expect(screen.queryByRole("button", { name: "Saved filters" })).toBeNull();
+  });
+});
+
+describe("Jira on the issues page", () => {
+  it("lists the project's Jira issues beside its forge issues and pages them", async () => {
+    mock.state.jira = true;
+    render(<IssuesPage />);
+    const group = await screen.findByRole("region", { name: "Jira · acme.atlassian.net" });
+    expect(within(group).getByText("OPS-1")).toBeTruthy();
+    expect(await screen.findByText("GitHub · alice")).toBeTruthy();
+    fireEvent.click(within(group).getByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("Older ticket")).toBeTruthy();
+    expect(requestsOfType("jira_list_issues").at(-1)).toMatchObject({
+      project_id: "proj_1",
+      cursor: "page-2",
+    });
+  });
+
+  it("says nothing about Jira when the daemon does not know it", async () => {
+    render(<IssuesPage />);
+    expect(await screen.findByText("GitHub · alice")).toBeTruthy();
+    expect(screen.queryByText("unknown request")).toBeNull();
+    expect(screen.queryByText(/^Jira/)).toBeNull();
   });
 });

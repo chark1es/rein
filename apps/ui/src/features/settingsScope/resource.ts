@@ -292,6 +292,8 @@ export async function saveScoped<T extends object>(
             (await readInTime(resource.read(client, computer.key))))
           : await readInTime(resource.read(client, computer.key));
         if (
+          (field.policyKey &&
+            sliceFor(computer.key)?.managedPolicy?.locked_settings.includes(field.policyKey)) ||
           (field.present && !field.present(base)) ||
           (field.editable && !field.editable(base)) ||
           (field.uses && !field.uses(base))
@@ -372,6 +374,8 @@ export function resetScopedResourcesForTests(): void {
  * leaves it out, is named beside the field and never written.
  */
 export type FieldSpec<T> = {
+  /** A managed setting may be read everywhere, but only written where unlocked. */
+  policyKey?: string;
   supports?: (slice: MachineSlice) => boolean;
   present?: (value: T) => boolean;
   /**
@@ -454,6 +458,7 @@ export function fieldView<T extends object>(
   present?: (value: T) => boolean,
   editable?: (value: T) => boolean,
   uses?: (value: T) => boolean,
+  locked?: ReadonlySet<MachineKey>,
 ): {
   targets: ScopeComputer[];
   absent: ScopeComputer[];
@@ -478,7 +483,7 @@ export function fieldView<T extends object>(
       absent.push(computer);
       continue;
     }
-    if (shown && editable && !editable(shown)) {
+    if (shown && (locked?.has(computer.key) || (editable && !editable(shown)))) {
       readOnly.push({ computer, value: shown });
       continue;
     }
@@ -486,7 +491,9 @@ export function fieldView<T extends object>(
       unused.push(computer);
       continue;
     }
-    targets.push(computer);
+    // An administrator's lock is known at hello, even while the settings
+    // read is in flight. Never include that computer in a bulk write.
+    if (!locked?.has(computer.key)) targets.push(computer);
     for (const state of readState(entry)) {
       if (state === "answered" && shown) answered.push({ computer, value: shown });
       else if (state === "pending") pending.push(computer);
@@ -521,22 +528,26 @@ export function useScopedSettings<T extends object>(
     () => store.entries,
   );
   // Which targets have the requests, and the field, as their hellos say:
-  // "1" has both, "f" has the requests but not the field, "0" neither.
-  const { supports, present, editable, uses } = field;
+  // "1" has both, "L" has both but is locked, "f" lacks the field, "0" lacks both.
+  const { supports, present, editable, uses, policyKey } = field;
   const supportKey = useApp((state) =>
     scope.targets
       .map((computer) => {
         const slice = sliceFor(computer.key, state);
         if (!slice || !resource.supported(slice, clientFor(computer.key))) return "0";
-        return supports && !supports(slice) ? "f" : "1";
+        if (supports && !supports(slice)) return "f";
+        return policyKey && slice.managedPolicy?.locked_settings.includes(policyKey) ? "L" : "1";
       })
       .join(""),
   );
-  const { writable, outdated, fieldless } = useMemo(
+  const { writable, outdated, fieldless, locked } = useMemo(
     () => ({
       writable: scope.targets.filter((_, index) => supportKey[index] !== "0"),
       outdated: scope.targets.filter((_, index) => supportKey[index] === "0"),
       fieldless: scope.targets.filter((_, index) => supportKey[index] === "f"),
+      locked: new Set(
+        scope.targets.filter((_, index) => supportKey[index] === "L").map(({ key }) => key),
+      ),
     }),
     [scope.targets, supportKey],
   );
@@ -555,6 +566,7 @@ export function useScopedSettings<T extends object>(
     present,
     editable,
     uses,
+    locked,
   );
   const representative = view.representative;
   // With no target this device may change, the read-only ones' value shows
@@ -603,6 +615,7 @@ export function useScopedSettings<T extends object>(
 export function useComputerSetting<T extends object>(
   resource: ScopedResource<T>,
   computer: ScopeComputer,
+  field: FieldSpec<T> = {},
 ): {
   value: T | null;
   error: ProtoError | null;
@@ -636,7 +649,7 @@ export function useComputerSetting<T extends object>(
     error: entry.error,
     loading: entry.loading,
     saving: entry.pending.length > 0,
-    save: (change) => saveScoped(resource, [computer], change),
+    save: (change) => saveScoped(resource, [computer], change, field),
     reload: () => void loadScoped(resource, computer.key),
   };
 }

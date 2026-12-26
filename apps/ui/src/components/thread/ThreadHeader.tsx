@@ -31,6 +31,10 @@ import {
 } from "@/components/ui/menu";
 import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
 import { CollapsedLabelTip, Tip, TruncatedText } from "@/components/ui/tooltip";
+import {
+  OpenInWindowItem,
+  useConversationWindowTitle,
+} from "@/features/conversationWindow/OpenInWindowItem";
 import { ThreadPullRequestBadge } from "@/features/forge/ThreadPullRequestBadge";
 import { GitActions } from "@/features/git-actions/GitActions";
 import {
@@ -159,6 +163,7 @@ export function ThreadHeader({
   const { t } = useTranslation("thread");
   const [renaming, setRenaming] = useState(false);
   const [gitOpen, setGitOpen] = useState(false);
+  useConversationWindowTitle(summary.title);
   const hostOnline = host?.online ?? false;
   // Busy while a turn runs, including one waiting on an approval, which T3's
   // Working predicate leaves out (the hand is raised): it decides whether an
@@ -233,6 +238,7 @@ export function ThreadHeader({
         </MenuGroup>
         <ToolCallModeMenu threadId={summary.thread_id} />
         <MenuSeparator />
+        <OpenInWindowItem threadId={summary.thread_id} title={summary.title} />
         <MenuItem
           icon={<LinkIcon />}
           onSelect={() => {

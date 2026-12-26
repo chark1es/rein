@@ -26,6 +26,7 @@ import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
 import { useDevicesEnabled, useFrontClient } from "@/features/devices/devicesStore";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { DelegateDialog } from "@/features/subagents/DelegateDialog";
+import { landingOf, MovedSubagent } from "@/features/subagents/MovedSubagent";
 import { NativeTranscript } from "@/features/subagents/NativeTranscript";
 import {
   openSubagentThread,
@@ -45,6 +46,7 @@ import {
   type SubagentRow as Row,
   rowFromView,
   rowStatusLabel,
+  subagentTitle,
 } from "@/features/subagents/subagentRows";
 import {
   clearSubagentFocus,
@@ -57,7 +59,13 @@ import {
 } from "@/features/subagents/subagentStore";
 import type { SubagentView, ThreadSummary } from "@/gen";
 import { glyphForAgentState } from "@/lib/agent";
-import { harnessLabel, harnessSeed, machineSeed, subagentSeed } from "@/lib/entities";
+import {
+  harnessLabel,
+  harnessSeed,
+  machineSeed,
+  subagentSeed,
+  threadHarnessLabel,
+} from "@/lib/entities";
 import { absoluteTime, formatTokens } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { setPanelTab, useApp } from "@/lib/store/appStore";
@@ -174,7 +182,7 @@ function PhoneSubagent({
           <AgentGlyph glyph={glyphForAgentState(view.agent_state)} size={14} />
         )
       }
-      title={view.task}
+      title={subagentTitle(view)}
       byline={
         <>
           <EntityAvatar
@@ -184,7 +192,7 @@ function PhoneSubagent({
             size={14}
           />
           <EntityAvatar seed={computer.seed} kind="machine" label={hostName} size={14} />
-          {hostName} · {harnessLabel(view.harness)}
+          {hostName} · {threadHarnessLabel(view.harness, view.launch?.agent_id)}
         </>
       }
       status={unreachable ? `${unreachable} · ${phoneState(view)}` : phoneState(view)}
@@ -223,7 +231,8 @@ function PhoneSubagent({
           </button>
         ) : null}
       </div>
-      {ended && !via ? <FollowUp view={view} /> : null}
+      <MovedSubagent view={view} />
+      {ended && !via && landingOf(view) === null ? <FollowUp view={view} /> : null}
     </SubagentRow>
   );
 }

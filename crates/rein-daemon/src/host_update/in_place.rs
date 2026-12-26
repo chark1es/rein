@@ -1263,14 +1263,36 @@ fn launch_watcher(args: &WatchArgs) -> anyhow::Result<()> {
 /// path through startup recovery, which leaves everything alone while the
 /// caller still holds that lock.
 pub fn verify(current: &Path, version: &str) -> anyhow::Result<()> {
+    let output = version_output(current)?;
+    if !output.split_whitespace().any(|word| word == version) {
+        anyhow::bail!(
+            "it reports {:?}, not {version}",
+            output.trim().lines().next().unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+/// The version the reind at `binary` says it is (`reind 2.6.0`).
+pub fn reported_version(binary: &Path) -> anyhow::Result<String> {
+    let output = version_output(binary)?;
+    output
+        .split_whitespace()
+        .nth(1)
+        .map(str::to_owned)
+        .with_context(|| format!("{} reports no version", binary.display()))
+}
+
+/// What the reind at `binary` prints for `--version`.
+fn version_output(binary: &Path) -> anyhow::Result<String> {
     use std::io::Read as _;
-    let mut child = std::process::Command::new(current)
+    let mut child = std::process::Command::new(binary)
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .with_context(|| format!("could not run {}", current.display()))?;
+        .with_context(|| format!("could not run {}", binary.display()))?;
     let deadline = Instant::now() + VERIFY_TIMEOUT;
     let status = loop {
         if let Some(status) = child.try_wait().context("could not wait for it")? {
@@ -1290,13 +1312,7 @@ pub fn verify(current: &Path, version: &str) -> anyhow::Result<()> {
     if !status.success() {
         anyhow::bail!("--version exited with {status}");
     }
-    if !output.split_whitespace().any(|word| word == version) {
-        anyhow::bail!(
-            "it reports {:?}, not {version}",
-            output.trim().lines().next().unwrap_or_default()
-        );
-    }
-    Ok(())
+    Ok(output)
 }
 
 #[cfg(test)]

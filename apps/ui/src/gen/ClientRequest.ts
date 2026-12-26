@@ -2,6 +2,7 @@
 import type { AccountLimitsSettings } from "./AccountLimitsSettings";
 import type { AcpAgentSpec } from "./AcpAgentSpec";
 import type { ActivePlacement } from "./ActivePlacement";
+import type { AppAppearanceRequest } from "./AppAppearanceRequest";
 import type { ApprovalDecision } from "./ApprovalDecision";
 import type { AttachmentId } from "./AttachmentId";
 import type { AutoResumePolicy } from "./AutoResumePolicy";
@@ -17,26 +18,37 @@ import type { ForgeCredentialSource } from "./ForgeCredentialSource";
 import type { ForgeIssueFilter } from "./ForgeIssueFilter";
 import type { ForgeIssueUpdate } from "./ForgeIssueUpdate";
 import type { ForgeKind } from "./ForgeKind";
+import type { ForgeLifecycleMergeMethod } from "./ForgeLifecycleMergeMethod";
 import type { ForgePrAction } from "./ForgePrAction";
+import type { ForgePrChoiceKind } from "./ForgePrChoiceKind";
 import type { ForgePrFilter } from "./ForgePrFilter";
+import type { ForgePrLifecycleAction } from "./ForgePrLifecycleAction";
+import type { ForgePrWrite } from "./ForgePrWrite";
 import type { ForgeRepoRef } from "./ForgeRepoRef";
+import type { ForgeStackPin } from "./ForgeStackPin";
 import type { FsCreateKind } from "./FsCreateKind";
 import type { GitTarget } from "./GitTarget";
 import type { GoalCommand } from "./GoalCommand";
 import type { HarnessKind } from "./HarnessKind";
+import type { HomeWidgetsRequest } from "./HomeWidgetsRequest";
 import type { HostId } from "./HostId";
 import type { InstructionsRequest } from "./InstructionsRequest";
 import type { IssueScope } from "./IssueScope";
+import type { JiraCommentVisibility } from "./JiraCommentVisibility";
+import type { JiraProjectChoice } from "./JiraProjectChoice";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LocalServersRequest } from "./LocalServersRequest";
+import type { LocalSpeechRequest } from "./LocalSpeechRequest";
 import type { MachineAppearance } from "./MachineAppearance";
 import type { McpRequest } from "./McpRequest";
 import type { McpServerInput } from "./McpServerInput";
 import type { MemoryRequest } from "./MemoryRequest";
 import type { ModelPriceOverride } from "./ModelPriceOverride";
+import type { NewIssue } from "./NewIssue";
 import type { PairScope } from "./PairScope";
 import type { ProjectConfigDefaults } from "./ProjectConfigDefaults";
 import type { ProjectConfigOverrides } from "./ProjectConfigOverrides";
+import type { ProjectFoldersRequest } from "./ProjectFoldersRequest";
 import type { ProjectSource } from "./ProjectSource";
 import type { ProxyFailoverPolicy } from "./ProxyFailoverPolicy";
 import type { ProxyProfileDraft } from "./ProxyProfileDraft";
@@ -48,6 +60,7 @@ import type { RuntimeMode } from "./RuntimeMode";
 import type { ScheduleDraft } from "./ScheduleDraft";
 import type { ScheduleTaskId } from "./ScheduleTaskId";
 import type { SecretAnswer } from "./SecretAnswer";
+import type { ServerBrowserRequest } from "./ServerBrowserRequest";
 import type { SkillConflictResolution } from "./SkillConflictResolution";
 import type { SkillDisabledAction } from "./SkillDisabledAction";
 import type { SkillManagedChoice } from "./SkillManagedChoice";
@@ -71,6 +84,7 @@ import type { UsageGroupBy } from "./UsageGroupBy";
 import type { UsageRange } from "./UsageRange";
 import type { UsageScope } from "./UsageScope";
 import type { VaultRequest } from "./VaultRequest";
+import type { VoiceWordsRequest } from "./VoiceWordsRequest";
 import type { WorkflowRequest } from "./WorkflowRequest";
 import type { WorktreeRequest } from "./WorktreeRequest";
 import type { WorktreeSettings } from "./WorktreeSettings";
@@ -369,7 +383,7 @@ thread_id: ThreadId,
  * already ended"). Absent from older clients, which stop whichever
  * agent the thread runs now.
  */
-agent_id?: string, } | { "type": "respond_approval", 
+agent_id?: string, } | { "type": "get_machine_capacity" } | { "type": "respond_approval", 
 /**
  * Thread raising the hand.
  */
@@ -599,6 +613,18 @@ pinned: boolean, } | { "type": "set_thread_groups_enabled",
 enabled: boolean, } | { "type": "visit_thread", 
 /**
  * Thread that was opened.
+ */
+thread_id: ThreadId, } | { "type": "archive_thread", 
+/**
+ * Thread to archive.
+ */
+thread_id: ThreadId, } | { "type": "unarchive_thread", 
+/**
+ * Thread to restore.
+ */
+thread_id: ThreadId, } | { "type": "mark_thread_unread", 
+/**
+ * Thread to mark.
  */
 thread_id: ThreadId, } | { "type": "get_thread_lifecycle_settings" } | { "type": "set_thread_lifecycle_settings", 
 /**
@@ -1610,7 +1636,8 @@ base_url: string | null, } | { "type": "forge_device_flow_poll",
  */
 flow_id: string, } | { "type": "forge_import_cli", 
 /**
- * Which CLI to read: GitHub (`gh`) or GitLab (`glab`).
+ * Which CLI to read: GitHub (`gh`), GitLab (`glab`), GitCafe
+ * (`cafe`), Cursor Origin (`origin`) or TanStack Source (`src`).
  */
 forge: ForgeKind, 
 /**
@@ -1724,7 +1751,203 @@ repo: ForgeRepoRef,
 /**
  * PR number.
  */
-number: number, } | { "type": "forge_reply", 
+number: number, } | { "type": "forge_get_pr_lifecycle", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * PR number.
+ */
+number: number, } | { "type": "forge_apply_pr_lifecycle", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * PR number.
+ */
+number: number, 
+/**
+ * `ForgePrLifecycle.head_sha` as the person saw it.
+ */
+expected_head: string, 
+/**
+ * The action.
+ */
+action: ForgePrLifecycleAction, } | { "type": "forge_get_pr_review_tools", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * PR number.
+ */
+number: number, } | { "type": "forge_list_pr_choices", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * PR number.
+ */
+number: number, 
+/**
+ * Reviewers or labels.
+ */
+kind: ForgePrChoiceKind, 
+/**
+ * Only matches of this text. The forge may ignore it.
+ */
+query: string, } | { "type": "forge_write_pr", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * PR number.
+ */
+number: number, 
+/**
+ * The change.
+ */
+write: ForgePrWrite, } | { "type": "forge_list_pr_artifacts", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * PR number.
+ */
+number: number, 
+/**
+ * Full SHA of one of the PR's commits; `None` for its head.
+ */
+revision: string | null, } | { "type": "forge_open_pr_artifact", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * PR number.
+ */
+number: number, 
+/**
+ * `ForgeArtifacts.revision` it was listed under.
+ */
+revision: string, 
+/**
+ * `ForgeArtifact.artifact_id`.
+ */
+artifact_id: string, } | { "type": "forge_read_pr_artifact", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * PR number.
+ */
+number: number, 
+/**
+ * `ForgeArtifacts.revision` it was listed under.
+ */
+revision: string, 
+/**
+ * `ForgeArtifact.artifact_id`.
+ */
+artifact_id: string, 
+/**
+ * `ForgeArtifactEntry.path`, or a path a page in it refers to.
+ */
+path: string, 
+/**
+ * `0`, then each part's `next_offset`.
+ */
+offset: number, } | { "type": "forge_get_pr_stack", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * Any PR of the stack.
+ */
+number: number, } | { "type": "forge_restack_prs", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * Any PR of the stack.
+ */
+number: number, 
+/**
+ * `ForgePrStack.base_branch` as the person saw it.
+ */
+base_branch: string, 
+/**
+ * Every layer as the person saw it.
+ */
+pins: Array<ForgeStackPin>, } | { "type": "forge_merge_pr_stack", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository.
+ */
+repo: ForgeRepoRef, 
+/**
+ * `ForgePrStack.base_branch` as the person saw it.
+ */
+base_branch: string, 
+/**
+ * The layers to merge as the person saw them, bottom first.
+ */
+pins: Array<ForgeStackPin>, 
+/**
+ * How each of them merges.
+ */
+method: ForgeLifecycleMergeMethod, } | { "type": "forge_reply", 
 /**
  * Account to use.
  */
@@ -1926,7 +2149,47 @@ number: number,
 /**
  * Fields to change; the rest stay as they are.
  */
-update: ForgeIssueUpdate, } | { "type": "linear_list_accounts" } | { "type": "linear_connect", 
+update: ForgeIssueUpdate, } | { "type": "forge_create_issue", 
+/**
+ * Account to use.
+ */
+account_id: string | null, 
+/**
+ * Repository, which a project on this computer must own.
+ */
+repo: ForgeRepoRef, 
+/**
+ * The issue.
+ */
+issue: NewIssue, } | { "type": "linear_create_issue", 
+/**
+ * rein project id.
+ */
+project_id: string, 
+/**
+ * The issue.
+ */
+issue: NewIssue, } | { "type": "list_issue_filters" } | { "type": "save_issue_filter", 
+/**
+ * Filter to change; a new one when omitted.
+ */
+filter_id: string | null, 
+/**
+ * Its name. Two filters cannot share one.
+ */
+name: string, 
+/**
+ * Which issues it lists.
+ */
+filter: ForgeIssueFilter, 
+/**
+ * The tracker's own search text.
+ */
+query: string | null, } | { "type": "delete_issue_filter", 
+/**
+ * Filter to delete.
+ */
+filter_id: string, } | { "type": "linear_list_accounts" } | { "type": "linear_connect", 
 /**
  * Linear personal API key.
  */
@@ -1986,7 +2249,122 @@ issue_id: string,
 /**
  * Markdown body.
  */
-body: string, } | { "type": "link_issue", 
+body: string, } | { "type": "jira_list_accounts" } | { "type": "jira_connect", 
+/**
+ * The site's address, or its name (`acme`).
+ */
+site: string, 
+/**
+ * The Atlassian account's email.
+ */
+email: string, 
+/**
+ * Atlassian API token.
+ */
+api_token: string, } | { "type": "jira_remove_account", 
+/**
+ * Connection to remove.
+ */
+account_id: string, } | { "type": "jira_list_projects", 
+/**
+ * Connection to use.
+ */
+account_id: string, } | { "type": "jira_project_bindings" } | { "type": "jira_set_project_binding", 
+/**
+ * rein project id.
+ */
+project_id: string, 
+/**
+ * Chosen connection and Jira project.
+ */
+choice: JiraProjectChoice | null, } | { "type": "jira_list_issue_types", 
+/**
+ * rein project id.
+ */
+project_id: string, } | { "type": "jira_list_issues", 
+/**
+ * rein project id.
+ */
+project_id: string, 
+/**
+ * Which issues to return.
+ */
+filter: ForgeIssueFilter, 
+/**
+ * Cursor returned by the previous page.
+ */
+cursor: string | null, 
+/**
+ * Words to search for. Never read as JQL.
+ */
+query: string | null, } | { "type": "jira_get_issue", 
+/**
+ * Connection to read with.
+ */
+account_id: string, 
+/**
+ * Jira issue id or key.
+ */
+issue_id: string, 
+/**
+ * Continuation for the next comment page.
+ */
+comments_after: string | null, } | { "type": "jira_create_issue", 
+/**
+ * rein project id.
+ */
+project_id: string, 
+/**
+ * The issue.
+ */
+issue: NewIssue, 
+/**
+ * Issue type id or name; the project's `Task`, else its first type,
+ * when omitted.
+ */
+issue_type: string | null, } | { "type": "jira_update_issue", 
+/**
+ * Connection to write with.
+ */
+account_id: string, 
+/**
+ * Jira issue id or key.
+ */
+issue_id: string, 
+/**
+ * Fields to change; the rest stay as they are.
+ */
+update: ForgeIssueUpdate, } | { "type": "jira_transition_issue", 
+/**
+ * Connection to write with.
+ */
+account_id: string, 
+/**
+ * Jira issue id or key.
+ */
+issue_id: string, 
+/**
+ * Transition id from [`crate::jira::JiraIssue::transitions`].
+ */
+transition_id: string, } | { "type": "jira_comment_issue", 
+/**
+ * Connection to comment with.
+ */
+account_id: string, 
+/**
+ * Jira issue id or key.
+ */
+issue_id: string, 
+/**
+ * Markdown body.
+ */
+body: string, 
+/**
+ * Who may read it. A Jira Service Management issue refuses a comment
+ * without one, and any other issue refuses a comment with one, so
+ * nothing is ever posted for an audience nobody chose.
+ */
+visibility: JiraCommentVisibility | null, } | { "type": "link_issue", 
 /**
  * Thread that will hold the link.
  */
@@ -2000,7 +2378,7 @@ account_id: string | null,
  */
 scope: IssueScope, 
 /**
- * Forge issue number, or Linear issue id.
+ * Forge issue number, or the Linear or Jira issue id.
  */
 issue_id: string, } | { "type": "unlink_issue", 
 /**
@@ -2012,7 +2390,7 @@ thread_id: ThreadId,
  */
 scope: IssueScope, 
 /**
- * Forge issue number, or Linear issue id.
+ * Forge issue number, or the Linear or Jira issue id.
  */
 issue_id: string, } | { "type": "list_thread_issues", 
 /**
@@ -2367,7 +2745,19 @@ id: string, } | { "type": "probe_acp_agent",
 /**
  * Instance id to probe.
  */
-id: string, } | { "type": "list_worktrees" } | { "type": "clear_worktrees", 
+id: string, } | { "type": "list_provider_catalog" } | { "type": "list_acp_registry", 
+/**
+ * Read it again instead of answering with a list read moments ago.
+ */
+refresh: boolean, } | { "type": "plan_acp_registry_install", 
+/**
+ * Registry id.
+ */
+registry_id: string, } | { "type": "install_acp_registry_agent", 
+/**
+ * The plan's `confirmation`.
+ */
+confirmation: string, } | { "type": "list_worktrees" } | { "type": "clear_worktrees", 
 /**
  * Worktree paths to clear; `None` clears every non-active entry
  * except thread workspaces, which are only removed when named.
@@ -2425,7 +2815,11 @@ settings: TextGenerationSettingsUpdate, } | { "type": "get_dictation_settings" }
  */
 settings: DictationSettings, } | { "type": "enhance_prompt", 
 /**
- * The text in the composer.
+ * Use the PR guide instructions instead of the prompt editor.
+ */
+review_guide?: boolean, 
+/**
+ * The text in the composer or a bounded pull request record.
  */
 prompt: string, 
 /**
@@ -2447,7 +2841,12 @@ generator_id: TextGeneratorId | null, } | { "type": "transcribe_audio",
 /**
  * Content address of the uploaded recording.
  */
-blob: AttachmentId, } | { "type": "discard_recording", 
+blob: AttachmentId, 
+/**
+ * Folder it was dictated for: its project's preferred spellings go
+ * along as words to expect (ADR-282). An older daemon ignores it.
+ */
+path?: string, } | { "type": "discard_recording", 
 /**
  * Content address of the uploaded recording.
  */
@@ -2696,7 +3095,13 @@ path: string,
 /**
  * The SHA-256 the person approved; `None` withdraws approval.
  */
-hash: string | null, } | { "type": "set_project_config_overrides", 
+hash: string | null, 
+/**
+ * The person was also shown the file's `worktree.create` and
+ * `worktree.remove`, and approved them (ADR-280). An app that does
+ * not know them leaves this out, and they do not run.
+ */
+worktree_commands?: boolean, } | { "type": "set_project_config_overrides", 
 /**
  * Host that owns the folder.
  */
@@ -2764,11 +3169,35 @@ request: LocalServersRequest, } | { "type": "browser",
 /**
  * The operation.
  */
-request: BrowserRequest, } | { "type": "devices", 
+request: BrowserRequest, } | { "type": "server_browser", 
 /**
  * The operation.
  */
-request: DevicesRequest, } | { "type": "set_machine_appearance", 
+request: ServerBrowserRequest, } | { "type": "app_appearance", 
+/**
+ * The operation.
+ */
+request: AppAppearanceRequest, } | { "type": "devices", 
+/**
+ * The operation.
+ */
+request: DevicesRequest, } | { "type": "home_widgets", 
+/**
+ * The operation.
+ */
+request: HomeWidgetsRequest, } | { "type": "local_speech", 
+/**
+ * The operation.
+ */
+request: LocalSpeechRequest, } | { "type": "project_folders", 
+/**
+ * The operation.
+ */
+request: ProjectFoldersRequest, } | { "type": "voice_words", 
+/**
+ * The operation.
+ */
+request: VoiceWordsRequest, } | { "type": "set_machine_appearance", 
 /**
  * The new look.
  */

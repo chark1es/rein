@@ -8,6 +8,12 @@
 //! build refuses to self-update: a downloaded binary without a verified
 //! signature is never installed.
 //!
+//! An administrator's policy can name another feed, a plain copy of the release
+//! files, and refuse pre-releases (docs/managed-deployments.md).
+//! [`ReleaseClient::for_policy`] is the one place both are decided, so every
+//! command and background check holds to them. The signature is checked the
+//! same way wherever the files came from.
+//!
 //! The archive is selected for this build's target triple and checked against
 //! `SHA256SUMS`; that checksum file must itself carry a minisign signature, so
 //! one signature binds the version, the target and the binary. An archive
@@ -42,6 +48,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use minisign_verify::{PublicKey, Signature};
+use rein_managed_policy::{ManagedPolicy, UpdateFeed};
 use semver::Version;
 use sha2::{Digest, Sha256};
 
@@ -79,6 +86,7 @@ fn build_settings() -> BuildSettings {
 }
 
 const PLACEHOLDER_PUBKEY: &str = "__REIN_UPDATER_PUBKEY__";
+const GITHUB_API: &str = "https://api.github.com";
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 /// How long a release metadata request may take end to end. Release JSON is
 /// small, so a slow response means the network or GitHub is unhealthy.
@@ -371,14 +379,43 @@ impl ReleaseInfo {
     }
 }
 
-/// The GitHub Releases client.
+/// Where a client reads releases from.
+enum Source {
+    /// The GitHub Releases API.
+    GitHub {
+        api_base: String,
+        repository: ReleaseRepository,
+    },
+    /// The administrator's copy of the release files, and nowhere else.
+    Feed(UpdateFeed),
+}
+
+/// How many redirects inside a feed one request follows.
+const FEED_REDIRECTS: usize = 10;
+
+/// Follows a redirect only while it stays inside `feed`: a feed that sends the
+/// request elsewhere would make that place an update source nobody approved.
+fn within_feed(feed: UpdateFeed) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > FEED_REDIRECTS {
+            attempt.error("the update feed redirected too many times")
+        } else if feed.contains(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error("the update feed redirected outside itself")
+        }
+    })
+}
+
+/// The release client: GitHub, or the administrator's feed.
 pub struct ReleaseClient {
     /// Metadata requests, bounded by a short total timeout.
     http: reqwest::Client,
     /// Asset downloads, bounded by an idle/read timeout instead of a total one.
     downloads: reqwest::Client,
-    api_base: String,
-    repository: ReleaseRepository,
+    source: Source,
+    /// The administrator's policy, for which versions it allows.
+    policy: ManagedPolicy,
     /// Retries, backoff and the trickle floor.
     retry: RetryPolicy,
 }
@@ -386,10 +423,26 @@ pub struct ReleaseClient {
 impl ReleaseClient {
     /// A client for the configured repository.
     pub fn new(repository: ReleaseRepository) -> Result<Self> {
-        Self::with_api_base(repository, "https://api.github.com")
+        Self::with_api_base(repository, GITHUB_API)
     }
 
-    /// A client against another API base, for tests and self-hosted mirrors.
+    /// The client this computer's `policy` allows: its feed when it names one,
+    /// GitHub otherwise. A feed that cannot be used is an error here or at the
+    /// first request; nothing falls back to GitHub.
+    pub fn for_policy(policy: &ManagedPolicy) -> Result<Self> {
+        let source = match policy.update_feed() {
+            Some(feed) => Source::Feed(feed.clone()),
+            None => Source::GitHub {
+                api_base: GITHUB_API.to_owned(),
+                repository: ReleaseRepository::configured()?,
+            },
+        };
+        let mut client = Self::build(source, METADATA_TIMEOUT, DOWNLOAD_IDLE_TIMEOUT)?;
+        client.policy = policy.clone();
+        Ok(client)
+    }
+
+    /// A client against another API base, for tests.
     pub fn with_api_base(
         repository: ReleaseRepository,
         api_base: impl Into<String>,
@@ -409,15 +462,31 @@ impl ReleaseClient {
         metadata_timeout: Duration,
         download_idle_timeout: Duration,
     ) -> Result<Self> {
+        let source = Source::GitHub {
+            api_base: api_base.into().trim_end_matches('/').to_owned(),
+            repository,
+        };
+        Self::build(source, metadata_timeout, download_idle_timeout)
+    }
+
+    fn build(
+        source: Source,
+        metadata_timeout: Duration,
+        download_idle_timeout: Duration,
+    ) -> Result<Self> {
         let user_agent = format!("reind/{}", crate::version());
-        let http = reqwest::Client::builder()
+        let builder = || match &source {
+            Source::GitHub { .. } => reqwest::Client::builder(),
+            Source::Feed(feed) => reqwest::Client::builder().redirect(within_feed(feed.clone())),
+        };
+        let http = builder()
             .user_agent(user_agent.clone())
             .timeout(metadata_timeout)
             .build()
             .context("build the release metadata HTTP client")?;
         // No total timeout: a large archive may legitimately take minutes.
         // `read_timeout` fires only when the connection stops making progress.
-        let downloads = reqwest::Client::builder()
+        let downloads = builder()
             .user_agent(user_agent)
             .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
             .read_timeout(download_idle_timeout)
@@ -426,8 +495,8 @@ impl ReleaseClient {
         Ok(Self {
             http,
             downloads,
-            api_base: api_base.into().trim_end_matches('/').to_owned(),
-            repository,
+            source,
+            policy: ManagedPolicy::default(),
             retry: RetryPolicy::DEFAULT,
         })
     }
@@ -440,38 +509,100 @@ impl ReleaseClient {
         self
     }
 
-    /// The repository this client reads releases from.
-    pub fn repository(&self) -> &ReleaseRepository {
-        &self.repository
+    /// Where a person finds the releases this client reads.
+    pub fn releases_url(&self) -> String {
+        match &self.source {
+            Source::GitHub { repository, .. } => repository.releases_url(),
+            Source::Feed(feed) => feed.as_str().to_owned(),
+        }
     }
 
-    /// The newest published release.
+    /// The newest published release. One the policy does not allow is an
+    /// error that names it.
     pub async fn latest(&self) -> Result<ReleaseInfo> {
-        let url = format!(
-            "{}/repos/{}/{}/releases/latest",
-            self.api_base, self.repository.owner, self.repository.name
-        );
-        self.get_release(&url).await
+        match &self.source {
+            Source::GitHub {
+                api_base,
+                repository,
+            } => {
+                let url = format!(
+                    "{api_base}/repos/{}/{}/releases/latest",
+                    repository.owner, repository.name
+                );
+                let release = parse_release_response(&self.get_metadata(&url).await?)?;
+                self.check_version(&release.version)?;
+                Ok(release)
+            }
+            Source::Feed(feed) => {
+                let manifest = self.get_metadata(&feed.manifest_url()).await?;
+                self.feed_release(feed, &manifest_version(&manifest)?).await
+            }
+        }
     }
 
-    /// An exact release, which may be a pre-release.
+    /// An exact release, which may be a pre-release where the policy allows
+    /// one.
     pub async fn release(&self, version: &str) -> Result<ReleaseInfo> {
-        let tag = format!("v{}", release_version(version));
-        let url = format!(
-            "{}/repos/{}/{}/releases/tags/{tag}",
-            self.api_base, self.repository.owner, self.repository.name
-        );
-        self.get_release(&url).await
+        let version = release_version(version);
+        self.check_version(version)?;
+        match &self.source {
+            Source::GitHub {
+                api_base,
+                repository,
+            } => {
+                let url = format!(
+                    "{api_base}/repos/{}/{}/releases/tags/v{version}",
+                    repository.owner, repository.name
+                );
+                let release = parse_release_response(&self.get_metadata(&url).await?)?;
+                self.check_version(&release.version)?;
+                Ok(release)
+            }
+            Source::Feed(feed) => self.feed_release(feed, version).await,
+        }
     }
 
-    /// Reads one release's metadata, trying again after a brief failure
+    fn check_version(&self, version: &str) -> Result<()> {
+        crate::managed_policy::updates::check_version(&self.policy, version)
+    }
+
+    /// The release `version` of a feed. A plain file server lists nothing, so
+    /// the files are the ones its `SHA256SUMS` names. Both that file and its
+    /// signature are read here: a copy that is still incomplete is never
+    /// offered. They are read again, and verified, by the install.
+    async fn feed_release(&self, feed: &UpdateFeed, version: &str) -> Result<ReleaseInfo> {
+        // It becomes part of an address, so it must be a version.
+        if Version::parse(version).is_err() {
+            bail!("the update feed names {version:?}, which is not a version");
+        }
+        self.check_version(version)?;
+        let mut assets = HashMap::new();
+        let sums_url = feed.file_url(version, "SHA256SUMS");
+        let sums = String::from_utf8(self.get_metadata(&sums_url).await?)
+            .context("SHA256SUMS is not UTF-8")?;
+        for name in listed_files(&sums) {
+            assets.insert(name.to_owned(), feed.file_url(version, name));
+        }
+        assets.insert("SHA256SUMS".to_owned(), sums_url);
+        let signature_url = feed.file_url(version, "SHA256SUMS.sig");
+        self.get_metadata(&signature_url)
+            .await
+            .with_context(|| format!("read the signature of release {version}"))?;
+        assets.insert("SHA256SUMS.sig".to_owned(), signature_url);
+        Ok(ReleaseInfo {
+            version: version.to_owned(),
+            assets,
+        })
+    }
+
+    /// Reads one small release file, trying again after a brief failure
     /// ([`RetryPolicy`]).
-    async fn get_release(&self, url: &str) -> Result<ReleaseInfo> {
+    async fn get_metadata(&self, url: &str) -> Result<Vec<u8>> {
         let mut retry = 0;
         let mut unreachable = false;
         loop {
-            match self.get_release_once(url).await {
-                Ok(release) => return Ok(release),
+            match self.get_metadata_once(url).await {
+                Ok(body) => return Ok(body),
                 Err(AttemptError::Brief {
                     what, retry_after, ..
                 }) if retry < self.retry.retries => {
@@ -513,11 +644,15 @@ impl ReleaseClient {
         tokio::time::sleep(wait).await;
     }
 
-    async fn get_release_once(&self, url: &str) -> Result<ReleaseInfo, AttemptError> {
+    async fn get_metadata_once(&self, url: &str) -> Result<Vec<u8>, AttemptError> {
+        let (server, accept) = match &self.source {
+            Source::GitHub { .. } => ("GitHub", "application/vnd.github+json"),
+            Source::Feed(_) => ("update feed", "*/*"),
+        };
         let response = self
             .http
             .get(url)
-            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header(reqwest::header::ACCEPT, accept)
             .send()
             .await
             .map_err(|error| {
@@ -532,7 +667,7 @@ impl ReleaseClient {
         if !status.is_success() {
             let body = response.bytes().await.unwrap_or_default();
             let error = anyhow::anyhow!(
-                "GitHub release request failed ({status}): {}",
+                "{server} release request failed ({status}): {}",
                 String::from_utf8_lossy(&body).trim()
             );
             return Err(if brief_status(status) {
@@ -561,7 +696,7 @@ impl ReleaseClient {
                 });
             }
         };
-        parse_release_response(&body).map_err(AttemptError::Final)
+        Ok(body.to_vec())
     }
 
     /// Downloads one asset, refusing an unreasonably large response.
@@ -850,6 +985,34 @@ fn parse_release_response(body: &[u8]) -> Result<ReleaseInfo> {
     Ok(ReleaseInfo {
         version: release_version(&release.tag_name).to_owned(),
         assets,
+    })
+}
+
+/// The newest version a feed's `latest.json` names. The rest of that file is
+/// the desktop app's.
+fn manifest_version(body: &[u8]) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        version: String,
+    }
+
+    let manifest: Manifest =
+        serde_json::from_slice(body).context("parse the update feed's latest.json")?;
+    Ok(release_version(&manifest.version).to_owned())
+}
+
+/// The names of the files a `SHA256SUMS` lists, without their folders. A name
+/// that is not plain is left out: each one becomes part of an address.
+fn listed_files(sums: &str) -> impl Iterator<Item = &str> {
+    sums.lines().filter_map(|line| {
+        let file = line.split_whitespace().nth(1)?;
+        let name = file.trim_start_matches('*').rsplit('/').next()?;
+        let plain = !name.starts_with('.')
+            && !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._+~".contains(&byte));
+        plain.then_some(name)
     })
 }
 
@@ -2239,6 +2402,8 @@ pub(crate) fn unverified_refusal(reason: &str) -> String {
 pub(crate) const ROLLBACK_RESTART_SKIP: &str =
     "binary restored; restart reind when the turn finishes (`reind service restart`)";
 
+pub(crate) type CheckKept = dyn Fn(&Path) -> Result<()>;
+
 /// Replaces the installed binary; injectable so a test can fail the rename.
 pub(crate) type ReplaceBinary = dyn Fn(&Path, &[u8]) -> Result<()>;
 
@@ -2266,12 +2431,17 @@ pub(crate) struct UpdateDeps {
     /// Whether [`Self::prepare_replace`] would stop a legacy scheduled task,
     /// used only to probe for an active turn immediately before it may happen.
     pub prepare_stops_legacy: Box<dyn Fn() -> bool>,
+    /// Refuses a `--rollback` the policy does not allow. It may run the kept
+    /// binary, so it is called with the installation lock held.
+    pub check_kept: Box<CheckKept>,
     /// Replaces the installed binary.
     pub replace: Box<ReplaceBinary>,
 }
 
 /// Runs one `reind update`.
 pub async fn run(config: &Config, options: UpdateOptions) -> Result<()> {
+    let policy = crate::managed_policy::current();
+    crate::managed_policy::updates::check_command(&policy)?;
     if options.rollback && (options.check || options.version.is_some()) {
         bail!("--rollback cannot be combined with --check or --version");
     }
@@ -2279,7 +2449,7 @@ pub async fn run(config: &Config, options: UpdateOptions) -> Result<()> {
     let client = if options.rollback {
         None
     } else {
-        Some(ReleaseClient::new(ReleaseRepository::configured()?)?)
+        Some(ReleaseClient::for_policy(&policy)?)
     };
     let target = if options.check {
         // `--check` reads release metadata only and must not depend on the
@@ -2303,10 +2473,36 @@ pub async fn run(config: &Config, options: UpdateOptions) -> Result<()> {
             service_active: Box::new(crate::service::is_active),
             prepare_replace: Box::new(move || crate::service::prepare_replace(&prepare_current)),
             prepare_stops_legacy: Box::new(crate::service::prepare_stops_legacy),
+            check_kept: Box::new(move |current| {
+                check_kept_binary(
+                    &policy,
+                    current,
+                    crate::host_update::in_place::reported_version,
+                )
+            }),
             replace: Box::new(replace_binary),
         },
     )
     .await
+}
+
+/// Refuses to roll `current` back to a version the policy does not allow.
+///
+/// Only a kept binary that passes [`check_previous_binary`] is asked for its
+/// version: a damaged one is never run, and its own error is reported. Where
+/// the policy allows every version nothing is asked, and [`rollback_binary`]
+/// does the integrity check. The caller holds the [`UpdateLock`].
+fn check_kept_binary(
+    policy: &ManagedPolicy,
+    current: &Path,
+    reported_version: impl FnOnce(&Path) -> Result<String>,
+) -> Result<()> {
+    if !policy.stable_only() {
+        return Ok(());
+    }
+    let previous = previous_binary_path(current);
+    check_previous_binary(&previous)?;
+    crate::managed_policy::updates::check_rollback(policy, || reported_version(&previous))
 }
 
 /// Takes the installation lock, unless `--check` only reads metadata.
@@ -2329,6 +2525,7 @@ pub(crate) async fn run_with(options: UpdateOptions, deps: UpdateDeps) -> Result
         service_active,
         prepare_replace,
         prepare_stops_legacy,
+        check_kept,
         replace,
     } = deps;
 
@@ -2336,6 +2533,10 @@ pub(crate) async fn run_with(options: UpdateOptions, deps: UpdateDeps) -> Result
         // One update at a time, and the same fail-closed guard as an update:
         // rolling back while a turn runs would interrupt it just as badly.
         let lock = acquire_lock(&current, false)?;
+        // Under the lock that is held until the restore, so the binary that is
+        // checked is the one restored, and its own startup recovery leaves the
+        // installation alone while it answers.
+        check_kept(&current)?;
         check_target_idle(&target, options.force, service_active.as_ref()).await?;
         // The Windows migration stops a legacy task, which also stops the
         // daemon it runs. Probe once more right before that happens, so a turn
@@ -2380,7 +2581,7 @@ pub(crate) async fn run_with(options: UpdateOptions, deps: UpdateDeps) -> Result
     let lock = acquire_lock(&current, options.check)?;
 
     let client = client.context("an update needs a release client")?;
-    let repository = client.repository().clone();
+    let releases_url = client.releases_url();
     let release = match options.version.as_deref() {
         Some(version) => client.release(version).await?,
         None => client.latest().await?,
@@ -2401,7 +2602,7 @@ pub(crate) async fn run_with(options: UpdateOptions, deps: UpdateDeps) -> Result
     }
 
     let Some(public_key) = public_key.as_deref() else {
-        print_manual_steps(&repository, &release);
+        print_manual_steps(&releases_url, &release);
         bail!("self-update is disabled in this build (no REIN_UPDATER_PUBKEY)");
     };
     // The checksums are only trusted through their signature, which binds the
@@ -2552,12 +2753,12 @@ fn restart_or_explain(current: &Path, restart: &dyn Fn(&Path) -> crate::service:
     }
 }
 
-fn print_manual_steps(repository: &ReleaseRepository, release: &ReleaseInfo) {
+fn print_manual_steps(releases_url: &str, release: &ReleaseInfo) {
     let asset = release_archive_name(release, TARGET_TRIPLE);
     println!();
     println!("This build has no updater public key, so it will not install an unsigned binary.");
     println!("Update by hand:");
-    println!("  1. Download {asset} from {}", repository.releases_url());
+    println!("  1. Download {asset} from {releases_url}");
     println!("  2. Verify it against SHA256SUMS and SHA256SUMS.sig.");
     println!("  3. Replace this reind with the binary inside the archive.");
     println!("  4. Restart reind (or `reind service restart`).");
@@ -3624,6 +3825,238 @@ mod tests {
         assert!(format!("{error:#}").contains("signing key"), "{error:#}");
     }
 
+    /// A feed at `<server>/rein`, laid out like GitHub releases, whose
+    /// `latest.json` names `version`.
+    async fn mock_feed(version: &str, key: &SigningKey) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let archive = release_archive(b"mirrored reind");
+        let name = archive_name(version, TARGET_TRIPLE);
+        let (sums, signature) = signed_sums(&archive, &name, key);
+        // The manifest is copied as published: its links still name GitHub.
+        let manifest = serde_json::json!({
+            "version": version,
+            "platforms": {"linux-x86_64": {
+                "signature": "desktop",
+                "url": "https://github.com/chark1es/rein/releases/download/v1/rein.AppImage",
+            }},
+        });
+        for (route, body) in [
+            (
+                "/rein/latest/download/latest.json".to_owned(),
+                manifest.to_string().into_bytes(),
+            ),
+            (
+                format!("/rein/download/v{version}/SHA256SUMS"),
+                sums.into_bytes(),
+            ),
+            (
+                format!("/rein/download/v{version}/SHA256SUMS.sig"),
+                signature.into_bytes(),
+            ),
+            (format!("/rein/download/v{version}/{name}"), archive),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    fn feed_client(server: &wiremock::MockServer) -> ReleaseClient {
+        let feed = UpdateFeed::for_tests(&format!("{}/rein", server.uri()));
+        ReleaseClient::build(Source::Feed(feed), METADATA_TIMEOUT, DOWNLOAD_IDLE_TIMEOUT).unwrap()
+    }
+
+    fn stable_only() -> ManagedPolicy {
+        ManagedPolicy::parse(
+            br#"{"schemaVersion": 1, "organization": "Example Corp", "updates": {"stableOnly": true}}"#,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_feed_serves_every_file_itself_and_is_verified_like_github() {
+        let (key, public_key) = test_key();
+        let server = mock_feed("9.9.9", &key).await;
+        let client = feed_client(&server);
+        assert_eq!(client.releases_url(), format!("{}/rein", server.uri()));
+
+        let release = client.latest().await.unwrap();
+        assert_eq!(release.version, "9.9.9");
+        assert_eq!(client.release("v9.9.9").await.unwrap(), release);
+        for url in release.assets.values() {
+            assert!(
+                url.starts_with(&format!("{}/rein/download/v9.9.9/", server.uri())),
+                "{url}"
+            );
+        }
+
+        let assets = install_assets(&release, TARGET_TRIPLE).unwrap();
+        let archive = client.download(assets.archive).await.unwrap();
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        let sums = text(client.download(assets.sums).await.unwrap());
+        let signature = text(client.download(assets.sums_signature).await.unwrap());
+        verify_download(
+            &assets.archive_name,
+            &archive,
+            &sums,
+            &signature,
+            &public_key,
+        )
+        .unwrap();
+        // The feed being approved does not make another key's files good.
+        let stranger = SigningKey::from_bytes(&[9u8; 32]);
+        let (_, forged) = signed_sums(&archive, &assets.archive_name, &stranger);
+        assert!(
+            verify_download(&assets.archive_name, &archive, &sums, &forged, &public_key).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_feed_without_the_signature_offers_nothing() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for (route, body) in [
+            (
+                "/rein/latest/download/latest.json",
+                r#"{"version": "9.9.9"}"#,
+            ),
+            ("/rein/download/v9.9.9/SHA256SUMS", ""),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+        }
+        let error = feed_client(&server).latest().await.unwrap_err();
+        assert!(format!("{error:#}").contains("signature"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_feed_never_leads_anywhere_else() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let elsewhere = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"version": "9.9.9"}"#))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+        let server = MockServer::start().await;
+        for (route, to) in [
+            (
+                "/rein/latest/download/latest.json",
+                format!("{}/latest.json", elsewhere.uri()),
+            ),
+            // The same server, outside the feed's own folder.
+            ("/rein/file", format!("{}/other/file", server.uri())),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(302).insert_header("location", to.as_str()))
+                .mount(&server)
+                .await;
+        }
+        let client = feed_client(&server);
+        assert!(client.latest().await.is_err());
+        assert!(
+            client
+                .download(&format!("{}/rein/file", server.uri()))
+                .await
+                .is_err()
+        );
+        let asked = server.received_requests().await.unwrap();
+        assert!(
+            asked
+                .iter()
+                .all(|request| request.url.path().starts_with("/rein/"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_feeds_version_must_be_one_before_it_is_part_of_an_address() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rein/latest/download/latest.json"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"version": "../../other"}"#),
+            )
+            .mount(&server)
+            .await;
+        let client = feed_client(&server);
+        assert!(client.latest().await.is_err());
+        assert!(client.release("1.0.0/../../other").await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stable_only_refuses_a_pre_release_from_any_source() {
+        let (key, _) = test_key();
+        let server = mock_feed("9.9.9-rc.1", &key).await;
+        assert_eq!(
+            feed_client(&server).latest().await.unwrap().version,
+            "9.9.9-rc.1"
+        );
+        let mut client = feed_client(&server);
+        client.policy = stable_only();
+        let refused = client.latest().await.unwrap_err().to_string();
+        assert!(
+            refused.contains("Example Corp") && refused.contains("9.9.9-rc.1"),
+            "{refused}"
+        );
+
+        // A named version is refused before GitHub is asked.
+        let (github, mut client, _) = mock_release(b"reind", "9.9.9-rc.1", &key).await;
+        client.policy = stable_only();
+        assert!(client.release("9.9.9-rc.1").await.is_err());
+        assert!(github.received_requests().await.unwrap().is_empty());
+        assert!(client.latest().await.is_err());
+    }
+
+    #[test]
+    fn a_policys_feed_replaces_github() {
+        let policy = ManagedPolicy::parse(
+            br#"{"schemaVersion": 1, "organization": "Example Corp",
+                 "updates": {"feedUrl": "https://updates.example.com/rein"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ReleaseClient::for_policy(&policy).unwrap().releases_url(),
+            "https://updates.example.com/rein"
+        );
+        assert_eq!(
+            ReleaseClient::for_policy(&ManagedPolicy::default())
+                .unwrap()
+                .releases_url(),
+            ReleaseRepository::configured().unwrap().releases_url()
+        );
+    }
+
+    #[test]
+    fn only_plain_names_are_read_from_the_checksums() {
+        let hash = "a".repeat(64);
+        let sums = format!(
+            "{hash}  ./reind-v9.9.9-x.tar.gz\n{hash} *bundle/rein.msi\n{hash}  ./..\n\
+             {hash}  what?ever\n\nnonsense\n"
+        );
+        assert_eq!(
+            listed_files(&sums).collect::<Vec<_>>(),
+            ["reind-v9.9.9-x.tar.gz", "rein.msi"]
+        );
+    }
+
     fn test_repository() -> ReleaseRepository {
         ReleaseRepository {
             owner: "chark1es".to_owned(),
@@ -3836,6 +4269,7 @@ mod tests {
                 service_active: Box::new(|| false),
                 prepare_replace: Box::new(|| Ok(false)),
                 prepare_stops_legacy: Box::new(|| false),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(replace_binary),
             },
         )
@@ -3881,6 +4315,7 @@ mod tests {
                 service_active: Box::new(|| false),
                 prepare_replace: Box::new(|| Ok(false)),
                 prepare_stops_legacy: Box::new(|| false),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(replace_binary),
             },
         )
@@ -3921,6 +4356,7 @@ mod tests {
                 service_active: Box::new(|| false),
                 prepare_replace: Box::new(|| Ok(false)),
                 prepare_stops_legacy: Box::new(|| false),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(replace_binary),
             },
         )
@@ -3971,6 +4407,7 @@ mod tests {
                 service_active: Box::new(|| false),
                 prepare_replace: Box::new(|| Ok(false)),
                 prepare_stops_legacy: Box::new(|| false),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(replace_binary),
             },
         )
@@ -4007,6 +4444,7 @@ mod tests {
                 service_active: Box::new(|| false),
                 prepare_replace: Box::new(|| Ok(false)),
                 prepare_stops_legacy: Box::new(|| false),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(replace_binary),
             },
         )
@@ -4052,6 +4490,7 @@ mod tests {
                     ))
                 }),
                 prepare_stops_legacy: Box::new(|| false),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(|_, _| panic!("the binary must not be replaced")),
             },
         )
@@ -4098,6 +4537,7 @@ mod tests {
                 service_active: Box::new(|| false),
                 prepare_replace: Box::new(|| Err(anyhow::anyhow!("action could not be read"))),
                 prepare_stops_legacy: Box::new(|| false),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(replace_binary),
             },
         )
@@ -4141,6 +4581,7 @@ mod tests {
                     Ok(true)
                 }),
                 prepare_stops_legacy: Box::new(|| true),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(replace_binary),
             },
         )
@@ -4181,6 +4622,7 @@ mod tests {
                 service_active: Box::new(|| false),
                 prepare_replace: Box::new(|| Ok(true)),
                 prepare_stops_legacy: Box::new(|| true),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(|_, _| Err(anyhow::anyhow!("injected replace failure"))),
             },
         )
@@ -4227,6 +4669,7 @@ mod tests {
                 // prepare step refused before running the migration that would
                 // have stopped it.
                 prepare_stops_legacy: Box::new(|| true),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(|_, _| panic!("the binary must not be replaced")),
             },
         )
@@ -4270,6 +4713,7 @@ mod tests {
                 // ran even though a legacy task exists.
                 prepare_replace: Box::new(|| Ok(false)),
                 prepare_stops_legacy: Box::new(|| true),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(|_, _| Err(anyhow::anyhow!("injected replace failure"))),
             },
         )
@@ -5027,6 +5471,7 @@ mod tests {
                     Ok(false)
                 }),
                 prepare_stops_legacy: Box::new(|| false),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(replace_binary),
             },
         )
@@ -5092,6 +5537,7 @@ mod tests {
                     Ok(false)
                 }),
                 prepare_stops_legacy: Box::new(|| false),
+                check_kept: Box::new(|_| Ok(())),
                 replace: Box::new(replace_binary),
             },
         )
@@ -5107,6 +5553,103 @@ mod tests {
             dispatched_free.load(std::sync::atomic::Ordering::SeqCst),
             "an immediate dispatch after a rollback must find the lock released"
         );
+    }
+
+    #[test]
+    fn a_stable_only_rollback_never_runs_a_missing_or_damaged_backup() {
+        let never_run = |_: &Path| -> Result<String> { panic!("the backup was run") };
+        let (_dir, current) = install_dir();
+        let previous = previous_binary_path(&current);
+
+        let missing = check_kept_binary(&stable_only(), &current, never_run).unwrap_err();
+        assert!(
+            missing.to_string().contains("no previous binary at"),
+            "{missing}"
+        );
+
+        replace_binary(&current, b"new binary").unwrap();
+        std::fs::write(&previous, b"bad").unwrap();
+        let damaged = check_kept_binary(&stable_only(), &current, never_run).unwrap_err();
+        assert!(
+            damaged
+                .to_string()
+                .contains("does not match its recorded checksum"),
+            "{damaged}"
+        );
+
+        std::fs::write(&previous, b"").unwrap();
+        let empty = check_kept_binary(&stable_only(), &current, never_run).unwrap_err();
+        assert!(empty.to_string().contains("is empty"), "{empty}");
+
+        // Without the rule the backup is not asked; the restore checks it.
+        check_kept_binary(&ManagedPolicy::default(), &current, never_run).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stable_only_rollback_asks_the_backup_under_the_lock_it_restores_with() {
+        for (version, restored) in [("2.9.0", true), ("2.9.0-rc.1", false)] {
+            let service = health_stub(vec![0]).await;
+            let (_dir, current) = install_dir();
+            replace_binary(&current, b"new binary").unwrap();
+            let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let lock_path = current.clone();
+
+            let result = run_with(
+                UpdateOptions {
+                    rollback: true,
+                    ..UpdateOptions::default()
+                },
+                UpdateDeps {
+                    current: current.clone(),
+                    target: target_for(
+                        crate::service::RegisteredTarget::Runs {
+                            binary: current.clone(),
+                            health: service.addr,
+                            data_dir: None,
+                        },
+                        service.addr,
+                    ),
+                    client: None,
+                    public_key: None,
+                    restart: counting_restart(restarts.clone()),
+                    service_active: Box::new(|| false),
+                    prepare_replace: Box::new(move || {
+                        assert!(
+                            UpdateLock::try_acquire(&lock_path).unwrap().is_none(),
+                            "the lock is still held on the way to the restore"
+                        );
+                        Ok(false)
+                    }),
+                    prepare_stops_legacy: Box::new(|| false),
+                    check_kept: Box::new(move |current| {
+                        check_kept_binary(&stable_only(), current, |previous| {
+                            assert_eq!(previous, previous_binary_path(current));
+                            assert!(
+                                UpdateLock::try_acquire(current).unwrap().is_none(),
+                                "the lock is held while the backup runs"
+                            );
+                            Ok(version.to_owned())
+                        })
+                    }),
+                    replace: Box::new(replace_binary),
+                },
+            )
+            .await;
+
+            let installed = std::fs::read(&current).unwrap();
+            let restarted = restarts.load(std::sync::atomic::Ordering::SeqCst);
+            if restored {
+                result.unwrap();
+                assert_eq!(installed, b"old");
+                assert_eq!(restarted, 1);
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("2.9.0-rc.1"), "{error}");
+                assert_eq!(installed, b"new binary");
+                assert_eq!(restarted, 0);
+                assert!(previous_binary_path(&current).exists());
+            }
+        }
     }
 
     #[test]

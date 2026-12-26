@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { JiraSettings } from "@/features/issues/JiraSettings";
 import { LinearSettings } from "@/features/issues/LinearSettings";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import { ComputerModelChoice } from "@/features/text-generation/ComputerModelChoice";
@@ -62,14 +63,14 @@ export function SourceControlSettings() {
     <div className="q-form">
       <h1>{t("sourceControl.title")}</h1>
       <p className="lead">{t("sourceControl.lead")}</p>
-      {/* Who writes messages and the Linear link are each computer's own:
+      {/* Who writes messages and the tracker links are each computer's own:
           one section per computer (ADR-159). */}
       <EachComputer>{(part) => <ComputerSourceControl part={part} />}</EachComputer>
     </div>
   );
 }
 
-/** One computer's message model and Linear link. */
+/** One computer's message model, and its Linear and Jira links. */
 function ComputerSourceControl({ part }: { part: SettingsComputer }) {
   const { t } = useTranslation(["settings", "common"]);
   return (
@@ -81,6 +82,11 @@ function ComputerSourceControl({ part }: { part: SettingsComputer }) {
         hint={t("sourceControl.whoWritesHint")}
       />
       <LinearSettings
+        request={(body) => part.client.request(body)}
+        machine={part.computer.front ? null : part.computer.key}
+        computer={part.computer.name}
+      />
+      <JiraSettings
         request={(body) => part.client.request(body)}
         machine={part.computer.front ? null : part.computer.key}
         computer={part.computer.name}

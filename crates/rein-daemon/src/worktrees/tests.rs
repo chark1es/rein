@@ -186,6 +186,7 @@ fn subagent_view(
         result: None,
         remote: None,
         nested: None,
+        launch: Default::default(),
     }
 }
 
@@ -1819,6 +1820,7 @@ async fn clear_through_the_tracker_sees_a_thread_the_listing_missed() {
             isolation: SubagentIsolation::Worktree,
             context: Default::default(),
             budget: Default::default(),
+            launch: Default::default(),
         })
         .await
         .expect("spawn subagent");
@@ -3645,6 +3647,7 @@ async fn an_owned_row_stays_listed_while_its_registration_remains() {
             isolation: SubagentIsolation::Worktree,
             context: Default::default(),
             budget: Default::default(),
+            launch: Default::default(),
         })
         .await
         .expect("spawn subagent");
@@ -5173,6 +5176,7 @@ async fn an_owned_row_whose_recorded_path_became_a_symlink_is_never_followed() {
             isolation: SubagentIsolation::Worktree,
             context: Default::default(),
             budget: Default::default(),
+            launch: Default::default(),
         })
         .await
         .expect("spawn subagent");

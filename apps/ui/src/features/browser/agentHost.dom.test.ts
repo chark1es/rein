@@ -194,6 +194,9 @@ function nativeBridge({ loads = false }: { loads?: boolean } = {}) {
     },
     focus: async () => undefined,
     call: async () => ({ ok: true }),
+    evaluate: async () => null,
+    dialog: async () => undefined,
+    appearance: async () => undefined,
     screenshot: async () => new Blob([]),
     find: async () => null,
     keys: async () => undefined,
@@ -255,21 +258,29 @@ describe("hosting agents' tabs", () => {
     expect(opened).toHaveLength(1);
   });
 
-  it("offers the page actions, and answers an op it does not know instead of staying silent", async () => {
-    const { bridge, opened } = nativeBridge();
+  it("offers all it can do, and answers an op it does not know instead of staying silent", async () => {
+    const { bridge } = nativeBridge({ loads: true });
     setBrowserBridgeForTests(bridge);
     const computer = fakeClient({ value: true });
     stop = hostForTests(computer.client, "box");
     await settle();
-    expect(computer.sent).toContainEqual({ type: "host", enabled: true, page_actions: true });
+    expect(computer.sent).toContainEqual({
+      type: "host",
+      enabled: true,
+      version: 3,
+      page_actions: true,
+    });
+    computer.call(OPEN);
+    await settle();
+    const tab = getTabs().tabs[0]?.id;
     // From a newer computer.
-    const op = { op: "drag", tab: "a" } as unknown as BrowserCall["op"];
+    const op = { op: "teleport", tab } as unknown as BrowserCall["op"];
     computer.call({ callId: 3, threadId: "t1", op });
     await settle();
-    expect(opened).toEqual([]);
-    expect(computer.replies).toEqual([
-      { callId: 3, result: expect.objectContaining({ result: "err", code: "failed" }) },
-    ]);
+    expect(computer.replies.at(-1)).toEqual({
+      callId: 3,
+      result: expect.objectContaining({ result: "err", code: "failed" }),
+    });
   });
 
   it("never hosts while the setting is off", async () => {

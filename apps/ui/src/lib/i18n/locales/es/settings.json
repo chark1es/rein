@@ -25,6 +25,23 @@
     "quit": "Salir de rein",
     "quitHint": "Detiene rein y los hilos que ejecuta en este equipo ({{shortcut}})"
   },
+  "managed": {
+    "by": "Gestionado por {{organization}}",
+    "lead": "Un administrador define algunos ajustes de este equipo. No se pueden cambiar aquí.",
+    "ask": "Consulta a tu administrador",
+    "locked": "Ajustes bloqueados",
+    "agents": "Agentes que pueden ejecutarse",
+    "configured": "Agentes configurados por tu administrador",
+    "updatePolicy": "Política de actualizaciones de este equipo",
+    "mode": {
+      "auto": "Busca actualizaciones automáticamente.",
+      "manual": "Busca actualizaciones solo cuando lo solicitas.",
+      "off": "Las actualizaciones están desactivadas."
+    },
+    "feed": "Tu organización proporciona las actualizaciones.",
+    "stableOnly": "Solo se pueden instalar versiones estables.",
+    "noOwnAgents": "No puedes añadir agentes ACP en este equipo."
+  },
   "about": {
     "title": "Acerca de",
     "daemonVersion": "Versión del daemon",
@@ -45,6 +62,9 @@
     "checkAutomaticallyLabel": "Buscar actualizaciones automáticamente",
     "ready": "rein {{version}} está descargada y lista para instalar",
     "disabled": "Esta versión no puede actualizarse sola.",
+    "managedOff": "{{organization}} gestiona las actualizaciones de rein en este equipo.",
+    "managedCheck": "{{organization}} decide esto en este equipo.",
+    "policyUnreadable": "Las actualizaciones están desactivadas: no se puede leer la política del administrador de este equipo.",
     "retryDownload": "Reintentar descarga",
     "ota": {
       "interface": "Interfaz",
@@ -253,6 +273,14 @@
     "liveActivityHint": "Una actividad en vivo cuenta los agentes que te necesitan y los que trabajan, y nombra el primero. Se actualiza mientras rein está abierto o se abrió hace unos minutos; iOS la atenúa cuando es más antigua.",
     "liveActivityBlocked": "Las actividades en vivo de rein están desactivadas en Ajustes de iOS → rein."
   },
+  "homeWidgets": {
+    "title": "Widgets del teléfono",
+    "lead": "Los agentes los mantienen para la pantalla de inicio de tu teléfono. Añade allí el widget personalizado de rein y elige uno. Con el teléfono bloqueado no se muestra nada.",
+    "empty": "Ningún agente mantiene un widget todavía. Activa «Administrar widgets de inicio» en Ajustes → Compartir y acceso y pide a un agente que cree uno.",
+    "remove": "Eliminar",
+    "removeNamed": "Eliminar el widget {{title}}",
+    "offline": "Ese ordenador no está conectado. Elimina el widget cuando vuelva."
+  },
   "chat": {
     "title": "Chat",
     "lead": "Qué ocurre con una respuesta mientras el agente ya está trabajando. Estas opciones se aplican a este dispositivo.",
@@ -306,6 +334,17 @@
     "permissionsHint": "El modo con el que empieza un hilo nuevo. Cámbialo a mitad del hilo desde el compositor.",
     "defaultPermissions": "Permisos predeterminados",
     "planNote": "Plan solo lo ofrecen los harnesses con un modo de plan real; un harness que no puede respetar el modo lo rechaza al empezar el hilo.",
+    "autoMachine": {
+      "title": "Equipo para hilos nuevos",
+      "automatic": "Elegir el equipo automáticamente",
+      "automaticHint": "Un hilo nuevo en un proyecto que está en varios equipos conectados empieza en el que tiene más memoria y CPU libres. Si está desactivado, empieza en el último equipo que usaste para ese proyecto.",
+      "offline": "Sin conexión",
+      "preferenceFor": "Cuándo usar {{computer}}",
+      "prefer": "Preferir",
+      "normal": "Automático",
+      "manual": "Solo si lo elijo",
+      "note": "Puedes cambiar el equipo en el borrador antes de empezar. Si no se conoce la carga de ningún equipo, rein usa el último que usaste. Este ajuste se guarda en este dispositivo."
+    },
     "title": "Hilos",
     "lead": "Cómo empiezan los hilos y adónde van: el modo de permisos de un hilo nuevo, cuándo se resuelven los hilos inactivos, las secciones de la barra lateral y cómo nombra rein los hilos.",
     "titles": "Títulos",
@@ -377,6 +416,16 @@
       "continue": "Continuar los hilos tras reinicios",
       "continueHint": "Tras una actualización, un fallo o un reinicio del equipo, un turno que rein interrumpió continúa solo cuando su agente puede retomar la conversación. Los demás esperan a que pulses Continuar.",
       "updateDaemon": "Actualiza rein en este equipo para continuar los hilos tras reinicios."
+    },
+    "archived": {
+      "title": "Hilos archivados",
+      "lead": "Los hilos archivados conservan todo su historial y no aparecen en la barra lateral. Un mensaje nuevo también los trae de vuelta.",
+      "empty": "No hay hilos archivados. Archiva uno desde su menú para quitarlo de la barra lateral y conservar su historial.",
+      "restore": "Restaurar",
+      "restoreNamed": "Restaurar «{{title}}»",
+      "more_one": "Mostrar {{count, number}} más",
+      "more_many": "Mostrar {{count, number}} más",
+      "more_other": "Mostrar {{count, number}} más"
     },
     "sleep": {
       "title": "Suspensión",
@@ -600,7 +649,7 @@
   },
   "sourceControl": {
     "title": "Control de versiones e incidencias",
-    "lead": "Un modelo escribe los mensajes de commit y el texto de los pull requests cuando pulsas Generar y cuando se usa el botón de git; por defecto es el propio agente del hilo. Si no hay ningún modelo disponible, el botón de git escribe un texto sencillo a partir del cambio. Lo que escribes tú nunca se sustituye, y Generar nunca hace commits ni abre nada. Los equipos de Linear se eligen por proyecto más abajo.",
+    "lead": "Un modelo escribe los mensajes de commit y el texto de los pull requests cuando pulsas Generar y cuando se usa el botón de git; por defecto es el propio agente del hilo. Si no hay ningún modelo disponible, el botón de git escribe un texto sencillo a partir del cambio. Lo que escribes tú nunca se sustituye, y Generar nunca hace commits ni abre nada. Los equipos de Linear y los proyectos de Jira se eligen por proyecto más abajo.",
     "readingSetting": "Leyendo el ajuste…",
     "messages": "Mensajes de commit y PR",
     "modeLabel": "Modelo para commits y pull requests",
@@ -658,6 +707,28 @@
       "rejected": "Linear rechazó la clave.",
       "removeFailed": "No se quitó la conexión con Linear.",
       "teamFailed": "No se guardó el equipo de Linear."
+    }
+  },
+  "jira": {
+    "hint": "Conecta Jira Cloud con tu correo y un token de API. El token se queda en {{computer}}, nunca se devuelve a un cliente y solo se usa para las incidencias y los comentarios en los que trabajáis tú o tus agentes.",
+    "site": "Sitio",
+    "sitePlaceholder": "acme.atlassian.net",
+    "email": "Correo de Atlassian",
+    "token": "Token de API",
+    "tokenHint": "Crea un token de API clásico (sin permisos específicos) en los ajustes de tu cuenta de Atlassian. Si vuelves a conectar el mismo sitio y correo, se sustituye su token.",
+    "connectForm": "Cuenta de Jira Cloud",
+    "empty": "Aún no hay ningún sitio de Jira conectado.",
+    "moreProjects": "Este sitio tiene más proyectos de los que se muestran aquí.",
+    "serviceDesk": "Service Management: los comentarios pueden llegar a los clientes",
+    "projects": "Proyectos de Jira",
+    "projectsHint": "El proyecto de Jira de un proyecto aparece junto a sus demás incidencias en la página Incidencias.",
+    "projectFor": "Proyecto de Jira para {{project}}",
+    "noProject": "Sin proyecto de Jira",
+    "toast": {
+      "connected": "Jira conectado.",
+      "rejected": "No se conectó la cuenta de Jira.",
+      "removeFailed": "No se quitó la conexión con Jira.",
+      "projectFailed": "No se guardó el proyecto de Jira."
     }
   },
   "hosts": {
@@ -1058,12 +1129,88 @@
         "notPaired": "Este dispositivo no está emparejado con esta máquina, así que no puede leer sus harnesses."
       }
     },
+    "providers": {
+      "title": "Más agentes de código",
+      "browse": "Explorar el registro ACP",
+      "hint": "Agentes que rein sabe ejecutar. Añadir uno guarda su comando y no ejecuta nada. Funciona como cualquier otro agente en Nuevo hilo.",
+      "addedAs": "Añadido como {{ids}}",
+      "needs": "Necesita {{commands}} en este equipo",
+      "runsIn": "Funciona en: {{modes}}",
+      "docs": "Documentación",
+      "docsLabel": "Abrir la documentación de {{name}}",
+      "add": "Añadir",
+      "addLabel": "Añadir {{name}}",
+      "install": "Instalar…",
+      "installLabel": "Revisar la instalación de {{name}}",
+      "signIn": "Inicia sesión desde un terminal en este equipo:",
+      "signInPowerShell": "Inicia sesión desde PowerShell en este equipo:",
+      "sdk": "Usa Node.js 22.13 o posterior. Después de instalar el SDK en este equipo, pulsa Actualizar.",
+      "cursorAuth": "Configura CURSOR_API_KEY en el entorno del servicio o del agente antes de comprobarlo.",
+      "installPowerShell": "Instala desde PowerShell en este equipo:",
+      "installYourself": "O instálalo tú desde un terminal:",
+      "limits": {
+        "preview_protocol": "Su proveedor considera esta forma de ejecutarlo una versión preliminar, así que una actualización puede cambiarla.",
+        "community_adapter": "Funciona con un adaptador de la comunidad, no de su proveedor.",
+        "no_approvals": "Nunca pregunta antes de editar archivos o ejecutar comandos.",
+        "approvals_unconfirmed": "Decide por sí mismo qué preguntar, así que no se ofrece Requiere aprobación.",
+        "permission_at_start": "Un cambio de permisos empieza con tu próximo mensaje.",
+        "sandbox_stays_on": "Su propio aislamiento sigue activo, incluso con Acceso completo.",
+        "provider_chosen_in_agent": "Elige su proveedor de modelos en el propio agente. rein muestra los modelos de ese proveedor.",
+        "personas_chosen_in_agent": "Elige sus agentes y modos en el propio agente.",
+        "no_windows": "No disponible para Windows."
+      }
+    },
+    "registry": {
+      "title": "Registro ACP",
+      "description": "Una lista pública de agentes que hablan Agent Client Protocol. rein no los revisa.",
+      "loading": "Leyendo el registro ACP…",
+      "search": "Buscar agentes",
+      "none": "Ningún agente coincide.",
+      "refresh": "Actualizar lista",
+      "notHere": "No es para este equipo",
+      "installed": "Instalado",
+      "review": "Revisar instalación",
+      "reviewLabel": "Revisar la instalación de {{name}}",
+      "reviewUpdate": "Revisar actualización",
+      "reviewUpdateLabel": "Revisar la actualización de {{name}}",
+      "planLoadingTitle": "Revisar instalación",
+      "planLoading": "Averiguando qué instala…",
+      "planTitle": "¿Instalar {{name}}?",
+      "updateTitle": "¿Actualizar {{name}}?",
+      "planLead": "No se descarga nada hasta que lo confirmes.",
+      "warnBinary": "Esto descarga un programa y lo ejecuta como tú, con acceso a tus archivos. Continúa solo si confías en quien lo publica y en esta dirección.",
+      "warnPackage": "Esto instala un paquete y sus dependencias, y los ejecuta como tú, con acceso a tus archivos. Los paquetes también pueden ejecutar código al instalarse. Continúa solo si confías en quien lo publica.",
+      "publisher": "Publicado por",
+      "unknownPublisher": "Sin nombre",
+      "version": "Versión",
+      "versionChange": "{{from}} → {{to}}",
+      "license": "Licencia",
+      "source": {
+        "binary": "Descarga",
+        "npm": "Paquete npm",
+        "python": "Paquete de Python"
+      },
+      "checksum": "SHA-256",
+      "noChecksum": "El registro no da una suma de verificación, así que rein no puede comprobar esta descarga.",
+      "commands": "Ejecuta para instalar",
+      "folder": "Se instala en",
+      "starts": "Inicia para un hilo",
+      "argumentsReplaced": "Esta actualización reemplaza los argumentos que hayas editado.",
+      "variables": "Con variables",
+      "keptVariables": "Conserva tus variables",
+      "keptVariablesNote": "Ya guardadas para este agente. Tienen prioridad sobre los valores de quien lo publica, y sus valores no se muestran aquí.",
+      "addedAs": "Se añade como",
+      "back": "Todos los agentes",
+      "install": "Instalar y añadir",
+      "update": "Actualizar",
+      "installing": "Instalando…"
+    },
     "acp": {
-      "title": "Agentes ACP locales",
+      "title": "Agentes de programación locales",
       "addButton": "Añadir agente ACP",
-      "hint": "Cualquier comando que hable Agent Client Protocol por stdio. rein lo lanza con los argumentos que escribas, literalmente y sin shell. Se ejecuta con los privilegios de este equipo; instálalo, inicia sesión y actualízalo tú.",
-      "empty": "Aún no hay agentes ACP locales.",
-      "probing": "Iniciando el agente una vez para su handshake ACP…",
+      "hint": "Añade un comando que use ACP por la entrada y salida estándar o utiliza Pi en modo RPC. rein ejecuta el comando directamente con tus argumentos y los permisos de tu cuenta. Inicia sesión y gestiona las actualizaciones en este equipo.",
+      "empty": "Todavía no hay agentes de programación locales.",
+      "probing": "Iniciando el agente para comprobar sus funciones…",
       "version": "versión {{version}}",
       "models_one": "{{count}} modelo",
       "models_many": "{{count}} modelos",
@@ -1072,6 +1219,7 @@
       "notFound": "No instalado · no se encontró el comando",
       "notInstalledOption": "{{name}} · no instalado",
       "managedOutside": "Gestionado fuera de rein",
+      "fromRegistry": "Instalado desde el registro ACP",
       "check": "Comprobar",
       "editLabel": "Editar {{name}}",
       "removeLabel": "Quitar {{name}}",
@@ -1170,6 +1318,16 @@
     "locationHint": "Una ruta absoluta o que empiece por <code>~/</code>. Si está vacía, se usa la carpeta de datos de rein.",
     "branchPrefix": "Prefijo de rama",
     "branchPrefixHint": "Inicia los nombres de rama que genera el daemon. Los caracteres no válidos se convierten en guiones; la barra final es opcional.",
+    "naming": {
+      "style": "Estilo de prefijo",
+      "styleHint": "Fijo usa el prefijo de arriba. Por tipo de trabajo lee el primer mensaje y empieza los nombres con feat/, fix/, docs/, refactor/, perf/, test/, build/ o chore/.",
+      "fixed": "Prefijo fijo",
+      "semantic": "Por tipo de trabajo",
+      "instructions": "Instrucciones para los nombres",
+      "instructionsHint": "Reglas opcionales. Si escribes alguna, el modelo que elegiste para los mensajes de commit nombra cada rama a partir de tu primer mensaje. Sin ellas no se consulta ningún modelo.",
+      "instructionsPlaceholder": "Empieza con el número de ticket y luego dos o tres palabras",
+      "saveInstructions": "Guardar las instrucciones para los nombres"
+    },
     "saved": "Guardado en {{computer}}.",
     "inUse": "En uso",
     "settled": "Resueltos",
@@ -1535,7 +1693,7 @@
   },
   "forges": {
     "title": "Forjas",
-    "lead": "Cuentas de GitHub, GitLab, Gitea, Forgejo, Bitbucket Cloud y Azure DevOps que se usan para pull requests, comprobaciones y revisiones. Los tokens se quedan en este host y todas las llamadas pasan por el daemon.",
+    "lead": "Cuentas de GitHub, GitLab, Bitbucket, Azure DevOps y otras forjas que se usan para pull requests, comprobaciones y revisiones. Los tokens se quedan en este host y todas las llamadas pasan por el daemon.",
     "accounts": "Cuentas",
     "noAccounts": "Aún no hay cuentas de forja. Añade un token abajo o importa uno que ya guarde tu CLI.",
     "table": {
@@ -1555,7 +1713,10 @@
       "gh_cli": "Importado de gh",
       "glab_cli": "Importado de glab",
       "bitbucket_api_token": "Token de API (correo + token)",
-      "bitbucket_access_token": "Token de acceso de espacio de trabajo, proyecto o repositorio"
+      "bitbucket_access_token": "Token de acceso de espacio de trabajo, proyecto o repositorio",
+      "cafe_cli": "Importado de cafe",
+      "src_cli": "Importado de src",
+      "origin_cli": "Usa la CLI de Origin"
     },
     "scopes": {
       "github": "Usa un token detallado con Contents: read, Pull requests: write y Checks: read.",
@@ -1563,7 +1724,11 @@
       "gitea": "Usa un token con alcance repo en los repositorios que quieras ver.",
       "forgejo": "Usa un token con alcance repo en los repositorios que quieras ver.",
       "bitbucket": "Usa un token de API de Atlassian (Account: read, Repositories: read, Pull requests: read and write) con el correo de tu cuenta de Atlassian, o un token de acceso de espacio de trabajo, proyecto o repositorio (las contraseñas de aplicación se retiraron en julio de 2026).",
-      "azure_devops": "Usa un token de acceso personal con Code: read & write."
+      "azure_devops": "Usa un token de acceso personal con Code: read & write.",
+      "bitbucket_data_center": "Usa un token de acceso HTTP con Repository write, creado en Bitbucket en Manage account → HTTP access tokens. rein actúa como la cuenta a la que pertenece.",
+      "gitcafe": "Usa un token de acceso personal de la plantilla Agent / CLI.",
+      "cursor_origin": "Usa la sesión de la CLI de Origin en este equipo.",
+      "tanstack_source": "Beta privada. Usa un token de acceso personal con lectura y escritura en repositorios y pull requests."
     },
     "add": {
       "title": "Añadir una cuenta",
@@ -1572,6 +1737,9 @@
       "baseUrl": "URL base",
       "baseUrlAzure": "Incluye la organización, p. ej. https://dev.azure.com/acme",
       "baseUrlBitbucket": "Solo Bitbucket Cloud, en bitbucket.org",
+      "baseUrlDataCenter": "La dirección en la que abres Bitbucket, con cualquier ruta tras el host, p. ej. https://example.com/bitbucket",
+      "baseUrlCafe": "Elige el servidor de GitCafe para el token y la importación desde la CLI.",
+      "baseUrlFixed": "{{forge}} solo tiene esta dirección",
       "baseUrlSelfHosted": "Apunta una forja autoalojada a su propio host",
       "baseUrlLabel": "URL base de la forja",
       "email": "Correo de la cuenta de Atlassian",
@@ -1604,9 +1772,14 @@
     },
     "import": {
       "title": "Importar desde una CLI",
-      "hint": "Lee el token que <code>gh</code> o <code>glab</code> ya guarda para el usuario actual. No se importa nada hasta que lo confirmes.",
-      "fromGh": "Importar desde gh",
-      "fromGlab": "Importar desde glab",
+      "hint": "Lee la sesión que la CLI de una forja ya guarda para el usuario actual. No se importa nada hasta que lo confirmes.",
+      "from": "Importar desde {{cli}}",
+      "connectOrigin": "Conectar la CLI de Origin",
+      "originHint": "Cursor Origin no acepta tokens. Ejecuta primero origin auth login en este equipo y luego conecta su CLI.",
+      "cafeHost": "Servidor de GitCafe",
+      "cafeTitle": "¿Importar el token de cafe para {{host}}?",
+      "originTitle": "¿Conectar la CLI de Origin?",
+      "originDescription": "rein ejecuta el comando origin en este equipo como la cuenta con la que tenga sesión iniciada. No copia ningún token. Si la CLI inicia sesión como otra persona, esta cuenta deja de funcionar hasta que vuelvas a la anterior.",
       "confirmTitle": "¿Importar el token de {{cli}}?",
       "confirmDescription": "rein lee la credencial que {{cli}} guarda para el usuario con sesión iniciada y la guarda en este host. Hazlo solo si confías en esta máquina.",
       "confirmButton": "Importar token"
@@ -1616,6 +1789,7 @@
     "remove": {
       "title": "¿Quitar la cuenta de {{forge}}?",
       "description": "El token de {{url}} se elimina de este host. Los pull requests de ese host dejan de cargarse hasta que vuelvas a añadir una cuenta.",
+      "originDescription": "rein deja de usar la CLI de Origin en este equipo. La CLI conserva la sesión; ejecuta origin auth logout para cerrarla. Las pull requests de Cursor Origin dejan de cargarse hasta que la conectes de nuevo.",
       "button": "Quitar cuenta"
     },
     "toast": {
@@ -1673,12 +1847,47 @@
     "browserAgentNote": "Los agentes usan el navegador de una aplicación de escritorio de rein (macOS o Windows) que tenga abierta su pestaña Navegador para este ordenador. Toma el control de la pestaña de un agente antes de escribir en ella; el agente espera hasta que se la devuelvas. Al desactivarlo, las herramientas desaparecen al momento.",
     "browserAgentReach": "Las páginas que abre un agente aún pueden llegar a la red del propio escritorio mediante nombres de sitio que apuntan a ella y, en Windows, mediante marcos dentro de una página.",
     "browserAgentUpdate": "Actualiza rein en este ordenador para que sus agentes puedan usar el navegador.",
+    "browserScripts": "Los agentes pueden ejecutar JavaScript",
+    "browserScriptsHint": "Permite también que ejecuten sus propios scripts en las pestañas que abren. Los scripts no llegan a las cookies ni al almacenamiento, y nunca se ejecutan en una pestaña cuyo control hayas tomado. Desactivado de forma predeterminada.",
     "devicesSwitch": "Simuladores, emuladores y teléfonos Android",
     "devicesHint": "Ve y controla los dispositivos de este ordenador desde la pestaña Dispositivo de un hilo. Necesita adb, Android Emulator o Xcode aquí.",
     "deviceAgents": "Los agentes pueden usar dispositivos",
-    "deviceAgentsHint": "Los agentes que rein ejecuta en este ordenador obtienen herramientas para listar dispositivos, hacer capturas, tocar, deslizar y escribir.",
+    "deviceAgentsHint": "Los agentes que rein ejecuta en este ordenador obtienen herramientas para listar, abrir y cerrar dispositivos, hacer capturas, tocar, deslizar y escribir.",
     "devicesOffNote": "Desactivado detiene todas las pantallas de dispositivos y no ejecuta herramientas de dispositivos. Los dispositivos siguen en marcha.",
     "devicesNotAdmin": "Solo un dispositivo con acceso de administrador puede cambiar esto.",
+    "providers": {
+      "title": "Dispositivos en la nube y grupos",
+      "hint": "Usa los simuladores en la nube de Expo o un grupo de Simlock que tengas en marcha. Cada uno necesita un token de acceso, que este ordenador guarda y no vuelve a mostrar.",
+      "add": "Añadir",
+      "editNamed": "Editar {{name}}",
+      "kindLabel": "Tipo",
+      "kind": {
+        "eas": "Expo Simulators",
+        "simlock": "Grupo de Simlock"
+      },
+      "easNote": "Cada sesión se cobra a la cuenta de Expo hasta que se detiene. Expo necesita un plan de pago y un token cuyo usuario tenga al menos el rol Runner en la cuenta del proyecto. rein te pregunta antes de iniciar una.",
+      "simlockNote": "Un token de agente puede ejecutar comandos en los ordenadores del grupo, así que crea uno solo para este ordenador. La dirección tiene que usar https, salvo que el grupo esté en este ordenador.",
+      "project": "ID del proyecto de Expo",
+      "address": "https://simlock.example.com",
+      "easToken": "Token de acceso de Expo",
+      "simlockToken": "Token de agente de Simlock",
+      "tokenKeep": "Déjalo vacío para conservar el token guardado",
+      "maxMinutes": "Detener después de (minutos)",
+      "idleMinutes": "Detener si no se usa durante (minutos)",
+      "slots": "Dispositivos a la vez",
+      "agents": "Los agentes pueden iniciar sesiones sin preguntar",
+      "agentsHint": "Desactivado, un agente solo puede usar una sesión que hayas iniciado tú. Activado, un agente puede iniciar una dentro de estos límites, y la pagas tú.",
+      "limit_one": "{{count, number}} minuto como máximo",
+      "limit_many": "{{count, number}} minutos como máximo",
+      "limit_other": "{{count, number}} minutos como máximo",
+      "noToken": "Sin token guardado"
+    },
+    "deviceHosts": "Ordenadores con dispositivos",
+    "deviceHostsHint": "Usa los dispositivos de un ordenador Mac o Linux al que este llega por SSH. ssh tiene que conectarse sin pedir contraseña.",
+    "deviceHostTarget": "usuario@host o alias de SSH",
+    "deviceHostName": "Nombre",
+    "deviceHostAdd": "Añadir ordenador",
+    "deviceHostRemove": "Quitar {{name}}",
     "vaultSync": "Sincronizar la memoria y las instrucciones (cifrado de extremo a extremo)",
     "vaultSyncHint": "Mantén la memoria, los proyectos y tus instrucciones iguales en cada ordenador en el que confías. rein-connect solo guarda texto cifrado. Las notas se sincronizan en los ordenadores con la memoria activada; las instrucciones, siempre.",
     "vaultOpen": "Abrir",
@@ -1712,6 +1921,46 @@
     "toolsOn": "Vincular pull requests, seguirlos y leer el estado del hilo.",
     "toolsOff": "No se ofrecen herramientas de rein a estas sesiones.",
     "toolsIn": "Herramientas de rein en {{harness}}",
+    "capabilities": {
+      "title": "Qué más pueden hacer los agentes",
+      "hint": "Estas herramientas empiezan desactivadas. Solo pueden usarlas los turnos con acceso completo en hilos que inicias aquí, si el harness tiene activadas las herramientas de rein. Se excluyen los subagentes y los agentes externos.",
+      "forge_actions": {
+        "label": "Actuar sobre pull requests y CI",
+        "hint": "Los agentes pueden trabajar con los pull requests y las ejecuciones de CI del repositorio de su hilo, incluso revisar y fusionar sin preguntarte."
+      },
+      "thread_coordination": {
+        "label": "Trabajar con otros hilos",
+        "hint": "Los agentes pueden leer, iniciar, enviar mensajes y modificar hilos principales de cualquier proyecto en este equipo. Los equipos vinculados que activen esta opción también pueden consultar los resúmenes de los hilos de los demás."
+      },
+      "project_management": {
+        "label": "Administrar proyectos",
+        "hint": "Los agentes pueden registrar carpetas, crear o clonar repositorios, editar la configuración predeterminada y quitar proyectos de la lista. Se conservan los archivos."
+      },
+      "environment_management": {
+        "label": "Administrar este equipo y los servidores MCP",
+        "hint": "Los agentes pueden cambiar las preferencias del equipo. Debes aprobar los enlaces, las desvinculaciones y los cambios en los servidores MCP. Tus otros equipos con este interruptor activado pueden ver cuánta memoria y CPU libres tiene este."
+      },
+      "thread_moves": {
+        "label": "Mover e importar hilos",
+        "hint": "Los agentes pueden mover un hilo a un árbol de trabajo o a un equipo vinculado y continuar una conversación importada. Para mover otro hilo también necesitan acceso a otros hilos."
+      },
+      "app_appearance": {
+        "label": "Cambiar el aspecto de la aplicación",
+        "hint": "Los agentes pueden consultar y cambiar el tema y la barra lateral de una aplicación conectada."
+      },
+      "home_widgets": {
+        "label": "Administrar widgets de inicio",
+        "hint": "Los agentes pueden publicar, editar y quitar widgets. Cualquiera que vea tu pantalla de inicio podrá ver su contenido."
+      },
+      "issue_actions": {
+        "label": "Trabajar con incidencias",
+        "hint": "Los agentes pueden consultar, crear, comentar y vincular incidencias de este proyecto y cambiar su estado."
+      },
+      "workflow_actions": {
+        "label": "Administrar flujos de trabajo",
+        "hint": "Los agentes pueden iniciar y detener flujos, enviar señales y editar datos de los flujos si están activados en Labs."
+      }
+    },
     "connected": "Conectado {{when}}",
     "lastUsed": "Usado por última vez {{when}}",
     "signInUntil": "Sesión hasta {{when}}",
@@ -1893,7 +2142,90 @@
     "language": "Idioma",
     "languageHint": "Un código de dos letras como en o ja. Déjalo vacío para detectar el idioma.",
     "offline": "Conéctate al host para ver y cambiar sus ajustes de dictado.",
-    "loadFailed": "No se pudieron leer los ajustes de dictado del host."
+    "loadFailed": "No se pudieron leer los ajustes de dictado del host.",
+    "fillers": {
+      "title": "Transcripción",
+      "label": "Quitar muletillas sonoras",
+      "hint": "Quita sonidos como «ehm» y «em», sin usar un modelo. Si transcribe el host, indica arriba el idioma para que sepa qué sonidos son muletillas. Se guarda en este dispositivo."
+    },
+    "words": {
+      "title": "Ortografía preferida",
+      "lead": "Nombres y términos que el dictado debe escribir a tu manera, guardados por proyecto en el host. Si un generador de texto transcribe para el host, también los recibe como palabras probables.",
+      "project": "Proyecto",
+      "spellings": "Palabras",
+      "spellingsHint": "Una por línea. Después de =, indica lo que el dictado escribe en su lugar. Se cambian todas las coincidencias, así que no incluyas palabras corrientes.",
+      "spellingsExample": "TypeScript\nPostgreSQL = post gress, postgres",
+      "noProjects": "Este host todavía no tiene proyectos.",
+      "unsupported": "Actualiza rein en el host para guardar la ortografía preferida y limpiar transcripciones."
+    },
+    "cleanup": {
+      "title": "Limpieza de la transcripción",
+      "lead": "Un modelo que elijas puede corregir la puntuación y las palabras mal oídas antes de que el texto llegue a tu borrador. El host le envía la transcripción y la ortografía del proyecto, nunca el audio.",
+      "generator": "Limpiar con",
+      "none": "Desactivado",
+      "off": "Desactivado. No se envía ninguna transcripción a un modelo.",
+      "on": "Todas las transcripciones van a este generador, sea cual sea el motor que las oyó.",
+      "noGenerators": "Añade un generador de texto en Ajustes → Proveedores para usar esto.",
+      "model": "Modelo de limpieza",
+      "modelHint": "Déjalo vacío para usar el modelo del propio generador."
+    },
+    "readAloud": {
+      "title": "Leer en voz alta",
+      "lead": "El botón del altavoz bajo una respuesta la lee con una voz de este dispositivo. Los bloques de código se omiten.",
+      "unsupported": "Esta aplicación no puede leer en voz alta aquí.",
+      "voice": "Voz",
+      "voiceHint": "Automática elige una voz de este dispositivo para el idioma de la respuesta. Si eliges una voz en línea, el texto se envía a su fabricante.",
+      "automatic": "Automática",
+      "missing": "La voz que elegiste ya no está en este dispositivo, así que se usa Automática.",
+      "online": "{{language}} · en línea",
+      "speed": "Velocidad",
+      "rate": "{{rate}}×",
+      "listen": "Escuchar",
+      "stop": "Detener",
+      "sample": "Las pruebas pasan. Corregí el bucle de reintentos y abrí una pull request."
+    }
+  },
+  "localSpeech": {
+    "title": "Modelos de voz en el host",
+    "lead": "El host puede convertir las grabaciones en texto por sí mismo, así que el audio no va a ningún otro sitio. No se descarga nada hasta que pulses Descargar. Mientras se usa un modelo, el generador de abajo no se usa.",
+    "noRuntime": "Los modelos de voz no funcionan en el sistema del host. Usa un generador de los de abajo.",
+    "about": "{{size}} · {{languages}} idiomas · {{license}}",
+    "inUse": "En uso para el dictado en este host.",
+    "download": "Descargar ({{size}})",
+    "downloadLabel": "Descargar {{model}} ({{size}})",
+    "downloading": "Descargando {{model}}",
+    "progress": "{{received}} de {{total}}",
+    "finishing": "Comprobando y descomprimiendo…",
+    "cancelLabel": "Cancelar la descarga de {{model}}",
+    "failed": "La descarga falló y se borraron sus archivos: {{reason}}",
+    "use": "Usar",
+    "useLabel": "Usar {{model}} para el dictado",
+    "stop": "Dejar de usar",
+    "stopLabel": "Dejar de usar {{model}} para el dictado",
+    "removeLabel": "Quitar {{model}}",
+    "removeTitle": "¿Quitar {{model}}?",
+    "removeBody": "Esto borra el modelo del host y libera {{size}}. Puedes volver a descargarlo.",
+    "removePicked": "El dictado en el host volverá al generador, si hay uno configurado, y este recibirá tus grabaciones.",
+    "languageHint": "Indicar el idioma ayuda con las grabaciones cortas.",
+    "detect": "Detectar automáticamente",
+    "status": "Se graba aquí y se transcribe en el propio host con {{model}}. El audio se borra en cuanto vuelve el texto.",
+    "statusMissing": "{{model}} está elegido, pero no está descargado en el host. Descárgalo de nuevo abajo o deja de usarlo."
+  },
+  "projectFolders": {
+    "title": "Otros repositorios y carpetas",
+    "hint": "Trabaja con varios repositorios como un solo proyecto. Los agentes de un hilo nuevo pueden usar las carpetas que incluyas aquí. Un hilo en un worktree nuevo recibe su propia copia de cada repositorio que pueda cambiar, y puedes elegirlos al iniciarlo.",
+    "access": {
+      "label": "Qué pueden hacer los agentes en {{name}}",
+      "readWrite": "Puede cambiar",
+      "readOnly": "Solo lectura"
+    },
+    "include": "En hilos nuevos",
+    "includeLabel": "Incluir {{name}} en los hilos nuevos",
+    "remove": "Quitar {{name}} de este proyecto",
+    "missing": "Esta carpeta ya no está. Las sesiones nuevas empiezan sin ella.",
+    "path": "Carpeta que añadir",
+    "showProjects": "Mostrar los proyectos de esta computadora",
+    "placeholder": "~/code/web"
   },
   "projectConfig": {
     "title": "Proyectos",
@@ -1912,6 +2244,7 @@
       "trusted_other": "Aprobado · {{count}} acciones",
       "changed": "Cambió desde la aprobación",
       "untrusted": "No aprobado",
+      "worktreeCommands": "Comandos de worktree sin aprobar",
       "olderApproved": "Una versión anterior sigue aprobada"
     },
     "baseBranch": {

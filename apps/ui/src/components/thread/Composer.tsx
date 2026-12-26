@@ -1440,6 +1440,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // A thread left on "default" can still report its actual model. Use the
   // same label resolution as the picker for this separate text request.
   const detected = useHarnessModels(summary.harness, summary.agent_id);
+  /** Whose preferred spellings dictation uses (ADR-282); a chat has no project. */
+  const dictationProject = {
+    host: summary.host,
+    path: summary.chat ? null : summary.workspace_path,
+  };
   const enhanceButton = (
     <EnhancePromptButton
       key={JSON.stringify([summary.host, summary.thread_id, editing?.messageId])}
@@ -1705,6 +1710,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               <span ref={micRef} className="q-ph-mic">
                 <DictationButton
                   scope={`${summary.host}/${summary.thread_id}`}
+                  project={dictationProject}
                   target={ref}
                   onChange={(value) => {
                     // Like typing: a recall the words land in becomes the draft.
@@ -1795,6 +1801,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           </button>
           <DictationButton
             scope={`${summary.host}/${summary.thread_id}`}
+            project={dictationProject}
             target={ref}
             onChange={(value) => {
               // Like typing: a recall the words land in becomes the draft.

@@ -38,6 +38,9 @@ use crate::http::{ForgeHttp, header_u64, next_link};
 use crate::remote::{api_base_url, validate_base_url};
 use crate::{Forge, ForgeViewer, PrPage};
 
+mod pr_actions;
+mod pr_review;
+
 /// Status pages read per commit when the server states no total (50 rows
 /// each). Without a total, more pages than this is an error.
 const STATUS_PAGES_UNCOUNTED: u32 = 6;
@@ -884,6 +887,14 @@ impl Forge for GiteaClient {
         crate::issues::gitea::comment(&self.http, &self.api, repo, number, body).await
     }
 
+    async fn create_issue(
+        &self,
+        repo: &ForgeRepoRef,
+        issue: &rein_protocol::NewIssue,
+    ) -> Result<ForgeIssue> {
+        crate::issues::gitea::create(&self.http, &self.api, repo, issue).await
+    }
+
     async fn update_issue(
         &self,
         repo: &ForgeRepoRef,
@@ -891,6 +902,51 @@ impl Forge for GiteaClient {
         update: &ForgeIssueUpdate,
     ) -> Result<ForgeIssue> {
         crate::issues::gitea::update(&self.http, &self.api, repo, number, update).await
+    }
+
+    async fn pr_lifecycle(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<rein_protocol::ForgePrLifecycle> {
+        self.read_lifecycle(repo, number).await
+    }
+
+    async fn apply_pr_lifecycle(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        expected_head: &str,
+        action: rein_protocol::ForgePrLifecycleAction,
+    ) -> Result<rein_protocol::ForgePrActionOutcome> {
+        self.perform(repo, number, expected_head, action).await
+    }
+
+    async fn pr_review_tools(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<rein_protocol::ForgePrReviewTools> {
+        self.read_review_tools(repo, number).await
+    }
+
+    async fn pr_choices(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        kind: rein_protocol::ForgePrChoiceKind,
+        query: &str,
+    ) -> Result<rein_protocol::ForgePrChoices> {
+        self.read_choices(repo, number, kind, query).await
+    }
+
+    async fn write_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        write: &rein_protocol::ForgePrWrite,
+    ) -> Result<rein_protocol::ForgePrWritten> {
+        self.write_review(repo, number, write).await
     }
 }
 

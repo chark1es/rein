@@ -40,6 +40,7 @@ import {
   seriesColor,
   tokenParts,
 } from "./presentation";
+import { YearReviewEntry } from "./recap/YearReviewEntry";
 import { UsageBarChart } from "./UsageBarChart";
 import { UsagePricesDialog } from "./UsagePrices";
 import {
@@ -1118,6 +1119,9 @@ export function UsagePage() {
                   <Breakdown report={report ?? emptyReport()} onEditPrices={editPrices} phone />
                 )}
               </div>
+              <div className="q-ph-group mt-6 py-3 px-4">
+                <YearReviewEntry />
+              </div>
             </>
           )}
         </div>
@@ -1208,6 +1212,9 @@ export function UsagePage() {
                 <ClockIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 <span>{t("footnote")}</span>
               </p>
+              <div className="mt-12">
+                <YearReviewEntry />
+              </div>
             </>
           )}
         </div>

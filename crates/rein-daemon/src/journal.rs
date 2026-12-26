@@ -1087,7 +1087,8 @@ pub struct JournaledMessage {
     pub seq: u64,
     /// Owning thread.
     pub thread_id: ThreadId,
-    /// The turn it belongs to: a rewind removes whole turns.
+    /// The turn it belongs to, which a rewind may have removed since
+    /// ([`Journal::removed_turns`]).
     pub turn_id: TurnId,
     /// Who wrote it.
     pub role: rein_protocol::MessageRole,
@@ -1506,6 +1507,17 @@ pub trait Journal: Send + Sync {
 
     /// All thread metadata, oldest first.
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError>;
+
+    /// Provider transcripts already owned by rein, including retired sessions
+    /// when the journal keeps their history.
+    async fn owned_sessions(&self) -> Result<Vec<(HarnessKind, String)>, JournalError> {
+        Ok(self
+            .list_threads()
+            .await?
+            .into_iter()
+            .filter_map(|meta| Some((meta.harness, meta.resume_id?)))
+            .collect())
+    }
 
     /// Appends domain events plus their projected wire events in one call.
     ///
@@ -2114,6 +2126,9 @@ pub trait Journal: Send + Sync {
     /// newest first, at most `limit` of them: one page of thread search
     /// (ADR-110). The SQL journal walks a partial index; a journal without SQL
     /// reads the whole log.
+    ///
+    /// Messages of turns a rewind removed are included: the caller leaves them
+    /// out with [`Self::removed_turns`].
     async fn messages_before(
         &self,
         before: Option<u64>,
@@ -2126,8 +2141,8 @@ pub trait Journal: Send + Sync {
             .filter(|entry| before.is_none_or(|before| entry.seq < before))
             .filter_map(|entry| match entry.event {
                 Event::ItemCompleted {
-                    item: Item::Message { role, text, .. },
                     turn_id,
+                    item: Item::Message { role, text, .. },
                     ..
                 } => Some(JournaledMessage {
                     seq: entry.seq,
@@ -3079,6 +3094,32 @@ impl SqliteJournal {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_daemon_schedule_runs_task
              ON daemon_schedule_runs (task_id, run_id)",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // A worktree move, rewind or harness switch can clear or replace the
+        // resume id. Remember the old pair in the *same* transaction, even
+        // when an older daemon writes the row. Only the two importable
+        // harnesses need this history. No transcript content is stored here.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS daemon_retired_sessions (
+                harness   TEXT NOT NULL,
+                resume_id TEXT NOT NULL,
+                PRIMARY KEY (harness, resume_id)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TRIGGER IF NOT EXISTS daemon_retire_session
+             AFTER UPDATE OF harness, resume_id ON daemon_threads
+             WHEN OLD.resume_id IS NOT NULL AND OLD.harness IN ('claude_code', 'codex')
+               AND (OLD.harness IS NOT NEW.harness OR OLD.resume_id IS NOT NEW.resume_id)
+             BEGIN
+               INSERT INTO daemon_retired_sessions (harness, resume_id)
+               VALUES (OLD.harness, OLD.resume_id) ON CONFLICT DO NOTHING;
+             END",
         )
         .execute(&self.pool)
         .await?;
@@ -4336,6 +4377,20 @@ impl Journal for SqliteJournal {
         };
         self.settle_row(&mut written, &meta.thread_id, plan.print, previous, outcome);
         result.map(|_| ())
+    }
+
+    async fn owned_sessions(&self) -> Result<Vec<(HarnessKind, String)>, JournalError> {
+        // One statement sees both sides of a concurrent switch consistently.
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT harness, resume_id FROM daemon_threads
+             WHERE resume_id IS NOT NULL AND harness IN ('claude_code', 'codex')
+             UNION SELECT harness, resume_id FROM daemon_retired_sessions",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(kind, id)| Ok((decode_enum(&kind, "session harness")?, id)))
+            .collect()
     }
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
@@ -7079,6 +7134,10 @@ fn issue_scope_parts(scope: &rein_protocol::IssueScope) -> (&'static str, String
             ),
         ),
         rein_protocol::IssueScope::Linear { team_id } => ("linear", team_id.clone()),
+        rein_protocol::IssueScope::Jira {
+            site,
+            jira_project_id,
+        } => ("jira", format!("{site}|{jira_project_id}")),
     }
 }
 
@@ -7196,6 +7255,25 @@ mod tests {
     static PAGE_VM_STEPS: AtomicUsize = AtomicUsize::new(0);
     /// Serialises measurements: the progress handler is process-wide here.
     static PAGE_VM_STEPS_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn import_excludes_sessions_after_a_move_or_harness_change() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let mut thread = meta("thread_owned");
+        thread.resume_id = Some("first".into());
+        journal.upsert_thread(&thread).await.unwrap();
+        thread.resume_id = None;
+        journal.upsert_thread(&thread).await.unwrap();
+        thread.resume_id = Some("second".into());
+        journal.upsert_thread(&thread).await.unwrap();
+        thread.harness = HarnessKind::Codex;
+        journal.upsert_thread(&thread).await.unwrap();
+        let owned = journal.owned_sessions().await.unwrap();
+        assert_eq!(owned.len(), 3);
+        assert!(owned.contains(&(HarnessKind::ClaudeCode, "first".into())));
+        assert!(owned.contains(&(HarnessKind::ClaudeCode, "second".into())));
+        assert!(owned.contains(&(HarnessKind::Codex, "second".into())));
+    }
 
     fn meta(thread_id: &str) -> ThreadMeta {
         ThreadMeta {
@@ -10837,6 +10915,7 @@ mod tests {
             result: None,
             remote: None,
             nested: None,
+            launch: Default::default(),
         }
     }
 

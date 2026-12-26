@@ -3,6 +3,8 @@ import type { ForgeKind, ForgeRepoRef } from "@/gen";
 /** The pull request a new thread starts on, at the commit the person saw (ADR-266). */
 export type PullRequestStart = {
   repo: ForgeRepoRef;
+  /** Account on the computer where the draft was opened. */
+  accountId?: string;
   number: number;
   headSha: string;
   title: string;
@@ -12,6 +14,7 @@ export type PullRequestStart = {
 export function samePullStart(a?: PullRequestStart, b?: PullRequestStart): boolean {
   if (!a || !b) return a === b;
   return (
+    a.accountId === b.accountId &&
     a.number === b.number &&
     a.headSha === b.headSha &&
     a.repo.forge === b.repo.forge &&
@@ -39,6 +42,7 @@ export function parsePullStart(value: unknown): PullRequestStart | undefined {
       owner: repo.owner,
       repo: repo.repo,
     },
+    ...(text(pull.accountId) ? { accountId: pull.accountId } : {}),
     number: pull.number as number,
     headSha: pull.headSha,
     title: typeof pull.title === "string" ? pull.title : "",

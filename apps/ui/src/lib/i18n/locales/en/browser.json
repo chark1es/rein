@@ -66,6 +66,15 @@
     "lock": "{{harness}} is using this tab",
     "lockUnnamed": "The agent is using this tab"
   },
+  "dialog": {
+    "says": "The page says: {{message}}",
+    "asks": "The page asks: {{message}}",
+    "leave": "The page asks before it is left: {{message}}",
+    "ok": "OK",
+    "cancel": "Cancel",
+    "text": "Answer",
+    "waits": "The agent answers it. Take control to answer it yourself."
+  },
   "empty": {
     "title": "Open a page",
     "body": "Type an address above. Here localhost means {{computer}}, the thread's computer, wherever you are.",
@@ -115,6 +124,84 @@
     "webTitle": "The browser is in the desktop app",
     "webBody": "Tabs, the element picker and agent access need the rein desktop app on macOS or Windows. Here, the Preview tab lists a thread's dev servers, and the phone app opens them.",
     "openPreview": "Open Preview"
+  },
+  "server": {
+    "where": "This browser runs on {{computer}}.",
+    "leave": "Show this app's browser",
+    "also": "{{computer}} also has a browser of its own, with your profiles.",
+    "show": "Show it",
+    "offer": "You can also use a browser that runs on the thread's computer. Turn on Browser on this computer in Settings → Labs.",
+    "noAccessTitle": "This device can't see the browser",
+    "noAccess": "The browser on {{computer}} can show sites you are signed in to, so it needs terminal access. Give this device that permission in Settings → Access.",
+    "connecting": "Connecting to the page…",
+    "type": "Type in the page. Shift and Escape together leave it.",
+    "recording": "The agent is recording this tab",
+    "inProfile": "In the profile {{name}}. Sites you sign in to here stay signed in.",
+    "openIn": "Open in",
+    "private": "A private tab",
+    "openHome": "Open its home page",
+    "privateHint": "A private tab keeps nothing after it closes.",
+    "profileHint": "This profile keeps its own sign-ins on that computer, apart from any other browser.",
+    "dismiss": "Dismiss",
+    "ended": {
+      "turned_off": "The browser on this computer was turned off.",
+      "tab_closed": "This tab was closed.",
+      "browser_gone": "The browser stopped. Open the page again."
+    },
+    "settings": {
+      "title": "Browser on this computer",
+      "hint": "Run a browser on this computer and show it in the Browser tab of any app with terminal access. Its agents use it when no desktop app has a browser open.",
+      "missing": "No Chromium, Chrome or Edge was found on this computer. Install one, then open this page again.",
+      "unsupported": "This computer runs Windows. Use the Browser tab of the rein desktop app there.",
+      "noRecorder": "Install ffmpeg on this computer to let agents record tabs of this browser.",
+      "profiles": "Profiles",
+      "profilesHint": "A profile starts empty and keeps the sites you sign in to in its tabs. It never takes cookies or passwords from another browser.",
+      "add": "Add a profile",
+      "name": "Name",
+      "language": "Language",
+      "timeZone": "Time zone",
+      "homePage": "Home page",
+      "appearance": "Appearance of pages",
+      "schemes": {
+        "system": "As the system is",
+        "light": "Light",
+        "dark": "Dark"
+      },
+      "agents": "Agents can use the profile {{name}}",
+      "agentsOn": "Agents can open tabs in it and act as you on the sites you signed in to there.",
+      "agentsOff": "Only you use it.",
+      "edit": "Edit the profile {{name}}",
+      "delete": "Delete the profile {{name}}",
+      "deleteAsk": "Delete {{name}}? Its tabs close and its sign-ins are deleted from this computer.",
+      "file": {
+        "button": "Preferences file",
+        "open": "Preferences file of the profile {{name}}",
+        "hint": "The file holds only the three preferences below. It never holds the name, home page, sign-ins, cookies or passwords.",
+        "setting": "Preference",
+        "now": "Now",
+        "after": "After import",
+        "own": "The computer's own",
+        "export": "Export",
+        "import": "Import from a file…",
+        "confirm": "Import preferences",
+        "ask": "Import these preferences into {{name}}? New tabs use the appearance and time zone. Close all tabs in this profile for the language change to take effect. Its name, home page, agent access and sign-ins stay as they are.",
+        "same": "{{name}} already has these preferences. Nothing to import.",
+        "problems": {
+          "tooLarge": "This file is larger than 4 KB, so it was not opened. Choose a preferences file exported from rein.",
+          "unreadable": "This file could not be read. Choose it again.",
+          "notJson": "This file is not valid JSON. Nothing was changed.",
+          "notPreferences": "This is not a browser preferences file from rein. Nothing was changed.",
+          "newer": "This file comes from a newer rein. Update this app, then import it again.",
+          "extra": "This file has more in it than appearance, language and time zone, so none of it was used.",
+          "missing": "This file must have an appearance, a language and a time zone. Nothing was changed.",
+          "badAppearance": "The appearance in this file must be system, light or dark. Nothing was changed.",
+          "badLanguage": "The language in this file must be a code like en-GB, or null. Nothing was changed.",
+          "badTimeZone": "The time zone in this file must be a name like Europe/Berlin, or null. Nothing was changed.",
+          "exportFailed": "The file could not be saved. Try again."
+        }
+      },
+      "note": "Off by default. Turning it off closes every tab. Agents also need Agent browser access, and reach only the servers their own thread started."
+    }
   },
   "demo": {
     "title": "A demo page",

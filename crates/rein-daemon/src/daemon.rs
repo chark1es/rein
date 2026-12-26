@@ -193,6 +193,8 @@ pub struct DaemonBuilder {
     /// harnesses' own subagent transcripts are read; tests point them at a
     /// sandbox. `None` resolves them from the home folder.
     harness_homes: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// What this computer's administrator set.
+    managed_policy: Arc<rein_managed_policy::ManagedPolicy>,
 }
 
 /// Which skill folders a daemon manages (ADR-130).
@@ -236,7 +238,15 @@ impl DaemonBuilder {
             proxy_files: None,
             skills_home: SkillsHome::Sandbox,
             harness_homes: None,
+            managed_policy: crate::managed_policy::current(),
         }
+    }
+
+    /// Holds the daemon to `policy` instead of the one `reind` started under
+    /// (tests and embedders).
+    pub fn with_managed_policy(mut self, policy: Arc<rein_managed_policy::ManagedPolicy>) -> Self {
+        self.managed_policy = policy;
+        self
     }
 
     /// Reads Claude Code's and Codex's own folders at `claude` and `codex`
@@ -385,7 +395,8 @@ impl DaemonBuilder {
     }
 
     /// Builds the daemon, opening storage and restoring thread projections.
-    pub async fn build(self) -> anyhow::Result<Daemon> {
+    pub async fn build(mut self) -> anyhow::Result<Daemon> {
+        self.config.apply_listener_policy(&self.managed_policy)?;
         self.config.ensure_data_dir()?;
         // One daemon per data directory. This is taken before the journal is
         // restored or any recovery sweep runs, and held until shutdown: a
@@ -413,18 +424,33 @@ impl DaemonBuilder {
         // Resolve the daemon-owned setting once: it decides whether the secure
         // transport is exposed on a LAN interface and is persisted so the CLI
         // and the desktop agree.
-        let network_access_enabled = self.config.network_access_enabled();
+        let managed_policy = self.managed_policy;
+        let network_access_enabled = self.config.network_access_under(&managed_policy);
+        if self
+            .config
+            .network_access
+            .is_some_and(|asked| asked != network_access_enabled)
+        {
+            tracing::warn!(
+                enabled = network_access_enabled,
+                "--network-access has no effect: an administrator manages network access"
+            );
+        }
 
+        let managed_programs = crate::managed_policy::providers::programs(&managed_policy)?;
         let acp_agents = Arc::new(
-            crate::acp_agents::AcpAgentService::open(&self.config.data_dir)
-                .map_err(|error| anyhow::anyhow!("open the ACP agent list: {error}"))?,
+            crate::acp_agents::AcpAgentService::open_managed(
+                &self.config.data_dir,
+                &managed_policy,
+            )
+            .map_err(|error| anyhow::anyhow!("open the ACP agent list: {error}"))?,
         );
 
         let catalog: Arc<dyn HarnessCatalog> = match self.catalog {
             Some(catalog) => catalog,
             None => {
                 let mut catalog = StaticHarnessCatalog::new();
-                for harness in rein_harness::registry::builtin_adapters() {
+                for harness in rein_harness::registry::builtin_adapters_with(&managed_programs) {
                     catalog.register(harness);
                 }
                 catalog
@@ -442,6 +468,7 @@ impl DaemonBuilder {
                 Arc::new(catalog)
             }
         };
+        let catalog = crate::managed_policy::providers::restrict(catalog, &managed_policy);
 
         let journal: Arc<dyn Journal> = match self.journal {
             Some(journal) => journal,
@@ -529,8 +556,11 @@ impl DaemonBuilder {
         // Thread worktrees use this machine's location and branch prefix, and
         // are created by the daemon that owns the project.
         let worktree_settings = Arc::new(
-            crate::worktrees::settings::WorktreeSettingsStore::open(&self.config.data_dir)
-                .map_err(|error| anyhow::anyhow!("open worktree settings: {error}"))?,
+            crate::worktrees::settings::WorktreeSettingsStore::open_managed(
+                &self.config.data_dir,
+                &managed_policy,
+            )
+            .map_err(|error| anyhow::anyhow!("open worktree settings: {error}"))?,
         );
         // `rein.json` approvals, overrides and action runs (ADR-147). New
         // worktrees read each project's base branch and submodules from it.
@@ -556,6 +586,11 @@ impl DaemonBuilder {
             .with_project_config(Arc::clone(&project_config)),
         );
         manager.set_worktree_creator(Arc::clone(&worktree_creator));
+        // Before anything asks which checkouts threads use (ADR-278).
+        let project_folders = Arc::new(crate::project_folders::ProjectFolderService::open(
+            &self.config.data_dir,
+        ));
+        manager.set_project_folders(Arc::clone(&project_folders));
         // What an older version left to tell whose a worktree is by. Interrupted
         // rewinds, watches, scheduled tasks and queued messages all ask.
         crate::worktrees::tell_older_threads(&manager, &self.config.data_dir).await;
@@ -577,9 +612,13 @@ impl DaemonBuilder {
         manager.set_compaction_settings(Arc::clone(&compaction_settings));
         // Fork pull requests in the main project are a Labs feature, off by
         // default; git status and the pinned open read it per request.
-        let git_settings = Arc::new(crate::git_settings::GitSettingsStore::open(
-            &self.config.data_dir,
-        ));
+        let git_settings = Arc::new(
+            crate::git_settings::GitSettingsStore::open_managed(
+                &self.config.data_dir,
+                &managed_policy,
+            )
+            .map_err(|error| anyhow::anyhow!("open git settings: {error}"))?,
+        );
         // This computer's colour, shown on every device that connects (ADR-150).
         let machine_appearance = Arc::new(crate::machine_appearance::MachineAppearanceStore::open(
             &self.config.data_dir,
@@ -642,10 +681,12 @@ impl DaemonBuilder {
         manager.set_settle_hook(Arc::clone(&guest) as Arc<dyn crate::threads::SettleHook>);
         // The machine's auto-settle settings (ADR-056), read by the sweep.
         manager.set_lifecycle_settings_store(Arc::new(
-            crate::thread_lifecycle::ThreadLifecycleSettingsStore::load(
+            crate::thread_lifecycle::ThreadLifecycleSettingsStore::load_managed(
                 self.config.data_dir.join("thread-lifecycle.json"),
+                &managed_policy,
             )
-            .await,
+            .await
+            .map_err(|error| anyhow::anyhow!("open thread settings: {error}"))?,
         ));
 
         // Titles can come from an installed coding agent or a configured text
@@ -658,8 +699,21 @@ impl DaemonBuilder {
                         .map_err(|error| anyhow::anyhow!("open text generation: {error}"))?;
                 // A unit-test build must never spawn the host's own CLIs
                 // either, even when the builder was left at its defaults.
-                let service = if self.detect_title_agents && !cfg!(test) {
-                    service
+                // Titles are the one place a harness CLI runs outside the
+                // catalog, so the policy's drivers are asked here too.
+                let service = if self.detect_title_agents
+                    && !cfg!(test)
+                    && crate::managed_policy::providers::allows(
+                        &managed_policy,
+                        rein_protocol::HarnessKind::ClaudeCode,
+                    ) {
+                    match managed_programs.get(&rein_protocol::HarnessKind::ClaudeCode) {
+                        Some(program) => service.with_agent_program(
+                            rein_protocol::HarnessKind::ClaudeCode,
+                            program.clone(),
+                        ),
+                        None => service,
+                    }
                 } else {
                     service.without_detected_agents()
                 };
@@ -712,6 +766,7 @@ impl DaemonBuilder {
                 .map_err(|error| anyhow::anyhow!("open the project list: {error}"))?
                 .with_fs(Arc::clone(&fs)),
         );
+        project_folders.attach_projects(Arc::clone(&projects));
         // New chats go in `<managed root>/chats`, so they follow the "Cloned
         // repositories" setting; the root is read at each chat's start.
         manager.set_managed_root({
@@ -779,6 +834,13 @@ impl DaemonBuilder {
         manager.set_link_facts_source(
             Arc::clone(&pr_links) as Arc<dyn crate::threads::LinkFactsSource>
         );
+        let app_appearance = crate::app_appearance::AppAppearanceService::new();
+        let home_widgets = Arc::new(crate::home_widgets::HomeWidgetStore::open(
+            &self.config.data_dir,
+        ));
+        let local_speech = Arc::new(crate::local_speech::LocalSpeechService::open(
+            &self.config.data_dir,
+        )?);
         let linear = match self.linear_endpoint.as_deref() {
             Some(endpoint) => {
                 crate::linear::LinearService::open_with_endpoint(&self.config.data_dir, endpoint)
@@ -786,12 +848,17 @@ impl DaemonBuilder {
             None => crate::linear::LinearService::open(&self.config.data_dir),
         }
         .map_err(|error| anyhow::anyhow!("open the Linear service: {error}"))?;
+        let jira = crate::jira::JiraService::open(&self.config.data_dir)
+            .map_err(|error| anyhow::anyhow!("open the Jira service: {error}"))?;
         let issue_links = crate::issue_links::IssueLinkService::new(
             journal,
-            Arc::new(crate::issue_links::TrackerIssueSource::new(
-                Arc::clone(&forge),
-                Arc::clone(&linear),
-            )),
+            Arc::new(
+                crate::issue_links::TrackerIssueSource::new(
+                    Arc::clone(&forge),
+                    Arc::clone(&linear),
+                )
+                .with_jira(Arc::clone(&jira)),
+            ),
             Arc::new(crate::issue_links::ThreadTitleSink::new(Arc::clone(
                 &manager,
             ))),
@@ -840,26 +907,37 @@ impl DaemonBuilder {
         // `reind login` after the daemon started is seen without a restart.
         let sync_api: Option<Arc<dyn rein_skills::SkillSyncApi>> =
             Some(connect as Arc<dyn rein_skills::SkillSyncApi>);
+        // The catalog's policy, so a skill is placed for the harnesses that
+        // run here and a pinned one counts by its pin, on PATH or not.
+        let skill_access =
+            crate::managed_policy::providers::skill_access(&managed_policy, &managed_programs);
         let skills = match &self.skills_home {
             SkillsHome::User => {
-                rein_skills::SkillsService::open(&self.config.data_dir, hosts.local_id(), sync_api)
-                    .await
+                rein_skills::SkillsService::open_managed(
+                    &self.config.data_dir,
+                    hosts.local_id(),
+                    sync_api,
+                    &skill_access,
+                )
+                .await
             }
             SkillsHome::Sandbox => {
-                rein_skills::SkillsService::open_sandbox(
+                rein_skills::SkillsService::open_sandbox_managed(
                     &self.config.data_dir,
                     hosts.local_id(),
                     sync_api,
                     &self.config.data_dir.join("skills").join("home"),
+                    &skill_access,
                 )
                 .await
             }
             SkillsHome::At(home) => {
-                rein_skills::SkillsService::open_sandbox(
+                rein_skills::SkillsService::open_sandbox_managed(
                     &self.config.data_dir,
                     hosts.local_id(),
                     sync_api,
                     home,
+                    &skill_access,
                 )
                 .await
             }
@@ -993,10 +1071,14 @@ impl DaemonBuilder {
 
         // rein's own tools for the agents it runs act on the calling thread
         // (ADR-046); the hub's per-session token names that thread.
-        let agent_tool_settings = Arc::new(crate::mcp_server::AgentToolSettingsStore::open(
-            &self.config.data_dir,
-            hosts.local_id().clone(),
-        ));
+        let agent_tool_settings = Arc::new(
+            crate::mcp_server::AgentToolSettingsStore::open_managed(
+                &self.config.data_dir,
+                hosts.local_id().clone(),
+                &managed_policy,
+            )
+            .map_err(|error| anyhow::anyhow!("open the rein tool switches: {error}"))?,
+        );
         mcp.set_agent_tools(Arc::clone(&agent_tool_settings));
         // One redactor for both seats: rein's own tools and the outside tools
         // answer with the same redacted title, and one token store feeds it.
@@ -1008,19 +1090,6 @@ impl DaemonBuilder {
         redactor.set_delivered(secret_requests.delivered());
         // A thread waits on its scheduled wake-ups (ADR-078).
         manager.set_wakeup_source(Arc::clone(&schedules) as Arc<dyn crate::threads::WakeupSource>);
-        mcp.hub().register_provider(Arc::new(
-            crate::mcp_server::AgentToolsProvider::new(
-                Arc::clone(&manager),
-                Arc::clone(&pr_links),
-                Arc::clone(&forge),
-                Arc::clone(&agent_tool_settings),
-                Arc::clone(&redactor),
-                hosts.local_id().clone(),
-            )
-            .with_schedules(Arc::clone(&schedules))
-            .with_secret_requests(Arc::clone(&secret_requests)),
-        ));
-
         // Outside agents connect through OAuth to `/mcp`; they never
         // see the person's own upstream servers.
         let outside = Arc::new(crate::mcp_server::OutsideAgents::new(
@@ -1142,10 +1211,31 @@ impl DaemonBuilder {
         // list only while Labs → Agent browser access is on.
         let browser_agent =
             crate::browser_agent::BrowserAgentService::new(self.config.data_dir.clone());
-        mcp.hub()
-            .register_provider(Arc::new(crate::browser_agent::BrowserToolsProvider::new(
+        // The computer's own browser, for when no desktop app has one
+        // (ADR-283): off by default, and nothing runs until a tab opens.
+        let server_browser = crate::server_browser::ServerBrowserService::new(
+            &self.config.data_dir,
+            crate::server_browser::chrome::Env::from_process(),
+            Arc::clone(&browser_agent),
+            Arc::clone(&blobs),
+        );
+        mcp.hub().register_provider(Arc::new(
+            crate::browser_agent::BrowserToolsProvider::new(
                 Arc::clone(&browser_agent),
                 Arc::clone(&agent_tool_settings),
+                hosts.local_id().clone(),
+            )
+            .with_attachments(Arc::clone(&blobs))
+            .with_server_browser(Arc::clone(&server_browser)),
+        ));
+
+        // Pages agents check and show in their threads (ADR-277).
+        mcp.hub()
+            .register_provider(Arc::new(crate::html_tools::HtmlToolsProvider::new(
+                Arc::clone(&manager) as Arc<dyn crate::html_tools::ThreadFolders>,
+                &self.config.data_dir,
+                Arc::clone(&agent_tool_settings),
+                Arc::clone(&redactor),
                 hosts.local_id().clone(),
             )));
 
@@ -1182,6 +1272,16 @@ impl DaemonBuilder {
         // theirs here (ADR-157): this side picks the child's folder from its
         // projects and serves peers on `/secure-mcp`.
         subagents.set_projects(Arc::clone(&projects));
+        // A child can run on one of the configured ACP agents.
+        subagents.set_agents(Arc::clone(&acp_agents));
+        // Agents on two computers that both allow thread coordination can
+        // list each other's threads over the same route. The switch is read
+        // on every request.
+        subagents.set_thread_listing(crate::subagents::ThreadListing {
+            settings: Arc::clone(&agent_tool_settings),
+            redactor: Arc::clone(&redactor),
+            host: hosts.local_id().clone(),
+        });
         let here_hosts = Arc::clone(&hosts);
         subagents.set_here(crate::subagents::Here {
             name: Arc::new(move || here_hosts.computer_name()),
@@ -1202,8 +1302,8 @@ impl DaemonBuilder {
         );
         worktrees.set_schedule_service(Arc::clone(&schedules));
         worktrees.set_settings(Arc::clone(&worktree_settings));
+        worktrees.set_project_config(Arc::clone(&project_config));
         worktrees.set_terminals(Arc::clone(&terminals));
-        worktrees.start();
         worktrees.start_cleanup(crate::worktrees::cleanup::CleanupServices {
             creator: Arc::clone(&worktree_creator),
             projects: Arc::clone(&projects),
@@ -1234,7 +1334,6 @@ impl DaemonBuilder {
                 },
             )
         });
-        schedules.start();
 
         // Durable workflows (ADR-152): definitions in `<data dir>/workflows`,
         // runs in their own `workflows.db`. A Labs feature, off by default;
@@ -1242,19 +1341,64 @@ impl DaemonBuilder {
         let workflows = Arc::new(
             crate::workflows::WorkflowService::open(
                 &self.config.data_dir,
-                Arc::new(crate::workflows::ManagerAgentHost::new(
-                    Arc::clone(&manager),
-                    hosts.local_id().clone(),
-                )),
+                Arc::new(
+                    crate::workflows::ManagerAgentHost::new(
+                        Arc::clone(&manager),
+                        hosts.local_id().clone(),
+                    )
+                    .with_computers(Arc::clone(&subagents)),
+                ),
                 Arc::new(crate::threads::SystemClock),
             )
             .await
             .map_err(|error| anyhow::anyhow!("open workflows: {error}"))?,
         );
+        mcp.hub().register_provider(Arc::new(
+            crate::mcp_server::AgentToolsProvider::new(
+                Arc::clone(&manager),
+                Arc::clone(&pr_links),
+                Arc::clone(&forge),
+                Arc::clone(&agent_tool_settings),
+                Arc::clone(&redactor),
+                hosts.local_id().clone(),
+            )
+            .with_attachments(Arc::clone(&blobs))
+            .with_appearance(Arc::clone(&app_appearance))
+            .with_home_widgets(Arc::clone(&home_widgets))
+            .with_issue_trackers(Arc::clone(&linear), Arc::clone(&issue_links))
+            .with_workflows(Arc::clone(&workflows))
+            .with_project_services(Arc::clone(&project_config), Arc::clone(&import))
+            .with_environment(crate::mcp_server::agent_tools::EnvironmentServices::new(
+                self.config.data_dir.clone(),
+                Arc::clone(&hosts),
+                Arc::clone(&machine_appearance),
+                Arc::clone(&worktree_settings),
+                Arc::clone(&connect_client),
+                mcp.peers(),
+                &mcp.hub(),
+                mcp.approval_gate(),
+            ))
+            .with_coordination(
+                Arc::clone(&projects),
+                Arc::clone(&subagents),
+                Arc::clone(&fs),
+                Arc::clone(&worktrees),
+            )
+            .with_schedules(Arc::clone(&schedules))
+            .with_secret_requests(Arc::clone(&secret_requests)),
+        ));
+
+        worktrees.start();
+        schedules.start();
+
         // The ticker fires due auto-resumes, so it starts only once a
         // cancelled run's turn has been held: an auto-resume that turn left
         // armed across the restart is cancelled before the first tick, and
         // its restart mark dropped before any continuation (ADR-152).
+        workflows.set_forge_events(
+            Arc::new(crate::workflows::ForgeEventSource::new(Arc::clone(&forge))),
+            Arc::clone(&issue_links) as Arc<dyn crate::workflows::IssueAttacher>,
+        );
         workflows.start_ticker_after_held_turns(&manager).await;
         workflows.start();
 
@@ -1332,6 +1476,7 @@ impl DaemonBuilder {
         // A restart stops running turns and harness installs (ADR-138).
         let host_updates = crate::host_update::HostUpdateService::production(
             &self.config.data_dir,
+            &managed_policy,
             Arc::new(crate::host_update::RestartWork {
                 turns: Arc::clone(&manager) as Arc<dyn crate::host_update::ActiveTurns>,
                 installs: harness_versions.machine_installs(),
@@ -1403,7 +1548,12 @@ impl DaemonBuilder {
             fs,
             forge,
             pr_links,
+            app_appearance,
+            home_widgets,
+            local_speech,
+            project_folders,
             linear,
+            jira,
             issue_links,
             skills,
             secure,
@@ -1417,6 +1567,7 @@ impl DaemonBuilder {
             proxy,
             meter,
             network_access_enabled,
+            managed_policy,
             text_generation,
             guest,
             schedules,
@@ -1425,6 +1576,7 @@ impl DaemonBuilder {
             vault,
             workflows,
             browser_agent,
+            server_browser,
             device_hub,
         })
     }
@@ -1451,7 +1603,12 @@ pub struct Daemon {
     fs: Arc<FsService>,
     forge: Arc<ForgeService>,
     pr_links: Arc<crate::pr_links::PrLinkService>,
+    app_appearance: Arc<crate::app_appearance::AppAppearanceService>,
+    home_widgets: Arc<crate::home_widgets::HomeWidgetStore>,
+    local_speech: Arc<crate::local_speech::LocalSpeechService>,
+    project_folders: Arc<crate::project_folders::ProjectFolderService>,
     linear: Arc<crate::linear::LinearService>,
+    jira: Arc<crate::jira::JiraService>,
     issue_links: Arc<crate::issue_links::IssueLinkService>,
     skills: Arc<rein_skills::SkillsService>,
     secure: Option<Arc<SecureService>>,
@@ -1493,10 +1650,14 @@ pub struct Daemon {
     workflows: Arc<crate::workflows::WorkflowService>,
     /// Agents using a desktop app's built-in browser (ADR-148).
     browser_agent: Arc<crate::browser_agent::BrowserAgentService>,
+    /// The browser on this computer itself (ADR-283).
+    server_browser: Arc<crate::server_browser::ServerBrowserService>,
     /// Simulators, emulators and Android phones (ADR-153).
     device_hub: Arc<crate::devices::DeviceService>,
     /// The network-listener setting resolved at build time.
     network_access_enabled: bool,
+    /// What this computer's administrator set.
+    managed_policy: Arc<rein_managed_policy::ManagedPolicy>,
 }
 
 /// The OAuth store as the thread manager's grant authority.
@@ -1761,6 +1922,7 @@ impl Daemon {
             config.network_port,
             secure.clone(),
             Arc::clone(&devices),
+            Arc::clone(&self.managed_policy),
         );
         self.alerts.start().await;
         let uptime = Arc::new(crate::uptime::UptimeTracker::open(&config.data_dir));
@@ -1774,6 +1936,9 @@ impl Daemon {
                 projects: Arc::clone(&self.projects),
             }),
         );
+        // Agents on two computers that both let them manage computers can read
+        // how loaded the other is. The switch is read on every request.
+        self.subagents.set_machine_load(Arc::clone(&host_load));
         // The name every device shows for this computer (ADR-141).
         let computer_names =
             crate::computer_name::ComputerNames::load(&config.data_dir, Arc::clone(&hosts));
@@ -1800,7 +1965,12 @@ impl Daemon {
             fs: self.fs,
             forge: Arc::clone(&self.forge),
             pr_links: Arc::clone(&self.pr_links),
+            app_appearance: Arc::clone(&self.app_appearance),
+            home_widgets: Arc::clone(&self.home_widgets),
+            local_speech: Arc::clone(&self.local_speech),
+            project_folders: Arc::clone(&self.project_folders),
             linear: Arc::clone(&self.linear),
+            jira: Arc::clone(&self.jira),
             issue_links: Arc::clone(&self.issue_links),
             skills: Arc::clone(&self.skills),
             secure: secure.clone(),
@@ -1818,6 +1988,7 @@ impl Daemon {
             harness_commands: Arc::clone(&self.harness_commands),
             account_limits: Arc::clone(&self.account_limits),
             host_updates: Arc::clone(&self.host_updates),
+            managed_policy: Arc::clone(&self.managed_policy),
             host_load,
             acp_agents: Arc::clone(&self.acp_agents),
             projects: Arc::clone(&self.projects),
@@ -1859,7 +2030,13 @@ impl Daemon {
                 service
             },
             browser_agent: Arc::clone(&self.browser_agent),
+            server_browser: Arc::clone(&self.server_browser),
         };
+        // An agent's tab there reaches only the servers its thread started.
+        state
+            .server_browser
+            .start(Arc::clone(&state.local_servers)
+                as Arc<dyn crate::server_browser::policy::ThreadPorts>);
 
         // The network listener serves a restricted router: liveness and the
         // two Noise routes only. Starting it here means `bind()` returns a
@@ -2217,6 +2394,8 @@ impl BoundDaemon {
         // Before the thread manager: a driver aborted here records nothing,
         // so its run resumes on the next start.
         state.workflows.shutdown().await;
+        // Its profiles are written whole before the process goes.
+        state.server_browser.shutdown().await;
         forge.shutdown();
         pr_links.shutdown();
         mcp.shutdown().await;
@@ -2745,6 +2924,7 @@ async fn watch_direct_pairing(
 /// The harness registry from `rein-harness` plugs in here once the Claude
 /// adapter lands; this function deliberately contains no fake adapter.
 pub async fn serve(config: Config) -> anyhow::Result<()> {
+    let launched = std::time::SystemTime::now();
     rein_harness::resources::initialize();
     // A daemon taking over from a restart in place listens for a stop from
     // its first moments, before its data folder and any migration: a stop
@@ -2825,6 +3005,8 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         crate::host_update::desktop::emit_ready(bound.local_addr().port(), journal_id);
     }
     tracing::info!(addr = %bound.local_addr(), "reind ready");
+    // Off unless the data folder's `telemetry.json` names a collector.
+    let telemetry = crate::telemetry::start(bound.data_dir(), launched);
     // A restart in place hands over only once this daemon serves (ADR-161).
     stops.serving();
     // A unit written by an older release lacks OOMPolicy=continue, so one
@@ -2843,7 +3025,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     // the stop stays in the restart signal, which a commit finishing later
     // and the restart itself read again.
     let stop_seen = Arc::clone(&stops.seen);
-    bound
+    let served = bound
         .serve(async move {
             tokio::select! {
                 () = stop_seen.notified() => {}
@@ -2852,7 +3034,11 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
                 }
             }
         })
-        .await?;
+        .await;
+    if let Some(telemetry) = telemetry {
+        telemetry.shutdown().await;
+    }
+    served?;
     let exit = after_serve(restart.requested(), restart.stopping());
     if exit == AfterServe::Exit && restart.requested() {
         // The stop left a restart in place's watcher its note.

@@ -6,15 +6,7 @@
  */
 import { useEffect, useState } from "react";
 import { goalCommandRow } from "@/features/goals/goals";
-import type {
-  ClientRequest,
-  ForgePrSummary,
-  GoalSupport,
-  HarnessCommand,
-  HarnessKind,
-  HostId,
-  ResponseBody,
-} from "@/gen";
+import type { ForgePrSummary, GoalSupport, HarnessCommand, HarnessKind, HostId } from "@/gen";
 import { setBounded } from "@/lib/boundedMap";
 import { i18n } from "@/lib/i18n";
 import { getClient, threadTarget } from "@/lib/store/appStore";
@@ -194,20 +186,16 @@ export function commandRows(
   return { harness, rein };
 }
 
-/** A forge request, typed by its reply tag (as `ForgeApi` reads them). */
-async function forgeRequest(request: ClientRequest): Promise<ResponseBody> {
-  return (await getClient().request(request)) as unknown as ResponseBody;
-}
-
 /** The workspace's open pull requests, from the forge account its remote uses. */
 export async function loadWorkspacePulls(workspace: string): Promise<ForgePrSummary[]> {
   return readCached(pullCache, workspace, PULLS_TTL_MS, async () => {
-    const detected = await forgeRequest({ type: "forge_detect_repo", workspace });
+    const client = getClient();
+    const detected = await client.request({ type: "forge_detect_repo", workspace });
     if (detected.type !== "forge_repos" || detected.repos.length === 0) return [];
     const remote =
       detected.repos.find((candidate) => candidate.remote === "origin") ?? detected.repos[0];
     if (!remote) return [];
-    const listed = await forgeRequest({
+    const listed = await client.request({
       type: "forge_list_prs",
       account_id: null,
       repo: remote.repo,

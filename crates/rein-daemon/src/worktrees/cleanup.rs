@@ -400,12 +400,26 @@ impl Inner {
             None => Vec::new(),
         };
         let projects = services.projects.list().await;
+        // A thread's checkouts of other project folders (ADR-278) are its
+        // workspaces too, and keep the folder as its own does.
+        let threads: Vec<_> = threads
+            .into_iter()
+            .map(|summary| {
+                let checkouts = self.threads.folder_checkouts(&summary.thread_id);
+                (summary, checkouts)
+            })
+            .collect();
         let real = folder.real.clone();
         let (there, tasks, project) = tokio::task::spawn_blocking(move || {
             let inside = |path: &str| workspace_inside(&workspace_forms(Path::new(path)), &real);
             let there: Vec<ThreadSummary> = threads
                 .into_iter()
-                .filter(|summary| inside(&summary.workspace_path))
+                .filter(|(summary, checkouts)| {
+                    std::iter::once(&summary.workspace_path)
+                        .chain(checkouts)
+                        .any(|workspace| inside(workspace))
+                })
+                .map(|(summary, _)| summary)
                 .collect();
             // A paused task counts: it can be turned on again.
             let tasks = tasks.iter().any(|task| {
@@ -629,7 +643,14 @@ impl Inner {
             last_seen: now,
         };
         let mut checked = entry.clone();
+        let project_config = lock(&self.project_config).clone();
         let (plan, mut prepared, commons) = tokio::task::spawn_blocking(move || {
+            // The last look needs the folder moved aside, which a project's own
+            // remove command does not do; without one, git is not to replace
+            // that command quietly (ADR-280).
+            if remove_command::declared(project_config.as_ref(), Path::new(&checked.repo)) {
+                return Err(remove_command::LEFT_TO_A_PERSON.to_owned());
+            }
             let commons = git::CommonDirs::default();
             let (_, registrations) = snapshot(Path::new(&checked.repo), &commons)?;
             checked.identity = row_identity(&registrations, Path::new(&checked.path));

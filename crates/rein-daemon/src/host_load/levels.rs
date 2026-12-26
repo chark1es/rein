@@ -64,6 +64,8 @@ pub(crate) struct Sample {
     pub memory_verdict: Option<LoadLevel>,
     /// Every distinct volume rein keeps data or projects on.
     pub volumes: Vec<Volume>,
+    /// The CPU cores work here can use, a quota counted in.
+    pub cores: Option<f64>,
     /// The one-minute load average divided by the number of cores.
     pub load_per_core: Option<f64>,
     /// The share of CPU time idle since the last sample.

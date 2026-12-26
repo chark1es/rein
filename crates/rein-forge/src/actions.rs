@@ -111,15 +111,21 @@ pub async fn act_on_pr(
 /// The ref that names a pull request's head on its own repository's remote.
 ///
 /// Bitbucket Cloud and Azure DevOps have none (Azure's `refs/pull/N/merge` is
-/// the merge attempt), so there it is the source branch, which a fork's
-/// request does not have on this remote ([`ForgePrActions::start`]).
+/// the merge attempt), and rein knows none on GitCafe, Cursor Origin and
+/// TanStack Source, so there it is the source branch, which a fork's request
+/// does not have on this remote ([`ForgePrActions::start`]).
 pub fn pr_head_ref(forge: ForgeKind, number: u32, head_branch: &str) -> String {
     match forge {
         ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Forgejo => {
             format!("refs/pull/{number}/head")
         }
         ForgeKind::GitLab => format!("refs/merge-requests/{number}/head"),
-        ForgeKind::Bitbucket | ForgeKind::AzureDevOps => format!("refs/heads/{head_branch}"),
+        ForgeKind::BitbucketDataCenter => format!("refs/pull-requests/{number}/from"),
+        ForgeKind::Bitbucket
+        | ForgeKind::AzureDevOps
+        | ForgeKind::GitCafe
+        | ForgeKind::CursorOrigin
+        | ForgeKind::TanStackSource => format!("refs/heads/{head_branch}"),
     }
 }
 
@@ -277,7 +283,14 @@ impl PrFacts<'_> {
             block => block,
         };
         let fork_without_ref = self.head_repo.is_some()
-            && matches!(kind, ForgeKind::Bitbucket | ForgeKind::AzureDevOps);
+            && matches!(
+                kind,
+                ForgeKind::Bitbucket
+                    | ForgeKind::AzureDevOps
+                    | ForgeKind::GitCafe
+                    | ForgeKind::CursorOrigin
+                    | ForgeKind::TanStackSource
+            );
         Ok(ForgePrActions {
             repo: self.repo.clone(),
             number: self.number,
@@ -422,6 +435,10 @@ mod tests {
         assert_eq!(
             pr_head_ref(ForgeKind::Bitbucket, 7, "alice/fix"),
             "refs/heads/alice/fix"
+        );
+        assert_eq!(
+            pr_head_ref(ForgeKind::BitbucketDataCenter, 7, "alice/fix"),
+            "refs/pull-requests/7/from"
         );
     }
 

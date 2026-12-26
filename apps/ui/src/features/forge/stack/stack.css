@@ -1,0 +1,47 @@
+/* A pull request's stack: the header button and the dialog's layer list. */
+.q-pr-stack {
+  align-self: center;
+}
+.q-pr-layers {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.q-pr-layer {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.q-pr-layer-text {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.q-pr-layer-text > .q-muted,
+.q-pr-layer-status {
+  font-size: 12px;
+}
+.q-pr-layer-status {
+  color: var(--fg-3);
+}
+.q-pr-layer[data-status="failed"] .q-pr-layer-status,
+.q-pr-layer[data-status="unconfirmed"] .q-pr-layer-status {
+  color: var(--danger);
+}
+.q-pr-stack-method {
+  margin-top: 12px;
+}
+.q-pr-stack-why,
+.q-pr-stack-wait {
+  margin: 12px 0 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
