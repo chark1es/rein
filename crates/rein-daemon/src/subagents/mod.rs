@@ -20,6 +20,7 @@
 mod capabilities;
 mod follow;
 mod followup;
+mod limit;
 mod moves;
 pub mod provider;
 mod serve;
@@ -156,6 +157,16 @@ pub enum SubagentError {
     /// The request conflicts with current state.
     #[error("{0}")]
     Conflict(String),
+    /// The parent thread has as many subagents at work as this computer
+    /// allows (ADR-273). These are the words a person reads; an agent's name
+    /// its tools.
+    #[error("{}", limit::refusal(.limit, .active))]
+    AtLimit {
+        /// The most this computer allows one thread.
+        limit: u8,
+        /// How many the thread has.
+        active: usize,
+    },
     /// The daemon build or host cannot serve it.
     #[error("{0}")]
     Unsupported(String),
@@ -173,6 +184,7 @@ impl SubagentError {
             }
             Self::NotFound(_) => "List the parent's subagents and retry with a known id",
             Self::Conflict(_) => "Wait for the child to finish, or cancel it and spawn a new one",
+            Self::AtLimit { .. } => "Wait for one to finish or stop one, then try again",
             Self::Unsupported(_) => {
                 "Pick a harness registered on this host, or run the child on the host that has it"
             }
@@ -184,6 +196,9 @@ impl SubagentError {
     pub fn into_proto(self) -> ProtoError {
         let hint = self.hint().to_owned();
         match self {
+            Self::AtLimit { .. } => {
+                ProtoError::new(ProtoErrorCode::Conflict, self.to_string(), hint)
+            }
             Self::Invalid(message) => {
                 ProtoError::new(ProtoErrorCode::InvalidRequest, message, hint)
             }
@@ -228,6 +243,8 @@ struct Inner {
     store: SubagentStore,
     options: SubagentOptions,
     records: Mutex<HashMap<String, Record>>,
+    /// Places held by starts whose record does not count yet (ADR-273).
+    places: limit::Places,
     /// Serialises record writes. Without it a progress update that read the
     /// record before a terminal transition could land after the terminal
     /// write, and a restart would resurrect the child as still running.
@@ -458,6 +475,7 @@ impl SubagentManager {
                 options,
                 moves: Default::default(),
                 records: Mutex::new(HashMap::new()),
+                places: Default::default(),
                 persist_lock: Mutex::new(()),
                 events,
                 watcher: std::sync::Mutex::new(None),
@@ -601,7 +619,23 @@ impl SubagentManager {
         request: rein_protocol::SpawnSubagentRequest,
         admission: rein_mcp::provider::ToolAdmission,
     ) -> Result<SubagentView, SubagentError> {
-        self.inner.spawn(request, admission).await
+        // Run apart from the caller: one that goes away midway (its turn was
+        // stopped, its connection dropped) must not leave a half-started
+        // record behind that holds a place for good (ADR-273). A child nobody
+        // was told of is stopped.
+        let manager = self.clone();
+        let (tell, told) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let spawned = manager.inner.spawn(request, admission).await;
+            if let Err(Ok(view)) = tell.send(spawned) {
+                let view: SubagentView = view;
+                if let Err(error) = manager.cancel(&view.subagent_id).await {
+                    tracing::warn!(%error, "could not stop a subagent whose caller went away");
+                }
+            }
+        });
+        told.await
+            .unwrap_or_else(|_| Err(SubagentError::Internal("the spawn was dropped".into())))
     }
 
     /// Lists subagents, optionally scoped to one parent.
@@ -1248,6 +1282,11 @@ impl Inner {
         let prompt = compose_prompt(&task, &request.context, &parent.workspace_path)?;
         let budget = resolve_budget(&request.budget, &self.options.default_budget);
 
+        // Its place among the parent's subagents (ADR-273): held while the
+        // checkout is made, then by the record. A return before that gives it
+        // back.
+        let place = self.take_place(&request.parent_thread).await?;
+
         let subagent_id = SubagentId::new_uuid_v7();
         let child_thread_id = ThreadId::new_uuid_v7();
 
@@ -1370,6 +1409,8 @@ impl Inner {
                     grant_recorded: true,
                 },
             );
+            // The record counts from here on, under the same lock.
+            drop(place);
         }
         self.persist_id(subagent_id.as_str()).await;
 
@@ -3505,7 +3546,12 @@ mod tests {
         assert!(compose_prompt("Task", &SubagentContext::None, "/tmp").is_ok());
     }
 
-    fn finished(id: &str, state: SubagentState, text: &str, error: Option<&str>) -> SubagentView {
+    pub(super) fn finished(
+        id: &str,
+        state: SubagentState,
+        text: &str,
+        error: Option<&str>,
+    ) -> SubagentView {
         SubagentView {
             subagent_id: SubagentId::new(id),
             parent_thread_id: ThreadId::new("th_parent"),
@@ -3693,7 +3739,7 @@ mod tests {
         );
     }
 
-    fn test_record(view: SubagentView) -> Record {
+    pub(super) fn test_record(view: SubagentView) -> Record {
         Record {
             view,
             created: Instant::now(),
@@ -3726,9 +3772,57 @@ mod tests {
         }
     }
 
-    async fn supervisor(data: &std::path::Path) -> SubagentManager {
-        let catalog: Arc<dyn HarnessCatalog> =
-            Arc::new(crate::harnesses::StaticHarnessCatalog::new());
+    /// A supervisor whose Codex is a fake one, with a parent thread in
+    /// `folder`.
+    pub(super) async fn supervisor_with_parent(
+        data: &std::path::Path,
+        folder: &std::path::Path,
+    ) -> (SubagentManager, ThreadId) {
+        let mut catalog = crate::harnesses::StaticHarnessCatalog::new();
+        catalog.register(Arc::new(
+            rein_harness::FakeHarness::new().with_kind(HarnessKind::Codex),
+        ));
+        let subagents = supervisor_of(data, Arc::new(catalog)).await;
+        let parent = subagents
+            .inner
+            .threads
+            .create_thread(NewThread {
+                thread_id: None,
+                parent_thread_id: None,
+                subagent_id: None,
+                host: rein_protocol::HostId::new("host_local"),
+                harness: HarnessKind::Codex,
+                agent_id: None,
+                workspace_path: folder.to_string_lossy().into_owned(),
+                model: "m".into(),
+                prompt: "parent".into(),
+                attachments: Vec::new(),
+                runtime_mode: rein_protocol::RuntimeMode::FullAccess,
+                reasoning_effort: None,
+                fast: false,
+                worktree: None,
+                start_from_origin: false,
+                chat: false,
+                start_id: None,
+            })
+            .await
+            .expect("parent")
+            .thread_id;
+        (subagents, parent)
+    }
+
+    pub(super) async fn supervisor(data: &std::path::Path) -> SubagentManager {
+        supervisor_of(
+            data,
+            Arc::new(crate::harnesses::StaticHarnessCatalog::new()),
+        )
+        .await
+    }
+
+    async fn supervisor_of(
+        data: &std::path::Path,
+        catalog: Arc<dyn HarnessCatalog>,
+    ) -> SubagentManager {
         let threads = Arc::new(
             ThreadManager::open(
                 Arc::new(

@@ -30,6 +30,11 @@ export const AUTO_SETTLE_MAX_DAYS = 90;
 /** What turning the switch back on restores (T3's default). */
 export const AUTO_SETTLE_DEFAULT_DAYS = 7;
 
+/** The highest subagent limit the daemon takes (ADR-273). */
+export const SUBAGENT_LIMIT_MAX = 50;
+/** What turning the limit on starts from. */
+export const SUBAGENT_LIMIT_DEFAULT = 4;
+
 export type LifecycleSettingsState = {
   /** The saved settings; `null` until the daemon has answered. */
   settings: ThreadLifecycleSettings | null;
@@ -115,12 +120,11 @@ export function useSnoozePresets(): readonly SnoozePresetSetting[] {
   return snoozePresetsFrom(lifecycle ? current.settings : null);
 }
 
-/** Keeps a typed day count inside T3's 1–90 range; anything else is not a day count. */
-export function clampAutoSettleDays(value: number): number | null {
+/** A typed count as a whole number from `min` to `max`; `null` for anything else. */
+export function wholeWithin(value: number, min: number, max: number): number | null {
   if (!Number.isFinite(value)) return null;
-  const days = Math.round(value);
-  if (days < AUTO_SETTLE_MIN_DAYS || days > AUTO_SETTLE_MAX_DAYS) return null;
-  return days;
+  const whole = Math.round(value);
+  return whole < min || whole > max ? null : whole;
 }
 
 /** Reads the machine's settings. */

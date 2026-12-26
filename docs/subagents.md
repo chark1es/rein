@@ -537,6 +537,8 @@ The daemon, not the parent model, enforces:
 - **Nesting depth** — `DEFAULT_MAX_DEPTH` is 2: a top-level thread may spawn
   children and grandchildren, not great-grandchildren. The depth is derived
   from persisted `parent_thread_id` links.
+- **How many at once**: no limit unless you set one. See
+  [Limit per thread](#limit-per-thread).
 - **Budgets** — every child has `max_turns`, `max_wall_time_secs` and
   `max_tokens`. Omitted fields use daemon defaults (20 turns, 900 s, 50k
   tokens); `0` is rejected. A run that exceeds any budget is interrupted and
@@ -559,6 +561,34 @@ The daemon, not the parent model, enforces:
 - **Credentials** — the child reuses the parent session's credential and model
   account. It never receives the parent's MCP bearer token; the daemon mints a
   token for the child session because the child is a normal thread.
+
+### Limit per thread
+
+**Settings → Threads → Subagents → Limit subagents per thread** caps how many
+subagents each thread may have at work at once, from 1 to 50
+([ADR-273](decisions.md#adr-273-a-computer-can-limit-how-many-subagents-a-thread-runs-at-once)).
+It is off by default and set per computer; the computer of the parent thread
+decides, also for a child that runs on another one.
+
+- **What counts:** the thread's own direct children that are starting, running,
+  waiting for an approval, waiting for work they started, or paused on a usage
+  limit. A child that goes on after a restart counts too. Finished, failed,
+  stopped and over-budget ones do not. A subagent that starts its own has its
+  own count.
+- **What is checked:** every start of a run: `spawn_subagent`, the Delegate
+  dialog and a follow-up, here and on another computer. An agent that starts
+  several calls `spawn_subagent` once for each, so each is checked.
+- **At the limit** the start is refused at once, and nothing is queued. The agent
+  is told the limit, how many are at work, and to wait for one with
+  `get_subagent_result`. The Delegate dialog says the same to a person and keeps
+  what they typed. `spawn_subagent`'s description and `subagent_capabilities`
+  (`max_active_subagents`, `active_subagents`) name the limit beforehand.
+- **Lowering it** stops nothing. It applies to the next start.
+- **What it cannot limit:** subagents a harness runs inside itself, such as
+  Claude Code's own Task tool, Codex's `spawn_agent` and OpenCode's `subagent`.
+  rein shows them but does not start them. A message you type in a finished
+  child's own thread is not a subagent run either: it is neither refused nor
+  counted.
 
 ## Budget accounting
 
@@ -588,6 +618,9 @@ parent's own turns.
 | `failed` | The child's turn failed or the harness errored. |
 | `cancelled` | The user or parent cancelled it. |
 | `budget_exceeded` | A turn, token or wall-time cap was hit. |
+
+A start refused at the [limit per thread](#limit-per-thread) is a `conflict` and
+leaves no record.
 
 `spawn_subagent` validates the task, harness, budget and isolation before it
 creates anything. A worktree spawn on a non-repository workspace fails with a
@@ -1259,6 +1292,10 @@ caller refusing it.
 `crates/rein-daemon/tests/integration/e2e_worktrees.rs` lists and clears a settled subagent
 worktree over the wire, and the unit tests in `crates/rein-daemon/src/worktrees/`
 use real temporary git repositories.
+
+The limit per thread is covered by the unit tests in
+`crates/rein-daemon/src/subagents/limit.rs` (what counts, starts at the same moment,
+spawns and follow-ups at the limit).
 
 ```text
 cargo test -p rein-daemon --test integration e2e_subagents::

@@ -124,6 +124,11 @@ All notable changes to rein are recorded here. The format follows
   them (ADR-271).
 - **Adding a computer over SSH suggests your hosts.** The server field offers the hosts of your
   `~/.ssh/config`, including the files it includes. You can still type any host (ADR-271).
+- **Limit how many subagents a thread runs at once.** Settings → Threads → Subagents sets the most each
+  thread may have at work at the same time, on all your computers together. It is off by default and set
+  per computer. At the limit an agent is told to wait for one to finish, and so are you in the Delegate
+  dialog. Subagents an agent runs inside itself, such as Claude Code's own Task tool, are not limited
+  (ADR-273).
 
 ### Changed
 

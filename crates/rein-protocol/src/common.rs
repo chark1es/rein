@@ -398,7 +398,19 @@ pub struct ThreadLifecycleSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub keep_awake: Option<bool>,
+    /// The most subagents one thread may have at work at once (ADR-273), 1 to
+    /// [`MAX_ACTIVE_SUBAGENTS`]; `0` is no limit, the default. It counts a
+    /// thread's own direct children, on whatever computer they run.
+    /// The daemon always answers with it; an older daemon omits it, and a
+    /// client then offers no control. A save that leaves it out keeps the
+    /// stored value, like `suggest_next_prompt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_active_subagents: Option<u8>,
 }
+
+/// The highest [`ThreadLifecycleSettings::max_active_subagents`].
+pub const MAX_ACTIVE_SUBAGENTS: u8 = 50;
 
 impl Default for ThreadLifecycleSettings {
     fn default() -> Self {
@@ -412,6 +424,7 @@ impl Default for ThreadLifecycleSettings {
             thread_moves: Some(false),
             suggest_next_prompt: Some(true),
             keep_awake: Some(true),
+            max_active_subagents: Some(0),
         }
     }
 }
@@ -441,6 +454,9 @@ impl ThreadLifecycleSettings {
     pub fn is_valid(&self) -> bool {
         self.auto_settle_after_days
             .is_none_or(|days| (1..=90).contains(&days))
+            && self
+                .max_active_subagents
+                .is_none_or(|limit| limit <= MAX_ACTIVE_SUBAGENTS)
             && self.snooze_presets.as_ref().is_none_or(|presets| {
                 presets.len() <= MAX_SNOOZE_PRESETS
                     && presets.iter().all(SnoozePresetSetting::is_valid)
@@ -463,6 +479,11 @@ impl ThreadLifecycleSettings {
     /// means it is.
     pub fn keeps_awake(&self) -> bool {
         self.keep_awake.unwrap_or(true)
+    }
+
+    /// The most subagents one thread may have at work at once, when limited.
+    pub fn active_subagent_limit(&self) -> Option<u8> {
+        self.max_active_subagents.filter(|limit| *limit > 0)
     }
 }
 

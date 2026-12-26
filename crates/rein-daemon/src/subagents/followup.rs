@@ -129,9 +129,12 @@ impl SubagentManager {
                 .follow_up_remote(subagent_id, message, authority)
                 .await;
         }
-        self.inner
-            .follow_up_here(subagent_id, message, authority)
+        // Run apart from the caller, as a spawn is: one that goes away midway
+        // must not leave the child reading as at work without its message.
+        let (inner, id) = (std::sync::Arc::clone(&self.inner), subagent_id.clone());
+        tokio::spawn(async move { inner.follow_up_here(&id, message, authority).await })
             .await
+            .unwrap_or_else(|error| Err(SubagentError::Internal(error.to_string())))
     }
 
     /// Stops a subagent nested in `subagent_id`: the child's own harness
@@ -206,7 +209,8 @@ impl Inner {
         message: String,
         authority: RunAuthority,
     ) -> Result<SubagentView, SubagentError> {
-        let previous = {
+        let limit = self.active_limit().await;
+        let (previous, place) = {
             let records = self.records.lock().await;
             let record = records.get(subagent_id.as_str()).ok_or_else(|| {
                 SubagentError::NotFound(format!("subagent {subagent_id} does not exist"))
@@ -222,7 +226,13 @@ impl Inner {
                     "the subagent never started a thread, so it cannot continue".into(),
                 ));
             }
-            record.clone()
+            // A new run needs a place among the parent's subagents (ADR-273). A
+            // peer's child has its place on the computer that asked for it.
+            let place = match &record.origin {
+                None => Some(self.hold_place(&records, &record.view.parent_thread_id, limit)?),
+                Some(_) => None,
+            };
+            (record.clone(), place)
         };
         let child = previous
             .view
@@ -359,6 +369,8 @@ impl Inner {
             if let Some(stale) = std::mem::replace(&mut record.run_grant, vouched) {
                 self.threads.close_peer_grant(&stale);
             }
+            // The record counts again from here on, under the same lock.
+            drop(place);
             record.view.clone()
         };
         self.persist_id(subagent_id.as_str()).await;

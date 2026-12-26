@@ -389,6 +389,14 @@
       "done": "Done. The history file now takes {{size}}.",
       "failed": "That did not work, and the history is unchanged: {{reason}}"
     },
+    "subagents": {
+      "title": "Subagents",
+      "limit": "Limit subagents per thread",
+      "limitHint": "At the limit, a thread can't start another subagent until one finishes. Subagents that run on another computer count too. Subagents an agent runs inside itself, such as Claude Code's own Task tool, are not limited.",
+      "count": "Subagents at once",
+      "countHint": "1 to {{max}} for each thread. A subagent that starts its own has its own count. Lowering this stops nothing that already runs.",
+      "updateDaemon": "Update rein on this computer to limit subagents."
+    },
     "suggestions": {
       "title": "Suggestions",
       "suggest": "Suggest next prompt",

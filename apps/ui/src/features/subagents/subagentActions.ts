@@ -22,7 +22,7 @@ import { i18n } from "@/lib/i18n";
 import { getClient, pushToast, threadTarget } from "@/lib/store/appStore";
 
 import { nestedId, type SubagentRow } from "./subagentRows";
-import { patch, remove, upsert } from "./subagentStore";
+import { patch, remove, subagentStore, upsert } from "./subagentStore";
 
 /** How often an open transcript is read again while its subagent works. */
 const TRANSCRIPT_POLL_MS = 1_500;
@@ -175,11 +175,15 @@ export async function spawnSubagent(input: SpawnInput): Promise<boolean> {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     patch({ error: message });
-    pushToast({
-      variant: "error",
-      title: i18n.t("thread:subagents.toasts.delegateFailed"),
-      description: message,
-    });
+    // The open dialog says it beside its button (docs/ux.md); one that was
+    // closed meanwhile cannot.
+    if (!subagentStore.getState().delegateOpen) {
+      pushToast({
+        variant: "error",
+        title: i18n.t("thread:subagents.toasts.delegateFailed"),
+        description: message,
+      });
+    }
     return false;
   } finally {
     patch({ spawning: false });

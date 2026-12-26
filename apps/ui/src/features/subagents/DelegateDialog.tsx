@@ -99,6 +99,9 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   const { t } = useTranslation(["dialogs", "common"]);
   const open = useSubagentStore((state) => state.delegateOpen);
   const spawning = useSubagentStore((state) => state.spawning);
+  // Why the last Delegate was refused, while this dialog is still open.
+  const error = useSubagentStore((state) => state.error);
+  const [failed, setFailed] = useState(false);
   const hosts = useApp((state) => state.hosts);
   const focus = useApp((state) => state.focus);
   const elsewhere = useApp((state) => state.elsewhere);
@@ -208,10 +211,12 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
     setMaxMinutes("");
     setMaxTokens("");
     setSummary("");
+    setFailed(false);
   }, [open, parentThreadId, parentHarness, parentHost, parentModel]);
 
   const submit = async () => {
     if (!task.trim() || spawning) return;
+    setFailed(false);
     const minutes = parseCount(maxMinutes);
     const ok = await spawnSubagent({
       parentThread: thread.thread_id,
@@ -240,6 +245,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
       contextSummary: summary.trim() || null,
     });
     if (ok) closeDelegate();
+    else setFailed(true);
   };
 
   // Only an installed harness can run the child. A child has no configured
@@ -464,6 +470,11 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
           </div>
 
           <p className="text-xs leading-[16px] text-muted-foreground">{t("delegate.note")}</p>
+          {failed && error ? (
+            <p className="q-danger m-0 text-xs" role="alert">
+              {error}
+            </p>
+          ) : null}
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" onClick={closeDelegate}>

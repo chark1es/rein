@@ -155,6 +155,7 @@ fn lifecycle_settings_default_to_seven_days_and_null_means_never() {
             thread_moves: None,
             suggest_next_prompt: None,
             keep_awake: None,
+            max_active_subagents: None,
             ..Default::default()
         }
     );
@@ -166,6 +167,8 @@ fn lifecycle_settings_default_to_seven_days_and_null_means_never() {
     assert!(empty.suggests_next_prompt());
     // The same for keeping the computer awake (ADR-262).
     assert!(empty.keeps_awake());
+    // And for the subagent limit (ADR-273): never stored is no limit.
+    assert_eq!(empty.active_subagent_limit(), None);
 
     let never: rein_protocol::ThreadLifecycleSettings =
         serde_json::from_value(serde_json::json!({ "auto_settle_after_days": null })).unwrap();

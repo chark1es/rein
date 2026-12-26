@@ -253,7 +253,7 @@ impl From<&SubagentError> for WireError {
         let kind = match error {
             SubagentError::Invalid(_) => "invalid",
             SubagentError::NotFound(_) => "not_found",
-            SubagentError::Conflict(_) => "conflict",
+            SubagentError::Conflict(_) | SubagentError::AtLimit { .. } => "conflict",
             SubagentError::Unsupported(_) => "unsupported",
             SubagentError::Internal(_) => "internal",
         };
