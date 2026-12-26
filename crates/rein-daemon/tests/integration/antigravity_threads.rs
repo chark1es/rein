@@ -5,8 +5,7 @@
 //! thing the daemon-level fake cannot model, because only a real transport
 //! reports its own death through the adapter.
 
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rein_daemon::harnesses::{HarnessCatalog, StaticHarnessCatalog};
@@ -18,122 +17,13 @@ use rein_protocol::{
 };
 use tokio::sync::broadcast;
 
+use crate::support::{acp_fixture, skip_without_acp_fixture};
+
 const TURN_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// The fixture peer, built on demand from its own test-only crate.
-///
-/// The fixture is deliberately not a binary of this package: that would make
-/// `cargo run -p rein-daemon` ambiguous and ship a test peer with every build
-/// and install. Cargo builds it into the test's own target directory and
-/// prints the executable path in its JSON output, so nothing here guesses a
-/// profile or a target layout.
-fn fixture_binary() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("REIN_AGY_FIXTURE") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    static BINARY: OnceLock<Option<PathBuf>> = OnceLock::new();
-    BINARY.get_or_init(build_fixture).clone()
-}
-
-/// The message a test prints when the fixture cannot be built.
-///
-/// A checkout without Cargo on `PATH` (or with a broken build) skips the
-/// end-to-end tests instead of failing them: the fixture is a test aid, not a
-/// product binary, and a missing one says nothing about the daemon.
-fn skip_without_fixture() {
-    eprintln!(
-        "skipping: the ACP fixture could not be built (cargo is unavailable on PATH or the build failed)"
-    );
-}
-
-/// A build directory owned by this test process.
-///
-/// A shared directory would let another checkout on the same machine rebuild or
-/// replace the fixture between this process's path lookup and its launch, so the
-/// binary the test runs might not be the one it built. Cargo's per-target test
-/// tmp directory is unique to this checkout's target dir; when it is not set
-/// (a non-Cargo runner), a process-owned temporary directory keeps the same
-/// guarantee and lives exactly as long as the test binary.
-fn fixture_target_dir() -> &'static PathBuf {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    static OWNED: OnceLock<tempfile::TempDir> = OnceLock::new();
-    DIR.get_or_init(|| match std::env::var_os("CARGO_TARGET_TMPDIR") {
-        Some(dir) => {
-            // Cargo's tmp directory belongs to one target dir; the checkout is
-            // part of the name too, so two checkouts that share a target dir
-            // still cannot rebuild each other's fixture.
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            env!("CARGO_MANIFEST_DIR").hash(&mut hasher);
-            let checkout = hasher.finish();
-            PathBuf::from(dir).join(format!("agy-fixture-build-{checkout:016x}"))
-        }
-        None => OWNED
-            .get_or_init(|| tempfile::tempdir().expect("a temporary build directory"))
-            .path()
-            .to_path_buf(),
-    })
-}
-
-fn build_fixture() -> Option<PathBuf> {
-    let target_dir = fixture_target_dir().clone();
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let output = std::process::Command::new(cargo)
-        .args([
-            "build",
-            "--package",
-            "rein-test-fixtures",
-            "--bin",
-            "agy-fixture",
-            "--manifest-path",
-        ])
-        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-        .args(["--target-dir"])
-        .arg(&target_dir)
-        .args(["--message-format=json"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        eprintln!(
-            "skipping: cargo could not build the ACP fixture: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if message.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-artifact") {
-            continue;
-        }
-        if message
-            .get("target")
-            .and_then(|target| target.get("name"))
-            .and_then(serde_json::Value::as_str)
-            != Some("agy-fixture")
-        {
-            continue;
-        }
-        return message
-            .get("executable")
-            .and_then(serde_json::Value::as_str)
-            .map(PathBuf::from);
-    }
-    eprintln!(
-        "skipping: cargo did not report the ACP fixture's executable: {}",
-        stdout.lines().take(5).collect::<Vec<_>>().join("\n")
-    );
-    None
-}
 
 async fn manager() -> Option<ThreadManager> {
     let harness = AntigravityHarness::with_install(HarnessInstall {
-        path: fixture_binary()?,
+        path: acp_fixture()?,
         version: "fixture".into(),
     });
     let catalog = StaticHarnessCatalog::new().and(Arc::new(harness));
@@ -276,7 +166,7 @@ async fn wait_for_path(path: &std::path::Path, what: &str) {
 async fn a_closed_acp_transport_is_replaced_before_the_next_turn() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let host = HostId::new("host_test");
@@ -376,7 +266,7 @@ async fn a_closed_acp_transport_is_replaced_before_the_next_turn() {
 async fn a_closed_stdin_keeps_both_the_io_error_and_the_stderr_detail() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let host = HostId::new("host_test");
@@ -451,7 +341,7 @@ async fn a_closed_stdin_keeps_both_the_io_error_and_the_stderr_detail() {
 async fn an_exit_report_after_the_stdout_eof_still_names_the_stderr() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let host = HostId::new("host_test");
@@ -497,7 +387,7 @@ async fn an_exit_report_after_the_stdout_eof_still_names_the_stderr() {
 async fn a_stderrless_exit_report_still_names_the_exit_status() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let host = HostId::new("host_test");
@@ -547,7 +437,7 @@ async fn a_stderrless_exit_report_still_names_the_exit_status() {
 async fn an_exit_report_after_the_stdout_eof_still_schedules_the_resume() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let host = HostId::new("host_test");
@@ -610,7 +500,7 @@ async fn an_exit_report_after_the_stdout_eof_still_schedules_the_resume() {
 async fn a_limit_only_the_exit_report_carries_pauses_after_end_turn() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let host = HostId::new("host_test");
@@ -714,7 +604,7 @@ async fn a_limit_only_the_exit_report_carries_pauses_after_end_turn() {
 async fn a_limit_after_a_promoted_turn_the_agent_read_settles_and_is_not_re_sent() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let host = HostId::new("host_test");
@@ -832,7 +722,7 @@ async fn a_limit_after_a_promoted_turn_the_agent_read_settles_and_is_not_re_sent
 async fn an_idle_limit_exit_keeps_the_thread_scheduled() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let host = HostId::new("host_test");
@@ -927,7 +817,7 @@ async fn an_idle_limit_exit_keeps_the_thread_scheduled() {
 async fn a_pre_flush_write_failure_still_schedules_the_resume() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let host = HostId::new("host_test");
@@ -1016,7 +906,7 @@ async fn a_pre_flush_write_failure_still_schedules_the_resume() {
 async fn an_agent_that_exits_between_turns_reports_without_another_send() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let host = HostId::new("host_test");
@@ -1103,7 +993,7 @@ async fn an_agent_that_exits_between_turns_reports_without_another_send() {
 async fn an_idle_death_only_the_exit_reports_detaches_before_the_next_send() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let host = HostId::new("host_test");
@@ -1189,7 +1079,7 @@ async fn an_idle_death_only_the_exit_reports_detaches_before_the_next_send() {
 async fn a_stalled_agent_turns_a_large_prompt_into_a_persisted_limit() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let host = HostId::new("host_test");

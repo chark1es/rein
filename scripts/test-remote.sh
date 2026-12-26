@@ -167,7 +167,7 @@ echo "--- starting OrbitID on ${ORBITID_BASE_URL}"
 wait_for_url "${ORBITID_BASE_URL}/.well-known/openid-configuration" orbitid
 
 echo "--- compiling the remote e2e binary"
-cargo test -p rein-daemon --test remote --no-run
+cargo test -p rein-daemon --test integration --no-run
 
 echo "--- building the wasm client for the node relay check"
 command -v node >/dev/null 2>&1 || {
@@ -249,4 +249,4 @@ export REIN_TEST_OIDC_CONFIDENTIAL_CLIENT_SECRET="$CONF_CLIENT_SECRET"
 export REIN_TEST_OIDC_REDIRECT_URI="$redirect_uri"
 
 echo "--- running the remote access e2e against ${ORBITID_BASE_URL}"
-cargo test -p rein-daemon --test remote -- --ignored --test-threads=1
+cargo test -p rein-daemon --test integration remote:: -- --ignored --test-threads=1

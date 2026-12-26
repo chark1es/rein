@@ -371,21 +371,25 @@ impl SecureClient {
             .send(rein_transport::AppFrame::binary(frame.encode()))
             .await
             .expect("send secure chunk");
-        match self.next_any().await {
-            SecureFrame::Binary(bytes) => {
-                let ack = BinaryFrame::decode(&bytes).expect("decode chunk ack");
-                assert_eq!(ack.kind, BinaryKind::Ack, "unexpected binary reply");
-                assert_eq!(ack.stream_id, stream_id);
-                assert_eq!(ack.seq, seq);
-                Ok(())
+        loop {
+            match self.next_any().await {
+                SecureFrame::Binary(bytes) => {
+                    let ack = BinaryFrame::decode(&bytes).expect("decode chunk ack");
+                    assert_eq!(ack.kind, BinaryKind::Ack, "unexpected binary reply");
+                    assert_eq!(ack.stream_id, stream_id);
+                    assert_eq!(ack.seq, seq);
+                    return Ok(());
+                }
+                SecureFrame::Text(frame) => match *frame {
+                    ServerFrame::Event {
+                        event: Event::Error { message, .. },
+                        ..
+                    } => return Err(message),
+                    // Not about this chunk: a host list update, for one.
+                    ServerFrame::Event { seq, event } => self.pending.push_back((seq, event)),
+                    other => panic!("unexpected reply to a chunk: {other:?}"),
+                },
             }
-            SecureFrame::Text(frame) => match *frame {
-                ServerFrame::Event {
-                    event: Event::Error { message, .. },
-                    ..
-                } => Err(message),
-                other => panic!("unexpected reply to a chunk: {other:?}"),
-            },
         }
     }
 

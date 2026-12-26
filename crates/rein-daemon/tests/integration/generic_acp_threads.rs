@@ -5,8 +5,7 @@
 //! tool call, asks for permission and honours a cancel — the four protocol
 //! paths the generic adapter must not re-implement.
 
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rein_daemon::acp_agents::AcpAgentService;
@@ -21,83 +20,9 @@ use rein_protocol::{
 };
 use tokio::sync::broadcast;
 
+use crate::support::{acp_fixture, skip_without_acp_fixture};
+
 const TURN_TIMEOUT: Duration = Duration::from_secs(60);
-
-fn fixture_binary() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("REIN_AGY_FIXTURE") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    static BINARY: OnceLock<Option<PathBuf>> = OnceLock::new();
-    BINARY.get_or_init(build_fixture).clone()
-}
-
-fn fixture_target_dir() -> &'static PathBuf {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    static OWNED: OnceLock<tempfile::TempDir> = OnceLock::new();
-    DIR.get_or_init(|| match std::env::var_os("CARGO_TARGET_TMPDIR") {
-        Some(dir) => {
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            env!("CARGO_MANIFEST_DIR").hash(&mut hasher);
-            PathBuf::from(dir).join(format!("generic-acp-fixture-{:016x}", hasher.finish()))
-        }
-        None => OWNED
-            .get_or_init(|| tempfile::tempdir().expect("a temporary build directory"))
-            .path()
-            .to_path_buf(),
-    })
-}
-
-fn build_fixture() -> Option<PathBuf> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let output = std::process::Command::new(cargo)
-        .args([
-            "build",
-            "--package",
-            "rein-test-fixtures",
-            "--bin",
-            "agy-fixture",
-            "--manifest-path",
-        ])
-        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-        .args(["--target-dir"])
-        .arg(fixture_target_dir())
-        .args(["--message-format=json"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        eprintln!(
-            "skipping: cargo could not build the ACP fixture: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if message.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-artifact") {
-            continue;
-        }
-        if message
-            .get("target")
-            .and_then(|target| target.get("name"))
-            .and_then(serde_json::Value::as_str)
-            != Some("agy-fixture")
-        {
-            continue;
-        }
-        return message
-            .get("executable")
-            .and_then(serde_json::Value::as_str)
-            .map(PathBuf::from);
-    }
-    None
-}
 
 /// A manager and the agent service behind it. The data directory is returned
 /// too: editing a configuration later writes `acp-agents.json`.
@@ -118,7 +43,7 @@ async fn manager_with_agent(
     env: std::collections::BTreeMap<String, String>,
     working_dir: AcpWorkingDir,
 ) -> Option<(ThreadManager, Arc<AcpAgentService>, tempfile::TempDir)> {
-    let binary = fixture_binary()?;
+    let binary = acp_fixture()?;
     let data = tempfile::tempdir().expect("data dir");
     let agents = Arc::new(AcpAgentService::open(data.path()).expect("agent service"));
     agents
@@ -187,10 +112,6 @@ async fn create_with_model(
         .thread_id
 }
 
-fn skip_without_fixture() {
-    eprintln!("skipping: the ACP fixture could not be built");
-}
-
 async fn next_turn(
     events: &mut broadcast::Receiver<rein_daemon::journal::WireEvent>,
     mut on_event: impl FnMut(&Event),
@@ -220,8 +141,8 @@ async fn next_turn(
 #[cfg(unix)]
 #[tokio::test]
 async fn a_configured_agent_can_be_probed_for_its_version_and_models() {
-    let Some(binary) = fixture_binary() else {
-        return skip_without_fixture();
+    let Some(binary) = acp_fixture() else {
+        return skip_without_acp_fixture();
     };
     let data = tempfile::tempdir().expect("data dir");
     let agents = AcpAgentService::open(data.path()).expect("agent service");
@@ -274,8 +195,8 @@ async fn a_configured_agent_can_be_probed_for_its_version_and_models() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_switch_to_a_configured_agent_resolves_its_catalogue() {
-    let Some(binary) = fixture_binary() else {
-        return skip_without_fixture();
+    let Some(binary) = acp_fixture() else {
+        return skip_without_acp_fixture();
     };
     let workspace = tempfile::tempdir().expect("workspace");
     let data = tempfile::tempdir().expect("data dir");
@@ -388,7 +309,7 @@ async fn a_switch_to_a_configured_agent_resolves_its_catalogue() {
 async fn a_stale_resume_id_does_not_survive_a_failed_start() {
     let workspace = tempfile::tempdir().expect("workspace");
     let Some((manager, agents, _data)) = manager_with_agents().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let thread = create(&manager, workspace.path()).await;
@@ -443,7 +364,7 @@ async fn a_stale_resume_id_does_not_survive_a_failed_start() {
 async fn an_empty_argument_edit_starts_a_fresh_session() {
     let workspace = tempfile::tempdir().expect("workspace");
     let Some((manager, agents, _data)) = manager_with_agents().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let thread = create(&manager, workspace.path()).await;
@@ -491,7 +412,7 @@ async fn a_resume_only_agent_restarts_with_session_resume() {
     let mut env = std::collections::BTreeMap::new();
     env.insert("REIN_FIXTURE_RESUME_ONLY".into(), "1".into());
     let Some((manager, _agents, _data)) = manager_with_agent_env(env).await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let thread = create(&manager, workspace.path()).await;
@@ -524,8 +445,8 @@ async fn a_resume_only_agent_restarts_with_session_resume() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_probe_for_a_configuration_that_changed_is_discarded() {
-    let Some(binary) = fixture_binary() else {
-        return skip_without_fixture();
+    let Some(binary) = acp_fixture() else {
+        return skip_without_acp_fixture();
     };
     let data = tempfile::tempdir().expect("data dir");
     let agents = Arc::new(AcpAgentService::open(data.path()).expect("agent service"));
@@ -585,7 +506,7 @@ async fn a_probe_for_a_configuration_that_changed_is_discarded() {
 async fn a_generic_agent_forwards_plan_updates() {
     let workspace = tempfile::tempdir().expect("workspace");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let thread = create(&manager, workspace.path()).await;
@@ -619,7 +540,7 @@ async fn a_generic_agent_forwards_plan_updates() {
 async fn a_generic_agent_runs_a_prompt_and_a_tool_call() {
     let workspace = tempfile::tempdir().expect("workspace");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let thread = create(&manager, workspace.path()).await;
@@ -655,7 +576,7 @@ async fn a_generic_agent_runs_a_prompt_and_a_tool_call() {
 async fn a_generic_agent_asks_for_and_receives_permission() {
     let workspace = tempfile::tempdir().expect("workspace");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let thread = create(&manager, workspace.path()).await;
@@ -733,7 +654,7 @@ async fn a_generic_agent_asks_for_and_receives_permission() {
 async fn a_generic_agents_turn_can_be_cancelled() {
     let workspace = tempfile::tempdir().expect("workspace");
     let Some(manager) = manager().await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let thread = create(&manager, workspace.path()).await;
@@ -764,8 +685,8 @@ async fn a_generic_agents_turn_can_be_cancelled() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_dual_catalogue_agent_probes_and_starts_with_its_v1_catalogue() {
-    let Some(binary) = fixture_binary() else {
-        return skip_without_fixture();
+    let Some(binary) = acp_fixture() else {
+        return skip_without_acp_fixture();
     };
     let mut env = std::collections::BTreeMap::new();
     env.insert("REIN_FIXTURE_DUAL_CATALOGUE".into(), "1".into());
@@ -809,7 +730,7 @@ async fn a_dual_catalogue_agent_probes_and_starts_with_its_v1_catalogue() {
     // the startup path accepts.
     let workspace = tempfile::tempdir().expect("workspace");
     let Some((manager, _agents, _data)) = manager_with_agent_env(env).await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let _thread = create_with_model(&manager, workspace.path(), "v1-model").await;
@@ -830,7 +751,7 @@ async fn an_empty_resume_reply_cannot_confirm_a_non_full_access_mode() {
     env.insert("REIN_FIXTURE_RESUME_ONLY".into(), "1".into());
     env.insert("REIN_FIXTURE_EMPTY_RESUME".into(), "1".into());
     let Some((manager, _agents, _data)) = manager_with_agent_env(env).await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let thread = create_with_model(&manager, workspace.path(), "fixture-model").await;
@@ -899,7 +820,7 @@ async fn a_load_replay_larger_than_the_event_queue_is_not_live_output() {
     // block the reader before it could deliver the load reply.
     env.insert("REIN_FIXTURE_LOAD_REPLAY".into(), "1500".into());
     let Some((manager, _agents, _data)) = manager_with_agent_env(env).await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let mut events = manager.subscribe();
     let thread = create(&manager, workspace.path()).await;
@@ -939,7 +860,7 @@ async fn a_fixed_working_directory_is_the_threads_workspace() {
     )
     .await
     else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
 
     let created = manager
@@ -1038,7 +959,7 @@ async fn a_generic_agent_gets_instructions_first_and_again_after_a_restart_that_
     let mut env = std::collections::BTreeMap::new();
     env.insert("REIN_FIXTURE_NO_RESUME".into(), "1".into());
     let Some((manager, _agents, data)) = manager_with_agent_env(env).await else {
-        return skip_without_fixture();
+        return skip_without_acp_fixture();
     };
     let store = rein_memory::MemoryStore::open(data.path().join("memory.db"))
         .await
