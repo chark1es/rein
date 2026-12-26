@@ -172,7 +172,12 @@
     "commit": "コミット",
     "committing": "コミットしています…",
     "committed": "{{commit}} をコミットしました（{{subject}}）。",
-    "pushed": "{{branch}} を {{upstream}} にプッシュしました。"
+    "pushed": "{{branch}} を {{upstream}} にプッシュしました。",
+    "partlyStaged": "一部ステージ済み",
+    "tooManyToChoose": "変更が多すぎるため、ここでは個別のファイルを選べません。",
+    "noneChosen": "コミットするファイルを 1 つ以上選んでください。",
+    "unchosen": "{{path}} を含めずに、これらのファイルをコミットすることはできません。新しいファイルまたはフォルダーが、以前のファイルの場所にあります。すべてのファイルを選ぶか、「未ステージの変更を含める」をオフにしてステージ済みのファイルをすべて選んでください。",
+    "takesWhole_other": "選んだファイルのうち {{count, number}} 件は一部だけがステージ済みです。選んだファイルのコミットには、そのファイルの変更がすべて含まれます。"
   },
   "pullRequest": {
     "title": "プルリクエストを作成",
@@ -205,7 +210,8 @@
       "push": "プッシュ",
       "pushPr": "プッシュして PR を作成",
       "createPr": "PR を作成",
-      "viewPr": "PR を表示"
+      "viewPr": "PR を表示",
+      "pull": "プル"
     },
     "actionInto": {
       "commitPushPr": "コミット・プッシュ・{{repo}} に PR",
@@ -216,6 +222,8 @@
       "generating_message": "コミットメッセージを作成中…",
       "committing": "コミット中…",
       "pushing": "プッシュ中…",
+      "pulling": "プル中…",
+      "creating_branch": "ブランチを作成中…",
       "generating_pr": "プルリクエストを作成中…",
       "opening_pr": "プルリクエストを開いています…",
       "checking_pr": "開いているプルリクエストを確認中…"
@@ -236,6 +244,7 @@
     },
     "menu": {
       "commit": "コミット…",
+      "pull": "プル",
       "push": "プッシュ",
       "pr": "プルリクエストを作成",
       "view_pr": "プルリクエストを表示",
@@ -250,6 +259,8 @@
       "behind": "ブランチがアップストリームより遅れています。先にプルかリベースをしてください。",
       "noRemote": "プッシュ先のリモートがありません。",
       "nothingToPush": "プッシュするものがありません。",
+      "nothingToPull": "プルするものがありません。",
+      "diverged": "ブランチとアップストリームが分岐しています。先にリベースかマージをしてください。",
       "noForge": "このワークスペースには対応しているフォージのリモートがありません。",
       "noAccount": "「設定 → Forge」で {{forge}} にサインインしてください。",
       "forgeError": "フォージから応答がありませんでした。",
@@ -263,7 +274,9 @@
     "failed": {
       "commit": "コミットに失敗しました",
       "push": "プッシュに失敗しました",
-      "pr": "プルリクエストを開けませんでした"
+      "pr": "プルリクエストを開けませんでした",
+      "pull": "プルに失敗しました",
+      "branch": "ブランチを作成できませんでした"
     },
     "after": {
       "committedNotPushed": "{{commit}} をコミットしましたが、プッシュしていません。",
@@ -277,9 +290,20 @@
       "body": "{{branch}} はリポジトリのデフォルトブランチです。プルリクエストを使わずに直接プッシュします。",
       "continue": "{{branch}} にプッシュ",
       "bodyFork": "{{branch}} はフォーク {{repo}} のデフォルトブランチです。プルリクエストを使わずに直接プッシュします。",
-      "bodyUnknown": "rein は {{repo}} のデフォルトブランチを確認できなかったため、{{branch}} がそれである可能性があります。プルリクエストを使わずに直接プッシュします。"
+      "bodyUnknown": "rein は {{repo}} のデフォルトブランチを確認できなかったため、{{branch}} がそれである可能性があります。プルリクエストを使わずに直接プッシュします。",
+      "newBranch": "新しいブランチ",
+      "createBranch": "ブランチを作成して PR を開く",
+      "localCommits_other": "未プッシュのコミット {{count, number}} 件も新しいブランチに含まれます。このコンピューターの {{branch}} にも残ります。"
     },
-    "alreadyOpen": "{{ref}} はすでに開いています。"
+    "pulled": "{{upstream}} から {{branch}} をプルしました。",
+    "editMessage": "メッセージを編集",
+    "alreadyOpen": "{{ref}} はすでに開いています。",
+    "unfinished": {
+      "message": "「{{thread}}」を続けるにはコミットメッセージが必要です。",
+      "details": "「{{thread}}」を続けるにはプルリクエストのタイトルが必要です。",
+      "untitled": "新しいスレッド",
+      "open": "スレッドを開く"
+    }
   },
   "guest": {
     "title": "ゲストと共有",
@@ -497,6 +521,10 @@
       "scanning": "サーバーを探しています…",
       "nothingFound": "新しいサーバーは見つかりませんでした。",
       "unreadable": "{{harness}} の設定を読み取れませんでした。",
+      "off": "元の設定でオフのため、オフの状態でインポートされます。",
+      "reads": "環境変数から値を読み取ります: {{names}}",
+      "missing": "このコンピューターで設定されていないため除外されます: {{names}}",
+      "skipped": "rein は WebSocket サーバーに対応していないため、{{harness}} の次のサーバーは表示されません: {{names}}",
       "conflict": "{{harnesses}} では設定が異なります",
       "importFrom": "{{harnesses}} から {{name}} をインポート",
       "resolutionFor": "{{harnesses}} の {{name}} の解決方法",

@@ -320,11 +320,19 @@ function isBoundary(char: string | undefined): boolean {
   return char === "/" || char === "\\" || char === "." || char === "-" || char === "_";
 }
 
-/** Rank workspace paths for a query and cap the list. */
-export function rankFilePaths(paths: readonly string[], query: string, limit = 50): string[] {
+/**
+ * Rank workspace paths for a query and cap the list. `text` is what of a path
+ * the query is matched with, when not the path as it is.
+ */
+export function rankFilePaths(
+  paths: readonly string[],
+  query: string,
+  limit = 50,
+  text: (path: string) => string = (path) => path,
+): string[] {
   const scored: Array<{ path: string; score: number }> = [];
   for (const path of paths) {
-    const score = fuzzyScore(query, path);
+    const score = fuzzyScore(query, text(path));
     if (score !== null) scored.push({ path, score });
   }
   scored.sort(

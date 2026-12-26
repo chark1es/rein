@@ -66,8 +66,30 @@ impl LifecycleSettings {
     }
 }
 
+/// Identifies this version of the fold ([`ThreadState::apply`]) by this file's
+/// own text (ADR-263).
+///
+/// A stored [`ThreadState`] is only a shortcut past the events it was folded
+/// from, so one another version of these rules folded must not be used. Any
+/// edit here changes the value, a comment's included: that costs one full
+/// replay, while a version number someone forgot to raise would keep a wrong
+/// state for good.
+pub const FOLD_VERSION: u64 = text_fingerprint(include_str!("lifecycle.rs"));
+
+/// FNV-1a over `text`, at compile time.
+const fn text_fingerprint(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut index = 0;
+    while index < bytes.len() {
+        hash = (hash ^ bytes[index] as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        index += 1;
+    }
+    hash
+}
+
 /// The observable phase of a thread's runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     /// No turn is active.
     Idle,
@@ -94,7 +116,7 @@ impl Phase {
 }
 
 /// Usage-limit state, including whether auto-resume is armed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageLimit {
     /// When the provider resets, if known.
     pub reset_at: Option<DateTime<Utc>>,
@@ -103,7 +125,7 @@ pub struct UsageLimit {
 }
 
 /// Everything the lifecycle needs to know about one thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadState {
     /// Current phase.
     pub phase: Phase,

@@ -149,6 +149,8 @@ export function RenameComputerDialog({
               placeholder={hostName ?? undefined}
               autoComplete="off"
               spellCheck={false}
+              autoCapitalize="none"
+              autoCorrect="off"
               readOnly={saving}
               disabled={blocked}
               aria-invalid={!check.ok || undefined}

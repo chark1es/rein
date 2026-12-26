@@ -44,7 +44,9 @@ A worktree request fails with a clear message when:
   ignore a new checkout.
 
 The main checkout is only read: rein runs `git worktree add` against it and never
-changes its index or working tree.
+changes its index or working tree. Worktrees of one repository are registered one
+at a time, because git fails when it reads another one's half-written record; their
+checkouts run side by side, and other repositories never wait.
 
 A project can change two things about a new worktree: the branch it starts from and how
 submodules are checked out (`rein.json`'s `worktree` settings, or Settings → Projects), and it can
@@ -68,8 +70,9 @@ checkout never wait on a person or a dead connection (ADR-194):
 Several new worktrees that start from origin at once share one fetch of the
 branch instead of racing for its remote-tracking ref. If another create holds
 `.git/config.lock` during submodule registration, rein tries again shortly.
-If a submodule checkout fails, rein rolls back the new worktree so the agent
-doesn't start with an empty submodule.
+If a submodule checkout fails, the thread doesn't start, so the agent never
+finds an empty submodule. rein removes the new worktree, unless a submodule was
+cloned already: then it stays, and you can remove it in **Settings → Worktrees**.
 
 ### Slow checkouts
 
@@ -199,6 +202,8 @@ Repositories with submodules get them initialised recursively, so the agent
 does not work in an empty-looking folder. A repository whose `.gitmodules`
 names local paths is allowed to use git's `file` transport for that one
 command; repositories with network remotes keep git's stricter default.
+The checkout before it never enters submodules, so `submodule.recurse=true` in
+your git config does not stop a new worktree.
 
 Only one daemon may use a data folder at a time. It takes an operating-system
 lock when it starts, before restoring threads or finishing any worktree
@@ -211,7 +216,11 @@ place), so a crash leaves a complete record or the previous one, never half a
 JSON file. The record names the checkout, branch and a random owner token. rein
 then registers the worktree without checking it out, writes that token into the
 registration's admin dir, and only then populates the working tree. A crash in
-the checkout hook therefore leaves both the token and the record.
+the checkout hook therefore leaves both the token and the record. Your
+`post-checkout` hook still sees a new worktree, as after `git worktree add`: the
+null ref (all zeros) as its first argument, the commit, and `1`. Each hook runs once, from
+your hooks folder and from git's config alike. The same goes for a subagent's worktree and one
+that is checked out again.
 
 If the daemon shuts down, it closes create admission, waits for every running
 create to adopt its checkout or start its rollback, and then waits for those
@@ -256,16 +265,24 @@ It never acts on a path it has not checked in this way, and it never prunes
 registrations it did not make.
 
 The claim token has a limit of its own. It says which create last used the
-folder, but it cannot tell a checkout a person later made on the same branch at
-the same path apart from the interrupted create's checkout: both leave the same
-branch at the same path while the claim still names that create. Recovery uses
-the token when the registration carries no owner marker (and then also requires
-the branch and path to match the record), or when there is no registration at
-all and the destination is gone or empty; in every case a branch is deleted only
-when it is unregistered, not checked out, and still at the commit the create
-started from. That combination is still indistinguishable from a person's own
-checkout on the same branch. The confusion lasts only while the folder's claim still names
-that create; the next create for the folder rewrites it.
+folder, but not who made a checkout there: a person's own one on the same branch
+looks the same. So recovery uses it only for a checkout without a single file, or
+when the destination is gone or empty; a branch is deleted only when it is
+unregistered, not checked out, and still at the commit the create started from.
+
+Recovery deletes only what rein's create wrote. A checkout goes when every file git
+knows of is as git checked it out, no other repository or cloned submodule is in it,
+nothing works in it and git holds no lock on it. A file git ignores, such as one your
+checkout hook wrote, does not keep a new worktree whose create fails, which nobody was told of
+yet. It does keep one that a killed daemon left, or that rein was checking out again for a thread.
+Otherwise the checkout stays, with its branch and its record, and is listed in
+**Settings → Worktrees**, where you can remove it. Or move your files out, and the next
+start finishes; a submodule that was cloned keeps it until you remove it. The same goes
+for a create that fails, for example in your checkout hook; its error says where the
+folder is and what is in it.
+
+If something else is put in the new worktree's place while the hook or a submodule's
+clone runs, the thread doesn't start, and rein leaves what is there alone.
 
 ## Tracking and clearing
 
@@ -276,7 +293,7 @@ as for every tracked worktree:
 - an active session or a thread working in it prevents removal;
 - uncommitted changes prevent a plain clear;
 - a thread workspace is only removed when named explicitly, never by **Clear
-  all**.
+  all**. What a failed start left is no thread's, so **Clear all** takes it.
 
 A checkout inside rein's worktree folder (or its data folder) is removed by
 moving it whole into a `.rein-trash` folder beside the others first, and only
@@ -294,11 +311,25 @@ of the move and locks the worktree ("rein: clearing") until the registration is
 dropped, so nothing else can drop it meanwhile. A checkout a program is still
 working in (a terminal, an agent, a dev server) is reported as in use and
 nothing is touched. Without **Remove anyway**, git's own checks (uncommitted or
-untracked files, a populated submodule) run again on the moved folder, and a
-refusal puts it back.
+untracked files) run again on the moved folder, with a look for what git does not
+mention: a submodule's repository, a clone in an ignored folder, a ref only this
+worktree has (`refs/worktree/…`), files git was told to skip. A refusal puts it back
+and says what it found.
 
-The moved folder is deleted in the background five minutes later, with no
-time limit. If anything was written into it after its last check, rein keeps it
+**Remove anyway** removes the worktree you were shown with everything in it, also a clone
+your build tool made or another worktree inside. Only four things still stop it: a
+program that works there, a lock (on it or on a worktree inside), the repository
+itself inside it, and a worktree of another repository inside it, which that repository
+would go on listing. rein names that one, with the command that removes it there. It looks
+for 30 seconds at most. If it could not look through all of the folder by then, or found a worktree that git has
+recorded at another place, it says so and asks you once more, since such a worktree would be lost with it. The
+branch a subagent worked on goes only while it is at the commit you were shown. If another one is at that
+path by the time you confirm, it stays, and rein asks you to look again. An app
+from before this version can't say which one it showed, so its **Remove anyway**
+is refused until you reload it.
+
+The moved folder is deleted in the background five minutes later, or at once
+after **Remove anyway**, with no time limit. If anything was written into it after its last check, rein keeps it
 in `.rein-trash` instead; look there before you delete it yourself. That
 includes a file renamed or moved into any of its folders, the top one too, even
 when the file keeps an older modification time. What a stopped daemon left in
@@ -317,7 +348,78 @@ running until the daemon has finished, and shows what is left.
 
 Deleting or archiving a thread leaves its checkout alone, and the row stays in
 Settings so you can clear it there afterwards. Clear it when its work is done.
-The branch is kept, so commits stay reachable.
+The branch is kept, so commits stay reachable, and the thread can go on later.
+
+## Going on after the worktree was removed
+
+A thread keeps which branch and commit its worktree had: from the start, after
+every turn, and once more just before a clear. When the folder is gone (cleared
+in Settings, `git worktree remove`, or deleted by hand), the next message checks
+the same branch out at the same path before the agent starts. Submodules, the
+project's checkout hook and its `runOnWorktreeCreate` actions run as for a new
+worktree, since what they installed went with the folder; uncommitted changes
+do not come back. A strip above the composer says the worktree is gone, and
+**Restore now** brings it back without a message
+([ADR-264](decisions.md#adr-264-a-thread-whose-worktree-was-removed-gets-it-back-and-nobody-else-loses-anything)).
+
+rein only takes what is free. Otherwise the turn fails and the strip says why:
+
+- **Something else is at the path.** rein never writes to a path that exists, not
+  even to an empty folder, and never starts an agent there. Only the worktree rein
+  made for the thread is the thread's, on whatever branch it is; rein knows it by a
+  mark in git's own record of it. Another worktree is not, even one of the same
+  name that a link leads to. The folder that holds your worktrees may be a link, or
+  move to another disk behind one, and you may move the repository: run
+  `git worktree repair` there and the thread goes on. If you check the thread's branch out again at
+  that path yourself, the thread goes on there, once git has written all of its files; only the
+  files of its earlier turns can no longer be rewound.
+- **Git has another worktree registered there** whose folder is missing too. rein
+  drops only its own record. The message has the command that removes the other one,
+  if it is gone for good.
+- **The branch is checked out elsewhere**, the main checkout included. It stays
+  there; switch that checkout to another branch, then send again.
+- **The branch was deleted.** rein does not make it again by itself. When the
+  repository still holds the last commit the thread had, **Recreate branch**
+  makes the branch there. Commits you added to it later from another checkout
+  are not on it.
+- **Git still keeps work from the worktree.** A folder deleted by hand leaves
+  git's registration, which rein drops for this one path. It does not when the
+  registration is locked, or holds staged changes, a rebase or merge in
+  progress, commits that are on no branch, or a submodule's repository, whose
+  commits may be nowhere else; the message has the command that gives those up.
+- **The folder that held it is missing**, for a location outside rein's data
+  folder: its drive may not be connected.
+- **The worktree was on no branch** (a detached `HEAD`), or rein does not know
+  its branch, as for a thread cleared by an older version with a generated
+  branch name.
+
+In each of these cases **Move to project…** in the thread menu lets the thread go
+on in a project's own folder instead.
+
+This is for worktrees rein made for a thread, and for that thread's forks and
+side chats, which share its folder. A thread you opened in a worktree of your
+own is left as it was, and a subagent's checkout is its supervisor's
+([subagents.md](subagents.md)).
+
+rein checks a worktree out in one go: its files, your checkout hook and its submodules. If that
+is cut short because the daemon was killed, rein never continues it, and never removes it
+either: it leaves all of it alone and starts no agent there, also not for another thread that had the
+same branch at that path: its message says which thread to go to. If you move that one to a project,
+the other thread has the choice instead. The same goes for what is left when a
+step failed and rein's own cleanup found more than git wrote, such as a file your hook made or a
+submodule. The strip says what is in it, and you choose:
+
+- **Use it as it is.** The thread goes on there, and rein runs nothing more in it. Some of the
+  project's own files, submodules, what your checkout hook makes and the project's setup actions
+  may be missing. Look there with `git status` before you send: a file it calls deleted was never
+  written, and a commit of everything would delete it on the branch.
+- **Remove anyway.** Everything in the folder is deleted, and the next message checks the branch
+  that the strip names out afresh. Unlock the worktree first if git has it locked.
+- **Move to project…** The thread goes on in a project's own folder.
+
+An app from before this version shows the reason without the first choice. Remove the worktree in
+**Settings → Worktrees** there, or update the app. The setup actions run once, after the checkout
+is done; if a restart cuts them short, run what is left yourself.
 
 ## Remote hosts
 

@@ -77,6 +77,7 @@ use transport::Transport;
 
 pub(crate) use limit::parse_reset_time as parse_codex_reset;
 
+pub(crate) use protocol::image_generation_outcome;
 pub use protocol::{ApprovalRequest, CodexParser, approval_from_request, approval_response};
 
 /// Environment key for the MCP hub bearer token.
@@ -926,6 +927,15 @@ impl CodexSession {
                     if shared.retry_params.is_some() {
                         shared.retry_params = Some(capacity::retry_params(&params));
                     }
+                }
+                // Nothing runs after a refusal: a Stop pressed during it
+                // needs no turn to interrupt. One pressed later finds
+                // `starting` and is owed to the turn this starts.
+                if self.interrupt_requested.load(Ordering::SeqCst) {
+                    return Err(HarnessError::NotSent {
+                        harness: self.kind,
+                        message: "stopped before sending the prompt".into(),
+                    });
                 }
                 let result = self.request("turn/start", params).await?;
                 (result, inband.then_some(InstructionsVia::Inband))
@@ -1846,13 +1856,23 @@ fn spawn_stdout_reader(
             if let Some(method) = value["method"].as_str() {
                 if let Some(rpc_id) = value.get("id") {
                     let params = value.get("params").cloned().unwrap_or(Value::Null);
-                    if let Some(request) = approval_from_request(method, &params) {
+                    if let Some(mut request) = approval_from_request(method, &params) {
                         // A subagent's thread asks on the parent's card,
                         // naming the subagent (ADR-156).
                         let asker = params["threadId"]
                             .as_str()
                             .filter(|thread| subagents.knows(thread))
                             .map(str::to_owned);
+                        // The request names only the item; the item said
+                        // which files.
+                        if method == "item/fileChange/requestApproval" {
+                            let item_id = params["itemId"].as_str().unwrap_or_default();
+                            let files = match asker.as_deref() {
+                                Some(thread) => subagents.open_file_changes(thread, item_id),
+                                None => parser.open_file_changes(item_id),
+                            };
+                            request.prompt = protocol::file_change_prompt(&params, files);
+                        }
                         lock(&approvals).insert(
                             request.approval_id.clone(),
                             PendingApproval {

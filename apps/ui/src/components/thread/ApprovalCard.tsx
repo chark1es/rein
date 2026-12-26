@@ -1,9 +1,7 @@
-import { BotIcon, ChevronDownIcon, ShieldCheckIcon } from "lucide-react";
-import { useState } from "react";
+import { BotIcon, ShieldCheckIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { ShortcutCaps } from "@/components/ui/kbd";
-import { Tip } from "@/components/ui/tooltip";
 import {
   approvalPromptText,
   useApprovalAskerLine,
@@ -73,8 +71,8 @@ function ApprovalCardBody({
   const connection = useApp((state) => state.connection.status);
   const asker = useApprovalAskerLine(threadId, first);
   const unreachable = useApprovalUnreachable(threadId, first);
-  const draft = useQuestionDraft(first);
-  const [feedback, setFeedback] = useState("");
+  const draft = useQuestionDraft(first, threadId);
+  const { feedback, setFeedback } = draft;
 
   const status = log?.approvals?.[first.approvalId]?.status ?? "pending";
   // The asker's harness, computer and folder, not the parent's.
@@ -91,7 +89,8 @@ function ApprovalCardBody({
 
   const respond = (kind: ApprovalDecision, optionId?: string) => {
     if (waiting) return;
-    void respondApproval(threadId, first.approvalId, kind, optionId);
+    const answer = respondApproval(threadId, first.approvalId, kind, optionId);
+    if (optionId === undefined) draft.leave(answer);
   };
   const isQuestion = first.approvalKind === "question";
   const isPlan = first.approvalKind === "plan";
@@ -182,19 +181,7 @@ function ApprovalCardBody({
           <span className="q-faint" style={{ fontSize: 12 }}>
             {t("approval.reconnect")}
           </span>
-        ) : isQuestion || isPlan ? null : (
-          <Tip label={t("approval.notAvailable")}>
-            <button
-              type="button"
-              className="q-btn ghost q-inline-start"
-              aria-disabled="true"
-              onClick={(event) => event.preventDefault()}
-            >
-              {t("approval.alwaysAllow")}{" "}
-              <ChevronDownIcon className="q-icon s14" strokeWidth={1.75} aria-hidden />
-            </button>
-          </Tip>
-        )}
+        ) : null}
         <span className="grow" />
         <button
           type="button"

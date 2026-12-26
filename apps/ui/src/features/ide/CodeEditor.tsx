@@ -13,6 +13,15 @@ import {
 } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
 import {
+  getSearchQuery,
+  highlightSelectionMatches,
+  openSearchPanel,
+  search,
+  searchKeymap,
+  searchPanelOpen,
+  setSearchQuery,
+} from "@codemirror/search";
+import {
   Compartment,
   EditorSelection,
   EditorState,
@@ -30,7 +39,7 @@ import {
   keymap,
   lineNumbers,
 } from "@codemirror/view";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import { normalizeLineEndings } from "./lineEndings";
@@ -91,6 +100,39 @@ function languageDescription(path: string): LanguageDescription | null {
   return LanguageDescription.matchFilename(languages, name);
 }
 
+/**
+ * Find in this file: Mod-F, F3 or Mod-G for the next match (Shift for the
+ * previous), Escape to close. The package's other keys (Mod-D, Mod-Shift-L,
+ * Mod-Alt-G) are rein's own shortcuts and stay out.
+ */
+const findKeymap = searchKeymap.flatMap((binding) => {
+  if (binding.key === "Mod-f") {
+    // Opening only selects the field's text, which not every webview takes as
+    // focusing it; asking again focuses the open panel.
+    return [
+      { ...binding, run: (view: EditorView) => openSearchPanel(view) && openSearchPanel(view) },
+    ];
+  }
+  return ["F3", "Mod-g", "Escape"].includes(binding.key ?? "") ? [binding] : [];
+});
+
+/**
+ * Puts another state in the view and keeps the find panel as it was: a tab
+ * switch or an agent's edit to the file does not end a search. The focus stays
+ * where it is, which opening a panel would otherwise move.
+ */
+function showState(instance: EditorView, state: EditorState): void {
+  const query = searchPanelOpen(instance.state) ? getSearchQuery(instance.state) : null;
+  const focused = document.activeElement;
+  const field = focused?.closest(".cm-search") ? focused.getAttribute("name") : null;
+  instance.setState(state);
+  if (!query) return;
+  openSearchPanel(instance);
+  instance.dispatch({ effects: setSearchQuery.of(query) });
+  const target = field ? instance.dom.querySelector(`.cm-search [name="${field}"]`) : focused;
+  if (target instanceof HTMLElement && target !== document.activeElement) target.focus();
+}
+
 function cursorOf(state: EditorState): CursorPosition {
   const head = state.selection.main.head;
   const line = state.doc.lineAt(head);
@@ -136,6 +178,28 @@ export function CodeEditor({
   const label = t("editor");
   const labelCompartment = useRef(new Compartment());
   const labelRef = useRef(label);
+  const phrases = useMemo(
+    () => ({
+      Find: t("find.find"),
+      Replace: t("find.replace"),
+      next: t("find.next"),
+      previous: t("find.previous"),
+      all: t("find.all"),
+      "match case": t("search.matchCase"),
+      regexp: t("search.regex"),
+      "by word": t("find.wholeWord"),
+      replace: t("find.replace"),
+      "replace all": t("find.replaceAll"),
+      close: t("find.close"),
+      "current match": t("find.current"),
+      "on line": t("find.onLine"),
+      "replaced match on line $": t("find.replacedOne"),
+      "replaced $ matches": t("find.replacedAll"),
+    }),
+    [t],
+  );
+  const phrasesCompartment = useRef(new Compartment());
+  const phrasesRef = useRef(phrases);
   const callbacks = useRef({ onChange, onSave, onCursor });
   callbacks.current = { onChange, onSave, onCursor };
   const contentRef = useRef(content);
@@ -190,7 +254,10 @@ export function CodeEditor({
           },
         ]),
       ),
-      keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
+      search({ top: true }),
+      highlightSelectionMatches(),
+      phrasesCompartment.current.of(EditorState.phrases.of(phrasesRef.current)),
+      keymap.of([...findKeymap, ...defaultKeymap, ...historyKeymap, indentWithTab]),
       EditorView.updateListener.of((update) => {
         if (update.docChanged) {
           const text = update.state.doc.toString();
@@ -302,7 +369,7 @@ export function CodeEditor({
     keep(instance);
     const doc = normalizeLineEndings(contentRef.current);
     const { state, scroll } = stateFor(key, doc, revisionRef.current);
-    instance.setState(state);
+    showState(instance, state);
     shown.current = { key, revision: revisionRef.current, reported: [] };
     if (scroll) instance.dispatch({ effects: scroll });
     callbacks.current.onCursor(cursorOf(state));
@@ -339,7 +406,7 @@ export function CodeEditor({
       selection: EditorSelection.cursor(head),
       extensions: extensions(),
     });
-    instance.setState(state);
+    showState(instance, state);
     current.reported.length = 0;
     instance.dispatch({ effects: scroll });
     callbacks.current.onCursor(cursorOf(state));
@@ -360,6 +427,14 @@ export function CodeEditor({
       ),
     });
   }, [label]);
+
+  useEffect(() => {
+    if (phrasesRef.current === phrases) return;
+    phrasesRef.current = phrases;
+    view.current?.dispatch({
+      effects: phrasesCompartment.current.reconfigure(EditorState.phrases.of(phrases)),
+    });
+  }, [phrases]);
 
   useEffect(() => {
     const instance = view.current;

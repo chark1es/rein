@@ -34,6 +34,19 @@ agent_id: string | null,
  */
 model: string, 
 /**
+ * Reasoning effort for every run. An empty value means none chosen: a
+ * thread the task continues keeps its own, and a new one runs the
+ * harness's default. Absent (an older client) keeps what an edited task
+ * has while its harness and model stay the same.
+ */
+reasoning_effort?: string | null, 
+/**
+ * Whether every run asks for the harness's fast tier. Absent keeps what
+ * an edited task has, as for `reasoning_effort`; none chosen leaves a
+ * continued thread as it is.
+ */
+fast?: boolean | null, 
+/**
  * Permission autonomy for every thread the task starts.
  */
 runtime_mode: RuntimeMode, 

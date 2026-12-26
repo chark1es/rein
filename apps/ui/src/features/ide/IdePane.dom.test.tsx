@@ -49,8 +49,20 @@ const mock = vi.hoisted(() => {
       search_id?: string;
     }>,
     phone: false,
+    /** Titles of the notices shown. */
+    toasts: [] as string[],
+    /** Daemon events the pane listens to. */
+    events: new Set<(envelope: { event: unknown }) => void>(),
+    /** A file's text on disk, when it is not what {@link after} says. */
+    disk: {} as Record<string, string>,
     /** What the editor surface was last drawn with. */
-    editor: null as { path: string; revealLine: number | null | undefined } | null,
+    editor: null as {
+      path: string;
+      revealLine: number | null | undefined;
+      type?: (content: string) => void;
+    } | null,
+    /** The next save finds this on disk instead of what the tab was read from. */
+    conflict: null as string | null,
     /** Makes the commit list empty, as a branch with nothing beyond its base. */
     emptyCommits: false,
     /** Adds a file the reopened Branch list should notice. */
@@ -141,6 +153,27 @@ vi.mock("@/lib/store/appStore", async () => {
               type: "fs_branches",
               branches: { branches: ["main", "release"], default_base: "main" },
             };
+          case "fs_write": {
+            const theirs = mock.conflict;
+            mock.conflict = null;
+            return {
+              type: "fs_written",
+              result: {
+                path: request.path ?? "",
+                etag: "etag-written",
+                size_bytes: 1,
+                modified_at: null,
+                conflict:
+                  theirs === null
+                    ? null
+                    : {
+                        expected_etag: "etag-a.ts",
+                        current_etag: "etag-theirs",
+                        current_content: theirs,
+                      },
+              },
+            };
+          }
           case "fs_search":
             return { type: "fs_search_started", search_id: "search-1" };
           case "fs_search_cancel":
@@ -149,12 +182,15 @@ vi.mock("@/lib/store/appStore", async () => {
             throw new Error(`unexpected request ${request.type}`);
         }
       },
-      onEvent: () => () => undefined,
+      onEvent: (listener: (envelope: { event: unknown }) => void) => {
+        mock.events.add(listener);
+        return () => mock.events.delete(listener);
+      },
     }),
     ensureThread: () => undefined,
     navigate: () => undefined,
     openNewThread: () => undefined,
-    pushToast: () => undefined,
+    pushToast: (toast: { title: string }) => mock.toasts.push(toast.title),
     setIdeActivePath: (path: string | null) => {
       mock.state.ui.ideActivePath = path;
     },
@@ -183,8 +219,12 @@ vi.mock("@/features/terminal/TerminalPanel", () => ({
   ),
 }));
 vi.mock("./CodeEditor", () => ({
-  CodeEditor: (props: { path: string; revealLine?: number | null }) => {
-    mock.editor = { path: props.path, revealLine: props.revealLine };
+  CodeEditor: (props: {
+    path: string;
+    revealLine?: number | null;
+    onChange: (content: string) => void;
+  }) => {
+    mock.editor = { path: props.path, revealLine: props.revealLine, type: props.onChange };
     return null;
   },
 }));
@@ -243,7 +283,7 @@ function listing(path: string, workspace?: string): FsListing {
 }
 
 function file(path: string): FsFileContent {
-  const content = after(path);
+  const content = mock.disk[path] ?? after(path);
   return {
     path,
     content,
@@ -516,6 +556,9 @@ beforeEach(() => {
   mock.requests = [];
   mock.phone = false;
   mock.editor = null;
+  mock.conflict = null;
+  mock.toasts = [];
+  mock.disk = {};
   mock.state.ui.pendingIdePath = null;
   mock.state.ui.pendingIdeLine = null;
   mock.emptyCommits = false;
@@ -562,6 +605,34 @@ describe("the terminal panel", () => {
   });
 });
 
+describe("Save and close", () => {
+  const dialog = () => screen.queryByRole("dialog", { name: "Save a.ts before closing?" });
+
+  /** Types into a.ts, closes its tab and chooses Save and close. */
+  async function saveAndClose() {
+    await mount();
+    await waitFor(() => expect(mock.editor?.path).toBe("a.ts"));
+    act(() => mock.editor?.type?.("mine\n"));
+    fireEvent.click(screen.getByRole("button", { name: "Close a.ts" }));
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Save and close" }));
+    await waitFor(() => expect(dialog()).toBeNull());
+  }
+
+  it("closes the tab once the text is on disk", async () => {
+    await saveAndClose();
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "a.ts" })).toBeNull());
+  });
+
+  it("keeps the tab and asks about the conflict when the save was refused", async () => {
+    mock.conflict = "theirs\n";
+    await saveAndClose();
+    expect(await screen.findByRole("dialog", { name: "a.ts changed on disk." })).toBeTruthy();
+    // Its name says that it is unsaved as well.
+    expect(screen.getByRole("tab", { name: /^a\.ts/, hidden: true })).toBeTruthy();
+  });
+});
+
 describe("the new-device card's room", () => {
   it("marks the editor bar and its tabs on the root, and clears them on unmount", async () => {
     // The card floats under them: quiet.css reads these attributes instead
@@ -592,14 +663,40 @@ describe("a file reference opened before the workspace is ready (ADR-128)", () =
       mock.notify();
     });
     await waitFor(() => expect(screen.getByRole("tab", { name: "b.ts" })).toBeTruthy());
-    await waitFor(() => expect(mock.editor).toEqual({ path: "b.ts", revealLine: 7 }));
+    await waitFor(() => expect(mock.editor).toMatchObject({ path: "b.ts", revealLine: 7 }));
     // Let the workspace listing and any auto-open finish.
     await waitFor(() => expect(mock.requests.some((r) => r.type === "fs_list")).toBe(true));
     for (let tick = 0; tick < 5; tick += 1) await settle();
-    expect(mock.editor).toEqual({ path: "b.ts", revealLine: 7 });
+    expect(mock.editor).toMatchObject({ path: "b.ts", revealLine: 7 });
     expect(mock.state.ui.ideActivePath).toBe("b.ts");
     expect(screen.queryByRole("tab", { name: "a.ts" })).toBeNull();
     expect(mock.state.ui.pendingIdePath).toBeNull();
+  });
+});
+
+describe("a file that changed on disk under unsaved edits", () => {
+  it("says that Reload kept what was typed after it", async () => {
+    await mount();
+    await waitFor(() => expect(mock.editor?.path).toBe("a.ts"));
+    act(() => mock.editor?.type?.("mine\n"));
+    mock.disk["a.ts"] = "agent\n";
+    const event = {
+      type: "fs_changed",
+      workspace: workspacePath,
+      path: "a.ts",
+      change: "modified",
+    };
+    act(() => {
+      for (const listener of [...mock.events]) listener({ event });
+    });
+    const release = holdNext("fs_read");
+    fireEvent.click(await screen.findByRole("button", { name: "Reload" }));
+    act(() => mock.editor?.type?.("mine, and more\n"));
+    await releaseHold(release);
+    await waitFor(() => expect(mock.toasts).toEqual(["Your newer text in a.ts was kept"]));
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Reload" })).toBeNull());
+    expect(mock.toasts).toHaveLength(1);
   });
 });
 
@@ -630,6 +727,37 @@ describe("the diff pane stays on the file the person picked", () => {
       turn_id: turn,
     });
     expect(within(diffLines()).queryByRole("button", { name: /Line 1: anew/ })).toBeNull();
+  });
+
+  it("reverts a picked file that has no tab, once it is still what the diff shows", async () => {
+    mock.phone = true;
+    await mount();
+    await openDiff();
+    openChip(screen.getByRole("combobox", { name: "Diff source: Uncommitted" }));
+    fireEvent.click(await screen.findByRole("option", { name: /Turn/ }));
+    openChip(await screen.findByRole("combobox", { name: "File: a.ts" }));
+    fireEvent.click(await screen.findByRole("option", { name: /b\.ts/ }));
+    await waitFor(() =>
+      expect(within(diffLines()).getByRole("button", { name: /Line 1: bnew/ })).toBeTruthy(),
+    );
+    const revert = () => fireEvent.click(screen.getByRole("button", { name: "Revert file" }));
+    const writes = () => mock.requests.filter((request) => request.type === "fs_write");
+
+    mock.disk["b.ts"] = "somebody's\n";
+    revert();
+    await waitFor(() => expect(mock.toasts).toEqual(["b.ts changed since this diff was read"]));
+    expect(writes()).toEqual([]);
+
+    mock.disk["b.ts"] = "bnew turn\n";
+    await waitFor(() => expect(screen.getByRole("button", { name: "Revert file" })).toBeTruthy());
+    revert();
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(writes()[0]).toMatchObject({
+      path: "b.ts",
+      content: "bold turn\n",
+      base_etag: "etag-b.ts",
+    });
+    expect(mock.toasts).toHaveLength(1);
   });
 
   it("follows the editor tab in a Branch review", async () => {
@@ -1566,6 +1694,32 @@ describe("the search panel (ADR-209)", () => {
           .filter((request) => request.type === "fs_search_cancel")
           .map((request) => request.search_id),
       ).toEqual(["search-1"]),
+    );
+  });
+
+  it("leaves its chord to the terminal, which took it for its own find", async () => {
+    await mount();
+    const terminal = document.createElement("textarea");
+    document.body.append(terminal);
+    terminal.addEventListener("keydown", (event) => event.preventDefault());
+    fireEvent.keyDown(terminal, { key: "F", ctrlKey: true, shiftKey: true });
+    await settle();
+    expect(screen.queryByRole("textbox", { name: "Find in workspace" })).toBeNull();
+    terminal.remove();
+  });
+
+  it("leaves an Escape that something inside already took", async () => {
+    await mount();
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true, shiftKey: true });
+    const input = await screen.findByRole("textbox", { name: "Find in workspace" });
+    const take = (event: Event) => event.preventDefault();
+    input.addEventListener("keydown", take);
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: "Find in workspace" })).toBeTruthy();
+    input.removeEventListener("keydown", take);
+    fireEvent.keyDown(input, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("textbox", { name: "Find in workspace" })).toBeNull(),
     );
   });
 });

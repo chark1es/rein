@@ -53,7 +53,12 @@ export function planThreadUndo(
   action: "settle" | "snooze" | "unpin",
   thread?: UndoThreadState | null,
 ): ThreadUndoPlan {
-  if (action === "snooze") return [{ action: "unsnooze" }];
+  // Snoozing a snoozed thread again replaced its time; Undo brings that back.
+  if (action === "snooze") {
+    return thread?.snoozedUntil != null
+      ? [{ action: "snooze", snoozedUntil: thread.snoozedUntil }]
+      : [{ action: "unsnooze" }];
+  }
   const pin: ThreadUndoStep = {
     action: "pin",
     ...(thread?.pinOrderKey != null ? { orderKey: thread.pinOrderKey } : {}),
@@ -88,17 +93,20 @@ export function planThreadUndo(
 /**
  * Runs a plan's steps in order and stops at the first failure. A snooze whose
  * time has already passed is skipped, because the daemon refuses an expired
- * snooze.
+ * snooze; one that is the whole Undo wakes the thread instead, as that time
+ * would have by now.
  */
 export async function executeThreadUndo(
   plan: ThreadUndoPlan,
   execute: (step: ThreadUndoStep) => Promise<boolean>,
   now: () => number = Date.now,
 ): Promise<boolean> {
-  let ok = await execute(plan[0]);
+  const expired = (step: ThreadUndoStep) =>
+    step.action === "snooze" && Date.parse(step.snoozedUntil) <= now();
+  let ok = await execute(expired(plan[0]) ? { action: "unsnooze" } : plan[0]);
   for (const step of plan.slice(1)) {
     if (!ok) return false;
-    if (step.action === "snooze" && Date.parse(step.snoozedUntil) <= now()) continue;
+    if (expired(step)) continue;
     ok = await execute(step);
   }
   return ok;

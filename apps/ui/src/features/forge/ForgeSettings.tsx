@@ -13,6 +13,7 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
 import { type ForgeAccounts, ForgeApi, forgeLabel } from "@/features/forge/store";
 import { EachComputer } from "@/features/settingsScope/ScopedPage";
 import type {
@@ -335,6 +336,9 @@ function AddAccountForm({
           <input
             className="q-input q-mono"
             aria-label={t("forges.add.baseUrlLabel")}
+            spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
             value={baseUrl}
             onChange={(event) => setBaseUrl(event.target.value)}
             placeholder={DEFAULT_BASE[forge]}
@@ -352,6 +356,9 @@ function AddAccountForm({
               className="q-input q-mono"
               autoComplete="username"
               aria-label={t("forges.add.email")}
+              spellCheck={false}
+              autoCapitalize="none"
+              autoCorrect="off"
               value={username}
               onChange={(event) => setUsername(event.target.value)}
               placeholder="you@example.com"
@@ -673,6 +680,7 @@ function ComputerForges({ computer }: { computer: string }) {
   const remove = async (account: ForgeAccount) => {
     try {
       await api(forgeClient).removeAccount(account.account_id);
+      forgetAccountDrafts(account.account_id);
       pushToast({
         title: t("forges.toast.removed", {
           name: account.display_name ?? account.username ?? forgeLabel(account.forge),

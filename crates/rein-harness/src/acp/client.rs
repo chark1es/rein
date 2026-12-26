@@ -2529,28 +2529,42 @@ fn scoped_path(workspace: &Path, requested: &str) -> Result<PathBuf, AcpError> {
         });
     }
 
-    // Resolve symlinks when the target exists; otherwise normalize the parent
-    // so a symlinked directory cannot be used to escape the workspace.
-    if normalized.exists() {
-        let resolved = std::fs::canonicalize(&normalized).map_err(|error| AcpError::Protocol {
-            message: format!("failed to resolve {}: {error}", normalized.display()),
-        })?;
-        if !resolved.starts_with(workspace) {
+    // Links are resolved from the deepest part of the path that exists, so
+    // neither a linked folder above a missing one nor a dangling link leads a
+    // write out of the workspace. A cloned repository can carry both.
+    let failed = |error: std::io::Error| AcpError::Protocol {
+        message: format!("failed to resolve {}: {error}", normalized.display()),
+    };
+    let mut existing = normalized.as_path();
+    let mut missing = Vec::new();
+    while let Err(error) = std::fs::symlink_metadata(existing) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(failed(error));
+        }
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return Err(failed(error));
+        };
+        missing.push(name);
+        existing = parent;
+    }
+    let mut resolved = match std::fs::canonicalize(existing) {
+        Ok(resolved) => resolved,
+        // The entry is there but what it links to is not: writing it would
+        // create the target, wherever that is.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(AcpError::OutsideWorkspace {
                 path: requested.to_string(),
             });
         }
-        return Ok(resolved);
-    }
-    if let Some(parent) = normalized.parent()
-        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
-        && !canonical_parent.starts_with(workspace)
-    {
+        Err(error) => return Err(failed(error)),
+    };
+    if !resolved.starts_with(workspace) {
         return Err(AcpError::OutsideWorkspace {
             path: requested.to_string(),
         });
     }
-    Ok(normalized)
+    resolved.extend(missing.into_iter().rev());
+    Ok(resolved)
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -4346,5 +4360,37 @@ mod tests {
         );
         assert!(scoped_path(&workspace, "../outside").is_err());
         assert!(scoped_path(&workspace, "/etc/passwd").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_paths_follow_links_only_inside_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(root.path()).expect("canonical");
+        let (workspace, outside) = (root.join("ws"), root.join("outside"));
+        std::fs::create_dir_all(workspace.join("real")).expect("workspace");
+        std::fs::create_dir_all(&outside).expect("outside");
+        symlink(&outside, workspace.join("out")).expect("link");
+        symlink(outside.join("missing"), workspace.join("dangling")).expect("link");
+        symlink(workspace.join("real"), workspace.join("in")).expect("link");
+
+        for escape in ["out/new/file", "out/file", "dangling", "dangling/file"] {
+            assert!(
+                matches!(
+                    scoped_path(&workspace, escape),
+                    Err(AcpError::OutsideWorkspace { .. })
+                ),
+                "{escape}"
+            );
+        }
+        assert_eq!(
+            scoped_path(&workspace, "in/new/file").expect("inside"),
+            workspace.join("real/new/file")
+        );
+        assert_eq!(
+            scoped_path(&workspace, "new/nested/file").expect("inside"),
+            workspace.join("new/nested/file")
+        );
     }
 }

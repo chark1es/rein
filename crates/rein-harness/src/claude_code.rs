@@ -80,6 +80,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::stop_gate::StopGate;
 use crate::{
     AttachmentRef, Harness, HarnessError, HarnessEvent, HarnessInstall, HarnessSession,
     SessionSpec, TransportCloseKind, UserInput,
@@ -93,6 +94,7 @@ mod cost_session_tests;
 #[cfg(test)]
 mod env_tests;
 mod goal;
+mod grant;
 mod limit;
 mod private_files;
 pub(crate) mod process;
@@ -102,6 +104,7 @@ mod session_reliability_tests;
 mod subagents;
 mod transcript;
 
+pub use grant::ALLOW_SESSION_OPTION;
 pub use limit::{LimitSignal, detect_limit, parse_reset_time};
 pub use process::StderrRing;
 pub use protocol::{
@@ -225,8 +228,6 @@ fn resume_env(
 }
 
 const MCP_TIMEOUT_MS: u64 = 65 * 60 * 1000;
-const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-const MAX_TOTAL_IMAGE_BYTES: usize = 80 * 1024 * 1024;
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 const STDIN_CHANNEL_CAPACITY: usize = 64;
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -631,6 +632,7 @@ impl Harness for ClaudeCodeHarness {
             shutting_down,
             deliberate_shutdown,
             interrupt_requested,
+            stop_gate: Arc::default(),
             stderr: stderr_ring,
             shared,
             mcp_config,
@@ -638,6 +640,7 @@ impl Harness for ClaudeCodeHarness {
             snapshot_off,
             first_attachments: spec.attachments,
             first_send: true,
+            remembers_grants: false,
             closed: false,
             control_seq: 0,
             fixed_permission_mode: spec.env_overrides.contains_key(ENV_PERMISSION_MODE),
@@ -661,6 +664,7 @@ pub struct ClaudeCodeSession {
     shutting_down: Arc<AtomicBool>,
     deliberate_shutdown: Arc<AtomicBool>,
     interrupt_requested: Arc<AtomicBool>,
+    stop_gate: Arc<StopGate>,
     stderr: StderrRing,
     shared: Arc<Mutex<SharedState>>,
     mcp_config: Option<tempfile::NamedTempFile>,
@@ -671,6 +675,8 @@ pub struct ClaudeCodeSession {
     snapshot_off: bool,
     first_attachments: Vec<AttachmentRef>,
     first_send: bool,
+    /// Whether the person allowed something for the rest of this session.
+    remembers_grants: bool,
     closed: bool,
     control_seq: u64,
     /// The mode is pinned by an explicit environment override, so the thread
@@ -680,6 +686,17 @@ pub struct ClaudeCodeSession {
     /// itself (`EnterPlanMode`, an approved plan); a plan approval and the
     /// next prompt put it back (ADR-156).
     thread_mode: Option<String>,
+}
+
+/// A permission prompt waiting for the person.
+#[derive(Clone, Debug)]
+struct PendingPermission {
+    /// The tool that asks.
+    tool: String,
+    /// The input an approval sends back.
+    input: serde_json::Value,
+    /// What "Allow for this session" remembers, when it was offered.
+    grant: Option<grant::SessionGrant>,
 }
 
 /// State the session exposes from the parser running on the stdout task.
@@ -729,9 +746,8 @@ struct SharedState {
     /// How many prompts rein has written, so the stdout task can tell its
     /// parser a turn of rein's is open before that turn's output arrives.
     prompts_sent: u64,
-    /// Permission prompts waiting for the person, by request id: the tool
-    /// that asks and the input an approval sends back.
-    pending_permissions: HashMap<String, (String, serde_json::Value)>,
+    /// Permission prompts waiting for the person, by request id.
+    pending_permissions: HashMap<String, PendingPermission>,
     /// Prompts rein answered since the stdout task last looked, so its parser
     /// can mark the asking subagent as working again.
     answered_permissions: Vec<String>,
@@ -1045,18 +1061,11 @@ impl ClaudeCodeSession {
                 message: "session is shut down".into(),
             });
         }
-        self.interrupt_requested.store(false, Ordering::SeqCst);
+        self.stop_gate.prepare(&self.interrupt_requested);
         self.restore_thread_mode().await;
-        if self.interrupt_requested.load(Ordering::SeqCst) {
-            return Err(HarnessError::NotSent {
-                harness: self.kind,
-                message: "stopped before sending the prompt".into(),
-            });
-        }
 
         let mut attachments = input.attachments;
         if self.first_send {
-            self.first_send = false;
             attachments.extend(self.first_attachments.iter().cloned());
         }
 
@@ -1066,7 +1075,29 @@ impl ClaudeCodeSession {
         let prompt_uuid = prompt_id
             .filter(|id| !id.trim().is_empty())
             .map(|_| fresh_message_uuid());
-        let frame = build_user_frame(&input.text, &attachments, prompt_uuid.as_deref())?;
+        let frame = user_frame(input.text, attachments, prompt_uuid.clone()).await?;
+        // After the last wait before the write: a Stop during any of them
+        // must keep the prompt from Claude.
+        let (stop_gate, stopped) = (self.stop_gate.clone(), self.interrupt_requested.clone());
+        let kind = self.kind;
+        stop_gate
+            .write(&stopped, self.write_prompt(frame, prompt_uuid))
+            .await
+            .unwrap_or_else(|| {
+                Err(HarnessError::NotSent {
+                    harness: kind,
+                    message: "stopped before sending the prompt".into(),
+                })
+            })
+    }
+
+    /// Records a prompt and queues its frame.
+    async fn write_prompt(
+        &mut self,
+        frame: Vec<u8>,
+        prompt_uuid: Option<String>,
+    ) -> Result<(), HarnessError> {
+        self.first_send = false;
         // The last kept chain entry is the boundary a truncating resume cuts
         // at. It is the previous turn's assistant reply, or the previous prompt
         // itself when that turn wrote none: cutting at an assistant-only
@@ -1136,7 +1167,7 @@ impl HarnessSession for ClaudeCodeSession {
             });
         }
         let id = fresh_message_uuid();
-        let bytes = build_user_frame(&input.text, &input.attachments, Some(&id))?;
+        let bytes = user_frame(input.text, input.attachments, Some(id.clone())).await?;
         let mut frame: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| HarnessError::Protocol {
                 harness: self.kind,
@@ -1154,7 +1185,18 @@ impl HarnessSession for ClaudeCodeSession {
             }
             state.admission.begin(id.clone(), steer_id.to_owned());
         }
-        match self.write_frame(bytes).await {
+        let (stop_gate, stopped) = (self.stop_gate.clone(), self.interrupt_requested.clone());
+        let kind = self.kind;
+        let written = stop_gate
+            .write(&stopped, self.write_frame(bytes))
+            .await
+            .unwrap_or_else(|| {
+                Err(HarnessError::NotSent {
+                    harness: kind,
+                    message: "stopped before sending the steer".into(),
+                })
+            });
+        match written {
             Ok(()) => Ok(crate::SteerWrite::Pending),
             Err(error) => {
                 let held = {
@@ -1219,15 +1261,19 @@ impl HarnessSession for ClaudeCodeSession {
         let kind = self.kind;
         let sender = self.stdin_tx.as_ref()?.downgrade();
         let interrupt_requested = self.interrupt_requested.clone();
+        let stop_gate = self.stop_gate.clone();
         let shared = self.shared.clone();
         let completion = self.completion.clone();
         Some(crate::InterruptHandle::new(move || {
             let interrupt_requested = interrupt_requested.clone();
+            let stop_gate = stop_gate.clone();
             let sender = sender.upgrade();
             let shared = shared.clone();
             let completion = completion.as_ref().and_then(|tx| tx.upgrade());
             async move {
-                interrupt_requested.store(true, Ordering::SeqCst);
+                // Sent to Claude either way: it can be running a turn it
+                // began by itself while rein's prompt is prepared.
+                stop_gate.stop(&interrupt_requested);
                 // The turn already ended and only a steer kept its result.
                 // A Stop drops what Claude has not read yet (T3 marks it
                 // cancelled), so the held result settles the turn now
@@ -1272,7 +1318,7 @@ impl HarnessSession for ClaudeCodeSession {
                 message: "session is shut down".into(),
             });
         }
-        let Some((tool, input)) = lock(&self.shared)
+        let Some(PendingPermission { tool, input, grant }) = lock(&self.shared)
             .pending_permissions
             .get(approval_id)
             .cloned()
@@ -1285,6 +1331,12 @@ impl HarnessSession for ClaudeCodeSession {
             });
         };
         let restore = self.mode_after_plan();
+        let remember = grant
+            .filter(|_| decision == ApprovalDecision::Approve)
+            .filter(|_| option_id == Some(ALLOW_SESSION_OPTION))
+            .map(|grant| grant.updates);
+        // Set before the write: a lost reply may still have reached Claude.
+        self.remembers_grants |= remember.is_some();
         let frame = permission_answer(
             approval_id,
             decision,
@@ -1293,6 +1345,7 @@ impl HarnessSession for ClaudeCodeSession {
                 input,
                 answer: option_id,
                 restore_mode: restore.as_deref(),
+                remember,
             },
         );
         self.write_frame(encode_frame(&frame)?).await?;
@@ -1362,6 +1415,14 @@ impl HarnessSession for ClaudeCodeSession {
         .await?;
         lock(&self.shared).permission_mode = Some(mode_for_runtime(mode).to_owned());
         self.thread_mode = Some(mode_for_runtime(mode).to_owned());
+        // Claude keeps its remembered permissions in plan mode, and would
+        // change files without asking. A fresh session has none.
+        if mode == RuntimeMode::Plan && self.remembers_grants {
+            return Err(HarnessError::Deferred {
+                harness: self.kind,
+                feature: "plan mode without this session's remembered permissions".into(),
+            });
+        }
         Ok(())
     }
 
@@ -1698,9 +1759,14 @@ fn spawn_stdout_reader(
                     match event {
                         HarnessEvent::ApprovalRequested { approval_id, .. } => {
                             if let Some((tool, input)) = parser.permission_request(approval_id) {
+                                let pending = PendingPermission {
+                                    tool: tool.to_owned(),
+                                    input: input.clone(),
+                                    grant: parser.session_grant(approval_id).cloned(),
+                                };
                                 state
                                     .pending_permissions
-                                    .insert(approval_id.clone(), (tool.to_owned(), input.clone()));
+                                    .insert(approval_id.clone(), pending);
                             }
                         }
                         HarnessEvent::ApprovalWithdrawn { approval_id } => {
@@ -2068,8 +2134,10 @@ fn spawn_supervisor(
 /// Images become native `base64` blocks (with the absolute path also stated in
 /// the prompt text, so the model can refer to the file); every other
 /// attachment is delivered as a path reference, which is the matrix in
-/// ADR-008. An unreadable or oversized image silently degrades to the path
-/// reference rather than failing the turn.
+/// ADR-008. A large image is fitted for its block, and one that is unreadable
+/// or in a format Claude does not take degrades to the path reference rather
+/// than failing this turn and every later one (ADR-253). Blocking when there
+/// are images: it decodes them.
 pub fn build_user_frame(
     text: &str,
     attachments: &[AttachmentRef],
@@ -2078,22 +2146,16 @@ pub fn build_user_frame(
     let mut blocks = Vec::new();
     let mut path_lines = Vec::new();
     let mut native_blocks = Vec::new();
-    let mut total_image_bytes = 0usize;
+    let mut images = crate::attachments::ImageBudget::default();
 
     for attachment in attachments {
-        let media_type = crate::attachments::media_type(attachment);
-        if media_type.starts_with("image/")
-            && let Ok(bytes) = std::fs::read(&attachment.path)
-            && bytes.len() <= MAX_IMAGE_BYTES
-            && total_image_bytes.saturating_add(bytes.len()) <= MAX_TOTAL_IMAGE_BYTES
-        {
-            total_image_bytes = total_image_bytes.saturating_add(bytes.len());
+        if let Some(image) = images.take(attachment) {
             native_blocks.push(json!({
                 "type": "image",
                 "source": {
                     "type": "base64",
-                    "media_type": media_type,
-                    "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    "media_type": image.media_type,
+                    "data": base64::engine::general_purpose::STANDARD.encode(&image.bytes),
                 }
             }));
         }
@@ -2124,6 +2186,18 @@ pub fn build_user_frame(
     encode_frame(&frame)
 }
 
+/// [`build_user_frame`], off the async workers while it reads images.
+async fn user_frame(
+    text: String,
+    attachments: Vec<AttachmentRef>,
+    prompt_id: Option<String>,
+) -> Result<Vec<u8>, HarnessError> {
+    crate::attachments::build_off_thread(HarnessKind::ClaudeCode, attachments, move |attachments| {
+        build_user_frame(&text, attachments, prompt_id.as_deref())
+    })
+    .await
+}
+
 /// Encodes one stream-json frame, including its trailing newline.
 fn encode_frame(frame: &serde_json::Value) -> Result<Vec<u8>, HarnessError> {
     let mut bytes = serde_json::to_vec(frame).map_err(|error| HarnessError::Protocol {
@@ -2151,6 +2225,8 @@ struct Ask<'a> {
     /// The mode an approved plan hands back to, when it is not the CLI's
     /// own choice (`default`).
     restore_mode: Option<&'a str>,
+    /// The rules Claude keeps for the session with an approval (ADR-253).
+    remember: Option<Vec<serde_json::Value>>,
 }
 
 fn permission_answer(
@@ -2200,10 +2276,13 @@ fn permission_answer(
                 None => "The person wants to keep planning. Ask what to change, or revise the plan and present it again with ExitPlanMode.".to_owned(),
             },
         }),
-        (ApprovalDecision::Approve, _) => json!({
-            "behavior": "allow",
-            "updatedInput": input,
-        }),
+        (ApprovalDecision::Approve, _) => {
+            let mut response = json!({ "behavior": "allow", "updatedInput": input });
+            if let Some(rules) = &ask.remember {
+                response["updatedPermissions"] = json!(rules);
+            }
+            response
+        }
         (ApprovalDecision::Deny, _) => json!({
             "behavior": "deny",
             "message": "The person denied this tool call. Do not retry it; continue without it or ask them.",
@@ -2717,9 +2796,10 @@ mod tests {
     fn image_attachments_become_native_base64_blocks() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("shot.png");
-        std::fs::write(&path, [0x89, b'P', b'N', b'G']).expect("write");
+        image::GrayImage::new(1, 1).save(&path).expect("write");
+        let bytes = std::fs::read(&path).expect("read");
         let attachment = AttachmentRef {
-            id: AttachmentId::from_content(&[0x89, b'P', b'N', b'G']),
+            id: AttachmentId::from_content(&bytes),
             path,
             media_type: "image/png".into(),
         };
@@ -2734,7 +2814,39 @@ mod tests {
         );
         assert_eq!(blocks[1]["type"], "image");
         assert_eq!(blocks[1]["source"]["media_type"], "image/png");
-        assert_eq!(blocks[1]["source"]["data"], "iVBORw==");
+        assert_eq!(
+            blocks[1]["source"]["data"],
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        );
+    }
+
+    #[test]
+    fn an_image_claude_cannot_read_is_a_path_reference() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let attachments: Vec<AttachmentRef> = [
+            ("photo.heic", "image/heif", b"ftypheic".as_slice()),
+            ("logo.svg", "image/svg+xml", b"<svg/>".as_slice()),
+            ("broken.png", "image/png", b"\x89PNG".as_slice()),
+        ]
+        .into_iter()
+        .map(|(name, media_type, bytes)| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, bytes).expect("write");
+            AttachmentRef {
+                id: AttachmentId::from_content(bytes),
+                path,
+                media_type: media_type.into(),
+            }
+        })
+        .collect();
+        let frame = build_user_frame("look", &attachments, None).expect("frame");
+        let value: serde_json::Value = serde_json::from_slice(&frame).expect("json");
+        let blocks = value["message"]["content"].as_array().expect("blocks");
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        let text = blocks[0]["text"].as_str().expect("text");
+        for name in ["photo.heic", "logo.svg", "broken.png"] {
+            assert!(text.contains(name), "{text}");
+        }
     }
 
     #[test]
@@ -3349,6 +3461,7 @@ done
             shutting_down: Arc::new(AtomicBool::new(false)),
             deliberate_shutdown: Arc::new(AtomicBool::new(false)),
             interrupt_requested: Arc::new(AtomicBool::new(false)),
+            stop_gate: Arc::default(),
             stderr: StderrRing::new(),
             shared: Arc::new(Mutex::new(SharedState::new())),
             mcp_config: None,
@@ -3356,6 +3469,7 @@ done
             snapshot_off: false,
             first_attachments: Vec::new(),
             first_send: false,
+            remembers_grants: false,
             closed: false,
             control_seq: 0,
             fixed_permission_mode: false,
@@ -3377,6 +3491,41 @@ done
             matches!(error, HarnessError::NotSent { .. }),
             "a frame the writer never accepted is not an uncertain transport failure: {error:?}"
         );
+        session.shutdown().await.expect("shutdown");
+    }
+
+    /// A Stop while the prompt's images are read keeps it from Claude, and
+    /// the start attachments stay for the next prompt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_while_attachments_are_prepared_writes_no_prompt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let slow = dir.path().join("photo.png");
+        crate::test_scripts::hold_reader(&slow);
+        let (stdin_tx, mut stdin) = mpsc::channel(8);
+        let mut session = closed_session();
+        session.stdin_tx = Some(stdin_tx);
+        session.first_send = true;
+        let stop = session.interrupt_handle().expect("a handle");
+        let mut send = session.send(UserInput {
+            text: "hello".into(),
+            attachments: vec![AttachmentRef {
+                id: "blob-1".to_string().into(),
+                path: slow.clone(),
+                media_type: "image/png".into(),
+            }],
+        });
+        assert!(futures::poll!(send.as_mut()).is_pending());
+        stop.interrupt().await.expect("stop");
+        let release = crate::test_scripts::let_go(&slow);
+        let error = send.await.expect_err("stopped before the write");
+        assert!(matches!(error, HarnessError::NotSent { .. }), "{error:?}");
+        release.join().expect("release");
+        assert!(session.first_send);
+        assert!(!lock(&session.shared).prompt_open);
+        let frame = stdin.try_recv().expect("the interrupt");
+        assert!(String::from_utf8_lossy(&frame).contains("interrupt"));
+        assert!(stdin.try_recv().is_err(), "no prompt was written");
         session.shutdown().await.expect("shutdown");
     }
 
@@ -4606,6 +4755,7 @@ done
             input,
             answer,
             restore_mode: None,
+            remember: None,
         }
     }
 
@@ -4622,6 +4772,25 @@ done
         assert_eq!(approve["response"]["request_id"], "r1");
         assert_eq!(approve["response"]["response"]["behavior"], "allow");
         assert_eq!(approve["response"]["response"]["updatedInput"], input);
+        assert!(
+            approve["response"]["response"]
+                .get("updatedPermissions")
+                .is_none(),
+            "a plain approval is for this call only"
+        );
+        let rules = vec![json!({ "type": "addRules", "destination": "session" })];
+        let remembered = permission_answer(
+            "r1",
+            ApprovalDecision::Approve,
+            &Ask {
+                remember: Some(rules.clone()),
+                ..ask("Write", input.clone(), None)
+            },
+        );
+        assert_eq!(
+            remembered["response"]["response"]["updatedPermissions"],
+            json!(rules)
+        );
         let deny = permission_answer(
             "r1",
             ApprovalDecision::Deny,

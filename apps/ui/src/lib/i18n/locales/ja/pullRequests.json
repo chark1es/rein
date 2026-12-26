@@ -53,7 +53,6 @@
   "reviewChip": {
     "changes_requested": "変更要求あり",
     "approved": "承認済み",
-    "pending": "レビュー依頼中",
     "commented": "レビューコメントあり"
   },
   "mergeable": {
@@ -72,6 +71,7 @@
     "noAccount": "このリポジトリに一致する {{forge}} アカウントがありません",
     "title": "{{branch}} からプルリクエストを作成",
     "description": "デーモンが必要に応じてスレッドのブランチをプッシュし、{{forge}} でリクエストを作成します。",
+    "thread": "スレッド",
     "titleField": "タイトル",
     "titleLabel": "プルリクエストのタイトル",
     "base": "ベースブランチ",
@@ -80,7 +80,9 @@
     "submit": "プルリクエストを作成",
     "submitting": "作成中…",
     "opened": "{{repo}}#{{number}} を作成しました。",
-    "failed": "プルリクエストを作成できませんでした。"
+    "failed": "プルリクエストを作成できませんでした。",
+    "moved": "このスレッドのブランチはもう {{branch}} ではありません。作成元のスレッドを選んでください。入力した内容は残っています。",
+    "movedNoThread": "このスレッドのブランチはもう {{branch}} ではなく、ここでプルリクエストを作成できるスレッドがほかにありません。入力した内容は残っています。"
   },
   "detail": {
     "label": "プルリクエスト",
@@ -172,6 +174,7 @@
     "watching": "このプルリクエストをウォッチ中",
     "agentThread": "エージェントのスレッド",
     "noAgentThread": "このリポジトリでスレッドを開くと、レビューをエージェントに渡せます。",
+    "chooseThread": "スレッドを選択",
     "handPr": "PR をエージェントに渡す",
     "noAccount": "このホストに一致するアカウントがありません。",
     "addOne": "追加する"
@@ -186,7 +189,8 @@
     "openThreadFirstBody": "PR を受け取るには、エージェントにワークスペース、harness、モデルが必要です。",
     "handed": "#{{number}} を {{title}} に渡しました。",
     "handedBody": "エージェントは PR のコンテキストを持って開始し、承認なしにプッシュしません。",
-    "handFailed": "PR をエージェントに渡せませんでした。"
+    "handFailed": "PR をエージェントに渡せませんでした。",
+    "openThread": "スレッドを開く"
   },
   "linked": {
     "items": "リンクされた項目",

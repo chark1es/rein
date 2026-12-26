@@ -160,7 +160,7 @@ rotated the path or removed the webhook starts nothing.
 | Running | A step is running. |
 | Needs you | An `ask` step is waiting. It shows at the top of the page and in the run, and raises a desktop or browser notification when **Settings → Notifications → Approvals** is on. |
 | Done / Stopped | Every step finished, or a `stop` step ended it. |
-| Failed | A step failed or was interrupted. **Retry step** runs that step again and keeps every earlier result. |
+| Failed | A step failed or was interrupted. A failed agent step repeats the error its turn ended with, such as an expired sign-in. **Retry step** runs that step again and keeps every earlier result. |
 | Cancelled | You cancelled it: a running command and everything it started is ended, and an agent's turn is stopped. Its slot goes to the next run only once the turn has really ended; if the agent's turn will not stop, the run says so and rein keeps trying. A turn paused at a usage limit has its auto-resume cancelled. |
 
 A run carries out the definition it started with, even if you edit or delete the file meanwhile;
@@ -193,9 +193,10 @@ Runs only move while the computer that runs them is on.
 
 ## Command line
 
-`reind workflow` talks to the running daemon on this computer. It sends the local access token only
-to a loopback address (a wildcard `--bind` is reached through `127.0.0.1` or `::1`), and says so if
-the daemon is too old for workflows:
+`reind workflow` talks to the running daemon on this computer. It finds the daemon through the data
+folder (`--data-dir`), whatever port it is on, and sends the local access token only after checking that
+your own reind listens there, on `127.0.0.1` or `::1`. It says so if none runs, or if the daemon is too
+old for workflows:
 
 ```sh
 reind workflow list                       # definitions, with file errors

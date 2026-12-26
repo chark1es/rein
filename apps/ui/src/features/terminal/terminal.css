@@ -6,6 +6,8 @@
   overflow: hidden;
   background: var(--bg-sunk);
   font-size: 12px;
+  /* A finger scrolls the output through touch-scroll.ts. */
+  touch-action: none;
 }
 
 .terminal-surface .xterm {

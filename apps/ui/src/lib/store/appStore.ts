@@ -66,7 +66,7 @@ import type {
   EventEnvelope,
   ReadyInfo,
 } from "@/lib/client/types";
-import { drafts, moveLocalThreadDraft } from "@/lib/drafts";
+import { belowDraft, drafts, moveLocalThreadDraft } from "@/lib/drafts";
 import { type HostSwitches, onHostSwitchNews, withConnectSwitches } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -75,6 +75,7 @@ import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
+import { composerShown } from "@/lib/shownComposers";
 import { tellComputerNamed } from "@/lib/store/computerNamed";
 import { applyTerminalTheme } from "@/lib/terminalTheme";
 import { applyAppearance, themeColorFor } from "@/lib/theme/appearance";
@@ -243,19 +244,23 @@ export type UiState = {
    */
   panelMaximized: boolean;
   /**
-   * A prompt a rewind returned, waiting for its composer to adopt it.
+   * Prompts a rewind returned and words added to a thread, waiting for that
+   * thread's composer to adopt them, oldest first.
    *
-   * The draft that was already in the box stays above it; the token lets the
-   * composer consume exactly one restore and lets a newer one win.
+   * The draft that was already in the box stays above them; the token lets the
+   * composer consume each one exactly once.
    */
-  composerRestore: {
-    threadId: ThreadId;
-    token: number;
-    prompt: string;
-    attachments: Attachment[];
-  } | null;
+  composerRestores: ComposerRestore[];
   pendingRouteFocus: boolean;
   layout: LayoutState;
+};
+
+/** Words and files handed to one thread's composer. */
+export type ComposerRestore = {
+  threadId: ThreadId;
+  token: number;
+  prompt: string;
+  attachments: Attachment[];
 };
 
 const LAYOUT_KEY = "rein.layout";
@@ -304,14 +309,78 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
     : fallback;
 }
 
+/** How long a pane's width has to rest before it is saved. */
+const LAYOUT_WRITE_DELAY_MS = 250;
+
+/** What this window changed in its layout and has not saved yet. */
+let unsavedLayout: Partial<LayoutState> = {};
+let layoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Remembers what `layout` changes in the one on screen. Call it before the
+ * state takes `layout`.
+ *
+ * Another window has its own copy, read when it opened: only the changed
+ * fields (and folders) go into what is stored now, so its folders and widths
+ * stay (ADR-261). A pane being dragged changes its width with every pointer
+ * move and is saved once it rests.
+ */
 function writeLayout(layout: LayoutState): void {
+  const { closedProjects: shownFolders, ...shown } = getState().ui.layout;
+  const { closedProjects: folders, ...fields } = layout;
+  // The view (Thread/IDE) is a per-visit choice; the rest of the shell is
+  // remembered the way the prototype remembers panel and width.
+  const changed = (Object.keys(fields) as (keyof typeof fields)[]).filter(
+    (key) => key !== "view" && fields[key] !== shown[key],
+  );
+  const toggled = Object.keys({ ...shownFolders, ...folders }).filter(
+    (key) => folders[key] !== shownFolders[key],
+  );
+  if (changed.length === 0 && toggled.length === 0) return;
+  unsavedLayout = {
+    ...unsavedLayout,
+    ...Object.fromEntries(changed.map((key) => [key, fields[key]])),
+    closedProjects: {
+      ...unsavedLayout.closedProjects,
+      ...Object.fromEntries(toggled.map((key) => [key, folders[key] === true])),
+    },
+  };
+  const resizing =
+    toggled.length === 0 && changed.every((key) => key === "sidebarWidth" || key === "panelWidth");
+  if (!resizing) {
+    saveLayout();
+    return;
+  }
+  if (layoutTimer !== null) clearTimeout(layoutTimer);
+  layoutTimer = setTimeout(saveLayout, LAYOUT_WRITE_DELAY_MS);
+}
+
+/** Puts this window's unsaved changes into the layout stored now. */
+function saveLayout(): void {
+  if (layoutTimer !== null) clearTimeout(layoutTimer);
+  layoutTimer = null;
+  const { closedProjects: toggled = {}, ...fields } = unsavedLayout;
+  if (Object.keys(fields).length === 0 && Object.keys(toggled).length === 0) return;
+  unsavedLayout = {};
+  const stored = readLayout();
+  const closedProjects = { ...stored.closedProjects };
+  for (const [key, closed] of Object.entries(toggled)) {
+    if (closed) closedProjects[key] = true;
+    else delete closedProjects[key];
+  }
   try {
-    // The view (Thread/IDE) is a per-visit choice; the rest of the shell is
-    // remembered the way the prototype remembers panel and width.
-    window.localStorage.setItem(LAYOUT_KEY, JSON.stringify({ ...layout, view: "thread" }));
+    window.localStorage.setItem(
+      LAYOUT_KEY,
+      JSON.stringify({ ...stored, ...fields, closedProjects, view: "thread" }),
+    );
   } catch {
     // Layout memory is a convenience; the session still works without it.
   }
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  // A window closed right after a drag keeps its width.
+  window.addEventListener("pagehide", saveLayout);
 }
 
 export type PendingCreate = {
@@ -600,7 +669,7 @@ function createInitialState(): AppState {
       preview: null,
       previewExpanded: false,
       panelMaximized: false,
-      composerRestore: null,
+      composerRestores: [],
       pendingRouteFocus: true,
       layout: {
         ...readLayout(),
@@ -1879,15 +1948,12 @@ export function toggleTerminal(): void {
 
 export function requestFilesFocus(): void {
   const state = getState();
+  const layout = claimPanelRoom({ ...state.ui.layout, panelOpen: true, panelTab: "files" });
+  writeLayout(layout);
   setState({
     ...state,
-    ui: {
-      ...state.ui,
-      layout: claimPanelRoom({ ...state.ui.layout, panelOpen: true, panelTab: "files" }),
-      focusFilesNonce: state.ui.focusFilesNonce + 1,
-    },
+    ui: { ...state.ui, layout, focusFilesNonce: state.ui.focusFilesNonce + 1 },
   });
-  writeLayout(getState().ui.layout);
 }
 
 /**
@@ -5717,9 +5783,9 @@ export async function runBulkThreadAction(
         case "snooze": {
           if (!options.until) break;
           const claim = claimThreadUndo("snooze", id);
+          const plan = planThreadUndo("snooze", undoState(id));
           ok = await sendSnooze(id, options.until, undefined, report);
-          if (ok)
-            undos.push({ action: "snoozed", claim, undo: undoWith(id, planThreadUndo("snooze")) });
+          if (ok) undos.push({ action: "snoozed", claim, undo: undoWith(id, plan) });
           else claim.finish();
           break;
         }
@@ -5826,13 +5892,10 @@ export function toggleSettle(threadId: ThreadId): void {
 export async function snoozeThread(threadId: ThreadId, until: string): Promise<boolean> {
   const fixed = fixedThreadId(threadId);
   const claim = claimThreadUndo("snooze", threadId);
+  const plan = planThreadUndo("snooze", undoState(threadId));
   const ok = await sendSnooze(threadId, until);
   if (ok) {
-    showUndoNotice({
-      action: "snoozed",
-      claim,
-      undo: undoWith(fixed, planThreadUndo("snooze")),
-    });
+    showUndoNotice({ action: "snoozed", claim, undo: undoWith(fixed, plan) });
   } else {
     claim.finish();
   }
@@ -6261,12 +6324,13 @@ export function pendingApprovalKind(
   return null;
 }
 
+/** Sends an answer; true once the daemon has taken it, false when it failed or may not have arrived. */
 export async function respondApproval(
   threadId: ThreadId,
   approvalId: string,
   decision: ApprovalDecision,
   optionId?: string | null,
-): Promise<void> {
+): Promise<boolean> {
   // The answer goes to the thread's own computer and its card is marked
   // there (ADR-115), whichever computer is in front when the answer lands.
   const { key, threadId: own, client: app } = threadTarget(threadId);
@@ -6283,7 +6347,7 @@ export async function respondApproval(
         },
       };
     });
-  if (!app || !sliceFor(key)?.logs[own]) return;
+  if (!app || !sliceFor(key)?.logs[own]) return false;
   markApproval("sending");
 
   try {
@@ -6296,25 +6360,26 @@ export async function respondApproval(
       decision,
       option_id: optionId ?? null,
     });
+    return true;
   } catch (error) {
     // Written, but no reply came back: the answer may have arrived. The card
     // says so and stays answerable, and the replayed `approval_resolved`
     // settles it if it did, so no failure is reported (ADR-210).
     if (outcomeUnknown(error) && !neverDispatched(error)) {
       markApproval("unclear");
-      return;
+      return false;
     }
     const proto = toProtoError(error);
     // The daemon sent it to the agent and no confirmation came back (an
     // OpenCode reply whose response timed out): the same unknown outcome.
     if (proto.code === "delivery_unclear") {
       markApproval("unclear");
-      return;
+      return false;
     }
     // The replayed `approval_resolved` already settled the card (an answer
     // that landed before a daemon restart forgot it): nothing failed that the
     // person can still act on, so nothing is said.
-    if (sliceFor(key)?.logs[own]?.approvals[approvalId]?.status === "resolved") return;
+    if (sliceFor(key)?.logs[own]?.approvals[approvalId]?.status === "resolved") return false;
     markApproval("error");
     pushToast({
       variant: "error",
@@ -6332,6 +6397,7 @@ export async function respondApproval(
         ),
       ]),
     });
+    return false;
   }
 }
 
@@ -6371,7 +6437,7 @@ function rewindFailedTitle(title: string | undefined): string {
 /**
  * Edits an earlier prompt: the daemon removes it and everything after it.
  *
- * On success the prompt and its attachments wait in `ui.composerRestore`, and
+ * On success the prompt and its attachments wait in `ui.composerRestores`, and
  * the composer keeps whatever draft was already there above them.
  */
 export async function rewindThread(
@@ -6391,21 +6457,10 @@ export async function rewindThread(
     });
     if (response.type !== "rewound") return null;
     const prompt = response.prompt;
-    composerRestoreToken += 1;
+    // Another computer may be in front by now: the thread is still this one.
+    handToComposer(key === null ? own : idOn(key, own), prompt.prompt, prompt.attachments);
     const current = getState();
-    setState({
-      ...current,
-      ui: {
-        ...current.ui,
-        composerRestore: {
-          threadId,
-          token: composerRestoreToken,
-          prompt: prompt.prompt,
-          attachments: prompt.attachments,
-        },
-        focusComposerNonce: current.ui.focusComposerNonce + 1,
-      },
-    });
+    setUi({ focusComposerNonce: current.ui.focusComposerNonce + 1 });
     // Say what the harness really did, not what the thread row advertises: the
     // answer names the method the daemon recorded for this cut.
     const harness = current.threads[threadId]?.harness;
@@ -6434,22 +6489,54 @@ export async function rewindThread(
 }
 
 /**
+ * Hands words and files to a thread's composer, which adopts them once. With
+ * no composer on screen for it, the words go to the stored draft at once, so
+ * a reload or a second hand-over loses none; only files wait for the composer.
+ * True when its composer takes them now.
+ */
+function handToComposer(threadId: ThreadId, prompt: string, attachments: Attachment[]): boolean {
+  const thread = summaryOf(threadId);
+  const own = splitThreadId(threadId).threadId;
+  const shown = thread === undefined || composerShown(thread.host, own);
+  if (!shown && prompt) {
+    drafts.writeThreadDraft(
+      thread.host,
+      own,
+      belowDraft(drafts.readThreadDraft(thread.host, own), prompt),
+    );
+    prompt = "";
+  }
+  if (prompt || attachments.length > 0) {
+    composerRestoreToken += 1;
+    const waiting = { threadId: own, token: composerRestoreToken, prompt, attachments };
+    setUi({ composerRestores: [...getState().ui.composerRestores, waiting] });
+  }
+  return shown;
+}
+
+/**
  * Adds `text` below a thread's draft, through the same hand-off a rewind uses:
- * its composer adopts it once, focused with the caret after it. "Quote in
- * composer" puts a quoted selection there this way (ADR-110).
+ * its composer adopts it, focused with the caret after it. "Quote in composer"
+ * puts a quoted selection there this way (ADR-110). Where no composer shows
+ * the thread (the IDE), a toast says where the words went.
  */
 export function appendToComposer(threadId: ThreadId, text: string): void {
-  composerRestoreToken += 1;
-  setUi({
-    composerRestore: { threadId, token: composerRestoreToken, prompt: text, attachments: [] },
+  if (!handToComposer(threadId, text, [])) toastAddedToDraft();
+}
+
+/** Says that words went to a draft that is not on screen. */
+export function toastAddedToDraft(): void {
+  pushToast({
+    title: i18n.t("shell:composerToasts.addedToDraft.title"),
+    description: i18n.t("shell:composerToasts.addedToDraft.description"),
   });
 }
 
-/** Marks one restored prompt as adopted by its composer. */
+/** Marks one hand-over as adopted by its composer. */
 export function consumeComposerRestore(token: number): void {
-  const state = getState();
-  if (state.ui.composerRestore?.token !== token) return;
-  setState({ ...state, ui: { ...state.ui, composerRestore: null } });
+  const waiting = getState().ui.composerRestores;
+  const left = waiting.filter((restore) => restore.token !== token);
+  if (left.length !== waiting.length) setUi({ composerRestores: left });
 }
 
 /** The prompt and everything after it leave the active thread. */

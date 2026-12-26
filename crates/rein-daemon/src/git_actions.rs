@@ -18,13 +18,16 @@
 //!   has no side effects and cannot block or slow the open;
 //! - a push is never forced.
 
+use std::collections::{BTreeSet, HashSet};
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rein_protocol::{
     ForgeRepoRef, GitChangeSet, GitCommitResult, GitOperation, GitPrCandidate, GitPushResult,
-    GitPushTarget, GitTarget, GitThreadStatus, ProtoError, ProtoErrorCode, ThreadId,
+    GitPushTarget, GitRename, GitTarget, GitThreadStatus, MAX_GIT_PATHS, ProtoError,
+    ProtoErrorCode, ThreadId,
 };
 
 use crate::coalesce::Coalescer;
@@ -265,6 +268,21 @@ impl GitActionError {
     }
 }
 
+impl GitActionError {
+    /// The same failure with one more sentence about what it left behind.
+    fn with_note(self, note: &str) -> Self {
+        let add = |message: String| format!("{message}\n{note}");
+        match self {
+            Self::InvalidRequest(message) => Self::InvalidRequest(add(message)),
+            Self::Conflict(message) => Self::Conflict(add(message)),
+            Self::Unauthorized(message) => Self::Unauthorized(add(message)),
+            Self::Git(message) => Self::Git(add(message)),
+            Self::Local(message) => Self::Local(add(message)),
+            Self::Locked { .. } => Self::Conflict(add(self.to_string())),
+        }
+    }
+}
+
 impl From<GitActionError> for ProtoError {
     fn from(error: GitActionError) -> Self {
         error.into_proto()
@@ -338,17 +356,186 @@ pub struct RepoNaming {
     pub hosts: rein_forge::ForgeHosts,
     /// The fork Labs switch.
     pub fork_prs: bool,
+    /// The prefix this computer gives a new thread's branch, for the branch
+    /// a status suggests ([`suggest_branch`]).
+    pub branch_prefix: String,
 }
 
 /// [`status`] with the push target's forge repository named, from the
-/// forge host table.
+/// forge host table. A thread whose worktree was removed answers how it can
+/// come back instead (ADR-264).
 pub async fn status_with_repo(
     manager: &Arc<ThreadManager>,
     thread_id: &ThreadId,
     naming: RepoNaming,
 ) -> Result<GitThreadStatus, GitActionError> {
+    if let Some(missing) = manager.missing_worktree(thread_id).await {
+        return Ok(GitThreadStatus {
+            missing_worktree: Some(missing),
+            ..GitThreadStatus::default()
+        });
+    }
     let workspace = workspace(manager, thread_id).await?;
-    status_coalesced(workspace, naming).await
+    status_for(manager, thread_id, workspace, naming).await
+}
+
+/// A fresh, named status of `workspace` with a branch suggested for the
+/// thread. The read is shared between the checkout's threads; the suggestion,
+/// from this thread's title, is not.
+async fn status_for(
+    manager: &Arc<ThreadManager>,
+    thread_id: &ThreadId,
+    workspace: PathBuf,
+    naming: RepoNaming,
+) -> Result<GitThreadStatus, GitActionError> {
+    let prefix = naming.branch_prefix.clone();
+    let mut status = status_coalesced(workspace.clone(), naming).await?;
+    let title = manager
+        .thread_summary(thread_id)
+        .await
+        .map(|summary| summary.title)
+        .unwrap_or_default();
+    blocking(move || {
+        status.suggested_branch = suggest_branch(&workspace, &status, &prefix, &title);
+        Ok(status)
+    })
+    .await
+}
+
+/// A free name for a branch to leave the default branch on: the pull request
+/// a push to that branch would skip needs one. `None` anywhere else, so a
+/// status on a feature branch costs nothing more.
+fn suggest_branch(
+    workspace: &Path,
+    status: &GitThreadStatus,
+    prefix: &str,
+    title: &str,
+) -> Option<String> {
+    let branch = status.branch.as_deref()?;
+    let target = status.push_target.as_ref()?;
+    let on_default = target.counts_unknown
+        || target.default_branch.as_deref() == Some(branch)
+        || status.default_branch.as_deref() == Some(branch);
+    if !on_default || status.operation.is_some() {
+        return None;
+    }
+    let remote = format!("refs/remotes/{}/", target.remote);
+    let refs = git_opt(
+        workspace,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/",
+            &remote,
+        ],
+        STATUS_TIMEOUT,
+    )?;
+    // A name only the remote has is taken too: a push would land on it.
+    let taken = refs
+        .lines()
+        .filter_map(|name| {
+            name.strip_prefix("refs/heads/")
+                .or_else(|| name.strip_prefix(&remote))
+        })
+        .collect();
+    crate::worktrees::create::suggested_branch(prefix, title, &taken)
+}
+
+/// Refuses to move a checkout's files while a turn runs in it: an agent there
+/// would go on from files it has not seen. `except` is a thread whose own
+/// turn does not count. A turn that starts right after this is not covered.
+async fn refuse_busy_checkout(
+    manager: &Arc<ThreadManager>,
+    workspace: &Path,
+    except: Option<&ThreadId>,
+    then: &'static str,
+) -> Result<(), GitActionError> {
+    let running = manager.running_workspaces(except).await;
+    let workspace = workspace.to_path_buf();
+    blocking(move || {
+        // Compared by checkout: a thread may work in a subfolder of it, and a
+        // linked worktree may sit inside another checkout's folder.
+        let checkout = |path: &Path| git::toplevel_within(path, STATUS_TIMEOUT);
+        let busy = !running.is_empty()
+            && checkout(&workspace).is_some_and(|here| {
+                running
+                    .iter()
+                    .any(|path| checkout(Path::new(path)).as_ref() == Some(&here))
+            });
+        if busy {
+            return Err(GitActionError::Conflict(format!(
+                "an agent is working in this checkout; wait for its turn to end, then {then}"
+            )));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Fetches what a status counts against, when that is due, and reads the
+/// status again. A fetch that fails is not an error: the status then says
+/// what git last knew, as it always did.
+pub async fn fetch(
+    manager: &Arc<ThreadManager>,
+    thread_id: &ThreadId,
+    naming: RepoNaming,
+) -> Result<GitThreadStatus, GitActionError> {
+    let workspace = workspace(manager, thread_id).await?;
+    let dir = workspace.clone();
+    blocking(move || {
+        fetch_when_due(&dir);
+        Ok(())
+    })
+    .await?;
+    status_for(manager, thread_id, workspace, naming).await
+}
+
+/// Fast-forwards the current branch to the remote branch it is pushed to.
+///
+/// With `expect`, nothing is fetched or moved unless the workspace still
+/// matches it.
+pub async fn pull(
+    manager: &Arc<ThreadManager>,
+    thread_id: &ThreadId,
+    expect: Option<GitTarget>,
+    naming: RepoNaming,
+) -> Result<GitThreadStatus, GitActionError> {
+    let workspace = workspace(manager, thread_id).await?;
+    refuse_busy_checkout(manager, &workspace, None, "pull again").await?;
+    let dir = workspace.clone();
+    blocking(move || pull_blocking(&dir, expect.as_ref())).await?;
+    status_for(manager, thread_id, workspace, naming).await
+}
+
+/// Switches the workspace to a new branch at `HEAD`, keeping the index and
+/// the files.
+///
+/// With `expect`, nothing changes unless the workspace still matches it.
+pub async fn create_branch(
+    manager: &Arc<ThreadManager>,
+    thread_id: &ThreadId,
+    name: String,
+    expect: Option<GitTarget>,
+    naming: RepoNaming,
+) -> Result<GitThreadStatus, GitActionError> {
+    let workspace = workspace(manager, thread_id).await?;
+    refuse_busy_checkout(manager, &workspace, Some(thread_id), "try again").await?;
+    let dir = workspace.clone();
+    let branch = name.clone();
+    blocking(move || {
+        if let Some(expect) = &expect {
+            check_target(&dir, expect, "changed")?;
+        }
+        create_branch_blocking(&dir, &branch)
+    })
+    .await?;
+    status_for(manager, thread_id, workspace, naming)
+        .await
+        .map_err(|error| {
+            error.with_note(&format!(
+                "The branch {name} was created and is checked out; its status could not be read."
+            ))
+        })
 }
 
 /// What one shared status read is for: the workspace and how its push target
@@ -463,13 +650,7 @@ pub(crate) fn check_target(
     expect: &GitTarget,
     done: &str,
 ) -> Result<(), GitActionError> {
-    let current = git_opt(
-        workspace,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-        STATUS_TIMEOUT,
-    )
-    .map(|value| value.trim().to_owned())
-    .filter(|value| !value.is_empty());
+    let current = current_branch(workspace);
     if current.as_deref() != Some(expect.branch.as_str()) {
         return Err(GitActionError::Conflict(format!(
             "the workspace is now on {}, not {}, so nothing was {done}; run the action again if {} is where it should go",
@@ -539,6 +720,15 @@ fn commit_changes_blocking(
     let paths = paths
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
+    let chosen = paths;
+    let paths = match &chosen {
+        Some(chosen) => {
+            let paths = selection_pathspecs(workspace, chosen);
+            refuse_replaced_paths(workspace, &paths, include_unstaged, INPUT_TIMEOUT)?;
+            Some(paths)
+        }
+        None => None,
+    };
     let base;
     let mut read_index = None;
     let mut args = vec!["--literal-pathspecs"];
@@ -582,6 +772,10 @@ fn commit_changes_blocking(
         )?);
     }
     let output = merge_batched_diffs(outputs, DiffRecords::HeaderThenPath);
+    if let Some(chosen) = &chosen {
+        let found = diff_records(&output, DiffRecords::HeaderThenPath);
+        refuse_unchosen(chosen, found.into_iter().map(|(path, _)| path))?;
+    }
     let mut changes = Vec::new();
     if let Some(index) = &read_index {
         for record in git::content_changes(workspace, index, &output) {
@@ -609,12 +803,9 @@ fn commit_changes_blocking(
             &["ls-files", "--others", "--exclude-standard", "-z"],
             INPUT_TIMEOUT,
         )?);
-        if let Some(paths) = &paths {
-            untracked.retain(|path| {
-                paths
-                    .iter()
-                    .any(|wanted| path == wanted || path.starts_with(&format!("{wanted}/")))
-            });
+        if let Some(chosen) = &chosen {
+            let chosen: HashSet<&String> = chosen.iter().collect();
+            untracked.retain(|path| chosen.contains(path));
         }
         changes.extend(
             untracked
@@ -774,6 +965,30 @@ fn git_opt(workspace: &Path, args: &[&str], limit: Duration) -> Option<String> {
     git_text(workspace, args, limit).ok()
 }
 
+/// The checked-out branch, unborn branches included; `None` for a detached
+/// `HEAD`. Reads the full ref, never git's short form (see
+/// [`git::current_branch`]).
+fn current_branch(workspace: &Path) -> Option<String> {
+    git_opt(
+        workspace,
+        &["symbolic-ref", "--quiet", "HEAD"],
+        STATUS_TIMEOUT,
+    )
+    .and_then(|head| git::branch_of_ref(&head))
+}
+
+/// The branch a remote's own `HEAD` names (`refs/remotes/<remote>/HEAD`).
+fn remote_head(workspace: &Path, remote: &str) -> Option<String> {
+    let prefix = format!("refs/remotes/{remote}/");
+    git_opt(
+        workspace,
+        &["symbolic-ref", "--quiet", &format!("{prefix}HEAD")],
+        STATUS_TIMEOUT,
+    )
+    .and_then(|head| head.strip_prefix(&prefix).map(ToOwned::to_owned))
+    .filter(|branch| !branch.is_empty())
+}
+
 /// `git` keeping stdout byte-exact, for NUL-delimited paths.
 fn git_bytes(workspace: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, GitActionError> {
     git_read(workspace, args, limit).map_err(GitActionError::Git)
@@ -830,9 +1045,23 @@ fn git_write_input(
     args: &[&str],
     input: Option<&[u8]>,
     retry_on: impl Fn(&git::RawOutput) -> Option<git::HeldLock>,
-    mut recheck: impl FnMut() -> Result<(), GitActionError>,
+    recheck: impl FnMut() -> Result<(), GitActionError>,
     budget: &CommitBudget,
 ) -> Result<String, GitActionError> {
+    let output = git_write_output(workspace, args, input, retry_on, recheck, budget)?;
+    git::into_text(output).map_err(GitActionError::Git)
+}
+
+/// [`git_write_input`] with git's own exit status and output, whatever they
+/// are; only a held lock is an error.
+fn git_write_output(
+    workspace: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    retry_on: impl Fn(&git::RawOutput) -> Option<git::HeldLock>,
+    mut recheck: impl FnMut() -> Result<(), GitActionError>,
+    budget: &CommitBudget,
+) -> Result<git::RawOutput, GitActionError> {
     let mut retry = git::LockRetry::new(budget.left()?);
     let output = loop {
         // Checked again before every run: a recheck may have used up the
@@ -861,7 +1090,7 @@ fn git_write_input(
     if let Some(lock) = retry_on(&output).or_else(|| git::died_on_lock(&output)) {
         return Err(locked_error(lock));
     }
-    git::into_text(output).map_err(GitActionError::Git)
+    Ok(output)
 }
 
 fn locked_error(lock: git::HeldLock) -> GitActionError {
@@ -900,24 +1129,27 @@ fn commit_target(workspace: &Path, budget: &CommitBudget) -> Result<CommitTarget
     })
 }
 
-/// Before a rerun of a commit's `add` or `commit` (ADR-194): the branch and
-/// commit are the ones checked before the first try, and no operation
-/// started meanwhile. Every probe fits in what is left of `budget`.
+/// Before a rerun of a commit's `add` or `commit` (ADR-194), and before
+/// every step of a pull after its fetch: the branch and commit are the ones
+/// checked before the first try, and no operation started meanwhile. Every
+/// probe fits in what is left of `budget`. `action` is what the person can
+/// do again (`commit`, `pull`).
 fn ensure_commit_target(
     workspace: &Path,
     target: &CommitTarget,
     budget: &CommitBudget,
+    action: &str,
 ) -> Result<(), GitActionError> {
     if let Some(operation) = operation_in_progress(workspace, budget.read()?) {
         return Err(GitActionError::Conflict(format!(
-            "a {} started while rein waited for another git; finish or abort it before committing",
+            "a {} started while rein waited; finish or abort it, then {action} again",
             operation.label()
         )));
     }
     if commit_target(workspace, budget)? != *target {
-        return Err(GitActionError::Conflict(
-            "another git process changed the branch while rein waited for it; check the workspace, then commit again".into(),
-        ));
+        return Err(GitActionError::Conflict(format!(
+            "another git process changed the branch while rein waited; check the workspace, then {action} again"
+        )));
     }
     Ok(())
 }
@@ -982,21 +1214,8 @@ fn git_paths_exist<const N: usize>(
 
 /// The branch a pull request should target by default.
 pub(crate) fn default_branch(workspace: &Path) -> Option<String> {
-    if let Some(remote_head) = git_opt(
-        workspace,
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ],
-        STATUS_TIMEOUT,
-    ) {
-        let name = remote_head.trim();
-        let name = name.strip_prefix("origin/").unwrap_or(name);
-        if !name.is_empty() {
-            return Some(name.to_owned());
-        }
+    if let Some(name) = remote_head(workspace, "origin") {
+        return Some(name);
     }
     for candidate in ["main", "master"] {
         if git_opt(
@@ -1036,41 +1255,34 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
             workspace.display()
         )));
     }
-    let branch = git_opt(
-        workspace,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-        STATUS_TIMEOUT,
-    )
-    .map(|value| value.trim().to_owned())
-    .filter(|value| !value.is_empty());
-    let upstream = git_opt(
-        workspace,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-        STATUS_TIMEOUT,
-    )
-    .map(|value| value.trim().to_owned())
-    .filter(|value| !value.is_empty());
+    let branch = current_branch(workspace);
+    let upstream_name = |form: &[&str]| {
+        let mut args = vec!["rev-parse"];
+        args.extend(form);
+        args.push("@{upstream}");
+        git_opt(workspace, &args, STATUS_TIMEOUT)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let upstream = upstream_name(&["--abbrev-ref", "--symbolic-full-name"]);
     let (ahead, behind) = match &upstream {
-        Some(_) => git_opt(
-            workspace,
-            &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
-            STATUS_TIMEOUT,
-        )
-        .and_then(|value| parse_ahead_behind(&value))
-        .unwrap_or((0, 0)),
+        Some(_) => {
+            let known = upstream_name(&["--symbolic-full-name"]).map_or_else(
+                || "@{upstream}".to_owned(),
+                |full| last_seen(workspace, full),
+            );
+            ahead_behind(workspace, &known).unwrap_or((0, 0))
+        }
         None => (0, 0),
     };
 
-    let staged = name_status_paths(git_bytes(
+    let staged = git_bytes(
         workspace,
         &["diff", "--cached", "--relative", "--name-status", "-z"],
         STATUS_TIMEOUT,
-    )?);
+    )?;
+    let staged_renames = name_status_renames(&staged);
+    let staged = name_status_paths(staged);
     // Plumbing through a refreshed private index: porcelain `git diff` saves
     // its stat refresh under `index.lock` even with optional locks off, and
     // an agent's `git add` or `commit` then fails on that lock (ADR-207).
@@ -1125,6 +1337,11 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
         push_target,
         remote_count,
         default_branch,
+        staged_renames,
+        can_pull: true,
+        // Needs the thread's title and the settings (see [`status_for`]).
+        suggested_branch: None,
+        missing_worktree: None,
     })
 }
 
@@ -1146,18 +1363,7 @@ pub(crate) fn push_target_blocking(workspace: &Path, branch: &str) -> Option<Git
     let tracking = format!("refs/remotes/{remote}/{branch}");
     let remote_branch_exists = ref_exists(workspace, &tracking);
     let (ahead, behind) = if remote_branch_exists {
-        git_opt(
-            workspace,
-            &[
-                "rev-list",
-                "--left-right",
-                "--count",
-                &format!("HEAD...{tracking}"),
-            ],
-            STATUS_TIMEOUT,
-        )
-        .and_then(|value| parse_ahead_behind(&value))
-        .unwrap_or((0, 0))
+        ahead_behind(workspace, &last_seen(workspace, tracking)).unwrap_or((0, 0))
     } else {
         (0, 0)
     };
@@ -1167,6 +1373,7 @@ pub(crate) fn push_target_blocking(workspace: &Path, branch: &str) -> Option<Git
         .filter(|base| *base != branch)
         .map(|base| format!("refs/remotes/{remote}/{base}"))
         .filter(|reference| ref_exists(workspace, reference))
+        .map(|reference| last_seen(workspace, reference))
         .and_then(|reference| {
             git_opt(
                 workspace,
@@ -1430,24 +1637,8 @@ fn ref_exists(workspace: &Path, reference: &str) -> bool {
 /// A remote's default branch: `<remote>/HEAD`, else `<remote>/main` or
 /// `<remote>/master` when the remote has one of them.
 fn remote_default_branch(workspace: &Path, remote: &str) -> Option<String> {
-    if let Some(head) = git_opt(
-        workspace,
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            &format!("refs/remotes/{remote}/HEAD"),
-        ],
-        STATUS_TIMEOUT,
-    ) {
-        let head = head.trim();
-        let name = head
-            .strip_prefix(&format!("{remote}/"))
-            .unwrap_or(head)
-            .to_owned();
-        if !name.is_empty() {
-            return Some(name);
-        }
+    if let Some(name) = remote_head(workspace, remote) {
+        return Some(name);
     }
     ["main", "master"]
         .into_iter()
@@ -1486,6 +1677,17 @@ fn base_reference(workspace: &Path, base: &str, remote: Option<&str>) -> Option<
         })
 }
 
+/// How many commits `HEAD` is ahead of and behind `reference`.
+fn ahead_behind(workspace: &Path, reference: &str) -> Option<(u32, u32)> {
+    let range = format!("HEAD...{reference}");
+    git_opt(
+        workspace,
+        &["rev-list", "--left-right", "--count", &range],
+        STATUS_TIMEOUT,
+    )
+    .and_then(|value| parse_ahead_behind(&value))
+}
+
 /// Parses `git rev-list --left-right --count`'s `ahead\tbehind`.
 fn parse_ahead_behind(value: &str) -> Option<(u32, u32)> {
     let mut parts = value.split_whitespace();
@@ -1515,6 +1717,29 @@ fn name_status_paths(output: Vec<u8>) -> Vec<String> {
     paths
 }
 
+/// The renames in `git diff --name-status -z`, as many as a status lists
+/// paths. A copy leaves its source alone, so it is only a new file.
+fn name_status_renames(output: &[u8]) -> Vec<GitRename> {
+    let mut records = output
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty());
+    let mut renames = Vec::new();
+    while let Some(status) = records.next() {
+        let first = records.next().and_then(utf8_path);
+        let renamed = match status.first() {
+            Some(b'R') => true,
+            Some(b'C') => false,
+            _ => continue,
+        };
+        let second = records.next().and_then(utf8_path);
+        if let (true, Some(from), Some(to)) = (renamed, first, second) {
+            renames.push(GitRename { from, to });
+        }
+    }
+    renames.truncate(MAX_GIT_PATHS);
+    renames
+}
+
 /// Every non-empty record of NUL-delimited output that is valid UTF-8.
 fn nul_paths(output: Vec<u8>) -> Vec<String> {
     output
@@ -1540,15 +1765,23 @@ pub(crate) fn commit_blocking(
     let status = status_blocking(workspace)?;
     // A rebase leaves a detached HEAD too; naming the operation is the useful
     // message, so it is checked first.
-    refuse_in_progress(&status, "committing")?;
+    refuse_in_progress(workspace, &status, "committing")?;
     if status.branch.is_none() {
         return Err(GitActionError::Conflict(
             "the workspace has a detached HEAD; check out a branch before committing".into(),
         ));
     }
-    let paths = paths
+    let chosen = paths
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
+    let paths = match &chosen {
+        Some(chosen) => {
+            let paths = selection_pathspecs(workspace, chosen);
+            refuse_replaced_paths(workspace, &paths, include_unstaged, budget.read()?)?;
+            Some(paths)
+        }
+        None => None,
+    };
     // What a rerun after a held lock must still find (ADR-194).
     let target = commit_target(workspace, &budget)?;
 
@@ -1559,6 +1792,170 @@ pub(crate) fn commit_blocking(
         None => None,
     };
 
+    // Staging goes to the real index before the hooks run, so a commit that
+    // fails after it puts the index back as it was.
+    let mut backup = None;
+    let stages = include_unstaged || paths.is_some();
+    if stages {
+        refuse_conflict_markers(workspace, paths.as_deref(), &budget)?;
+        backup = git::IndexBackup::take(workspace, budget.read()?);
+    }
+    let plan = CommitPlan {
+        workspace,
+        message,
+        include_unstaged,
+        chosen: chosen.as_deref(),
+        paths: paths.as_deref(),
+        route,
+        target: &target,
+        budget: &budget,
+    };
+    if let Err(error) = stage_and_commit(&plan, &mut backup) {
+        if !stages {
+            return Err(error);
+        }
+        return Err(undo_staging(workspace, &target, backup.as_ref(), error));
+    }
+
+    // The commit landed. Nothing below may report it as failed: a retry would
+    // find nothing to commit, and a chain would not push it.
+    let read = |args: &[&str]| git_opt(workspace, args, STATUS_TIMEOUT);
+    let commit = read(&["rev-parse", "HEAD"])
+        .or_else(|| read(&["rev-parse", "HEAD"]))
+        .unwrap_or_else(|| {
+            tracing::warn!("a commit landed, but its id could not be read");
+            String::new()
+        });
+    let short_commit = read(&["rev-parse", "--short", "HEAD"])
+        .unwrap_or_else(|| commit.chars().take(SHORT_COMMIT_CHARS).collect());
+    let [log, no_signatures, utf8] = git::LOG;
+    let subject = read(&[log, no_signatures, utf8, "-1", "--format=%s"])
+        .unwrap_or_else(|| message.lines().next().unwrap_or_default().trim().to_owned());
+    let status = status_blocking(workspace).unwrap_or_else(|error| {
+        tracing::warn!(%error, "a commit landed, but the status after it could not be read");
+        status_after_commit(status, include_unstaged, paths.is_some())
+    });
+    Ok(GitCommitResult {
+        commit,
+        short_commit,
+        subject,
+        status,
+    })
+}
+
+/// How much of a commit id stands in for the short one git would print.
+const SHORT_COMMIT_CHARS: usize = 7;
+
+/// The status before a commit, as that commit left it, for when the real one
+/// cannot be read. The change lists of a commit of named paths stay as they
+/// were: the next read corrects them.
+fn status_after_commit(
+    mut status: GitThreadStatus,
+    include_unstaged: bool,
+    named_paths: bool,
+) -> GitThreadStatus {
+    if !named_paths {
+        status.staged = GitChangeSet::default();
+        status.staged_renames = Vec::new();
+        if include_unstaged {
+            status.unstaged = GitChangeSet::default();
+            status.untracked = GitChangeSet::default();
+        }
+    }
+    if status.upstream.is_some() {
+        status.ahead += 1;
+    }
+    if let Some(target) = &mut status.push_target {
+        if target.remote_branch_exists {
+            target.ahead += 1;
+        }
+        target.ahead_of_default = target.ahead_of_default.map(|ahead| ahead + 1);
+    }
+    status
+}
+
+/// One commit request, validated: what [`stage_and_commit`] writes.
+struct CommitPlan<'a> {
+    workspace: &'a Path,
+    message: &'a str,
+    include_unstaged: bool,
+    /// The validated selection; `None` commits the index.
+    chosen: Option<&'a [String]>,
+    /// The selection as git is asked for it ([`selection_pathspecs`]).
+    paths: Option<&'a [String]>,
+    /// How the selection reaches git; `Some` with `paths`.
+    route: Option<SelectionRoute>,
+    /// What a rerun after a held lock must still find (ADR-194).
+    target: &'a CommitTarget,
+    budget: &'a CommitBudget,
+}
+
+/// Said when rein cannot tell whether its staging is still there.
+const MAYBE_STAGED: &str = "Files rein staged for this commit may still be staged.";
+
+/// Puts the index back after a commit that failed once rein had staged files
+/// for it, and returns the failure, saying so when the index could not be.
+///
+/// Only while the branch and its commit are the ones the commit started from:
+/// a commit that landed after all keeps its index, and so does a branch that
+/// a hook or another git moved.
+fn undo_staging(
+    workspace: &Path,
+    target: &CommitTarget,
+    backup: Option<&git::IndexBackup>,
+    error: GitActionError,
+) -> GitActionError {
+    let Some(backup) = backup else {
+        return error.with_note(
+            "Files rein staged for this commit may still be staged, because the staging before it could not be kept.",
+        );
+    };
+    // The commit's own budget may be what ran out.
+    let budget = CommitBudget {
+        limit: STATUS_TIMEOUT,
+        deadline: Instant::now() + STATUS_TIMEOUT,
+    };
+    if !commit_target(workspace, &budget).is_ok_and(|now| now == *target) {
+        return match backup.still_staged(workspace, STATUS_TIMEOUT) {
+            // The commit landed after all, or what moved the branch took them.
+            Some(false) => error,
+            Some(true) => error.with_note(
+                "The files rein staged for this commit are still staged, because the branch or its last commit may have changed meanwhile.",
+            ),
+            None => error.with_note(MAYBE_STAGED),
+        };
+    }
+    match backup.restore(workspace, STATUS_TIMEOUT) {
+        git::Restore::Restored => error,
+        git::Restore::Changed => error.with_note(
+            "The files rein staged for this commit are still staged, because something else (a hook, say) changed what is staged as well.",
+        ),
+        git::Restore::Locked => error.with_note(
+            "The files rein staged for this commit are still staged, because another git process holds the index lock.",
+        ),
+        git::Restore::Unsure => error.with_note(MAYBE_STAGED),
+        git::Restore::Failed => {
+            error.with_note("The files rein staged for this commit are still staged.")
+        }
+    }
+}
+
+/// Stages what `plan` names and commits it. `backup` learns what rein staged,
+/// so the caller can undo exactly that when this fails.
+fn stage_and_commit(
+    plan: &CommitPlan<'_>,
+    backup: &mut Option<git::IndexBackup>,
+) -> Result<(), GitActionError> {
+    let &CommitPlan {
+        workspace,
+        message,
+        include_unstaged,
+        chosen,
+        paths,
+        route,
+        target,
+        budget,
+    } = plan;
     if include_unstaged || paths.is_some() {
         let mut args = vec!["--literal-pathspecs", "add"];
         if include_unstaged {
@@ -1567,9 +1964,13 @@ pub(crate) fn commit_blocking(
             // Only tracked changes; untracked files need the checkbox.
             args.push("-u");
         }
+        let addable = paths
+            .map(|paths| paths_to_add(workspace, paths, budget))
+            .transpose()?;
         // `add` only adds, so on a git that can't read paths from its input
         // a long selection is staged in runs that each fit.
-        let runs: Vec<(Vec<&str>, Option<Vec<u8>>)> = match (&paths, &route) {
+        let runs: Vec<(Vec<&str>, Option<Vec<u8>>)> = match (&addable, route) {
+            (Some(paths), _) if paths.is_empty() => Vec::new(),
             (Some(paths), Some(route)) if !route.add_on_command_line => {
                 if route.stdin {
                     let mut run = args.clone();
@@ -1601,14 +2002,26 @@ pub(crate) fn commit_blocking(
             }
         };
         for (run, input) in &runs {
+            if let Some(backup) = backup.as_mut() {
+                backup.before_add();
+            }
             git_write_input(
                 workspace,
                 run,
                 input.as_deref(),
                 git::failed_on_lock,
-                || ensure_commit_target(workspace, &target, &budget),
-                &budget,
+                || {
+                    ensure_commit_target(workspace, target, budget, "commit")?;
+                    if let Some(backup) = backup.as_mut() {
+                        backup.before_add();
+                    }
+                    Ok(())
+                },
+                budget,
             )?;
+            if let Some(backup) = backup.as_mut() {
+                backup.staged();
+            }
         }
     }
 
@@ -1620,15 +2033,18 @@ pub(crate) fn commit_blocking(
 
     // The "nothing to commit" answer covers exactly the paths this request
     // names, so a staged change elsewhere neither enables nor blocks it.
-    let staged = match &paths {
+    // Git commits a staged submodule whatever `diff.ignoreSubmodules` hides
+    // from `git diff`, so every check of what is staged asks for them.
+    let staged = match paths {
         Some(paths) => {
             let mut staged = Vec::new();
-            for batch in path_batches(Some(paths.as_slice())).into_iter().flatten() {
+            for batch in path_batches(Some(paths)).into_iter().flatten() {
                 let mut args = vec![
                     "--literal-pathspecs",
                     "diff",
                     "--cached",
                     "--name-only",
+                    "--ignore-submodules=none",
                     "-z",
                     "--relative",
                     "--",
@@ -1638,9 +2054,9 @@ pub(crate) fn commit_blocking(
             }
             staged
         }
-        None => staged_snapshot(workspace, &prefix, &budget)?,
+        None => staged_snapshot(workspace, &prefix, budget)?,
     };
-    if let (Some(paths), Some(route)) = (&paths, &route)
+    if let (Some(paths), Some(route)) = (paths, route)
         && route.commit_whole_index
         && staged_outside(workspace, paths, budget.read()?)?
     {
@@ -1666,8 +2082,8 @@ pub(crate) fn commit_blocking(
     // one command line is committed as the whole index: the route was only
     // allowed when nothing outside the selection is staged, and the recheck
     // below keeps it that way.
-    let whole_index = route.as_ref().is_some_and(|route| route.commit_whole_index);
-    match (&paths, &route) {
+    let whole_index = route.is_some_and(|route| route.commit_whole_index);
+    match (paths, route) {
         (Some(_), Some(route)) if route.commit_whole_index => {
             args.extend(["-m", message, "--"]);
         }
@@ -1685,14 +2101,14 @@ pub(crate) fn commit_blocking(
     // The lock holder may have staged more of a partially staged file,
     // even when every path is unchanged. `--only` leaves the rest of the index alone.
     let recheck = || {
-        ensure_commit_target(workspace, &target, &budget)?;
-        if paths.is_none() && staged_snapshot(workspace, &prefix, &budget)? != staged {
+        ensure_commit_target(workspace, target, budget, "commit")?;
+        if paths.is_none() && staged_snapshot(workspace, &prefix, budget)? != staged {
             return Err(GitActionError::Conflict(
                 "another git process changed what is staged while rein waited for it; review the staged changes, then commit again".into(),
             ));
         }
         if whole_index
-            && let Some(paths) = &paths
+            && let Some(paths) = paths
             && staged_outside(workspace, paths, budget.read()?)?
         {
             return Err(GitActionError::Conflict(
@@ -1709,13 +2125,26 @@ pub(crate) fn commit_blocking(
         budget.read()?,
     )
     .map_err(GitActionError::Git)?;
+    // Whatever the paths matched, only a chosen file is committed.
+    let only_chosen = || match chosen {
+        Some(chosen) => {
+            let recorded =
+                would_commit(workspace, &args, input.as_deref(), &index, &recheck, budget)?;
+            refuse_unchosen(chosen, recorded.iter().map(Vec::as_slice))
+        }
+        None => Ok(()),
+    };
+    only_chosen()?;
     if let Err(error) = git_write_input(
         workspace,
         &args,
         input.as_deref(),
         |output| git::died_on_index_lock(output, &index),
-        recheck,
-        &budget,
+        || {
+            recheck()?;
+            only_chosen()
+        },
+        budget,
     ) {
         let GitActionError::Git(message) = error else {
             return Err(error);
@@ -1725,16 +2154,399 @@ pub(crate) fn commit_blocking(
             tail(&message)
         )));
     }
+    Ok(())
+}
 
-    let commit = git_text(workspace, &["rev-parse", "HEAD"], STATUS_TIMEOUT)?;
-    let short_commit = git_text(workspace, &["rev-parse", "--short", "HEAD"], STATUS_TIMEOUT)?;
-    let subject = git_text(workspace, &["log", "-1", "--format=%s"], STATUS_TIMEOUT)?;
-    Ok(GitCommitResult {
-        commit: commit.trim().to_owned(),
-        short_commit: short_commit.trim().to_owned(),
-        subject: subject.trim().to_owned(),
-        status: status_blocking(workspace)?,
-    })
+/// The selection as the pathspecs git gets. A pathspec that names a folder
+/// takes everything in it, so a chosen file that a folder has replaced is left
+/// out when chosen files are in that folder: committing them removes the file
+/// anyway, and `git commit --only` refuses a path that is a folder.
+fn selection_pathspecs(workspace: &Path, chosen: &[String]) -> Vec<String> {
+    let names: BTreeSet<&str> = chosen.iter().map(String::as_str).collect();
+    chosen
+        .iter()
+        .filter(|path| {
+            let folder = format!("{}/", path.trim_end_matches('/'));
+            let replaced = names
+                .range::<str, _>((Bound::Excluded(folder.as_str()), Bound::<&str>::Unbounded))
+                .next()
+                .is_some_and(|next| next.starts_with(&folder))
+                && workspace
+                    .join(path)
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_dir());
+            !replaced
+        })
+        .cloned()
+        .collect()
+}
+
+/// Refuses `found`, the paths a commit of the chosen files records or a
+/// message about them describes, when one of them was not chosen.
+///
+/// A choice names files, one by one. Git reads a path as that file or as
+/// everything under a folder of that name, and gives the place of a file to a
+/// folder (or the other way round) by dropping what was there. So the result
+/// is compared, whatever led to it. A nested repository is listed as `name/`
+/// and recorded as `name`.
+fn refuse_unchosen<'a>(
+    chosen: &[String],
+    found: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), GitActionError> {
+    let chosen: HashSet<&[u8]> = chosen
+        .iter()
+        .map(|path| path.trim_end_matches('/').as_bytes())
+        .collect();
+    match found.into_iter().find(|path| !chosen.contains(path)) {
+        Some(path) => Err(unchosen_error(&String::from_utf8_lossy(path))),
+        None => Ok(()),
+    }
+}
+
+fn unchosen_error(path: &str) -> GitActionError {
+    GitActionError::Conflict(format!(
+        "the chosen files cannot be committed without {path}, which is not one of them (a file and a folder may have taken each other's place there). Choose it too, or commit everything"
+    ))
+}
+
+/// The paths `commit`, a whole `git commit` command line, would record,
+/// relative to `workspace`. Git answers itself (`--dry-run`), with the index it
+/// would commit and without running a hook.
+///
+/// What a `pre-commit` hook stages is not in it, and is committed: that is
+/// what such a hook is for, and git does the same everywhere.
+fn would_commit(
+    workspace: &Path,
+    commit: &[&str],
+    input: Option<&[u8]>,
+    index: &Path,
+    recheck: impl FnMut() -> Result<(), GitActionError>,
+    budget: &CommitBudget,
+) -> Result<Vec<Vec<u8>>, GitActionError> {
+    // Both sides of a rename are named, each by itself.
+    let mut args = vec!["-c", "status.renames=false", "-c", "diff.renames=false"];
+    for arg in commit {
+        args.push(*arg);
+        if *arg == "commit" && !args.contains(&"--dry-run") {
+            args.extend(["--dry-run", "--porcelain", "-z", "--untracked-files=no"]);
+        }
+    }
+    let output = git_write_output(
+        workspace,
+        &args,
+        input,
+        |output| git::died_on_index_lock(output, index),
+        recheck,
+        budget,
+    )?;
+    // Exit 1 says that there is nothing to commit.
+    if !matches!(output.0.code(), Some(0 | 1)) {
+        return Err(
+            git::into_text(output).map_or_else(GitActionError::Git, |_| {
+                GitActionError::Git("git could not say what it would commit".into())
+            }),
+        );
+    }
+    let mut prefix =
+        git::run_bytes_with_timeout(workspace, ["rev-parse", "--show-prefix"], budget.read()?)
+            .map_err(|error| budget.read_error(error))?;
+    if prefix.last() == Some(&b'\n') {
+        prefix.pop();
+    }
+    Ok(porcelain_staged(&output.1)
+        .into_iter()
+        // A path outside the workspace keeps its full name: no chosen path
+        // starts with a slash.
+        .map(|path| match path.strip_prefix(prefix.as_slice()) {
+            Some(inside) => inside.to_vec(),
+            None => [b"/".as_slice(), path].concat(),
+        })
+        .collect())
+}
+
+/// The paths `git status --porcelain -z` lists as staged.
+fn porcelain_staged(output: &[u8]) -> Vec<&[u8]> {
+    let mut staged = Vec::new();
+    let mut records = output.split(|byte| *byte == 0);
+    while let Some(record) = records.next() {
+        // `XY <path>`; `X` is the index against `HEAD`.
+        let (Some(state), Some(path)) = (record.first(), record.get(3..)) else {
+            continue;
+        };
+        if !matches!(state, b' ' | b'?' | b'!') {
+            staged.push(path);
+        }
+        // The old name follows, should git report a rename all the same.
+        if record[..2].iter().any(|state| matches!(state, b'R' | b'C'))
+            && let Some(old) = records.next()
+        {
+            staged.push(old);
+        }
+    }
+    staged
+}
+
+/// Refuses chosen files among which one is staged as gone while something new
+/// is at its path. Git takes a chosen path as it is on disk, so the commit
+/// would record the new file instead of the staged deletion.
+///
+/// The old name of a staged rename comes along with the new one (the app adds
+/// it), so it is no choice of the file that has that name now. A plain
+/// deletion is only named by who chose the path: with `include_unstaged` that
+/// means the new file. A folder in the place of a chosen file is never meant:
+/// its files are listed, and chosen, by themselves.
+///
+/// A file taken out of git and kept on disk, ignored from now on, is refused
+/// with `include_unstaged` as well: `git add` takes no ignored file, and would
+/// refuse everything chosen with it.
+///
+/// This is the early answer, before anything is staged or read for a model;
+/// [`would_commit`] has the last word on a commit.
+fn refuse_replaced_paths(
+    workspace: &Path,
+    paths: &[String],
+    include_unstaged: bool,
+    limit: Duration,
+) -> Result<(), GitActionError> {
+    let staged = git_bytes(
+        workspace,
+        &[
+            "diff",
+            "--cached",
+            "--relative",
+            "--name-status",
+            "--ignore-submodules=none",
+            "-z",
+        ],
+        limit,
+    )?;
+    let mut records = staged
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty());
+    let mut gone = Vec::new();
+    let mut taken_out = Vec::new();
+    while let Some(status) = records.next() {
+        let path = records.next().and_then(utf8_path);
+        let renamed_to = match status.first() {
+            Some(b'R' | b'C') => records.next().and_then(utf8_path),
+            _ => None,
+        };
+        let implied = match status.first() {
+            Some(b'D') => false,
+            Some(b'R') => renamed_to.is_some_and(|to| {
+                paths
+                    .iter()
+                    .any(|path| *path == to || to.starts_with(&format!("{path}/")))
+            }),
+            _ => continue,
+        };
+        if let Some(path) = path
+            && paths.contains(&path)
+        {
+            if implied || !include_unstaged {
+                gone.push(path);
+            } else {
+                taken_out.push(path);
+            }
+        }
+    }
+    if include_unstaged {
+        let chosen: HashSet<&String> = paths.iter().collect();
+        for batch in path_batches(Some(paths)).into_iter().flatten() {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+            ];
+            args.extend(batch.iter().map(String::as_str));
+            let found = nul_paths(git_bytes(workspace, &args, limit)?);
+            if let Some(path) = found.iter().find(|path| !chosen.contains(path)) {
+                return Err(unchosen_error(path));
+            }
+        }
+    }
+    if !taken_out.is_empty() {
+        for batch in path_batches(Some(&taken_out)).into_iter().flatten() {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+                "--",
+            ];
+            args.extend(batch.iter().map(String::as_str));
+            if let Some(kept) = nul_paths(git_bytes(workspace, &args, limit)?).first() {
+                return Err(GitActionError::Conflict(format!(
+                    "{kept} was taken out of git and is still on disk, where git ignores it. A commit of chosen files cannot record that: commit all staged files without unstaged changes, or commit everything"
+                )));
+            }
+        }
+    }
+    if gone.is_empty() {
+        return Ok(());
+    }
+    // Asked of git, which knows a rename that only changed a name's case.
+    // Ignored files count: a commit of the path would take one too.
+    for batch in path_batches(Some(&gone)).into_iter().flatten() {
+        let mut args = vec!["--literal-pathspecs", "ls-files", "--others", "-z", "--"];
+        args.extend(batch.iter().map(String::as_str));
+        if let Some(found) = nul_paths(git_bytes(workspace, &args, limit)?).first() {
+            return Err(GitActionError::Conflict(format!(
+                "a new file is at {found}, whose old file is staged as renamed or deleted. A commit of chosen files cannot tell the two apart: commit all staged files without unstaged changes, or commit everything"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The selected paths `git add` can match: those on disk or in the index. A
+/// staged deletion, and the old name of a staged rename, is in neither: it
+/// is staged already, and `add` would refuse the whole selection over it,
+/// while `commit --only` still finds it in `HEAD`.
+fn paths_to_add(
+    workspace: &Path,
+    paths: &[String],
+    budget: &CommitBudget,
+) -> Result<Vec<String>, GitActionError> {
+    let (mut addable, gone): (Vec<String>, Vec<String>) = paths
+        .iter()
+        .cloned()
+        .partition(|path| workspace.join(path).symlink_metadata().is_ok());
+    if gone.is_empty() {
+        return Ok(addable);
+    }
+    let mut tracked = Vec::new();
+    for batch in path_batches(Some(&gone)).into_iter().flatten() {
+        let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--"];
+        args.extend(batch.iter().map(String::as_str));
+        tracked.extend(nul_paths(git_bytes(workspace, &args, budget.read()?)?));
+    }
+    addable.extend(gone.into_iter().filter(|path| {
+        let folder = format!("{path}/");
+        tracked
+            .iter()
+            .any(|tracked| tracked == path || tracked.starts_with(&folder))
+    }));
+    Ok(addable)
+}
+
+/// Most files a conflict-marker refusal names.
+const MARKED_FILES_NAMED: usize = 5;
+
+/// Refuses a commit that would stage a file whose merge conflict is not
+/// resolved: `git add` marks it resolved whatever it holds (t3code #35132).
+///
+/// A conflict from `stash pop`, `merge --squash`, `cherry-pick -n` or
+/// `checkout -m` leaves no operation in progress, only unmerged index
+/// entries, so those are asked for. One whose file no longer has both markers
+/// was resolved by hand and commits as usual.
+fn refuse_conflict_markers(
+    workspace: &Path,
+    paths: Option<&[String]>,
+    budget: &CommitBudget,
+) -> Result<(), GitActionError> {
+    let mut unmerged = std::collections::BTreeSet::new();
+    for batch in path_batches(paths) {
+        let mut args = vec!["--literal-pathspecs", "ls-files", "-u", "-z"];
+        if let Some(batch) = batch {
+            args.push("--");
+            args.extend(batch.iter().map(String::as_str));
+        }
+        // `<mode> <blob> <stage>\t<path>`, one record per stage.
+        for record in git_bytes(workspace, &args, budget.read()?)?.split(|byte| *byte == 0) {
+            if let Some(tab) = record.iter().position(|byte| *byte == b'\t') {
+                unmerged.insert(record[tab + 1..].to_vec());
+            }
+        }
+    }
+    let mut marked = Vec::new();
+    for path in &unmerged {
+        let file = workspace.join(git::path_from_bytes(path));
+        // A deleted file, a symlink and a submodule hold no markers.
+        if !file
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_file())
+        {
+            continue;
+        }
+        let name = String::from_utf8_lossy(path).into_owned();
+        match std::fs::File::open(&file).and_then(has_conflict_markers) {
+            Ok(true) => marked.push(name),
+            Ok(false) => {}
+            Err(error) => {
+                return Err(GitActionError::Conflict(format!(
+                    "{name} has a merge conflict and could not be read to check that it is resolved ({error}); nothing was committed"
+                )));
+            }
+        }
+    }
+    if marked.is_empty() {
+        return Ok(());
+    }
+    let more = marked.len().saturating_sub(MARKED_FILES_NAMED);
+    marked.truncate(MARKED_FILES_NAMED);
+    let mut names = marked.join(", ");
+    if more > 0 {
+        names.push_str(&format!(" and {more} more"));
+    }
+    Err(GitActionError::Conflict(format!(
+        "nothing was committed: a merge conflict still has its markers (<<<<<<< and >>>>>>>) in {names}; resolve it, then commit again"
+    )))
+}
+
+/// Whether `file` has both a line that opens a conflict (`<<<<<<<`) and one
+/// that closes it (`>>>>>>>`). A `=======` line alone is ordinary text (a
+/// heading's underline). Seven or more, so a longer
+/// `conflict-marker-size` is found too. Read in pieces, whatever its size.
+fn has_conflict_markers(mut file: impl std::io::Read) -> std::io::Result<bool> {
+    const MARKER: usize = 7;
+    let (mut opens, mut closes) = (false, false);
+    // The run of one marker character that starts the current line, while
+    // it lasts.
+    let mut run = Some((0u8, 0usize));
+    let mut end_run = |run: Option<(u8, usize)>| {
+        if let Some((mark, length)) = run
+            && length >= MARKER
+        {
+            opens |= mark == b'<';
+            closes |= mark == b'>';
+        }
+        opens && closes
+    };
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let read = match file.read(&mut chunk) {
+            Ok(0) => return Ok(end_run(run)),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        for &byte in &chunk[..read] {
+            if byte == b'\n' {
+                if end_run(run) {
+                    return Ok(true);
+                }
+                run = Some((0, 0));
+                continue;
+            }
+            run = match run {
+                None => None,
+                Some((_, 0)) if matches!(byte, b'<' | b'>') => Some((byte, 1)),
+                Some((mark, length)) if length > 0 && byte == mark => Some((mark, length + 1)),
+                // A marker is followed by its label or the line's end.
+                Some(_) if matches!(byte, b' ' | b'\r') => {
+                    end_run(run);
+                    None
+                }
+                Some(_) => None,
+            };
+        }
+    }
 }
 
 /// The whole index relative to HEAD, read fresh on every attempt. Compare
@@ -1778,14 +2590,38 @@ fn staged_snapshot(
 
 /// Names an in-progress operation instead of a detached `HEAD` when both are
 /// true, because the rebase tells the person what to do.
-fn refuse_in_progress(status: &GitThreadStatus, action: &str) -> Result<(), GitActionError> {
-    if let Some(operation) = status.operation {
-        return Err(GitActionError::Conflict(format!(
-            "a {} is in progress; finish or abort it before {action}",
-            operation.label()
-        )));
-    }
-    Ok(())
+fn refuse_in_progress(
+    workspace: &Path,
+    status: &GitThreadStatus,
+    action: &str,
+) -> Result<(), GitActionError> {
+    let operation = match status.operation {
+        Some(operation) => operation.label(),
+        None if revert_in_progress(workspace) => "revert",
+        None => return Ok(()),
+    };
+    Err(GitActionError::Conflict(format!(
+        "a {operation} is in progress; finish or abort it before {action}"
+    )))
+}
+
+/// Whether a `git revert` stopped on a conflict, or has more commits to go.
+///
+/// Refused here and not reported in the status: [`GitOperation`] is closed on
+/// the wire, and an older client could not read a status that names another.
+/// `REVERT_HEAD` alone is not enough: `git revert --no-commit` leaves it
+/// behind for a commit someone means to make.
+fn revert_in_progress(workspace: &Path) -> bool {
+    let [reverting, sequencer] =
+        git_paths_exist(workspace, ["REVERT_HEAD", "sequencer"], STATUS_TIMEOUT);
+    reverting
+        && (sequencer
+            || git_bytes(
+                workspace,
+                &["ls-files", "-u", "-z", "--", ":/"],
+                STATUS_TIMEOUT,
+            )
+            .is_ok_and(|unmerged| !unmerged.is_empty()))
 }
 
 /// The remote a branch is pushed to.
@@ -1995,7 +2831,7 @@ pub(crate) fn push_blocking(
     set_upstream: bool,
 ) -> Result<GitPushResult, GitActionError> {
     let status = status_blocking(workspace)?;
-    refuse_in_progress(&status, "pushing")?;
+    refuse_in_progress(workspace, &status, "pushing")?;
     let branch = status.branch.clone().ok_or_else(|| {
         GitActionError::Conflict(
             "the workspace has a detached HEAD; check out a branch before pushing".into(),
@@ -2014,12 +2850,37 @@ pub(crate) fn push_blocking(
     // the next status read look. Within the same remote it is re-pointed.
     let set_upstream = set_upstream && should_set_upstream(workspace, &branch, &remote);
     run_push(workspace, &push_args(&branch, &remote, set_upstream))?;
-    let status = status_blocking(workspace)?;
+    let remote_branch = format!("{remote}/{branch}");
+    // The push landed; a status that cannot be read does not undo it.
+    let status = status_blocking(workspace).unwrap_or_else(|error| {
+        tracing::warn!(%error, "a push landed, but the status after it could not be read");
+        status_after_push(status, &remote_branch, set_upstream)
+    });
     Ok(GitPushResult {
-        branch: branch.clone(),
-        remote_branch: format!("{remote}/{branch}"),
+        branch,
+        remote_branch,
         status,
     })
+}
+
+/// The status before a push, as that push left it, for when the real one
+/// cannot be read.
+fn status_after_push(
+    mut status: GitThreadStatus,
+    remote_branch: &str,
+    set_upstream: bool,
+) -> GitThreadStatus {
+    if set_upstream {
+        status.upstream = Some(remote_branch.to_owned());
+    }
+    if status.upstream.as_deref() == Some(remote_branch) {
+        (status.ahead, status.behind) = (0, 0);
+    }
+    if let Some(target) = &mut status.push_target {
+        target.remote_branch_exists = true;
+        (target.ahead, target.behind) = (0, 0);
+    }
+    status
 }
 
 /// Runs one push and turns an auth or rejected answer into an honest error.
@@ -2087,7 +2948,27 @@ fn classify_push_error(error: &str) -> GitActionError {
     let error = rein_forge::redact(&redact_url_credentials(error));
     let lowered = error.to_ascii_lowercase();
     let detail = tail(&error);
-    if [
+    if credential_rejected(&lowered) {
+        return GitActionError::Unauthorized(format!(
+            "the remote rejected the credential: {detail}"
+        ));
+    }
+    if lowered.contains("[rejected]")
+        || lowered.contains("non-fast-forward")
+        || lowered.contains("fetch first")
+        || lowered.contains("updates were rejected")
+    {
+        return GitActionError::Conflict(format!(
+            "the remote rejected the push because it has commits this branch does not; pull or rebase, then push again (rein never force-pushes): {detail}"
+        ));
+    }
+    GitActionError::Git(format!("git push failed: {detail}"))
+}
+
+/// Whether git's lowercased output says the remote refused the credential, or
+/// that there was none to offer.
+fn credential_rejected(lowered: &str) -> bool {
+    [
         "authentication failed",
         "authentication required",
         "could not read username",
@@ -2104,21 +2985,453 @@ fn classify_push_error(error: &str) -> GitActionError {
     ]
     .iter()
     .any(|needle| lowered.contains(needle))
+}
+
+/// Deadline for one fetch of the branches a status counts against.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// The shortest time between two fetches a status asks for.
+const FETCH_INTERVAL: Duration = Duration::from_secs(60);
+/// How often a failing remote doubles that time: 32 minutes at most.
+const FETCH_BACKOFF_STEPS: u32 = 5;
+/// The first git whose `fetch` can leave `FETCH_HEAD` alone.
+const NO_FETCH_HEAD_GIT: (u32, u32) = (2, 29);
+
+/// How long a branch's next fetch waits after `failures` failed ones in a row.
+fn fetch_wait(failures: u32) -> Duration {
+    FETCH_INTERVAL * 2u32.pow(failures.min(FETCH_BACKOFF_STEPS))
+}
+
+/// Where a status fetch keeps what it saw of a remote branch, outside the
+/// remote-tracking refs (see [`look_at_branches`]).
+const SEEN_REFS: &str = "refs/rein/remote/seen/";
+/// What the remote-tracking ref said when that was fetched.
+const SEEN_OVER_REFS: &str = "refs/rein/remote/over/";
+
+/// The names under [`SEEN_REFS`] and [`SEEN_OVER_REFS`] for the
+/// remote-tracking ref `tracking`: one flat component, so a branch `a` that
+/// was deleted never stands in the way of `a/b`.
+fn seen_refs(tracking: &str) -> Option<(String, String)> {
+    let name = tracking
+        .strip_prefix("refs/remotes/")?
+        .replace('%', "%25")
+        .replace('/', "%2F");
+    Some((
+        format!("{SEEN_REFS}{name}"),
+        format!("{SEEN_OVER_REFS}{name}"),
+    ))
+}
+
+/// The commits of those of `refs` that exist, by full name.
+fn ref_tips(workspace: &Path, refs: &[&str]) -> std::collections::HashMap<String, String> {
+    let mut args = vec!["for-each-ref", "--format=%(objectname) %(refname)"];
+    args.extend(refs);
+    git_opt(workspace, &args, STATUS_TIMEOUT)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(tip, name)| (name.to_owned(), tip.to_owned()))
+        .collect()
+}
+
+/// The ref that holds the latest rein or git saw of the remote branch
+/// `tracking` follows: what a status fetch saw, until a fetch, pull or push
+/// moves the remote-tracking ref itself.
+fn last_seen(workspace: &Path, tracking: String) -> String {
+    let Some((seen, over)) = seen_refs(&tracking) else {
+        return tracking;
+    };
+    let tips = ref_tips(workspace, &[&tracking, &seen, &over]);
+    if tips.contains_key(&seen)
+        && tips.contains_key(&over)
+        && tips.get(&over) == tips.get(&tracking)
     {
-        return GitActionError::Unauthorized(format!(
-            "the remote rejected the credential: {detail}"
-        ));
+        seen
+    } else {
+        tracking
     }
-    if lowered.contains("[rejected]")
-        || lowered.contains("non-fast-forward")
-        || lowered.contains("fetch first")
-        || lowered.contains("updates were rejected")
+}
+
+/// Fetches `branches` of `remote` for a status, without telling git's own
+/// commands: `push --force-with-lease` takes a remote-tracking ref for what
+/// its caller has seen, so moving that behind an agent's back would let it
+/// overwrite commits nobody looked at (ADR-255).
+fn look_at_branches(workspace: &Path, remote: &str, branches: &[&str]) -> Result<(), String> {
+    let tracked: Vec<(String, String, String)> = branches
+        .iter()
+        .filter_map(|branch| {
+            let tracking = format!("refs/remotes/{remote}/{branch}");
+            let (seen, over) = seen_refs(&tracking)?;
+            Some((tracking, seen, over))
+        })
+        .collect();
+    // Read before the fetch: a ref somebody else moves meanwhile then no
+    // longer matches, and counts by itself.
+    let names: Vec<&str> = tracked.iter().map(|(name, _, _)| name.as_str()).collect();
+    let before = ref_tips(workspace, &names);
+    let refspecs: Vec<String> = branches
+        .iter()
+        .zip(&tracked)
+        .map(|(branch, (_, seen, _))| format!("+refs/heads/{branch}:{seen}"))
+        .collect();
+    fetch_refs(workspace, remote, &refspecs)?;
+    for (tracking, _, over) in &tracked {
+        if let Some(tip) = before.get(tracking) {
+            git::run_with_timeout(workspace, ["update-ref", over, tip], STATUS_TIMEOUT)?;
+        }
+    }
+    drop_unused_seen(workspace);
+    Ok(())
+}
+
+/// Deletes what status fetches kept for remote-tracking refs that are gone,
+/// so nothing keeps a deleted branch's commits.
+fn drop_unused_seen(workspace: &Path) {
+    let kept = ref_tips(workspace, &[SEEN_REFS, SEEN_OVER_REFS]);
+    if kept.is_empty() {
+        return;
+    }
+    let used: std::collections::HashSet<String> = ref_tips(workspace, &["refs/remotes/"])
+        .keys()
+        .filter_map(|tracking| seen_refs(tracking))
+        .flat_map(|(seen, over)| [seen, over])
+        .collect();
+    for name in kept.keys().filter(|name| !used.contains(*name)) {
+        if let Err(error) =
+            git::run_with_timeout(workspace, ["update-ref", "-d", name], STATUS_TIMEOUT)
+        {
+            tracing::debug!(%error, %name, "could not drop a ref of a deleted remote branch");
+        }
+    }
+}
+
+/// Fetches `branches` of `remote` into their own remote-tracking refs, as the
+/// person asked with Pull.
+fn fetch_branches(workspace: &Path, remote: &str, branches: &[&str]) -> Result<(), String> {
+    let refspecs: Vec<String> = branches
+        .iter()
+        .map(|branch| format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}"))
+        .collect();
+    fetch_refs(workspace, remote, &refspecs)
+}
+
+/// Fetches `refspecs` and nothing else: no tags, no submodules, no ref the
+/// remote's configured refspecs name (`--refmap=`), and `FETCH_HEAD` stays
+/// what the person's or the agent's own fetch wrote. The error is git's own
+/// text.
+fn fetch_refs(workspace: &Path, remote: &str, refspecs: &[String]) -> Result<(), String> {
+    let mut args = vec![
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--refmap=",
+    ];
+    if git_version(workspace).is_none_or(|(major, minor, _)| (major, minor) >= NO_FETCH_HEAD_GIT) {
+        args.push("--no-write-fetch-head");
+    }
+    args.extend(["--", remote]);
+    args.extend(refspecs.iter().map(String::as_str));
+    git::run_network_read(workspace, &args, FETCH_TIMEOUT)
+        .and_then(git::into_text)
+        .map(drop)?;
+    // Daemon git never starts Git's own gc (ADR-207).
+    git::repack_fetched_objects_when_due(workspace);
+    Ok(())
+}
+
+/// [`look_at_branches`] for those of `branches` that the remote still has. Git
+/// fetches nothing at all when it lacks one: a branch deleted there after its
+/// merge, or a renamed default branch that `<remote>/HEAD` still names. An
+/// error when the remote cannot be asked, or has none of them.
+fn look_at_existing_branches(
+    workspace: &Path,
+    remote: &str,
+    branches: &[String],
+) -> Result<(), String> {
+    let mut wanted: Vec<&str> = branches.iter().map(String::as_str).collect();
+    loop {
+        let Err(error) = look_at_branches(workspace, remote, &wanted) else {
+            return Ok(());
+        };
+        let asked = wanted.len();
+        wanted.retain(|branch| !lacks_branch(&error, branch));
+        if wanted.is_empty() || wanted.len() == asked {
+            return Err(error);
+        }
+    }
+}
+
+/// Whether a fetch failed because the remote has no `branch`. Git names only
+/// the first one it misses.
+fn lacks_branch(error: &str, branch: &str) -> bool {
+    let missing = format!("couldn't find remote ref refs/heads/{branch}");
+    error
+        .lines()
+        .any(|line| line.trim_end().ends_with(missing.as_str()))
+}
+
+/// When one branch was last fetched for a status, and how that went.
+#[derive(Debug, Default)]
+struct FetchSlot {
+    last: Option<Instant>,
+    failures: u32,
+}
+
+/// The fetch slots, by common git dir, remote and checked-out branch.
+type FetchSlots =
+    std::collections::HashMap<(PathBuf, String, String), Arc<std::sync::Mutex<FetchSlot>>>;
+
+static FETCHES: std::sync::LazyLock<std::sync::Mutex<FetchSlots>> =
+    std::sync::LazyLock::new(std::sync::Mutex::default);
+
+/// Fetches the remote branch a status counts against, and the remote's
+/// default branch, unless that happened within [`fetch_wait`]. Requests that
+/// arrive together share one fetch: the later ones wait for it, then find it
+/// recent. Only branches the repository already tracks are asked for.
+fn fetch_when_due(workspace: &Path) {
+    let Some(branch) = current_branch(workspace) else {
+        return;
+    };
+    let Ok(remote) = push_remote(workspace, &branch) else {
+        return;
+    };
+    if validate_branch(&branch).is_err() || validate_remote(&remote).is_err() {
+        return;
+    }
+    let mut branches = vec![branch.clone()];
+    branches.extend(remote_default_branch(workspace, &remote).filter(|base| *base != branch));
+    branches.retain(|name| ref_exists(workspace, &format!("refs/remotes/{remote}/{name}")));
+    if branches.is_empty() {
+        return;
+    }
+    let common =
+        git::common_dir(workspace, STATUS_TIMEOUT).unwrap_or_else(|_| git::norm(workspace));
+    let slot = {
+        let mut slots = FETCHES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slots.len() >= 256 {
+            // One in use is held by its fetch as well as by the map.
+            slots.retain(|_, slot| Arc::strong_count(slot) > 1);
+        }
+        Arc::clone(slots.entry((common, remote.clone(), branch)).or_default())
+    };
+    let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot
+        .last
+        .is_some_and(|last| last.elapsed() < fetch_wait(slot.failures))
     {
-        return GitActionError::Conflict(format!(
-            "the remote rejected the push because it has commits this branch does not; pull or rebase, then push again (rein never force-pushes): {detail}"
-        ));
+        return;
     }
-    GitActionError::Git(format!("git push failed: {detail}"))
+    let fetched = look_at_existing_branches(workspace, &remote, &branches);
+    slot.last = Some(Instant::now());
+    match fetched {
+        Ok(()) => slot.failures = 0,
+        Err(error) => {
+            slot.failures = slot.failures.saturating_add(1);
+            tracing::debug!(
+                error = %rein_forge::redact(&redact_url_credentials(&error)),
+                "a status fetch failed; the status keeps what git last knew"
+            );
+        }
+    }
+}
+
+/// Fast-forwards the checked-out branch, blocking.
+///
+/// Never a merge commit, a rebase or a stash (`merge.autoStash` is turned
+/// off): anything but a clean fast-forward is the person's or the agent's to
+/// sort out. git itself refuses to overwrite local edits, and its words are
+/// passed on.
+///
+/// The branch and commit read first are the ones pulled: a fetch can take a
+/// minute, in which an agent or a person may switch branches, so both are
+/// checked again before any answer and before every write.
+fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), GitActionError> {
+    let budget = CommitBudget::start();
+    let target = commit_target(workspace, &budget)?;
+    if let Some(expect) = expect {
+        check_target(workspace, expect, "pulled")?;
+    }
+    let status = status_blocking(workspace)?;
+    refuse_in_progress(workspace, &status, "pulling")?;
+    let branch = target
+        .branch
+        .as_deref()
+        .and_then(git::branch_of_ref)
+        .ok_or_else(|| {
+            GitActionError::Conflict(
+                "the workspace has a detached HEAD; check out a branch before pulling".into(),
+            )
+        })?;
+    validate_branch(&branch)?;
+    let remote = push_remote(workspace, &branch)?;
+    validate_remote(&remote)?;
+    let unchanged = || {
+        if revert_in_progress(workspace) {
+            return Err(GitActionError::Conflict(
+                "a revert started while rein waited; finish or abort it, then pull again".into(),
+            ));
+        }
+        ensure_commit_target(workspace, &target, &budget, "pull")
+    };
+    fetch_branches(workspace, &remote, &[&branch]).map_err(|error| {
+        let error = rein_forge::redact(&redact_url_credentials(&error));
+        let detail = tail(&error);
+        if credential_rejected(&error.to_ascii_lowercase()) {
+            GitActionError::Unauthorized(format!("the remote rejected the credential: {detail}"))
+        } else {
+            GitActionError::Git(format!("git fetch failed: {detail}"))
+        }
+    })?;
+    // What is compared is what is merged, whatever moves the ref meanwhile.
+    let theirs = git_text(
+        workspace,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/remotes/{remote}/{branch}^{{commit}}"),
+        ],
+        STATUS_TIMEOUT,
+    )?;
+    let ours = target.head.as_deref().unwrap_or("HEAD");
+    let counts = git_text(
+        workspace,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{ours}...{theirs}"),
+        ],
+        STATUS_TIMEOUT,
+    )?;
+    let (ahead, behind) = parse_ahead_behind(&counts).ok_or_else(|| {
+        GitActionError::Git(format!(
+            "git could not compare {branch} with {remote}/{branch}"
+        ))
+    })?;
+    unchanged()?;
+    if behind == 0 {
+        return Ok(());
+    }
+    if ahead > 0 {
+        return Err(GitActionError::Conflict(format!(
+            "{branch} and {remote}/{branch} have diverged ({ahead} ahead, {behind} behind), so it cannot be fast-forwarded; rebase or merge in the workspace"
+        )));
+    }
+    // git takes the index lock before it touches a file, and runs its hook
+    // after the merge without letting it fail the command, so a run that
+    // found a lock changed nothing.
+    git_write_input(
+        workspace,
+        &[
+            "-c",
+            "merge.autoStash=false",
+            "merge",
+            "--ff-only",
+            // git counts an ignored file (`.env.local`) as expendable; only
+            // its owner can say that.
+            "--no-overwrite-ignore",
+            "--quiet",
+            &theirs,
+        ],
+        None,
+        git::failed_on_lock,
+        unchanged,
+        &budget,
+    )
+    .map(drop)
+    .map_err(|error| match error {
+        GitActionError::Git(message) => GitActionError::Conflict(format!(
+            "git did not fast-forward {branch}: {}",
+            tail(&message)
+        )),
+        other => other,
+    })
+}
+
+/// Switches to the new branch `name` at `HEAD`, blocking.
+///
+/// `checkout -b` without a start point moves only `HEAD`: hunks chosen with
+/// `git add -p`, untracked files and an unborn branch all come along.
+fn create_branch_blocking(workspace: &Path, name: &str) -> Result<(), GitActionError> {
+    let name = name.trim();
+    validate_new_branch(workspace, name)?;
+    let status = status_blocking(workspace)?;
+    refuse_in_progress(workspace, &status, "creating a branch")?;
+    let Some(from) = status.branch else {
+        return Err(GitActionError::Conflict(
+            "the workspace has a detached HEAD; check out a branch first".into(),
+        ));
+    };
+    if ref_exists(workspace, &format!("refs/heads/{name}")) {
+        return Err(GitActionError::InvalidRequest(format!(
+            "a branch named {name} already exists; choose another name"
+        )));
+    }
+    if let Some(target) = &status.push_target
+        && ref_exists(workspace, &format!("refs/remotes/{}/{name}", target.remote))
+    {
+        return Err(GitActionError::InvalidRequest(format!(
+            "{} already has a branch named {name}; choose another name",
+            target.remote
+        )));
+    }
+    let budget = CommitBudget::start();
+    let index = git::run_path_with_timeout(
+        workspace,
+        ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        budget.read()?,
+    )
+    .map_err(GitActionError::Git)?;
+    let switched = git_write_input(
+        workspace,
+        &["checkout", "--quiet", "--no-track", "-b", name],
+        None,
+        |output| git::died_on_index_lock(output, &index),
+        || {
+            if current_branch(workspace).as_deref() != Some(from.as_str()) {
+                return Err(GitActionError::Conflict(
+                    "another git process changed the branch while rein waited for it; check the workspace, then try again".into(),
+                ));
+            }
+            Ok(())
+        },
+        &budget,
+    );
+    match switched {
+        Ok(_) => Ok(()),
+        // A post-checkout hook that fails sets git's exit status after the
+        // branch was made and checked out.
+        Err(error) if current_branch(workspace).as_deref() == Some(name) => {
+            tracing::warn!(%error, "a branch was created, but git reported a failure after it");
+            Ok(())
+        }
+        Err(GitActionError::Git(message)) => Err(GitActionError::Git(format!(
+            "git could not create {name}: {}",
+            tail(&message)
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+/// Refuses a name git would not take for a branch, or would expand
+/// (`@{-1}`).
+fn validate_new_branch(workspace: &Path, name: &str) -> Result<(), GitActionError> {
+    let valid = validate_branch(name).is_ok()
+        && !name.contains("@{")
+        && git_opt(
+            workspace,
+            &["check-ref-format", &format!("refs/heads/{name}")],
+            STATUS_TIMEOUT,
+        )
+        .is_some();
+    if valid {
+        return Ok(());
+    }
+    Err(GitActionError::InvalidRequest(format!(
+        "{name:?} is not a valid branch name"
+    )))
 }
 
 /// Removes the credential-carrying parts of every URL in `text`.
@@ -2340,7 +3653,7 @@ fn push_for_pull_request_blocking(
     validate_branch(branch)?;
     validate_remote(remote)?;
     let status = status_blocking(workspace)?;
-    refuse_in_progress(&status, "pushing")?;
+    refuse_in_progress(workspace, &status, "pushing")?;
     if status.branch.as_deref() != Some(branch) {
         return Err(GitActionError::Conflict(format!(
             "the workspace is on {}, not {branch}; check out {branch} before opening a pull request",
@@ -2655,6 +3968,7 @@ fn staged_outside(
             "--name-only",
             "--no-renames",
             "--no-relative",
+            "--ignore-submodules=none",
             "-z",
         ];
         if let Some(pathspecs) = pathspecs {
@@ -2845,6 +4159,15 @@ fn commit_input_blocking(
     let paths = paths
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
+    let chosen = paths;
+    let paths = match &chosen {
+        Some(chosen) => {
+            let paths = selection_pathspecs(workspace, chosen);
+            refuse_replaced_paths(workspace, &paths, include_unstaged, INPUT_TIMEOUT)?;
+            Some(paths)
+        }
+        None => None,
+    };
     let mut args = vec!["--literal-pathspecs"];
     // A named path is committed with `--only`, which records its working-tree
     // content whether or not it was staged. Describe that, not just the index.
@@ -2896,7 +4219,12 @@ fn commit_input_blocking(
         );
     }
     // Each file once, in git's order, before anything is counted or planned.
-    let plan = plan_diff(&merge_batched_diffs(numstat_outputs, DiffRecords::Numstat));
+    let numstat = merge_batched_diffs(numstat_outputs, DiffRecords::Numstat);
+    if let Some(chosen) = &chosen {
+        let found = diff_records(&numstat, DiffRecords::Numstat);
+        refuse_unchosen(chosen, found.into_iter().map(|(path, _)| path))?;
+    }
+    let plan = plan_diff(&numstat);
     let diff = if plan.read.is_empty() {
         String::new()
     } else {
@@ -2954,12 +4282,9 @@ fn commit_input_blocking(
             &["ls-files", "--others", "--exclude-standard", "-z"],
             INPUT_TIMEOUT,
         )?);
-        if let Some(paths) = &paths {
-            untracked.retain(|path| {
-                paths
-                    .iter()
-                    .any(|wanted| path == wanted || path.starts_with(&format!("{wanted}/")))
-            });
+        if let Some(chosen) = &chosen {
+            let chosen: HashSet<&String> = chosen.iter().collect();
+            untracked.retain(|path| chosen.contains(path));
         }
         if !untracked.is_empty() {
             diff.push_str("\n\nUntracked files (names only):\n");
@@ -2982,9 +4307,16 @@ fn commit_input_blocking(
         }));
     }
 
+    let [log, no_signatures, utf8] = git::LOG;
     let subjects = git_opt(
         workspace,
-        &["log", &format!("-n{RECENT_SUBJECTS}"), "--format=%s"],
+        &[
+            log,
+            no_signatures,
+            utf8,
+            &format!("-n{RECENT_SUBJECTS}"),
+            "--format=%s",
+        ],
         INPUT_TIMEOUT,
     )
     .map(|value| {
@@ -3039,15 +4371,9 @@ fn pull_request_input_with(
             "{base:?} is not a branch name"
         )));
     }
-    let remote = git_opt(
-        workspace,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-        STATUS_TIMEOUT,
-    )
-    .map(|value| value.trim().to_owned())
-    .filter(|value| !value.is_empty())
-    .and_then(|branch| push_target_blocking(workspace, &branch))
-    .map(|target| target.remote);
+    let remote = current_branch(workspace)
+        .and_then(|branch| push_target_blocking(workspace, &branch))
+        .map(|target| target.remote);
     let remote = base_remote.map(ToOwned::to_owned).or(remote);
     let reference = base_reference(workspace, &base, remote.as_deref()).ok_or_else(|| {
         GitActionError::InvalidRequest(format!(
@@ -3055,9 +4381,10 @@ fn pull_request_input_with(
         ))
     })?;
     let range = format!("{reference}..HEAD");
+    let [log, no_signatures, utf8] = git::LOG;
     let commits = git_text(
         workspace,
-        &["log", "--format=%s%n%b%n---", &range],
+        &[log, no_signatures, utf8, "--format=%s%n%b%n---", &range],
         INPUT_TIMEOUT,
     )?;
     let commits = commits.trim();
@@ -3078,16 +4405,20 @@ fn pull_request_input_with(
         ],
         INPUT_TIMEOUT,
     )?;
-    let subjects = git_text(workspace, &["log", "--format=%s", &range], INPUT_TIMEOUT)?
-        .lines()
-        .map(|line| {
-            line.trim()
-                .chars()
-                .take(SUBJECT_MAX_CHARS)
-                .collect::<String>()
-        })
-        .filter(|line| !line.is_empty())
-        .collect();
+    let subjects = git_text(
+        workspace,
+        &[log, no_signatures, utf8, "--format=%s", &range],
+        INPUT_TIMEOUT,
+    )?
+    .lines()
+    .map(|line| {
+        line.trim()
+            .chars()
+            .take(SUBJECT_MAX_CHARS)
+            .collect::<String>()
+    })
+    .filter(|line| !line.is_empty())
+    .collect();
     Ok(PullRequestInput {
         commits: cap(commits, COMMITS_MAX_CHARS),
         diff_stat: cap(stat.trim(), DIFF_STAT_MAX_CHARS),

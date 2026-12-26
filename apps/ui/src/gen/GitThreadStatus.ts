@@ -2,6 +2,8 @@
 import type { GitChangeSet } from "./GitChangeSet";
 import type { GitOperation } from "./GitOperation";
 import type { GitPushTarget } from "./GitPushTarget";
+import type { GitRename } from "./GitRename";
+import type { MissingWorktree } from "./MissingWorktree";
 
 /**
  * The state of a thread workspace as `git` reports it.
@@ -60,4 +62,28 @@ push_target?: GitPushTarget,
  * remote" from "several and none chosen" when `push_target` is `None`.
  * A daemon older than the field sends nothing.
  */
-remote_count?: number | null, };
+remote_count?: number | null, 
+/**
+ * Renames among the staged changes, whose old names `staged` does not
+ * list: a commit of chosen paths names both, or it would record half a
+ * rename. A daemon older than the field sends nothing, and a client then
+ * offers no choice of files.
+ */
+staged_renames?: Array<GitRename>, 
+/**
+ * This daemon serves `GitFetch` and `GitPull`. Absent (false) from an
+ * older one.
+ */
+can_pull?: boolean, 
+/**
+ * A free name for a new branch, from the thread's title and the branch
+ * prefix in Settings, when the checked-out branch is (or may be) the
+ * push remote's default branch. Its presence says this daemon serves
+ * `GitCreateBranch`.
+ */
+suggested_branch?: string, 
+/**
+ * The thread's worktree is gone (ADR-264); every other field is empty
+ * then. Its presence says this daemon serves `RestoreWorktree`.
+ */
+missing_worktree?: MissingWorktree, };

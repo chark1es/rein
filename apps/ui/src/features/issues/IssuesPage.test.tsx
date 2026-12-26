@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
+import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
 import type {
   ClientRequest,
   ForgeAccount,
@@ -525,6 +526,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  for (const account of ["acct_1", "acct_2", "lin_1"]) forgetAccountDrafts(account);
 });
 
 function requestsOfType(type: string): ClientRequest[] {
@@ -727,6 +729,81 @@ describe("the Issues page", () => {
     // only the list behind it was refreshed.
     const draft = await screen.findByLabelText("New comment");
     expect((draft as HTMLTextAreaElement).value).toBe("Still here after the edit");
+  });
+
+  it("keeps an unsaved description when only the title is saved", async () => {
+    await openIssue();
+    const body = screen.getByLabelText<HTMLTextAreaElement>("Issue description");
+    fireEvent.change(body, { target: { value: "A longer story" } });
+    const title = screen.getByLabelText<HTMLInputElement>("Issue title");
+    fireEvent.change(title, { target: { value: "  Dark mode flickers on load " } });
+    fireEvent.blur(title);
+    // The saved field shows what the tracker kept, the other one the edit.
+    await waitFor(() => expect(title.value).toBe("Dark mode flickers on load"));
+    expect(body.value).toBe("A longer story");
+    expect(requestsOfType("forge_update_issue")).toMatchObject([{ update: { body: null } }]);
+  });
+
+  it("keeps an unsent comment across a visit elsewhere, until it is posted", async () => {
+    await openIssue();
+    fireEvent.change(screen.getByLabelText("New comment"), { target: { value: "Half a thought" } });
+    cleanup();
+
+    await openIssue();
+    const comment = screen.getByLabelText<HTMLTextAreaElement>("New comment");
+    expect(comment.value).toBe("Half a thought");
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(comment.value).toBe(""));
+    cleanup();
+
+    await openIssue();
+    expect(screen.getByLabelText<HTMLTextAreaElement>("New comment").value).toBe("");
+  });
+
+  it.each([
+    ["another comment", "Second"],
+    ["one that starts the same", "Fixed another test"],
+    ["an indented one", "    const x = 1;"],
+  ])("keeps %s typed while a comment is on its way", async (_what, next) => {
+    let answer: () => void = () => undefined;
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    await openIssue();
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_comment_issue") await answered;
+      return mock.defaultRequest(request);
+    });
+    const comment = screen.getByLabelText<HTMLTextAreaElement>("New comment");
+    fireEvent.change(comment, { target: { value: "Fix" } });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(requestsOfType("forge_comment_issue")).toHaveLength(1));
+    // The posted words are gone, so what is typed now is another comment.
+    expect(comment.value).toBe("");
+    fireEvent.change(comment, { target: { value: next } });
+    await act(async () => answer());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Comment" })).toBeTruthy());
+    expect(comment.value).toBe(next);
+    expect(requestsOfType("forge_comment_issue")).toMatchObject([{ body: "Fix" }]);
+  });
+
+  it("brings a comment back that was refused, before what was typed since", async () => {
+    let refuse: () => void = () => undefined;
+    const refused = new Promise<void>((_resolve, reject) => {
+      refuse = () => reject(new Error("The tracker said no."));
+    });
+    await openIssue();
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_comment_issue") await refused;
+      return mock.defaultRequest(request);
+    });
+    const comment = screen.getByLabelText<HTMLTextAreaElement>("New comment");
+    fireEvent.change(comment, { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(comment.value).toBe(""));
+    fireEvent.change(comment, { target: { value: "Second" } });
+    await act(async () => refuse());
+    await waitFor(() => expect(comment.value).toBe("First\n\nSecond"));
   });
 
   it("names a project whose repository no connected account serves", async () => {

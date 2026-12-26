@@ -22,6 +22,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
@@ -32,10 +33,12 @@ import { Tip } from "@/components/ui/tooltip";
 
 import { MemorySavedRow, memorySave } from "@/features/memory/MemorySavedRow";
 import type { ToolCall } from "@/gen";
+import { type AnsiRun, ansiOutput } from "@/lib/ansiOutput";
 import { setBounded } from "@/lib/boundedMap";
 import { toolStatsLabel } from "@/lib/format";
 import { formatDuration } from "@/lib/i18n";
 import { toolFindKey } from "@/lib/threadFind";
+import { cn } from "@/lib/utils";
 import { inputFields, type ToolKind, toolKind, toolLabel, toolSummary } from "./toolPresentation";
 
 const KIND_ICON: Record<ToolKind, LucideIcon> = {
@@ -169,6 +172,21 @@ function useFollowTail(active: boolean, content: string) {
   return { ref, onScroll };
 }
 
+/** A command's output in the colours it asked for; plain text has no elements of its own. */
+function OutputRuns({ runs }: { runs: AnsiRun[] }) {
+  return runs.map((run, index) => {
+    const style = cn(run.hue && `q-ansi-${run.hue}`, run.bold && "q-ansi-b", run.dim && "q-ansi-d");
+    return style ? (
+      // biome-ignore lint/suspicious/noArrayIndexKey: runs have no identity but their place
+      <span key={index} className={style}>
+        {run.text}
+      </span>
+    ) : (
+      run.text
+    );
+  });
+}
+
 /** A call's input and output, in one bounded well under its row. */
 function ToolDetail({
   toolCall,
@@ -181,7 +199,10 @@ function ToolDetail({
 }) {
   const { t } = useTranslation(["thread", "common"]);
   const running = toolCall.status === "running";
-  const output = toolCall.output ?? "";
+  const { text: output, runs } = useMemo(
+    () => ansiOutput(toolCall.output ?? ""),
+    [toolCall.output],
+  );
   const input = inputFields(toolCall.input);
   const summary = toolSummary(toolCall);
   const follow = useFollowTail(running, output);
@@ -268,7 +289,7 @@ function ToolDetail({
       <div className="q-tool-io-sec">
         <span className="sr-only">{t("tool.output")}</span>
         {output ? (
-          <pre className="q-tool-io-out">{output}</pre>
+          <pre className="q-tool-io-out">{runs ? <OutputRuns runs={runs} /> : output}</pre>
         ) : (
           <p className="q-tool-io-out q-tool-io-none">
             {running ? t("tool.noOutput") : t("tool.noOutputDone")}

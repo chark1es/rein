@@ -939,8 +939,15 @@ impl AcpToolCall {
         raw_input.map(input_summary).unwrap_or_default()
     }
 
-    /// A text preview of the tool output.
+    /// A text preview of the tool output: the `content` items, and the raw
+    /// output only when they show nothing. An agent that sends both sends the
+    /// same result twice.
     pub fn output_preview(&self) -> Option<String> {
+        self.content_preview().or_else(|| self.raw_preview())
+    }
+
+    /// A text preview of this frame's `content` items.
+    pub fn content_preview(&self) -> Option<String> {
         let mut parts = Vec::new();
         for item in &self.content {
             match item {
@@ -954,16 +961,35 @@ impl AcpToolCall {
                 ToolCallContent::Other => {}
             }
         }
-        if let Some(raw) = self.raw_output.as_ref() {
-            match raw {
-                Value::String(text) => parts.push(text.clone()),
-                Value::Null => {}
-                other => parts.push(other.to_string()),
-            }
+        preview(&parts.join("\n"))
+    }
+
+    /// A text preview of this frame's raw output: what a command printed,
+    /// else the output's own text, else its JSON.
+    pub fn raw_preview(&self) -> Option<String> {
+        let raw = self.raw_output.as_ref()?;
+        if let Value::String(text) = raw {
+            return preview(text);
         }
-        let text = parts.join("\n");
-        let text = text.trim();
-        (!text.is_empty()).then(|| truncate(text, 2_000))
+        let named = |key: &str| raw.get(key).and_then(Value::as_str);
+        let printed: Vec<&str> = [named("stdout"), named("stderr")]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !printed.is_empty() {
+            let printed: Vec<&str> = printed
+                .into_iter()
+                .map(str::trim_end)
+                .filter(|text| !text.is_empty())
+                .collect();
+            return preview(&printed.join("\n"));
+        }
+        if let Some(text) = named("output").or_else(|| named("text")) {
+            return preview(text);
+        }
+        (!raw.is_null())
+            .then(|| preview(&raw.to_string()))
+            .flatten()
     }
 
     /// The diffstat of the call's `diff` content, or the match count of a
@@ -972,6 +998,14 @@ impl AcpToolCall {
     /// ACP hands over old and new text for an edit, so the diffstat is exact;
     /// a file that has no old text is a new file and counts as all added.
     pub fn stats(&self) -> Option<rein_protocol::ToolStats> {
+        self.diff_stats().or_else(|| {
+            (self.kind == AcpToolKind::Search && self.status == AcpToolStatus::Completed)
+                .then(|| self.match_stats().unwrap_or(Self::NO_MATCHES))
+        })
+    }
+
+    /// The diffstat of this frame's `diff` content.
+    pub fn diff_stats(&self) -> Option<rein_protocol::ToolStats> {
         let (mut added, mut removed) = (0u32, 0u32);
         let mut diffs = 0usize;
         for item in &self.content {
@@ -983,26 +1017,37 @@ impl AcpToolCall {
                 diffs += 1;
             }
         }
-        if diffs > 0 {
-            return Some(rein_protocol::ToolStats::Diff { added, removed });
+        (diffs > 0).then_some(rein_protocol::ToolStats::Diff { added, removed })
+    }
+
+    /// What a finished search that printed nothing found.
+    pub(crate) const NO_MATCHES: rein_protocol::ToolStats = rein_protocol::ToolStats::Matches {
+        count: 0,
+        unit: rein_protocol::MatchUnit::Matches,
+    };
+
+    /// The match count this frame's output reads as, for a search; `None`
+    /// when the frame carries no text.
+    pub fn match_stats(&self) -> Option<rein_protocol::ToolStats> {
+        let mut text = self
+            .content
+            .iter()
+            .filter_map(|item| match item {
+                ToolCallContent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // The raw output repeats the content when an agent sends both.
+        if text.trim().is_empty()
+            && let Some(Value::String(raw)) = self.raw_output.as_ref()
+        {
+            text.clone_from(raw);
         }
-        if self.kind == AcpToolKind::Search && self.status == AcpToolStatus::Completed {
-            let mut text = self
-                .content
-                .iter()
-                .filter_map(|item| match item {
-                    ToolCallContent::Text(text) => Some(text.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Some(Value::String(raw)) = self.raw_output.as_ref() {
-                text.push('\n');
-                text.push_str(raw);
-            }
-            return crate::stats::derive("search", None, Some(&text), None);
+        if text.trim().is_empty() {
+            return None;
         }
-        None
+        crate::stats::derive("search", None, Some(&text), None)
     }
 
     /// Paths the call touched, including diff targets.
@@ -1586,13 +1631,11 @@ pub(crate) fn u64_field(value: &Value, names: &[&str]) -> u64 {
         .unwrap_or(0)
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut truncated: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    truncated.push('…');
-    truncated
+/// Trims and bounds a tool output for its row; `None` when it is blank. An
+/// update need not say what kind of tool it is for, so each is cut as a
+/// command's output.
+fn preview(text: &str) -> Option<String> {
+    (!text.trim().is_empty()).then(|| crate::command_output::preview(text, None))
 }
 
 #[cfg(test)]
@@ -1886,6 +1929,36 @@ mod tests {
         let preview = parsed.output_preview().expect("output");
         assert!(preview.contains("done"));
         assert!(preview.contains("+++ /w/src/lib.rs"));
+    }
+
+    #[test]
+    fn raw_output_is_a_fallback_and_reads_as_text() {
+        let output = |update: Value| AcpToolCall::from_value(&update).output_preview();
+        let content = json!([{"type": "content", "content": {"type": "text", "text": "ok"}}]);
+        assert_eq!(
+            output(json!({"content": content, "rawOutput": {"exitCode": 0, "stdout": "ok"}}))
+                .as_deref(),
+            Some("ok"),
+            "the same result is shown once"
+        );
+        assert_eq!(
+            output(json!({"rawOutput": {"exitCode": 1, "stdout": "one\n", "stderr": "two\n"}}))
+                .as_deref(),
+            Some("one\ntwo")
+        );
+        assert_eq!(
+            output(json!({"rawOutput": {"exitCode": 0, "stdout": "", "stderr": ""}})),
+            None
+        );
+        assert_eq!(
+            output(json!({"rawOutput": {"output": "text", "exit_code": 0}})).as_deref(),
+            Some("text")
+        );
+        assert_eq!(
+            output(json!({"rawOutput": {"rows": 3}})).as_deref(),
+            Some(r#"{"rows":3}"#)
+        );
+        assert_eq!(output(json!({"rawOutput": null})), None);
     }
 
     #[test]

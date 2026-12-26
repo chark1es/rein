@@ -392,6 +392,52 @@ async fn the_sweep_settles_after_n_days_and_respects_an_explicit_unsettle() {
     manager.shutdown().await;
 }
 
+/// Answers what a test sets about a thread's terminals.
+#[derive(Default)]
+struct FixedTerminals(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl ThreadTerminals for FixedTerminals {
+    async fn runs_command(&self, _thread_id: &ThreadId) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A command still running in one of its terminals keeps a thread open past
+/// its days; the sweep after it ends settles it. The person's own settle is
+/// never refused for it (ADR-258).
+#[tokio::test]
+async fn the_sweep_waits_for_a_command_in_the_threads_terminal() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let clock = Arc::new(ManualClock::new());
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let manager = open_test_manager_with_clock(
+        FakeHarness::new(),
+        host.clone(),
+        journal,
+        Some(Arc::clone(&clock) as Arc<dyn Clock>),
+    )
+    .await;
+    let terminals = Arc::new(FixedTerminals::default());
+    terminals.0.store(true, Ordering::SeqCst);
+    manager.set_thread_terminals(Arc::clone(&terminals) as Arc<dyn ThreadTerminals>);
+    let mut events = manager.subscribe();
+    let swept = finished_thread(&manager, &mut events, workspace.path(), &host, "one").await;
+    let by_hand = finished_thread(&manager, &mut events, workspace.path(), &host, "two").await;
+
+    clock.advance(chrono::TimeDelta::days(8));
+    manager.inner.sweep_settlement().await;
+    assert!(!state_of(&manager, &swept).await.is_settled());
+    manager.settle_thread(&by_hand).await.expect("settle");
+    assert!(state_of(&manager, &by_hand).await.is_settled());
+
+    terminals.0.store(false, Ordering::SeqCst);
+    manager.inner.sweep_settlement().await;
+    assert!(state_of(&manager, &swept).await.is_settled());
+    manager.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_subagent_child_settles_with_its_parent() {
     let workspace = tempfile::tempdir().expect("tempdir");

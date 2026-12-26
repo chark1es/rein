@@ -54,7 +54,6 @@
   "reviewChip": {
     "changes_requested": "Changes requested",
     "approved": "Approved",
-    "pending": "Review requested",
     "commented": "Review comments"
   },
   "mergeable": {
@@ -73,6 +72,7 @@
     "noAccount": "No {{forge}} account matches this repository",
     "title": "Open a pull request from {{branch}}",
     "description": "The daemon pushes the thread branch when needed and opens the request on {{forge}}.",
+    "thread": "Thread",
     "titleField": "Title",
     "titleLabel": "Pull request title",
     "base": "Base branch",
@@ -81,7 +81,9 @@
     "submit": "Open pull request",
     "submitting": "Opening…",
     "opened": "Opened {{repo}}#{{number}}.",
-    "failed": "The pull request was not opened."
+    "failed": "The pull request was not opened.",
+    "moved": "This thread is no longer on {{branch}}. Choose the thread to open from; your text is kept.",
+    "movedNoThread": "This thread is no longer on {{branch}}, and no other thread can open a pull request here. Your text is kept."
   },
   "detail": {
     "label": "Pull request",
@@ -175,6 +177,7 @@
     "watching": "Watching this pull request",
     "agentThread": "Agent thread",
     "noAgentThread": "Open a thread in this repository to hand reviews to an agent.",
+    "chooseThread": "Choose a thread",
     "handPr": "Hand PR to agent",
     "noAccount": "No account matches this host.",
     "addOne": "Add one"
@@ -189,7 +192,8 @@
     "openThreadFirstBody": "The agent needs a workspace, harness and model to receive the PR.",
     "handed": "Handed #{{number}} to {{title}}.",
     "handedBody": "The agent starts with the PR context and won't push without approval.",
-    "handFailed": "The PR was not handed to an agent."
+    "handFailed": "The PR was not handed to an agent.",
+    "openThread": "Open thread"
   },
   "linked": {
     "items": "Linked items",

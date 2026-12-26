@@ -873,3 +873,8 @@ if (typeof window !== "undefined") {
     () => flushDrafts(),
   );
 }
+
+/** `words` below what a draft holds, after an empty line. */
+export function belowDraft(draft: string, words: string, gap = "\n\n"): string {
+  return draft.trim() ? `${draft.trimEnd()}${gap}${words}` : words;
+}

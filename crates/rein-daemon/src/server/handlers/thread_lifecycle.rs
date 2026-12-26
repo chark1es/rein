@@ -30,6 +30,8 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::VisitThread { .. }
             | ClientRequest::GetThreadLifecycleSettings
             | ClientRequest::SetThreadLifecycleSettings { .. }
+            | ClientRequest::GetJournalSpace
+            | ClientRequest::ReclaimJournalSpace
             | ClientRequest::SetThreadGroup { .. }
             | ClientRequest::RenameThreadGroup { .. }
             | ClientRequest::UngroupThreads { .. }
@@ -131,9 +133,9 @@ pub(super) async fn handle(
             .set_thread_continue_after_restart(&thread_id, enabled)
             .await),
         ClientRequest::VisitThread { thread_id } => ack(manager.visit_thread(&thread_id).await),
-        ClientRequest::GetThreadLifecycleSettings => Ok(ResponseBody::ThreadLifecycleSettings {
-            settings: manager.thread_lifecycle_settings().await,
-        }),
+        ClientRequest::GetThreadLifecycleSettings => {
+            Ok(settings_body(manager.thread_lifecycle_settings().await))
+        }
         ClientRequest::SetThreadLifecycleSettings { mut settings } => {
             // Only the dedicated Labs request may change this opt-in.
             // A stale general settings form must not turn transfers back on.
@@ -148,7 +150,25 @@ pub(super) async fn handle(
                 Some("thread_lifecycle"),
                 serde_json::to_value(&settings).unwrap_or_default(),
             );
-            Ok(ResponseBody::ThreadLifecycleSettings { settings })
+            Ok(settings_body(settings))
+        }
+        ClientRequest::GetJournalSpace => manager
+            .journal_space()
+            .await
+            .map(|space| ResponseBody::JournalSpace { space })
+            .map_err(ManagerError::into_proto),
+        ClientRequest::ReclaimJournalSpace => {
+            let space = manager
+                .reclaim_journal_space()
+                .await
+                .map_err(ManagerError::into_proto)?;
+            conn.audit(
+                "threads.journal_space_reclaimed",
+                None,
+                None,
+                serde_json::to_value(&space).unwrap_or_default(),
+            );
+            Ok(ResponseBody::JournalSpace { space })
         }
         ClientRequest::SetThreadGroup { thread_id, group } => {
             ack(manager.set_thread_group(&thread_id, group).await)
@@ -195,7 +215,7 @@ pub(super) async fn handle(
                 .set_thread_moves_enabled(enabled)
                 .await
                 .map_err(ManagerError::into_proto)?;
-            Ok(ResponseBody::ThreadLifecycleSettings { settings })
+            Ok(settings_body(settings))
         }
         ClientRequest::SetThreadGroupsEnabled { enabled } => {
             let settings = manager
@@ -208,10 +228,19 @@ pub(super) async fn handle(
                 Some("thread_groups"),
                 serde_json::json!({ "enabled": enabled }),
             );
-            Ok(ResponseBody::ThreadLifecycleSettings { settings })
+            Ok(settings_body(settings))
         }
         other => Err(crate::server::not_implemented(&other)),
     }
+}
+
+/// The settings as a client reads them: without the keep-awake switch where
+/// this daemon cannot keep the computer awake (ADR-262).
+fn settings_body(mut settings: rein_protocol::ThreadLifecycleSettings) -> ResponseBody {
+    if !crate::keep_awake::supported() {
+        settings.keep_awake = None;
+    }
+    ResponseBody::ThreadLifecycleSettings { settings }
 }
 
 /// A drag into Active, as one request (`thread_lifecycle` 3).
@@ -246,7 +275,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "thread groups switch",
             topic: Some(Topic::Threads),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |enabled: bool, _last| {
@@ -262,7 +291,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "thread moves switch",
             topic: Some(Topic::Threads),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |enabled: bool, _last| {

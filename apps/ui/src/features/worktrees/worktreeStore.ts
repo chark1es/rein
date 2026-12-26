@@ -12,6 +12,7 @@ import { toProtoError } from "@/lib/client/errors";
 import { formatList, i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { getClient } from "@/lib/store/appStore";
+import { UNSEEN_REASON } from "./unseenReason";
 
 /**
  * What the last clear did; the page words it under the Settled group. `bulk`
@@ -23,9 +24,18 @@ export type ClearOutcome = { removed: number; skipped: SkippedWorktree[]; bulk: 
 /**
  * The machine and the exact paths a destructive confirmation was opened for,
  * and whether it is a Clear all (`bulk`): the daemon then never removes a
- * thread workspace among those paths, as for a clear with no paths.
+ * thread workspace among those paths, as for a clear with no paths. `seen` has
+ * the identity of the checkout that was shown at each path.
  */
-export type ClearConfirmation = { client: ReinClient; paths: string[]; bulk: boolean };
+export type ClearConfirmation = {
+  client: ReinClient;
+  paths: string[];
+  bulk: boolean;
+  seen: Record<string, string>;
+};
+
+/** A row, or a refusal, that a confirmation is opened for. */
+type ShownWorktree = Pick<TrackedWorktree, "path" | "identity">;
 
 export type WorktreeState = {
   rows: TrackedWorktree[];
@@ -98,10 +108,13 @@ export function worktreeSubline(row: TrackedWorktree): string {
 
 /**
  * What "Clear all" removes. Thread workspaces belong to whoever made them and
- * their thread may resume there, so the daemon only removes one by path.
+ * their thread may resume there, so the daemon only removes one by path. What a
+ * failed start of a thread left is nobody's.
  */
 export function clearableWorktrees(rows: TrackedWorktree[]): TrackedWorktree[] {
-  return settledWorktrees(rows).filter((row) => row.origin !== "thread");
+  return settledWorktrees(rows).filter(
+    (row) => row.origin !== "thread" || row.accessed_by.length === 0,
+  );
 }
 
 /**
@@ -120,9 +133,26 @@ export const WORKTREE_SKIP_REASONS = {
     "has a git operation in progress",
     "has staged changes",
     "the registration could no longer be located",
+    // What could not be looked at may hold something; the person can still decide.
+    "could not check for nested checkouts",
+    "could not read every worktree registration",
+    "could not read the refs it has of its own",
+    UNSEEN_REASON,
   ],
-  /** `checkout is no longer on <branch>` — force removes the replacement. */
-  forceablePrefixes: ["checkout is no longer on"],
+  /**
+   * `checkout is no longer on <branch>`: force removes it on the branch it is on
+   * now.
+   */
+  forceablePrefixes: ["checkout is no longer on", "has a ref of its own:", "git timed out"],
+  /**
+   * What is inside, which goes with it. A daemon that refuses these with force as
+   * well does not say yet which checkout a reason is about.
+   */
+  forceableInside: [
+    "contains a bare git repository at",
+    "contains another worktree at",
+    "contains another git checkout at",
+  ],
   /**
    * `branch <name> has unmerged commits` and `branch <name> changed during the
    * clear` — the only branch skips force fixes.
@@ -133,14 +163,12 @@ export const WORKTREE_SKIP_REASONS = {
     "in use",
     "not tracked",
     "checkout removed, but branch",
-    "contains another worktree at",
-    "contains another git checkout at",
-    // The daemon requires the nested scan to finish even on a forced clear.
-    "could not check for nested checkouts",
+    "contains a locked worktree at",
+    "contains a worktree of another repository at",
+    "contains the repository itself at",
     "is the repository's main worktree",
     "is locked",
     "its repository could not be found",
-    "git timed out",
     "registration left in place",
     // A rename into the trash failed before anything was removed (ADR-208).
     "could not move the checkout aside",
@@ -149,17 +177,22 @@ export const WORKTREE_SKIP_REASONS = {
     "could not confirm the folder is this worktree's checkout",
     "could not record the clear",
     "the checkout was recreated during the clear",
+    "its folder is there again",
+    // Another checkout may be there than the one on screen.
+    "may not be the worktree you were shown",
     "not a registered worktree",
     "is a thread workspace",
     "has an enabled scheduled task",
-    "could not read every worktree registration",
   ],
   /** `branch <name> is a symbolic ref` — the ref is kept, target included. */
   blockedSuffixes: ["is a symbolic ref", "was left in place"],
 } as const;
 
-/** Whether a forced clear could remove an entry the daemon skipped. */
-export function forceCanFix(reason: string): boolean {
+/**
+ * Whether a forced clear could remove an entry the daemon skipped. `identity` is
+ * the one that came with the reason.
+ */
+export function forceCanFix(reason: string, identity?: string): boolean {
   if (WORKTREE_SKIP_REASONS.blockedPrefixes.some((prefix) => reason.startsWith(prefix))) {
     return false;
   }
@@ -169,6 +202,9 @@ export function forceCanFix(reason: string): boolean {
   if ((WORKTREE_SKIP_REASONS.forceable as readonly string[]).includes(reason)) return true;
   if (WORKTREE_SKIP_REASONS.forceablePrefixes.some((prefix) => reason.startsWith(prefix))) {
     return true;
+  }
+  if (WORKTREE_SKIP_REASONS.forceableInside.some((prefix) => reason.startsWith(prefix))) {
+    return identity !== undefined;
   }
   return (
     reason.startsWith("branch ") &&
@@ -207,10 +243,15 @@ export function removeDescription(row: TrackedWorktree): string {
 
 /**
  * What "Remove anyway" discards, for its confirmation. `threadNote` is added
- * when thread workspaces are among the rows.
+ * when thread workspaces are among the rows, and `unseen` says that rein could not
+ * look through all of one ({@link UNSEEN_REASON}).
  */
-export function forceRemoveDescription(threadNote: string): string {
-  return joinSentences([i18n.t("settings:worktrees.force.description"), threadNote]);
+export function forceRemoveDescription(threadNote: string, unseen = false): string {
+  return joinSentences([
+    unseen ? i18n.t("settings:worktrees.force.unseen") : "",
+    i18n.t("settings:worktrees.force.description"),
+    threadNote,
+  ]);
 }
 
 /**
@@ -360,13 +401,16 @@ export function createWorktreeStore(clientOf: () => ReinClient) {
   }
 
   /**
-   * Captures the machine and the paths a confirmation will act on.
+   * Captures the machine and the worktrees a confirmation will act on: the paths,
+   * and which checkout was shown at each, since another can take its place.
    *
    * Taken when the dialog opens, so a refresh behind it cannot change what
    * Confirm removes, and a machine switch makes Confirm refuse instead.
    */
-  function captureClear(paths: string[], bulk = false): ClearConfirmation {
-    return { client: clientOf(), paths: [...paths], bulk };
+  function captureClear(shown: ShownWorktree[], bulk = false): ClearConfirmation {
+    const seen: Record<string, string> = {};
+    for (const { path, identity } of shown) if (identity) seen[path] = identity;
+    return { client: clientOf(), paths: shown.map(({ path }) => path), bulk, seen };
   }
 
   /** The last clear's result, only while it came from the client in use now. */
@@ -442,13 +486,16 @@ export function createWorktreeStore(clientOf: () => ReinClient) {
    * if the machine changed since, the paths describe another host and the clear
    * is refused rather than sent. `bulk` marks a Clear all (or the forced retry
    * of its skips): the daemon applies the Clear all exclusions to the paths, so
-   * a row that became a thread workspace behind the dialog is left alone.
+   * a row that became a thread workspace behind the dialog is left alone. With
+   * `seen`, so is a path that another checkout has by now; the daemon forces
+   * nothing without it.
    */
   async function clearWorktrees(
     paths: string[],
     force = false,
     expectedClient?: ReinClient,
     bulk = false,
+    seen: Record<string, string> = {},
   ): Promise<void> {
     if (state.clearing) return;
     const client = clientOf();
@@ -463,7 +510,13 @@ export function createWorktreeStore(clientOf: () => ReinClient) {
     patch({ clearing: true, clearError: null, outcome: null, outcomeSource: null });
     try {
       const response = await client.request(
-        { type: "clear_worktrees", paths, force, bulk },
+        {
+          type: "clear_worktrees",
+          paths,
+          force,
+          bulk,
+          ...(Object.keys(seen).length > 0 ? { seen } : {}),
+        },
         { timeoutMs: CLEAR_TIMEOUT_MS },
       );
       if (clientOf() !== client) {

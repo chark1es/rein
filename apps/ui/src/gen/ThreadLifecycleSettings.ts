@@ -62,4 +62,12 @@ thread_moves?: boolean,
  * never turns suggestions back on after someone turned them off; a
  * settings file from before it reads as on.
  */
-suggest_next_prompt?: boolean, };
+suggest_next_prompt?: boolean, 
+/**
+ * Keep this computer awake while agents work (ADR-262): the daemon stops
+ * idle sleep while a turn or a background agent runs. On by default. A
+ * daemon that predates it, or that cannot do it where it runs (inside
+ * WSL), omits it, and a client then offers no switch. A save that leaves
+ * it out keeps the stored value, like `suggest_next_prompt`.
+ */
+keep_awake?: boolean, };

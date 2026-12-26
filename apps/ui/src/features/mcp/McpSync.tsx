@@ -317,6 +317,8 @@ function KeepBoth({ conflict, close }: { conflict: McpSyncConflict; close: () =>
           value={name}
           onChange={(event) => setName(event.target.value)}
           spellCheck={false}
+          autoCapitalize="none"
+          autoCorrect="off"
           autoComplete="off"
         />
       </label>

@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 import type { ThreadId } from "@/gen";
 import { type DiffSource, sourceDescription } from "./sources";
@@ -49,6 +49,9 @@ export type ReviewComment = {
   createdAt: number;
 };
 
+/** The lines a comment is about: where they were, and what they said. */
+export type ReviewQuote = Pick<ReviewComment, "side" | "startLine" | "endLine" | "lines">;
+
 export type ReviewCommentInput = Omit<ReviewComment, "id" | "createdAt">;
 
 export type SelectableLine = {
@@ -58,8 +61,25 @@ export type SelectableLine = {
   newLine: number | null;
 };
 
+/**
+ * A comment being written. It holds the lines it quotes, not their place in
+ * the pane, so a diff that is read again underneath moves it with its lines.
+ */
+export type ReviewDraft = { quote: ReviewQuote; text: string };
+
+/** The diff a comment is written on: its thread, file and scope (`ReviewComment.scope`). */
+export type ReviewPlace = { threadId: ThreadId | null; path: string | null; scope: string };
+
 const EMPTY: ReviewComment[] = [];
 const byThread = new Map<string, ReviewComment[]>();
+/**
+ * What is typed and not saved yet: a new comment by its diff, and a saved
+ * comment's edit by its id. Kept here for the same time as the comments, so
+ * another file, scope or tab, or leaving the IDE, loses neither.
+ */
+const drafts = new Map<string, ReviewDraft>();
+const NO_EDITS: Readonly<Record<string, string>> = {};
+let edits = NO_EDITS;
 const listeners = new Set<() => void>();
 let sequence = 0;
 
@@ -105,7 +125,67 @@ export function updateReviewComment(id: string, text: string): void {
   }
 }
 
+/** Stores the new line numbers of comments whose lines moved in their file. */
+export function moveReviewComments(moved: readonly ReviewComment[]): void {
+  if (moved.length === 0) return;
+  const byId = new Map(moved.map((comment) => [comment.id, comment]));
+  for (const [threadId, comments] of byThread) {
+    if (!comments.some((comment) => byId.has(comment.id))) continue;
+    byThread.set(
+      threadId,
+      comments.map((comment) => {
+        const to = byId.get(comment.id);
+        if (!to) return comment;
+        return { ...comment, startLine: to.startLine, endLine: to.endLine, lines: to.lines };
+      }),
+    );
+  }
+  emit();
+}
+
+function placeKey({ threadId, path, scope }: ReviewPlace): string {
+  return JSON.stringify([threadId, path, scope]);
+}
+
+/** The comment being written on one diff, and how to change it. */
+export function useReviewDraft(
+  place: ReviewPlace,
+): [ReviewDraft | null, (change: (draft: ReviewDraft | null) => ReviewDraft | null) => void] {
+  const key = placeKey(place);
+  const read = () => drafts.get(key) ?? null;
+  const draft = useSyncExternalStore(subscribeReviewComments, read, read);
+  const change = useCallback(
+    (next: (draft: ReviewDraft | null) => ReviewDraft | null) => {
+      const before = drafts.get(key) ?? null;
+      const after = next(before);
+      if (after === before) return;
+      if (after) drafts.set(key, after);
+      else drafts.delete(key);
+      emit();
+    },
+    [key],
+  );
+  return [draft, change];
+}
+
+/** The text of each saved comment open for editing, by the comment's id. */
+export function useReviewEdits(): Readonly<Record<string, string>> {
+  return useSyncExternalStore(
+    subscribeReviewComments,
+    () => edits,
+    () => NO_EDITS,
+  );
+}
+
+/** Changes the text of a comment's edit; null ends the edit. */
+export function editReviewComment(id: string, text: string | null): void {
+  const { [id]: _before, ...rest } = edits;
+  edits = text === null ? rest : { ...rest, [id]: text };
+  emit();
+}
+
 export function deleteReviewComment(id: string): void {
+  if (id in edits) editReviewComment(id, null);
   for (const [threadId, comments] of byThread) {
     const next = comments.filter((comment) => comment.id !== id);
     if (next.length === comments.length) continue;
@@ -118,6 +198,8 @@ export function deleteReviewComment(id: string): void {
 /** Tests share this module; clear it between cases. */
 export function resetReviewComments(): void {
   byThread.clear();
+  drafts.clear();
+  edits = NO_EDITS;
   sequence = 0;
   emit();
 }
@@ -142,7 +224,7 @@ export function commentRange(
   lines: SelectableLine[],
   startIndex: number,
   endIndex: number,
-): { side: ReviewSide; startLine: number; endLine: number; lines: QuotedLine[] } | null {
+): ReviewQuote | null {
   if (lines.length === 0) return null;
   const start = Math.max(0, Math.min(startIndex, endIndex));
   const end = Math.min(lines.length - 1, Math.max(startIndex, endIndex));
@@ -164,6 +246,45 @@ export function commentRange(
       text: line.text,
     })),
   };
+}
+
+/**
+ * Where a quote's lines are in a newer version of its side (`lines`, one
+ * entry per line).
+ *
+ * The quote itself when the lines still read the same at their numbers, a copy
+ * with new numbers when they moved (the nearest identical run), or `null` when
+ * they are gone: a comment is never put under lines it does not describe. A
+ * quote of only blank lines or punctuation has twins all over a file, so it
+ * keeps its place or none.
+ */
+export function followQuote<T extends ReviewQuote>(quote: T, lines: readonly string[]): T | null {
+  const quoted = quote.lines.flatMap(({ number, text }) =>
+    number === null ? [] : [{ number, text }],
+  );
+  const matches = (shift: number) =>
+    quoted.every(({ number, text }) => lines[number + shift - 1] === text);
+  if (matches(0)) return quote;
+  if (!quoted.some(({ text }) => /[\p{L}\p{N}]/u.test(text))) return null;
+  for (let distance = 1; distance < lines.length + quote.endLine; distance += 1) {
+    for (const shift of [distance, -distance]) {
+      if (!matches(shift)) continue;
+      return {
+        ...quote,
+        startLine: quote.startLine + shift,
+        endLine: quote.endLine + shift,
+        lines: quote.lines.map((line) =>
+          line.number === null ? line : { ...line, number: line.number + shift },
+        ),
+      };
+    }
+  }
+  return null;
+}
+
+/** The index of a side's line among the drawn ones, or -1 when it is not drawn. */
+export function lineIndex(lines: SelectableLine[], side: ReviewSide, number: number): number {
+  return lines.findIndex((line) => (side === "new" ? line.newLine : line.oldLine) === number);
 }
 
 function lineLabel(comment: Pick<ReviewComment, "startLine" | "endLine">): string {
@@ -203,7 +324,8 @@ export function appendReviewBlocks(existing: string, comments: ReviewComment[]):
 /**
  * Appends the comments to the thread's composer draft and clears them from the
  * pane. It only touches draft storage; there is no send call anywhere in this
- * path, so nothing reaches the agent until the person presses Send.
+ * path, so nothing reaches the agent until the person presses Send. A comment
+ * whose edit is still open goes with the edited text, which is what it shows.
  */
 export function sendCommentsToDraft(input: {
   host: string;
@@ -213,7 +335,11 @@ export function sendCommentsToDraft(input: {
   write: (host: string, threadId: ThreadId, text: string) => void;
   remove: (id: string) => void;
 }): string {
-  const text = appendReviewBlocks(input.read(input.host, input.threadId), input.comments);
+  const comments = input.comments.map((comment) => {
+    const edited = edits[comment.id]?.trim();
+    return edited ? { ...comment, text: edited } : comment;
+  });
+  const text = appendReviewBlocks(input.read(input.host, input.threadId), comments);
   input.write(input.host, input.threadId, text);
   for (const comment of input.comments) input.remove(comment.id);
   return text;

@@ -86,7 +86,8 @@ folder and permissions. The thread keeps working meanwhile.
   below anything you had typed.
 - The panel shows the side chat's own turns (not the history it copied) as your **Tool calls in
   chat** choice below shows them: the device setting, or the side chat's own choice when you set one
-  after **Open as a thread**. A field under them replies in the side chat. **Open as a thread** shows
+  after **Open as a thread**. A field under them replies in the side chat; what you type there stays with
+  that side chat, and a question you have not asked yet stays with its thread. **Open as a thread** shows
   the whole side chat in the main view.
 - In a desktop window too narrow for the panel beside a readable thread, a side chat opens as its
   own screen instead, as on a phone.
@@ -124,6 +125,9 @@ device; **Use the device setting** goes back.
 | **Hide successful** | A call while it runs, and afterwards only if it failed or was denied. |
 | **Hide all** | No tool calls. The live line still names the tool that is running. |
 | **Zen** | Your prompt and, once the turn ends, the agent's final reply, plus any reply it finished before you steered it. |
+
+Open a call to see its input and output. A command's output reads as it would in a terminal: in its
+own colours, with a progress bar at its last state. Copy and find use the same text without the codes.
 
 Approvals, questions, usage limits and errors always show. The old **Show tool calls** switch
 carries over: Off becomes **Hide all**, On becomes **Show all**.

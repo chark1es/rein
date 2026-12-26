@@ -603,7 +603,7 @@ thread_id: ThreadId, } | { "type": "get_thread_lifecycle_settings" } | { "type":
 /**
  * New settings.
  */
-settings: ThreadLifecycleSettings, } | { "type": "subscribe", 
+settings: ThreadLifecycleSettings, } | { "type": "get_journal_space" } | { "type": "reclaim_journal_space" } | { "type": "subscribe", 
 /**
  * Topics to subscribe to.
  */
@@ -824,7 +824,36 @@ bytes_base64: boolean,
  * error: it comes back with `content_omitted` and its size. Raw-byte
  * reads keep their own frame-sized cap.
  */
-max_bytes?: number, } | { "type": "fs_write", 
+max_bytes?: number, } | { "type": "fs_find_files", 
+/**
+ * Host that owns the filesystem.
+ */
+host: HostId, 
+/**
+ * Canonical workspace root.
+ */
+workspace: string, 
+/**
+ * Part of a path; its characters may be spread over it, in order.
+ * Empty lists the shortest paths.
+ */
+query: string, 
+/**
+ * Result cap; the daemon clamps it.
+ */
+limit: number, } | { "type": "fs_download", 
+/**
+ * Host that owns the filesystem.
+ */
+host: HostId, 
+/**
+ * Canonical workspace root.
+ */
+workspace: string, 
+/**
+ * Workspace-relative file path.
+ */
+path: string, } | { "type": "fs_write", 
 /**
  * Host that owns the filesystem.
  */
@@ -1954,7 +1983,8 @@ message: string,
  */
 include_unstaged: boolean, 
 /**
- * Workspace-relative paths to stage; `None` stages everything.
+ * Workspace-relative files to commit; `None` commits everything. A
+ * folder's name chooses none of the files in it.
  */
 paths: Array<string> | null, 
 /**
@@ -1976,7 +2006,46 @@ set_upstream: boolean,
  * the write when the workspace no longer matches. `None` skips the
  * check (the panel's own buttons act on whatever is checked out).
  */
-expect?: GitTarget, } | { "type": "generate_git_commit_message", 
+expect?: GitTarget, } | { "type": "git_fetch", 
+/**
+ * Thread whose workspace is fetched.
+ */
+thread_id: ThreadId, } | { "type": "git_pull", 
+/**
+ * Thread whose branch is pulled.
+ */
+thread_id: ThreadId, 
+/**
+ * The branch and remote the client decided from, as for `GitPush`.
+ */
+expect?: GitTarget, } | { "type": "git_create_branch", 
+/**
+ * Thread whose workspace is switched.
+ */
+thread_id: ThreadId, 
+/**
+ * The new branch's name.
+ */
+name: string, 
+/**
+ * The branch and remote the client decided from, as for `GitPush`.
+ */
+expect?: GitTarget, } | { "type": "restore_worktree", 
+/**
+ * Thread whose worktree is gone.
+ */
+thread_id: ThreadId, 
+/**
+ * Make the deleted branch again at this commit, the one
+ * `BranchGone` names.
+ */
+commit?: string, 
+/**
+ * Use what a checkout that was cut short left as it is, and run nothing
+ * more in it: the `InterruptedWorktree::identity` the person was shown.
+ * Sent only to a daemon that named one.
+ */
+use_as_it_is?: string, } | { "type": "generate_git_commit_message", 
 /**
  * Thread whose workspace the diff comes from.
  */
@@ -1987,7 +2056,8 @@ thread_id: ThreadId,
  */
 include_unstaged: boolean, 
 /**
- * Workspace-relative paths the commit would include.
+ * Workspace-relative files the commit would include, as in
+ * `GitCommit`.
  */
 paths: Array<string> | null, 
 /**
@@ -2036,7 +2106,12 @@ thread_id: ThreadId | null,
 /**
  * Creation target when `thread_id` is absent.
  */
-target: ForgeAgentTarget | null, } | { "type": "link_pull_request", 
+target: ForgeAgentTarget | null, 
+/**
+ * Hand over only this review thread instead of the whole pull
+ * request. An older daemon ignores it and hands over everything.
+ */
+review_thread_id?: string, } | { "type": "link_pull_request", 
 /**
  * Thread that will hold the link.
  */
@@ -2193,7 +2268,13 @@ request_id: string,
 /**
  * The person agreed to stop running turns on that machine.
  */
-stop_running_turns: boolean, } | { "type": "cancel_host_update", 
+stop_running_turns: boolean, 
+/**
+ * The person agreed to end its open terminals. Absent from a client
+ * that does not know they are counted: `stop_running_turns` then
+ * answers for them too.
+ */
+stop_terminals?: boolean, } | { "type": "cancel_host_update", 
 /**
  * The id of the preparation.
  */
@@ -2243,7 +2324,13 @@ force: boolean,
  * Clear all: apply the same exclusions as `paths: None` — never a
  * thread workspace — to the given paths.
  */
-bulk: boolean, } | { "type": "get_worktree_settings" } | { "type": "set_worktree_settings", 
+bulk: boolean, 
+/**
+ * The [`crate::TrackedWorktree::identity`] each path was shown with.
+ * A path that another checkout has by now is skipped. With `force`, so
+ * is one that is not named here.
+ */
+seen?: { [key in string]?: string }, } | { "type": "get_worktree_settings" } | { "type": "set_worktree_settings", 
 /**
  * New settings for this machine.
  */

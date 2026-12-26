@@ -179,6 +179,23 @@ impl Credentials {
         Ok(Some(credentials))
     }
 
+    /// [`Self::load`] for the daemon's start: a file that is damaged, or that
+    /// a newer rein wrote, is moved out of the way and reads as signed out, so
+    /// it cannot keep the daemon from starting. The newer rein takes its own
+    /// back (ADR-262). A file that cannot be read is still an error.
+    pub fn load_or_set_aside(data_dir: &Path) -> Result<Option<Self>> {
+        let path = data_dir.join(CREDENTIALS_FILE);
+        match Self::load(data_dir) {
+            Ok(Some(credentials)) => return Ok(Some(credentials)),
+            Ok(None) if !crate::atomic_file::kept_path(&path).exists() => return Ok(None),
+            _ => {}
+        }
+        // Read again under the lock: `reind login` may have replaced the file.
+        let _lock = CredentialsLock::acquire(data_dir)?;
+        crate::atomic_file::read_secret_json(&path)
+            .with_context(|| format!("read connect credentials {}", path.display()))
+    }
+
     /// Writes credentials into `data_dir` with private permissions.
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         let _lock = CredentialsLock::acquire(data_dir)?;
@@ -229,13 +246,22 @@ impl Credentials {
         Ok(())
     }
 
-    /// Removes the credentials file, ignoring a missing file.
+    /// Removes the credentials file, ignoring a missing file, and with it a
+    /// session kept for another version: a sign-out ends that one too.
     pub fn remove(data_dir: &Path) -> Result<()> {
         let _lock = CredentialsLock::acquire(data_dir)?;
         let path = data_dir.join(CREDENTIALS_FILE);
         remove_secret_file(&path)
             .with_context(|| format!("remove connect credentials {}", path.display()))?;
-        Ok(())
+        Self::forget_kept(data_dir)
+    }
+
+    /// Removes a session that waits for a version that can read it, so that
+    /// version does not sign in with it.
+    pub fn forget_kept(data_dir: &Path) -> Result<()> {
+        let kept = crate::atomic_file::kept_path(&data_dir.join(CREDENTIALS_FILE));
+        remove_secret_file(&kept)
+            .with_context(|| format!("remove connect credentials {}", kept.display()))
     }
 
     /// Whether the access token expires within `skew_secs`.
@@ -281,6 +307,74 @@ mod tests {
         );
         Credentials::remove(dir.path()).unwrap();
         assert!(Credentials::load(dir.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn damaged_credentials_are_set_aside_and_read_as_signed_out() {
+        for damaged in crate::atomic_file::DAMAGED {
+            for file in [
+                CREDENTIALS_FILE.to_owned(),
+                format!("{CREDENTIALS_FILE}.key"),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                credentials().save(dir.path()).unwrap();
+                std::fs::write(dir.path().join(file), damaged).unwrap();
+                assert!(Credentials::load(dir.path()).is_err());
+                assert!(
+                    Credentials::load_or_set_aside(dir.path())
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(crate::atomic_file::set_aside_in(dir.path()).len(), 1);
+                // Signing in again works.
+                credentials().save(dir.path()).unwrap();
+                assert!(Credentials::load(dir.path()).unwrap().is_some());
+            }
+        }
+        // Encrypted correctly, but not a session.
+        let dir = tempfile::tempdir().unwrap();
+        write_secret_file(&dir.path().join(CREDENTIALS_FILE), b"{\"trunc").unwrap();
+        assert!(
+            Credentials::load_or_set_aside(dir.path())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(crate::atomic_file::set_aside_in(dir.path()).len(), 1);
+        // A read failure is no reason to sign the person out.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(CREDENTIALS_FILE)).unwrap();
+        assert!(Credentials::load_or_set_aside(dir.path()).is_err());
+    }
+
+    /// Going back a version signs out, and the next update signs in again,
+    /// unless the person signed out in between.
+    #[test]
+    fn a_newer_versions_session_waits_for_it_until_a_sign_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CREDENTIALS_FILE);
+        let kept = crate::atomic_file::kept_path(&path);
+        let start = || Credentials::load_or_set_aside(dir.path()).unwrap();
+        // Whole JSON that lacks what this version needs.
+        write_secret_file(&path, br#"{"session":2}"#).unwrap();
+        for _ in 0..2 {
+            assert!(start().is_none());
+            assert_eq!(
+                read_secret_file(&kept).unwrap().unwrap(),
+                br#"{"session":2}"#
+            );
+        }
+        assert!(crate::atomic_file::set_aside_in(dir.path()).is_empty());
+        // This version can read what waits here.
+        let body = serde_json::to_vec(&credentials()).unwrap();
+        write_secret_file(&kept, &body).unwrap();
+        assert!(Credentials::load(dir.path()).unwrap().is_none());
+        assert_eq!(start().unwrap().user_id, "user-1");
+        assert!(path.exists() && !kept.exists());
+
+        // Signed in and out while another one waits.
+        write_secret_file(&kept, &body).unwrap();
+        Credentials::remove(dir.path()).unwrap();
+        assert!(start().is_none(), "the sign-out stands");
     }
 
     #[test]

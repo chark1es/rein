@@ -20,6 +20,7 @@ import type { TrackedWorktree, WorktreeSettings as WorktreeSettingsValue } from 
 import type { ReinClient } from "@/lib/client/client";
 import { tildePath } from "@/lib/format";
 
+import { UNSEEN_REASON } from "./unseenReason";
 import {
   type ClearConfirmation,
   clearAllDescription,
@@ -165,6 +166,8 @@ function BranchPrefixForm({ scoped }: { scoped: ScopedSettings<WorktreeSettingsV
             disabled={saved === null || scoped.saving}
             placeholder={mixed ? "" : "rein/"}
             spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
             onChange={(event) => setDraft(event.target.value)}
           />
           <button
@@ -241,6 +244,8 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
             disabled={value === null || saving}
             placeholder="~/worktrees"
             spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
             onChange={(event) => setTyped(event.target.value)}
           />
           <button
@@ -310,11 +315,14 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
   // Only the skips a forced removal can actually fix are offered again: an
   // in-use, untracked or vanished entry is skipped either way.
   const forceable = skipped.filter(
-    (item) => forceCanFix(item.reason) && settled.some((row) => row.path === item.path),
+    (item) =>
+      forceCanFix(item.reason, item.identity) && settled.some((row) => row.path === item.path),
   );
   // A thread workspace belongs to whoever made it, so a forced removal says so.
   const forceableThreads = forceable.filter((item) =>
-    settled.some((row) => row.path === item.path && row.origin === "thread"),
+    settled.some(
+      (row) => row.path === item.path && row.origin === "thread" && row.accessed_by.length > 0,
+    ),
   );
   const threadNote =
     forceableThreads.length === 0
@@ -351,14 +359,7 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
               type="button"
               className="q-btn danger"
               disabled={busy || clearable.length === 0}
-              onClick={() =>
-                setConfirmAll(
-                  store.captureClear(
-                    clearable.map((row) => row.path),
-                    true,
-                  ),
-                )
-              }
+              onClick={() => setConfirmAll(store.captureClear(clearable, true))}
             >
               {t("worktrees.clearAll.button")}
             </button>
@@ -397,12 +398,7 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
                     className="q-btn secondary mt-2"
                     disabled={busy}
                     onClick={() =>
-                      setForcing(
-                        store.captureClear(
-                          forceable.map((item) => item.path),
-                          outcome?.bulk ?? false,
-                        ),
-                      )
+                      setForcing(store.captureClear(forceable, outcome?.bulk ?? false))
                     }
                   >
                     {t("worktrees.force.button")}
@@ -424,8 +420,7 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
                   row={row}
                   action={{
                     disabled: busy,
-                    onClick: () =>
-                      setRemoving({ row, confirmation: store.captureClear([row.path]) }),
+                    onClick: () => setRemoving({ row, confirmation: store.captureClear([row]) }),
                   }}
                 />
               ))
@@ -444,7 +439,13 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
         }}
         onConfirm={() => {
           if (confirmAll) {
-            void store.clearWorktrees(confirmAll.paths, false, confirmAll.client, confirmAll.bulk);
+            void store.clearWorktrees(
+              confirmAll.paths,
+              false,
+              confirmAll.client,
+              confirmAll.bulk,
+              confirmAll.seen,
+            );
           }
           setConfirmAll(null);
         }}
@@ -465,6 +466,7 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
               false,
               removing.confirmation.client,
               removing.confirmation.bulk,
+              removing.confirmation.seen,
             );
           }
           setRemoving(null);
@@ -474,14 +476,23 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
       <ConfirmDialog
         open={forcing !== null}
         title={t("worktrees.force.title", { count: forceCount })}
-        description={forceRemoveDescription(threadNote)}
+        description={forceRemoveDescription(
+          threadNote,
+          forceable.some((item) => item.reason === UNSEEN_REASON),
+        )}
         confirmLabel={t("worktrees.force.button")}
         onOpenChange={(open) => {
           if (!open) setForcing(null);
         }}
         onConfirm={() => {
           if (forcing) {
-            void store.clearWorktrees(forcing.paths, true, forcing.client, forcing.bulk);
+            void store.clearWorktrees(
+              forcing.paths,
+              true,
+              forcing.client,
+              forcing.bulk,
+              forcing.seen,
+            );
           }
           setForcing(null);
         }}

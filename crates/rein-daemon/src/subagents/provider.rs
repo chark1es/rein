@@ -148,7 +148,7 @@ impl ToolProvider for SubagentProvider {
                         "isolation": {
                             "type": "string",
                             "enum": ["shared", "worktree"],
-                            "description": "shared (default) runs in this workspace; worktree gets a disposable git worktree."
+                            "description": "shared (default) runs in this workspace; worktree gets its own git worktree on a new branch. Ask that child to commit its work: the branch is what it hands back, and uncommitted changes are only in its checkout."
                         },
                         "context": {
                             "type": "object",
@@ -218,8 +218,9 @@ impl ToolProvider for SubagentProvider {
             ),
             tool(
                 "cancel_subagent",
-                "Stop one subagent you started: interrupt its turn, stop it on its computer and \
-                 delete its worktree branch. A finished subagent keeps its result.",
+                "Stop one subagent you started: interrupt its turn and stop it on its computer. \
+                 One that never completed a turn loses its worktree and branch; any other keeps \
+                 its branch. A finished subagent keeps its result.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -721,6 +722,12 @@ fn result_view(view: &SubagentView, offset: usize) -> CallToolResult {
             view.subagent_id,
             view.state,
             result.error.as_deref().unwrap_or("no detail")
+        ),
+        (Some(result), Some(page)) if !result.text.trim().is_empty() => format!(
+            "{} finished as {:?}:\n\n{}",
+            view.subagent_id,
+            view.state,
+            page.with_footer(result.text.len())
         ),
         (Some(_), _) => format!(
             "{} finished as {:?} with no text result",

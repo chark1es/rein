@@ -26,7 +26,7 @@
 //! landed. A corrupt or missing file never stops the daemon from starting.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use std::process::Command;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+pub(crate) use crate::atomic_file::write_atomic;
 use crate::config::create_private_dir;
 
 mod dictation;
@@ -515,14 +516,8 @@ impl TextGenerationService {
         let generators_path = dir.join(GENERATORS_FILE);
         let settings_path = dir.join(SETTINGS_FILE);
         let dictation_path = dir.join(DICTATION_FILE);
-        let generators: GeneratorsFile = match std::fs::read(&generators_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(%error, path = %generators_path.display(), "ignoring an unreadable text generator list");
-                GeneratorsFile::default()
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => GeneratorsFile::default(),
-            Err(error) => return Err(error.into()),
-        };
+        let generators: GeneratorsFile =
+            crate::atomic_file::read_json(&generators_path)?.unwrap_or_default();
         let settings: TextGenerationSettings = match std::fs::read(&settings_path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
                 tracing::warn!(%error, path = %settings_path.display(), "ignoring unreadable text generation settings");
@@ -1996,46 +1991,6 @@ async fn save_json<T: Serialize + Send + 'static>(
         .map_err(|error| TextGenerationError::Local(format!("save {}: {error}", path.display())))
 }
 
-/// Writes `bytes` to a fresh temp file beside `path`, syncs it, then renames.
-///
-/// The temp name is unique per write, so two writers that somehow overlap can
-/// never truncate each other's file, and a reader sees either the old file or
-/// the new one, never half of either. A failed write removes its temp file.
-/// Other small daemon settings files save through this too.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "settings.json".to_owned());
-    let temporary = directory.join(format!(".{name}.{}.tmp", uuid::Uuid::now_v7().simple()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)?;
-        // Make the rename itself durable, not just the bytes it points at.
-        #[cfg(unix)]
-        if let Ok(directory) = std::fs::File::open(directory) {
-            let _ = directory.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
 #[async_trait]
 impl TextGeneration for TextGenerationService {
     async fn titles_enabled(&self) -> bool {
@@ -2458,6 +2413,25 @@ mod tests {
         let names: std::collections::BTreeSet<_> =
             file.generators.iter().map(|row| row.name.clone()).collect();
         assert_eq!(names.len(), 8, "every add reached the file");
+    }
+
+    #[tokio::test]
+    async fn a_newer_versions_generators_outlive_the_next_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(GENERATORS_FILE);
+        let newer = br#"{"generators":{"a":1}}"#;
+        std::fs::write(&path, newer).expect("newer");
+        let service = TextGenerationService::open_in(dir.path(), false).expect("open");
+        assert!(service.generators().await.is_empty());
+        let draft = draft(
+            TextGeneratorKind::OpenAiCompatible,
+            "https://example.com/v1",
+            None,
+        );
+        service.add_generator(draft).await.expect("add");
+        assert!(path.exists());
+        let kept = crate::atomic_file::kept_path(&path);
+        assert_eq!(std::fs::read(kept).expect("kept"), newer);
     }
 
     #[test]

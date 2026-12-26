@@ -72,6 +72,7 @@ import type { ImportScan } from "./ImportScan";
 import type { InstructionLayer } from "./InstructionLayer";
 import type { InstructionPutOutcome } from "./InstructionPutOutcome";
 import type { InstructionRevision } from "./InstructionRevision";
+import type { JournalSpace } from "./JournalSpace";
 import type { LimitsReport } from "./LimitsReport";
 import type { LinearAccount } from "./LinearAccount";
 import type { LinearIssue } from "./LinearIssue";
@@ -467,6 +468,22 @@ guarded_revert?: boolean,
  */
 fs_search_cancel?: boolean, 
 /**
+ * Whether the daemon answers `FsFindFiles` (ADR-256). An older
+ * daemon omits it, and a client lists folders one by one instead.
+ */
+fs_find_files?: boolean, 
+/**
+ * Whether the daemon answers `FsDownload` (ADR-256). An older daemon
+ * omits it, and a client reads a file with `fs_read`, up to one frame.
+ */
+fs_download?: boolean, 
+/**
+ * Whether the daemon answers `GetJournalSpace` and
+ * `ReclaimJournalSpace` (ADR-263). An older daemon omits it and
+ * cannot parse them, and a client shows nothing for it.
+ */
+journal_space?: boolean, 
+/**
  * The daemon answers [`crate::ClientRequest::Ping`] ahead of
  * running requests (ADR-204). An older daemon omits it, and a
  * client keeps probing with `list_hosts`.
@@ -771,7 +788,28 @@ result: FsDeleteResult, } | { "type": "fs_restored",
 /**
  * Workspace-relative path that is back on disk.
  */
-path: string, } | { "type": "fs_search_started", 
+path: string, } | { "type": "fs_files", 
+/**
+ * Workspace-relative paths.
+ */
+paths: Array<string>, 
+/**
+ * More files match than `paths` holds, or the workspace has more
+ * files than the daemon looks at.
+ */
+truncated: boolean, } | { "type": "fs_download", 
+/**
+ * The file's own name.
+ */
+name: string, 
+/**
+ * Number of bytes that will follow on this stream.
+ */
+size: number, 
+/**
+ * Binary stream id the client should collect.
+ */
+stream_id: number, } | { "type": "fs_search_started", 
 /**
  * Correlation id for the batches.
  */
@@ -1490,7 +1528,11 @@ settings: WorktreeSettings, } | { "type": "thread_lifecycle_settings",
 /**
  * Current settings, as saved.
  */
-settings: ThreadLifecycleSettings, } | { "type": "agent_alert_settings", 
+settings: ThreadLifecycleSettings, } | { "type": "journal_space", 
+/**
+ * As it is now.
+ */
+space: JournalSpace, } | { "type": "agent_alert_settings", 
 /**
  * Current settings, as saved.
  */

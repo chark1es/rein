@@ -32,8 +32,8 @@ a turn's end, a permission question or reply text. rein handles that like this:
   session's history (`/api/session/{id}/message`) and finishes the turn the way the live event would
   have: completed, failed with OpenCode's error, or stopped. If the stream carried no reply text for
   that turn, the saved reply is shown. rein also lists each session's waiting permission requests
-  (`/api/session/{id}/permission`). It shows the ones it never saw and removes cards OpenCode has
-  dropped. Subagent sessions are caught up the same way.
+  (`/api/session/{id}/permission`) and questions (`/api/session/{id}/form`). It shows the ones it
+  never saw and removes cards OpenCode has dropped. Subagent sessions are caught up the same way.
 - **An idle session with no end is caught up too.** If OpenCode reports the session idle after a
   turn started but the end never arrived, rein reads the end from history.
 - **rein never guesses.** A turn ends only on an end found in history that is newer than the turn.
@@ -46,6 +46,8 @@ step (one model request, which OpenCode may retry) or a failed compaction does n
 counts and its error is used if the execution then fails without one of its own. A Stop that fails
 the running step ends the turn as stopped, not failed.
 
+A Stop pressed while a prompt is on its way is sent again once OpenCode has taken the prompt.
+
 Stop, an approval answer and stopping a subagent each wait at most 10 seconds for OpenCode. A
 server that takes the request and never answers no longer holds the session (its Stop, approvals
 and sends) for two minutes; the action reports that it failed, and force stop still ends a turn
@@ -57,6 +59,62 @@ answer counts. If not, the card is marked "may not have been sent" (ADR-210) and
 and it closes when OpenCode confirms the answer later. A `permission.replied` for a request rein did
 not answer (one answered in OpenCode itself) also closes the card. A reply that could not connect
 was certainly not sent.
+
+## Questions
+
+OpenCode's `question` tool raises a form (`form.created`) and waits for the answer. rein shows it as
+the question card Claude's questions use: suggestions as buttons, and your own words where the form
+takes them (ADR-252). A subagent's question asks on the thread's card, naming the subagent.
+
+- **Answering** sends the form's reply (`POST /api/session/{id}/form/{form}/reply`). An answer
+  OpenCode would refuse (your own words where only a suggestion counts, a required question left
+  empty) is not sent; the error names the question.
+- **Denying** cancels the form with a message (`DELETE /api/session/{id}/form/{form}?message=…`), so
+  the agent carries on without an answer. A cancel without a message ends the step that asked.
+- **A form rein cannot show** (a link to open, a number or yes/no value, a hidden field, a question
+  that depends on another) is cancelled with the reason, and a notice in the thread says so once
+  OpenCode took the cancel. When it does not, the thread says that OpenCode waits, and rein keeps trying.
+  Stopping the turn ends the question as well.
+- A question from an MCP server belongs to no session (`global`); it shows on the thread's card. One
+  raised while the event stream was down is not caught up.
+
+## Permissions
+
+What your `opencode.json` denies is refused in every mode (ADR-252). The mode decides the rest:
+
+| Mode | What your config does not deny |
+| --- | --- |
+| Approval required | commands, edits and folders outside the project ask |
+| Auto-accept edits | edits are allowed; commands and folders outside the project ask |
+| Full access | everything is allowed, also what your config asks for |
+
+In the asking modes every other action follows your OpenCode config.
+
+OpenCode reads a session's rules after the agent's, and the last rule that matches decides. So rein
+gives the session the agent's own rules again, in their order, with the mode's answers in them:
+`{"*": "deny", "git *": "allow"}` for commands still allows only git, and in the asking modes git
+asks.
+
+- The rules are read from `GET /api/agent` when a session opens and on a mode change, and again when
+  OpenCode reports that its agents changed (`agent.updated`), so an edit of `opencode.json` counts
+  in a running thread. They are also read again when the event stream reconnects, since that report
+  may have been missed. When a changed list cannot be read for 10 seconds, the thread falls back to
+  asking, as below, instead of keeping rules that might undo a new deny. A starting server lists its
+  agents before your config is in them; rein waits up to 10 seconds until `GET /api/plugin` shows that it is.
+- If the rules cannot be read, a notice says so and nothing is allowed on their account: Full access
+  follows your OpenCode config, asking where it asks, and the other modes ask for every command, edit
+  and folder outside the project.
+- A subagent gets its own agent's rules in the thread's mode as soon as OpenCode announces it, so
+  what you deny one agent holds there. Until then, a moment before its first step, it has a copy of the
+  thread's. A failure is a notice.
+- Changing the mode reaches the thread's subagents too, and keeps what OpenCode itself added to a
+  subagent's session. If a running subagent could not be given a stricter mode, the change reports
+  it.
+
+## Retries and limits
+
+While OpenCode retries a refused request by itself, the turn shows the retry and goes on. It
+becomes a usage limit only when the turn fails on it ([metering.md](metering.md#limits-and-resets)).
 
 ## Sending
 

@@ -699,6 +699,10 @@
       "move": "キュー内のメッセージを移動できませんでした。",
       "send": "キュー内のメッセージを送信できませんでした。",
       "steer": "キュー内のメッセージをステアできませんでした。"
+    },
+    "addedToDraft": {
+      "title": "スレッドの下書きに追加しました",
+      "description": "コンポーザーで送信を押すと送信されます。"
     }
   },
   "glance": {
@@ -781,7 +785,16 @@
   },
   "localDaemon": {
     "newerDataTitle": "このコンピュータで rein を起動できません",
-    "newerDataBody": "データは新しいバージョンの rein で保存されています。そのバージョン以降をもう一度インストールしてから、rein を開き直してください。"
+    "newerDataBody": "データは新しいバージョンの rein で保存されています。そのバージョン以降をもう一度インストールしてから、rein を開き直してください。",
+    "damagedDataTitle": "このコンピューターで rein を起動できません",
+    "damagedDataBody": "このコンピューターのスレッドを保存したファイルが壊れています。rein はファイルに手を加えていません。バックアップから events.db を復元するか、events.db、events.db-wal、events.db-shm を rein のデータフォルダーの外に移して、スレッドのない状態から始めてください。そのあと rein を開き直してください。",
+    "damagedDataBodyIn": "このコンピューターのスレッドを保存したファイルが壊れています。rein はファイルに手を加えていません。バックアップから events.db を復元するか、events.db、events.db-wal、events.db-shm を {{folder}} の外に移して、スレッドのない状態から始めてください。そのあと rein を開き直してください。"
+  },
+  "quitQuestion": {
+    "title": "rein を終了しますか？",
+    "body_other": "このコンピューターで {{count, number}} 件のエージェントが作業中です。終了すると停止します。",
+    "keep": "実行を続ける",
+    "quit": "終了"
   },
   "threadLink": {
     "otherComputer": "このスレッドはこのデバイスにありません",

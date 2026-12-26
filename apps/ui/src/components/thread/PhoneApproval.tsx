@@ -12,8 +12,6 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
-import { Switch } from "@/components/ui/switch";
-import { Tip } from "@/components/ui/tooltip";
 import {
   approvalPromptText,
   useApprovalAskerLine,
@@ -21,10 +19,12 @@ import {
   useApprovalPlaceText,
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
-import type { ThreadSummary } from "@/gen";
+import type { ApprovalDecision, ThreadSummary } from "@/gen";
+import { optionDecision } from "@/lib/approvalOptions";
 import { harnessSeed } from "@/lib/entities";
 import { respondApproval } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
+import { cn } from "@/lib/utils";
 import { PlanBody, PlanFeedback, QuestionFields } from "./lazyAnswers";
 import { AskerLine } from "./PhoneApprovalSummary";
 import { useQuestionDraft } from "./questionDraft";
@@ -55,15 +55,16 @@ export function PhoneApprovalSheet({
   const unreachable = useApprovalUnreachable(thread.thread_id, approval);
   const askerHost = asker === undefined ? hostName : place.host;
   const askerSeed = useApprovalAskerPlace(thread.thread_id, approval);
-  const draft = useQuestionDraft(approval);
-  const [feedback, setFeedback] = useState("");
+  const draft = useQuestionDraft(approval, thread.thread_id);
+  const { feedback, setFeedback } = draft;
   const [open, setOpen] = useState(true);
-  const respond = (decision: "approve" | "deny") => () => {
-    void respondApproval(thread.thread_id, approval.approvalId, decision);
+  const respond = (decision: ApprovalDecision, optionId?: string) => () => {
+    void respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
   };
   // A question or a plan is answered in the sheet, then the sheet closes.
   const answer = (decision: "approve" | "deny", optionId?: string) => {
-    void respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
+    const sent = respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
+    if (optionId === undefined) draft.leave(sent);
     setOpen(false);
   };
   const isQuestion = approval.approvalKind === "question";
@@ -112,7 +113,25 @@ export function PhoneApprovalSheet({
               />
             </>
           ) : (
-            <div className="q-cmd q-ph-sheet-cmd">{approvalPromptText(approval)}</div>
+            <>
+              <div className="q-cmd q-ph-sheet-cmd">{approvalPromptText(approval)}</div>
+              {approval.options.length > 0 ? (
+                <div className="mx-4 flex flex-col gap-2">
+                  {approval.options.map((option) => (
+                    <SheetClose
+                      key={option.id}
+                      className={cn(
+                        buttonVariants({ variant: "secondary" }),
+                        "h-auto min-h-11 whitespace-normal wrap-anywhere",
+                      )}
+                      action={respond(optionDecision(option), option.id)}
+                    >
+                      {option.label}
+                    </SheetClose>
+                  ))}
+                </div>
+              ) : null}
+            </>
           )}
           <div className="q-ph-group">
             {place.workspace ? (
@@ -127,14 +146,6 @@ export function PhoneApprovalSheet({
               <span className="grow q-muted">{t("approval.phone.asked")}</span>
               <span>{t("approval.now")}</span>
             </div>
-            {isQuestion || isPlan ? null : (
-              <div className="q-ph-li">
-                <span className="grow">{t("approval.phone.alwaysAllow")}</span>
-                <Tip label={t("approval.notAvailable")}>
-                  <Switch checked={false} disabled aria-label={t("approval.phone.alwaysAllow")} />
-                </Tip>
-              </div>
-            )}
           </div>
         </SheetBody>
         {isQuestion ? (

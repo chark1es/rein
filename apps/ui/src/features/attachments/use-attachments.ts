@@ -15,6 +15,7 @@ import { pushToast } from "@/lib/toast";
 import type { Mark } from "./annotation";
 import { MAX_ATTACHMENTS, pastedTextName, TEXT_ATTACHMENT_THRESHOLD } from "./chunker";
 import { blobExists } from "./download";
+import { imagePreparation } from "./imageFit";
 import {
   base64ToBytes,
   bytesToBase64,
@@ -81,9 +82,20 @@ export type AttachmentDrafts = {
   attachments: Attachment[];
   uploading: boolean;
   failed: boolean;
+  /** Why the tray cannot be sent as it is: every file must be up and confirmed. */
   blockedReason: string | null;
+  /**
+   * The same for a send that waits for its uploads (`prepareSubmit` with a
+   * `signal`): a running upload does not block it, nor does being offline
+   * with nothing attached.
+   */
+  sendBlockedReason: string | null;
   inputRef: RefObject<HTMLInputElement | null>;
-  /** Adds files; returns how many fit. Files past the limit are named in a toast. */
+  /**
+   * Adds files; returns how many fit. Files past the limit are named in a
+   * toast. Files that arrive while the host is out of reach (a phone back from
+   * its photo picker) wait in the tray and upload once it is back.
+   */
   addFiles: (files: Iterable<File>) => number;
   /**
    * Attaches a long paste as a text file. False when the box should take the
@@ -100,9 +112,10 @@ export type AttachmentDrafts = {
    * before its first await), confirms the snapshot's files with the daemon,
    * and returns those still in the live tray with their item ids. Null when
    * the snapshot cannot be sent (an upload still running, a failure, or a
-   * file the check found gone).
+   * file the check found gone). With a `signal`, a running upload is waited
+   * for instead, until it ends or the signal aborts.
    */
-  prepareSubmit: () => Promise<AttachmentSubmission | null>;
+  prepareSubmit: (options?: { signal?: AbortSignal }) => Promise<AttachmentSubmission | null>;
   /**
    * Removes the submitted items (by item id) from this tray, wherever the
    * composer is now: a send that finished after the pane moved to another
@@ -275,15 +288,33 @@ function keepBytes(task: DraftTask): void {
     task.data = null;
     return;
   }
-  task.file
+  const { file } = task;
+  file
     .arrayBuffer()
     .then((buffer) => {
+      if (task.file !== file) return;
       task.data = bytesToBase64(new Uint8Array(buffer));
       schedulePersist(trayOf(task));
     })
     .catch(() => {
-      task.data = null;
+      if (task.file === file) task.data = null;
     });
+}
+
+/**
+ * Puts the file an image was readied into (`imageFit.ts`) in the picked one's
+ * place: what uploads is also what the chip names and storage keeps.
+ */
+function takeReadied(task: DraftTask, file: File): void {
+  // Removed while it was being made: nothing to show it on.
+  const tray = trayOf(task);
+  if (tray === null) return;
+  task.file = file;
+  delete task.data;
+  keepBytes(task);
+  if (task.previewUrl) URL.revokeObjectURL(task.previewUrl);
+  task.previewUrl = URL.createObjectURL(file);
+  schedulePersist(tray);
 }
 
 /**
@@ -309,10 +340,20 @@ function uploadTask(
   key?: string,
   client: ReinClient = getClient(),
 ): DraftTask {
+  const prepare = imagePreparation(file);
   const task: DraftTask = {
     key: key ?? newItemKey("att"),
     file,
-    uploader: new AttachmentUploader(client, file),
+    uploader: new AttachmentUploader(
+      client,
+      file,
+      prepare &&
+        (async () => {
+          const ready = await prepare();
+          if (ready !== file) takeReadied(task, ready);
+          return ready;
+        }),
+    ),
     previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
     invalid: validateFile(file),
     ...(data !== undefined ? { data } : {}),
@@ -369,15 +410,14 @@ function needsCheck(task: DraftTask, now: number): boolean {
  * upload, so a send carries it. Without the bytes the chip turns into "not
  * attached". A check that cannot get an answer (a timeout) lets the send go
  * ahead, since the daemon refuses a missing file then with its own message.
+ * `client` answers the check and takes the upload again: a computer brought to
+ * the front meanwhile never gets this file's bytes.
  */
-function check(task: DraftTask): Promise<void> {
+function check(task: DraftTask, client: ReinClient): Promise<void> {
   const id = committedId(task);
   if (id === null) return Promise.resolve();
   if (task.checking) return task.checking;
   const name = task.restored?.name ?? task.file.name;
-  // One computer answers the check and takes the upload again: one brought
-  // to the front meanwhile never gets this file's bytes.
-  const client = getClient();
   task.checking = blobExists(client, id)
     .then(async (exists) => {
       task.checkedAt = Date.now();
@@ -446,37 +486,78 @@ function attachmentOf(task: DraftTask): Attachment | null {
  */
 export type AttachmentSubmission = { keys: string[]; attachments: Attachment[] };
 
+/** Whether a task's upload is still on its way. */
+function isUploading(task: DraftTask): boolean {
+  return !task.invalid && committedId(task) === null && isActive(task.uploader.getSnapshot());
+}
+
+/** Resolves when one of the uploads ends (done, failed or removed), or `signal` aborts. */
+function oneSettled(tasks: DraftTask[], signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const offs = tasks.map((task) =>
+      task.uploader.subscribe(() => {
+        if (!isUploading(task)) settle();
+      }),
+    );
+    const settle = () => {
+      for (const off of offs) off();
+      signal.removeEventListener("abort", settle);
+      resolve();
+    };
+    signal.addEventListener("abort", settle);
+    for (const task of tasks) void task.uploader.start();
+    if (signal.aborted) settle();
+  });
+}
+
 /**
  * Takes the tray's snapshot when Send or Start is pressed, confirms it with
  * the daemon (awaited: a composer idle past the recheck window has not
  * rendered since), then keeps only the items still in the live tray. A chip
  * removed while the check ran is not sent; a chip added meanwhile is not part
  * of this submission. Null when the snapshot cannot be sent: an upload still
- * running, a failure, or a file the check found gone.
+ * running (without a `signal` to wait with), a failure, or a file the check
+ * found gone.
  *
  * The snapshot is taken synchronously, before the first await, so the caller
- * captures it at the press by calling this there.
+ * captures it at the press by calling this there. It names items by their ids:
+ * an image redrawn while its upload is waited for goes as it was redrawn.
  */
-async function prepareSubmission(trayKey: string): Promise<AttachmentSubmission | null> {
-  const snapshot = [...(draftsByThread.get(trayKey) ?? [])];
-  const captured: DraftTask[] = [];
-  for (const task of snapshot) {
-    if (task.invalid) return null;
-    if (committedId(task) !== null) {
-      captured.push(task);
-      continue;
+async function prepareSubmission(
+  trayKey: string,
+  signal?: AbortSignal,
+): Promise<AttachmentSubmission | null> {
+  // The tray's own computer: another may be in front once the uploads end.
+  const client = getClient();
+  const ready = (task: DraftTask) => !task.invalid && committedId(task) !== null;
+  const gone = (task: DraftTask) =>
+    !task.invalid && !ready(task) && task.uploader.getSnapshot().phase === "cancelled";
+  const keys = new Set(
+    (draftsByThread.get(trayKey) ?? []).filter((task) => !gone(task)).map((task) => task.key),
+  );
+  /** The snapshot's items still in the tray. */
+  const captured = () => (draftsByThread.get(trayKey) ?? []).filter((task) => keys.has(task.key));
+
+  if (signal) {
+    for (;;) {
+      const tasks = captured();
+      const uploading = tasks.filter(isUploading);
+      // A failure ends the wait at once: the tray says what to do about it.
+      if (uploading.length === 0 || !tasks.every((task) => ready(task) || isUploading(task))) break;
+      await oneSettled(uploading, signal);
+      if (signal.aborted) return null;
     }
-    // Uploading or failed: the tray is not ready. A removed one is gone.
-    if (task.uploader.getSnapshot().phase !== "cancelled") return null;
   }
+  if (!captured().every(ready)) return null;
+
   const now = Date.now();
   await Promise.all(
-    captured.filter((task) => task.checking || needsCheck(task, now)).map((task) => check(task)),
+    captured()
+      .filter((task) => task.checking || needsCheck(task, now))
+      .map((task) => check(task, client)),
   );
-  const live = new Set(draftsByThread.get(trayKey) ?? []);
   const submission: AttachmentSubmission = { keys: [], attachments: [] };
-  for (const task of captured) {
-    if (!live.has(task)) continue;
+  for (const task of captured()) {
     const attachment = task.invalid ? null : attachmentOf(task);
     if (!attachment) return null;
     submission.keys.push(task.key);
@@ -705,9 +786,9 @@ function isActive(snapshot: UploadSnapshot): boolean {
 /**
  * Attachment tray state for one composer.
  *
- * `enabled` mirrors the composer's writable state: when the host is offline
- * the tray refuses files with the same reason the textarea shows, instead of
- * letting an upload fail later.
+ * `enabled` mirrors the composer's writable state: while the host is offline
+ * the picker stays shut and nothing uploads; files already on their way in wait
+ * in the tray.
  */
 export function useAttachmentDrafts(
   threadId: string,
@@ -765,7 +846,7 @@ export function useAttachmentDrafts(
     const now = Date.now();
     for (const task of draftsByThread.get(threadId) ?? []) {
       if (needsCheck(task, now)) {
-        check(task);
+        check(task, getClient());
         continue;
       }
       if (task.restored || task.invalid) continue;
@@ -775,9 +856,6 @@ export function useAttachmentDrafts(
 
   const addFiles = useCallback(
     (files: Iterable<File>): number => {
-      if (!options.enabled) {
-        return 0;
-      }
       const additions: DraftTask[] = [];
       for (const file of files) additions.push(uploadTask(file));
       if (additions.length === 0) return 0;
@@ -791,7 +869,7 @@ export function useAttachmentDrafts(
         }
         for (const task of accepted) {
           if (task.invalid) continue;
-          void task.uploader.start();
+          if (options.enabled) void task.uploader.start();
           keepBytes(task);
         }
         added = accepted.length;
@@ -903,7 +981,10 @@ export function useAttachmentDrafts(
     });
   }, [setTasks]);
 
-  const prepareSubmit = useCallback(() => prepareSubmission(threadId), [threadId]);
+  const prepareSubmit = useCallback(
+    (submit: { signal?: AbortSignal } = {}) => prepareSubmission(threadId, submit.signal),
+    [threadId],
+  );
   const discard = useCallback(
     (keys: readonly string[]) => discardAttachmentDrafts(threadId, keys),
     [threadId],
@@ -956,24 +1037,28 @@ export function useAttachmentDrafts(
     }
   }
 
+  const notReady = failed
+    ? i18n.t(
+        retryable ? "thread:attachmentsBlocked.failed" : "thread:attachmentsBlocked.removeFailed",
+      )
+    : checking
+      ? i18n.t("thread:attachmentsBlocked.checking")
+      : drafts.length > MAX_ATTACHMENTS
+        ? i18n.t("thread:attachmentsBlocked.tooMany", {
+            max: formatNumber(MAX_ATTACHMENTS),
+            count: drafts.length - MAX_ATTACHMENTS,
+          })
+        : null;
   const blockedReason = !options.enabled
     ? options.disabledReason
     : uploading
       ? i18n.t("thread:attachmentsBlocked.uploading")
-      : failed
-        ? i18n.t(
-            retryable
-              ? "thread:attachmentsBlocked.failed"
-              : "thread:attachmentsBlocked.removeFailed",
-          )
-        : checking
-          ? i18n.t("thread:attachmentsBlocked.checking")
-          : drafts.length > MAX_ATTACHMENTS
-            ? i18n.t("thread:attachmentsBlocked.tooMany", {
-                max: formatNumber(MAX_ATTACHMENTS),
-                count: drafts.length - MAX_ATTACHMENTS,
-              })
-            : null;
+      : notReady;
+  const sendBlockedReason = options.enabled
+    ? notReady
+    : drafts.length > 0
+      ? options.disabledReason
+      : null;
 
   return {
     tasks: drafts,
@@ -981,6 +1066,7 @@ export function useAttachmentDrafts(
     uploading,
     failed,
     blockedReason,
+    sendBlockedReason,
     inputRef,
     addFiles,
     addPastedText,

@@ -1,3 +1,5 @@
+import { useEffect, useSyncExternalStore } from "react";
+
 import type {
   ClientRequest,
   GitCommitResult,
@@ -5,8 +7,16 @@ import type {
   GitTarget,
   GitThreadStatus,
   ResponseBody,
+  SkippedWorktree,
+  ThreadSummary,
 } from "@/gen";
-import { getClient } from "@/lib/store/appStore";
+import { useLatest } from "@/hooks/use-latest";
+import { i18n } from "@/lib/i18n";
+import { clientFor, getClient } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
+
+import type { ChainPhase } from "./chain";
+import type { ForgeContext, GitChainAction } from "./logic";
 
 /**
  * Typed git-action requests for the thread surface.
@@ -37,6 +47,8 @@ export type CommitText = {
 
 /** A commit message can take a model's whole timeout. */
 const GENERATE_TIMEOUT_MS = 40_000;
+/** The daemon gives a fetch a minute; the status read follows it. */
+const FETCH_TIMEOUT_MS = 100_000;
 /** A hook or a remote may take minutes; keep the socket open for it. */
 export const ACTION_TIMEOUT_MS = 200_000;
 
@@ -76,6 +88,81 @@ export class GitActionsApi {
   async status(threadId: string): Promise<GitThreadStatus> {
     const status = await this.call({ type: "git_status", thread_id: threadId }, "git_status");
     return status.status;
+  }
+
+  /**
+   * The status after fetching what it is counted against, when that is due.
+   * Only for a daemon whose status says `can_pull`.
+   */
+  async fetch(threadId: string): Promise<GitThreadStatus> {
+    const response = await this.call({ type: "git_fetch", thread_id: threadId }, "git_status", {
+      timeoutMs: FETCH_TIMEOUT_MS,
+    });
+    return response.status;
+  }
+
+  /** Fast-forwards the branch; checking out its files can take a while. */
+  async pull(threadId: string, expect: GitTarget): Promise<GitThreadStatus> {
+    const response = await this.call(
+      { type: "git_pull", thread_id: threadId, expect },
+      "git_status",
+      { timeoutMs: COMMIT_TIMEOUT_MS },
+    );
+    return response.status;
+  }
+
+  /** Switches the workspace to a new branch at `HEAD`; its files stay as they are. */
+  async createBranch(threadId: string, name: string, expect: GitTarget): Promise<GitThreadStatus> {
+    const response = await this.call(
+      { type: "git_create_branch", thread_id: threadId, name, expect },
+      "git_status",
+      { timeoutMs: COMMIT_TIMEOUT_MS },
+    );
+    return response.status;
+  }
+
+  /**
+   * Checks a removed worktree out again; `commit` makes its deleted branch
+   * again there. Only for a daemon whose status names a `missing_worktree`.
+   *
+   * With `asItIs`, the identity of what a checkout that was cut short left, that
+   * is used as it is instead, and nothing more is run in it.
+   */
+  async restoreWorktree(
+    threadId: string,
+    commit: string | null,
+    asItIs: string | null = null,
+  ): Promise<GitThreadStatus> {
+    const response = await this.call(
+      {
+        type: "restore_worktree",
+        thread_id: threadId,
+        ...(commit ? { commit } : {}),
+        ...(asItIs ? { use_as_it_is: asItIs } : {}),
+      },
+      "git_status",
+      { timeoutMs: COMMIT_TIMEOUT_MS },
+    );
+    return response.status;
+  }
+
+  /**
+   * Removes the checkout at `path` with everything in it, while it is still the one
+   * shown as `identity`. Answers why it stayed, or null when it is gone.
+   */
+  async removeWorktreeAnyway(path: string, identity: string): Promise<SkippedWorktree | null> {
+    const response = await this.call(
+      {
+        type: "clear_worktrees",
+        paths: [path],
+        force: true,
+        bulk: false,
+        seen: { [path]: identity },
+      },
+      "worktrees_cleared",
+      { timeoutMs: COMMIT_TIMEOUT_MS },
+    );
+    return response.skipped[0] ?? null;
   }
 
   async commit(
@@ -171,7 +258,179 @@ export class GitActionsApi {
   }
 }
 
-/** The live client. */
-export function gitActionsApi(): GitActionsApi {
-  return new GitActionsApi((request, options) => getClient().request(request, options));
+/**
+ * What a person wrote and chose in one thread's panel, kept until a commit
+ * takes it: closing the panel, another thread or a hook that rejects the
+ * commit never loses it. In memory only, like review comments.
+ */
+export type CommitDraft = {
+  message: string;
+  /** `null` until the person decides. */
+  includeUnstaged: boolean | null;
+  /** Paths taken out of the commit; a file that appears later is in it. */
+  excluded: readonly string[];
+};
+
+const NO_DRAFT: CommitDraft = { message: "", includeUnstaged: null, excluded: [] };
+const drafts = new Map<string, CommitDraft>();
+/** The message being written for each thread, while nothing newer took its place. */
+const writing = new Map<string, symbol>();
+const draftListeners = new Set<() => void>();
+
+function subscribeDrafts(listener: () => void): () => void {
+  draftListeners.add(listener);
+  return () => draftListeners.delete(listener);
+}
+
+function draftsChanged(): void {
+  for (const listener of draftListeners) listener();
+}
+
+/** Changes one thread's draft. A new message is what counts, not one still being written. */
+export function editCommitDraft(threadId: string, patch: Partial<CommitDraft>): void {
+  if (patch.message !== undefined) writing.delete(threadId);
+  drafts.set(threadId, { ...(drafts.get(threadId) ?? NO_DRAFT), ...patch });
+  draftsChanged();
+}
+
+/** Forgets a thread's draft once a commit took it. */
+export function clearCommitDraft(threadId: string): void {
+  writing.delete(threadId);
+  if (drafts.delete(threadId)) draftsChanged();
+}
+
+/**
+ * Starts writing a thread's message for the person. The answer can take a
+ * while and outlive the panel, so what it returns puts the message in the
+ * draft only while nobody typed, committed or asked for another one since.
+ */
+export function startCommitMessage(threadId: string): (message: string) => void {
+  const mine = Symbol(threadId);
+  writing.set(threadId, mine);
+  return (message) => {
+    if (writing.get(threadId) === mine) editCommitDraft(threadId, { message });
+  };
+}
+
+/** Calls off a message still being written: a commit took the draft as it is. */
+export function dropCommitMessage(threadId: string): void {
+  writing.delete(threadId);
+}
+
+/** One thread's draft, kept current. */
+export function useCommitDraft(threadId: string): CommitDraft {
+  const read = () => drafts.get(threadId) ?? NO_DRAFT;
+  return useSyncExternalStore(subscribeDrafts, read, read);
+}
+
+/**
+ * Requests to one computer, the one that was in front when a thread was shown
+ * (`null` while none is). A chain of requests goes on there, whichever
+ * computer comes to the front between two of them.
+ */
+export function requestTo(machine: MachineKey | null): GitActionsRequest {
+  return async (request, options) => {
+    const client = machine === null ? getClient() : clientFor(machine);
+    if (!client) throw new Error(i18n.t("shell:errors.notConnected.message"));
+    return client.request(request, options);
+  };
+}
+
+/** The live client of the computer `machine`. */
+export function gitActionsApi(machine: MachineKey | null): GitActionsApi {
+  return new GitActionsApi(requestTo(machine));
+}
+
+/** A thread across every computer, for what is kept about its git actions. */
+export function gitThreadKey(summary: Pick<ThreadSummary, "host" | "thread_id">): string {
+  return `${summary.host}/${summary.thread_id}`;
+}
+
+/** What a thread's git action is doing: a chain's step, or one of its own. */
+export type GitStep = ChainPhase | "pulling" | "creating_branch";
+
+/**
+ * The git action each thread has running (`null` before its first step). It
+ * outlives the button and the panel: opening another thread does not stop it,
+ * and coming back neither forgets it nor allows a second one beside it.
+ */
+const running = new Map<string, GitStep | null>();
+const runningListeners = new Set<() => void>();
+
+function runningChanged(): void {
+  for (const listener of [...runningListeners]) listener();
+}
+
+/** Claims a thread for one git action; false while it has another. */
+export function startGitAction(thread: string, step: GitStep | null = null): boolean {
+  if (running.has(thread)) return false;
+  running.set(thread, step);
+  runningChanged();
+  return true;
+}
+
+export function setGitStep(thread: string, step: GitStep): void {
+  if (!running.has(thread)) return;
+  running.set(thread, step);
+  runningChanged();
+}
+
+export function endGitAction(thread: string): void {
+  if (running.delete(thread)) runningChanged();
+}
+
+/** The step a thread's git action is at; `undefined` while none runs. */
+export function useGitStep(thread: string): GitStep | null | undefined {
+  const read = () => running.get(thread);
+  return useSyncExternalStore(
+    (listener) => {
+      runningListeners.add(listener);
+      return () => runningListeners.delete(listener);
+    },
+    read,
+    read,
+  );
+}
+
+/** What a chain needs from the person to go on, with what it was decided from. */
+export type GitQuestion =
+  | {
+      kind: "message";
+      action: GitChainAction;
+      status: GitThreadStatus;
+      forge: ForgeContext;
+      error?: string;
+    }
+  | { kind: "details"; status: GitThreadStatus; forge: ForgeContext };
+
+const questions = new Map<string, GitQuestion>();
+const askers = new Map<string, () => void>();
+
+/**
+ * Asks on the thread the chain ran for: now when its button is on screen
+ * (true), else when the thread is opened again. Never on another thread.
+ */
+export function askGitQuestion(thread: string, question: GitQuestion): boolean {
+  questions.set(thread, question);
+  const ask = askers.get(thread);
+  ask?.();
+  return ask !== undefined;
+}
+
+/** Hands `onQuestion` what waits for `thread`, and what is asked while it is shown. */
+export function useGitQuestions(thread: string, onQuestion: (question: GitQuestion) => void): void {
+  const latest = useLatest(onQuestion);
+  useEffect(() => {
+    const ask = () => {
+      const question = questions.get(thread);
+      if (!question) return;
+      questions.delete(thread);
+      latest.current(question);
+    };
+    askers.set(thread, ask);
+    ask();
+    return () => {
+      if (askers.get(thread) === ask) askers.delete(thread);
+    };
+  }, [thread]);
 }

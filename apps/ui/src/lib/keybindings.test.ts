@@ -8,10 +8,12 @@ import {
   chordFromEvent,
   chordKeys,
   chordText,
+  commandForBinding,
   eventKey,
   formatChord,
   matchCommand,
   parseChord,
+  physicalKey,
   resetAllBindings,
   resetBinding,
 } from "./keybindings";
@@ -82,6 +84,41 @@ describe("keybindings", () => {
     expect(chord && matchCommand(chord)).toBe("panel.toggle");
     const help = chordFromEvent(press("Slash", "/"));
     expect(help && matchCommand(help)).toBe("shortcuts.open");
+  });
+
+  it("follows the layout's letters and punctuation, and the place where it has none", () => {
+    const run = (code: string, key: string, mods: Partial<KeyboardEvent> = {}) => {
+      const chord = chordFromEvent(press(code, key, mods));
+      return chord && formatChord(chord);
+    };
+    // AZERTY: select all sits where QWERTY has Q, and "," where it has M.
+    expect(run("KeyQ", "a")).toBe("mod+a");
+    expect(run("KeyA", "q")).toBe("mod+q");
+    expect(run("KeyM", ",")).toBe("mod+,");
+    expect(run("Semicolon", "m")).toBe("mod+m");
+    // Its digits need Shift, and some of those keys type punctuation.
+    expect(run("Digit1", "&")).toBe("mod+1");
+    expect(run("Digit4", "'")).toBe("mod+4");
+    expect(run("Digit6", "-")).toBe("mod+6");
+    // Dvorak: paste is not Stop, and the palette is on its own K.
+    const paste = chordFromEvent(press("Period", "v"));
+    expect(paste && matchCommand(paste)).toBeNull();
+    const palette = chordFromEvent(press("KeyV", "k"));
+    expect(palette && matchCommand(palette)).toBe(commandForBinding("mod+k"));
+    expect(run("KeyW", ",")).toBe("mod+,");
+    // QWERTZ.
+    expect(run("KeyZ", "y")).toBe("mod+y");
+    // No Latin letter, a dead key, or a character Option made: the place.
+    expect(run("KeyK", "л")).toBe("mod+k");
+    expect(run("BracketLeft", "Dead")).toBe("mod+[");
+    expect(run("KeyB", "∫", { altKey: true })).toBe("mod+alt+b");
+    expect(run("Slash", "?", { shiftKey: true })).toBe("mod+shift+/");
+    expect(run("Period", ">", { shiftKey: true })).toBe("mod+shift+.");
+    // Shift changes a letter's case only.
+    expect(run("KeyV", "K", { shiftKey: true })).toBe("mod+shift+k");
+    // A global shortcut on macOS is registered by place.
+    const placed = chordFromEvent(press("KeyQ", "a"), physicalKey);
+    expect(placed && formatChord(placed)).toBe("mod+q");
   });
 
   it("rebinds, rejects conflicts, and resets", () => {

@@ -6,6 +6,7 @@ import {
   describeDestination,
   describeSchedule,
   draftOf,
+  effortKnown,
   emptyDraft,
   nextRunText,
   validateDraft,
@@ -38,6 +39,17 @@ const task: ScheduleTask = {
 };
 
 describe("scheduled task form", () => {
+  it("knows an older daemon by tasks that come without an effort", () => {
+    expect(effortKnown([task])).toBe(false);
+    expect(draftOf(task)).not.toHaveProperty("reasoning_effort");
+    const current: ScheduleTask = { ...task, reasoning_effort: null, fast: null };
+    expect(effortKnown([current])).toBe(true);
+    expect(effortKnown([])).toBe(true);
+    expect(draftOf({ ...current, reasoning_effort: "high" })).toMatchObject({
+      reasoning_effort: "high",
+    });
+  });
+
   it("requires a name, workspace, model, prompt and a real time zone", () => {
     const errors = validateDraft(emptyDraft("host_1", "Not/AZone"));
     expect(errors.name).toBeTruthy();

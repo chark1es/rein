@@ -6,37 +6,31 @@ import {
   ArrowRightIcon,
   ArrowUpIcon,
   CircleAlertIcon,
+  MessageSquarePlusIcon,
   RefreshCwIcon,
   WifiOffIcon,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { useIsPhone } from "@/hooks/use-media-query";
 import type { ReinClient } from "@/lib/client/client";
 import { useKeybindingsVersion } from "@/lib/keybindings";
+import { appendToComposer } from "@/lib/store/appStore";
+import { useTerminalScreenReader } from "@/lib/terminalTheme";
+import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { focusControlsHint } from "./focus-controls";
-
 import {
   TerminalController,
+  type TerminalFindResults,
   type TerminalPhase,
+  type TerminalSelection,
   type TerminalShellChoice,
   type TerminalStatus,
 } from "./terminal-controller";
-
-const CTRL_ARROWS: Record<string, string> = {
-  ArrowUp: "\u001b[1;5A",
-  ArrowDown: "\u001b[1;5B",
-  ArrowRight: "\u001b[1;5C",
-  ArrowLeft: "\u001b[1;5D",
-};
-
-const ARROWS: Record<string, string> = {
-  ArrowUp: "\u001b[A",
-  ArrowDown: "\u001b[B",
-  ArrowRight: "\u001b[C",
-  ArrowLeft: "\u001b[D",
-};
+import { openTerminalLink, terminalFileLinks } from "./terminal-links";
+import { terminalBlock } from "./terminal-quote";
 
 /** Keycaps read the same in every language (docs/i18n.md). */
 const KEYCAP = { esc: "Esc", tab: "Tab", ctrl: "Ctrl" } as const;
@@ -48,12 +42,16 @@ export function TerminalView({
   cwd,
   shell = null,
   attachTo = null,
+  name = "",
   active,
   onShell,
   onPhase,
   onTitle,
   onController,
   onDimensions,
+  onTerminal,
+  onFind,
+  onFindResults,
 }: {
   client: ReinClient;
   threadId: string | null;
@@ -61,8 +59,10 @@ export function TerminalView({
   cwd: string;
   /** Shell this session opens with; read when it (re)starts, never remounts it. */
   shell?: TerminalShellChoice | null;
-  /** An existing terminal to attach to instead of opening one (ADR-147). */
+  /** An existing terminal to attach to instead of opening one (ADR-147, ADR-258). */
   attachTo?: string | null;
+  /** The terminal's name in its tab, for output added to the chat. */
+  name?: string;
   active: boolean;
   /** The executable the daemon spawned. */
   onShell?: (shell: string) => void;
@@ -72,6 +72,11 @@ export function TerminalView({
   onTitle?: (title: string) => void;
   onController?: (controller: TerminalController | null) => void;
   onDimensions?: (dimensions: { cols: number; rows: number }) => void;
+  /** The terminal's id once it is known, to come back to it later. */
+  onTerminal?: (terminalId: string) => void;
+  /** The find chord was pressed in the terminal. */
+  onFind?: (() => void) | undefined;
+  onFindResults?: (results: TerminalFindResults | null) => void;
 }) {
   const surfaceRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<TerminalController | null>(null);
@@ -87,6 +92,23 @@ export function TerminalView({
   controllerCallbackRef.current = onController;
   const dimensionsRef = useRef(onDimensions);
   dimensionsRef.current = onDimensions;
+  const terminalCallbackRef = useRef(onTerminal);
+  terminalCallbackRef.current = onTerminal;
+  const findRef = useRef(onFind);
+  findRef.current = onFind;
+  const findResultsRef = useRef(onFindResults);
+  findResultsRef.current = onFindResults;
+  // Only where a new shell starts; one already open stays where it is.
+  const cwdRef = useRef(cwd);
+  cwdRef.current = cwd;
+  /** The terminal this view opened, which a new controller attaches to. */
+  const openedRef = useRef<string | null>(null);
+  const isPhone = useIsPhone();
+  const phoneRef = useRef(isPhone);
+  phoneRef.current = isPhone;
+  const screenReader = useTerminalScreenReader();
+  const screenReaderRef = useRef(screenReader);
+  screenReaderRef.current = screenReader;
 
   const { t } = useTranslation(["thread", "common"]);
   const [status, setStatus] = useState<TerminalStatus>({ phase: "opening" });
@@ -95,6 +117,7 @@ export function TerminalView({
   statusRef.current = status;
   const [attempt, setAttempt] = useState(0);
   const [ctrlArmed, setCtrlArmed] = useState(false);
+  const [selection, setSelection] = useState<TerminalSelection | null>(null);
   // xterm keeps Tab, so its input says which chord leads back to the panel's
   // controls; empty when that command is unbound.
   const hintId = useId();
@@ -114,12 +137,13 @@ export function TerminalView({
       client,
       threadId,
       host,
-      cwd,
+      cwd: cwdRef.current,
       element,
       shell: shellRef.current,
-      attachTo,
+      attachTo: attachTo ?? openedRef.current,
       inputDescribedBy: hintId,
       reducedMotion,
+      screenReader: screenReaderRef.current,
       onStatus: setStatus,
       onShell: (spawned) => shellCallbackRef.current?.(spawned),
       onTitle: (title) => titleRef.current?.(title),
@@ -127,13 +151,35 @@ export function TerminalView({
         setDimensions(next);
         dimensionsRef.current?.(next);
       },
+      onTerminal: (terminalId) => {
+        openedRef.current = terminalId;
+        terminalCallbackRef.current?.(terminalId);
+      },
+      onLink: (uri, event) => openTerminalLink(uri, threadId, event),
+      // The phone has no editor to open a file in.
+      ...(phoneRef.current
+        ? {}
+        : {
+            fileLinks: (term) =>
+              terminalFileLinks(term, { client, host, workspace: cwdRef.current }),
+          }),
+      ...(threadId ? { onSelection: setSelection } : {}),
+      onFind: () => findRef.current?.(),
+      onFindResults: (results) => findResultsRef.current?.(results),
+      onCtrlUsed: () => setCtrlArmed(false),
     });
     return () => {
+      setSelection(null);
+      setCtrlArmed(false);
       controllerCallbackRef.current?.(null);
       controller.dispose();
       controllerRef.current = null;
     };
-  }, [client, threadId, host, cwd, attachTo, attempt]);
+  }, [client, threadId, host, attachTo, attempt]);
+
+  useEffect(() => {
+    controllerRef.current?.setScreenReader(screenReader);
+  }, [screenReader]);
 
   useEffect(() => {
     phaseRef.current?.(status.phase);
@@ -158,22 +204,36 @@ export function TerminalView({
     controllerRef.current?.send(sequence);
   }, []);
 
-  const arrow = (key: string) => {
-    const sequence = ctrlArmed ? CTRL_ARROWS[key] : ARROWS[key];
-    if (!sequence) return;
-    sendKey(sequence);
-    if (ctrlArmed) setCtrlArmed(false);
+  const armCtrl = (armed: boolean) => {
+    setCtrlArmed(armed);
+    controllerRef.current?.armCtrl(armed);
+  };
+
+  const arrow = (direction: "A" | "B" | "C" | "D") => {
+    controllerRef.current?.sendArrow(direction, ctrlArmed);
+    if (ctrlArmed) armCtrl(false);
   };
 
   const paste = async () => {
     try {
-      const text = await navigator.clipboard?.readText();
+      const text = await navigator.clipboard.readText();
       // Through xterm, so a program in bracketed-paste mode gets the markers.
       if (text) controllerRef.current?.paste(text);
     } catch {
-      // Clipboard access can be denied on a non-secure origin; the user can
-      // still paste straight into xterm on desktop.
+      // A webview, or a page that is not secure, may refuse the clipboard.
+      pushToast({
+        title: t("terminal.pasteFailed"),
+        description: t("terminal.pasteFailedHint"),
+        variant: "error",
+      });
     }
+  };
+
+  const addToChat = () => {
+    if (!selection || !threadId) return;
+    appendToComposer(threadId, terminalBlock(name || t("terminal.title"), selection.text));
+    controllerRef.current?.clearSelection();
+    setSelection(null);
   };
 
   const showOpening = status.phase === "opening";
@@ -195,47 +255,41 @@ export function TerminalView({
           {controlsHint.text}
         </span>
 
-        {showOpening ? (
-          // The shell's first prompt line, where xterm will draw it.
-          <LoadingState
-            label={t("terminal.opening")}
-            className="pointer-events-none absolute inset-0"
-            bodyClassName="flex items-center gap-2 px-2 py-1.5"
+        {showOpening ? <TerminalOpening /> : null}
+
+        {selection && active ? (
+          <button
+            type="button"
+            className="q-cite"
+            style={selectionActionAt(selection)}
+            // Keep the selection: a press would otherwise move focus and end it.
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={addToChat}
           >
-            <Skeleton width={148} height={9} />
-            <Skeleton shape="block" width={7} height={14} />
-          </LoadingState>
+            <MessageSquarePlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            {t("terminal.addToChat")}
+          </button>
         ) : null}
 
-        {showError || showOffline ? (
-          <div
-            className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center"
-            style={{ background: "var(--bg-sunk)", color: "var(--fg)" }}
-          >
-            {showOffline ? (
-              <WifiOffIcon className="size-5 text-[var(--fg-3)]" aria-hidden />
-            ) : (
-              <CircleAlertIcon className="size-5 text-[var(--danger)]" aria-hidden />
-            )}
-            <p className="text-sm font-medium text-[var(--fg)]">
-              {showOffline ? t("terminal.daemonOffline") : status.message}
-            </p>
-            <p className="max-w-[46ch] text-xs text-[var(--fg-2)]">
-              {status.hint ?? (showOffline ? t("terminal.reconnectHint") : t("terminal.closeHint"))}
-            </p>
-            <button
-              type="button"
-              className="mt-1 inline-flex h-7 items-center gap-1.5 rounded-lg border border-[var(--line-2)] px-2.5 text-xs font-medium text-[var(--fg)] transition-colors hover:bg-[var(--hover)]"
-              onClick={() => {
-                if (showError && controllerRef.current?.retryAttach()) return;
-                if (showOffline) client.reconnectNow();
-                setAttempt((value) => value + 1);
-              }}
-            >
-              <RefreshCwIcon className="size-3" aria-hidden />
-              {showOffline ? t("terminal.reconnect") : t("common:tryAgain")}
-            </button>
-          </div>
+        {showOffline ? (
+          <TerminalOffline
+            hint={status.hint}
+            onReconnect={() => {
+              client.reconnectNow();
+              setAttempt((value) => value + 1);
+            }}
+          />
+        ) : showError ? (
+          <TerminalNotice
+            icon={<CircleAlertIcon className="size-5 text-[var(--danger)]" aria-hidden />}
+            title={status.message}
+            hint={status.hint ?? t("terminal.closeHint")}
+            action={t("common:tryAgain")}
+            onAction={() => {
+              if (controllerRef.current?.retryAttach()) return;
+              setAttempt((value) => value + 1);
+            }}
+          />
         ) : null}
       </div>
 
@@ -249,6 +303,9 @@ export function TerminalView({
       <Toolbar
         className={cn("q-keybar sm:hidden", status.phase !== "attached" && "opacity-60")}
         aria-label={t("terminal.keys")}
+        // A tap on a key must not take focus from xterm, or the on-screen
+        // keyboard closes between Ctrl and the letter.
+        onMouseDown={(event) => event.preventDefault()}
       >
         <KeyButton label={KEYCAP.esc} onPress={() => sendKey("\u001b")} />
         <KeyButton label={KEYCAP.tab} onPress={() => sendKey("\t")} />
@@ -256,7 +313,7 @@ export function TerminalView({
           aria-label={KEYCAP.ctrl}
           className={cn("q-key", ctrlArmed && "on")}
           pressed={ctrlArmed}
-          onPressedChange={setCtrlArmed}
+          onPressedChange={armCtrl}
         >
           {KEYCAP.ctrl}
         </Toggle>
@@ -264,25 +321,25 @@ export function TerminalView({
           icon={<ArrowUpIcon strokeWidth={1.75} aria-hidden />}
           label="↑"
           ariaLabel={t("terminal.up")}
-          onPress={() => arrow("ArrowUp")}
+          onPress={() => arrow("A")}
         />
         <KeyButton
           icon={<ArrowDownIcon strokeWidth={1.75} aria-hidden />}
           label="↓"
           ariaLabel={t("terminal.down")}
-          onPress={() => arrow("ArrowDown")}
+          onPress={() => arrow("B")}
         />
         <KeyButton
           icon={<ArrowLeftIcon strokeWidth={1.75} aria-hidden />}
           label="←"
           ariaLabel={t("terminal.left")}
-          onPress={() => arrow("ArrowLeft")}
+          onPress={() => arrow("D")}
         />
         <KeyButton
           icon={<ArrowRightIcon strokeWidth={1.75} aria-hidden />}
           label="→"
           ariaLabel={t("terminal.right")}
-          onPress={() => arrow("ArrowRight")}
+          onPress={() => arrow("C")}
         />
         <KeyButton label={t("terminal.paste")} onPress={() => void paste()} />
       </Toolbar>
@@ -315,6 +372,83 @@ export function TerminalView({
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** Just under the selection's end, kept on screen. */
+function selectionActionAt(selection: TerminalSelection): { top: number; left: number } {
+  const width = 130;
+  const height = 28;
+  const left = Math.max(8, Math.min(selection.left - width / 2, window.innerWidth - width - 8));
+  const top = Math.min(selection.bottom + 6, window.innerHeight - height - 8);
+  return { top, left };
+}
+
+function TerminalNotice({
+  icon,
+  title,
+  hint,
+  action,
+  onAction,
+}: {
+  icon: ReactNode;
+  title: ReactNode;
+  hint: ReactNode;
+  action: string;
+  onAction: () => void;
+}) {
+  return (
+    <div
+      className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center"
+      style={{ background: "var(--bg-sunk)", color: "var(--fg)" }}
+    >
+      {icon}
+      <p className="text-sm font-medium text-[var(--fg)]">{title}</p>
+      <p className="max-w-[46ch] text-xs text-[var(--fg-2)]">{hint}</p>
+      <button
+        type="button"
+        className="mt-1 inline-flex h-7 items-center gap-1.5 rounded-lg border border-[var(--line-2)] px-2.5 text-xs font-medium text-[var(--fg)] transition-colors hover:bg-[var(--hover)]"
+        onClick={onAction}
+      >
+        <RefreshCwIcon className="size-3" aria-hidden />
+        {action}
+      </button>
+    </div>
+  );
+}
+
+/** The daemon cannot be reached; the terminal opens when it is back. */
+export function TerminalOffline({
+  hint,
+  onReconnect,
+}: {
+  hint?: string | undefined;
+  onReconnect: () => void;
+}) {
+  const { t } = useTranslation("thread");
+  return (
+    <TerminalNotice
+      icon={<WifiOffIcon className="size-5 text-[var(--fg-3)]" aria-hidden />}
+      title={t("terminal.daemonOffline")}
+      hint={hint ?? t("terminal.reconnectHint")}
+      action={t("terminal.reconnect")}
+      onAction={onReconnect}
+    />
+  );
+}
+
+/** The shell's first prompt line, where xterm will draw it. */
+export function TerminalOpening() {
+  const { t } = useTranslation("thread");
+  return (
+    <LoadingState
+      label={t("terminal.opening")}
+      className="pointer-events-none absolute inset-0"
+      bodyClassName="flex items-center gap-2 px-2 py-1.5"
+    >
+      <Skeleton width={148} height={9} />
+      <Skeleton shape="block" width={7} height={14} />
+    </LoadingState>
   );
 }
 

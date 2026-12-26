@@ -13,7 +13,10 @@ import { tauriInternals } from "./tauri";
 
 export type ShareRoute = "native" | "web" | null;
 
-type WebShare = { share?: (data: { title?: string; text?: string }) => Promise<void> };
+type WebShare = {
+  share?: (data: { title?: string; text?: string; files?: File[] }) => Promise<void>;
+  canShare?: (data: { files: File[] }) => boolean;
+};
 
 /** How this device can share, or null when it offers no share sheet here. */
 export function shareRoute(): ShareRoute {
@@ -26,6 +29,14 @@ export function shareRoute(): ShareRoute {
   return window.matchMedia?.("(hover: none)").matches ? "web" : null;
 }
 
+/** Whether {@link shareFile} can open a sheet here; a browser may share only text. */
+export function canShareFiles(): boolean {
+  const route = shareRoute();
+  if (route !== "web") return route === "native";
+  const probe = new File(["x"], "image.png", { type: "image/png" });
+  return (window.navigator as WebShare).canShare?.({ files: [probe] }) ?? false;
+}
+
 export type ShareResult = "shared" | "cancelled" | "failed";
 
 /**
@@ -35,20 +46,48 @@ export type ShareResult = "shared" | "cancelled" | "failed";
  */
 export async function shareText(text: string, title?: string): Promise<ShareResult> {
   const route = shareRoute();
-  try {
+  if (route === null) return "failed";
+  return settle(async () => {
     if (route === "native") {
-      const shell = tauriInternals();
-      if (!shell) return "failed";
-      await shell.invoke<null>("share_text", { text, title: title ?? null });
-      return "shared";
+      await tauriInternals()?.invoke<null>("share_text", { text, title: title ?? null });
+    } else {
+      await (window.navigator as WebShare).share?.(title ? { title, text } : { text });
     }
-    if (route === "web") {
-      const share = (window.navigator as WebShare).share;
-      if (!share) return "failed";
-      await share.call(window.navigator, title ? { title, text } : { text });
-      return "shared";
+  });
+}
+
+/**
+ * Opens the share sheet with a file: another app, or the system's own Save
+ * Image (ADR-260). The phone shells get the bytes as base64, since Android's
+ * IPC carries text only, and share a copy from their cache.
+ */
+export async function shareFile(file: File): Promise<ShareResult> {
+  const route = shareRoute();
+  if (route === null) return "failed";
+  return settle(async () => {
+    if (route === "native") {
+      const data = await base64Of(file);
+      const mime = file.type || "application/octet-stream";
+      await tauriInternals()?.invoke<null>("share_file", { name: file.name, mime, data });
+    } else {
+      await (window.navigator as WebShare).share?.({ files: [file] });
     }
-    return "failed";
+  });
+}
+
+function base64Of(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+async function settle(open: () => Promise<void>): Promise<ShareResult> {
+  try {
+    await open();
+    return "shared";
   } catch (error) {
     return error instanceof DOMException && error.name === "AbortError" ? "cancelled" : "failed";
   }

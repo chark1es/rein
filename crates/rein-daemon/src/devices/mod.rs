@@ -51,6 +51,9 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long booting a Simulator may take to return.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long an agent's start waits for the device to finish booting. A cold
+/// emulator takes a minute or two.
+const BOOTED_TIMEOUT: Duration = Duration::from_secs(180);
 /// Captures in a row that may fail before a stream ends.
 const FAILURES_BEFORE_END: u32 = 3;
 /// Stills one connection may have in flight on one stream before it says it
@@ -753,6 +756,51 @@ impl DeviceService {
             .await
             .map(|_| ())
             .map_err(tool_failed)
+    }
+
+    /// [`Self::start`], then waits until the device has booted. Answers the
+    /// running device: an AVD (`avd:<name>`) runs under an id of its own
+    /// (`emulator-5554`). One that already runs is answered at once.
+    pub async fn start_and_wait(
+        &self,
+        id: &str,
+        origin: InputOrigin,
+    ) -> Result<DeviceSummary, ProtoError> {
+        let avd = id.strip_prefix("avd:");
+        let until = Instant::now() + BOOTED_TIMEOUT;
+        let mut started = false;
+        loop {
+            self.require_allowed(origin)?;
+            let device = self
+                .list()
+                .await
+                .devices
+                .into_iter()
+                .find(|device| match avd {
+                    Some(name) => device.id != id && device.avd.as_deref() == Some(name),
+                    None => device.id == id,
+                });
+            // The listing can take seconds: a switch may have gone off.
+            self.require_allowed(origin)?;
+            match device {
+                Some(device) if device.state == DeviceState::Running => return Ok(device),
+                Some(device) if device.state == DeviceState::Booting => {}
+                _ if started => {}
+                _ => {
+                    self.start(id, origin).await?;
+                    started = true;
+                }
+            }
+            if Instant::now() >= until {
+                return Err(proto(
+                    ProtoErrorCode::Internal,
+                    "The device did not finish starting in time",
+                    "It may still be starting: list the devices again in a while",
+                ));
+            }
+            // Eight capture intervals: every two seconds.
+            tokio::time::sleep(self.timing.interval * 8).await;
+        }
     }
 
     async fn start_avd(&self, name: &str, origin: InputOrigin) -> Result<(), ProtoError> {

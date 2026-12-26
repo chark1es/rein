@@ -184,13 +184,6 @@ export function MessageAttachments({
           index={open}
           onIndexChange={setOpen}
           onClose={() => setOpen(null)}
-          footer={(attachment) => (
-            <DownloadButton
-              key={attachment.id}
-              attachment={attachment}
-              className="size-11 text-[var(--viewer-fg)] hover:bg-[var(--viewer-hover)] hover:text-[var(--viewer-fg)] sm:size-11"
-            />
-          )}
         />
       ) : null}
     </div>

@@ -21,7 +21,7 @@ use crate::lifecycle::ThreadEvent;
 mod sqlite;
 
 pub use sqlite::{
-    JOURNAL_SIZE_LIMIT_BYTES, SqliteEventStore, WAL_STORE_PRAGMAS, optimize_sqlite,
+    JOURNAL_SIZE_LIMIT_BYTES, SqliteEventStore, StoreSpace, WAL_STORE_PRAGMAS, optimize_sqlite,
     optimize_sqlite_on_open, read_pragma, wal_store_options,
 };
 

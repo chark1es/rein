@@ -79,10 +79,12 @@ import { SourceControlSettings } from "@/features/source-control/SourceControlSe
 import { SyncSettings } from "@/features/sync/SyncSettings";
 import { PromptModelSettings } from "@/features/text-generation/PromptModelSettings";
 import { ThreadSettings } from "@/features/text-generation/TextGenerationSettings";
+import { HistorySpaceSettings } from "@/features/threads/HistorySpaceSettings";
 import { SnoozeOptionsSettings } from "@/features/threads/SnoozeOptionsSettings";
 import { ThreadRowSettings } from "@/features/threads/ThreadRowSettings";
 import {
   AutoSettleSettings,
+  KeepAwakeSettings,
   NewThreadDefaults,
   RestartSettings,
   SidebarThreadSettings,
@@ -136,7 +138,12 @@ import { desktopShellBridge, QUIT_BINDING, type ShellSettings } from "@/lib/plat
 import { deviceAlertsShell } from "@/lib/platform/push";
 import { secretShell } from "@/lib/platform/secrets";
 import { navigate, setTheme, setUi, type Theme, useApp } from "@/lib/store/appStore";
-import { setTerminalMatchesApp, useTerminalMatchesApp } from "@/lib/terminalTheme";
+import {
+  setTerminalMatchesApp,
+  setTerminalScreenReader,
+  useTerminalMatchesApp,
+  useTerminalScreenReader,
+} from "@/lib/terminalTheme";
 import {
   setToolCallMode,
   TOOL_CALL_MODES,
@@ -554,6 +561,7 @@ function AppearanceForm() {
   const { t } = useTranslation(["settings", "common"]);
   const theme = useApp((state) => state.ui.theme);
   const terminalMatches = useTerminalMatchesApp();
+  const terminalScreenReader = useTerminalScreenReader();
   const renderMath = useMathRendering();
   return (
     <div className="q-form">
@@ -606,6 +614,19 @@ function AppearanceForm() {
                   checked={terminalMatches}
                   label={t("appearance.terminalToggle")}
                   onChange={setTerminalMatchesApp}
+                />
+              </div>
+            </div>
+            <div className="q-field">
+              <div className="lab">
+                <div className="t">{t("appearance.terminalScreenReader")}</div>
+                <div className="s">{t("appearance.terminalScreenReaderHint")}</div>
+              </div>
+              <div className="ctl">
+                <Toggle
+                  checked={terminalScreenReader}
+                  label={t("appearance.terminalScreenReader")}
+                  onChange={setTerminalScreenReader}
                 />
               </div>
             </div>
@@ -1143,6 +1164,8 @@ const FORMS: Record<string, () => React.ReactNode> = {
       <NewThreadDefaults />
       <AutoSettleSettings />
       <RestartSettings />
+      <KeepAwakeSettings />
+      <HistorySpaceSettings />
       <SuggestionSettings />
       <SnoozeOptionsSettings />
       <SidebarThreadSettings />

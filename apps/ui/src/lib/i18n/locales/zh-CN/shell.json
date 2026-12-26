@@ -699,6 +699,10 @@
       "move": "无法移动排队的消息。",
       "send": "无法发送排队的消息。",
       "steer": "无法引导排队的消息。"
+    },
+    "addedToDraft": {
+      "title": "已添加到线程草稿",
+      "description": "在输入框中按下“发送”后才会发送。"
     }
   },
   "glance": {
@@ -781,7 +785,16 @@
   },
   "localDaemon": {
     "newerDataTitle": "rein 无法在此电脑上启动",
-    "newerDataBody": "它的数据由更新版本的 rein 保存。请重新安装该版本或更新的版本，然后重新打开 rein。"
+    "newerDataBody": "它的数据由更新版本的 rein 保存。请重新安装该版本或更新的版本，然后重新打开 rein。",
+    "damagedDataTitle": "rein 无法在此电脑上启动",
+    "damagedDataBody": "保存此电脑线程的文件已损坏。rein 没有改动它。请从备份恢复 events.db，或将 events.db、events.db-wal 和 events.db-shm 移出 rein 的数据文件夹，从没有线程的状态开始。然后重新打开 rein。",
+    "damagedDataBodyIn": "保存此电脑线程的文件已损坏。rein 没有改动它。请从备份恢复 events.db，或将 events.db、events.db-wal 和 events.db-shm 移出 {{folder}}，从没有线程的状态开始。然后重新打开 rein。"
+  },
+  "quitQuestion": {
+    "title": "退出 rein？",
+    "body_other": "此电脑上有 {{count, number}} 个智能体正在工作。退出会让它们停止。",
+    "keep": "继续运行",
+    "quit": "退出"
   },
   "threadLink": {
     "otherComputer": "此线程不在这台设备上",

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { TrackedWorktree } from "@/gen";
+import type { TrackedWorktree, WorktreeAccess } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 
@@ -22,6 +22,7 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
+import { UNSEEN_REASON } from "./unseenReason";
 import {
   captureClear,
   clearAllDescription,
@@ -148,7 +149,7 @@ describe("worktree store", () => {
     });
 
     // Clear all: the captured paths go out with `bulk: true`.
-    const all = captureClear(["/b", "/c"], true);
+    const all = captureClear([{ path: "/b" }, { path: "/c" }], true);
     expect(all.bulk).toBe(true);
     await clearWorktrees(all.paths, false, all.client, all.bulk);
     expect(request).toHaveBeenLastCalledWith(
@@ -159,7 +160,7 @@ describe("worktree store", () => {
     expect(outcome?.bulk).toBe(true);
 
     // The forced retry of Clear all's skips keeps `bulk`.
-    const retry = captureClear(["/c"], outcome?.bulk ?? false);
+    const retry = captureClear([{ path: "/c" }], outcome?.bulk ?? false);
     await clearWorktrees(retry.paths, true, retry.client, retry.bulk);
     expect(request).toHaveBeenLastCalledWith(
       { type: "clear_worktrees", paths: ["/c"], force: true, bulk: true },
@@ -167,7 +168,7 @@ describe("worktree store", () => {
     );
 
     // A per-row Remove is never bulk.
-    const one = captureClear(["/c"]);
+    const one = captureClear([{ path: "/c" }]);
     expect(one.bulk).toBe(false);
     await clearWorktrees(one.paths, false, one.client, one.bulk);
     expect(request).toHaveBeenLastCalledWith(
@@ -175,6 +176,41 @@ describe("worktree store", () => {
       { timeoutMs: 600_000 },
     );
     expect(getWorktreeState().outcome?.bulk).toBe(false);
+  });
+
+  it("names the checkout that was shown at each path, also in a forced retry", async () => {
+    request.mockResolvedValueOnce({
+      type: "worktrees",
+      worktrees: [row({ path: "/b", identity: "one" }), row({ path: "/c" })],
+    });
+    await loadWorktrees();
+    const first = captureClear(getWorktreeState().rows);
+    // Another checkout is at the path by the time the list is read again.
+    const refusal = "has uncommitted changes";
+    request.mockResolvedValue({
+      type: "worktrees_cleared",
+      removed: [],
+      skipped: [{ path: "/b", reason: refusal, identity: "one" }],
+      worktrees: [row({ path: "/b", identity: "two" })],
+    });
+    await clearWorktrees(first.paths, false, first.client, first.bulk, first.seen);
+    expect(request).toHaveBeenLastCalledWith(
+      {
+        type: "clear_worktrees",
+        paths: ["/b", "/c"],
+        force: false,
+        bulk: false,
+        seen: { "/b": "one" },
+      },
+      { timeoutMs: 600_000 },
+    );
+    const retry = captureClear(getWorktreeState().outcome?.skipped ?? []);
+    await clearWorktrees(retry.paths, true, retry.client, retry.bulk, retry.seen);
+    expect(request).toHaveBeenLastCalledWith(
+      { type: "clear_worktrees", paths: ["/b"], force: true, bulk: false, seen: { "/b": "one" } },
+      { timeoutMs: 600_000 },
+    );
+    expect(forceCanFix("may not be the worktree you were shown; reload this page")).toBe(false);
   });
 
   it("sends the explicit paths it is given, and force for a retry", async () => {
@@ -250,7 +286,7 @@ describe("worktree store", () => {
         answer = done;
       }),
     );
-    const all = captureClear(["/a", "/b"], true);
+    const all = captureClear([{ path: "/a" }, { path: "/b" }], true);
     const clearing = clearWorktrees(all.paths, false, all.client, all.bulk);
     // The first answer never came; an empty clear now waits behind the
     // daemon's clear lock, and no retry is offered meanwhile.
@@ -351,7 +387,7 @@ describe("worktree store", () => {
       worktrees: [row({ path: "/a" }), row({ path: "/b" })],
     });
     await loadWorktrees();
-    const confirmation = captureClear(["/a", "/b"]);
+    const confirmation = captureClear([{ path: "/a" }, { path: "/b" }]);
     expect(confirmation.client).toBe(clientA);
 
     // The machine switch rebuilds the client while the dialog is open.
@@ -404,14 +440,22 @@ describe("worktree store", () => {
 
 describe("clearableWorktrees", () => {
   it("leaves thread workspaces and in-use worktrees out of Clear all", () => {
+    const access = {
+      thread_id: "th_1",
+      title: "Fix it",
+      working: false,
+      last_seen: "2026-11-20T10:30:00Z",
+    } as WorktreeAccess;
     const rows = [
       row({ path: "/a" }),
       row({ path: "/b", status: "orphaned" }),
-      row({ path: "/c", origin: "thread", owned: false }),
+      row({ path: "/c", origin: "thread", owned: false, accessed_by: [access] }),
       row({ path: "/d", status: "active" }),
       row({ path: "/e", origin: "harness", owned: false }),
+      // What a failed start left: no thread has it.
+      row({ path: "/f", origin: "thread", owned: false }),
     ];
-    expect(clearableWorktrees(rows).map((r) => r.path)).toEqual(["/a", "/b", "/e"]);
+    expect(clearableWorktrees(rows).map((r) => r.path)).toEqual(["/a", "/b", "/e", "/f"]);
   });
 });
 
@@ -433,7 +477,21 @@ describe("forceCanFix", () => {
     expect(forceCanFix("branch rein/sa-x has unmerged commits")).toBe(true);
     expect(forceCanFix("checkout is no longer on rein/sa-x")).toBe(true);
     expect(forceCanFix("detached HEAD has commits on no branch")).toBe(true);
-    expect(forceCanFix("could not check for nested checkouts")).toBe(false);
+    expect(forceCanFix("could not check for nested checkouts")).toBe(true);
+    expect(forceCanFix(UNSEEN_REASON, "one")).toBe(true);
+    expect(forceCanFix("could not read the refs it has of its own")).toBe(true);
+    expect(forceCanFix("could not read every worktree registration")).toBe(true);
+    expect(forceCanFix("has a ref of its own: refs/worktree/keep")).toBe(true);
+    for (const inside of [
+      "contains a bare git repository at /code/api/.build/lib.git",
+      "contains another git checkout at /code/api/.build/lib",
+      "contains another worktree at /code/api/.claude/child",
+    ]) {
+      expect(forceCanFix(inside, "one"), inside).toBe(true);
+      // An older daemon refuses these with force, too.
+      expect(forceCanFix(inside), inside).toBe(false);
+    }
+    expect(forceCanFix("git timed out after 30s")).toBe(true);
     expect(forceCanFix("branch rein/sa-x changed during the clear")).toBe(true);
     expect(forceCanFix("contains submodules")).toBe(true);
     expect(forceCanFix("could not read the registration's HEAD")).toBe(true);
@@ -445,21 +503,21 @@ describe("forceCanFix", () => {
       "in use by Fix it",
       "not tracked",
       "checkout removed, but branch rein/sa-x could not be deleted: busy",
-      "contains another worktree at /code/api/.claude/worktrees/child",
-      "contains another git checkout at /code/api/vendor/lib",
+      "contains a locked worktree at /code/api/.claude/child; run `git worktree unlock /code/api/.claude/child` in the repository first",
+      "contains a worktree of another repository at /code/api/other; remove or move it there first: `git -C /code/other/.git worktree remove /code/api/other`",
+      "contains the repository itself at /code/api/main; move that out first",
       "checkout removed, but branch rein/sa-x could not be checked: fatal: bad ref",
       "is the repository's main worktree",
       "is locked; unlock it first",
       "its repository could not be found",
-      "git timed out after 30s",
       "registration left in place: fatal: not a working tree",
       "branch rein/sa-sym is a symbolic ref",
       "checkout removed, but branch rein/sa-x was left in place",
       "branch rein/sa-x could not be checked: warning: ignoring broken ref",
-      "the checkout was recreated during the clear",
+      "the checkout was recreated during the clear; reload this page, look at it again, then remove it",
+      "could not confirm the folder is this worktree's checkout; reload this page, or move or delete the folder yourself",
       "not a registered worktree",
       "is a thread workspace",
-      "could not read every worktree registration",
       "checkout removed, but branch rein/sa-x could not be checked: the worktree list is incomplete",
     ]) {
       expect(forceCanFix(blocked), blocked).toBe(false);
@@ -516,8 +574,14 @@ describe("forceRemoveDescription", () => {
     expect(text).toContain(
       "Any rebase, merge, cherry-pick or bisect in progress — including its autostash — and staged changes are lost.",
     );
+    expect(text).toContain("including other repositories and worktrees inside them");
     expect(text).toContain("This can't be undone.");
     expect(forceRemoveDescription(" Note.").endsWith("undone. Note.")).toBe(true);
+  });
+
+  it("says first that rein could not look through all of it", () => {
+    expect(forceRemoveDescription("")).not.toContain("could not look");
+    expect(forceRemoveDescription("", true).startsWith(`${UNSEEN_REASON}. `)).toBe(true);
   });
 });
 

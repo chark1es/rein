@@ -18,6 +18,11 @@
 //! not lost: the latest one per thread waits in a small outbox (at most
 //! [`OUTBOX_LIMIT`] threads, each for at most [`OUTBOX_TTL`]) and is sent once
 //! when the relay reconnects (ADR-090).
+//!
+//! What the phones show live is kept across a restart ([`shown`]), so the end
+//! of it can still be told.
+
+mod shown;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -52,6 +57,15 @@ pub const OUTBOX_RETRY: Duration = Duration::from_secs(30);
 /// held for the next flush instead. A late write then repeats its
 /// transition id, which connect treats as a replay.
 pub const ALERT_WRITE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long after a start the threads the phones still show are looked at
+/// ([`AgentAlertService::end_what_a_restart_cut`]): by then turns the restart
+/// cut short go on (ADR-117) and waits are worked out again (ADR-078).
+const RESTART_SETTLE: Duration = Duration::from_secs(10);
+
+/// How long a turn rein means to continue after a restart may take to start
+/// before the phones are told it did not.
+const RESTART_CONTINUE_WAIT: Duration = Duration::from_secs(120);
 
 use crate::journal::WireEvent;
 use crate::remote::SessionIdentity;
@@ -259,12 +273,35 @@ pub fn is_waiting(summary: &ThreadSummary) -> bool {
     summary.active_turn_id.is_none() && summary.lifecycle.working && !summary.waits.is_empty()
 }
 
+/// How the last turn of a thread that runs none ended, as far as its state
+/// still says so. A turn toward a goal that goes on is no end (ADR-144), and a
+/// limit that resumes on its own is none either.
+fn ended(summary: &ThreadSummary) -> Option<AgentAlertState> {
+    use rein_protocol::{AgentState, GoalStatus};
+    let goes_on = summary
+        .goal
+        .as_ref()
+        .is_some_and(|goal| goal.status == GoalStatus::Active);
+    match summary.agent_state {
+        AgentState::Done if !goes_on => Some(AgentAlertState::Completed),
+        AgentState::Error => Some(AgentAlertState::Failed),
+        AgentState::RateLimited => limit_alert(false),
+        _ => None,
+    }
+}
+
 /// Whether a thread with no turn running still waits on the person: a
 /// subagent's card or approval it shows outlives its turns (ADR-151), and
 /// the daemon's one model of open waits keeps its hand up.
 pub fn holds_a_hand(summary: &ThreadSummary) -> bool {
     summary.active_turn_id.is_none()
         && summary.agent_state == rein_protocol::AgentState::AwaitingApproval
+}
+
+/// Whether a snooze hides the thread at `now`. The summary carries no snooze
+/// while a raised hand shows the thread early.
+fn snoozed(summary: &ThreadSummary, now: DateTime<Utc>) -> bool {
+    summary.snoozed_until.is_some_and(|until| until > now)
 }
 
 /// Which alertable state a provider pause is, if any.
@@ -330,6 +367,15 @@ pub fn approval_state(kind: rein_protocol::ApprovalKind) -> AgentAlertState {
     } else {
         AgentAlertState::Approval
     }
+}
+
+/// Whether the phone keeps showing this state until a later one replaces it:
+/// a Live Update's `working`, or a hand waiting for the person (ADR-053).
+fn stays_shown(state: AgentAlertState) -> bool {
+    matches!(
+        state,
+        AgentAlertState::Working | AgentAlertState::Approval | AgentAlertState::Input
+    )
 }
 
 /// How a transition leaves the daemon. Tests replace the relay with a recorder.
@@ -423,6 +469,16 @@ pub trait ThreadLookup: Send + Sync {
     fn take_wait_stopped(&self, _thread_id: &ThreadId) -> bool {
         false
     }
+    /// Whether the person's own Stop interrupted the thread's last turn,
+    /// rather than rein (a restart, a message sent in the middle of it).
+    async fn stopped_by_person(&self, _thread_id: &ThreadId) -> bool {
+        true
+    }
+    /// Whether rein goes on by itself with the turn a restart cut short
+    /// (ADR-117), or `None` when no such turn is left on the thread.
+    async fn restart_continues(&self, _thread_id: &ThreadId) -> Option<bool> {
+        None
+    }
 }
 
 #[async_trait::async_trait]
@@ -437,6 +493,17 @@ impl ThreadLookup for ThreadManager {
 
     fn take_wait_stopped(&self, thread_id: &ThreadId) -> bool {
         ThreadManager::take_wait_stopped(self, thread_id)
+    }
+
+    async fn stopped_by_person(&self, thread_id: &ThreadId) -> bool {
+        // A daemon on its way out ends every turn itself (ADR-117).
+        !self.is_closing() && ThreadManager::stopped_by_person(self, thread_id).await
+    }
+
+    async fn restart_continues(&self, thread_id: &ThreadId) -> Option<bool> {
+        self.restart_continuation(thread_id)
+            .await
+            .map(|(_, continues)| continues)
     }
 }
 
@@ -495,6 +562,9 @@ pub struct AgentAlertService {
     /// thread on a switched-off host alerts no one (ADR-057).
     hosts: Option<Arc<crate::hosts::HostInventory>>,
     published: Arc<Mutex<HashMap<ThreadId, ThreadAlerts>>>,
+    /// The threads whose last frame says they work or wait for the person, so
+    /// only an end takes them off the phone. Survives a restart.
+    shown: Arc<shown::ShownThreads>,
     /// The latest alert per thread not yet written to the relay, in flight or
     /// held. Every hand-over happens under this lock, which is never held
     /// across a wait for the network, so a flush and a fresh publish for the
@@ -523,6 +593,7 @@ impl AgentAlertService {
         worktree_roots: Option<WorktreeRoots>,
     ) -> Self {
         Self {
+            shown: Arc::new(shown::ShownThreads::beside(&settings.path)),
             settings,
             manager,
             publisher,
@@ -554,6 +625,7 @@ impl AgentAlertService {
         if !enabled {
             self.published.lock().await.clear();
             self.outbox.lock().await.clear();
+            self.shown.clear();
         }
         Ok(settings)
     }
@@ -600,6 +672,8 @@ impl AgentAlertService {
             let mut retry = tokio::time::interval(OUTBOX_RETRY);
             retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut watching = true;
+            let started = Instant::now();
+            let mut cut_short = true;
             loop {
                 tokio::select! {
                     changed = reconnects.changed(), if watching => watching = changed.is_ok(),
@@ -611,8 +685,73 @@ impl AgentAlertService {
                     return;
                 };
                 service.flush().await;
+                if cut_short && started.elapsed() >= RESTART_SETTLE {
+                    let waited = started.elapsed() >= RESTART_CONTINUE_WAIT;
+                    cut_short = !service.end_what_a_restart_cut(waited).await;
+                }
             }
         }));
+    }
+
+    /// Tells the phones the end of what they still show from before a restart,
+    /// where nothing else will: a wait that ended with the old process owes
+    /// its `completed` (ADR-078), and a turn the restart cut short that rein
+    /// does not go on with (ADR-117) has failed until the person continues
+    /// it. A thread that works again ends by itself.
+    ///
+    /// Returns whether it is done: `false` while nobody is signed in yet, or a
+    /// turn is about to be continued. With `waited`, one that never was is
+    /// told as failed too.
+    async fn end_what_a_restart_cut(&self, waited: bool) -> bool {
+        let Some(manager) = self.manager.as_ref() else {
+            return true;
+        };
+        if !self.settings.get().await.enabled {
+            return true;
+        }
+        let Some(session) = self.publisher.session() else {
+            return false;
+        };
+        let mut done = true;
+        for (thread_id, finish_owed) in self.shown.all(Some(&session)) {
+            let Some(summary) = manager.thread_summary(&thread_id).await else {
+                self.shown.forget(&thread_id);
+                continue;
+            };
+            if summary.active_turn_id.is_some() {
+                continue;
+            }
+            let ended = ended(&summary);
+            match manager.restart_continues(&thread_id).await {
+                Some(true) if !waited => done = false,
+                Some(_) => {
+                    if let Some(thread) = self.alertable_thread(&thread_id, false).await {
+                        self.publish(&thread, AgentAlertState::Failed, Utc::now())
+                            .await;
+                    }
+                }
+                // A finish that was owed, or one the relay never took: what
+                // waited for it was only in the old process's memory.
+                None if finish_owed || ended == Some(AgentAlertState::Completed) => {
+                    // From here on it is this process's to release.
+                    self.published
+                        .lock()
+                        .await
+                        .entry(thread_id)
+                        .or_default()
+                        .deferred_finish = true;
+                    self.release_deferred_finish(&summary).await;
+                }
+                None => {
+                    if let Some(state) = ended
+                        && let Some(thread) = self.alertable_thread(&thread_id, false).await
+                    {
+                        self.publish(&thread, state, Utc::now()).await;
+                    }
+                }
+            }
+        }
+        done
     }
 
     /// Forgets what was published under another session: a new account (or
@@ -676,6 +815,7 @@ impl AgentAlertService {
                     break;
                 };
                 held.in_flight = true;
+                self.note_handed(Some(&held.session), &thread, held.activity.state);
                 receipts.push((
                     Handover {
                         thread,
@@ -699,6 +839,7 @@ impl AgentAlertService {
         let book = Book {
             outbox: Arc::clone(&self.outbox),
             published: Arc::clone(&self.published),
+            shown: Arc::clone(&self.shown),
             publisher: Arc::clone(&self.publisher),
         };
         match receipt.try_recv() {
@@ -760,10 +901,41 @@ impl AgentAlertService {
         }
     }
 
+    /// Remembers that the frame just handed over stays on the phone until an
+    /// end replaces it. An end counts once it is written ([`Book::settle`]):
+    /// one lost with a restart is still owed. Called with the outbox locked.
+    fn note_handed(
+        &self,
+        session: Option<&SessionIdentity>,
+        thread_id: &ThreadId,
+        state: AgentAlertState,
+    ) {
+        if stays_shown(state) {
+            self.shown.show(session, thread_id);
+        }
+    }
+
+    /// Whether the phone still shows the thread as working or waiting, with no
+    /// end on its way. A frame that says so and has not left yet is dropped,
+    /// not counted.
+    async fn phone_shows_live(&self, thread_id: &ThreadId) -> bool {
+        let session = self.publisher.session();
+        let mut outbox = self.outbox.lock().await;
+        if let Some(held) = outbox.get(thread_id) {
+            if !stays_shown(held.activity.state) {
+                return false;
+            }
+            if !held.in_flight {
+                outbox.remove(thread_id);
+            }
+        }
+        self.shown.shows(session.as_ref(), thread_id)
+    }
+
     /// The thread's last open hand was answered: a held approval or question
-    /// must not reach the phone any more. While the turn runs on, it becomes
-    /// the `working` it replaced; otherwise it is dropped.
-    async fn retire_held_hand(&self, thread_id: &ThreadId, running: bool) {
+    /// must not reach the phone any more. With `working` (the turn runs on),
+    /// it becomes the state it replaced; otherwise it is dropped.
+    async fn retire_held_hand(&self, thread_id: &ThreadId, working: bool) {
         let mut outbox = self.outbox.lock().await;
         let Some(held) = outbox.get_mut(thread_id) else {
             return;
@@ -774,7 +946,7 @@ impl AgentAlertService {
         ) {
             return;
         }
-        if running {
+        if working {
             // A new transition: if the hand already went out, this puts the
             // phone back to working; if not, it replaces it.
             held.activity.state = AgentAlertState::Working;
@@ -820,6 +992,7 @@ impl AgentAlertService {
                     // completion, and an older Stop of a wait says nothing
                     // about it.
                     alerts.deferred_finish = false;
+                    self.shown.owe_finish(&thread_id, false);
                     if let Some(manager) = self.manager.as_ref() {
                         manager.take_wait_stopped(&thread_id);
                     }
@@ -833,7 +1006,9 @@ impl AgentAlertService {
                         alerts.shown_hands.is_empty()
                     }
                 };
-                if !first_start {
+                // A snoozed thread's finish is not announced (see below), so
+                // no Live Update starts for it.
+                if !first_start || self.is_snoozed(&thread_id).await {
                     return;
                 }
                 let Some(thread) = self.alertable_thread(&thread_id, false).await else {
@@ -891,19 +1066,24 @@ impl AgentAlertService {
                     }
                     (resume, settled, alerts.running)
                 };
+                // Answered, a snoozed thread is put away again: the phone
+                // hears of it once more when the turn ends.
+                let snoozed = self.is_snoozed(&thread_id).await;
                 // Answered while the relay was down: the held hand must not
                 // ring the phone once it is back.
                 if settled {
                     // A side chat never shows working, so its answered hand
                     // is dropped rather than turned back into working.
                     let side_chat = self.is_side_chat(&thread_id).await;
-                    self.retire_held_hand(&thread_id, running && !side_chat)
+                    self.retire_held_hand(&thread_id, running && !side_chat && !snoozed)
                         .await;
                 }
                 // The phone still shows "Waiting for approval". While the turn
                 // runs on, a fresh `working` transition puts its Live Update
                 // back; a hand still open keeps it waiting (ADR-053).
-                if back_to_work && let Some(thread) = self.alertable_thread(&thread_id, false).await
+                if back_to_work
+                    && !snoozed
+                    && let Some(thread) = self.alertable_thread(&thread_id, false).await
                 {
                     self.publish(&thread, AgentAlertState::Working, Utc::now())
                         .await;
@@ -958,6 +1138,17 @@ impl AgentAlertService {
                     }
                 }
                 let Some(state) = completion_alert(status) else {
+                    // The person stopped it in the app, which takes the
+                    // thread off the phone itself (ADR-053). A turn rein
+                    // interrupted (a restart, a message in the middle of it)
+                    // goes on: the phone keeps showing it, and is owed its end.
+                    let by_the_person = match self.manager.as_ref() {
+                        Some(manager) => manager.stopped_by_person(&thread_id).await,
+                        None => true,
+                    };
+                    if by_the_person {
+                        self.shown.forget(&thread_id);
+                    }
                     return;
                 };
                 // A turn toward a goal that goes on is not the end of the
@@ -983,12 +1174,24 @@ impl AgentAlertService {
                             None => false,
                         })
                 {
+                    self.shown.owe_finish(&thread_id, true);
                     self.published
                         .lock()
                         .await
                         .entry(thread_id)
                         .or_default()
                         .deferred_finish = true;
+                    return;
+                }
+                // The person put the thread away until later, and a finished
+                // turn does not bring it back. What needs them (an approval,
+                // a question, a failure, a limit) still alerts, and so does
+                // the end of what the phone was told: it would keep showing
+                // the thread as working, or waiting, for good.
+                if state == AgentAlertState::Completed
+                    && self.is_snoozed(&thread_id).await
+                    && !self.phone_shows_live(&thread_id).await
+                {
                     return;
                 }
                 let Some(thread) = self.alertable_thread(&thread_id, false).await else {
@@ -1005,7 +1208,8 @@ impl AgentAlertService {
 
     /// Publishes a held `completed` alert once its thread stops waiting with
     /// no new turn (ADR-078): the last wait was cleared or expired. A thread
-    /// the person settled or moved meanwhile says nothing.
+    /// the person settled, moved or snoozed meanwhile says nothing, unless the
+    /// phone still shows it as working or waiting: that has to end.
     async fn release_deferred_finish(&self, summary: &ThreadSummary) {
         if summary.lifecycle.working || summary.active_turn_id.is_some() || is_waiting(summary) {
             return;
@@ -1024,6 +1228,7 @@ impl AgentAlertService {
                 return;
             }
         }
+        self.shown.owe_finish(&summary.thread_id, false);
         // The person ended the wait with Stop: they know, and nothing finished.
         if self
             .manager
@@ -1032,10 +1237,13 @@ impl AgentAlertService {
         {
             return;
         }
-        if summary.placed_by_user
+        if summary.agent_state != rein_protocol::AgentState::Done {
+            return;
+        }
+        let put_away = summary.placed_by_user
             || summary.lifecycle.settled_override == Some(rein_protocol::SettledOverride::Settled)
-            || summary.agent_state != rein_protocol::AgentState::Done
-        {
+            || snoozed(summary, Utc::now());
+        if put_away && !self.phone_shows_live(&summary.thread_id).await {
             return;
         }
         let Some(thread) = self.alertable_thread(&summary.thread_id, false).await else {
@@ -1052,6 +1260,17 @@ impl AgentAlertService {
             .await
             .get(thread_id)
             .is_some_and(|alerts| !alerts.shown_hands.is_empty())
+    }
+
+    /// Whether the thread is snoozed right now.
+    async fn is_snoozed(&self, thread_id: &ThreadId) -> bool {
+        match self.manager.as_ref() {
+            Some(manager) => manager
+                .thread_summary(thread_id)
+                .await
+                .is_some_and(|summary| snoozed(&summary, Utc::now())),
+            None => false,
+        }
     }
 
     /// Whether the thread is a side chat (ADR-112).
@@ -1142,6 +1361,9 @@ impl AgentAlertService {
                 return false;
             }
             let receipt = self.publisher.send(activity.clone(), session.as_ref());
+            if receipt.is_some() {
+                self.note_handed(session.as_ref(), &thread.id, state);
+            }
             handed_session = session.clone();
             match session {
                 // Held until written, under the session it was raised in.
@@ -1184,6 +1406,7 @@ struct Handover {
 struct Book {
     outbox: Arc<Mutex<HashMap<ThreadId, HeldAlert>>>,
     published: Arc<Mutex<HashMap<ThreadId, ThreadAlerts>>>,
+    shown: Arc<shown::ShownThreads>,
     publisher: Arc<dyn ActivityPublisher>,
 }
 
@@ -1226,6 +1449,9 @@ impl Book {
         }
         if self.publisher.session() != session {
             return;
+        }
+        if !stays_shown(state) {
+            self.shown.forget(&thread);
         }
         self.published
             .lock()
@@ -2204,6 +2430,437 @@ mod tests {
         assert_eq!(sent[0].state, AgentAlertState::Completed);
     }
 
+    fn snoozed_summary() -> ThreadSummary {
+        let mut snoozed = finished_summary();
+        snoozed.snoozed_until = Some(Utc::now() + chrono::TimeDelta::hours(12));
+        snoozed
+    }
+
+    fn snoozed_service(recorder: Arc<Recorder>) -> Arc<AgentAlertService> {
+        let mut lookup = Lookup::default();
+        lookup
+            .summaries
+            .insert(ThreadId::new("th_test"), snoozed_summary());
+        Arc::new(AgentAlertService::new(
+            Arc::new(AgentAlertSettingsStore::in_memory()),
+            Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+            recorder as Arc<dyn ActivityPublisher>,
+            None,
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_snoozed_thread_that_runs_and_finishes_says_nothing() {
+        let recorder = Arc::new(Recorder::default());
+        let service = snoozed_service(Arc::clone(&recorder));
+        service.set_enabled(true).await.expect("enable");
+
+        observe(&service, turn_started("turn_1")).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+        assert!(
+            sent_states(&recorder).await.is_empty(),
+            "a nightly run in a snoozed thread reached the phone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snoozed_thread_still_alerts_for_what_needs_the_person() {
+        let recorder = Arc::new(Recorder::default());
+        let service = snoozed_service(Arc::clone(&recorder));
+        service.set_enabled(true).await.expect("enable");
+
+        observe(&service, turn_started("turn_1")).await;
+        observe(&service, approval_requested()).await;
+        observe(&service, completion(TurnStatus::Failed)).await;
+        assert_eq!(
+            sent_states(&recorder).await,
+            vec![AgentAlertState::Approval, AgentAlertState::Failed]
+        );
+    }
+
+    /// The one thread of these tests, snoozed when a test says so.
+    #[derive(Default)]
+    struct Snoozable {
+        snoozed: std::sync::atomic::AtomicBool,
+        /// The daemon, not the person, interrupts turns.
+        restarting: std::sync::atomic::AtomicBool,
+        /// What the thread says of a turn a restart cut short.
+        continues: std::sync::Mutex<Option<bool>>,
+        /// The thread waits on something.
+        waiting: std::sync::atomic::AtomicBool,
+        /// The person settled it, or put it into a section.
+        put_away: std::sync::atomic::AtomicBool,
+    }
+
+    impl Snoozable {
+        fn snooze(&self) {
+            self.snoozed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ThreadLookup for Snoozable {
+        async fn thread_summary(&self, _thread_id: &ThreadId) -> Option<ThreadSummary> {
+            Some(if self.waiting.load(std::sync::atomic::Ordering::SeqCst) {
+                waiting_summary()
+            } else if self.snoozed.load(std::sync::atomic::Ordering::SeqCst) {
+                snoozed_summary()
+            } else {
+                let mut finished = finished_summary();
+                finished.placed_by_user = self.put_away.load(std::sync::atomic::Ordering::SeqCst);
+                finished
+            })
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<WireEvent> {
+            broadcast::channel(1).0.subscribe()
+        }
+
+        async fn stopped_by_person(&self, _thread_id: &ThreadId) -> bool {
+            !self.restarting.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn restart_continues(&self, _thread_id: &ThreadId) -> Option<bool> {
+            *self.continues.lock().unwrap()
+        }
+    }
+
+    /// The alert service of a daemon that (re)starts on `data_dir`.
+    fn started_on(
+        data_dir: &Path,
+        thread: &Arc<Snoozable>,
+        relay: &Arc<FlakyRelay>,
+    ) -> Arc<AgentAlertService> {
+        Arc::new(AgentAlertService::new(
+            Arc::new(AgentAlertSettingsStore::open(data_dir)),
+            Some(Arc::clone(thread) as Arc<dyn ThreadLookup>),
+            Arc::clone(relay) as Arc<dyn ActivityPublisher>,
+            None,
+        ))
+    }
+
+    /// A thread the phone shows as working, on a relay that is up.
+    async fn shown_working(data_dir: &Path) -> (Arc<Snoozable>, Arc<FlakyRelay>) {
+        let thread = Arc::new(Snoozable::default());
+        let relay = FlakyRelay::down();
+        relay.reconnect();
+        let service = started_on(data_dir, &thread, &relay);
+        service.set_enabled(true).await.expect("enable");
+        observe(&service, turn_started("turn_1")).await;
+        assert_eq!(relay.states().await, [AgentAlertState::Working]);
+        (thread, relay)
+    }
+
+    /// The new process knows what the old one told the phone: the finish of
+    /// the turn it goes on with is sent though the thread is snoozed, once,
+    /// and only for the person who was told.
+    #[tokio::test]
+    async fn a_restart_still_ends_a_snoozed_threads_live_update() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (thread, relay) = shown_working(dir.path()).await;
+        thread.snooze();
+        // The old daemon's own shutdown is no Stop of the person's.
+        thread
+            .restarting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let stopping = started_on(dir.path(), &thread, &relay);
+        observe(&stopping, completion(TurnStatus::Interrupted)).await;
+
+        // Another account's phone was told nothing.
+        relay.switch_session(Some(account("b")));
+        let service = started_on(dir.path(), &thread, &relay);
+        observe(&service, turn_started("turn_2")).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+        assert_eq!(relay.states().await, [AgentAlertState::Working]);
+
+        relay.switch_session(Some(account("a")));
+        let service = started_on(dir.path(), &thread, &relay);
+        observe(&service, turn_started("turn_2")).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+        observe(&service, turn_started("turn_3")).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+        let told = [AgentAlertState::Working, AgentAlertState::Completed];
+        assert_eq!(relay.states().await, told);
+        // Nor after one more restart.
+        let service = started_on(dir.path(), &thread, &relay);
+        observe(&service, turn_started("turn_4")).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+        assert_eq!(relay.states().await, told);
+    }
+
+    #[tokio::test]
+    async fn the_persons_stop_is_remembered_across_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (thread, relay) = shown_working(dir.path()).await;
+        let service = started_on(dir.path(), &thread, &relay);
+        observe(&service, completion(TurnStatus::Interrupted)).await;
+        thread.snooze();
+        let service = started_on(dir.path(), &thread, &relay);
+        observe(&service, turn_started("turn_2")).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+        assert_eq!(relay.states().await, [AgentAlertState::Working]);
+    }
+
+    /// A turn the restart cut short that nothing goes on with (a snoozed
+    /// thread's, for one) never finishes, so the phone hears it failed.
+    #[tokio::test]
+    async fn a_cut_short_turn_nobody_continues_ends_on_the_phone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (thread, relay) = shown_working(dir.path()).await;
+        let service = started_on(dir.path(), &thread, &relay);
+        *thread.continues.lock().unwrap() = Some(true);
+        assert!(
+            !service.end_what_a_restart_cut(false).await,
+            "about to go on"
+        );
+        assert_eq!(relay.states().await, [AgentAlertState::Working]);
+
+        *thread.continues.lock().unwrap() = Some(false);
+        relay.switch_session(None);
+        assert!(!service.end_what_a_restart_cut(false).await, "signed out");
+        relay.switch_session(Some(account("a")));
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert_eq!(
+            relay.states().await,
+            [AgentAlertState::Working, AgentAlertState::Failed]
+        );
+    }
+
+    /// A finish held back for a wait is still owed after a restart, once the
+    /// wait is over.
+    #[tokio::test]
+    async fn a_finish_held_for_a_wait_survives_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (thread, relay) = shown_working(dir.path()).await;
+        let service = started_on(dir.path(), &thread, &relay);
+        let waiting = |waits: bool| {
+            thread
+                .waiting
+                .store(waits, std::sync::atomic::Ordering::SeqCst);
+        };
+        waiting(true);
+        observe(&service, completion(TurnStatus::Completed)).await;
+
+        let service = started_on(dir.path(), &thread, &relay);
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert_eq!(relay.states().await, [AgentAlertState::Working]);
+        waiting(false);
+        observe(&service, Event::ThreadUpserted(finished_summary())).await;
+        assert_eq!(
+            relay.states().await,
+            [AgentAlertState::Working, AgentAlertState::Completed]
+        );
+    }
+
+    /// An end the relay never took was only in the old process's memory. The
+    /// thread still says how it ended, so the phone hears it after a restart,
+    /// once; a new turn, or the person's Stop, decides otherwise.
+    #[tokio::test]
+    async fn an_end_the_relay_never_took_is_sent_after_a_restart() {
+        let told = [AgentAlertState::Working, AgentAlertState::Completed];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (thread, relay) = shown_working(dir.path()).await;
+        let service = started_on(dir.path(), &thread, &relay);
+        relay.disconnect();
+        observe(&service, completion(TurnStatus::Completed)).await;
+        assert_eq!(service.held().await, 1, "waits for the relay");
+
+        // Still offline: it waits in this process now.
+        let service = started_on(dir.path(), &thread, &relay);
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert_eq!(relay.states().await, [AgentAlertState::Working]);
+
+        // And once more, with the relay back.
+        relay.reconnect();
+        let service = started_on(dir.path(), &thread, &relay);
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert_eq!(relay.states().await, told);
+        let service = started_on(dir.path(), &thread, &relay);
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert_eq!(relay.states().await, told, "once");
+    }
+
+    /// The person put the thread away before the relay was back: the phone, which
+    /// shows it as working, hears of the end all the same. One it does not show
+    /// says nothing.
+    #[tokio::test]
+    async fn a_thread_put_away_still_ends_on_the_phone_that_shows_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (thread, relay) = shown_working(dir.path()).await;
+        let service = started_on(dir.path(), &thread, &relay);
+        relay.disconnect();
+        observe(&service, completion(TurnStatus::Completed)).await;
+        thread
+            .put_away
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        relay.reconnect();
+        let told = [AgentAlertState::Working, AgentAlertState::Completed];
+        for _ in 0..2 {
+            let service = started_on(dir.path(), &thread, &relay);
+            assert!(service.end_what_a_restart_cut(false).await);
+            assert_eq!(relay.states().await, told);
+        }
+    }
+
+    /// A finish released after its wait is owed until the relay took it.
+    #[tokio::test]
+    async fn a_released_finish_survives_a_second_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (thread, relay) = shown_working(dir.path()).await;
+        let service = started_on(dir.path(), &thread, &relay);
+        thread
+            .waiting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        observe(&service, completion(TurnStatus::Completed)).await;
+        thread
+            .waiting
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        relay.disconnect();
+        let service = started_on(dir.path(), &thread, &relay);
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert_eq!(service.held().await, 1, "released, and not taken");
+        relay.reconnect();
+        let service = started_on(dir.path(), &thread, &relay);
+        assert!(service.end_what_a_restart_cut(false).await);
+        assert_eq!(
+            relay.states().await,
+            [AgentAlertState::Working, AgentAlertState::Completed]
+        );
+    }
+
+    #[test]
+    fn only_a_turn_that_is_over_has_an_end() {
+        let ends = |state| {
+            let mut thread = finished_summary();
+            thread.agent_state = state;
+            ended(&thread)
+        };
+        use rein_protocol::AgentState;
+        assert_eq!(ends(AgentState::Done), Some(AgentAlertState::Completed));
+        assert_eq!(ends(AgentState::Error), Some(AgentAlertState::Failed));
+        assert_eq!(ends(AgentState::RateLimited), Some(AgentAlertState::Limit));
+        for state in [
+            AgentState::Idle,
+            AgentState::Scheduled,
+            AgentState::AwaitingApproval,
+        ] {
+            assert_eq!(ends(state), None, "{state:?}");
+        }
+    }
+
+    async fn snoozable_service(
+        publisher: Arc<impl ActivityPublisher + 'static>,
+    ) -> (Arc<AgentAlertService>, Arc<Snoozable>) {
+        let thread = Arc::new(Snoozable::default());
+        let service = Arc::new(AgentAlertService::new(
+            Arc::new(AgentAlertSettingsStore::in_memory()),
+            Some(Arc::clone(&thread) as Arc<dyn ThreadLookup>),
+            publisher as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+        (service, thread)
+    }
+
+    #[tokio::test]
+    async fn a_thread_snoozed_mid_turn_still_ends_its_live_update() {
+        let recorder = Arc::new(Recorder::default());
+        let (service, thread) = snoozable_service(Arc::clone(&recorder)).await;
+
+        observe(&service, turn_started("turn_1")).await;
+        thread.snooze();
+        observe(&service, completion(TurnStatus::Completed)).await;
+        // The next run was never shown, so its end is quiet.
+        observe(&service, turn_started("turn_2")).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+        assert_eq!(
+            sent_states(&recorder).await,
+            vec![AgentAlertState::Working, AgentAlertState::Completed]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hand_answered_while_snoozed_shows_no_working_and_ends() {
+        let recorder = Arc::new(Recorder::default());
+        let (service, thread) = snoozable_service(Arc::clone(&recorder)).await;
+        thread.snooze();
+
+        observe(&service, turn_started("turn_1")).await;
+        observe(&service, approval_requested()).await;
+        observe(&service, approval_resolved()).await;
+        assert_eq!(
+            sent_states(&recorder).await,
+            vec![AgentAlertState::Approval]
+        );
+        observe(&service, completion(TurnStatus::Completed)).await;
+        assert_eq!(
+            sent_states(&recorder).await,
+            vec![AgentAlertState::Approval, AgentAlertState::Completed]
+        );
+    }
+
+    /// What the phone never heard needs no end: the alert waiting for the
+    /// relay goes instead.
+    #[tokio::test]
+    async fn a_snoozed_finish_drops_an_alert_that_never_left() {
+        let relay = FlakyRelay::down();
+        let (service, thread) = snoozable_service(Arc::clone(&relay)).await;
+
+        observe(&service, turn_started("turn_1")).await;
+        assert_eq!(service.held().await, 1);
+        thread.snooze();
+        observe(&service, completion(TurnStatus::Completed)).await;
+        assert_eq!(service.held().await, 0);
+        relay.reconnect();
+        service.flush().await;
+        assert!(relay.sent.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_live_update_ends_when_a_snoozed_threads_wait_does() {
+        let recorder = Arc::new(Recorder::default());
+        let service = waiting_service(Arc::clone(&recorder));
+        service.set_enabled(true).await.expect("enable");
+
+        observe(&service, turn_started("turn_1")).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+        observe(&service, Event::ThreadUpserted(snoozed_summary())).await;
+        assert_eq!(
+            sent_states(&recorder).await,
+            vec![AgentAlertState::Working, AgentAlertState::Completed]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_turn_leaves_a_later_snoozed_finish_quiet() {
+        let recorder = Arc::new(Recorder::default());
+        let (service, thread) = snoozable_service(Arc::clone(&recorder)).await;
+
+        observe(&service, turn_started("turn_1")).await;
+        observe(&service, completion(TurnStatus::Interrupted)).await;
+        thread.snooze();
+        observe(&service, turn_started("turn_2")).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+        assert_eq!(sent_states(&recorder).await, vec![AgentAlertState::Working]);
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_ends_in_a_snoozed_thread_is_not_announced() {
+        let recorder = Arc::new(Recorder::default());
+        let service = waiting_service(Arc::clone(&recorder));
+        service.set_enabled(true).await.expect("enable");
+
+        observe(&service, completion(TurnStatus::Completed)).await;
+        observe(&service, Event::ThreadUpserted(snoozed_summary())).await;
+        // Nor once the snooze ends: the finish is old news by then.
+        observe(&service, Event::ThreadUpserted(finished_summary())).await;
+        assert!(sent_states(&recorder).await.is_empty());
+    }
+
     #[tokio::test]
     async fn a_wait_that_wakes_the_thread_leaves_the_new_turn_to_announce() {
         let recorder = Arc::new(Recorder::default());
@@ -2557,6 +3214,19 @@ mod tests {
         fn reconnect(&self) {
             self.up.store(true, std::sync::atomic::Ordering::SeqCst);
             self.reconnects.send_modify(|generation| *generation += 1);
+        }
+
+        fn disconnect(&self) {
+            self.up.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn states(&self) -> Vec<AgentAlertState> {
+            self.sent
+                .lock()
+                .await
+                .iter()
+                .map(|sent| sent.state)
+                .collect()
         }
 
         /// A sign-out (`None`) or another account signing in.

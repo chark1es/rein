@@ -57,6 +57,14 @@ const MAX_MESSAGE_CHARS: usize = 300;
 pub(crate) const QUOTA_MESSAGE: &str = "You have reached your Antigravity quota for this period.";
 const HISTORY_REJECTED_MESSAGE: &str = "Antigravity's saved conversation can no longer be sent to \
      the model. The next message starts a fresh Antigravity session with this thread's context.";
+const MEDIA_REJECTED_MESSAGE: &str = "Antigravity's saved conversation holds an empty or damaged \
+     image or file and can no longer be sent to the model. The next message starts a fresh \
+     Antigravity session with this thread's context.";
+const MEDIA_BUDGET_MESSAGE: &str = "Antigravity's saved conversation holds more images, audio or \
+     video than it can send to the model. The next message starts a fresh Antigravity session with \
+     this thread's context.";
+/// agy refuses a history whose inline media outgrew its request budget.
+const MEDIA_BUDGET_ERROR: &str = "mediaresolve: request inline media budget exceeded";
 const VERIFICATION_MESSAGE: &str = "Antigravity needs you to verify your Google account. Run agy \
      on this computer to verify it, then retry this turn.";
 const NETWORK_MESSAGE: &str =
@@ -441,6 +449,22 @@ fn classify_error(text: &str, reached_model: bool, now: DateTime<Utc>) -> Logged
             history_rejected: true,
         };
     }
+    // Media the model or agy itself refuses sits in the saved conversation,
+    // so every later prompt would fail the same way.
+    let rejected_media = if text.contains(MEDIA_BUDGET_ERROR) {
+        Some(MEDIA_BUDGET_MESSAGE)
+    } else if api.as_ref().is_some_and(|api| invalid_media(text, api)) {
+        Some(MEDIA_REJECTED_MESSAGE)
+    } else {
+        None
+    };
+    if let Some(message) = rejected_media {
+        return LoggedOutcome::Failed {
+            message: message.into(),
+            retryable: true,
+            history_rejected: true,
+        };
+    }
     if verification_required(text) {
         return failed(VERIFICATION_MESSAGE.into(), false);
     }
@@ -663,6 +687,46 @@ fn skip_digits(text: &str) -> Option<&str> {
 /// Google's 403 `VALIDATION_REQUIRED` body: the account must be verified in
 /// a browser before Cloud Code serves it again.
 fn verification_required(text: &str) -> bool {
+    has_error_info(text, 403, "PERMISSION_DENIED", |detail| {
+        detail["domain"] == "cloudcode-pa.googleapis.com"
+            && detail["reason"] == "VALIDATION_REQUIRED"
+    })
+}
+
+/// Gemini's 400 for a saved media item that is empty, corrupted or
+/// malformed. A 400 that only quotes the reason is not one.
+fn invalid_media(text: &str, api: &ApiError) -> bool {
+    if api.http != 400 || api.status != "INVALID_ARGUMENT" {
+        return false;
+    }
+    const MESSAGE: &str =
+        "Unable to process input: the file or media data is empty, corrupted, or malformed.";
+    const DETAILS: &str = "Status: INVALID_ARGUMENT, Details: [map[";
+    api.message.trim_start().starts_with(MESSAGE)
+        || text.match_indices(DETAILS).any(|(at, _)| {
+            let details = text[at + DETAILS.len()..]
+                .lines()
+                .next()
+                .unwrap_or_default();
+            details
+                .match_indices("reason:INVALID_MEDIA")
+                .any(|(at, reason)| {
+                    word_start(details, at) && !details[at + reason.len()..].starts_with(is_word)
+                })
+        })
+        || has_error_info(text, 400, "INVALID_ARGUMENT", |detail| {
+            detail["reason"] == "INVALID_MEDIA"
+        })
+}
+
+/// Whether `text` holds a Google API error body with this code and status
+/// and an `ErrorInfo` detail that `matches`.
+fn has_error_info(
+    text: &str,
+    code: u16,
+    status: &str,
+    matches: impl Fn(&serde_json::Value) -> bool,
+) -> bool {
     let mut search = 0;
     while let Some(found) = text[search..].find('{') {
         let start = search + found;
@@ -678,16 +742,14 @@ fn verification_required(text: &str) -> bool {
             continue;
         };
         let error = &value["error"];
-        if error["code"] != 403 || error["status"] != "PERMISSION_DENIED" {
+        if error["code"] != code || error["status"] != status {
             continue;
         }
         let Some(details) = error["details"].as_array() else {
             continue;
         };
         if details.iter().any(|detail| {
-            detail["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
-                && detail["domain"] == "cloudcode-pa.googleapis.com"
-                && detail["reason"] == "VALIDATION_REQUIRED"
+            detail["@type"] == "type.googleapis.com/google.rpc.ErrorInfo" && matches(detail)
         }) {
             return true;
         }

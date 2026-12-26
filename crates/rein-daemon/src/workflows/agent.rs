@@ -112,7 +112,8 @@ struct Lineage {
     /// Whether `tail` is also the latest turn the thread started, so a pause
     /// armed now was armed by it.
     latest: bool,
-    /// How `tail` ended and its reply, once it has.
+    /// How `tail` ended, once it has, and its reply (or, when it failed, the
+    /// error it failed with; empty when none was reported).
     ended: Option<(TurnStatus, String)>,
 }
 
@@ -122,7 +123,7 @@ enum Progress {
     /// It runs, waits for its session, or is paused with an auto-resume
     /// armed to continue it.
     Working,
-    /// It ended, with its status and reply.
+    /// It ended, with its status and its reply or error ([`Lineage::ended`]).
     Ended(TurnStatus, String),
 }
 
@@ -185,7 +186,13 @@ fn lineage(events: &[Event]) -> Option<Lineage> {
     let ended = events.iter().find_map(|event| match event {
         Event::TurnCompleted {
             turn_id, status, ..
-        } if *turn_id == turn => Some((*status, reply_of(events, &turn))),
+        } if *turn_id == turn => Some((
+            *status,
+            match status {
+                TurnStatus::Failed => error_of(events, &turn),
+                _ => reply_of(events, &turn),
+            },
+        )),
         _ => None,
     });
     Some(Lineage {
@@ -294,13 +301,58 @@ fn reply_of(events: &[Event], turn: &TurnId) -> String {
         .unwrap_or_default()
 }
 
-fn describe(status: TurnStatus) -> &'static str {
+/// The error `turn` failed with: the last one its thread reported while it
+/// ran.
+///
+/// The event names the thread, not the turn, so its place in the log decides:
+/// after the turn's start and before its end. A notice that the turn waits for
+/// its CLI's update is not a failure (ADR-227). The text is as the thread
+/// shows it, with secret values already masked.
+fn error_of(events: &[Event], turn: &TurnId) -> String {
+    let started = events
+        .iter()
+        .position(|event| matches!(event, Event::TurnStarted { turn_id, .. } if turn_id == turn));
+    let ended = events
+        .iter()
+        .position(|event| matches!(event, Event::TurnCompleted { turn_id, .. } if turn_id == turn));
+    let (Some(started), Some(ended)) = (started, ended) else {
+        return String::new();
+    };
+    events
+        .get(started..ended)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Error { message, .. }
+                if !message.trim().is_empty()
+                    && !crate::harness_versions::is_update_wait_notice(message) =>
+            {
+                Some(message.trim())
+            }
+            _ => None,
+        })
+        .map(
+            |message| match message.char_indices().nth(MAX_ERROR_CHARS) {
+                Some((cut, _)) => format!("{}…", &message[..cut]),
+                None => message.to_owned(),
+            },
+        )
+        .unwrap_or_default()
+}
+
+/// The longest part of a turn's error a step's own error repeats.
+const MAX_ERROR_CHARS: usize = 500;
+
+/// Why a step's turn did not finish; `error` is what a failed one reported.
+fn describe(status: TurnStatus, error: &str) -> String {
     match status {
-        TurnStatus::Completed => "finished",
-        TurnStatus::Failed => "The agent's turn failed. Open its thread for the error.",
-        TurnStatus::Interrupted => "The agent's turn was interrupted.",
+        TurnStatus::Completed => "finished".into(),
+        TurnStatus::Failed if !error.is_empty() => format!("The agent's turn failed: {error}"),
+        TurnStatus::Failed => "The agent's turn failed. Open its thread for the error.".into(),
+        TurnStatus::Interrupted => "The agent's turn was interrupted.".into(),
         TurnStatus::TokenLimit | TurnStatus::TurnLimit => {
-            "The agent's turn stopped at a usage limit."
+            "The agent's turn stopped at a usage limit.".into()
         }
     }
 }
@@ -492,11 +544,11 @@ impl AgentHost for ManagerAgentHost {
                     // grace and becomes the step's turn.
                     let since = *interrupted_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= INTERRUPT_GRACE {
-                        return AgentEnd::Failed(describe(TurnStatus::Interrupted).into());
+                        return AgentEnd::Failed(describe(TurnStatus::Interrupted, ""));
                     }
                 }
-                Ok(Some(Progress::Ended(status, _))) => {
-                    return AgentEnd::Failed(describe(status).into());
+                Ok(Some(Progress::Ended(status, error))) => {
+                    return AgentEnd::Failed(describe(status, &error));
                 }
                 Ok(Some(Progress::Working)) => interrupted_since = None,
             }
@@ -641,6 +693,74 @@ mod tests {
         );
         let running = log(vec![typed("t1").into(), vec![said("t1", "still going")]]);
         assert_eq!(lineage(&running).and_then(|lineage| lineage.ended), None);
+    }
+
+    fn error(message: &str) -> Event {
+        Event::Error {
+            thread_id: Some(ThreadId::new("th_step")),
+            message: message.into(),
+            hint: None,
+            retryable: false,
+        }
+    }
+
+    /// Why the step whose log is `events` failed, as its run records it.
+    fn failure(events: &[Event]) -> String {
+        let (status, error) = lineage(events)
+            .and_then(|lineage| lineage.ended)
+            .expect("the turn ended");
+        describe(status, &error)
+    }
+
+    #[test]
+    fn a_failed_turn_says_the_error_it_failed_with() {
+        let failed = log(vec![
+            typed("t1").into(),
+            vec![
+                error("a tool call was slow"),
+                said("t1", "Let me check."),
+                error(" Please run /login to sign in again. "),
+                ended("t1", TurnStatus::Failed),
+                // The next turn's trouble is not this one's.
+                error("later"),
+            ],
+        ]);
+        assert_eq!(
+            failure(&failed),
+            "The agent's turn failed: Please run /login to sign in again."
+        );
+
+        let long = log(vec![
+            typed("t1").into(),
+            vec![error(&"é".repeat(600)), ended("t1", TurnStatus::Failed)],
+        ]);
+        assert_eq!(
+            failure(&long),
+            format!("The agent's turn failed: {}…", "é".repeat(500))
+        );
+    }
+
+    #[test]
+    fn a_failed_turn_without_an_error_of_its_own_says_where_to_look() {
+        let generic = "The agent's turn failed. Open its thread for the error.";
+        let silent = log(vec![
+            typed("t1").into(),
+            vec![ended("t1", TurnStatus::Failed)],
+        ]);
+        assert_eq!(failure(&silent), generic);
+
+        // The error belongs to the turn a restart cut short, not to the
+        // continuation that then failed.
+        let earlier = log(vec![
+            typed("t1").into(),
+            vec![
+                error("the first turn's"),
+                ended("t1", TurnStatus::Interrupted),
+            ],
+            opened("t2", restart_continue_item_id(&turn("t1"))).into(),
+            vec![ended("t2", TurnStatus::Failed)],
+        ]);
+        assert_eq!(failure(&earlier), generic);
     }
 
     /// The person's follow-up starts the moment the step's turn ends; the

@@ -41,6 +41,7 @@ import {
 } from "@/components/shell/lazyPanes";
 import { OfflineBanner } from "@/components/shell/OfflineBanner";
 import { PhoneNav } from "@/components/shell/PhoneNav";
+import { QuitQuestion } from "@/components/shell/QuitQuestion";
 import { PhoneReconnectToast } from "@/components/shell/ReconnectToast";
 import { ShellSplit } from "@/components/shell/ShellSplit";
 import { Sidebar, SidebarRail } from "@/components/shell/Sidebar";
@@ -203,6 +204,7 @@ export function AppShell() {
     <>
       <ShellLayout />
       <AddProjectRegion />
+      <QuitQuestion />
       <Toaster />
     </>
   );

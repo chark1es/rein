@@ -22,9 +22,9 @@ use serde_json::{Value, json};
 use url::form_urlencoded;
 
 use crate::common::{
-    duration_ms, encode_project_path, end_times, finish_checks, gitlab_check_status,
-    lenient_datetime, optional_text, parse_datetime, parse_optional_datetime, split_message, text,
-    validate_repo,
+    aggregate_review, duration_ms, encode_project_path, end_times, finish_checks,
+    gitlab_check_status, if_readable, lenient_datetime, optional_deadline, optional_read,
+    optional_text, parse_datetime, parse_optional_datetime, split_message, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, header_u64};
@@ -309,14 +309,18 @@ impl Forge for GitLabClient {
         validate_repo(repo)?;
         let value = self.fetch_mr(repo, number).await?;
         let mut pr = map_mr_detail(repo, &value)?;
-        pr.reviewers = self.reviewers(repo, number, &value).await;
+        let deadline = optional_deadline();
+        pr.reviewers = optional_read(deadline, self.reviewers(repo, number, &value))
+            .await
+            .and_then(Result::ok)
+            .unwrap_or_default();
         pr.summary.review = aggregate_review(&pr.reviewers);
         // GitLab omits line counts on the MR, so the detail sums the diff once.
         // An `overflow` answer, or a change GitLab collapsed or left out as too
         // large, means the list is incomplete: a partial sum would be a wrong
         // number, so the counts stay unknown instead.
-        if let Ok((_, additions, deletions, files, truncated)) =
-            self.change_stats(repo, number).await
+        if let Some(Ok((_, additions, deletions, files, truncated))) =
+            optional_read(deadline, self.change_stats(repo, number)).await
             && !truncated
         {
             pr.additions = additions;
@@ -394,8 +398,10 @@ impl Forge for GitLabClient {
                 comments.extend(notes.iter().filter_map(map_note_comment));
             }
         }
-        let mr = self.fetch_mr(repo, number).await.unwrap_or(Value::Null);
-        let reviews = self.reviewers(repo, number, &mr).await;
+        // A failed read is an error, not "nobody approved": the watch would
+        // take an old approval for a new one after it.
+        let mr = if_readable(self.fetch_mr(repo, number).await)?.unwrap_or(Value::Null);
+        let reviews = self.reviewers(repo, number, &mr).await?;
         Ok(ForgeCommentPage {
             repo: repo.clone(),
             number,
@@ -663,7 +669,12 @@ impl Forge for GitLabClient {
 }
 
 impl GitLabClient {
-    async fn reviewers(&self, repo: &ForgeRepoRef, number: u32, mr: &Value) -> Vec<ForgeReview> {
+    async fn reviewers(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        mr: &Value,
+    ) -> Result<Vec<ForgeReview>> {
         let mut reviews = Vec::new();
         if let Some(approved) = mr["approved_by"].as_array() {
             for approval in approved {
@@ -677,10 +688,11 @@ impl GitLabClient {
         }
         // Newer GitLab exposes an approvals endpoint with the same list.
         if reviews.is_empty()
-            && let Ok(value) = self
-                .http
-                .get_json(&format!("{}/approvals", self.mr_url(repo, number)))
-                .await
+            && let Some(value) = if_readable(
+                self.http
+                    .get_json(&format!("{}/approvals", self.mr_url(repo, number)))
+                    .await,
+            )?
             && let Some(approved) = value["approved_by"].as_array()
         {
             for approval in approved {
@@ -706,7 +718,7 @@ impl GitLabClient {
                 });
             }
         }
-        reviews
+        Ok(reviews)
     }
 
     /// The MR's changes, their summed line counts and whether GitLab cut the
@@ -1052,26 +1064,5 @@ fn map_pipeline(value: &Value) -> ForgeCheck {
         duration_ms: value["duration"]
             .as_f64()
             .map(|seconds| (seconds * 1000.0) as u64),
-    }
-}
-
-fn aggregate_review(reviews: &[ForgeReview]) -> ForgeReviewState {
-    if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::ChangesRequested)
-    {
-        ForgeReviewState::ChangesRequested
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Approved)
-    {
-        ForgeReviewState::Approved
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Commented)
-    {
-        ForgeReviewState::Commented
-    } else {
-        ForgeReviewState::Pending
     }
 }

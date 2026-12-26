@@ -76,7 +76,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main(app),
-            "quit" => app.exit(0),
+            "quit" => crate::quit::request(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -99,12 +99,12 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
 
 /// Quits rein at the view's request: Settings' Quit button, and Ctrl+Q on
 /// Windows and Linux, which have no app menu to carry it. The same path as
-/// tray Quit: the exit request stops the daemon first, and an update
-/// handoff defers it.
+/// tray Quit: it asks first while agents run (`quit`), the exit request stops
+/// the daemon first, and an update handoff defers it.
 #[tauri::command]
 pub fn shell_quit(app: AppHandle) {
     crate::diagnostics::info("quit requested from the window");
-    app.exit(0);
+    crate::quit::request(&app);
 }
 
 /// Makes the close button hide or minimize the window instead of quitting.

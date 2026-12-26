@@ -502,6 +502,8 @@ pub struct FakeHarness {
     /// Whether a typed limit failure also reports a closed transport, the way
     /// a write into a session whose agent just exited does.
     close_on_limit_failure: bool,
+    /// Whether a typed limit failure says that its prompt was never sent.
+    limit_unsent: bool,
     /// A test-only switch: prompts after the first `n` fail with this
     /// (possibly untyped) error instead of being answered.
     send_failure_after: Option<(usize, SendFailure)>,
@@ -1132,6 +1134,7 @@ impl Default for FakeHarness {
             shutdown_count: None,
             dead_sends_after: None,
             close_on_limit_failure: false,
+            limit_unsent: false,
             send_failure_after: None,
             send_failure_once: false,
             stream_end_gate: None,
@@ -2009,6 +2012,13 @@ impl FakeHarness {
         self
     }
 
+    /// Makes a typed limit failure say that its prompt was never sent, as an
+    /// adapter does when the pipe was already closed.
+    pub fn with_limit_unsent(mut self) -> Self {
+        self.limit_unsent = true;
+        self
+    }
+
     /// Lets the first `ok_sends` prompts succeed, then fails every later send
     /// with an ordinary transport error whose text is `message`.
     ///
@@ -2765,6 +2775,7 @@ impl Harness for FakeHarness {
             }),
             dead_sends_after: self.dead_sends_after,
             close_on_limit_failure: self.close_on_limit_failure,
+            limit_unsent: self.limit_unsent,
             send_failure_after: self.send_failure_after.clone(),
             send_failure_once: self.send_failure_once,
             sends: 0,
@@ -2889,6 +2900,8 @@ pub struct FakeSession {
     dead_sends_after: Option<usize>,
     /// Whether a typed limit failure also reports a closed transport.
     close_on_limit_failure: bool,
+    /// Whether a typed limit failure says that its prompt was never sent.
+    limit_unsent: bool,
     /// Sends after this many fail with this test-only failure.
     send_failure_after: Option<(usize, SendFailure)>,
     /// Only the first send past `send_failure_after` fails.
@@ -3335,6 +3348,7 @@ impl HarnessSession for FakeSession {
                         harness: self.kind,
                         message,
                         limit,
+                        unsent: self.limit_unsent,
                     }
                 }
             });

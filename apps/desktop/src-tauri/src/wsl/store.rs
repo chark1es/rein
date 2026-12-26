@@ -64,11 +64,11 @@ pub enum WslFallbackNotice {
 }
 
 /// Reads `<path>`, falling back to defaults when missing or unreadable.
+///
+/// A file this version cannot use is kept beside it, so the next save cannot
+/// overwrite the distributions' ports ([`crate::settings::read_json`]).
 pub fn load_from(path: &Path) -> WslConfig {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return WslConfig::default();
-    };
-    serde_json::from_str::<WslConfig>(&raw).unwrap_or_default()
+    crate::settings::read_json(path).unwrap_or_default()
 }
 
 /// Persists `config` atomically to `<path>`.
@@ -79,13 +79,8 @@ pub fn save_to(path: &Path, config: &WslConfig) -> Result<(), String> {
     }
     let body = serde_json::to_string_pretty(config)
         .map_err(|error| format!("could not encode WSL settings: {error}"))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, format!("{body}\n"))
-        .map_err(|error| format!("could not write {}: {error}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|error| {
-        let _ = fs::remove_file(&tmp);
-        format!("could not replace {}: {error}", path.display())
-    })
+    crate::settings::write_atomic(path, format!("{body}\n").as_bytes())
+        .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
 /// Returns the stable loopback port for `distro`, allocating a fresh unused
@@ -318,5 +313,44 @@ mod tests {
         cfg.distros.get_mut("Debian").unwrap().installed = true;
         save_to(&path, &cfg).unwrap();
         assert_eq!(load_from(&path), cfg);
+    }
+
+    #[test]
+    fn a_damaged_config_is_set_aside_before_the_next_save() {
+        for damaged in [&b""[..], b"\0\0\0\0", b"{\"trunc", b"\xff"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(FILE_NAME);
+            fs::write(&path, damaged).unwrap();
+            assert_eq!(load_from(&path), WslConfig::default());
+            save_to(&path, &WslConfig::default()).unwrap();
+            assert_eq!(
+                crate::settings::set_aside_in(dir.path()),
+                [damaged.to_vec()]
+            );
+            assert_eq!(load_from(&path), WslConfig::default());
+        }
+    }
+
+    /// Going back a version and forward again keeps the ports.
+    #[test]
+    fn a_newer_versions_config_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let kept = dir.path().join("wsl.unread.json");
+        let newer = br#"{"wslOnly":"Debian"}"#;
+        fs::write(&path, newer).unwrap();
+        for _ in 0..2 {
+            assert_eq!(load_from(&path), WslConfig::default());
+            assert_eq!(fs::read(&kept).unwrap(), newer);
+        }
+        fs::write(&kept, br#"{"wslOnly":true}"#).unwrap();
+        assert!(load_from(&path).wsl_only);
+        assert!(path.exists() && !kept.exists());
+
+        // Saved in between: that one is used, the other stays.
+        fs::write(&kept, newer).unwrap();
+        assert!(load_from(&path).wsl_only);
+        assert_eq!(fs::read(&kept).unwrap(), newer);
+        assert!(crate::settings::set_aside_in(dir.path()).is_empty());
     }
 }

@@ -36,7 +36,8 @@ use crate::acp::{
     AcpToolKind, AcpToolStatus, AcpUpdate, AcpUsage, AgentCapabilities, ENV_MCP_STDIO_BRIDGE,
     PromptContent,
 };
-use crate::attachments::{self, AttachmentClass, AttachmentDelivery};
+use crate::attachments::{self, AttachmentClass, AttachmentDelivery, ImageBudget};
+use crate::stop_gate::StopGate;
 use crate::{
     AttachmentRef, ENV_MCP_AUTH_TOKEN, ENV_MCP_BEARER_TOKEN, HarnessError, HarnessEvent,
     HarnessSession, LimitSignal, SessionSpec, TransportCloseKind, TransportHealth, TurnReport,
@@ -44,8 +45,6 @@ use crate::{
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 512;
-const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-const MAX_TOTAL_IMAGE_BYTES: usize = 80 * 1024 * 1024;
 const MAX_TEXT_RESOURCE_BYTES: u64 = 2 * 1024 * 1024;
 const TOUCHED_PATH_LIMIT: usize = 512;
 const TURN_TEXT_LIMIT: usize = 16 * 1024;
@@ -222,6 +221,7 @@ pub(crate) struct AcpSession {
     events_tx: mpsc::WeakSender<HarnessEvent>,
     prompt_running: Arc<AtomicBool>,
     interrupt_requested: Arc<AtomicBool>,
+    stop_gate: Arc<StopGate>,
     shutting_down: Arc<AtomicBool>,
     capabilities: AgentCapabilities,
     close_session: bool,
@@ -603,6 +603,7 @@ impl AcpSession {
                 events_tx: events_tx.downgrade(),
                 prompt_running,
                 interrupt_requested,
+                stop_gate: Arc::default(),
                 shutting_down,
                 capabilities,
                 close_session: info.capabilities.close_session,
@@ -784,22 +785,31 @@ impl HarnessSession for AcpSession {
 
     async fn steer(&mut self, input: UserInput) -> Result<(), HarnessError> {
         let harness = self.policy.harness;
-        let content = build_prompt(&input.text, &input.attachments, &self.capabilities, harness)?;
+        let UserInput { text, attachments } = input;
+        let capabilities = self.capabilities.clone();
+        let content = attachments::build_off_thread(harness, attachments, move |attachments| {
+            build_prompt(&text, attachments, &capabilities, harness)
+        })
+        .await?;
         let mut following = self.following.lock().await;
+        let refused = || HarnessError::NotSent {
+            harness,
+            message: "the agent cannot read another prompt now".into(),
+        };
         if !self.native_steer
             || !self.prompt_running.load(Ordering::SeqCst)
-            || self.interrupt_requested.load(Ordering::SeqCst)
             || !lock(&self.shared).pending.is_empty()
         {
-            return Err(HarnessError::NotSent {
-                harness,
-                message: "the agent cannot read another prompt now".into(),
-            });
+            return Err(refused());
         }
         let next = self
-            .client
-            .start_prompt(&self.session_id, &content)
+            .stop_gate
+            .write(
+                &self.interrupt_requested,
+                self.client.start_prompt(&self.session_id, &content),
+            )
             .await
+            .ok_or_else(refused)?
             .map_err(|e| map_acp_error(e, harness))?;
         following.push_back(next);
         Ok(())
@@ -1012,34 +1022,26 @@ impl HarnessSession for AcpSession {
                 message: "a turn is already running".into(),
             });
         }
-        self.interrupt_requested.store(false, Ordering::SeqCst);
+        self.stop_gate.prepare(&self.interrupt_requested);
 
         let mut attachments = input.attachments;
         if self.first_send {
-            self.first_send = false;
             attachments.extend(self.first_attachments.iter().cloned());
         }
-        let content = match build_prompt(
-            &input.text,
-            &attachments,
-            &self.capabilities,
-            self.policy.harness,
-        ) {
-            Ok(content) => content,
-            Err(error) => {
-                self.prompt_running.store(false, Ordering::SeqCst);
-                return Err(error);
-            }
-        };
-
-        {
-            let mut shared = lock(&self.shared);
-            shared.turn_text.clear();
-            shared.tool_labels.clear();
-            shared.reply_expected = !input.text.trim_start().starts_with('/');
-            shared.log_answered = false;
-            shared.state = AgentState::Thinking;
-        }
+        let reply_expected = !input.text.trim_start().starts_with('/');
+        let (text, capabilities) = (input.text, self.capabilities.clone());
+        let content =
+            match attachments::build_off_thread(harness, attachments, move |attachments| {
+                build_prompt(&text, attachments, &capabilities, harness)
+            })
+            .await
+            {
+                Ok(content) => content,
+                Err(error) => {
+                    self.prompt_running.store(false, Ordering::SeqCst);
+                    return Err(error);
+                }
+            };
 
         // Where the agent's own log stands before this prompt, so the turn's
         // end can be checked against the steps this prompt adds (ADR-213). A
@@ -1069,9 +1071,37 @@ impl HarnessSession for AcpSession {
         // the settlement of the previous turn is not (and is dropped there).
         // The generation tags this turn so a settlement only closes its own
         // prompt's span.
-        let generation = client.begin_prompt();
-        let _ = client.queue_behind_reader(AcpEvent::PromptStarted { generation });
-        let pending = match client.start_prompt(&session_id, &content).await {
+        //
+        // Everything above can take seconds (images are decoded one at a
+        // time), and a Stop meanwhile has no prompt to cancel: it keeps this
+        // one from being written at all.
+        let first_send = &mut self.first_send;
+        let written = self
+            .stop_gate
+            .write(&interrupt_requested, async {
+                *first_send = false;
+                {
+                    let mut shared = lock(&shared);
+                    shared.turn_text.clear();
+                    shared.tool_labels.clear();
+                    shared.reply_expected = reply_expected;
+                    shared.log_answered = false;
+                    shared.state = AgentState::Thinking;
+                }
+                let generation = client.begin_prompt();
+                let _ = client.queue_behind_reader(AcpEvent::PromptStarted { generation });
+                let started = client.start_prompt(&session_id, &content).await;
+                (generation, started)
+            })
+            .await;
+        let Some((generation, started_prompt)) = written else {
+            self.prompt_running.store(false, Ordering::SeqCst);
+            return Err(HarnessError::NotSent {
+                harness,
+                message: "stopped before sending the prompt".into(),
+            });
+        };
+        let pending = match started_prompt {
             Ok(pending) => pending,
             Err(error) => {
                 self.prompt_running.store(false, Ordering::SeqCst);
@@ -1128,6 +1158,7 @@ impl HarnessSession for AcpSession {
                         harness,
                         message: detail,
                         limit,
+                        unsent: unwritten,
                     },
                     None => match mapped {
                         HarnessError::Transport { harness, .. } if unwritten => {
@@ -1429,6 +1460,7 @@ impl HarnessSession for AcpSession {
         let session_id = self.session_id.clone();
         let prompt_running = self.prompt_running.clone();
         let interrupt_requested = self.interrupt_requested.clone();
+        let stop_gate = self.stop_gate.clone();
         let shared = self.shared.clone();
         let events = self.events_tx.clone();
         Some(crate::InterruptHandle::new(move || {
@@ -1436,11 +1468,13 @@ impl HarnessSession for AcpSession {
             let session_id = session_id.clone();
             let prompt_running = prompt_running.clone();
             let interrupt_requested = interrupt_requested.clone();
+            let stop_gate = stop_gate.clone();
             let shared = shared.clone();
             let events = events.clone();
             async move {
-                if prompt_running.load(Ordering::SeqCst) {
-                    interrupt_requested.store(true, Ordering::SeqCst);
+                // A prompt still being prepared is not written after this, so
+                // there is nothing at the agent to cancel.
+                if prompt_running.load(Ordering::SeqCst) && stop_gate.stop(&interrupt_requested) {
                     // An agent blocked on a permission answer may never reach
                     // its cancel point: the ACP spec has the client answer
                     // every open request `cancelled` when it cancels. They are
@@ -1649,6 +1683,14 @@ struct ToolLabel {
     raw_input: Option<Value>,
     /// Last locations the agent sent.
     locations: Vec<AcpLocation>,
+    /// Preview of the last `content` that showed something.
+    content: Option<String>,
+    /// Preview of the last raw output that showed something.
+    raw_output: Option<String>,
+    /// Diffstat of the last `content` that held a diff.
+    diff: Option<rein_protocol::ToolStats>,
+    /// Match count of the last output, read as a search's.
+    matches: Option<rein_protocol::ToolStats>,
 }
 
 impl ToolLabel {
@@ -1678,6 +1720,34 @@ impl ToolLabel {
         if call.raw.get("locations").is_some() {
             self.locations = call.locations.clone();
         }
+        // Only the bounded previews are kept, never an update's whole output.
+        // A `content` that shows nothing (an empty list on a status-only
+        // completion) does not blank a row that already has output.
+        let content = call.content_preview();
+        let raw_output = call.raw_preview();
+        if self.kind() == AcpToolKind::Search {
+            self.matches = call.match_stats().or(self.matches);
+        }
+        self.diff = call.diff_stats().or(self.diff);
+        if content.is_some() {
+            self.content = content;
+        }
+        if raw_output.is_some() {
+            self.raw_output = raw_output;
+        }
+    }
+
+    /// What the row shows as output: the content, else the raw output.
+    fn output(&self) -> Option<String> {
+        self.content.clone().or_else(|| self.raw_output.clone())
+    }
+
+    /// The call's diffstat, or a finished search's match count.
+    fn stats(&self, call: &AcpToolCall) -> Option<rein_protocol::ToolStats> {
+        self.diff.or_else(|| {
+            (self.kind() == AcpToolKind::Search && call.status == AcpToolStatus::Completed)
+                .then(|| self.matches.unwrap_or(AcpToolCall::NO_MATCHES))
+        })
     }
 
     fn kind(&self) -> AcpToolKind {
@@ -2362,16 +2432,37 @@ fn select_permission_option(
         return Some(requested.to_string());
     }
     match decision {
-        ApprovalDecision::Approve => options
-            .iter()
-            .find(|option| is_allow_option(option))
-            .map(|option| option.option_id.clone()),
-        ApprovalDecision::Deny => options
-            .iter()
-            .find(|option| is_reject_option(option))
-            .map(|option| option.option_id.clone()),
+        ApprovalDecision::Approve => {
+            once_first(options, "allow_once", "allow_always", is_allow_option)
+        }
+        ApprovalDecision::Deny => {
+            once_first(options, "reject_once", "reject_always", is_reject_option)
+        }
         ApprovalDecision::Cancel => None,
     }
+}
+
+/// The option a plain Approve or Deny picks when the person named none.
+///
+/// ACP does not order options, so the kind decides: the one-time option,
+/// then any other that fits, and the lasting one only when nothing else
+/// does. A plain Approve must not grant "always" because the agent listed
+/// that first.
+fn once_first(
+    options: &[AcpPermissionOption],
+    once: &str,
+    always: &str,
+    fits: fn(&AcpPermissionOption) -> bool,
+) -> Option<String> {
+    options
+        .iter()
+        .filter(|option| fits(option))
+        .min_by_key(|option| match option.kind.as_str() {
+            kind if kind == once => 0,
+            kind if kind == always => 2,
+            _ => 1,
+        })
+        .map(|option| option.option_id.clone())
 }
 
 fn is_allow_option(option: &AcpPermissionOption) -> bool {
@@ -2470,7 +2561,6 @@ fn remember_turn_text(shared: &Arc<Mutex<AcpShared>>, text: &str) {
 
 fn tool_event(call: &AcpToolCall, shared: &Arc<Mutex<AcpShared>>) -> HarnessEvent {
     let tool_call_id = call.tool_call_id.clone();
-    let output = call.output_preview();
     let status = tool_status(&call.status);
     let finished = matches!(
         call.status,
@@ -2478,8 +2568,9 @@ fn tool_event(call: &AcpToolCall, shared: &Arc<Mutex<AcpShared>>) -> HarnessEven
     );
     let mut shared = lock(shared);
     // `tool_call_update` often carries only a status or output; merge it into
-    // the fields the agent already sent so the name and summary stay stable.
-    let (name, summary, kind, locations, input) = {
+    // the fields the agent already sent so the name, summary, output and
+    // stats stay stable.
+    let (name, summary, kind, locations, input, output, stats) = {
         let label = shared.tool_labels.entry(tool_call_id.clone()).or_default();
         label.merge(call);
         (
@@ -2488,6 +2579,8 @@ fn tool_event(call: &AcpToolCall, shared: &Arc<Mutex<AcpShared>>) -> HarnessEven
             label.kind(),
             label.locations.clone(),
             label.raw_input.clone(),
+            label.output(),
+            label.stats(call),
         )
     };
     let started_at = shared
@@ -2526,7 +2619,7 @@ fn tool_event(call: &AcpToolCall, shared: &Arc<Mutex<AcpShared>>) -> HarnessEven
             output,
             started_at,
             completed_at,
-            stats: call.stats(),
+            stats,
             is_command: match kind {
                 AcpToolKind::Execute => Some(true),
                 AcpToolKind::Other(_) => None,
@@ -2626,7 +2719,7 @@ fn build_prompt(
 ) -> Result<Vec<PromptContent>, HarnessError> {
     let mut content = Vec::new();
     let mut notes = Vec::new();
-    let mut total_image_bytes = 0usize;
+    let mut images = ImageBudget::default();
 
     for attachment in attachments {
         let name = attachment
@@ -2639,14 +2732,11 @@ fn build_prompt(
 
         if attachments::strategy(harness, class) == AttachmentDelivery::AcpImageBlock {
             if capabilities.image
-                && let Ok(bytes) = std::fs::read(&attachment.path)
-                && bytes.len() <= MAX_IMAGE_BYTES
-                && total_image_bytes.saturating_add(bytes.len()) <= MAX_TOTAL_IMAGE_BYTES
+                && let Some(image) = images.take(attachment)
             {
-                total_image_bytes = total_image_bytes.saturating_add(bytes.len());
                 content.push(PromptContent::image(
-                    base64::engine::general_purpose::STANDARD.encode(&bytes),
-                    media_type,
+                    base64::engine::general_purpose::STANDARD.encode(&image.bytes),
+                    image.media_type,
                 ));
                 continue;
             }
@@ -2993,6 +3083,48 @@ mod tests {
         assert_eq!(
             select_permission_option(&options, ApprovalDecision::Cancel, None),
             None
+        );
+
+        let option = |id: &str, kind: &str| AcpPermissionOption {
+            option_id: id.into(),
+            name: id.into(),
+            kind: kind.into(),
+        };
+        // The agent lists its lasting answers first.
+        let options = vec![
+            option("aa", "allow_always"),
+            option("ao", "allow_once"),
+            option("ra", "reject_always"),
+            option("ro", "reject_once"),
+        ];
+        assert_eq!(
+            select_permission_option(&options, ApprovalDecision::Approve, None).as_deref(),
+            Some("ao")
+        );
+        assert_eq!(
+            select_permission_option(&options, ApprovalDecision::Deny, None).as_deref(),
+            Some("ro")
+        );
+        assert_eq!(
+            select_permission_option(&options, ApprovalDecision::Approve, Some("aa")).as_deref(),
+            Some("aa"),
+            "the person chose it"
+        );
+        let lasting = vec![option("ra", "reject_always"), option("aa", "allow_always")];
+        assert_eq!(
+            select_permission_option(&lasting, ApprovalDecision::Approve, None).as_deref(),
+            Some("aa"),
+            "the only way to approve"
+        );
+        assert_eq!(
+            select_permission_option(&lasting, ApprovalDecision::Deny, None).as_deref(),
+            Some("ra")
+        );
+        // An agent that sends no kinds is read by its ids, in its own order.
+        let kindless = vec![option("approve", ""), option("reject", "")];
+        assert_eq!(
+            select_permission_option(&kindless, ApprovalDecision::Approve, None).as_deref(),
+            Some("approve")
         );
     }
 
@@ -5974,11 +6106,69 @@ mod tests {
         }
     }
 
+    /// A Stop while the images are still decoded has no prompt at the agent
+    /// to cancel: the prompt is never written, and the session's own start
+    /// attachments go with the next one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_while_attachments_are_prepared_writes_no_prompt() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let slow = workspace.path().join("photo.png");
+        crate::test_scripts::hold_reader(&slow);
+        let (client, mut reader, mut writer) = acp_pair(workspace.path());
+        let agent = tokio::spawn(async move {
+            handshake(&mut reader, &mut writer).await;
+            let frame = next_frame(&mut reader).await;
+            send_frame(
+                &mut writer,
+                json!({"jsonrpc": "2.0", "id": frame["id"], "result": {"stopReason": "end_turn"}}),
+            )
+            .await;
+            frame
+        });
+        let mut spec = acp_spec(workspace.path());
+        spec.attachments = vec![attachment(&slow, "image/png")];
+        let mut session = AcpSession::start(&client, &spec, policy(), workspace.path())
+            .await
+            .expect("start session")
+            .session;
+        session.capabilities.image = true;
+        let mut events = session.events();
+        let stop = session.interrupt_handle().expect("a handle");
+        let input = |text: &str| UserInput {
+            text: text.into(),
+            attachments: Vec::new(),
+        };
+
+        let mut send = session.send(input("first"));
+        assert!(futures::poll!(send.as_mut()).is_pending());
+        stop.interrupt().await.expect("stop");
+        let release = crate::test_scripts::let_go(&slow);
+        let error = send.await.expect_err("stopped before the write");
+        assert!(matches!(error, HarnessError::NotSent { .. }), "{error:?}");
+        release.join().expect("release");
+        assert_ne!(session.agent_state(), AgentState::Thinking);
+
+        std::fs::remove_file(&slow).expect("remove the pipe");
+        image::GrayImage::new(1, 1).save(&slow).expect("write");
+        session.send(input("second")).await.expect("send");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let first_frame = agent.await.expect("agent");
+        assert_eq!(first_frame["method"], "session/prompt", "{first_frame}");
+        let prompt = first_frame["params"]["prompt"].to_string();
+        assert!(
+            prompt.contains("second") && !prompt.contains("first"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("\"image\""), "{prompt}");
+        session.shutdown().await.expect("shutdown");
+    }
+
     #[test]
     fn images_are_inlined_only_when_capable() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let path = workspace.path().join("pixel.png");
-        std::fs::write(&path, [0x89, b'P', b'N', b'G']).expect("write");
+        image::GrayImage::new(1, 1).save(&path).expect("write");
         let content = build_prompt(
             "",
             &[attachment(&path, "image/png")],
@@ -6002,6 +6192,30 @@ mod tests {
         )
         .expect("prompt");
         assert!(matches!(&content[0], PromptContent::Image { .. }));
+
+        // A format the model may not read, and bytes that are no image, are
+        // named instead of inlined.
+        let heic = workspace.path().join("photo.heic");
+        std::fs::write(&heic, b"ftypheic").expect("write");
+        let broken = workspace.path().join("broken.png");
+        std::fs::write(&broken, [0x89, b'P', b'N', b'G']).expect("write");
+        let content = build_prompt(
+            "",
+            &[
+                attachment(&heic, "image/heif"),
+                attachment(&broken, "image/png"),
+            ],
+            &AgentCapabilities {
+                image: true,
+                ..AgentCapabilities::default()
+            },
+            HarnessKind::Acp,
+        )
+        .expect("prompt");
+        assert!(matches!(
+            content.as_slice(),
+            [PromptContent::Text(text)] if text.contains("photo.heic") && text.contains("broken.png")
+        ));
     }
 
     #[test]
@@ -6067,6 +6281,64 @@ mod tests {
             Some(json!({"path": "/w/package.json"})),
             "a status-only update must not drop the input the row expands into"
         );
+    }
+
+    #[test]
+    fn a_status_only_completion_keeps_the_output_and_stats() {
+        let shared = Arc::new(Mutex::new(AcpShared::new()));
+        let push = |update: Value| match tool_event(&AcpToolCall::from_value(&update), &shared) {
+            HarnessEvent::ToolCall { tool_call } => tool_call,
+            other => panic!("expected a tool call, got {other:?}"),
+        };
+        push(json!({
+            "toolCallId": "run",
+            "kind": "execute",
+            "status": "in_progress",
+            "content": [{"type": "content", "content": {"type": "text", "text": "built"}}]
+        }));
+        let done = push(json!({"toolCallId": "run", "status": "completed", "content": []}));
+        assert_eq!(done.output.as_deref(), Some("built"));
+
+        // The exit code arrives apart from the text and does not replace it.
+        push(json!({
+            "toolCallId": "exit",
+            "kind": "execute",
+            "status": "in_progress",
+            "content": [{"type": "content", "content": {"type": "text", "text": "built"}}]
+        }));
+        let done = push(json!({
+            "toolCallId": "exit",
+            "status": "completed",
+            "rawOutput": {"exitCode": 0}
+        }));
+        assert_eq!(done.output.as_deref(), Some("built"));
+
+        let edited = push(json!({
+            "toolCallId": "edit",
+            "kind": "edit",
+            "status": "in_progress",
+            "content": [{"type": "diff", "path": "/w/a", "oldText": "a", "newText": "b\nc"}]
+        }));
+        assert!(edited.stats.is_some());
+        let done = push(json!({"toolCallId": "edit", "status": "completed"}));
+        assert_eq!(done.stats, edited.stats);
+        assert_eq!(done.output, edited.output);
+
+        push(json!({
+            "toolCallId": "find",
+            "kind": "search",
+            "status": "in_progress",
+            "rawOutput": "Found 3 files"
+        }));
+        let done = push(json!({"toolCallId": "find", "status": "completed"}));
+        assert_eq!(
+            done.stats,
+            Some(rein_protocol::ToolStats::Matches {
+                count: 3,
+                unit: rein_protocol::MatchUnit::Files
+            })
+        );
+        assert!(lock(&shared).tool_labels.is_empty());
     }
 
     #[test]

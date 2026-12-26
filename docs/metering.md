@@ -118,8 +118,17 @@ spend is never counted twice. Claude Code turns recorded before this fix (rein
 process; those ledger rows are left as they were.
 
 Prices are per million tokens and split plain input, output, cached read and
-cached creation. Unknown models are deliberately unpriced rather than silently
-assigned a default.
+cached creation. The built-in table (`LIST_PRICES` in
+`crates/rein-meter/src/price.rs`) holds the standard-tier list prices from
+Anthropic's, OpenAI's and Google's own pricing pages, with the pages and the
+date they were read. It matches a model's exact id, ignoring only a snapshot
+date, Claude Code's `[1m]` and the effort at the end of a Gemini id. A model
+those pages do not price is unknown, never priced like a relative; set a custom
+price for it. The estimate does not include fast tiers, long-context rates or
+one-hour cache writes, so such turns cost more than it says. A price the pages
+announce for a later day is a row in `PRICE_CHANGES`; a turn is priced at what
+held on the day it ended (UTC). To refresh the table, read the pages again, then
+change the rows, the date and the version.
 
 ## Custom prices and hidden models
 
@@ -241,9 +250,14 @@ was named.
 
 ## Limits and resets
 
-While Codex says it is retrying, rein logs the retry and lets the turn continue. A terminal
+While Codex or OpenCode says it is retrying, rein shows the retry and lets the turn continue: a
+short 429 that works on the next try never pauses the thread. The same holds for Codex's account
+snapshot at 100%, since the request that used the last of the allowance still answers. The reset
+either of them named is kept, and used when the turn then fails on a limit (ADR-252). A terminal
 error can report a limit through Codex's error code, explicit quota wording or
 `429 Too Many Requests`. A number such as `4290` in a diagnostic cannot pause a thread by itself.
+For OpenCode, an overloaded service (even one a gateway answers with 429) and an empty balance
+(HTTP 402) are ordinary failures, not limits: waiting for a reset fixes neither.
 
 A harness limit becomes a `LimitHit` with the harness, provider/account, model,
 `reset_at` (when the provider says), any consumption numbers and the provider's

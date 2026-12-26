@@ -607,7 +607,7 @@ impl ConnectClient {
         proof_key: ProofKey,
     ) -> Result<Self> {
         let data_dir = data_dir.into();
-        let credentials = Credentials::load(&data_dir)?;
+        let credentials = Credentials::load_or_set_aside(&data_dir)?;
         let connect_url = credentials
             .as_ref()
             .map(|credentials| credentials.connect_url.clone());
@@ -1236,7 +1236,8 @@ impl ConnectClient {
     /// Signs out and removes the local credentials.
     pub async fn logout(&self) -> Result<()> {
         let Some(credentials) = self.credentials() else {
-            return Ok(());
+            // One that another version could still sign in with.
+            return Credentials::forget_kept(&self.data_dir);
         };
         let logout = rein_protocol::LogoutRequest {
             refresh_token: Some(credentials.refresh_token.clone()),

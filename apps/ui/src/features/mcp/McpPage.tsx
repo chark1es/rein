@@ -233,6 +233,9 @@ function ResolvePanel({ server, close }: { server: McpServerView; close: () => v
         <input
           className="q-input mt-2"
           value={rename}
+          spellCheck={false}
+          autoCapitalize="none"
+          autoCorrect="off"
           onChange={(event) => setRename(event.target.value)}
           placeholder={t("mcp.resolve.newName")}
           aria-label={t("dialogs:mcp.import.newNameFor", { name: server.name })}

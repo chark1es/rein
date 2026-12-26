@@ -122,6 +122,24 @@ pub(crate) fn socket_inode(link: &str) -> Option<u64> {
         .ok()
 }
 
+/// Whether a `/proc/<pid>/stat` line is of a process that ended and was not
+/// reaped yet.
+fn stat_says_zombie(raw: &str) -> bool {
+    raw.rfind(')')
+        .and_then(|close| raw.get(close + 1..))
+        .and_then(|rest| rest.split_whitespace().next())
+        .is_some_and(|state| matches!(state, "Z" | "X"))
+}
+
+/// Whether `pid` has ended, reaped or not.
+#[cfg(target_os = "linux")]
+fn is_zombie(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(raw) => stat_says_zombie(&raw),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct Proc;
 
@@ -189,13 +207,26 @@ impl super::Probe for Proc {
     fn commands(
         &self,
         pids: &std::collections::HashSet<u32>,
-    ) -> std::collections::HashMap<u32, String> {
-        pids.iter()
-            .filter_map(|&pid| {
-                let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-                Some((pid, parse_cmdline(&raw)?))
-            })
-            .collect()
+    ) -> std::io::Result<HashMap<u32, String>> {
+        let ended = |error: &std::io::Error| {
+            error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH)
+        };
+        let mut commands = HashMap::new();
+        for &pid in pids {
+            match std::fs::read(format!("/proc/{pid}/cmdline")) {
+                Ok(raw) => {
+                    // Without one it is a zombie, or a program that cleared it.
+                    let command = parse_cmdline(&raw);
+                    if command.is_some() || !is_zombie(pid) {
+                        commands.insert(pid, command.unwrap_or_default());
+                    }
+                }
+                Err(error) if ended(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(commands)
     }
 }
 
@@ -213,6 +244,31 @@ mod tests {
         // Too short to hold a start time.
         assert_eq!(row.started, None);
         assert!(parse_stat("garbage").is_none());
+        assert!(!stat_says_zombie("4242 (npm Z (dev)) S 4100 4242"));
+        assert!(stat_says_zombie("4242 (sh) Z 4100 4242"));
+    }
+
+    /// A program that shows no command line still runs; one that ended does
+    /// not, reaped or not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_process_that_ended_has_no_command() {
+        use super::super::Probe;
+        let me = std::process::id();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        while !is_zombie(pid) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let commands = Proc.commands(&[me, pid].into_iter().collect()).unwrap();
+        assert!(commands.contains_key(&me));
+        assert!(!commands.contains_key(&pid), "a zombie");
+        child.wait().unwrap();
+        assert!(
+            Proc.commands(&[pid].into_iter().collect())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

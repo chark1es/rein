@@ -14,6 +14,7 @@ import {
   resetWorkflowsForTests,
   setWorkflowRequesterForTests,
 } from "@/features/workflows/store";
+import { ensureNamespaces, i18n } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { Sidebar } from "./Sidebar";
 
@@ -114,6 +115,31 @@ describe("settings sidebar", () => {
     expect(mcpIndex).toBeGreaterThan(labsIndex);
     expect(screen.queryByRole("button", { name: "Add MCP server" })).toBeNull();
     expect(accountIndex).toBeGreaterThan(mcpIndex);
+  });
+
+  it("finds an accented section typed without its accent", async () => {
+    await ensureNamespaces(["sidebar"]);
+    store.setState({
+      ...getState(),
+      ui: {
+        ...getState().ui,
+        route: { kind: "placeholder", surface: "settings", path: "/settings/general" },
+      },
+    });
+    await act(() => i18n.changeLanguage("es"));
+    try {
+      render(<Sidebar />);
+      const search = screen.getByLabelText("Buscar en ajustes");
+      for (const [typed, section] of [
+        ["reanudacion", "Reanudación automática"],
+        ["sincronizacion", "Sincronización"],
+      ] as const) {
+        fireEvent.change(search, { target: { value: typed } });
+        expect(screen.getByRole("button", { name: section })).toBeTruthy();
+      }
+    } finally {
+      await act(() => i18n.changeLanguage("en"));
+    }
   });
 
   it("filters settings sections and clears on Escape", () => {

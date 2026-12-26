@@ -11,6 +11,7 @@ import type {
 import {
   buildMenuItems,
   type ConfirmedBase,
+  commitSelection,
   confirmBase,
   type ForgeContext,
   forkBaseName,
@@ -585,5 +586,155 @@ describe("split fetch and push URLs", () => {
     // A remote that fetches and pushes the same repository keeps its HEAD.
     const plain = status({ branch: "feature/widget" }, { default_branch: "main" });
     expect(pushesToDefaultBranch(plain, "push", { kind: "loading" })).toBe(false);
+  });
+});
+
+describe("pull", () => {
+  const behind = (overrides: Partial<GitPushTarget> = {}, more: Partial<GitThreadStatus> = {}) =>
+    status({ can_pull: true, ...more }, { behind: 2, ...overrides });
+
+  it("is the one action for a clean branch that is only behind", () => {
+    expect(resolveQuickAction(behind(), READY)).toEqual({ kind: "pull", label: "pull" });
+    expect(resolveQuickAction(behind({ ahead: 1 }), READY)).toMatchObject({ hint: "diverged" });
+    // Uncommitted work is committed first; the menu still offers the pull.
+    expect(resolveQuickAction(behind({}, { unstaged: ONE }), READY)).toMatchObject({
+      action: "commit",
+    });
+    // An older daemon cannot pull, so the hint stays.
+    expect(resolveQuickAction(status({}, { behind: 2 }), READY)).toMatchObject({ hint: "behind" });
+  });
+
+  it("has a menu row that says why it is off, and none on an older daemon", () => {
+    const row = (given: GitThreadStatus) =>
+      buildMenuItems(given, READY, false).find((item) => item.id === "pull");
+    expect(row(behind())?.disabledReason).toBeNull();
+    expect(row(behind({}, { unstaged: ONE }))?.disabledReason).toBeNull();
+    expect(row(behind({ ahead: 1 }))?.disabledReason).toBe("diverged");
+    expect(row(behind({ behind: 0 }))?.disabledReason).toBe("nothingToPull");
+    expect(row(behind({ counts_unknown: true }))?.disabledReason).toBe("nothingToPull");
+    expect(row(behind({}, { operation: "merge" }))?.disabledReason).toBe("operation");
+    expect(row(status({}, { behind: 2 }))).toBeUndefined();
+  });
+});
+
+describe("commitSelection", () => {
+  const list = (...paths: string[]) => ({ count: paths.length, paths, truncated: false });
+  const given = status({
+    staged: list("a.ts", "new.ts"),
+    unstaged: list("a.ts", "b.ts"),
+    untracked: list("c.ts"),
+    staged_renames: [{ from: "old.ts", to: "new.ts" }],
+  });
+
+  it("asks for everything while nothing that is offered was taken out", () => {
+    expect(commitSelection(given, true, []).paths).toBeNull();
+    // Not on offer without unstaged changes, so it changes nothing.
+    expect(commitSelection(given, false, ["b.ts", "gone.ts"]).paths).toBeNull();
+  });
+
+  it("names both sides of a rename and warns about partly staged files", () => {
+    expect(commitSelection(given, true, ["c.ts"])).toEqual({
+      selectable: true,
+      paths: ["a.ts", "new.ts", "b.ts", "old.ts"],
+      none: false,
+      whole: [],
+      unchosen: null,
+    });
+    expect(commitSelection(given, false, ["new.ts"])).toMatchObject({
+      paths: ["a.ts"],
+      whole: ["a.ts"],
+    });
+    expect(commitSelection(given, false, ["a.ts", "new.ts"])).toMatchObject({ none: true });
+  });
+
+  it("points out a new file where a chosen rename or deletion took one away", () => {
+    // `old.ts` was renamed away and `gone.ts` deleted, both staged; new files took their paths.
+    const replaced = status({
+      staged: list("a.ts", "new.ts", "gone.ts"),
+      unstaged: list(),
+      untracked: list("gone.ts", "old.ts/index.ts"),
+      staged_renames: [{ from: "old.ts", to: "new.ts" }],
+    });
+    const found = (includeUnstaged: boolean, ...out: string[]) =>
+      commitSelection(replaced, includeUnstaged, out).unchosen;
+    expect(found(true, "old.ts/index.ts")).toBe("old.ts/index.ts");
+    // Its box is checked, and the folder stands for the file it replaced.
+    expect(found(true, "a.ts")).toBeNull();
+    // Without the rename, the folder still removes the old file.
+    expect(found(true, "new.ts")).toBe("old.ts");
+    // With unstaged changes a deleted path's box is the new file's as well.
+    expect(found(false, "a.ts", "new.ts")).toBe("gone.ts");
+    expect(found(true, "a.ts", "new.ts", "old.ts/index.ts")).toBeNull();
+    // Everything on offer is a commit of the index or of the whole workspace.
+    expect(found(true)).toBeNull();
+    expect(found(false)).toBeNull();
+  });
+
+  it("points out what a file and a folder in each other's place take along", () => {
+    const found = (of: Partial<GitThreadStatus>, chosen: string[], includeUnstaged = true) => {
+      const one = status({
+        staged: list(),
+        unstaged: list(),
+        untracked: list(),
+        staged_renames: [],
+        ...of,
+      });
+      const rows = [one.staged, one.unstaged, one.untracked].flatMap((set) => set.paths);
+      return commitSelection(
+        one,
+        includeUnstaged,
+        rows.filter((path) => !chosen.includes(path)),
+      ).unchosen;
+    };
+
+    // The file `config` became a folder with two new files.
+    for (const deletion of ["staged", "unstaged"] as const) {
+      const folder = {
+        [deletion]: list("config"),
+        untracked: list("config/local.txt", "config/kept.txt"),
+      };
+      expect(found(folder, ["config"])).toBe("config/local.txt");
+      expect(found(folder, ["config/kept.txt"])).toBe("config");
+      expect(found(folder, ["config", "config/kept.txt"])).toBeNull();
+    }
+    // Staged too, and with unstaged changes off.
+    const stagedFolder = { staged: list("config", "config/local.txt") };
+    expect(found(stagedFolder, ["config"])).toBe("config/local.txt");
+    expect(found(stagedFolder, ["config"], false)).toBe("config/local.txt");
+    // One of its files is chosen: left to the daemon, which sees the disk.
+    const both = { staged: list("config", "config/local.txt", "config/kept.txt") };
+    expect(found(both, ["config", "config/kept.txt"], false)).toBeNull();
+
+    // The folder `dir` became a file.
+    const file = { unstaged: list("dir/a", "dir/b"), untracked: list("dir") };
+    expect(found(file, ["dir"])).toBe("dir/a");
+    expect(found(file, ["dir", "dir/a"])).toBe("dir/b");
+    expect(found(file, ["dir/a"])).toBeNull();
+
+    // A folder in the place of a file whose rename was not chosen.
+    const renamed = {
+      staged: list("new"),
+      untracked: list("old/x"),
+      staged_renames: [{ from: "old", to: "new" }],
+    };
+    expect(found(renamed, ["old/x"])).toBe("old");
+
+    // A nested repository where a file was: one choice, recorded at `dep`.
+    const nested = { staged: list("a.ts", "dep"), untracked: list("dep/") };
+    expect(found(nested, ["dep"])).toBe("dep/");
+    expect(found(nested, ["dep/"])).toBeNull();
+    // A name that only starts the same is another file.
+    expect(found({ staged: list("config"), untracked: list("config.ts") }, ["config"])).toBeNull();
+  });
+
+  it("offers no choice when a list was cut short or the daemon is older", () => {
+    const cut = { ...given, untracked: { count: 200, paths: ["c.ts"], truncated: true } };
+    const { staged_renames: _, ...older } = given;
+    for (const one of [cut, older]) {
+      expect(commitSelection(one, true, ["a.ts"])).toMatchObject({
+        selectable: false,
+        paths: null,
+      });
+    }
   });
 });

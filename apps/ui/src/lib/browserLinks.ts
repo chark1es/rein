@@ -29,11 +29,19 @@ type Pending = { threadId: string; url: string };
 let pending: Pending | null = null;
 const listeners = new Set<() => void>();
 
-/** Opens a local link for the thread in front; false when there is none. */
-export function openLocalLink(href: string): boolean {
+/** The thread in front, when the page shows one. */
+function threadInFront(): string | null {
   const route = getState().ui.route;
-  if (route.kind !== "thread") return false;
-  const threadId = route.threadId;
+  return route.kind === "thread" ? route.threadId : null;
+}
+
+/**
+ * Opens a local link for `threadId`, or for the thread in front; false when
+ * there is none. The IDE's terminal names its thread: the page there is not
+ * the thread's own.
+ */
+export function openLocalLink(href: string, threadId = threadInFront()): boolean {
+  if (threadId === null) return false;
   if (hasBuiltInBrowser()) {
     pending = { threadId, url: href.trim() };
     setPanelTab("browser");

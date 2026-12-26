@@ -1,7 +1,8 @@
 //! GitHub issues over REST: list, detail, comments, writes and linked PRs.
 //!
-//! GitHub's `/issues` collection also returns pull requests, so plain lists
-//! filter those rows out and every search carries `is:issue`. The timeline is
+//! GitHub's `/issues` collection also returns pull requests. A list whose
+//! first page they crowd out is read from the search endpoint, whose
+//! `is:issue` pages hold issues only. The timeline is
 //! the only REST view that reports the pull requests cross-referenced from an
 //! issue, which is why detail costs one extra request.
 
@@ -15,9 +16,22 @@ use serde_json::{Value, json};
 use url::form_urlencoded;
 
 use super::{labels, people, state_from_closed};
-use crate::common::{optional_text, parse_datetime, parse_optional_datetime, text, validate_repo};
+use crate::common::{
+    optional_deadline, optional_read, optional_text, parse_datetime, parse_optional_datetime, text,
+    validate_repo,
+};
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, next_link};
+
+/// Issues on one page of a list.
+const PAGE_SIZE: usize = 50;
+
+/// GitHub search returns at most 1,000 results.
+const SEARCH_PAGES: u32 = 20;
+
+/// Pages of the mixed `/issues` collection one list page may read (100 rows
+/// each).
+const COLLECTION_PAGES: u32 = 10;
 
 /// One page of results and whether another page exists.
 struct Fetched {
@@ -25,29 +39,67 @@ struct Fetched {
     has_more: bool,
 }
 
-async fn page_of_issues(http: &ForgeHttp, url: &str, search: bool) -> Result<Fetched> {
-    let response = http.request(Method::GET, url, None, false).await?;
-    let headers = response.headers.clone();
-    let value = http.json(response)?;
-    let array = if search {
-        value["items"].as_array()
-    } else {
-        value.as_array()
-    }
-    .ok_or_else(|| ForgeError::Parse("GitHub returned no issue list".into()))?
-    .iter()
-    .filter(|item| item.get("pull_request").is_none())
-    .cloned()
-    .collect::<Vec<_>>();
-    let has_more = if search {
-        array.len() == 50
-    } else {
-        next_link(&headers).is_some()
-    };
+async fn search_page(http: &ForgeHttp, api: &str, terms: &[String], page: u32) -> Result<Fetched> {
+    let url = format!(
+        "{api}/search/issues?q={}&per_page={PAGE_SIZE}&page={page}&sort=updated&order=desc",
+        encode(&terms.join(" "))
+    );
+    let value = http.json(http.request(Method::GET, &url, None, false).await?)?;
+    let rows = value["items"]
+        .as_array()
+        .ok_or_else(|| ForgeError::Parse("GitHub returned no issue list".into()))?;
     Ok(Fetched {
-        values: array,
-        has_more,
+        has_more: rows.len() == PAGE_SIZE && page < SEARCH_PAGES,
+        values: only_issues(rows).cloned().collect(),
     })
+}
+
+/// The same page of issues from the `/issues` collection, which mixes in the
+/// repository's pull requests, and whether `read_pages` ended the search for
+/// issues before the page was full.
+///
+/// Pages are counted in issues, as search counts them, so a list that starts
+/// on one source and goes on with the other skips nothing. That means reading
+/// from the start each time.
+async fn collection_page(
+    http: &ForgeHttp,
+    repo_url: &str,
+    state: &str,
+    page: u32,
+    read_pages: u32,
+) -> Result<(Fetched, bool)> {
+    let end = page as usize * PAGE_SIZE;
+    let mut values = Vec::new();
+    let mut more = false;
+    for current in 1..=read_pages {
+        let url = format!(
+            "{repo_url}/issues?state={state}&per_page=100&page={current}&sort=updated&direction=desc"
+        );
+        let response = http.request(Method::GET, &url, None, false).await?;
+        more = next_link(&response.headers).is_some();
+        let value = http.json(response)?;
+        let rows = value
+            .as_array()
+            .ok_or_else(|| ForgeError::Parse("GitHub returned no issue list".into()))?;
+        values.extend(only_issues(rows).cloned());
+        if !more || values.len() >= end {
+            break;
+        }
+    }
+    let full = values.len() >= end;
+    let fetched = Fetched {
+        has_more: values.len() > end || (full && more),
+        values: values
+            .into_iter()
+            .skip(end - PAGE_SIZE)
+            .take(PAGE_SIZE)
+            .collect(),
+    };
+    Ok((fetched, more && !full))
+}
+
+fn only_issues(rows: &[Value]) -> impl Iterator<Item = &Value> {
+    rows.iter().filter(|row| row.get("pull_request").is_none())
 }
 
 fn search_qualifier(filter: ForgeIssueFilter) -> Option<&'static str> {
@@ -78,50 +130,59 @@ pub(crate) async fn list(
     );
     let involvement = search_qualifier(filter);
     let query = query.map(str::trim).filter(|query| !query.is_empty());
-    if involvement.is_some() || query.is_some() {
-        let mut terms = vec![
-            format!("repo:{}/{}", repo.owner, repo.repo),
-            "is:issue".into(),
-        ];
-        match filter {
-            ForgeIssueFilter::Closed => terms.push("is:closed".into()),
-            // Opened and mentioning are involvement filters like assigned:
-            // they answer "my open work", so they close the state too.
-            ForgeIssueFilter::All => {}
-            _ => terms.push("is:open".into()),
-        }
-        if let Some(involvement) = involvement {
-            terms.push(involvement.into());
-        }
-        if let Some(query) = query {
-            terms.push(query.to_owned());
-        }
-        let url = format!(
-            "{}/search/issues?q={}&per_page=50&page={page}&sort=updated&order=desc",
-            api,
-            encode(&terms.join(" "))
-        );
-        let fetched = page_of_issues(http, &url, true).await?;
-        return Ok(ForgeIssuePage {
-            repo: repo.clone(),
-            issues: fetched
-                .values
-                .iter()
-                .filter_map(|value| map_summary(repo, value))
-                .collect(),
-            page,
-            has_more: fetched.has_more,
-        });
-    }
     let state = match filter {
         ForgeIssueFilter::Closed => "closed",
         ForgeIssueFilter::All => "all",
+        // Opened and mentioning are involvement filters like assigned: they
+        // answer "my open work", so they close the state too.
         _ => "open",
     };
-    let url = format!(
-        "{repo_url}/issues?state={state}&per_page=50&page={page}&sort=updated&direction=desc"
-    );
-    let fetched = page_of_issues(http, &url, false).await?;
+    let mut terms = vec![
+        format!("repo:{}/{}", repo.owner, repo.repo),
+        "is:issue".into(),
+    ];
+    if state != "all" {
+        terms.push(format!("is:{state}"));
+    }
+    terms.extend(involvement.map(ToOwned::to_owned));
+    terms.extend(query.map(ToOwned::to_owned));
+    let plain = involvement.is_none() && query.is_none();
+    // The collection is exact the moment an issue changes and costs no search
+    // quota, so it answers whenever its first rows hold a page of issues.
+    let first = if plain && page == 1 {
+        let (fetched, cut) = collection_page(http, &repo_url, state, page, 1).await?;
+        (!cut).then_some(fetched)
+    } else {
+        None
+    };
+    let fetched = match first {
+        Some(fetched) => fetched,
+        None => match search_page(http, api, &terms, page).await {
+            // Search has a small quota of its own and refuses some tokens. A
+            // rejected token or a dead network would fail the collection the
+            // same way.
+            Err(error)
+                if plain
+                    && !matches!(
+                        error,
+                        ForgeError::Unauthorized { .. } | ForgeError::Network(_)
+                    ) =>
+            {
+                tracing::debug!(%error, "GitHub issue search failed; reading the collection");
+                let (mut fetched, cut) =
+                    collection_page(http, &repo_url, state, page, COLLECTION_PAGES).await?;
+                // Pull requests filled what was read, and more rows follow:
+                // that is no end of the list. The page after this one, or this
+                // one when it holds nothing, says why it cannot be read.
+                if cut && fetched.values.is_empty() {
+                    return Err(error);
+                }
+                fetched.has_more |= cut;
+                fetched
+            }
+            searched => searched?,
+        },
+    };
     Ok(ForgeIssuePage {
         repo: repo.clone(),
         issues: fetched
@@ -360,8 +421,8 @@ fn map_comment(value: &Value) -> Option<ForgeIssueComment> {
 /// GitHub pages the timeline with a `Link` header; one request only sees the
 /// first hundred events, so an older cross-reference would never appear. The
 /// walk stops after ten pages even if the server keeps advertising a next
-/// one, and a failed later page keeps the links already found. A next link must
-/// stay on the API's own origin: a GitHub Enterprise host or a proxy can name
+/// one, and a failed or slow later page keeps the links already found. A next
+/// link must stay on the API's own origin: a GitHub Enterprise host or a proxy can name
 /// another host, and following it would hand that host the account's
 /// Authorization header.
 const TIMELINE_PAGE_LIMIT: u32 = 10;
@@ -375,14 +436,15 @@ async fn linked_pull_requests(
     let mut linked: Vec<ForgeIssueLinkedPr> = Vec::new();
     let mut next = Some(format!("{repo_url}/issues/{number}/timeline?per_page=100"));
     let mut pages = 0;
+    let deadline = optional_deadline();
     while let Some(url) = next {
         if pages >= TIMELINE_PAGE_LIMIT {
             break;
         }
         pages += 1;
-        let response = match http.request(Method::GET, &url, None, false).await {
-            Ok(response) => response,
-            Err(_) => break,
+        let read = http.request(Method::GET, &url, None, false);
+        let Some(Ok(response)) = optional_read(deadline, read).await else {
+            break;
         };
         let following = next_link(&response.headers);
         let Ok(value) = http.json(response) else {

@@ -28,6 +28,7 @@ use rein_protocol::{
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::grant::{self, SessionGrant};
 use super::limit;
 use crate::HarnessEvent;
 use crate::tool_summary::{input_summary, one_line};
@@ -417,6 +418,8 @@ struct PermissionAsk {
     input: Value,
     /// The subagent that asked, when one did.
     agent: Option<String>,
+    /// What "Allow for this session" remembers, when the card offers it.
+    grant: Option<SessionGrant>,
 }
 
 /// One model request's counters, as Anthropic reports them.
@@ -574,6 +577,12 @@ impl ClaudeStreamParser {
         self.permissions
             .get(request_id)
             .map(|ask| (ask.tool.as_str(), &ask.input))
+    }
+
+    /// What "Allow for this session" remembers for an unanswered permission
+    /// prompt, when its card offers it (ADR-253).
+    pub(crate) fn session_grant(&self, request_id: &str) -> Option<&SessionGrant> {
+        self.permissions.get(request_id)?.grant.as_ref()
     }
 
     /// The CLI's permission mode, as it last reported (an `EnterPlanMode`
@@ -1009,6 +1018,36 @@ impl ClaudeStreamParser {
                 if let Some(report) = frame.content.as_deref().and_then(super::goal::from_system) {
                     self.note_goal_report(&report);
                     events.push(HarnessEvent::Goal { report });
+                } else {
+                    // A blocked prompt, a restricted model or another warning
+                    // the CLI shows the person. A Stop hook's own message
+                    // comes after every turn, so it only counts when it
+                    // stopped something.
+                    let content = frame.content.as_deref().unwrap_or_default().trim();
+                    let level = text_value(&frame.level);
+                    let passive = level == Some("notice")
+                        && content.starts_with("Stop says: ")
+                        && !matches!(frame.prevent_continuation, Some(Value::Bool(true)));
+                    if level.is_some_and(|level| level != "info") && !passive {
+                        events.extend(notice(content));
+                    }
+                    if let Some(restriction) = &frame.model_restriction {
+                        events.extend(self.follow_model(
+                            restriction["requested_model"].as_str(),
+                            restriction["effective_model"].as_str(),
+                        ));
+                    }
+                }
+            }
+            // A safeguard moved the session to another model. `local` is one
+            // side request's fallback; the session keeps its model.
+            "model_refusal_fallback" => {
+                if text_value(&frame.scope) != Some("local") {
+                    events.extend(notice(frame.content.as_deref().unwrap_or_default()));
+                    events.extend(self.follow_model(
+                        text_value(&frame.original_model),
+                        text_value(&frame.fallback_model),
+                    ));
                 }
             }
             "permission_denied" => {
@@ -1068,6 +1107,27 @@ impl ClaudeStreamParser {
             events.extend(self.progress.tick());
         }
         events
+    }
+
+    /// The CLI moved from model `from` to `to` by itself. Reported only when
+    /// `from` is the session's model (or neither is known), so another
+    /// request's model never renames the thread's.
+    fn follow_model(&mut self, from: Option<&str>, to: Option<&str>) -> Option<HarnessEvent> {
+        let base = |model: &str| model.trim().trim_end_matches("[1m]").to_ascii_lowercase();
+        let (from, to) = (base(from?), to?.trim());
+        // `init` may already name the model the CLI settled on.
+        let ours = self
+            .model
+            .as_deref()
+            .map(base)
+            .is_none_or(|model| model == from || model == base(to));
+        if to.is_empty() || !ours || from == base(to) {
+            return None;
+        }
+        self.model = Some(to.to_owned());
+        Some(HarnessEvent::ModelSwitched {
+            model: to.to_owned(),
+        })
     }
 
     /// Answers a control request rein has no card for, so the CLI never
@@ -1192,6 +1252,7 @@ impl ClaudeStreamParser {
             return Vec::new();
         }
 
+        let mut grant = None;
         let (prompt, options, questions) = match tool_name.as_str() {
             ASK_TOOL => {
                 let questions = ask_questions(&input);
@@ -1214,11 +1275,14 @@ impl ClaudeStreamParser {
                 (questions_prompt(&questions), options, questions)
             }
             EXIT_PLAN_TOOL => (plan_text(&input), Vec::new(), Vec::new()),
-            _ => (
-                permission_prompt(&display, &tool_name, &input, &request),
-                Vec::new(),
-                Vec::new(),
-            ),
+            _ => {
+                grant = grant::offer(&tool_name, &input, &request);
+                (
+                    permission_prompt(&display, &tool_name, &input, &request),
+                    grant.iter().map(SessionGrant::option).collect(),
+                    Vec::new(),
+                )
+            }
         };
         self.permissions.insert(
             request_id.clone(),
@@ -1226,6 +1290,7 @@ impl ClaudeStreamParser {
                 tool: tool_name.clone(),
                 input,
                 agent: agent.clone(),
+                grant,
             },
         );
         let mut events = Vec::new();
@@ -1714,7 +1779,18 @@ impl ClaudeStreamParser {
                 .get("is_error")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let output = output_preview(block.get("content"));
+            // Claude cuts a very long output itself; what the command printed
+            // can still stand in the structured result.
+            let command = self
+                .tool_calls
+                .get(tool_use_id)
+                .is_some_and(|meta| matches!(meta.name.as_str(), "Bash" | "PowerShell"));
+            let output = output_text(block.get("content")).map(|text| match command {
+                true => {
+                    crate::command_output::preview(&text, frame.tool_use_result["stdout"].as_str())
+                }
+                false => truncate_chars(&text, OUTPUT_PREVIEW_CHARS),
+            });
             let full_output = full_output_text(block.get("content"));
             let auto_denied = output
                 .as_deref()
@@ -2007,24 +2083,11 @@ fn full_output_text(content: Option<&Value>) -> Option<String> {
     }
 }
 
-fn output_preview(content: Option<&Value>) -> Option<String> {
-    let content = content?;
-    let text = match content {
-        Value::Null => return None,
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(block_text)
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => other.to_string(),
-    };
+/// [`full_output_text`], trimmed; `None` when it is blank.
+fn output_text(content: Option<&Value>) -> Option<String> {
+    let text = full_output_text(content)?;
     let text = text.trim();
-    if text.is_empty() {
-        None
-    } else {
-        Some(truncate_chars(text, OUTPUT_PREVIEW_CHARS))
-    }
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn map_usage(raw: &UsageRaw, cost_micros: u64, duration_ms: u64) -> Usage {
@@ -2059,6 +2122,18 @@ fn epoch_value_to_utc(value: &Value) -> Option<DateTime<Utc>> {
     } else {
         Utc.timestamp_opt(epoch, 0).single()
     }
+}
+
+/// One of the CLI's own notices as a row, unless it says nothing.
+fn notice(content: &str) -> Option<HarnessEvent> {
+    let content = content.trim();
+    (!content.is_empty()).then(|| HarnessEvent::Notice {
+        message: truncate_chars(content, OUTPUT_PREVIEW_CHARS),
+    })
+}
+
+fn text_value(value: &Option<Value>) -> Option<&str> {
+    value.as_ref().and_then(Value::as_str)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -2337,6 +2412,27 @@ struct SystemFrame {
     /// On `informational`: the line the CLI shows.
     #[serde(default)]
     content: Option<String>,
+    /// On `informational`: `info`, `notice`, `suggestion` or `warning`. This
+    /// and the fields below are read leniently, as other subtypes may use the
+    /// same names for something else.
+    #[serde(default)]
+    level: Option<Value>,
+    /// On `informational`: whether it stopped the prompt or the turn.
+    #[serde(default)]
+    prevent_continuation: Option<Value>,
+    /// On `informational`: the `requested_model` the organization restricts
+    /// and the `effective_model` used instead.
+    #[serde(default)]
+    model_restriction: Option<Value>,
+    /// On `model_refusal_fallback`: `session`, or `local` for one side request.
+    #[serde(default)]
+    scope: Option<Value>,
+    /// On `model_refusal_fallback`: the model that declined.
+    #[serde(default)]
+    original_model: Option<Value>,
+    /// On `model_refusal_fallback`: the model that answers from now on.
+    #[serde(default)]
+    fallback_model: Option<Value>,
     /// On `compact_boundary`: `pre_tokens` and, from newer CLIs, `post_tokens`.
     #[serde(default)]
     compact_metadata: Option<Value>,
@@ -3351,6 +3447,116 @@ mod tests {
             [HarnessEvent::ApprovalRequested { kind: ApprovalKind::Command, prompt, native_subagent: None, .. }]
                 if prompt == "rm -rf build"
         ));
+    }
+
+    #[test]
+    fn an_ordinary_tool_can_be_allowed_for_the_session() {
+        let mut parser = ClaudeStreamParser::new();
+        let events = parser.push_line(SUBAGENT_ASKS);
+        let options = events.iter().find_map(|event| match event {
+            HarnessEvent::ApprovalRequested { options, .. } => Some(options),
+            _ => None,
+        });
+        let [option] = options.expect("an approval").as_slice() else {
+            panic!("{options:?}");
+        };
+        assert_eq!(option.id, super::super::ALLOW_SESSION_OPTION);
+        assert!(parser.session_grant("req-1").is_some());
+
+        // A question and a plan are answered each time.
+        parser.push_line(ASKS_A_QUESTION);
+        parser.push_line(PRESENTS_A_PLAN);
+        assert!(parser.session_grant("req-q").is_none());
+        assert!(parser.session_grant("req-p").is_none());
+    }
+
+    fn notices(parser: &mut ClaudeStreamParser, line: &str) -> Vec<String> {
+        parser
+            .push_line(line)
+            .into_iter()
+            .filter_map(|event| match event {
+                HarnessEvent::Notice { message } => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_clis_own_notices_are_shown() {
+        let mut parser = ClaudeStreamParser::new();
+        for (line, shown) in [
+            (
+                r#"{"type":"system","subtype":"informational","level":"warning","content":"Prompt dropped by a hook: frozen.","prevent_continuation":true}"#,
+                Some("Prompt dropped by a hook: frozen."),
+            ),
+            (
+                r#"{"type":"system","subtype":"informational","level":"info","content":"Started in the background: agent-1"}"#,
+                None,
+            ),
+            (
+                r#"{"type":"system","subtype":"informational","level":"notice","content":"Stop says: all good"}"#,
+                None,
+            ),
+            (
+                r#"{"type":"system","subtype":"informational","level":"notice","content":"Stop says: fix the lint","prevent_continuation":true}"#,
+                Some("Stop says: fix the lint"),
+            ),
+            (
+                r#"{"type":"system","subtype":"informational","level":"warning","content":" "}"#,
+                None,
+            ),
+        ] {
+            assert_eq!(
+                notices(&mut parser, line),
+                shown.into_iter().collect::<Vec<_>>(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_the_cli_switched_to_is_reported() {
+        let switched = |parser: &mut ClaudeStreamParser, line: &str| {
+            parser
+                .push_line(line)
+                .into_iter()
+                .find_map(|event| match event {
+                    HarnessEvent::ModelSwitched { model } => Some(model),
+                    _ => None,
+                })
+        };
+        let mut parser = ClaudeStreamParser::new();
+        parser.push_line(
+            r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-opus-5-5"}"#,
+        );
+        let fallback = r#"{"type":"system","subtype":"model_refusal_fallback","scope":"session","original_model":"claude-opus-5-5[1m]","fallback_model":"claude-opus-4-8","content":"Switched to Opus 4.8."}"#;
+        let local = fallback.replace(r#""scope":"session""#, r#""scope":"local""#);
+        assert_eq!(parser.push_line(&local), Vec::new());
+        assert_eq!(
+            switched(&mut parser, fallback).as_deref(),
+            Some("claude-opus-4-8")
+        );
+        assert_eq!(parser.model(), Some("claude-opus-4-8"));
+        assert_eq!(
+            notices(&mut parser, fallback),
+            ["Switched to Opus 4.8."],
+            "the notice is shown each time the CLI sends it"
+        );
+
+        let restricted = |requested: &str| {
+            format!(
+                r#"{{"type":"system","subtype":"informational","level":"warning","content":"Restricted.","model_restriction":{{"requested_model":"{requested}","effective_model":"claude-sonnet-5-5"}}}}"#
+            )
+        };
+        assert_eq!(
+            switched(&mut parser, &restricted("claude-haiku-5")),
+            None,
+            "another request's model"
+        );
+        assert_eq!(
+            switched(&mut parser, &restricted("claude-opus-4-8")).as_deref(),
+            Some("claude-sonnet-5-5")
+        );
     }
 
     // Frames copied from a Claude Code 2.1.346 probe, trimmed (ADR-156).

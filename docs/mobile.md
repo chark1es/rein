@@ -10,7 +10,7 @@ cannot do on its own:
 | Pairing secret | Android Keystore (AES-256/GCM) behind `secret_get` / `secret_set` / `secret_delete` (ADR-016) |
 | QR pairing | `tauri-plugin-barcode-scanner` (ML Kit on Android, Vision on iOS) |
 | `rein://` links | `tauri-plugin-deep-link`, generated intent filter / `CFBundleURLTypes` from `tauri.conf.json` |
-| Android back button | `MainActivity` maps back onto WebView history, which the React router already owns |
+| Android back button | `MainActivity` asks the page to close what is open, then maps back onto WebView history, which the React router already owns |
 | Edge-to-edge | `enableEdgeToEdge()` + `windowLayoutInDisplayCutoutMode=shortEdges` + `viewport-fit=cover`; the UI can read `env(safe-area-inset-*)` (also exposed as `--rein-safe-area-*`) |
 | Cleartext dev traffic | Noise end-to-end encryption with the daemon key pinned; the release network security config and iOS ATS allow ws:// to LAN, `.local`, MagicDNS and CGNAT/Tailscale candidates (see below) |
 | First run | Home's **No computer connected** state and the **Add a computer** screen (`apps/ui/src/features/remote/AddComputerPage.tsx`); `apps/ui/src/lib/platform/mobile.ts` consumes deep links and secrets before React mounts (ADR-083) |
@@ -434,9 +434,20 @@ Hosts) → Relay → `demo.example.com` → Use.
   so the app can pair again. There is no biometric prompt yet; the key is Keystore-backed, which
   is the Phase 3 requirement, and a `BiometricPrompt` gate can wrap reads later without changing
   the Tauri command surface.
-- **Back button.** `MainActivity` installs an `OnBackPressedCallback` that calls
-  `WebView.goBack()` while history remains. The React app listens for `popstate`, so
-  thread → inbox works and the app exits only at the root.
+- **Back button.** `MainActivity` installs an `OnBackPressedCallback` that first asks the page
+  (`window.__reinBack()`, `lib/platform/backStack.ts`, ADR-260). The page closes its newest open
+  layer and answers true: a sheet, dialog, menu or picker, then the terminal, the find bar, the
+  new-thread draft, a thread selection or the QR scanner. One that refuses to close still takes the
+  press. Only on false does the shell call `WebView.goBack()` while history remains. The React app
+  listens for `popstate`, so thread → inbox works and the app exits only at the root. A new
+  full-screen layer that is not one of the shared popups registers with `useBackLayer`.
+- **Optional hardware.** The manifest declares the camera and the microphone optional, or Google
+  Play hides the app from tablets and Chromebooks without them: pairing also works by link or code,
+  and dictation is optional. `camera.any` replaces the scanner plugin's own entry, which requires it.
+- **Keyboard corrections.** The shared `Input`, `Textarea` and command search turn capitalization
+  and autocorrect off for text that is not prose (`spellCheck={false}`, or a search, URL or email
+  type). A raw `<input>` for such text sets `autoCapitalize` and `autoCorrect` itself
+  (`styles/literalInputs.sweep.test.ts` checks).
 - **Network security.** The Noise session, not the socket, is the security boundary: the
   daemon key is pinned from the pairing payload and an on-path observer sees only opaque
   packets, so a `ws://` candidate adds no exposure ([ADR-010](decisions.md#adr-010-noise-e2e-between-device-and-daemon-the-relay-sees-metadata-only),

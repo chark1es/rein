@@ -363,6 +363,7 @@ impl MeterHub {
         let ran = self.ran_models().await?;
         let merged = effective_merges(&self.inner.store.model_merges().await?, &ran);
         let prices = self.prices();
+        let now = Utc::now();
         let mut models: Vec<String> = self.inner.store.models().await?;
         models.extend(overrides.keys().cloned());
         models.extend(hidden.iter().cloned());
@@ -374,7 +375,7 @@ impl MeterHub {
                 .into_iter()
                 .map(|model| UsagePriceModel {
                     builtin: prices
-                        .builtin_price(&model)
+                        .builtin_price(&model, now)
                         .map(|price| price.to_override()),
                     ran: ran.contains(model.trim()),
                     model,
@@ -962,6 +963,7 @@ fn reprice(rows: &mut [UsageRow], prices: &PriceTable) {
         let table = if custom { prices } else { &builtin };
         let estimate = table.estimate(
             model,
+            row.completed_at,
             input,
             row.tokens_out,
             row.tokens_cached_read,

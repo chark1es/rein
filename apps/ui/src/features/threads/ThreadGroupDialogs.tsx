@@ -14,6 +14,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { fold } from "@/lib/palette";
 import { useApp } from "@/lib/store/appStore";
 import {
   asGroup,
@@ -85,10 +86,8 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
   // A thread's own group is where it already is; every thread in one group
   // is not offered that group again.
   const offered = listed.filter((group) => !(current.size === 1 && current.has(group.id)));
-  const needle = query.trim().toLocaleLowerCase();
-  const shown = needle
-    ? offered.filter((group) => group.name.toLocaleLowerCase().includes(needle))
-    : offered;
+  const needle = fold(query.trim());
+  const shown = needle ? offered.filter((group) => fold(group.name).includes(needle)) : offered;
   const name = cleanGroupName(query);
   const exact = name ? groupForName(name, offered) : null;
 

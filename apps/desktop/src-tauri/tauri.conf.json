@@ -16,10 +16,11 @@
       {
         "label": "main",
         "title": "rein",
+        "url": "starting.html",
         "width": 1440,
         "height": 900,
-        "minWidth": 960,
-        "minHeight": 600,
+        "minWidth": 640,
+        "minHeight": 480,
         "resizable": true,
         "fullscreen": false,
         "decorations": true,

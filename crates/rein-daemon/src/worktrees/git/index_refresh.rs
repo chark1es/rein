@@ -21,6 +21,10 @@
 //! drops what only the stat data says changed. Porcelain is used only when no
 //! private copy can be made at all.
 //!
+//! A commit that fails after rein staged for it gets its index back the same
+//! way ([`IndexBackup`], t3code #48959): links to the index before and after
+//! the staging, and a rename under `index.lock`.
+//!
 //! A new worktree's index gets one refresh right after its checkout
 //! ([`refresh_new_checkout`], t3code #21341), before anyone else uses it.
 
@@ -31,7 +35,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{command, path_output, run_raw_command, run_raw_command_with_input};
+use super::{LockRetry, command, path_output, run_raw_command, run_raw_command_with_input};
 
 /// The shortest time between two swaps into one index.
 pub(crate) const SWAP_INTERVAL: Duration = Duration::from_secs(10);
@@ -54,9 +58,9 @@ const MAX_LINKS: usize = 256;
 
 /// A hooks directory that cannot exist: no repository hook runs.
 #[cfg(not(windows))]
-const NO_HOOKS: &str = "core.hooksPath=/dev/null";
+pub(crate) const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 #[cfg(windows)]
-const NO_HOOKS: &str = "core.hooksPath=NUL";
+pub(crate) const NO_HOOKS: &str = "core.hooksPath=NUL";
 
 /// Config for every refresh, after the daemon's own ([`super::NO_MONITOR_CONFIG`]
 /// turns the untracked cache off, and a later `-c` wins):
@@ -440,33 +444,294 @@ fn save_refresh(dir: &Path, index: &Path, linked: Stamp, refreshed: &Path, limit
     }
 }
 
-/// Whether the index files `a` and `b` stage the same entries, from one
-/// `ls-files --stage -v` listing of each (path, mode, blob, stage, and the
-/// assume-unchanged and skip-worktree tags). An empty or failed listing
-/// counts as different.
+/// Whether the index files `a` and `b` stage the same entries
+/// ([`entries`]). An empty or failed listing counts as different.
 fn same_entries(dir: &Path, a: &Path, b: &Path, limit: Duration) -> bool {
     let started = Instant::now();
-    let list = |index: &Path| {
-        let mut listing = command(dir);
-        // `:/` lists the whole index from a subfolder too; an inherited
-        // literal-pathspec setting would make it match nothing, which the
-        // empty check below refuses anyway.
-        listing
-            .env_remove("GIT_LITERAL_PATHSPECS")
-            .env_remove("GIT_GLOB_PATHSPECS")
-            .env_remove("GIT_NOGLOB_PATHSPECS")
-            .env_remove("GIT_ICASE_PATHSPECS")
-            .env("GIT_INDEX_FILE", index)
-            .args(["ls-files", "--stage", "-v", "-z", "--", ":/"]);
-        match run_raw_command(&mut listing, limit.saturating_sub(started.elapsed())) {
-            Ok((status, stdout, _)) if status.success() && !stdout.is_empty() => Some(stdout),
-            _ => None,
-        }
-    };
-    let Some(first) = list(a) else {
+    let Some(first) = entries(dir, a, limit).filter(|listing| !listing.is_empty()) else {
         return false;
     };
-    list(b).is_some_and(|second| second == first)
+    entries(dir, b, limit.saturating_sub(started.elapsed())).is_some_and(|second| second == first)
+}
+
+/// Everything the index file `index` stages, as one `ls-files --stage -v`
+/// listing: path (from the top folder), mode, blob, stage, and the
+/// assume-unchanged and skip-worktree tags. `None` when git cannot read it in
+/// time.
+fn entries(dir: &Path, index: &Path, limit: Duration) -> Option<Vec<u8>> {
+    let mut listing = command(dir);
+    // `:/` lists the whole index from a subfolder too; an inherited
+    // literal-pathspec setting would make it match nothing.
+    listing
+        .env_remove("GIT_LITERAL_PATHSPECS")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
+        .env("GIT_INDEX_FILE", index)
+        .args(["ls-files", "--stage", "-v", "-z", "--full-name", "--", ":/"]);
+    match run_raw_command(&mut listing, limit) {
+        Ok((status, stdout, _)) if status.success() => Some(stdout),
+        _ => None,
+    }
+}
+
+/// A private name for one version of an index: a hard link, or a copy with
+/// the index's mtime where the filesystem takes no links. Removed on drop.
+#[derive(Debug)]
+struct KeptIndex(PathBuf);
+
+impl KeptIndex {
+    fn of(index: &Path) -> Option<Self> {
+        let kept = Self(private_path(index));
+        // One a crashed daemon with this same process id left behind.
+        let _ = std::fs::remove_file(&kept.0);
+        place(index, &kept.0).ok()?;
+        Some(kept)
+    }
+}
+
+impl Drop for KeptIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Makes the new file `to` the same index as `from`: a hard link, else a copy
+/// that keeps its mtime. Fails with `AlreadyExists` when `to` exists; after
+/// any other failure `to` does not.
+fn place(from: &Path, to: &Path) -> std::io::Result<()> {
+    let exists = |error: &std::io::Error| error.kind() == std::io::ErrorKind::AlreadyExists;
+    #[cfg(test)]
+    let linked = if fault() == Some(Fault::NoHardLinks) {
+        Err(std::io::Error::other("no hard links here"))
+    } else {
+        std::fs::hard_link(from, to)
+    };
+    #[cfg(not(test))]
+    let linked = std::fs::hard_link(from, to);
+    match linked {
+        Err(error) if !exists(&error) => copy_keeping_mtime(from, to).inspect_err(|error| {
+            if !exists(error) {
+                let _ = std::fs::remove_file(to);
+            }
+        }),
+        done => done,
+    }
+}
+
+/// The index as it was before rein staged files for a commit, to put back
+/// when that commit fails (t3code #48959). Staging everything flattens hunks
+/// chosen with `git add -p` and stages untracked files, which the next plain
+/// `git commit` in the checkout would then sweep in.
+///
+/// Git replaces an index by renaming a new file into place, so a hard link
+/// keeps the old version for the cost of a directory entry.
+#[derive(Debug)]
+pub(crate) struct IndexBackup {
+    index: PathBuf,
+    /// The index before rein staged anything; `None` when there was none yet
+    /// (an unborn repository).
+    before: Option<KeptIndex>,
+    /// The index right after rein's own staging; `None` until it staged.
+    staged: Option<KeptIndex>,
+    /// Another git wrote the index between two of rein's `add` runs, so what
+    /// is staged now is not only rein's to undo.
+    shared: bool,
+}
+
+/// What became of an [`IndexBackup::restore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Restore {
+    /// The index stages what it did before rein staged anything.
+    Restored,
+    /// Something else staged or unstaged files since, so the index is left
+    /// as it is.
+    Changed,
+    /// Another git holds `index.lock`; the index is left as it is.
+    Locked,
+    /// No `add` of rein's finished, yet the index changed: one that failed
+    /// staged some files first (`add.ignoreErrors`), or another git did.
+    Unsure,
+    /// The old index could not be read or put back.
+    Failed,
+}
+
+impl IndexBackup {
+    /// Remembers `dir`'s index. `None` when it cannot be named, or its folder
+    /// takes neither a link nor a copy; the commit then goes on without one.
+    pub(crate) fn take(dir: &Path, limit: Duration) -> Option<Self> {
+        let index = index_path(dir, limit)?;
+        let before = if index.exists() {
+            Some(KeptIndex::of(&index)?)
+        } else {
+            None
+        };
+        Some(Self {
+            index,
+            before,
+            staged: None,
+            shared: false,
+        })
+    }
+
+    /// Called right before each `add`, a rerun after a held lock included:
+    /// another git may have staged files since the index was kept, which are
+    /// not rein's to undo.
+    pub(crate) fn before_add(&mut self) {
+        let now = Stamp::of(&self.index).ok();
+        let current = |kept: &KeptIndex| now.is_some() && Stamp::of(&kept.0).ok() == now;
+        match &self.staged {
+            None if self.before.as_ref().is_some_and(current) => {}
+            None => {
+                self.before = KeptIndex::of(&self.index);
+                self.shared = self.shared || (self.before.is_none() && self.index.exists());
+            }
+            Some(staged) => self.shared = self.shared || !current(staged),
+        }
+    }
+
+    /// Called right after each `add` that succeeded.
+    pub(crate) fn staged(&mut self) {
+        self.staged = KeptIndex::of(&self.index);
+        self.shared = self.shared || self.staged.is_none();
+    }
+
+    /// Whether the index still stages what it did before rein's first `add`.
+    fn untouched(&self, dir: &Path, limit: Duration) -> bool {
+        let Some(before) = &self.before else {
+            return !self.index.exists();
+        };
+        Stamp::of(&before.0)
+            .is_ok_and(|before| Stamp::of(&self.index).is_ok_and(|now| now == before))
+            || same_entries(dir, &before.0, &self.index, limit)
+    }
+
+    /// Whether files rein staged are still staged against today's `HEAD`,
+    /// whatever branch or commit that is by now. `None` when that cannot be
+    /// told.
+    pub(crate) fn still_staged(&self, dir: &Path, limit: Duration) -> Option<bool> {
+        let started = Instant::now();
+        let left = || limit.saturating_sub(started.elapsed());
+        let Some(staged) = &self.staged else {
+            return self.untouched(dir, left()).then_some(false);
+        };
+        let before = match &self.before {
+            Some(before) => entries(dir, &before.0, left())?,
+            None => Vec::new(),
+        };
+        let after = entries(dir, &staged.0, left())?;
+        let split = |listing: &[u8]| -> HashSet<Vec<u8>> {
+            listing
+                .split(|byte| *byte == 0)
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+        // `<tag> <mode> <blob> <stage>\t<path>`: what differs is rein's.
+        let ours: HashSet<Vec<u8>> = split(&before)
+            .symmetric_difference(&split(&after))
+            .filter_map(|entry| {
+                let tab = entry.iter().position(|byte| *byte == b'\t')?;
+                Some(entry[tab + 1..].to_vec())
+            })
+            .collect();
+        let mut diff = command(dir);
+        diff.args([
+            "diff-index",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "HEAD",
+        ]);
+        let (status, stdout, _) = run_raw_command(&mut diff, left()).ok()?;
+        if !status.success() {
+            return None;
+        }
+        let found = stdout
+            .split(|byte| *byte == 0)
+            .any(|path| ours.contains(path));
+        // With another git's `add` in between, whose files they are is open.
+        (!found || !self.shared).then_some(found)
+    }
+
+    /// Puts the index back, when it still stages exactly what rein's own
+    /// staging left. The lock is held for one rename, taken the way git takes
+    /// it and never removed from another git.
+    pub(crate) fn restore(&self, dir: &Path, limit: Duration) -> Restore {
+        let started = Instant::now();
+        let left = || limit.saturating_sub(started.elapsed());
+        if self.shared {
+            return Restore::Changed;
+        }
+        let Some(staged) = &self.staged else {
+            return if self.untouched(dir, left()) {
+                Restore::Restored
+            } else {
+                Restore::Unsure
+            };
+        };
+        let Ok(now) = Stamp::of(&self.index) else {
+            return Restore::Changed;
+        };
+        if let Some(before) = &self.before {
+            if Stamp::of(&before.0).is_ok_and(|before| before == now) {
+                // The staging changed nothing.
+                return Restore::Restored;
+            }
+            // With a split index the old version names a shared file git may
+            // have expired; an index git cannot read is never installed.
+            if entries(dir, &before.0, left()).is_none() {
+                return Restore::Failed;
+            }
+        }
+        // A commit rewrites the index when it refreshes it, so what it stages
+        // is compared, not the file.
+        let Some(expected) = entries(dir, &staged.0, left()) else {
+            return Restore::Failed;
+        };
+        match entries(dir, &self.index, left()) {
+            Some(current) if current == expected => {}
+            Some(_) => return Restore::Changed,
+            None => return Restore::Failed,
+        }
+        let lock = with_suffix(&self.index, ".lock");
+        let mut retry = LockRetry::new(left());
+        loop {
+            let taken = match &self.before {
+                Some(before) => place(&before.0, &lock),
+                None => std::fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock)
+                    .map(drop),
+            };
+            match taken {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !retry.again(true) {
+                        return Restore::Locked;
+                    }
+                }
+                Err(_) => return Restore::Failed,
+            }
+        }
+        // Under the lock no other git replaces the index; it must still be
+        // the version compared above.
+        if !Stamp::of(&self.index).is_ok_and(|current| current == now) {
+            let _ = std::fs::remove_file(&lock);
+            return Restore::Changed;
+        }
+        let restored = if self.before.is_some() {
+            std::fs::rename(&lock, &self.index)
+        } else {
+            std::fs::remove_file(&self.index).and_then(|()| std::fs::remove_file(&lock))
+        };
+        if restored.is_err() {
+            let _ = std::fs::remove_file(&lock);
+            return Restore::Failed;
+        }
+        Restore::Restored
+    }
 }
 
 /// When each index last had a refresh swapped in.

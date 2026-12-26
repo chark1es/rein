@@ -196,8 +196,6 @@
     "now": "刚刚",
     "reconnect": "重新连接后才能批准或拒绝。在此之前不会运行任何内容。",
     "mayNotHaveSent": "你的回答可能没有发出。如果已送达，这张卡片会消失；如果它还在，请再回答一次。",
-    "alwaysAllow": "始终允许",
-    "notAvailable": "暂不可用",
     "deny": "拒绝",
     "approve": "批准",
     "approving": "正在批准…",
@@ -215,8 +213,7 @@
       "runCommandOn": "在 {{host}} 上运行命令",
       "reviewRequestOn": "查看 {{host}} 上的请求",
       "folder": "文件夹",
-      "asked": "请求时间",
-      "alwaysAllow": "在此对话中始终允许"
+      "asked": "请求时间"
     },
     "plainForm": "完整表单未能加载。你仍可以在这里回答。"
   },
@@ -230,7 +227,10 @@
     "dismiss": "忽略",
     "send": "发送"
   },
+  "table": "表格",
   "attachments": {
+    "share": "分享 {{name}}",
+    "shareFailed": "无法分享 {{name}}。",
     "download": "下载 {{name}}",
     "downloadFailed": "无法下载 {{name}}。",
     "notSent": "守护进程没有发送该文件。",
@@ -548,7 +548,11 @@
     "closedAway": "你离开期间，此终端已关闭。",
     "inputNotSent": "终端输入未发送",
     "inputPartlySent": "粘贴的内容只有一部分到达了终端",
-    "inputNotSentHint": "连接繁忙或已断开。终端恢复后请重试。"
+    "inputNotSentHint": "连接繁忙或已断开。终端恢复后请重试。",
+    "addToChat": "添加到聊天",
+    "quoted": "来自终端（{{name}}）：",
+    "pasteFailed": "无法读取剪贴板",
+    "pasteFailedHint": "请允许 rein 使用剪贴板，或用键盘自带的剪贴板粘贴。"
   },
   "wait": {
     "pullRequest": "#{{number}}",
@@ -599,6 +603,25 @@
     "noResume": "该智能体无法恢复它的对话，所以“继续”会把到目前为止的线程发给它。",
     "continue": "继续",
     "continuing": "正在继续…"
+  },
+  "missingWorktree": {
+    "title": "此线程的 worktree 已被移除。",
+    "ready": "发送下一条消息时，会在同一文件夹中重新检出 {{branch}}。",
+    "branchGone": "它的分支 {{branch}} 也已删除。最后一次提交 {{commit}} 仍在仓库中。",
+    "branchLost": "它的分支 {{branch}} 也已删除，rein 不知道可以从哪个提交重新创建它。",
+    "branchInUse": "它的分支 {{branch}} 已在 {{path}} 检出。要在这里继续，请将那个检出目录切换到其他分支。",
+    "blocked": "无法重新检出：{{reason}}",
+    "restore": "立即恢复",
+    "recreate": "重新创建分支",
+    "restoring": "正在恢复…",
+    "move": "移动到项目…",
+    "interruptedTitle": "此线程的 worktree 尚未完成。",
+    "interrupted": "重新检出时中断了，rein 没有改动那里的内容：{{reason}}。如果按现状使用，rein 不会再在其中运行任何操作。项目自身的部分文件、子模块、检出钩子生成的内容和项目的设置步骤可能缺失：发送消息前，请先在其中用 git status 查看。",
+    "useAsItIs": "按现状使用",
+    "removeAnyway": "仍然移除",
+    "removeTitle": "仍然移除此 worktree？",
+    "removeDescription": "{{path}} 中的所有内容都会被删除，包括被忽略的文件、子模块以及不在任何分支上的提交。分支会保留，下一条消息会重新检出一份全新的 {{branch}}。此操作无法撤消。",
+    "unseen": "rein 无法查看其中的全部内容；如果里面有其他仓库的 worktree，也会随之丢失。"
   },
   "message": {
     "copy": "复制消息",

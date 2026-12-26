@@ -947,6 +947,70 @@ async fn an_agent_taps_in_the_pixels_of_its_screenshot() {
 }
 
 #[tokio::test]
+async fn an_agent_presses_keys_by_name() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let (provider, host) = provider(&fake, data.path(), true);
+    let context = ToolCallContext::new(thread_scope(&host), "rein", Duration::from_secs(5));
+    let press = |key: &str| {
+        provider.call_tool(
+            "device_press",
+            serde_json::json!({"device_id": "emulator-5554", "key": key}),
+            &context,
+        )
+    };
+    press("back").await.unwrap();
+    press("home").await.unwrap();
+    assert_eq!(
+        fake.inputs(),
+        vec![
+            vec!["input", "keyevent", "KEYCODE_BACK"],
+            vec!["input", "keyevent", "KEYCODE_HOME"],
+        ]
+    );
+    assert!(press("power").await.is_err());
+    assert_eq!(fake.inputs().len(), 2, "an unknown key sent nothing");
+}
+
+#[tokio::test]
+async fn an_agent_starts_an_emulator_and_gets_the_id_it_runs_under() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let (provider, host) = provider(&fake, data.path(), true);
+    let context = ToolCallContext::new(thread_scope(&host), "rein", Duration::from_secs(5));
+    let start = |id: &str| {
+        provider.call_tool(
+            "device_start",
+            serde_json::json!({"device_id": id}),
+            &context,
+        )
+    };
+    let launches = || {
+        fake.calls()
+            .iter()
+            .filter(|call| call.iter().any(|arg| arg == "-avd"))
+            .count()
+    };
+
+    // One that runs already is answered, not started again.
+    let running = start("avd:Pixel_8_API_35").await.unwrap();
+    assert!(running.text_output().contains("emulator-5554"));
+    assert_eq!(launches(), 0);
+
+    // One that is off starts once, and the call ends when it has booted.
+    let (started, ()) = tokio::join!(start("avd:Tablet_34"), async {
+        eventually(|| launches() == 1).await;
+        fake.set("avd-name", "Tablet_34");
+    });
+    assert!(started.unwrap().text_output().contains("emulator-5554"));
+    assert_eq!(launches(), 1);
+
+    // A phone is not rein's to start, and neither is an AVD nobody made.
+    assert!(start("R58M123ABC").await.is_err());
+    assert!(start("avd:Nope").await.is_err());
+}
+
+#[tokio::test]
 async fn the_switches_and_the_pairing_registry_keep_to_their_own_files() {
     use crate::remote::registry::DeviceRegistry;
     use rein_protocol::PairScope;

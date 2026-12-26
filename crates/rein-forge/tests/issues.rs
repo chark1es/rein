@@ -336,6 +336,189 @@ async fn github_involvement_searches_only_open_issues() {
     );
 }
 
+fn numbered_issue(number: u64) -> Value {
+    let mut issue = github_issue();
+    issue["number"] = json!(number);
+    issue
+}
+
+fn numbered_pr(number: u64) -> Value {
+    let mut pr = numbered_issue(number);
+    pr["pull_request"] = json!({"url": "x"});
+    pr
+}
+
+#[tokio::test]
+async fn github_plain_lists_page_issues_not_pull_requests() {
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let collection = "/api/v3/repos/acme/widget/issues";
+    Mock::given(method("GET"))
+        .and(path(collection))
+        .respond_with(
+            ok(json!((101..=200).map(numbered_pr).collect::<Vec<_>>()))
+                .insert_header("link", format!("<{base}{collection}?page=2>; rel=\"next\"")),
+        )
+        .mount(&server)
+        .await;
+    for (filter, query) in [
+        (
+            ForgeIssueFilter::Closed,
+            "repo:acme/widget is:issue is:closed",
+        ),
+        (ForgeIssueFilter::Open, "repo:acme/widget is:issue is:open"),
+        (ForgeIssueFilter::All, "repo:acme/widget is:issue"),
+    ] {
+        let _search = Mock::given(method("GET"))
+            .and(path("/api/v3/search/issues"))
+            .and(query_param("q", query))
+            .respond_with(ok(json!({
+                "total_count": 60,
+                "items": (1..=50).map(numbered_issue).collect::<Vec<_>>()
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        let client = GitHubClient::new(&base, &token(), 600).unwrap();
+        let repo = repo(ForgeKind::GitHub, &base);
+        let page = client.list_issues(&repo, filter, 1, None).await.unwrap();
+        assert_eq!(page.issues.len(), 50, "{filter:?}");
+        assert!(page.has_more, "{filter:?}");
+        // GitHub search stops at 1,000 results, whatever the page holds.
+        let last = client.list_issues(&repo, filter, 20, None).await.unwrap();
+        assert!(!last.has_more, "{filter:?}");
+    }
+}
+
+/// A first page the collection can fill costs no search.
+#[tokio::test]
+async fn github_lists_search_only_when_pull_requests_crowd_the_page() {
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let collection = "/api/v3/repos/acme/widget/issues";
+    let mut rows: Vec<Value> = (1..=60).map(numbered_issue).collect();
+    rows.extend((61..=100).map(numbered_pr));
+    Mock::given(method("GET"))
+        .and(path(collection))
+        .respond_with(ok(json!(rows)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/search/issues"))
+        .respond_with(ok(json!({"total_count": 0, "items": []})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&base, &token(), 600).unwrap();
+    let page = client
+        .list_issues(
+            &repo(ForgeKind::GitHub, &base),
+            ForgeIssueFilter::Open,
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.issues.len(), 50);
+    assert!(page.has_more, "ten more issues follow");
+    server.verify().await;
+}
+
+/// Without search, a page still holds issues, counted the way search counts
+/// them: 50 to a page, however many pull requests lie between.
+#[tokio::test]
+async fn github_lists_read_past_pull_requests_when_search_is_refused() {
+    for refusal in [403, 422, 429] {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/api/v3/search/issues"))
+            .respond_with(ResponseTemplate::new(refusal))
+            .mount(&server)
+            .await;
+        let collection = "/api/v3/repos/acme/widget/issues";
+        for (page, rows) in [
+            (1, (1..=100).map(numbered_pr).collect::<Vec<_>>()),
+            (2, (101..=200).map(numbered_issue).collect()),
+        ] {
+            let mut response = ok(json!(rows));
+            if page == 1 {
+                response = response
+                    .insert_header("link", format!("<{base}{collection}?page=2>; rel=\"next\""));
+            }
+            Mock::given(method("GET"))
+                .and(path(collection))
+                .and(query_param("state", "closed"))
+                .and(query_param("page", page.to_string()))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+        let client = GitHubClient::new(&base, &token(), 600).unwrap();
+        let repo = repo(ForgeKind::GitHub, &base);
+        let first = client
+            .list_issues(&repo, ForgeIssueFilter::Closed, 1, None)
+            .await
+            .unwrap();
+        assert_eq!(first.issues.len(), 50, "HTTP {refusal}");
+        assert_eq!(first.issues[0].number, 101);
+        assert!(first.has_more);
+        let second = client
+            .list_issues(&repo, ForgeIssueFilter::Closed, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(second.issues.len(), 50, "HTTP {refusal}");
+        assert_eq!(second.issues[0].number, 151);
+        assert!(!second.has_more);
+    }
+}
+
+/// Without search, a list that pull requests cut short is no end: a page with
+/// some issues has a next one, and an empty one says why it is empty.
+#[tokio::test]
+async fn github_lists_cut_short_without_search_do_not_look_complete() {
+    for (issues, readable) in [(3, true), (0, false)] {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/api/v3/search/issues"))
+            .respond_with(ResponseTemplate::new(422))
+            .mount(&server)
+            .await;
+        let collection = "/api/v3/repos/acme/widget/issues";
+        let next = format!("<{base}{collection}?page=next>; rel=\"next\"");
+        let mut newest: Vec<Value> = (1..=issues).map(numbered_issue).collect();
+        newest.extend((101..=200).map(numbered_pr));
+        Mock::given(method("GET"))
+            .and(path(collection))
+            .and(query_param("page", "1"))
+            .respond_with(ok(json!(newest)).insert_header("link", next.as_str()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(collection))
+            .respond_with(
+                ok(json!((101..=200).map(numbered_pr).collect::<Vec<_>>()))
+                    .insert_header("link", next.as_str()),
+            )
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new(&base, &token(), 600).unwrap();
+        let repo = repo(ForgeKind::GitHub, &base);
+        let first = client
+            .list_issues(&repo, ForgeIssueFilter::Open, 1, None)
+            .await;
+        assert_eq!(first.is_ok(), readable, "{first:?}");
+        if let Ok(page) = first {
+            assert_eq!(page.issues.len(), 3);
+            assert!(page.has_more, "the list goes on after the rows read");
+        }
+        let second = client
+            .list_issues(&repo, ForgeIssueFilter::Open, 2, None)
+            .await;
+        assert!(second.is_err(), "{second:?}");
+    }
+}
+
 #[tokio::test]
 async fn github_timeline_follows_a_cross_reference_on_the_second_page() {
     let server = MockServer::start().await;

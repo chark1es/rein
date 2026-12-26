@@ -406,7 +406,7 @@ fn sniff(bytes: &[u8], expected: ImageKind) -> Option<&'static str> {
 /// UTF-8 text whose first element (after an XML declaration, comments and a
 /// doctype) is `<svg`. It is shown only through `<img>`, where an SVG's
 /// scripts never run.
-fn looks_like_svg(bytes: &[u8]) -> bool {
+pub(crate) fn looks_like_svg(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(4096)];
     let text = match std::str::from_utf8(head) {
         Ok(text) => text,

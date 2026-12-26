@@ -14,6 +14,11 @@ blocked: SelfUpdateBlock | null, } | { "kind": "busy" } | { "kind": "not_applied
  */
 version: string, } | { "kind": "check_failed" } | { "kind": "download_failed" } | { "kind": "install_failed" } | { "kind": "not_prepared" } | { "kind": "active_turns", 
 /**
- * How many.
+ * How many turns, harness installs and terminals.
  */
-count: number, } | { "kind": "app_unresponsive" };
+count: number, 
+/**
+ * How many of them are terminals whose shell or command still runs.
+ * Absent when there is none, and from a daemon that does not say.
+ */
+terminals?: number, } | { "kind": "app_unresponsive" };

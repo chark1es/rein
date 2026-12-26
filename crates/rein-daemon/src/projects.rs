@@ -121,14 +121,7 @@ impl ProjectService {
     /// Like [`Self::open`] with an explicit home directory (tests).
     pub fn open_with_home(data_dir: &Path, host: HostId, home: PathBuf) -> anyhow::Result<Self> {
         let path = data_dir.join(FILE);
-        let file: ProjectsFile = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(%error, path = %path.display(), "ignoring an unreadable projects file");
-                ProjectsFile::default()
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ProjectsFile::default(),
-            Err(error) => return Err(error.into()),
-        };
+        let file: ProjectsFile = crate::atomic_file::read_json(&path)?.unwrap_or_default();
         let recorded: Vec<Unfinished> = std::fs::read(data_dir.join(UNFINISHED_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -674,11 +667,9 @@ impl ProjectService {
             return;
         };
         let file = dir.join(UNFINISHED_FILE);
-        let tmp = file.with_extension("json.tmp");
         let written = serde_json::to_vec(unfinished)
             .map_err(std::io::Error::other)
-            .and_then(|body| std::fs::write(&tmp, body))
-            .and_then(|()| std::fs::rename(&tmp, &file));
+            .and_then(|body| crate::atomic_file::write_atomic(&file, &body));
         if let Err(error) = written {
             tracing::warn!(path = %file.display(), %error, "could not record unfinished clones");
         }
@@ -913,9 +904,7 @@ impl ProjectService {
             managed_root,
         })
         .map_err(|error| internal(format!("could not encode projects: {error}")))?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, body)
-            .and_then(|()| std::fs::rename(&tmp, &self.path))
+        crate::atomic_file::write_atomic(&self.path, &body)
             .map_err(|error| internal(format!("could not save projects: {error}")))
     }
 }
@@ -1367,6 +1356,29 @@ mod tests {
 
     fn service(dir: &Path, home: &Path) -> ProjectService {
         ProjectService::open_with_home(dir, HostId::new("host_test"), home.to_path_buf()).unwrap()
+    }
+
+    /// The next add must not overwrite what is left of a damaged list.
+    #[tokio::test]
+    async fn a_damaged_list_is_set_aside_before_the_next_save() {
+        for damaged in crate::atomic_file::DAMAGED {
+            let data = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir(home.path().join("api")).unwrap();
+            std::fs::write(data.path().join(FILE), damaged).unwrap();
+            let projects = service(data.path(), home.path());
+            assert!(projects.list().await.is_empty());
+            let source = ProjectSource::Existing {
+                path: "~/api".into(),
+            };
+            projects.add(source, None).await.unwrap();
+            assert_eq!(
+                crate::atomic_file::set_aside_in(data.path()),
+                [damaged.to_vec()]
+            );
+            let reopened = service(data.path(), home.path());
+            assert_eq!(reopened.list().await.len(), 1);
+        }
     }
 
     /// Every project the service hands back names its repository, the way a

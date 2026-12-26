@@ -435,6 +435,40 @@ pub struct McpImportCandidate {
     pub origin: String,
     /// Whether the hub already has a server with this name.
     pub existing: bool,
+    /// What else importing it means. Absent when there is nothing to say, and
+    /// from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notes: Option<McpImportNotes>,
+}
+
+/// What importing an entry does that its transport does not show.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpImportNotes {
+    /// The harness has it switched off, so it is imported switched off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub off: bool,
+    /// The environment variables of the daemon's computer whose values it
+    /// takes. Codex's header settings are named instead of their variable
+    /// (`bearer_token_env_var`), as a token is easily written there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub reads: Vec<String>,
+    /// The ones of `reads` that are not set there. What uses them is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub missing: Vec<String>,
+}
+
+/// An entry that cannot be imported: it uses WebSocket, which rein has no
+/// transport for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpImportSkipped {
+    /// Server name from the native config.
+    pub name: String,
+    /// File the entry came from.
+    pub origin: String,
 }
 
 /// A name that exists both locally and in a native config with a different
@@ -449,6 +483,10 @@ pub struct McpImportConflict {
     pub incoming: McpTransportView,
     /// Resolutions this conflict admits.
     pub options: Vec<McpConflictResolution>,
+    /// What else importing `incoming` means, as on a candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notes: Option<McpImportNotes>,
 }
 
 /// How the user resolves an import conflict.
@@ -484,6 +522,10 @@ pub struct McpImportPreview {
     /// so a client imports a subset from them one name at a time instead.
     #[serde(default)]
     pub selective: bool,
+    /// Entries that cannot be imported. Older daemons omit them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<McpImportSkipped>>", optional)]
+    pub skipped: Vec<McpImportSkipped>,
 }
 
 /// One tool exposed by the hub, with its namespace split out.

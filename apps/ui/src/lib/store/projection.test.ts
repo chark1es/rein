@@ -1120,6 +1120,17 @@ describe("foldEvent", () => {
     expect(log.approvals.appr_1).toEqual({ status: "resolved" });
   });
 
+  it("marks an approval that ended with nobody answering it", () => {
+    const log = foldEvent(createThreadLog(), {
+      type: "approval_resolved",
+      thread_id: "t1",
+      approval_id: "appr_1",
+      option_id: null,
+      by_device: null,
+    });
+    expect(log.approvals.appr_1).toEqual({ status: "resolved", withdrawn: true });
+  });
+
   it("closes the turn and stops streaming on turn_completed", () => {
     let log = createThreadLog();
     log = foldEvent(log, {

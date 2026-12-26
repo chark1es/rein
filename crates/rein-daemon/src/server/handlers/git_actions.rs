@@ -1,8 +1,8 @@
 //! Git actions for a thread: status, commit, push and generated text.
 //!
-//! Status is a quick read. Commit, push and generation can take as long as a
-//! hook, a remote or a model does, so the connection defers them to their own
-//! task (see [`defers_reply`]) and keeps answering other frames meanwhile.
+//! Status is a quick read. Commit, push, pull and generation can take as long
+//! as a hook, a remote or a model does, so the connection defers them to their
+//! own task (see [`defers_reply`]) and keeps answering other frames meanwhile.
 
 use rein_protocol::{ClientRequest, ProtoError, ResponseBody};
 use tokio::task::JoinHandle;
@@ -18,6 +18,10 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
         ClientRequest::GitStatus { .. }
             | ClientRequest::GitCommit { .. }
             | ClientRequest::GitPush { .. }
+            | ClientRequest::GitFetch { .. }
+            | ClientRequest::GitPull { .. }
+            | ClientRequest::GitCreateBranch { .. }
+            | ClientRequest::RestoreWorktree { .. }
             | ClientRequest::GenerateGitCommitMessage { .. }
             | ClientRequest::GeneratePullRequestText { .. }
     )
@@ -34,6 +38,10 @@ pub(crate) fn defers_reply(request: &ClientRequest) -> bool {
         ClientRequest::GitStatus { .. }
             | ClientRequest::GitCommit { .. }
             | ClientRequest::GitPush { .. }
+            | ClientRequest::GitFetch { .. }
+            | ClientRequest::GitPull { .. }
+            | ClientRequest::GitCreateBranch { .. }
+            | ClientRequest::RestoreWorktree { .. }
             | ClientRequest::GenerateGitCommitMessage { .. }
             | ClientRequest::GeneratePullRequestText { .. }
     )
@@ -44,13 +52,14 @@ pub(super) fn spawn(_conn: &Connection) -> JoinHandle<()> {
     tokio::spawn(async {})
 }
 
-/// How this daemon names a status's push target: the forge hosts and the
-/// fork Labs switch, read per request so turning it on or off applies at
-/// once.
+/// How this daemon names a status's push target and the branch it suggests:
+/// the forge hosts, the fork Labs switch and the branch prefix, read per
+/// request so a change applies at once.
 fn naming(state: &AppState) -> git_actions::RepoNaming {
     git_actions::RepoNaming {
         hosts: state.forge.hosts(),
         fork_prs: state.git_settings.fork_prs(),
+        branch_prefix: state.worktree_settings.get().branch_prefix,
     }
 }
 
@@ -148,6 +157,71 @@ async fn run(
                 }),
             );
             Ok(ResponseBody::GitPushed { result })
+        }
+        ClientRequest::GitFetch { thread_id } => {
+            let status = git_actions::fetch(&state.manager, &thread_id, naming(state)).await?;
+            Ok(ResponseBody::GitStatus { status })
+        }
+        ClientRequest::GitPull { thread_id, expect } => {
+            let status =
+                git_actions::pull(&state.manager, &thread_id, expect, naming(state)).await?;
+            crate::server::record_audit(
+                state,
+                origin,
+                "git.pulled",
+                Some("thread"),
+                Some(thread_id.as_str()),
+                serde_json::json!({ "branch": status.branch }),
+            );
+            Ok(ResponseBody::GitStatus { status })
+        }
+        ClientRequest::GitCreateBranch {
+            thread_id,
+            name,
+            expect,
+        } => {
+            let status =
+                git_actions::create_branch(&state.manager, &thread_id, name, expect, naming(state))
+                    .await?;
+            crate::server::record_audit(
+                state,
+                origin,
+                "git.branch_created",
+                Some("thread"),
+                Some(thread_id.as_str()),
+                serde_json::json!({ "branch": status.branch }),
+            );
+            Ok(ResponseBody::GitStatus { status })
+        }
+        ClientRequest::RestoreWorktree {
+            thread_id,
+            commit,
+            use_as_it_is,
+        } => {
+            let made_branch = commit.is_some();
+            let as_it_is = use_as_it_is.is_some();
+            state
+                .manager
+                .restore_worktree(
+                    &thread_id,
+                    crate::threads::RestoreChoice {
+                        commit,
+                        as_it_is: use_as_it_is,
+                    },
+                )
+                .await
+                .map_err(crate::threads::ManagerError::into_proto)?;
+            crate::server::record_audit(
+                state,
+                origin,
+                "worktree.restored",
+                Some("thread"),
+                Some(thread_id.as_str()),
+                serde_json::json!({ "made_branch": made_branch, "as_it_is": as_it_is }),
+            );
+            let status =
+                git_actions::status_with_repo(&state.manager, &thread_id, naming(state)).await?;
+            Ok(ResponseBody::GitStatus { status })
         }
         ClientRequest::GenerateGitCommitMessage {
             thread_id,

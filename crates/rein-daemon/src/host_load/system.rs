@@ -248,6 +248,12 @@ fn volumes(paths: &[PathBuf]) -> Vec<Volume> {
     volumes
 }
 
+/// The volume `path` is on, as an id to compare, and its free bytes; `None`
+/// where that cannot be read.
+pub(crate) fn free_space(path: &Path) -> Option<(u64, u64)> {
+    volume(path).map(|(id, volume)| (id, volume.free))
+}
+
 #[cfg(unix)]
 fn volume(path: &Path) -> Option<(u64, Volume)> {
     use std::os::unix::ffi::OsStrExt as _;

@@ -14,6 +14,7 @@ import type {
   ProtoError,
   ResponseBody,
 } from "@/gen";
+import { rankFilePaths } from "@/lib/composerMenu";
 import { computeDiff, diffStats } from "./diff";
 
 /**
@@ -407,6 +408,12 @@ export class MockFs {
       case "fs_list": {
         const request = body as Extract<import("@/gen").ClientRequest, { type: "fs_list" }>;
         hooks.ok({ type: "fs_listing", listing: this.listing(request.path) });
+        return true;
+      }
+      case "fs_find_files": {
+        const request = body as Extract<import("@/gen").ClientRequest, { type: "fs_find_files" }>;
+        const paths = rankFilePaths([...this.files.keys()], request.query, request.limit);
+        hooks.ok({ type: "fs_files", paths, truncated: paths.length < this.files.size });
         return true;
       }
       case "fs_read": {

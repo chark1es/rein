@@ -10,7 +10,8 @@ use rein_harness::{FakeHarness, Harness, HarnessEvent};
 use rein_protocol::{
     AgentState, HarnessKind, HostId, RuntimeMode, ScheduleRun, ScheduleRunOutcome, SubagentBudget,
     SubagentContext, SubagentCredential, SubagentId, SubagentIsolation, SubagentState,
-    SubagentView, ThreadId, TrackedWorktree, WorktreeAccess, WorktreeOrigin, WorktreeStatus,
+    SubagentView, ThreadId, TrackedWorktree, WorktreeAccess, WorktreeOrigin, WorktreeRequest,
+    WorktreeStatus,
 };
 use serde_json::json;
 
@@ -18,8 +19,9 @@ use super::store::{StoredAccess, StoredWorktree};
 use super::{
     AFTER_CLEAN_CHECK, AFTER_MOVE_ASIDE, BEFORE_UPDATE_REF, ClearOne, ListInput, LiveUse,
     NESTED_SCAN_LIMIT, NESTED_SCAN_UNKNOWN, RECREATED, RepoCaches, ThreadInfo, ThreadWorkspace,
-    WorktreeTracker, branch_tip, compute, compute_listing, delete_owned_branch, execute, git,
-    is_busy, nested_checkout, open_snapshot, preflight, prepare, run_clear_entry, select_entries,
+    UNSEEN, WorktreeTracker, branch_tip, compute, compute_listing, delete_owned_branch, execute,
+    git, is_busy, nested_checkout, open_snapshot, preflight, prepare, run_clear_entry,
+    select_entries,
 };
 use crate::harnesses::StaticHarnessCatalog;
 use crate::journal::{Journal, SqliteJournal};
@@ -82,7 +84,7 @@ impl Fixture {
 }
 
 fn entry(path: &Path, repo: &Path, branch: Option<&str>, owned: bool) -> TrackedWorktree {
-    TrackedWorktree {
+    let mut row = TrackedWorktree {
         path: path.to_string_lossy().into_owned(),
         repo: repo.to_string_lossy().into_owned(),
         branch: branch.map(str::to_owned),
@@ -100,7 +102,23 @@ fn entry(path: &Path, repo: &Path, branch: Option<&str>, owned: bool) -> Tracked
         accessed_by: Vec::new(),
         first_seen: Utc::now(),
         last_seen: Utc::now(),
+        identity: git::registrations(repo)
+            .ok()
+            .and_then(|snapshot| super::row_identity(&snapshot, path)),
+    };
+    // As the listing makes it, for a branch that goes with the checkout.
+    if let Some(branch) = super::owned_branch(&row) {
+        let tip = super::shown_tip(&branch_tip(repo, branch));
+        let registration = row.identity.as_deref();
+        row.identity = registration.map(|it| super::with_tip(it, repo, branch, tip.as_deref()));
     }
+    row
+}
+
+/// What a client that showed `row` says of it.
+fn shown(row: &TrackedWorktree) -> std::collections::BTreeMap<String, String> {
+    let identity = row.identity.clone().expect("an identity");
+    [(row.path.clone(), identity)].into()
 }
 
 /// The two blocking phases of a clear, for the unit tests below.
@@ -111,7 +129,7 @@ fn entry(path: &Path, repo: &Path, branch: Option<&str>, owned: bool) -> Tracked
 fn clear_one(entry: &TrackedWorktree, force: bool, data_dir: &Path) -> Result<ClearOne, String> {
     let commons = git::CommonDirs::default();
     let plan = preflight(entry, force, &commons)?;
-    let prepared = prepare(entry, force, &commons)?;
+    let prepared = prepare(entry, force, false, &commons)?;
     execute(
         entry,
         force,
@@ -226,7 +244,118 @@ async fn managers(
     (tracker, threads, subagents)
 }
 
+/// An update from 2.9.1, which recorded neither the branch, when rein made up
+/// its name, nor the token of a thread's worktree. The thread that worked in it
+/// goes on, also on a branch its agent switched to, and with a repository that
+/// was moved and repaired since. All the evidence there is stands in the files
+/// 2.9.1 wrote: the thread's row, the token, the claim, and `worktrees.db`.
+#[tokio::test]
+async fn a_thread_goes_on_in_its_worktree_after_an_update() {
+    for moved in [false, true] {
+        let fixture = Fixture::new();
+        let data = fixture.data_dir();
+        std::fs::create_dir_all(&data).expect("data");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let harness: Arc<dyn Harness> = Arc::new(FakeHarness::new());
+        let catalog = Arc::new(StaticHarnessCatalog::with(harness));
+        let settings = super::settings::WorktreeSettingsStore::in_memory();
+        let creator = Arc::new(super::create::WorktreeCreator::new(
+            data.clone(),
+            Arc::new(settings),
+        ));
+        let open = async || {
+            let threads = ThreadManager::open(
+                Arc::clone(&journal),
+                Arc::clone(&catalog) as Arc<dyn crate::harnesses::HarnessCatalog>,
+                HostId::new("host_local"),
+                ThreadManagerOptions::default(),
+                None,
+            )
+            .await
+            .expect("thread manager");
+            threads.set_worktree_creator(Arc::clone(&creator));
+            Arc::new(threads)
+        };
+        let threads = open().await;
+        let request = Some(WorktreeRequest::Generated(true));
+        let id = start_thread_in(&threads, &fixture.repo, "go", request).await;
+        wait_until_idle(&threads, &id).await;
+        let mut meta = threads.thread_meta(&id).await.expect("meta");
+        let path = PathBuf::from(&meta.workspace_path);
+        let store = super::WorktreeStore::connect(data.join("worktrees.db"))
+            .await
+            .expect("store");
+        store
+            .record(
+                &meta.workspace_path,
+                fixture.repo.to_str().expect("path"),
+                Some("rein/go"),
+                WorktreeOrigin::Thread,
+                id.as_str(),
+                None,
+                Utc::now(),
+            )
+            .await
+            .expect("record");
+        drop(store);
+        threads.shutdown().await;
+        meta.checkout = None;
+        journal.upsert_thread(&meta).await.expect("row");
+
+        run(&path, &["checkout", "-q", "-b", "agent/branch"]);
+        let mut repo = fixture.repo.clone();
+        if moved {
+            repo = fixture.repo.with_file_name("moved");
+            std::fs::rename(&fixture.repo, &repo).expect("move");
+            run(&repo, &["worktree", "repair", path.to_str().expect("path")]);
+        }
+
+        let threads = open().await;
+        super::tell_older_threads(&threads, &data).await;
+        assert_eq!(threads.missing_worktree(&id).await, None, "moved {moved}");
+        threads
+            .restore_worktree(&id, Default::default())
+            .await
+            .expect("goes on");
+        let meta = threads.thread_meta(&id).await.expect("meta");
+        let checkout = meta.checkout.expect("recorded");
+        assert!(checkout.owner.is_some(), "moved {moved}");
+        assert_eq!(
+            checkout.common_dir,
+            repo.join(".git").display().to_string(),
+            "moved {moved}"
+        );
+        assert_eq!(
+            meta.worktree_identity,
+            git::linked_identity(&path),
+            "moved {moved}"
+        );
+        threads.shutdown().await;
+    }
+}
+
+async fn wait_until_idle(threads: &ThreadManager, thread_id: &ThreadId) {
+    for _ in 0..500 {
+        let summary = threads.thread_summary(thread_id).await.expect("thread");
+        if summary.active_turn_id.is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the turn never ended");
+}
+
 async fn start_thread(threads: &ThreadManager, workspace: &Path, prompt: &str) -> ThreadId {
+    start_thread_in(threads, workspace, prompt, None).await
+}
+
+async fn start_thread_in(
+    threads: &ThreadManager,
+    workspace: &Path,
+    prompt: &str,
+    worktree: Option<WorktreeRequest>,
+) -> ThreadId {
     threads
         .create_thread(NewThread {
             thread_id: None,
@@ -242,7 +371,7 @@ async fn start_thread(threads: &ThreadManager, workspace: &Path, prompt: &str) -
             runtime_mode: RuntimeMode::ApprovalRequired,
             reasoning_effort: None,
             fast: false,
-            worktree: None,
+            worktree,
             start_from_origin: false,
             chat: false,
             start_id: None,
@@ -250,6 +379,64 @@ async fn start_thread(threads: &ThreadManager, workspace: &Path, prompt: &str) -
         .await
         .expect("create thread")
         .thread_id
+}
+
+/// The next event `wanted` picks.
+#[cfg(unix)]
+async fn next_event(
+    events: &mut tokio::sync::broadcast::Receiver<crate::journal::WireEvent>,
+    wanted: fn(&rein_protocol::Event) -> bool,
+) -> crate::journal::WireEvent {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let wire = events.recv().await.expect("event");
+            if wanted(&wire.event) {
+                return wire;
+            }
+        }
+    })
+    .await
+    .expect("the event comes")
+}
+
+/// Makes git in a repository wait for its config, as for a file on a drive
+/// that stopped answering. Dropping it lets every git go on.
+#[cfg(unix)]
+struct Stalled {
+    config: PathBuf,
+    kept: PathBuf,
+}
+
+#[cfg(unix)]
+impl Stalled {
+    /// `None` where FIFOs cannot exist (e.g. WSL drvfs).
+    fn new(repo: &Path) -> Option<Self> {
+        let stalled = Self {
+            config: repo.join(".git/config"),
+            kept: repo.join(".git/config.kept"),
+        };
+        std::fs::rename(&stalled.config, &stalled.kept).expect("keep the config");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&stalled.config)
+            .status()
+            .expect("run mkfifo");
+        made.success().then_some(stalled)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Stalled {
+    fn drop(&mut self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let fifo = self.config.with_extension("fifo");
+        let _ = std::fs::rename(&self.config, &fifo);
+        let _ = std::fs::rename(&self.kept, &self.config);
+        // A writer that comes and goes ends every wait for one.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+    }
 }
 
 /// Waits until the thread reports busy and returns its title.
@@ -778,6 +965,7 @@ async fn a_branch_that_gains_unmerged_work_after_preflight_is_kept_without_force
         target.clone(),
         false,
         false,
+        false,
         Default::default(),
         hook,
     )
@@ -792,20 +980,17 @@ async fn a_branch_that_gains_unmerged_work_after_preflight_is_kept_without_force
         "the unmerged branch is kept"
     );
 
-    // A forced clear still deletes it.
+    // A forced clear deletes it once the person saw that commit.
     let no_hook = |_| std::future::ready(());
-    assert!(matches!(
-        run_clear_entry(
-            &tracker.inner,
-            target,
-            true,
-            false,
-            Default::default(),
-            no_hook
-        )
-        .await,
-        Ok(ClearOne::Removed)
-    ));
+    let shown = entry(&linked, &fixture.repo, Some("rein/sa-moved"), true);
+    let clear = |target| {
+        let commons = Default::default();
+        run_clear_entry(&tracker.inner, target, true, false, false, commons, no_hook)
+    };
+    let refused = clear(target).await.expect_err("another commit was shown");
+    assert_eq!(refused, super::NOT_AS_SHOWN);
+    assert!(git::branch_exists(&fixture.repo, "rein/sa-moved"));
+    assert!(matches!(clear(shown).await, Ok(ClearOne::Removed)));
     assert!(!git::branch_exists(&fixture.repo, "rein/sa-moved"));
 }
 
@@ -835,6 +1020,7 @@ async fn a_checkout_that_detaches_after_preflight_is_kept_without_force() {
     let outcome = run_clear_entry(
         &tracker.inner,
         target,
+        false,
         false,
         false,
         Default::default(),
@@ -982,7 +1168,7 @@ fn a_missing_checkouts_own_registration_is_dropped_without_pruning_others() {
 }
 
 #[test]
-fn a_checkout_that_contains_another_worktree_is_never_removed() {
+fn a_checkout_that_contains_another_worktree_is_not_removed_unasked() {
     let fixture = Fixture::new();
     std::fs::write(fixture.repo.join(".gitignore"), ".claude/\n").expect("gitignore");
     run(&fixture.repo, &["add", ".gitignore"]);
@@ -1013,16 +1199,13 @@ fn a_checkout_that_contains_another_worktree_is_never_removed() {
     );
     let target = entry(&parent, &fixture.repo, Some("parent-branch"), false);
 
-    for force in [false, true] {
-        assert_eq!(
-            clear_one(&target, force, &fixture.data_dir())
-                .err()
-                .as_deref(),
-            Some(format!("contains another worktree at {}", child.display()).as_str()),
-            "force={force}"
-        );
-        assert!(parent.is_dir() && child.is_dir(), "both checkouts are kept");
-    }
+    assert_eq!(
+        clear_one(&target, false, &fixture.data_dir())
+            .err()
+            .as_deref(),
+        Some(format!("contains another worktree at {}", child.display()).as_str()),
+    );
+    assert!(parent.is_dir() && child.is_dir(), "both checkouts are kept");
     let registrations = git::registrations(&fixture.repo).expect("list");
     assert!(
         registrations
@@ -1445,6 +1628,98 @@ fn overlapping_turns_do_not_attribute_each_other_s_worktrees() {
     assert!(super::diff_attributable(&snapshots["th_d"]));
 }
 
+/// The events of all threads are handled one after another, so a repository
+/// that does not answer may hold up none but its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_repository_that_does_not_answer_holds_up_no_other_event() {
+    use rein_protocol::Event;
+    let fixture = Fixture::new();
+    let (tracker, threads, _subagents) =
+        managers(&fixture, vec![Arc::new(FakeHarness::new())]).await;
+    threads.set_worktree_creator(Arc::new(super::create::WorktreeCreator::new(
+        fixture.data_dir(),
+        Arc::new(super::settings::WorktreeSettingsStore::in_memory()),
+    )));
+    let mut events = threads.subscribe();
+    let request = Some(WorktreeRequest::Named("feat/x".into()));
+    let thread = start_thread_in(&threads, &fixture.repo, "start", request).await;
+    let started = next_event(&mut events, |event| {
+        matches!(event, Event::TurnStarted { .. })
+    })
+    .await;
+    let completed = next_event(&mut events, |event| {
+        matches!(event, Event::TurnCompleted { .. })
+    })
+    .await;
+    let workspace = threads
+        .thread_meta(&thread)
+        .await
+        .expect("thread")
+        .workspace_path;
+    let checkout = Path::new(&workspace);
+    run(checkout, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    let head = git::run(checkout, ["rev-parse", "HEAD"]).expect("head");
+
+    let Some(stalled) = Stalled::new(&fixture.repo) else {
+        return;
+    };
+    let inner = &tracker.inner;
+    let begun = std::time::Instant::now();
+    // The note after a turn runs beside the loop, one at a time.
+    inner.handle_wire(completed.clone()).await;
+    inner.handle_wire(completed).await;
+    let noting: Vec<bool> = super::lock(&inner.noting).values().copied().collect();
+    assert_eq!(noting, [true], "the second turn is noted after the first");
+    // What does run on the loop is given up as a whole.
+    inner
+        .observe(started.clone(), Duration::from_millis(300))
+        .await;
+    assert!(super::lock(&inner.snapshots).is_empty());
+    assert!(begun.elapsed() < Duration::from_secs(8));
+
+    drop(stalled);
+    inner.observe(started, Duration::from_secs(60)).await;
+    assert!(super::lock(&inner.snapshots).contains_key(thread.as_str()));
+    for _ in 0..1_500 {
+        if super::lock(&inner.noting).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let noted = threads
+        .thread_meta(&thread)
+        .await
+        .and_then(|meta| meta.checkout)
+        .expect("a checkout");
+    assert_eq!(noted.branch.as_deref(), Some("feat/x"));
+    assert_eq!(noted.head.as_deref(), Some(head.trim()));
+}
+
+/// A clear takes the worktrees inside along, so the threads there record the branch
+/// they are on by then, too.
+#[tokio::test]
+async fn a_thread_in_a_worktree_inside_records_its_branch_before_a_clear() {
+    let fixture = Fixture::new();
+    let (tracker, threads, _subagents) =
+        managers(&fixture, vec![Arc::new(FakeHarness::new())]).await;
+    threads.set_worktree_creator(Arc::new(super::create::WorktreeCreator::new(
+        fixture.data_dir(),
+        Arc::new(super::settings::WorktreeSettingsStore::in_memory()),
+    )));
+    let request = Some(WorktreeRequest::Named("feat/x".into()));
+    let thread = start_thread_in(&threads, &fixture.repo, "start", request).await;
+    let meta = threads.thread_meta(&thread).await.expect("thread");
+    let inner = Path::new(&meta.workspace_path);
+    run(inner, &["checkout", "-q", "-b", "feat/y"]);
+    let outer = inner.parent().expect("the folder around it");
+    let outer = outer.to_str().expect("path");
+    tracker.inner.note_checkouts(outer).await;
+    let noted = threads.thread_meta(&thread).await;
+    let noted = noted.and_then(|meta| meta.checkout).expect("a checkout");
+    assert_eq!(noted.branch.as_deref(), Some("feat/y"));
+}
+
 #[test]
 fn a_thread_is_busy_only_when_it_can_write() {
     assert!(
@@ -1503,7 +1778,12 @@ async fn clear_through_the_tracker_skips_a_busy_thread_and_keeps_the_checkout() 
     assert_eq!(entry.status, WorktreeStatus::Active);
 
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, format!("in use by {title}"));
@@ -1572,7 +1852,12 @@ async fn clear_through_the_tracker_sees_a_thread_the_listing_missed() {
     );
 
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, format!("in use by {title}"));
@@ -1606,7 +1891,12 @@ async fn a_busy_thread_whose_workspace_goes_through_a_symlink_keeps_the_checkout
 
     let target = entry(&linked, &fixture.repo, Some("link-busy-branch"), false);
     let outcome = tracker
-        .clear(Some(vec![target.path.clone()]), false, false)
+        .clear(
+            Some(vec![target.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, format!("in use by {title}"));
@@ -1631,7 +1921,11 @@ async fn an_empty_clear_waits_for_a_running_clear_and_removes_nothing() {
     let running = tracker.inner.clear_lock.lock().await;
     let reconcile = {
         let tracker = tracker.clone();
-        tokio::spawn(async move { tracker.clear(Some(Vec::new()), false, false).await })
+        tokio::spawn(async move {
+            tracker
+                .clear(Some(Vec::new()), false, false, &Default::default())
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!reconcile.is_finished(), "it waits for the running clear");
@@ -1675,7 +1969,12 @@ async fn a_busy_accessor_found_only_in_the_store_keeps_the_checkout() {
 
     let target = entry(&linked, &fixture.repo, Some("store-branch"), false);
     let outcome = tracker
-        .clear(Some(vec![target.path.clone()]), false, false)
+        .clear(
+            Some(vec![target.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, format!("in use by {title}"));
@@ -1719,7 +2018,12 @@ async fn a_moved_harness_worktree_stays_listed_and_is_cleared_by_registration() 
 
     // A clear by path drops the registration rather than reporting "not tracked".
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(
         outcome.removed,
@@ -1783,7 +2087,12 @@ async fn an_error_during_a_turn_keeps_the_worktree_busy() {
     );
 
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, format!("in use by {title}"));
@@ -1852,7 +2161,12 @@ async fn a_thread_held_by_a_pull_request_watch_keeps_its_worktree() {
         "background work keeps the entry active after the run ended"
     );
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, format!("in use by {title}"));
@@ -1894,6 +2208,7 @@ async fn a_clear_rechecks_between_preflight_and_removal_and_keeps_the_checkout()
     let outcome = run_clear_entry(
         &tracker.inner,
         entry,
+        false,
         false,
         false,
         Default::default(),
@@ -1996,7 +2311,7 @@ fn a_refused_removal_puts_the_checkout_back_with_every_file() {
     let target = entry(&linked, &fixture.repo, Some("putback-branch"), false);
     let commons = git::CommonDirs::default();
     let plan = preflight(&target, false, &commons).expect("preflight");
-    let prepared = prepare(&target, false, &commons).expect("prepare");
+    let prepared = prepare(&target, false, false, &commons).expect("prepare");
     AFTER_MOVE_ASIDE.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(|moved: &Path| {
             std::fs::write(moved.join("late.txt"), "written by a turn").expect("late write");
@@ -2163,6 +2478,186 @@ fn a_program_working_in_the_checkout_refuses_the_clear() {
     }
 }
 
+/// Another worktree that took the place of the one a person picked, between
+/// the look at it and the removal, is not removed for it, forced or not.
+#[test]
+fn a_worktree_that_took_the_picked_ones_place_is_not_cleared() {
+    for (force, marked) in [(false, false), (false, true), (true, false), (true, true)] {
+        for in_place in [false, true] {
+            let case = format!("force {force}, marked {marked}, in place {in_place}");
+            let fixture = Fixture::new();
+            let linked = fixture.add_worktree("wt-picked", "picked");
+            if marked {
+                let admin = git::checkout_at(&linked).expect("a checkout").admin;
+                assert!(super::ownership::mark(&admin, "picked"));
+            }
+            let target = entry(&linked, &fixture.repo, Some("picked"), false);
+            let commons = git::CommonDirs::default();
+            let plan = preflight(&target, force, &commons).expect("preflight");
+            let prepared = prepare(&target, force, false, &commons).expect("prepare");
+            let at = linked.to_str().expect("path");
+            run(&fixture.repo, &["worktree", "remove", at]);
+            run(&fixture.repo, &["worktree", "add", "-q", at, "picked"]);
+            let roots = if in_place {
+                Vec::new()
+            } else {
+                fixture_trash_roots(&fixture.data_dir())
+            };
+            let outcome = execute(
+                &target,
+                force,
+                &fixture.data_dir(),
+                &roots,
+                &plan,
+                &prepared,
+                &commons,
+            );
+            let reason = outcome.expect_err(&case);
+            assert!(reason.contains("could not confirm"), "{case}: {reason}");
+            assert!(linked.join("README.md").is_file(), "{case}");
+            assert!(registered(&fixture.repo, &linked), "{case}");
+        }
+    }
+}
+
+/// **Remove anyway** gives up the checkout a person was shown. When another one
+/// took its place, while the dialog was open or while the clear already ran, its
+/// work stays, also when neither has a mark. A client that does not say what it
+/// showed is asked to look again.
+#[tokio::test]
+async fn remove_anyway_takes_only_the_checkout_that_was_shown() {
+    for marked in [false, true] {
+        for in_dialog in [false, true] {
+            let case = format!("marked {marked}, in dialog {in_dialog}");
+            let fixture = Fixture::new();
+            let shown_one = fixture.add_worktree("wt-shown", "shown");
+            let at = shown_one.to_string_lossy().into_owned();
+            let away = git::norm(&fixture.root.path().join("wt-away"));
+            let repo = fixture.repo.clone();
+            let mark = |token: &str| {
+                let admin = git::checkout_at(&shown_one).expect("a checkout").admin;
+                assert!(!marked || super::ownership::mark(&admin, token));
+            };
+            mark("one");
+            std::fs::write(shown_one.join("given-up.txt"), "x").expect("edit");
+            let (tracker, _threads, _subagents) = managers(&fixture, Vec::new()).await;
+            let store = &tracker.inner.store;
+            let repo_text = repo.to_string_lossy();
+            let origin = WorktreeOrigin::Harness;
+            store
+                .record(&at, &repo_text, None, origin, "th_gone", None, Utc::now())
+                .await
+                .expect("record the observation");
+
+            let paths = Some(vec![at.clone()]);
+            let nothing = Default::default();
+            let refused = tracker.clear(paths.clone(), false, false, &nothing);
+            let refused = refused.await.skipped.remove(0);
+            assert_eq!(refused.reason, "has uncommitted changes", "{case}");
+            let seen = [(at.clone(), refused.identity.expect("identity"))].into();
+            let swap = || {
+                run(&repo, &["worktree", "move", &at, &away.to_string_lossy()]);
+                run(&repo, &["worktree", "add", "-q", "-b", "other", &at]);
+                mark("two");
+                std::fs::write(shown_one.join("mine.txt"), "mine").expect("edit");
+            };
+            if in_dialog {
+                swap();
+            }
+            let outcome = tracker
+                .clear_with(paths.clone(), true, false, &seen, |_| {
+                    if !in_dialog {
+                        swap();
+                    }
+                    std::future::ready(())
+                })
+                .await;
+            assert!(outcome.removed.is_empty(), "{case}: {outcome:?}");
+            assert_eq!(outcome.skipped[0].reason, super::NOT_AS_SHOWN, "{case}");
+            let older = tracker.clear(paths.clone(), true, false, &nothing);
+            let older = older.await.skipped.remove(0);
+            assert_eq!(older.reason, super::NOT_AS_SHOWN, "{case}");
+            assert_eq!(older.identity, None, "{case}");
+            assert!(shown_one.join("mine.txt").is_file(), "{case}");
+            assert!(away.join("given-up.txt").is_file(), "{case}");
+
+            // Looked at again, it is the person's to give up.
+            let rows = tracker.list().await;
+            let row = rows.iter().find(|row| row.path == at).expect("listed");
+            let outcome = tracker.clear(paths, true, false, &shown(row)).await;
+            assert_eq!(outcome.removed, vec![at], "{case}: {outcome:?}");
+            assert!(away.join("given-up.txt").is_file(), "{case}");
+        }
+    }
+}
+
+/// A checkout outside rein's folders is removed in place, which is no reason to
+/// take it from a program that works in it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_checkout_removed_in_place_is_not_taken_from_a_program() {
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("wt-busy", "busy");
+    let target = entry(&linked, &fixture.repo, Some("busy"), false);
+    let commons = git::CommonDirs::default();
+    let plan = preflight(&target, true, &commons).expect("preflight");
+    let prepared = prepare(&target, true, false, &commons).expect("prepare");
+    let clear = || {
+        execute(
+            &target,
+            true,
+            &fixture.data_dir(),
+            &[],
+            &plan,
+            &prepared,
+            &commons,
+        )
+    };
+    let mut program = std::process::Command::new("sleep")
+        .arg("60")
+        .current_dir(&linked)
+        .spawn()
+        .expect("sleep");
+    let refused = clear();
+    program.kill().expect("kill");
+    program.wait().expect("wait");
+    assert!(
+        refused
+            .expect_err("in use")
+            .contains("in use by another program")
+    );
+    assert!(linked.join("README.md").is_file());
+    assert!(matches!(clear(), Ok(ClearOne::Removed)));
+    assert!(!linked.exists());
+}
+
+/// **Remove anyway** gives up what was in the checkout then, not what a
+/// program writes into it after the last look.
+#[test]
+fn a_write_after_a_forced_clear_is_kept_in_the_trash() {
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("wt-forced", "forced-branch");
+    std::fs::write(linked.join("given-up.txt"), "x").expect("file");
+    let target = entry(&linked, &fixture.repo, Some("forced-branch"), false);
+    AFTER_CLEAN_CHECK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|moved: &Path| {
+            std::fs::write(moved.join("late.txt"), "late").expect("file");
+        }));
+    });
+    let outcome = clear_one(&target, true, &fixture.data_dir());
+    AFTER_CLEAN_CHECK.with(|hook| hook.borrow_mut().take());
+    assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+    let entries = trash_entries(fixture.root.path());
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let record = entries[0].with_extension("json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&record).is_ok_and(|text| text.contains("\"kept\"")) {
+        assert!(std::time::Instant::now() < deadline, "never kept");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(entries[0].join("late.txt").is_file());
+}
+
 /// A write that reaches the moved checkout after its last clean check (a
 /// shell whose working directory was inside) is never deleted: the entry is
 /// kept in the trash and recorded as kept (ADR-208).
@@ -2173,7 +2668,7 @@ fn a_write_after_the_last_check_keeps_the_checkout_in_the_trash() {
     let target = entry(&linked, &fixture.repo, Some("late-branch"), false);
     let commons = git::CommonDirs::default();
     let plan = preflight(&target, false, &commons).expect("preflight");
-    let prepared = prepare(&target, false, &commons).expect("prepare");
+    let prepared = prepare(&target, false, false, &commons).expect("prepare");
     AFTER_CLEAN_CHECK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(|moved: &Path| {
             // A program that was already working in the folder writes
@@ -2235,7 +2730,7 @@ fn a_rename_into_the_top_folder_after_the_last_check_keeps_the_checkout() {
     let target = entry(&linked, &fixture.repo, Some("renamed-branch"), false);
     let commons = git::CommonDirs::default();
     let plan = preflight(&target, false, &commons).expect("preflight");
-    let prepared = prepare(&target, false, &commons).expect("prepare");
+    let prepared = prepare(&target, false, false, &commons).expect("prepare");
     let from = older.clone();
     AFTER_CLEAN_CHECK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move |moved: &Path| {
@@ -2286,7 +2781,7 @@ fn a_prune_during_the_move_window_leaves_the_registration() {
     let target = entry(&linked, &fixture.repo, Some("prune-branch"), false);
     let commons = git::CommonDirs::default();
     let plan = preflight(&target, false, &commons).expect("preflight");
-    let prepared = prepare(&target, false, &commons).expect("prepare");
+    let prepared = prepare(&target, false, false, &commons).expect("prepare");
     let repo = fixture.repo.clone();
     let path = linked.clone();
     AFTER_MOVE_ASIDE.with(|hook| {
@@ -2323,7 +2818,7 @@ fn a_checkout_outside_reins_folders_is_removed_in_place() {
     let target = entry(&linked, &fixture.repo, Some("inplace-branch"), false);
     let commons = git::CommonDirs::default();
     let plan = preflight(&target, false, &commons).expect("preflight");
-    let prepared = prepare(&target, false, &commons).expect("prepare");
+    let prepared = prepare(&target, false, false, &commons).expect("prepare");
     let outcome = execute(
         &target,
         false,
@@ -2351,7 +2846,7 @@ fn git_refusing_a_dirty_checkout_reads_as_uncommitted_changes() {
     // Preflight would catch this first; removal is called directly to prove
     // git's own refusal is reported in our words, not git's. With no verified
     // branch there is nothing for removal to do beyond the checkout.
-    let prepared = prepare(&entries[0], false, &Default::default()).expect("prepare");
+    let prepared = prepare(&entries[0], false, false, &Default::default()).expect("prepare");
     assert_eq!(
         execute(
             &entries[0],
@@ -2483,6 +2978,7 @@ async fn a_nested_worktree_created_after_preflight_is_detected() {
         target,
         false,
         false,
+        false,
         Default::default(),
         hook,
     )
@@ -2532,6 +3028,7 @@ async fn a_checkout_detached_and_moved_away_after_preflight_keeps_its_registrati
         target,
         false,
         false,
+        false,
         Default::default(),
         hook,
     )
@@ -2579,7 +3076,6 @@ fn a_branch_checked_out_after_the_checkout_is_removed_is_not_deleted() {
         &fixture.repo,
         "rein/sa-occupied",
         &plan,
-        false,
         &Default::default(),
     )
     .expect("a checked-out branch is a reported skip");
@@ -2616,7 +3112,6 @@ fn a_registration_whose_head_is_unknown_blocks_the_branch_delete() {
         &fixture.repo,
         "rein/sa-unknown-holder",
         &plan,
-        false,
         &Default::default(),
     );
     git::FORCE_METADATA_FALLBACK.with(|forced| forced.set(false));
@@ -2659,6 +3154,7 @@ async fn a_branch_rewound_after_preflight_is_kept_and_reported_as_unmerged() {
     let outcome = run_clear_entry(
         &tracker.inner,
         target,
+        false,
         false,
         false,
         Default::default(),
@@ -2828,6 +3324,7 @@ async fn git_s_removal_backstop_counts_untracked_files_whatever_the_config() {
         target,
         false,
         false,
+        false,
         Default::default(),
         hook,
     )
@@ -2845,7 +3342,7 @@ fn a_checkout_switched_to_another_branch_before_execute_is_kept() {
     let linked = fixture.add_worktree("wt-switch", "switch-branch");
     let target = entry(&linked, &fixture.repo, Some("switch-branch"), false);
     let plan = preflight(&target, false, &Default::default()).expect("preflight");
-    let prepared = prepare(&target, false, &Default::default()).expect("prepare");
+    let prepared = prepare(&target, false, false, &Default::default()).expect("prepare");
 
     // Between the live activity check and the destructive call.
     run(&linked, &["checkout", "-q", "-b", "switched-late"]);
@@ -2872,7 +3369,7 @@ fn a_checkout_detached_and_moved_away_before_execute_keeps_its_registration() {
     let linked = fixture.add_worktree("wt-flip", "flip-branch");
     let target = entry(&linked, &fixture.repo, Some("flip-branch"), false);
     let plan = preflight(&target, false, &Default::default()).expect("preflight");
-    let prepared = prepare(&target, false, &Default::default()).expect("prepare");
+    let prepared = prepare(&target, false, false, &Default::default()).expect("prepare");
 
     // Prepare saw an existing checkout; by execute it is detached onto a
     // commit no ref reaches and its directory is gone. The checks for the
@@ -2932,7 +3429,7 @@ fn a_thread_in_a_checkout_named_with_a_trailing_space_is_attributed_to_it() {
 #[cfg(unix)]
 #[test]
 fn the_metadata_fallback_detects_a_newline_named_nested_worktree() {
-    use super::contained_worktree;
+    use super::contained_worktrees;
 
     let fixture = Fixture::new();
     let parent = fixture.add_worktree("parent-meta", "parent-meta-branch");
@@ -2952,8 +3449,10 @@ fn the_metadata_fallback_detects_a_newline_named_nested_worktree() {
     let registrations =
         git::registrations_from_metadata(&fixture.repo, Duration::from_secs(30)).expect("read");
     assert_eq!(
-        contained_worktree(&registrations, &parent),
-        Some(child.clone())
+        contained_worktrees(&registrations, &parent)
+            .map(|inner| inner.path.as_path())
+            .collect::<Vec<_>>(),
+        [child.as_path()]
     );
 
     // The whole clear on this thread reads the metadata instead of `-z`.
@@ -3075,7 +3574,7 @@ done"#,
 }
 
 #[test]
-fn a_nested_clone_of_another_repository_is_never_removed() {
+fn a_nested_clone_of_another_repository_goes_only_when_it_is_given_up() {
     let fixture = Fixture::new();
     std::fs::write(fixture.repo.join(".gitignore"), "vendor/\n").expect("gitignore");
     run(&fixture.repo, &["add", ".gitignore"]);
@@ -3103,20 +3602,20 @@ fn a_nested_clone_of_another_repository_is_never_removed() {
     let target = entry(&host, &fixture.repo, Some("clone-host-branch"), false);
     assert_eq!(target.dirty, Some(false), "git status does not see it");
 
-    for force in [false, true] {
-        assert_eq!(
-            clear_one(&target, force, &fixture.data_dir())
-                .err()
-                .as_deref(),
-            Some(format!("contains another git checkout at {}", clone.display()).as_str()),
-            "force={force}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(clone.join("lib.txt")).expect("edit kept"),
-            "local edit"
-        );
-        assert!(host.is_dir() && clone.join(".git").is_dir());
-    }
+    assert_eq!(
+        clear_one(&target, false, &fixture.data_dir())
+            .err()
+            .as_deref(),
+        Some(format!("contains another git checkout at {}", clone.display()).as_str()),
+    );
+    assert_eq!(
+        std::fs::read_to_string(clone.join("lib.txt")).expect("edit kept"),
+        "local edit"
+    );
+    assert!(host.is_dir() && clone.join(".git").is_dir());
+    let outcome = clear_one(&target, true, &fixture.data_dir());
+    assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+    assert!(!host.exists() && !registered(&fixture.repo, &host));
 }
 
 #[tokio::test]
@@ -3174,7 +3673,12 @@ async fn an_owned_row_stays_listed_while_its_registration_remains() {
     );
 
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(
         outcome.removed,
@@ -3205,7 +3709,7 @@ fn a_branch_lookup_failure_after_removal_is_reported() {
     let fixture = Fixture::new();
     let linked = fixture.add_worktree("sa-lookup", "rein/sa-lookup");
     let own = entry(&linked, &fixture.repo, Some("rein/sa-lookup"), true);
-    let prepared = prepare(&own, false, &Default::default()).expect("prepare");
+    let prepared = prepare(&own, false, false, &Default::default()).expect("prepare");
     let tools = tempfile::tempdir().expect("tools");
     let failing = fake_git(
         tools.path(),
@@ -3250,7 +3754,7 @@ fn update_ref_refusals_are_triaged_by_the_new_tip() {
         run(&repo, &["branch", "-f", branch, "main"]);
         let plan = preflight(&own, false, &Default::default()).expect("preflight");
         BEFORE_UPDATE_REF.with(|slot| *slot.borrow_mut() = Some(hook));
-        delete_owned_branch(&repo, branch, &plan, false, &Default::default())
+        delete_owned_branch(&repo, branch, &plan, &Default::default())
     };
 
     // Deleted by someone else: the branch is gone, which is what we wanted.
@@ -3386,7 +3890,8 @@ fn a_submodule_is_forceable_but_another_repository_s_gitfile_is_not() {
     assert!(!host.exists());
 
     // A `.git` file pointing outside this repository's common dir is another
-    // repository's checkout: refused even with force.
+    // repository's checkout. Its repository is elsewhere and stays, too.
+    ignore(&fixture, "vendor/");
     let other = fixture.add_worktree("wt-foreign-gitfile", "foreign-gitfile-branch");
     let clone = other.join("vendor/other");
     std::fs::create_dir_all(&clone).expect("clone dir");
@@ -3403,7 +3908,7 @@ fn a_submodule_is_forceable_but_another_repository_s_gitfile_is_not() {
     assert!(clone.join(".git").is_file());
     let foreign = entry(&other, &fixture.repo, Some("foreign-gitfile-branch"), false);
     assert_eq!(
-        clear_one(&foreign, true, &fixture.data_dir())
+        clear_one(&foreign, false, &fixture.data_dir())
             .err()
             .as_deref(),
         Some(
@@ -3415,6 +3920,11 @@ fn a_submodule_is_forceable_but_another_repository_s_gitfile_is_not() {
         )
     );
     assert!(clone.join(".git").is_file() && separate.is_dir());
+    assert!(matches!(
+        clear_one(&foreign, true, &fixture.data_dir()),
+        Ok(ClearOne::Removed)
+    ));
+    assert!(!other.exists() && separate.is_dir());
 }
 
 #[test]
@@ -3489,7 +3999,7 @@ fn an_assume_unchanged_edit_after_preflight_is_kept() {
     std::fs::write(linked.join("README.md"), "hidden edit").expect("edit");
     assert_eq!(git::is_dirty(&linked), Some(false), "status hides the edit");
     assert_eq!(
-        prepare(&target, false, &Default::default())
+        prepare(&target, false, false, &Default::default())
             .err()
             .as_deref(),
         Some("has files hidden from git status")
@@ -3518,7 +4028,7 @@ fn a_nested_worktree_registered_just_before_execute_is_detected() {
     let parent = fixture.add_worktree("parent-exec-nested", "parent-exec-branch");
     let target = entry(&parent, &fixture.repo, Some("parent-exec-branch"), false);
     let plan = preflight(&target, false, &Default::default()).expect("preflight");
-    let prepared = prepare(&target, false, &Default::default()).expect("prepare");
+    let prepared = prepare(&target, false, false, &Default::default()).expect("prepare");
 
     // Between the live activity check and the destructive call.
     let child = parent.join(".claude/worktrees/exec-child");
@@ -3616,6 +4126,15 @@ fn a_broken_branch_ref_is_an_error_not_absent() {
         matches!(&outcome, Err(reason) if reason.starts_with("branch rein/sa-broken could not be checked: ")),
         "{outcome:?}"
     );
+    // Nor does it keep a checkout that is given up.
+    let linked = fixture.add_worktree("sa-beside-broken", "aside");
+    let beside = entry(&linked, &fixture.repo, Some("rein/sa-broken"), true);
+    let outcome = clear_one(&beside, true, &fixture.data_dir());
+    assert!(
+        matches!(&outcome, Ok(ClearOne::RemovedWithBranchFailure(reason)) if reason.contains("could not be checked")),
+        "{outcome:?}"
+    );
+    assert!(!linked.exists());
     assert_eq!(
         std::fs::read_to_string(refs.join("sa-broken")).expect("ref kept"),
         "garbage\n"
@@ -3632,18 +4151,18 @@ fn the_nested_scan_deadline_is_checked_per_entry() {
         std::fs::write(many.join(format!("file-{index}")), "x").expect("file");
     }
     assert_eq!(
-        nested_checkout(&many, &common, Duration::ZERO),
+        nested_checkout(&many, Some(&common), Duration::ZERO),
         Err(NESTED_SCAN_UNKNOWN.to_owned())
     );
     // Even with nothing to enumerate, "clean" is only answered in time.
     let empty = fixture.root.path().join("empty");
     std::fs::create_dir_all(&empty).expect("dir");
     assert_eq!(
-        nested_checkout(&empty, &common, Duration::ZERO),
+        nested_checkout(&empty, Some(&common), Duration::ZERO),
         Err(NESTED_SCAN_UNKNOWN.to_owned())
     );
     assert_eq!(
-        nested_checkout(&many, &common, Duration::from_secs(30)),
+        nested_checkout(&many, Some(&common), Duration::from_secs(30)),
         Ok(None)
     );
 
@@ -3654,10 +4173,13 @@ fn the_nested_scan_deadline_is_checked_per_entry() {
     }
     let target = entry(&linked, &fixture.repo, Some("many-branch"), false);
     NESTED_SCAN_LIMIT.with(|limit| limit.set(Some(Duration::ZERO)));
-    let outcome = clear_one(&target, true, &fixture.data_dir());
+    std::fs::write(linked.join(".gitignore"), "*\n").expect("ignore them");
+    let outcome = clear_one(&target, false, &fixture.data_dir());
+    let forced = clear_one(&target, true, &fixture.data_dir());
     NESTED_SCAN_LIMIT.with(|limit| limit.set(None));
-    assert_eq!(outcome.err().as_deref(), Some(NESTED_SCAN_UNKNOWN));
-    assert!(linked.is_dir());
+    assert_eq!(outcome.err().as_deref(), Some(UNSEEN));
+    assert_eq!(forced.err().as_deref(), Some(UNSEEN));
+    assert!(linked.join("file-0").is_file());
 }
 
 #[test]
@@ -3699,7 +4221,8 @@ fn a_checkout_that_reappears_before_execute_gets_every_check() {
     std::fs::rename(&linked, &away).expect("move away");
     let target = entry(&linked, &fixture.repo, Some("reappear-branch"), false);
     let plan = preflight(&target, false, &Default::default()).expect("preflight");
-    let prepared = prepare(&target, false, &Default::default()).expect("prepare saw it missing");
+    let prepared =
+        prepare(&target, false, false, &Default::default()).expect("prepare saw it missing");
 
     // By execute the checkout is back, now holding another repository's clone.
     std::fs::rename(&away, &linked).expect("move back");
@@ -3741,7 +4264,7 @@ fn an_assume_unchanged_edit_just_before_execute_is_kept() {
     let linked = fixture.add_worktree("wt-hidden-exec", "hidden-exec-branch");
     let target = entry(&linked, &fixture.repo, Some("hidden-exec-branch"), false);
     let plan = preflight(&target, false, &Default::default()).expect("preflight");
-    let prepared = prepare(&target, false, &Default::default()).expect("prepare");
+    let prepared = prepare(&target, false, false, &Default::default()).expect("prepare");
 
     // Between the live activity check and the destructive call.
     run(
@@ -3784,7 +4307,7 @@ fn a_missing_registration_whose_last_ref_goes_before_execute_is_kept() {
     std::fs::remove_dir_all(&linked).expect("remove the checkout");
     let target = entry(&linked, &fixture.repo, None, false);
     let plan = preflight(&target, false, &Default::default()).expect("preflight");
-    let prepared = prepare(&target, false, &Default::default()).expect("prepare");
+    let prepared = prepare(&target, false, false, &Default::default()).expect("prepare");
 
     // Gone again before the destructive step.
     run(&fixture.repo, &["branch", "-D", "temp-ref"]);
@@ -3892,22 +4415,19 @@ fn only_a_real_submodule_checkout_is_exempt_from_the_nested_scan() {
     run(&host, &["commit", "-q", "-m", "add a submodule"]);
     let target = entry(&host, &fixture.repo, Some("sub-wt-branch"), false);
     let refused = |nested: &Path| {
-        for force in [false, true] {
-            assert_eq!(
-                clear_one(&target, force, &fixture.data_dir())
-                    .err()
-                    .as_deref(),
-                Some(
-                    format!(
-                        "contains another git checkout at {}",
-                        git::norm(nested).display()
-                    )
-                    .as_str()
-                ),
-                "force={force}"
-            );
-            assert!(host.join("sub/.git").is_file() && nested.join(".git").is_file());
-        }
+        assert_eq!(
+            clear_one(&target, false, &fixture.data_dir())
+                .err()
+                .as_deref(),
+            Some(
+                format!(
+                    "contains another git checkout at {}",
+                    git::norm(nested).display()
+                )
+                .as_str()
+            ),
+        );
+        assert!(host.join("sub/.git").is_file() && nested.join(".git").is_file());
     };
 
     // A linked worktree of the submodule, inside the checkout: its gitdir is
@@ -4052,7 +4572,8 @@ fn a_recreated_owned_checkout_without_a_branch_is_refused_even_with_force() {
         let path = git::norm(&fixture.root.path().join("sa-recreated"));
         let own = entry(&path, &fixture.repo, None, true);
         let plan = preflight(&own, force, &Default::default()).expect("preflight");
-        let prepared = prepare(&own, force, &Default::default()).expect("prepare saw it missing");
+        let prepared =
+            prepare(&own, force, false, &Default::default()).expect("prepare saw it missing");
 
         // Someone else's checkout at the same path, before execute.
         run(
@@ -4101,7 +4622,9 @@ fn a_recreated_owned_checkout_without_a_branch_is_refused_even_with_force() {
             ],
         );
         assert_eq!(
-            prepare(&own, force, &Default::default()).err().as_deref(),
+            prepare(&own, force, false, &Default::default())
+                .err()
+                .as_deref(),
             Some(RECREATED),
             "force={force}"
         );
@@ -4333,7 +4856,7 @@ fn a_filesystem_monitor_that_reports_nothing_hides_no_edit() {
     let late = fixture.add_worktree("wt-fsmonitor-late", "fsmonitor-late-branch");
     let target = entry(&late, &fixture.repo, Some("fsmonitor-late-branch"), false);
     let plan = preflight(&target, false, &Default::default()).expect("preflight");
-    let prepared = prepare(&target, false, &Default::default()).expect("prepare");
+    let prepared = prepare(&target, false, false, &Default::default()).expect("prepare");
     edit_behind_fsmonitor(&late, "late edit behind the monitor");
     assert_eq!(
         execute(
@@ -4427,13 +4950,14 @@ async fn a_symlink_that_replaced_a_tracked_checkout_is_never_followed() {
                 Some(vec![tracked.to_string_lossy().into_owned()]),
                 force,
                 false,
+                &shown(row),
             )
             .await;
         assert!(outcome.removed.is_empty(), "force={force}: {outcome:?}");
         assert_eq!(outcome.skipped.len(), 1, "force={force}");
         assert_eq!(outcome.skipped[0].reason, "not a registered worktree");
     }
-    let outcome = tracker.clear(None, true, false).await;
+    let outcome = tracker.clear(None, true, false, &shown(row)).await;
     assert!(outcome.removed.is_empty(), "{outcome:?}");
 
     assert!(
@@ -4549,6 +5073,13 @@ fn clear_all_leaves_a_thread_workspace_alone_whatever_its_origin() {
     assert_eq!(selection.skipped[0].reason, "is a thread workspace");
     let mut thread_row = entries[0].clone();
     thread_row.origin = WorktreeOrigin::Thread;
+    thread_row.accessed_by = vec![WorktreeAccess {
+        thread_id: ThreadId::new("th_gone"),
+        title: String::new(),
+        subagent_id: None,
+        working: false,
+        last_seen: Utc::now(),
+    }];
     let thread_rows = vec![thread_row];
     let selection = select_entries(
         &thread_rows,
@@ -4671,7 +5202,7 @@ async fn an_owned_row_whose_recorded_path_became_a_symlink_is_never_followed() {
 
     for (force, bulk) in [(false, false), (true, false), (false, true), (true, true)] {
         let outcome = tracker
-            .clear(Some(vec![row.path.clone()]), force, bulk)
+            .clear(Some(vec![row.path.clone()]), force, bulk, &shown(&row))
             .await;
         assert!(
             outcome.removed.is_empty(),
@@ -4680,7 +5211,7 @@ async fn an_owned_row_whose_recorded_path_became_a_symlink_is_never_followed() {
         assert_eq!(outcome.skipped.len(), 1, "force={force} bulk={bulk}");
         assert_eq!(outcome.skipped[0].reason, "not a registered worktree");
     }
-    let outcome = tracker.clear(None, true, false).await;
+    let outcome = tracker.clear(None, true, false, &shown(&row)).await;
     assert!(outcome.removed.is_empty(), "{outcome:?}");
 
     assert!(
@@ -4830,7 +5361,12 @@ async fn a_bulk_clear_skips_a_row_that_became_a_thread_workspace() {
     );
 
     let outcome = tracker
-        .clear(Some(vec![row.path.clone()]), false, true)
+        .clear(
+            Some(vec![row.path.clone()]),
+            false,
+            true,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{outcome:?}");
     assert_eq!(
@@ -4844,7 +5380,12 @@ async fn a_bulk_clear_skips_a_row_that_became_a_thread_workspace() {
 
     // Naming it on its own still removes it.
     let outcome = tracker
-        .clear(Some(vec![row.path.clone()]), false, false)
+        .clear(
+            Some(vec![row.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.removed, vec![row.path.clone()], "{outcome:?}");
     assert!(!linked.exists());
@@ -5098,7 +5639,9 @@ async fn a_bulk_clear_skips_a_checkout_holding_a_vanished_thread_workspace() {
 
     // Clear all, with and without the paths it showed, skips it and says why.
     for paths in [None, Some(vec![row.path.clone()])] {
-        let outcome = tracker.clear(paths.clone(), false, true).await;
+        let outcome = tracker
+            .clear(paths.clone(), false, true, &Default::default())
+            .await;
         assert!(outcome.removed.is_empty(), "{paths:?}: {outcome:?}");
         assert_eq!(outcome.skipped.len(), 1, "{paths:?}: {outcome:?}");
         assert_eq!(outcome.skipped[0].path, row.path);
@@ -5108,7 +5651,12 @@ async fn a_bulk_clear_skips_a_checkout_holding_a_vanished_thread_workspace() {
 
     // Naming it on its own still removes the settled thread's checkout.
     let outcome = tracker
-        .clear(Some(vec![row.path.clone()]), false, false)
+        .clear(
+            Some(vec![row.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.removed, vec![row.path.clone()], "{outcome:?}");
     assert!(!linked.exists());
@@ -5168,6 +5716,7 @@ async fn a_thread_that_starts_inside_a_later_entry_during_a_bulk_clear_keeps_it(
             Some(vec![first_path.clone(), second_path.clone()]),
             false,
             true,
+            &Default::default(),
             hook,
         )
         .await;
@@ -5248,10 +5797,13 @@ fn an_unreadable_registration_makes_the_snapshot_incomplete() {
     let plan = super::Preflight {
         branch: Some(super::BranchDelete::Verified { sha }),
     };
-    let deleted = delete_owned_branch(&fixture.repo, branch, &plan, false, &Default::default());
+    let deleted = delete_owned_branch(&fixture.repo, branch, &plan, &Default::default());
     let owned_outcome = clear_one(&owned, false, &fixture.data_dir());
     let forced_outcome = clear_one(&owned, true, &fixture.data_dir());
-    let existing_outcome = clear_one(&existing, true, &fixture.data_dir());
+    let existing_outcome = clear_one(&existing, false, &fixture.data_dir());
+    let kept = linked.is_dir();
+    // Its own registration can be read, so it can be given up.
+    let given_up = clear_one(&existing, true, &fixture.data_dir());
     let mut list_input = input(&fixture, Vec::new());
     list_input.stored = vec![StoredWorktree {
         path: missing_harness.to_string_lossy().into_owned(),
@@ -5289,7 +5841,8 @@ fn an_unreadable_registration_makes_the_snapshot_incomplete() {
         git::branch_exists(&fixture.repo, branch),
         "the branch is kept"
     );
-    assert!(linked.is_dir(), "the checkout is kept");
+    assert!(kept, "the checkout is kept");
+    assert!(matches!(given_up, Ok(ClearOne::Removed)), "{given_up:?}");
     assert!(
         forgotten.is_empty()
             && listed
@@ -5387,7 +5940,7 @@ fn an_emptied_gitdir_makes_the_porcelain_snapshot_incomplete() {
     let plan = super::Preflight {
         branch: Some(super::BranchDelete::Verified { sha }),
     };
-    let deleted = delete_owned_branch(&fixture.repo, branch, &plan, false, &Default::default());
+    let deleted = delete_owned_branch(&fixture.repo, branch, &plan, &Default::default());
     assert_eq!(
         deleted,
         Ok(Some(format!(
@@ -5657,6 +6210,7 @@ async fn a_bulk_clear_compares_live_workspaces_like_the_selection() {
             Some(vec![first_path.clone(), later_path.clone()]),
             false,
             true,
+            &Default::default(),
             hook,
         )
         .await;
@@ -5743,7 +6297,7 @@ fn an_operation_started_after_prepare_is_caught_before_removal() {
     let target = entry(&linked, &fixture.repo, Some("late-merge"), false);
     let commons = git::CommonDirs::default();
     let plan = preflight(&target, false, &commons).expect("preflight");
-    let prepared = prepare(&target, false, &commons).expect("prepare");
+    let prepared = prepare(&target, false, false, &commons).expect("prepare");
     let admin =
         PathBuf::from(git::run(&linked, ["rev-parse", "--absolute-git-dir"]).expect("admin dir"));
     // Presence alone counts, without following a symlink: a dangling one too.
@@ -6438,7 +6992,7 @@ fn the_result_card_lists_untracked_files_whatever_the_config() {
     let linked = fixture.add_worktree("wt-result-card", "result-card-branch");
     run(&linked, &["config", "status.showUntrackedFiles", "no"]);
     std::fs::write(linked.join("left-behind.txt"), "child work\n").expect("work");
-    let changes = crate::subagents::worktree::changes(&linked);
+    let changes = crate::subagents::worktree::changes(&linked).expect("git status");
     assert!(
         changes
             .iter()
@@ -6551,7 +7105,7 @@ fn a_filesystem_without_executable_bits_keeps_gits_file_mode() {
 }
 
 #[test]
-fn a_nested_clone_whose_git_dir_is_upper_case_is_never_removed() {
+fn a_nested_clone_whose_git_dir_is_upper_case_goes_only_when_it_is_given_up() {
     // On a case-insensitive volume `.GIT` is a working git dir; the scan must
     // recognise it whatever the case (on a case-sensitive one it can only
     // over-report, which keeps the checkout).
@@ -6562,16 +7116,15 @@ fn a_nested_clone_whose_git_dir_is_upper_case_is_never_removed() {
     init_repo(&clone);
     std::fs::rename(clone.join(".git"), clone.join(".GIT")).expect("rename to .GIT");
     let target = entry(&host, &fixture.repo, Some("upper-git-branch"), false);
-    for force in [false, true] {
-        assert_eq!(
-            clear_one(&target, force, &fixture.data_dir())
-                .err()
-                .as_deref(),
-            Some(format!("contains another git checkout at {}", clone.display()).as_str()),
-            "force={force}"
-        );
-        assert!(clone.join(".GIT").is_dir());
-    }
+    assert_eq!(
+        clear_one(&target, false, &fixture.data_dir())
+            .err()
+            .as_deref(),
+        Some(format!("contains another git checkout at {}", clone.display()).as_str()),
+    );
+    assert!(clone.join(".GIT").is_dir());
+    let outcome = clear_one(&target, true, &fixture.data_dir());
+    assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
 }
 
 #[cfg(unix)]
@@ -6799,6 +7352,8 @@ fn scheduled_draft(path: &Path) -> rein_protocol::ScheduleDraft {
         harness: HarnessKind::ClaudeCode,
         agent_id: None,
         model: "default".into(),
+        reasoning_effort: None,
+        fast: None,
         runtime_mode: RuntimeMode::ApprovalRequired,
         prompt: "Keep working here".into(),
         schedule: rein_protocol::ScheduleSpec::Every {
@@ -6859,7 +7414,12 @@ async fn a_clear_keeps_a_thread_with_an_enabled_scheduled_task() {
         .unwrap_or_else(|| panic!("the scheduled thread workspace is listed: {listed:?}"))
         .clone();
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, "has an enabled scheduled task");
@@ -6872,7 +7432,12 @@ async fn a_clear_keeps_a_thread_with_an_enabled_scheduled_task() {
         .expect("pause the task");
     assert!(paused.next_run_at.is_none());
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.removed, vec![entry.path.clone()], "{outcome:?}");
     assert!(
@@ -6894,7 +7459,12 @@ async fn a_clear_keeps_a_thread_with_an_enabled_scheduled_task() {
         .unwrap_or_else(|| panic!("the second workspace is listed: {listed:?}"))
         .clone();
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert!(outcome.removed.is_empty(), "{:?}", outcome.skipped);
     assert_eq!(outcome.skipped[0].reason, "has an enabled scheduled task");
@@ -6904,7 +7474,12 @@ async fn a_clear_keeps_a_thread_with_an_enabled_scheduled_task() {
         .await
         .expect("delete the task");
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.removed, vec![entry.path.clone()], "{outcome:?}");
     assert!(
@@ -6947,7 +7522,12 @@ async fn a_disarmed_scheduled_task_releases_its_checkout() {
         .unwrap_or_else(|| panic!("the scheduled thread workspace is listed: {listed:?}"))
         .clone();
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.skipped[0].reason, "has an enabled scheduled task");
 
@@ -6971,7 +7551,12 @@ async fn a_disarmed_scheduled_task_releases_its_checkout() {
     assert!(!disarmed.enabled, "the disarmed task is paused");
     assert!(disarmed.next_run_at.is_none());
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.removed, vec![entry.path.clone()], "{outcome:?}");
     assert!(
@@ -7014,7 +7599,12 @@ async fn a_task_disarmed_on_upgrade_releases_its_checkout() {
         .unwrap_or_else(|| panic!("the scheduled thread workspace is listed: {listed:?}"))
         .clone();
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.skipped[0].reason, "has an enabled scheduled task");
 
@@ -7054,11 +7644,662 @@ async fn a_task_disarmed_on_upgrade_releases_its_checkout() {
     assert!(!paused.enabled, "the upgrade pauses a disarmed task");
     assert!(paused.next_run_at.is_none());
     let outcome = tracker
-        .clear(Some(vec![entry.path.clone()]), false, false)
+        .clear(
+            Some(vec![entry.path.clone()]),
+            false,
+            false,
+            &Default::default(),
+        )
         .await;
     assert_eq!(outcome.removed, vec![entry.path.clone()], "{outcome:?}");
     assert!(
         !checkout.exists(),
         "a task disarmed on upgrade no longer keeps the checkout"
     );
+}
+
+/// The clear forgets the worktree's row, so what brings it back for the
+/// thread's next message is written down before the folder goes (ADR-264).
+#[tokio::test]
+async fn a_cleared_thread_worktree_is_recorded_on_its_thread() {
+    let fixture = Fixture::new();
+    let (tracker, threads, _subagents) =
+        managers(&fixture, vec![Arc::new(FakeHarness::new())]).await;
+    threads.set_worktree_creator(Arc::new(super::create::WorktreeCreator::new(
+        fixture.data_dir(),
+        Arc::new(super::settings::WorktreeSettingsStore::in_memory()),
+    )));
+    let created = threads
+        .create_thread(NewThread {
+            thread_id: None,
+            parent_thread_id: None,
+            subagent_id: None,
+            host: HostId::new("host_local"),
+            harness: HarnessKind::ClaudeCode,
+            agent_id: None,
+            workspace_path: fixture.repo.to_string_lossy().into_owned(),
+            model: "default".into(),
+            prompt: "start".into(),
+            attachments: Vec::new(),
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            reasoning_effort: None,
+            fast: false,
+            worktree: Some(rein_protocol::WorktreeRequest::Named("feat/x".into())),
+            start_from_origin: false,
+            chat: false,
+            start_id: None,
+        })
+        .await
+        .expect("create thread");
+    let thread = created.thread_id;
+    for _ in 0..500 {
+        if !threads.turn_in_flight(&thread).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let path = git::norm(Path::new(&created.summary.workspace_path));
+    // The agent moved on to another branch, which nothing has recorded yet.
+    run(&path, &["checkout", "-q", "-b", "feat/y"]);
+    let outcome = tracker
+        .clear(
+            Some(vec![path.to_string_lossy().into_owned()]),
+            false,
+            false,
+            &Default::default(),
+        )
+        .await;
+    assert_eq!(outcome.removed.len(), 1, "{outcome:?}");
+    assert!(!path.exists());
+
+    let missing = threads.missing_worktree(&thread).await.expect("missing");
+    assert_eq!(missing.branch.as_deref(), Some("feat/y"));
+    threads
+        .restore_worktree(&thread, Default::default())
+        .await
+        .expect("restore");
+    assert_eq!(
+        git::run(&path, ["symbolic-ref", "HEAD"]).expect("head"),
+        "refs/heads/feat/y"
+    );
+
+    // Cut short, with a file somebody saved there since: **Remove anyway** in the
+    // thread is this very request, and the next restore starts over.
+    let at = path.to_str().expect("path");
+    run(&fixture.repo, &["worktree", "remove", "--force", at]);
+    super::create::test_hooks::kill_at(path.clone(), "checked out");
+    let restore = || threads.restore_worktree(&thread, Default::default());
+    restore().await.expect_err("killed");
+    std::fs::write(path.join("notes.md"), "mine").expect("save");
+    restore().await.expect_err("it is somebody's");
+    let missing = threads.missing_worktree(&thread).await.expect("missing");
+    let left = missing.interrupted.expect("cut short");
+    assert!(left.reason.contains("notes.md"), "{left:?}");
+    let seen = [(missing.path.clone(), left.identity)].into();
+    let outcome = tracker
+        .clear(Some(vec![missing.path.clone()]), true, false, &seen)
+        .await;
+    assert_eq!(outcome.removed, [missing.path], "{outcome:?}");
+    assert!(!path.exists());
+    restore().await.expect("afresh");
+    assert!(path.join(".git").is_file() && !path.join("notes.md").exists());
+}
+
+/// The clear took the worktree off the list, and what a restore of it leaves that is
+/// cut short is on it again, whatever becomes of the thread.
+#[tokio::test]
+async fn a_checkout_that_is_being_made_again_is_listed_without_its_thread() {
+    let fixture = Fixture::new();
+    let (tracker, _threads, _subagents) = managers(&fixture, Vec::new()).await;
+    let path = fixture.add_worktree("wt-begun", "begun");
+    let common = git::common_dir(&fixture.repo, Duration::from_secs(30)).expect("common");
+    let checkout = crate::journal::ThreadCheckout {
+        path: path.to_string_lossy().into_owned(),
+        common_dir: common.to_string_lossy().into_owned(),
+        branch: Some("begun".into()),
+        restoring: Some("token".into()),
+        ..Default::default()
+    };
+    // Before git made anything of it, as the restore's first step has it.
+    let away = path.with_extension("away");
+    std::fs::rename(&path, &away).expect("not there yet");
+    let thread = ThreadId::new("th_moved_away");
+    tracker.record_checkout(&thread, &checkout).await;
+    std::fs::rename(&away, &path).expect("made");
+    tracker.invalidate_listing();
+    let rows = tracker.list().await;
+    let [row] = &rows[..] else {
+        panic!("{rows:?}");
+    };
+    assert_eq!(row.path, checkout.path);
+    assert_eq!(row.branch.as_deref(), Some("begun"));
+    let paths = Some(vec![row.path.clone()]);
+    let outcome = tracker.clear(paths, true, false, &shown(row)).await;
+    assert_eq!(outcome.removed, [row.path.as_str()], "{outcome:?}");
+}
+
+/// A nested `.git` file that cannot be read, or one that leads to a record that
+/// cannot, may be another repository's worktree: the look did not see all of it. A
+/// submodule, and a file whose record is gone, are no such thing.
+#[cfg(unix)]
+#[test]
+fn a_nested_gitfile_that_cannot_be_read_is_not_looked_through() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    ignore(&fixture, "build/");
+    let outer = fixture.add_worktree("wt-outer", "outer");
+    let other = git::norm(fixture.root.path()).join("other");
+    init_repo(&other);
+    std::fs::create_dir_all(outer.join("build")).expect("folder");
+    let inner = outer.join("build/inner");
+    let at = inner.to_str().expect("path");
+    run(&other, &["worktree", "add", "-q", "-b", "inner", at]);
+    run(&other, &["worktree", "lock", at]);
+    let admin = git::checkout_at(&inner).expect("checkout").admin;
+    let target = entry(&outer, &fixture.repo, Some("outer"), false);
+    let files = [
+        inner.join(".git"),
+        admin.join("commondir"),
+        admin.join("gitdir"),
+        admin.clone(),
+    ];
+    // A lock that can be seen is said, whatever else cannot.
+    for (at, file) in files.iter().enumerate() {
+        let mode = |mode| {
+            let to = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(file, to).expect("chmod");
+        };
+        let before = file.metadata().expect("there").permissions().mode();
+        mode(0o000);
+        // Root reads it all the same.
+        let read = std::fs::read(file).is_ok() || std::fs::read_dir(file).is_ok();
+        let outcomes = [false, true].map(|force| clear_one(&target, force, &fixture.data_dir()));
+        mode(before);
+        for outcome in outcomes {
+            let refused = outcome.expect_err("kept");
+            let unseen = !read && [0, 3].contains(&at);
+            assert_eq!(refused == UNSEEN, unseen, "{}: {refused}", file.display());
+        }
+        assert!(inner.join(".git").is_file());
+    }
+
+    let common = git::common_dir(&fixture.repo, Duration::from_secs(30)).expect("common");
+    let look = || super::verify_no_foreign_worktree(&outer, &common, Duration::from_secs(30));
+    look().expect_err("locked there");
+    let modules = common.join("modules/lib");
+    std::fs::create_dir_all(&modules).expect("folder");
+    std::fs::remove_dir_all(&inner).expect("remove");
+    for names in [modules.clone(), modules.join("gone")] {
+        std::fs::create_dir_all(&inner).expect("folder");
+        let gitfile = format!("gitdir: {}\n", names.display());
+        std::fs::write(inner.join(".git"), gitfile).expect("gitfile");
+        assert_eq!(look(), Ok(true), "{}", names.display());
+    }
+}
+
+/// A worktree of another repository that was moved in here by hand, or whose `.git`
+/// is a link, is not found as one. It leads to a record there all the same: a lock on
+/// that refuses, and without one the look did not see all of it, forced or not.
+#[cfg(unix)]
+#[test]
+fn a_nested_checkout_whose_record_names_another_place_is_not_looked_through() {
+    use std::os::unix::fs::symlink;
+    for how in ["moved", "a link to the file", "a link to the record"] {
+        let fixture = Fixture::new();
+        ignore(&fixture, "build/");
+        let outer = fixture.add_worktree("wt-outer", "outer");
+        let root = git::norm(fixture.root.path());
+        let (other, away) = (root.join("other"), root.join("away"));
+        init_repo(&other);
+        let at = away.to_str().expect("path");
+        run(&other, &["worktree", "add", "-q", "-b", "inner", at]);
+        run(&other, &["worktree", "lock", at]);
+        std::fs::create_dir_all(outer.join("build")).expect("folder");
+        let inner = outer.join("build/inner");
+        let gitfile = inner.join(".git");
+        if how == "moved" {
+            std::fs::rename(&away, &inner).expect("move");
+        } else {
+            std::fs::create_dir(&inner).expect("folder");
+            let record = git::checkout_at(&away).expect("checkout").admin;
+            let to = [away.join(".git"), record];
+            symlink(&to[usize::from(how.ends_with("record"))], &gitfile).expect("link");
+        }
+        std::fs::write(inner.join("mine.txt"), "mine").expect("edit");
+        assert_eq!(git::checkout_at(&inner), None, "{how}");
+
+        let target = entry(&outer, &fixture.repo, Some("outer"), false);
+        let clear = |force| {
+            let refused = clear_one(&target, force, &fixture.data_dir());
+            refused.expect_err("kept")
+        };
+        for force in [false, true] {
+            let refused = clear(force);
+            let named = format!("contains a locked worktree at {}", inner.display());
+            assert!(refused.starts_with(&named), "{how}, {force}: {refused}");
+        }
+        run(&other, &["worktree", "unlock", at]);
+        for force in [false, true] {
+            assert_eq!(clear(force), UNSEEN, "{how}, {force}");
+        }
+        assert!(inner.join("mine.txt").is_file() && gitfile.exists());
+    }
+}
+
+/// **Remove anyway** deletes the commits a person was shown on a branch, in the
+/// repository and under the name they saw. One that was moved to others since
+/// stays, whether that happened behind the dialog or during the clear. A checkout
+/// that went away meanwhile is no other branch.
+#[test]
+fn a_given_up_branch_is_deleted_only_at_the_commit_that_was_shown() {
+    let fixture = Fixture::new();
+    let repo = &fixture.repo;
+    let branch = "rein/sa-repointed";
+    let commit = |message: &str| {
+        let made = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", message];
+        git::run(repo, made).expect("commit-tree")
+    };
+    let (first, second) = (commit("first"), commit("second"));
+    let point = |at: &str| run(repo, &["update-ref", "refs/heads/rein/sa-repointed", at]);
+    let tip = || branch_tip(repo, branch).expect("read");
+    let gone = fixture.root.path().join("sa-repointed-gone");
+    let row = || entry(&gone, repo, Some(branch), true);
+    let clear = |row: &TrackedWorktree, force| clear_one(row, force, &fixture.data_dir());
+
+    point(&first);
+    let was_shown = row();
+    let refused = clear(&was_shown, false).expect_err("unmerged");
+    assert!(refused.contains("has unmerged commits"), "{refused}");
+    point(&second);
+    let shown = was_shown.identity.as_deref().expect("identity");
+    assert!(!super::is_as_shown(row().identity.as_deref(), shown));
+    let refused = clear(&was_shown, true).expect_err("another commit");
+    assert_eq!(refused, super::NOT_AS_SHOWN);
+    assert_eq!(tip().as_ref(), Some(&second));
+
+    // Between the last look and the delete.
+    let (target, back) = (row(), first.clone());
+    let at = repo.clone();
+    BEFORE_UPDATE_REF.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            run(&at, &["update-ref", "refs/heads/rein/sa-repointed", &back]);
+        }));
+    });
+    clear(&target, true).expect_err("moved meanwhile");
+    assert_eq!(tip().as_ref(), Some(&first));
+
+    // The checkout was shown, and somebody removed it since.
+    let linked = fixture.root.path().join("sa-was-there");
+    run(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            linked.to_str().expect("path"),
+            branch,
+        ],
+    );
+    let with_checkout = entry(&git::norm(&linked), repo, Some(branch), true).identity;
+    run(
+        repo,
+        &["worktree", "remove", linked.to_str().expect("path")],
+    );
+    let without = entry(&git::norm(&linked), repo, Some(branch), true).identity;
+    assert_ne!(with_checkout, without);
+    let shown = with_checkout.expect("identity");
+    assert!(super::is_as_shown(without.as_deref(), &shown));
+    assert!(!super::is_as_shown(None, &shown));
+
+    assert!(matches!(clear(&row(), true), Ok(ClearOne::Removed)));
+    assert_eq!(tip(), None);
+}
+
+/// What a build cloned into an ignored folder keeps a finished subagent's worktree.
+/// The person hears which clone, and can remove it where the docs say.
+#[test]
+fn a_subagents_worktree_with_a_clone_in_it_can_be_given_up_in_settings() {
+    let fixture = Fixture::new();
+    ignore(&fixture, ".build/");
+    let data = fixture.data_dir();
+    let id = "sa_0192ab3c-1d2e-7f00-8a1b-2c3d4e5f6a7b";
+    let path = crate::subagents::worktree::worktree_path(&data, id).expect("path");
+    let branch = "rein/sa-clone";
+    crate::subagents::worktree::create(&fixture.repo, &path, branch).expect("create");
+    let clone = path.join(".build/checkouts/swift-log");
+    init_repo(&clone);
+    let settled =
+        crate::subagents::worktree::settle(&data, &fixture.repo, &path, branch, false, &|| false);
+    let kept = settled.kept.expect("kept");
+    assert!(kept.contains("another git checkout at"), "{kept}");
+
+    let view = subagent_view(id, "th_parent", &path, branch, SubagentState::Completed);
+    let (rows, _) = compute(&input(&fixture, vec![view]), false);
+    let [row] = &rows[..] else {
+        panic!("{rows:?}");
+    };
+    let refused = clear_one(row, false, &data).expect_err("the clone is named");
+    let named = git::norm(&clone).display().to_string();
+    assert_eq!(refused, format!("contains another git checkout at {named}"));
+    assert!(clone.join(".git").is_dir());
+    let outcome = clear_one(row, true, &data);
+    assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+    assert!(!path.exists() && !git::branch_exists(&fixture.repo, branch));
+}
+
+/// A worktree inside goes with the one a person gives up, registration and all, so
+/// its branch is free again. One that somebody locked keeps both, and so does the
+/// repository itself.
+#[test]
+fn a_given_up_worktree_takes_the_ones_inside_unless_they_are_locked() {
+    let fixture = Fixture::new();
+    ignore(&fixture, "nested/");
+    let outer = fixture.add_worktree("wt-outer", "outer");
+    let inner = outer.join("nested/inner");
+    let at = inner.to_str().expect("path");
+    run(&fixture.repo, &["worktree", "add", "-q", "-b", "inner", at]);
+    let row = || entry(&outer, &fixture.repo, Some("outer"), false);
+    let clear = |force| clear_one(&row(), force, &fixture.data_dir());
+    let refused = clear(false).expect_err("one inside");
+    assert_eq!(refused, format!("contains another worktree at {at}"));
+    run(&fixture.repo, &["worktree", "lock", at]);
+    let refused = clear(true).expect_err("locked");
+    assert!(
+        refused.starts_with("contains a locked worktree at"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains(&format!("git worktree unlock {at}")),
+        "{refused}"
+    );
+    assert!(inner.join("README.md").is_file());
+    run(&fixture.repo, &["worktree", "unlock", at]);
+    assert!(matches!(clear(true), Ok(ClearOne::Removed)));
+    assert!(!outer.exists());
+    assert!(!registered(&fixture.repo, &outer) && !registered(&fixture.repo, &inner));
+    assert!(git::branch_exists(&fixture.repo, "inner"));
+
+    let main = fixture.root.path().join("wt-around/project");
+    let around = git::norm(fixture.root.path()).join("wt-around");
+    let elsewhere = fixture.root.path().join("elsewhere");
+    init_repo(&elsewhere);
+    let at = around.to_str().expect("path");
+    run(&elsewhere, &["worktree", "add", "-q", "-b", "around", at]);
+    std::fs::rename(&elsewhere, &main).expect("into it");
+    run(&main, &["worktree", "repair", at]);
+    let row = entry(&around, &git::norm(&main), Some("around"), false);
+    let refused = clear_one(&row, true, &fixture.data_dir()).expect_err("the repository");
+    assert!(
+        refused.starts_with("contains the repository itself at"),
+        "{refused}"
+    );
+    assert!(main.join(".git/HEAD").is_file());
+}
+
+/// Another repository's worktree inside is that repository's to give up: it would
+/// keep a record without a folder. It is named also behind an ordinary clone, which
+/// goes, in rein's folders and out of them.
+#[test]
+fn another_repositorys_worktree_inside_is_never_given_up() {
+    for in_place in [false, true] {
+        let fixture = Fixture::new();
+        ignore(&fixture, "nested/");
+        let outer = fixture.add_worktree("wt-outer", "outer");
+        // One a build made, with a worktree of its own in here: both go.
+        let clone = outer.join("nested/clone");
+        init_repo(&clone);
+        let of_clone = outer.join("nested/of-clone");
+        let at = of_clone.to_str().expect("path");
+        run(&clone, &["worktree", "add", "-q", "-b", "own", at]);
+        let other = git::norm(fixture.root.path()).join("other");
+        init_repo(&other);
+        let inner = outer.join("nested/inner");
+        let at = inner.to_str().expect("path");
+        run(&other, &["worktree", "add", "-q", "-b", "inner", at]);
+        std::fs::write(inner.join("mine.txt"), "mine").expect("edit");
+
+        let row = entry(&outer, &fixture.repo, Some("outer"), false);
+        let clear = |force| {
+            let commons = git::CommonDirs::default();
+            let plan = preflight(&row, force, &commons)?;
+            let prepared = prepare(&row, force, false, &commons)?;
+            let data = fixture.data_dir();
+            let roots = if in_place {
+                Vec::new()
+            } else {
+                fixture_trash_roots(&data)
+            };
+            execute(&row, force, &data, &roots, &plan, &prepared, &commons)
+        };
+        run(&other, &["worktree", "lock", at]);
+        for force in [false, true] {
+            let refused = clear(force).expect_err("locked there");
+            let named =
+                format!("contains a locked worktree at {at}; run `git worktree unlock {at}`");
+            assert!(refused.starts_with(&named), "{refused}");
+        }
+        run(&other, &["worktree", "unlock", at]);
+        for force in [false, true] {
+            let refused = clear(force).expect_err("registered there");
+            let named = format!("contains a worktree of another repository at {at}");
+            assert!(refused.starts_with(&named), "{refused}");
+            assert!(
+                refused.contains(&format!("worktree remove {at}")),
+                "{refused}"
+            );
+        }
+        assert!(inner.join("mine.txt").is_file() && clone.join(".git").is_dir());
+        run(&other, &["worktree", "remove", "--force", at]);
+        let outcome = clear(true);
+        assert!(matches!(outcome, Ok(ClearOne::Removed)), "{outcome:?}");
+        assert!(!outer.exists() && !registered(&fixture.repo, &outer));
+    }
+}
+
+/// What the look for another repository's worktree could not see is given up only by
+/// a person who read that: the first removal that hits its limit says so, forced or
+/// not, and goes ahead once that very answer is confirmed. A worktree it does find
+/// stays then, too. Empty folders cost time as well.
+#[tokio::test]
+async fn what_a_scan_could_not_see_goes_only_once_a_person_read_that() {
+    let fixture = Fixture::new();
+    ignore(&fixture, "build/");
+    let (tracker, _threads, _subagents) = managers(&fixture, Vec::new()).await;
+    let outer = fixture.add_worktree("wt-outer", "outer");
+    let other = git::norm(fixture.root.path()).join("other");
+    init_repo(&other);
+    std::fs::create_dir_all(outer.join("build/empty/one/two")).expect("folders");
+    let inner = outer.join("build/inner");
+    let at = inner.to_str().expect("path");
+    run(&other, &["worktree", "add", "-q", "-b", "inner", at]);
+    run(&other, &["worktree", "lock", at]);
+
+    // Only empty folders: the limit counts there, too.
+    let common = git::common_dir(&fixture.repo, Duration::from_secs(30)).expect("common");
+    let empty = outer.join("build/empty");
+    let look = |limit| super::verify_no_foreign_worktree(&empty, &common, limit);
+    assert_eq!(look(Duration::ZERO), Ok(false));
+    assert_eq!(look(Duration::from_secs(30)), Ok(true));
+
+    let commons = git::CommonDirs::default();
+    let row = entry(&outer, &fixture.repo, Some("outer"), false);
+    let clear = |force, unseen, limit| {
+        NESTED_SCAN_LIMIT.with(|slot| slot.set(limit));
+        let prepared = prepare(&row, force, unseen, &commons);
+        NESTED_SCAN_LIMIT.with(|slot| slot.set(None));
+        prepared.map(|prepared| prepared.unseen)
+    };
+    let short = Some(Duration::ZERO);
+    for force in [false, true] {
+        assert_eq!(
+            clear(force, false, short),
+            Err(UNSEEN.to_owned()),
+            "{force}"
+        );
+    }
+    assert_eq!(clear(true, true, short), Ok(true));
+    let named = clear(true, true, None).expect_err("it is locked there");
+    assert!(
+        named.starts_with("contains a locked worktree at"),
+        "{named}"
+    );
+
+    // The answer travels in the identity, which only the one who read it has.
+    run(&other, &["worktree", "unlock", at]);
+    run(&other, &["worktree", "remove", "--force", at]);
+    let path = outer.to_string_lossy().into_owned();
+    let store = &tracker.inner.store;
+    let (repo, origin) = (fixture.repo.to_string_lossy(), WorktreeOrigin::Harness);
+    let noted = store.record(
+        &path,
+        &repo,
+        Some("outer"),
+        origin,
+        "th_1",
+        None,
+        Utc::now(),
+    );
+    noted.await.expect("record");
+    let shown = shown(&tracker.list().await[0]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| {
+            let to = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(outer.join("build/empty"), to).expect("chmod");
+        };
+        mode(0o000);
+        // Root reads it all the same.
+        if std::fs::read_dir(outer.join("build/empty")).is_err() {
+            let paths = Some(vec![path.clone()]);
+            let refused = tracker.clear(paths.clone(), true, false, &shown).await;
+            let [skipped] = &refused.skipped[..] else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(skipped.reason, UNSEEN);
+            let read = skipped.identity.clone().expect("identity");
+            assert_ne!(Some(&read), shown.get(&path));
+            let again = tracker.clear(paths.clone(), true, false, &shown).await;
+            assert_eq!(again.skipped[0].reason, UNSEEN, "not read yet");
+            let read = [(path.clone(), read)].into();
+            let plain = tracker.clear(paths.clone(), false, false, &read).await;
+            assert_eq!(plain.skipped[0].reason, UNSEEN, "nothing was given up");
+            mode(0o755);
+            let outcome = tracker.clear(paths, true, false, &read).await;
+            assert_eq!(outcome.removed, [path.as_str()], "{outcome:?}");
+            return;
+        }
+        mode(0o755);
+    }
+    let read = shown
+        .into_iter()
+        .map(|(at, id)| (at, id + super::UNSEEN_SHOWN));
+    let outcome = tracker
+        .clear(Some(vec![path.clone()]), true, false, &read.collect())
+        .await;
+    assert_eq!(outcome.removed, [path.as_str()], "{outcome:?}");
+}
+
+/// Rein deletes a branch it made only at the commit it gives up, whatever happens
+/// between its last look and git's delete, and never one that is in use.
+#[test]
+fn a_branch_rein_made_goes_only_at_the_commit_it_gives_up() {
+    let fixture = Fixture::new();
+    let repo = &fixture.repo;
+    let read = |args: &[&str]| git::run(repo, args).expect("git");
+    let first = read(&["rev-parse", "HEAD"]);
+    let second = read(&["commit-tree", "-p", "HEAD", "-m", "newer", "HEAD^{tree}"]);
+    run(repo, &["branch", "made", &first]);
+    let delete = |sha: &str| super::delete_branch_at(repo, "made", sha);
+    delete(&second).expect("somebody's by now");
+    assert_eq!(read(&["rev-parse", "refs/heads/made"]), first);
+    let (at, newer) = (repo.clone(), second.clone());
+    BEFORE_UPDATE_REF.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            run(&at, &["update-ref", "refs/heads/made", &newer]);
+        }));
+    });
+    delete(&first).expect("somebody's by now");
+    assert_eq!(read(&["rev-parse", "refs/heads/made"]), second);
+
+    run(
+        repo,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/made"],
+    );
+    super::delete_branch_at(repo, "alias", &second).expect_err("symbolic");
+    let holder = fixture.add_worktree("wt-holder", "held");
+    let held = read(&["rev-parse", "refs/heads/held"]);
+    super::delete_branch_at(repo, "held", &held).expect_err("checked out");
+    run(&holder, &["checkout", "-q", "--detach"]);
+    let admin = git::checkout_at(&holder).expect("checkout").admin;
+    std::fs::create_dir(admin.join("rebase-merge")).expect("rebase");
+    std::fs::write(admin.join("rebase-merge/head-name"), "refs/heads/held\n").expect("name");
+    super::delete_branch_at(repo, "held", &held).expect_err("a rebase has it");
+    assert_eq!(read(&["rev-parse", "refs/heads/held"]), held);
+    delete(&second).expect("free");
+    assert!(!git::branch_exists(repo, "made"));
+}
+
+/// What a create that failed leaves is nobody's: no thread and no subagent has it.
+/// Settings lists it all the same, and it can be removed there.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_a_failed_create_leaves_is_listed_and_can_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let hook = fixture.repo.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().expect("hooks")).expect("hooks");
+    std::fs::write(&hook, "#!/bin/sh\necho mine > notes.md\nexit 1\n").expect("hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let (tracker, _threads, _subagents) = managers(&fixture, Vec::new()).await;
+    let data = fixture.data_dir();
+    let error = super::create::create_blocking(
+        &fixture.repo,
+        &rein_protocol::WorktreeRequest::Named("feat/left".into()),
+        "",
+        &Default::default(),
+        &data,
+        None,
+    )
+    .expect_err("the hook fails");
+    assert!(error.contains("notes.md"), "{error}");
+    assert!(error.contains("Settings → Worktrees"), "{error}");
+    let id = "sa_0192ab3c-1d2e-7f00-8a1b-2c3d4e5f6a7b";
+    let child = crate::subagents::worktree::worktree_path(&data, id).expect("path");
+    let error = crate::subagents::worktree::create(&fixture.repo, &child, "rein/sa-left")
+        .expect_err("the hook fails");
+    assert!(error.contains("Settings → Worktrees"), "{error}");
+    std::fs::remove_file(&hook).expect("no more hook");
+
+    // A start finds the file still there, and lists them again.
+    assert!(super::create::sweep_pending(&data, &[]).is_empty());
+    let leftovers = tracker.list().await;
+    assert!(
+        leftovers
+            .iter()
+            .all(|row| !super::thread_workspace(row, &[])),
+        "no thread keeps them from Clear all: {leftovers:?}"
+    );
+    tracker.invalidate_listing();
+    let rows = tracker.list().await;
+    let branches: std::collections::BTreeSet<_> = rows
+        .iter()
+        .filter_map(|row| row.branch.as_deref())
+        .collect();
+    let expected = std::collections::BTreeSet::from(["feat/left", "rein/sa-left"]);
+    assert_eq!(branches, expected, "{rows:?}");
+    for row in &rows {
+        let paths = Some(vec![row.path.clone()]);
+        let refused = tracker
+            .clear(paths.clone(), false, false, &shown(row))
+            .await;
+        assert_eq!(refused.skipped[0].reason, "has uncommitted changes");
+        assert!(Path::new(&row.path).join("notes.md").is_file());
+        let outcome = tracker.clear(paths, true, false, &shown(row)).await;
+        assert_eq!(outcome.removed, [row.path.as_str()], "{outcome:?}");
+        assert!(!Path::new(&row.path).exists());
+    }
+    assert!(tracker.list().await.is_empty());
+    super::create::sweep_pending(&data, &[]);
+    assert!(super::create::left_behind(&data).is_empty());
 }

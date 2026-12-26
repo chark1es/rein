@@ -102,7 +102,20 @@ existing relay connection and is separate from the Noise-encrypted session.
 A finished turn is classified by its own status, not by the agent state it lands
 in. A turn you stopped yourself (`Interrupted`) does not alert. A usage, token or
 turn limit that auto-resume will not continue asks you to come back with the
-`limit` state; a limit that auto-resume is already handling stays quiet.
+`limit` state; a limit that auto-resume is already handling stays quiet. While a
+thread is snoozed, its finished turns do not alert and its turns start no Live
+Update; an approval, a question, a failure or a limit still does. A phone that
+was told the turn is working or waiting (the thread was snoozed after it started,
+or asked for you while snoozed) gets that turn's `completed` as well, because
+nothing else would take the entry off its screen. Answering the question or
+approval does not put a snoozed thread back to `working`.
+
+The daemon keeps this across a restart: it remembers which threads your phones
+show, so the end of a turn it goes on with still reaches them. A turn a restart cut
+short that rein does not continue by itself (the thread is snoozed, or its agent
+cannot resume) is sent as `failed`, because it waits for you to press
+**Continue**; a finish held back until a background task ended is sent as
+`completed`.
 
 Connect stores the last transition delivered per (user, thread), keyed by the
 transition id. A replay of one frame never alerts twice, while a later
@@ -159,8 +172,8 @@ thread. Every time the app receives the daemon's thread list, the first one
 after a cold start included, it tells the phone which of that machine's threads
 are not running, and the phone removes their ongoing notifications. A thread
 the list does not name is left alone, since it may be running on another of
-your machines. So an entry left by a Stop, a grouped finish, or a turn that
-ended while the app was closed goes away as soon as the app is open and
+your machines. So an entry left by a Stop, a
+grouped finish, or a turn that ended while the app was closed goes away as soon as the app is open and
 connected to that thread's machine. Opening a thread,
 or returning to the app while that thread is on screen, removes its entry too.
 

@@ -21,6 +21,8 @@
 //! "look at and lightly edit the file the agent touched".
 
 mod checkpoint;
+mod download;
+mod find;
 pub mod git;
 pub mod git_diff;
 mod guard;
@@ -48,6 +50,8 @@ use rein_protocol::{
 };
 use tokio::sync::mpsc;
 
+pub use download::{Download, MAX_DOWNLOAD_BYTES};
+pub use find::FoundFiles;
 pub use paths::{
     FRAME_HEADROOM_BYTES, FsError, MAX_ENTRIES, MAX_INLINE_BYTES, MAX_READ_BYTES,
     MAX_RESPONSE_BYTES, MAX_WRITE_BYTES, ResolveMode, normalize_relative, relative_of,
@@ -90,6 +94,11 @@ pub struct FsService {
     /// by every listing it covers (ADR-125). Exact: a listing never gets
     /// badges from a status that began before it arrived.
     statuses: Arc<Coalescer<PathBuf, Arc<git::StatusMap>>>,
+    /// The file lists names are looked up in (ADR-256).
+    files: Arc<find::FileLists>,
+    /// One walk per workspace at a time for them. `None` is a walk that
+    /// failed, which answers nobody after it.
+    file_walks: Arc<Coalescer<PathBuf, Option<Arc<find::FileList>>>>,
 }
 
 /// How long a folder listing waits for its git status badges. Past it the
@@ -113,6 +122,9 @@ impl FsService {
             audit_lock: Mutex::new(()),
             search_seq: AtomicU64::new(0),
             statuses: Arc::new(Coalescer::new(Duration::ZERO, 64)),
+            files: Arc::default(),
+            // The kept lists hold the answers; this only joins callers.
+            file_walks: Arc::new(Coalescer::new(Duration::ZERO, 1)),
         })
     }
 
@@ -878,8 +890,8 @@ impl FsService {
         max_results: Option<u32>,
     ) -> Result<(String, mpsc::Receiver<FsSearchBatch>), FsError> {
         let root = self.workspace(workspace)?;
-        let query = query.trim();
-        if query.is_empty() {
+        // Spaces around the query are part of what is looked for.
+        if query.trim().is_empty() {
             return Err(FsError::Invalid("search query is empty".into()));
         }
         let id = self.search_seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -896,6 +908,59 @@ impl FsService {
         };
         let rx = search::spawn(&search_id, options)?;
         Ok((search_id, rx))
+    }
+
+    /// The files of a workspace whose path matches `query`, best first.
+    pub async fn find_files(
+        self: &Arc<Self>,
+        workspace: String,
+        query: String,
+        limit: u32,
+    ) -> Result<FoundFiles, FsError> {
+        let this = Arc::clone(self);
+        let root = blocking(move || this.workspace(&workspace)).await?;
+        let list = match self.files.get(&root) {
+            Some(list) => list,
+            None => self.walk_files(root).await?,
+        };
+        blocking(move || Ok(list.find(&query, limit as usize))).await
+    }
+
+    /// Walks `root` for [`Self::find_files`], once for everyone waiting.
+    async fn walk_files(self: &Arc<Self>, root: PathBuf) -> Result<Arc<find::FileList>, FsError> {
+        let this = Arc::clone(self);
+        let target = root.clone();
+        self.file_walks
+            .get_within(root, None, move || {
+                let this = Arc::clone(&this);
+                let root = target.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        // A caller that waited for a walk started before it
+                        // arrived finds that walk's list here.
+                        this.files
+                            .get(&root)
+                            .unwrap_or_else(|| this.files.walk(&root, this.watcher.subscribe()))
+                    })
+                    .await
+                    .ok()
+                }
+            })
+            .await
+            .flatten()
+            .ok_or_else(|| FsError::Io("the workspace's files could not be listed".into()))
+    }
+
+    /// Opens one file to be sent as it is, up to [`MAX_DOWNLOAD_BYTES`].
+    ///
+    /// The path is resolved exactly as [`Self::read`] resolves it.
+    pub fn open_download(&self, workspace: &str, rel: &str) -> Result<Download, FsError> {
+        let root = self.workspace(workspace)?;
+        let path = resolve_inside(&root, rel, ResolveMode::Existing)?;
+        if !path.is_file() {
+            return Err(FsError::Invalid(format!("{rel:?} is not a file")));
+        }
+        Download::open(&path, MAX_DOWNLOAD_BYTES)
     }
 
     // ------------------------------------------------------------------

@@ -119,6 +119,10 @@ function CommandInput({
           compact ? "text-base" : "text-base phone:text-lg",
           className,
         )}
+        // A search is never prose: a phone's keyboard must not correct it.
+        spellCheck={false}
+        autoCapitalize="none"
+        autoCorrect="off"
         {...props}
       />
       {trailing}

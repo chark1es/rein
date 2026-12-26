@@ -394,6 +394,8 @@ function SignInPromptView({
               value={code}
               autoComplete="off"
               spellCheck={false}
+              autoCapitalize="none"
+              autoCorrect="off"
               onChange={(event) => setCode(event.target.value)}
             />
             <button type="submit" className="q-btn secondary" disabled={sending || !code.trim()}>

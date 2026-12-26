@@ -81,6 +81,17 @@ describe("the local daemon's state from the desktop shell", () => {
     );
   });
 
+  it("says a damaged file is kept, and where it is when the shell knows", () => {
+    showDaemonState({ failure: "damaged_data", folder: "/home/ada/.local/share/rein" });
+    const shown = toast.push.mock.calls[0]?.[0];
+    expect(shown.variant).toBe("error");
+    expect(shown.ttlMs).toBe(Number.POSITIVE_INFINITY);
+    expect(shown.description).toContain("/home/ada/.local/share/rein");
+    expect(shown.description).toContain("events.db-wal");
+    showDaemonState({ failure: "damaged_data" });
+    expect(toast.push.mock.calls[1]?.[0].description).toBeTruthy();
+  });
+
   it("ignores a shell without the command", async () => {
     invoke.mockImplementation(async (command: string) => {
       if (command === "plugin:event|listen") return 7;

@@ -3,12 +3,14 @@
 //! Pure std, so the tests run without Tauri. A download streams into
 //! `<dir>/rein-<version>.part` and becomes `rein-<version>.update` once it is
 //! complete and verified; memory holds only its path until the install reads
-//! it back (t3code keeps its installer on disk the same way). Files from an
-//! earlier run are pruned at startup, and a newer download replaces the older
-//! one's file.
+//! it back (t3code keeps its installer on disk the same way). A verified file
+//! outlives the app, so a relaunch without installing does not download it
+//! again (it is verified again first); anything else from an earlier run is
+//! removed at startup, and a finished download removes every other one, also
+//! those an earlier run left.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
 /// Chunks are buffered to this size before they reach the disk.
@@ -50,17 +52,41 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Removes every file in `dir` but `keep`. A missing folder is fine.
-pub fn prune(dir: &Path, keep: Option<&Path>) {
+/// The version a finished download at `path` is of; `None` for any other
+/// file.
+fn ready_version(path: &Path) -> Option<&str> {
+    path.file_name()?
+        .to_str()?
+        .strip_prefix("rein-")?
+        .strip_suffix(".update")
+}
+
+/// Removes every file in `dir` but the finished downloads whose version is
+/// still `wanted`. A missing folder is fine.
+pub fn prune(dir: &Path, wanted: impl Fn(&str) -> bool) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if Some(path.as_path()) == keep || !path.is_file() {
+        if ready_version(&path).is_some_and(&wanted) || !path.is_file() {
             continue;
         }
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Removes the finished downloads in `dir` that are not in `keep`, and no
+/// other file. A missing folder is fine.
+pub fn prune_finished(dir: &Path, keep: &[PathBuf]) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if ready_version(&path).is_some() && path.is_file() && !keep.contains(&path) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -117,6 +143,17 @@ impl PartFile {
             Some(writer) => writer.write_all(chunk),
             None => Err(io::Error::other("the download file is closed")),
         }
+    }
+
+    /// Drops everything written so far, to write the file from its start.
+    pub fn restart(&mut self) -> io::Result<()> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the download file is closed"))?;
+        // Writes out what is buffered first, then goes.
+        writer.rewind()?;
+        writer.get_mut().set_len(0)
     }
 
     /// Flushes, syncs and closes the file. The caller verifies it and then
@@ -383,21 +420,63 @@ mod tests {
     }
 
     #[test]
-    fn prune_keeps_only_the_current_download() {
+    fn a_download_that_starts_over_keeps_nothing_of_the_first_try() {
         let dir = tempfile::tempdir().unwrap();
-        let old = ready_path(dir.path(), "1.3.0");
-        let new = ready_path(dir.path(), "1.4.0");
-        let stray = part_path(dir.path(), "1.4.0");
-        for path in [&old, &new, &stray] {
+        let mut part = PartFile::create(part_path(dir.path(), "1.3.0")).unwrap();
+        // More than the buffer holds, so some of it is on disk already.
+        part.write(&vec![1; WRITE_BUFFER + 10]).unwrap();
+        part.write(b"tail").unwrap();
+        part.restart().unwrap();
+        part.write(b"whole").unwrap();
+        let ready = ready_path(dir.path(), "1.3.0");
+        part.finish().unwrap().publish(&ready).unwrap();
+        assert_eq!(std::fs::read(&ready).unwrap(), b"whole");
+    }
+
+    #[test]
+    fn a_launch_keeps_only_downloads_it_could_still_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = ready_path(dir.path(), "1.3.0");
+        let running = ready_path(dir.path(), "1.4.0");
+        let newer = ready_path(dir.path(), "1.5.0");
+        let part = part_path(dir.path(), "1.5.0");
+        let stray = dir.path().join("notes.txt");
+        for path in [&older, &running, &newer, &part, &stray] {
             std::fs::write(path, b"x").unwrap();
         }
-        prune(dir.path(), Some(&new));
-        assert!(new.exists());
-        assert!(!old.exists());
-        assert!(!stray.exists());
-        prune(dir.path(), None);
-        assert!(!new.exists(), "startup clears everything");
-        prune(&dir.path().join("missing"), None);
+        prune(dir.path(), |version| {
+            crate::update_machine::is_newer(version, "1.4.0")
+        });
+        assert!(newer.exists());
+        for gone in [&older, &running, &part, &stray] {
+            assert!(!gone.exists(), "{}", gone.display());
+        }
+        prune(dir.path(), |_| false);
+        assert!(!newer.exists());
+        prune(&dir.path().join("missing"), |_| true);
+    }
+
+    #[test]
+    fn a_finished_download_leaves_no_other_one_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1.4.0 runs; 1.5.0 was downloaded and never installed.
+        let skipped = ready_path(dir.path(), "1.5.0");
+        let ready = ready_path(dir.path(), "1.6.0");
+        let offered = ready_path(dir.path(), "1.7.0");
+        let part = part_path(dir.path(), "1.7.0");
+        let stray = dir.path().join("notes.update");
+        for path in [&skipped, &ready, &offered, &part, &stray] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let folder = ready_path(dir.path(), "1.3.0");
+        std::fs::create_dir(&folder).unwrap();
+        // Both are newer than what runs, so a launch keeps them.
+        prune_finished(dir.path(), &[ready.clone(), offered.clone()]);
+        assert!(!skipped.exists());
+        for kept in [&ready, &offered, &part, &stray, &folder] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        prune_finished(&dir.path().join("missing"), &[]);
     }
 
     #[test]

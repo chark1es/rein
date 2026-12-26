@@ -1,7 +1,8 @@
 //! GitHub (github.com and GitHub Enterprise Server) client.
 //!
-//! REST handles listing, detail, diffs, comments and checks. GraphQL is used
-//! for review threads because REST exposes flat inline comments with no thread
+//! REST handles listing, detail, diffs, comments and checks. GraphQL adds the
+//! review and check state the REST PR lists leave out, and is used for review
+//! threads because REST exposes flat inline comments with no thread
 //! id and no resolved flag; the GraphQL `reviewThreads` connection has both.
 //! If GraphQL is unavailable (very old GHES), the client falls back to grouping
 //! REST comments by reply chain.
@@ -21,9 +22,9 @@ use serde_json::{Value, json};
 use url::form_urlencoded;
 
 use crate::common::{
-    RequiredSyntax, duration_ms, end_times, finish_checks, github_check_status, lenient_datetime,
-    map_commit_gh_like, mark_required, optional_text, parse_datetime, parse_optional_datetime,
-    text, validate_repo,
+    RequiredSyntax, aggregate_review, duration_ms, end_times, finish_checks, github_check_status,
+    latest_verdicts, lenient_datetime, map_commit_gh_like, mark_required, optional_deadline,
+    optional_read, optional_text, parse_datetime, parse_optional_datetime, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, auth_header, next_link};
@@ -112,9 +113,11 @@ impl GitHubClient {
             let response = self.http.request(Method::GET, &current, None, true).await?;
             let following = self.http.next_page(&response.headers, &current)?;
             let value = self.http.json(response)?;
-            let Some(array) = value.as_array() else {
-                break;
-            };
+            // Not the end of the list: a watch would take every row that is
+            // missing here for a new one on the next read.
+            let array = value
+                .as_array()
+                .ok_or_else(|| ForgeError::Parse("GitHub returned no list".into()))?;
             values.extend(array.iter().cloned());
             next = following;
         }
@@ -169,7 +172,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
               createdAt
               updatedAt
               url
-              author { login }
+              author { __typename login }
               replyTo { id }
             }
           }
@@ -247,6 +250,58 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
             cursor = Some(next);
         }
         Ok(Some((threads, truncated)))
+    }
+
+    /// Fills in what the REST lists leave out of a row: how its review and
+    /// its checks stand and, for a search result, its branches.
+    ///
+    /// Best effort. When GraphQL refuses, fails or takes too long, the rows
+    /// stay as REST gave them, with those facts unknown. GraphQL has a quota
+    /// of its own: a wait for it that does not fit is refused at once.
+    async fn fill_list_rows(&self, repo: &ForgeRepoRef, prs: &mut [ForgePrSummary]) {
+        if prs.is_empty() {
+            return;
+        }
+        let rows: String = prs
+            .iter()
+            .map(|pr| format!("p{0}: pullRequest(number: {0}) {{ ...row }}\n", pr.number))
+            .collect();
+        let query = format!(
+            r#"
+query($owner: String!, $repo: String!) {{
+  repository(owner: $owner, name: $repo) {{
+{rows}  }}
+}}
+fragment row on PullRequest {{
+  headRefName
+  headRefOid
+  baseRefName
+  reviewDecision
+  latestOpinionatedReviews(first: 20) {{ nodes {{ state }} }}
+  commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }}
+}}"#
+        );
+        let body = json!({
+            "query": query,
+            "variables": { "owner": repo.owner, "repo": repo.repo }
+        });
+        let value = match self
+            .http
+            .post_json_within(&self.graphql, &body, crate::common::OPTIONAL_READS)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::debug!(%error, "GitHub PR rows stay without review and check state");
+                return;
+            }
+        };
+        for pr in prs {
+            let row = &value["data"]["repository"][format!("p{}", pr.number)];
+            if row.is_object() {
+                fill_list_row(pr, row);
+            }
+        }
     }
 
     fn fallback_threads(comments: &[Value]) -> Vec<ForgeReviewThread> {
@@ -648,7 +703,7 @@ impl Forge for GitHubClient {
             }
         };
         let value = self.get_json(&url).await?;
-        if search {
+        let mut page = if search {
             let items = value["items"]
                 .as_array()
                 .ok_or_else(|| ForgeError::Parse("GitHub search returned no items".into()))?;
@@ -657,11 +712,11 @@ impl Forge for GitHubClient {
                 .iter()
                 .filter_map(|item| map_search_item(repo, item))
                 .collect::<Vec<_>>();
-            Ok(PrPage {
+            PrPage {
                 has_more: total > u64::from(page) * 50,
                 prs,
                 page,
-            })
+            }
         } else {
             let items = value
                 .as_array()
@@ -670,19 +725,25 @@ impl Forge for GitHubClient {
                 .iter()
                 .filter_map(|item| map_pr_summary(repo, item))
                 .collect::<Vec<_>>();
-            Ok(PrPage {
+            PrPage {
                 has_more: items.len() == 50,
                 prs,
                 page,
-            })
+            }
+        };
+        // A branch lookup only asks whether a PR exists.
+        if !matches!(filter, ForgePrFilter::ByBranch { .. }) {
+            self.fill_list_rows(repo, &mut page.prs).await;
         }
+        Ok(page)
     }
 
     async fn get_pr(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePullRequest> {
         validate_repo(repo)?;
         let value = self.fetch_pr(repo, number).await?;
         let mut pr = map_pr_detail(repo, &value)?;
-        pr.reviewers = self.fetch_reviews(repo, number).await.unwrap_or_default();
+        let reviews = optional_read(optional_deadline(), self.fetch_reviews(repo, number)).await;
+        pr.reviewers = latest_verdicts(reviews.and_then(Result::ok).unwrap_or_default());
         pr.summary.review = aggregate_review(&pr.reviewers);
         Ok(pr)
     }
@@ -1084,6 +1145,41 @@ pub(crate) fn map_search_item(repo: &ForgeRepoRef, value: &Value) -> Option<Forg
     })
 }
 
+/// Puts one PR's GraphQL answer on its list row.
+fn fill_list_row(pr: &mut ForgePrSummary, row: &Value) {
+    if pr.head_branch.is_empty() {
+        pr.head_branch = text(row, "headRefName");
+    }
+    if pr.base_branch.is_empty() {
+        pr.base_branch = text(row, "baseRefName");
+    }
+    if pr.head_sha.is_none() {
+        pr.head_sha = optional_text(row, "headRefOid");
+    }
+    pr.review = match row["reviewDecision"].as_str() {
+        Some("APPROVED") => ForgeReviewState::Approved,
+        Some("CHANGES_REQUESTED") => ForgeReviewState::ChangesRequested,
+        Some(_) => ForgeReviewState::Pending,
+        // GitHub decides nothing on a branch that needs no review; the
+        // reviewers' own verdicts still stand.
+        None => aggregate_review(
+            &row["latestOpinionatedReviews"]["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(map_review)
+                .collect::<Vec<_>>(),
+        ),
+    };
+    let rollup = &row["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
+    pr.checks = match rollup.as_str() {
+        Some("SUCCESS") => ForgeChecksState::Passing,
+        Some("FAILURE" | "ERROR") => ForgeChecksState::Failing,
+        Some("PENDING" | "EXPECTED") => ForgeChecksState::Pending,
+        _ => ForgeChecksState::Unknown,
+    };
+}
+
 fn map_pr_detail(repo: &ForgeRepoRef, value: &Value) -> Result<ForgePullRequest> {
     let summary = map_pr_summary(repo, value)
         .ok_or_else(|| ForgeError::Parse("GitHub returned an incomplete PR".into()))?;
@@ -1193,6 +1289,17 @@ fn map_review_comment(value: &Value) -> Option<ForgeReviewComment> {
     })
 }
 
+/// A GraphQL actor's login as REST spells it: GraphQL drops the `[bot]` that
+/// marks an app's account.
+fn graphql_login(actor: &Value) -> String {
+    let login = text(actor, "login");
+    if actor["__typename"] == "Bot" && !login.ends_with("[bot]") {
+        format!("{login}[bot]")
+    } else {
+        login
+    }
+}
+
 fn map_review_thread(value: &Value) -> Option<ForgeReviewThread> {
     let side = match value["diffSide"].as_str() {
         Some("LEFT") => ForgeDiffSide::Left,
@@ -1210,7 +1317,7 @@ fn map_review_thread(value: &Value) -> Option<ForgeReviewThread> {
             Some(ForgeReviewComment {
                 comment_id,
                 thread_id: optional_text(value, "id"),
-                author: text(&comment["author"], "login"),
+                author: graphql_login(&comment["author"]),
                 body: text(comment, "body"),
                 created_at: parse_datetime(&comment["createdAt"], "createdAt").ok()?,
                 updated_at: parse_optional_datetime(comment.get("updatedAt"), "updatedAt")
@@ -1263,27 +1370,6 @@ fn map_review(value: &Value) -> Option<ForgeReview> {
             .flatten(),
         body: optional_text(value, "body").filter(|body| !body.is_empty()),
     })
-}
-
-fn aggregate_review(reviews: &[ForgeReview]) -> ForgeReviewState {
-    if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::ChangesRequested)
-    {
-        ForgeReviewState::ChangesRequested
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Approved)
-    {
-        ForgeReviewState::Approved
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Commented)
-    {
-        ForgeReviewState::Commented
-    } else {
-        ForgeReviewState::Pending
-    }
 }
 
 fn map_check_run(value: &Value) -> ForgeCheck {

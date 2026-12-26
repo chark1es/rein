@@ -21,13 +21,14 @@
 
 pub mod create;
 pub(crate) mod git;
+pub(crate) mod ownership;
 pub mod settings;
 mod store;
 #[cfg(test)]
 mod tests;
 pub(crate) mod trash;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -112,12 +113,17 @@ struct Inner {
     /// Thread id to the main worktree of its repository and the top level of
     /// its own checkout.
     thread_repos: std::sync::Mutex<HashMap<String, ThreadRepo>>,
+    /// Threads whose checkout is being noted after a turn, and whether another
+    /// turn ended meanwhile (see [`Inner::note_checkout_aside`]).
+    noting: std::sync::Mutex<HashMap<ThreadId, bool>>,
     /// Last persisted write per (worktree, thread).
     recent: std::sync::Mutex<HashMap<(String, String), Instant>>,
     /// Serialises clears so two requests cannot race on one directory.
     clear_lock: Mutex<()>,
     /// Scheduled tasks whose threads keep their worktrees through a clear.
     schedules: std::sync::Mutex<Option<Arc<crate::schedules::ScheduleService>>>,
+    /// The daemon's terminals: a clear ends the idle ones in its checkout.
+    terminals: std::sync::Mutex<Option<Arc<crate::terminal::TerminalManager>>>,
     watcher: std::sync::Mutex<Option<JoinHandle<()>>>,
     /// This machine's worktree settings, for the location a clear's trash
     /// folder may sit in (ADR-208).
@@ -367,12 +373,54 @@ struct Candidate {
     last_seen: DateTime<Utc>,
 }
 
+/// Tells the threads from before the token of their worktree was recorded when
+/// it was made: rein noted each one in `worktrees.db` right after it made it
+/// (ADR-264). Their forks and side chats learn it from them.
+///
+/// Before anything at startup asks whose a worktree is, or starts a turn: a
+/// thread that does not know its own yet would be refused, or take it for
+/// another one in its place.
+///
+/// A clear forgets the row, so one that names the thread is about the worktree
+/// it got. The branch in it is the thread's only while no other thread is named,
+/// since any of them may have written it.
+pub(crate) async fn tell_older_threads(threads: &ThreadManager, data_dir: &Path) {
+    let stored = match WorktreeStore::connect(data_dir.join("worktrees.db")).await {
+        Ok(store) => store.load().await,
+        Err(error) => Err(error),
+    };
+    let stored = match stored {
+        Ok(stored) => stored,
+        Err(error) => {
+            tracing::warn!(%error, "could not load worktree observations");
+            Vec::new()
+        }
+    };
+    for worktree in stored {
+        if worktree.origin != WorktreeOrigin::Thread {
+            continue;
+        }
+        let branch = match worktree.accesses.as_slice() {
+            [_] => worktree.branch.as_deref(),
+            _ => None,
+        };
+        for access in &worktree.accesses {
+            let thread_id = ThreadId::new(&access.thread_id);
+            threads
+                .note_minted(&thread_id, &worktree.path, access.last_seen, branch)
+                .await;
+        }
+    }
+    threads.note_forked_checkouts().await;
+}
+
 /// Finishes the rollback of creates that never reached a thread.
 ///
-/// Runs before the tracker starts serving, so a checkout left by a shutdown is
-/// gone before anything can show it. A thread already using the checkout keeps
-/// it: the sweep drops that create's record without touching the worktree.
-async fn sweep_unfinished_creates(threads: &Arc<ThreadManager>, data_dir: &Path) {
+/// Runs once the threads are read, and before anything at startup can start a
+/// turn, a subagent's run or another create: a checkout that is in use, or about
+/// to be, is then the workspace of a thread that is known here. That thread keeps
+/// it: the sweep drops the record without touching the worktree.
+pub(crate) async fn sweep_unfinished_creates(threads: &ThreadManager, data_dir: &Path) {
     let in_use = threads.workspace_paths().await;
     let data_dir = data_dir.to_path_buf();
     let swept = tokio::task::spawn_blocking(move || {
@@ -403,7 +451,6 @@ impl WorktreeTracker {
         let store = WorktreeStore::connect(data_dir.join("worktrees.db"))
             .await
             .map_err(|error| WorktreeError::Store(error.to_string()))?;
-        sweep_unfinished_creates(&threads, &data_dir).await;
         // Checkouts a clear moved aside before this daemon stopped (ADR-208).
         trash::sweep(std::slice::from_ref(&data_dir));
         Ok(Self::with_store(threads, subagents, data_dir, store))
@@ -418,7 +465,6 @@ impl WorktreeTracker {
         let store = WorktreeStore::in_memory()
             .await
             .map_err(|error| WorktreeError::Store(error.to_string()))?;
-        sweep_unfinished_creates(&threads, &data_dir).await;
         Ok(Self::with_store(threads, subagents, data_dir, store))
     }
 
@@ -439,9 +485,11 @@ impl WorktreeTracker {
                 snapshots: std::sync::Mutex::new(HashMap::new()),
                 repo_cache: RepoCaches::default(),
                 thread_repos: std::sync::Mutex::new(HashMap::new()),
+                noting: std::sync::Mutex::new(HashMap::new()),
                 recent: std::sync::Mutex::new(HashMap::new()),
                 clear_lock: Mutex::new(()),
                 schedules: std::sync::Mutex::new(None),
+                terminals: std::sync::Mutex::new(None),
                 watcher: std::sync::Mutex::new(None),
                 settings: std::sync::Mutex::new(None),
                 closed: AtomicBool::new(false),
@@ -470,6 +518,12 @@ impl WorktreeTracker {
         *lock(&self.inner.schedules) = Some(service);
     }
 
+    /// Installs the terminals, so a clear can end the shells left at their
+    /// prompt in the checkout it removes (ADR-258).
+    pub fn set_terminals(&self, terminals: Arc<crate::terminal::TerminalManager>) {
+        *lock(&self.inner.terminals) = Some(terminals);
+    }
+
     /// Starts the observation watcher over the thread event stream.
     pub fn start(&self) {
         let mut slot = lock(&self.inner.watcher);
@@ -492,7 +546,7 @@ impl WorktreeTracker {
                     return;
                 }
                 match item {
-                    Ok(event) => inner.handle_wire(event).await,
+                    Ok(event) => inner.observe(event, git::OBSERVATION_GIT_TIMEOUT).await,
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
                         tracing::debug!(missed, "worktree watcher skipped thread events");
                     }
@@ -528,13 +582,7 @@ impl WorktreeTracker {
                 if repo == worktree {
                     return None;
                 }
-                let branch = git::run_with_timeout(
-                    &worktree,
-                    ["symbolic-ref", "--quiet", "--short", "HEAD"],
-                    GIT_BUDGET,
-                )
-                .ok()
-                .filter(|branch| !branch.is_empty());
+                let branch = git::current_branch(&worktree, GIT_BUDGET).ok().flatten();
                 Some((repo, branch))
             }
         })
@@ -543,7 +591,27 @@ impl WorktreeTracker {
             tracing::warn!(%path, "could not resolve a thread worktree for tracking");
             return;
         };
-        let (Some(repo), Some(path)) = (repo.to_str(), worktree.to_str()) else {
+        self.record(thread_id, &worktree, &repo, branch.as_deref())
+            .await;
+    }
+
+    /// Records the worktree that `thread_id` has as `checkout`, also while there is
+    /// nothing of it yet (ADR-264).
+    pub(crate) async fn record_checkout(
+        &self,
+        thread_id: &ThreadId,
+        checkout: &crate::journal::ThreadCheckout,
+    ) {
+        let common = PathBuf::from(&checkout.common_dir);
+        let repo = tokio::task::spawn_blocking(move || git::repo_of(&common)).await;
+        if let Ok(Some(repo)) = repo {
+            let (path, branch) = (Path::new(&checkout.path), checkout.branch.as_deref());
+            self.record(thread_id, path, &repo, branch).await;
+        }
+    }
+
+    async fn record(&self, thread_id: &ThreadId, path: &Path, repo: &Path, branch: Option<&str>) {
+        let (Some(repo), Some(path)) = (repo.to_str(), path.to_str()) else {
             return;
         };
         if let Err(error) = self
@@ -552,7 +620,7 @@ impl WorktreeTracker {
             .record(
                 path,
                 repo,
-                branch.as_deref(),
+                branch,
                 WorktreeOrigin::Thread,
                 thread_id.as_str(),
                 None,
@@ -656,8 +724,18 @@ impl WorktreeTracker {
     /// leaves out an entry that any thread, busy or settled, now works in.
     /// Active entries are never removed. Without `force`, dirty worktrees and
     /// owned branches with unmerged commits are skipped.
-    pub async fn clear(&self, paths: Option<Vec<String>>, force: bool, bulk: bool) -> ClearOutcome {
-        self.clear_with(paths, force, bulk, |_| std::future::ready(()))
+    ///
+    /// `seen` has the [`TrackedWorktree::identity`] each path was shown with. An
+    /// entry that is about another checkout by now is left alone, and with
+    /// `force` so is one without: what it holds would go unseen (ADR-264).
+    pub async fn clear(
+        &self,
+        paths: Option<Vec<String>>,
+        force: bool,
+        bulk: bool,
+        seen: &BTreeMap<String, String>,
+    ) -> ClearOutcome {
+        self.clear_with(paths, force, bulk, seen, |_| std::future::ready(()))
             .await
     }
 
@@ -669,6 +747,7 @@ impl WorktreeTracker {
         paths: Option<Vec<String>>,
         force: bool,
         bulk: bool,
+        seen: &BTreeMap<String, String>,
         mut after_preflight: F,
     ) -> ClearOutcome
     where
@@ -690,11 +769,30 @@ impl WorktreeTracker {
         for entry in selection.targets {
             let entry = entry.clone();
             let path = entry.path.clone();
+            let identity = entry.identity.clone();
+            let mut unseen = false;
+            let is_the_one_shown = match seen.get(&path) {
+                Some(shown) => {
+                    let known = shown.strip_suffix(UNSEEN_SHOWN);
+                    unseen = force && known.is_some();
+                    is_as_shown(identity.as_deref(), known.unwrap_or(shown))
+                }
+                None => !force,
+            };
+            if !is_the_one_shown {
+                skipped.push(SkippedWorktree {
+                    path,
+                    reason: NOT_AS_SHOWN.into(),
+                    identity: None,
+                });
+                continue;
+            }
             let commons = Arc::clone(&commons);
             match run_clear_entry(
                 &self.inner,
                 entry,
                 force,
+                unseen,
                 bulk,
                 commons,
                 &mut after_preflight,
@@ -703,9 +801,20 @@ impl WorktreeTracker {
             {
                 Ok(ClearOne::Removed) => removed.push(path),
                 Ok(ClearOne::RemovedWithBranchFailure(reason)) => {
-                    skipped.push(SkippedWorktree { path, reason });
+                    skipped.push(SkippedWorktree {
+                        path,
+                        reason,
+                        identity,
+                    });
                 }
-                Err(reason) => skipped.push(SkippedWorktree { path, reason }),
+                Err(reason) => skipped.push(SkippedWorktree {
+                    path,
+                    identity: identity.map(|identity| {
+                        let read = if reason == UNSEEN { UNSEEN_SHOWN } else { "" };
+                        identity + read
+                    }),
+                    reason,
+                }),
             }
         }
         for path in &removed {
@@ -800,10 +909,55 @@ fn diff_attributable(snapshot: &Snapshot) -> bool {
 }
 
 impl Inner {
+    /// Handles one event within `limit`. One event can take several git calls
+    /// and file reads, and every thread's next event waits behind it, so a
+    /// repository on a dead drive costs its own event and no more.
+    async fn observe(self: &Arc<Self>, wire: WireEvent, limit: Duration) {
+        let thread_id = wire.thread_id.clone();
+        if tokio::time::timeout(limit, self.handle_wire(wire))
+            .await
+            .is_err()
+        {
+            tracing::debug!(%thread_id, "gave up on a thread event whose repository does not answer");
+        }
+    }
+
+    /// Notes what the thread's worktree has checked out, beside the event
+    /// loop: git may take long there. One note at a time per thread, so an
+    /// older answer never replaces a newer one; a turn that ends meanwhile is
+    /// noted after it.
+    fn note_checkout_aside(self: &Arc<Self>, thread_id: ThreadId) {
+        {
+            let mut noting = lock(&self.noting);
+            if let Some(again) = noting.get_mut(&thread_id) {
+                *again = true;
+                return;
+            }
+            noting.insert(thread_id.clone(), false);
+        }
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                inner.threads.note_checkout(&thread_id).await;
+                let mut noting = lock(&inner.noting);
+                let again = noting.get_mut(&thread_id).is_some_and(std::mem::take);
+                if !again || inner.closed.load(Ordering::Relaxed) {
+                    noting.remove(&thread_id);
+                    return;
+                }
+            }
+        });
+    }
+
     async fn handle_wire(self: &Arc<Self>, wire: WireEvent) {
         match wire.event {
             Event::TurnStarted { thread_id, .. } => self.turn_started(&thread_id).await,
-            Event::TurnCompleted { thread_id, .. } => self.turn_completed(&thread_id).await,
+            Event::TurnCompleted { thread_id, .. } => {
+                // The agent may have committed or switched branches; that is
+                // what a removed worktree comes back to (ADR-264).
+                self.note_checkout_aside(thread_id.clone());
+                self.turn_completed(&thread_id).await;
+            }
             Event::ToolCall {
                 thread_id,
                 tool_call,
@@ -1035,13 +1189,21 @@ impl Inner {
                 last_activity: summary.last_activity,
             });
         }
-        let stored = match self.store.load().await {
+        let mut stored = match self.store.load().await {
             Ok(stored) => stored,
             Err(error) => {
                 tracing::warn!(%error, "could not load worktree observations");
                 Vec::new()
             }
         };
+        // What a failed or killed create left, which has no thread or subagent.
+        let data_dir = self.data_dir.clone();
+        let left = tokio::task::spawn_blocking(move || create::left_behind(&data_dir)).await;
+        for left in left.unwrap_or_default() {
+            if stored.iter().all(|known| known.path != left.path) {
+                stored.push(left);
+            }
+        }
         ListInput {
             subagents,
             parent_workspaces,
@@ -1215,6 +1377,28 @@ impl Inner {
         }
     }
 
+    /// Has every thread that works in the checkout at `path`, or in one inside it,
+    /// record what is checked out there.
+    async fn note_checkouts(&self, path: &str) {
+        let threads = self.threads.list_threads(&thread_filter()).await;
+        let checkout = PathBuf::from(path);
+        let there = tokio::task::spawn_blocking(move || {
+            threads
+                .into_iter()
+                .filter(|summary| {
+                    let forms = workspace_forms(Path::new(&summary.workspace_path));
+                    workspace_inside(&forms, &checkout)
+                })
+                .map(|summary| summary.thread_id)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        for thread_id in there {
+            self.threads.note_checkout(&thread_id).await;
+        }
+    }
+
     /// Refreshes one accessor's busy flag and title from the live thread.
     async fn refresh_access(&self, access: &mut WorktreeAccess) {
         let Some(summary) = self.threads.thread_summary(&access.thread_id).await else {
@@ -1345,6 +1529,84 @@ fn access_of(
     }
 }
 
+/// The registrations of `repo`, read once for the listing; `None` when git could
+/// not answer.
+fn listed_registrations<'a>(
+    repo: &Path,
+    lists: &'a mut HashMap<PathBuf, Option<git::RegistrationSnapshot>>,
+    commons: &git::CommonDirs,
+) -> Option<&'a git::RegistrationSnapshot> {
+    lists
+        .entry(repo.to_path_buf())
+        .or_insert_with(|| {
+            let common = commons.get(repo, git::OBSERVATION_GIT_TIMEOUT).ok()?;
+            git::registrations_in(repo, &common, git::OBSERVATION_GIT_TIMEOUT, commons).ok()
+        })
+        .as_ref()
+}
+
+/// The [`TrackedWorktree::identity`] of a path that git has nothing registered
+/// at: only a branch may be left to clear.
+const UNREGISTERED: &str = "unregistered";
+
+/// Which registration a row for `path` is about; `None` when that cannot be
+/// told.
+fn row_identity(snapshot: &git::RegistrationSnapshot, path: &Path) -> Option<String> {
+    match snapshot.admin_dirs(path) {
+        Ok([admin]) => ownership::identity(admin),
+        Err(git::AdminLookup::NotFound)
+            if snapshot.complete && exact_registration(snapshot, path).is_none() =>
+        {
+            Some(UNREGISTERED.to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// The branch that a clear of `entry` deletes with it: one rein made.
+fn owned_branch(entry: &TrackedWorktree) -> Option<&str> {
+    entry.branch.as_deref().filter(|name| {
+        entry.owned && rein_protocol::legacy::has_managed_branch_prefix(name, "rein/")
+    })
+}
+
+/// The [`TrackedWorktree::identity`] of a row with a branch that goes with it:
+/// the `registration` the row is about, and the full ref in this repository with
+/// the commit it was at (`None` when it is gone). The commits a person gives up
+/// are the ones that branch had when they saw it.
+fn with_tip(registration: &str, repo: &Path, branch: &str, tip: Option<&str>) -> String {
+    let mut hash = blake3::Hasher::new();
+    for text in [
+        git::norm(repo).as_os_str().as_encoded_bytes(),
+        format!("refs/heads/{branch}").as_bytes(),
+        tip.unwrap_or_default().as_bytes(),
+    ] {
+        hash.update(&text.len().to_le_bytes());
+        hash.update(text);
+    }
+    format!("{registration}/{}", hash.finalize().to_hex())
+}
+
+/// What [`with_tip`] says of a branch: its commit, or that git could not tell.
+fn shown_tip(read: &Result<Option<String>, String>) -> Option<String> {
+    read.clone().unwrap_or_else(|_| Some("unknown".to_owned()))
+}
+
+/// The part of an identity that is about the registration.
+fn registration_part(identity: Option<&str>) -> Option<&str> {
+    identity.and_then(|identity| identity.split('/').next())
+}
+
+/// Whether a row with the identity `now` is still about what a person was
+/// `shown`: the same registration, or none any more, and the branch as it was.
+fn is_as_shown(now: Option<&str>, shown: &str) -> bool {
+    let Some(now) = now else {
+        return false;
+    };
+    let rest = |identity: &str| identity.split_once('/').map(|(_, rest)| rest.to_owned());
+    now == shown || (registration_part(Some(now)) == Some(UNREGISTERED) && rest(now) == rest(shown))
+}
+
 /// Whether `path` still has its own registration in `repo`.
 ///
 /// `Some(true)` / `Some(false)` once the repository's snapshot was read;
@@ -1363,19 +1625,9 @@ fn registration_exists(
     if repo.as_os_str().is_empty() {
         return Some(false);
     }
-    lists
-        .entry(repo.to_path_buf())
-        .or_insert_with(|| {
-            let common = commons.get(repo, git::OBSERVATION_GIT_TIMEOUT).ok()?;
-            git::registrations_in(repo, &common, git::OBSERVATION_GIT_TIMEOUT, commons).ok()
-        })
-        .as_ref()
-        .and_then(|snapshot| {
-            let found = snapshot
-                .iter()
-                .any(|registration| registration.path == path);
-            (found || snapshot.complete).then_some(found)
-        })
+    let snapshot = listed_registrations(repo, lists, commons)?;
+    let found = exact_registration(snapshot, path).is_some();
+    (found || snapshot.complete).then_some(found)
 }
 
 /// Whether a real directory is at `path`. A symlink there is never followed:
@@ -1426,8 +1678,7 @@ pub(crate) fn compute_listing(
     // One `for-each-ref` per repository answers every owned branch lookup;
     // `None` records that git could not answer for that repository.
     let mut branch_lists: HashMap<PathBuf, Option<HashSet<String>>> = HashMap::new();
-    // Registrations are asked for only when a stored path's directory is gone,
-    // and then only once per repository.
+    // Registrations are asked for once per repository.
     let mut registration_lists: HashMap<PathBuf, Option<git::RegistrationSnapshot>> =
         HashMap::new();
     // Each repository's common dir (and whether it is bare) is resolved once
@@ -1512,6 +1763,7 @@ pub(crate) fn compute_listing(
             accessed_by,
             first_seen: view.created_at,
             last_seen: view.finished_at.unwrap_or(now),
+            identity: None,
         });
     }
 
@@ -1593,6 +1845,7 @@ pub(crate) fn compute_listing(
             accessed_by,
             first_seen: first_seen.unwrap_or(now),
             last_seen: last_seen.unwrap_or(now),
+            identity: None,
         });
     }
 
@@ -1603,10 +1856,13 @@ pub(crate) fn compute_listing(
         // listed, so it is never re-canonicalised (through a symlink that
         // replaced the checkout, say) into some other path.
         let path = PathBuf::from(&stored.path);
-        // A row under rein's own subagent worktrees is derived live, and a row
-        // whose repository itself is gone can never be cleared through git:
-        // forget both (the store only; nothing on disk is touched).
-        if path.starts_with(&input.subagents_root) || !Path::new(&stored.repo).is_dir() {
+        // A row of a subagent's worktree is derived live, unless the subagent
+        // never started, and a row whose repository itself is gone can never be
+        // cleared through git: forget both (the store only; nothing on disk is
+        // touched).
+        let derived = path.starts_with(&input.subagents_root)
+            && (stored.origin != WorktreeOrigin::Subagent || index.contains_key(&path));
+        if derived || !Path::new(&stored.repo).is_dir() {
             gone.push(stored.path.clone());
             continue;
         }
@@ -1678,18 +1934,41 @@ pub(crate) fn compute_listing(
                     },
                     exists,
                     dirty: None,
-                    owned: false,
+                    owned: stored.origin == WorktreeOrigin::Subagent,
                     subagent_id: None,
                     task: None,
                     accessed_by: accesses,
                     first_seen: stored.first_seen,
                     last_seen: stored.last_seen,
+                    identity: None,
                 });
             }
         }
     }
 
+    let mut tip_lists: HashMap<PathBuf, Option<HashMap<String, String>>> = HashMap::new();
     for entry in &mut entries {
+        // First: a checkout that takes this one's place while the row is read is
+        // not the one with this identity.
+        if !entry.repo.is_empty() {
+            let repo = Path::new(&entry.repo);
+            entry.identity = listed_registrations(repo, &mut registration_lists, &commons)
+                .and_then(|snapshot| row_identity(snapshot, Path::new(&entry.path)))
+                .map(|registration| {
+                    let Some(branch) = owned_branch(entry) else {
+                        return registration;
+                    };
+                    let tips = tip_lists
+                        .entry(repo.to_path_buf())
+                        .or_insert_with(|| git::rein_branch_tips(repo).ok());
+                    // A broken ref beside it says nothing about this one.
+                    let tip = match tips {
+                        Some(tips) => tips.get(branch).cloned(),
+                        None => shown_tip(&branch_tip(repo, branch)),
+                    };
+                    with_tip(&registration, repo, branch, tip.as_deref())
+                });
+        }
         entry.exists = is_real_dir(Path::new(&entry.path));
         entry.dirty = if with_dirty && entry.exists {
             git::is_dirty(Path::new(&entry.path))
@@ -1867,22 +2146,60 @@ fn verify_no_operation(snapshot: &git::RegistrationSnapshot, path: &Path) -> Res
 /// Containment is a decision by absence (no registration lies inside), so a
 /// snapshot that is not complete refuses: the unreadable registration may be
 /// the nested one, or this checkout's own.
-fn verify_registered(snapshot: &git::RegistrationSnapshot, path: &Path) -> Result<(), String> {
-    if !snapshot.complete {
+///
+/// With `force` a person gives up what is inside, too, once they were told that
+/// something is. Two things are never given up with it: a worktree inside that
+/// somebody locked, and the repository itself. Nor is another repository's
+/// worktree ([`verify_no_foreign_worktree`]).
+fn verify_registered(
+    snapshot: &git::RegistrationSnapshot,
+    path: &Path,
+    repo: &Path,
+    common: &Path,
+    force: bool,
+) -> Result<(), String> {
+    if !snapshot.complete && !force {
         return Err(INCOMPLETE_SNAPSHOT.into());
     }
     // `git worktree remove` acts on whatever registration git resolves the
     // path to; only exactly this path's own registration may be removed.
     if exact_registration(snapshot, path).is_none() {
-        return Err(NOT_REGISTERED.into());
+        return Err(if snapshot.complete {
+            NOT_REGISTERED.into()
+        } else {
+            INCOMPLETE_SNAPSHOT.into()
+        });
+    }
+    let main = git::norm(repo);
+    for at in [main.as_path(), common] {
+        if at != path && at.starts_with(path) {
+            return Err(format!(
+                "contains the repository itself at {}; move that out first",
+                at.display()
+            ));
+        }
+    }
+    let mut inside = contained_worktrees(snapshot, path);
+    if force {
+        // A lock is somebody's word that it is still needed.
+        return match inside.find(|inner| inner.locked) {
+            Some(inner) => Err(format!(
+                "contains a locked worktree at {at}; run `git worktree unlock {word}` in the repository first",
+                at = inner.path.display(),
+                word = git::shell_word(&inner.path),
+            )),
+            None => Ok(()),
+        };
     }
     // `git worktree remove` would leave a nested registration pointing into a
-    // directory that no longer exists, or delete another repository's clone
-    // outright; neither is ever forceable.
-    if let Some(inner) = contained_worktree(snapshot, path) {
-        return Err(format!("contains another worktree at {}", inner.display()));
+    // directory that no longer exists.
+    match inside.next() {
+        Some(inner) => Err(format!(
+            "contains another worktree at {}",
+            inner.path.display()
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// A missing checkout's own registration, from one snapshot.
@@ -1900,12 +2217,14 @@ fn own_registration<'a>(
     }
 }
 
-/// Another registered worktree nested inside `path`, from one snapshot.
-fn contained_worktree(registrations: &[git::Registration], path: &Path) -> Option<PathBuf> {
-    registrations
-        .iter()
-        .find(|registration| registration.path != path && registration.path.starts_with(path))
-        .map(|registration| registration.path.clone())
+/// The other registered worktrees nested inside `path`, from one snapshot.
+fn contained_worktrees<'a>(
+    registrations: &'a [git::Registration],
+    path: &'a Path,
+) -> impl Iterator<Item = &'a git::Registration> {
+    registrations.iter().filter(move |registration| {
+        registration.path != path && registration.path.starts_with(path)
+    })
 }
 
 /// The registration for exactly `path`, from one snapshot.
@@ -1952,8 +2271,11 @@ fn recreated(entry: &TrackedWorktree, exists: bool) -> bool {
 
 /// An owned branch and the way preflight verified it.
 enum BranchDelete {
-    /// Delete only while the ref still points at this sha.
+    /// Delete only while the ref still points at this sha, and it is merged.
     Verified { sha: String },
+    /// Delete only while the ref still points at this sha, which is the one the
+    /// person gave up.
+    GivenUp { sha: String },
     /// The ref is symbolic; leave it, and its target, alone.
     Symbolic,
 }
@@ -1971,6 +2293,11 @@ struct Preflight {
 struct Prepared {
     /// Whether the checkout's directory existed when [`prepare`] checked it.
     was_dir: bool,
+    /// Which registration it had then ([`row_identity`]): the one the row was
+    /// about.
+    identity: Option<String>,
+    /// Whether the person gave up what a scan could not look at ([`UNSEEN`]).
+    unseen: bool,
 }
 
 /// The sha `refs/heads/<branch>` points at; `None` when the branch is gone.
@@ -1979,7 +2306,7 @@ struct Prepared {
 /// itself fails, so an error is never mistaken for a missing branch. It also
 /// skips a broken ref with only a warning on stderr: no matching line plus
 /// anything on stderr is an error too, never "absent".
-fn branch_tip(repo: &Path, branch: &str) -> Result<Option<String>, String> {
+pub(crate) fn branch_tip(repo: &Path, branch: &str) -> Result<Option<String>, String> {
     let reference = format!("refs/heads/{branch}");
     let (out, stderr) = git::run_capture_with_timeout(
         repo,
@@ -2078,12 +2405,8 @@ fn any_ref_contains(repo: &Path, sha: &str) -> Result<bool, String> {
 /// `git worktree remove`, so a checkout detached or replaced after preflight is
 /// still caught. Both callers report the same reasons.
 fn verify_checkout(path: &Path, repo: &Path, branch: Option<&str>) -> Result<(), String> {
-    match git::run_with_timeout(
-        path,
-        ["symbolic-ref", "--short", "-q", "HEAD"],
-        CLEAR_GIT_TIMEOUT,
-    ) {
-        Ok(current) => {
+    match git::current_branch(path, CLEAR_GIT_TIMEOUT) {
+        Ok(Some(current)) => {
             if let Some(branch) = branch
                 && current != *branch
             {
@@ -2093,7 +2416,7 @@ fn verify_checkout(path: &Path, repo: &Path, branch: Option<&str>) -> Result<(),
         Err(error) if git::timed_out(&error) => return Err(error),
         // A detached HEAD can hold commits no branch reaches; removing the
         // checkout would leave them unreachable.
-        Err(_) => {
+        Ok(None) | Err(_) => {
             let sha = git::run_with_timeout(path, ["rev-parse", "HEAD"], CLEAR_GIT_TIMEOUT)?;
             if !any_ref_contains(repo, &sha)? {
                 return Err("detached HEAD has commits on no branch".into());
@@ -2126,7 +2449,13 @@ fn verify_missing_registration(
 /// The reason for an owned checkout whose selected row had no directory and no
 /// branch left, but whose directory exists at prepare or execute (never
 /// forceable).
-const RECREATED: &str = "the checkout was recreated during the clear";
+const RECREATED: &str = "the checkout was recreated during the clear; reload this page, look at it again, then remove it";
+
+/// The reason for a path that may hold another checkout than the one a person
+/// was shown (never forceable: they have to look again first). Also what a
+/// client gets that does not say what it showed.
+const NOT_AS_SHOWN: &str =
+    "may not be the worktree you were shown; reload this page, look at it again, then remove it";
 
 /// The reason for a missing checkout whose registration `HEAD` is unknown.
 const UNKNOWN_HEAD: &str = "could not read the registration's HEAD";
@@ -2215,6 +2544,20 @@ fn branch_delete_failure(branch: &str, why: &str) -> String {
 /// [`git::SAFETY_CONFIG`] keeps a filesystem monitor or the untracked cache
 /// from hiding anything from that `git status` either.
 fn worktree_remove(repo: &Path, path: &Path, force: bool) -> Result<(), String> {
+    // In place this deletes the whole tree (a big `node_modules`, `target`
+    // or `.venv`), which can take minutes: only the leak guard bounds it
+    // (ADR-208). After a move aside it only drops the registration.
+    worktree_remove_within(repo, path, force, crate::process_tree::LONG_WRITE_CEILING)
+}
+
+/// [`worktree_remove`] with a deadline of its own, also for a settled
+/// subagent's checkout (ADR-250).
+pub(crate) fn worktree_remove_within(
+    repo: &Path,
+    path: &Path,
+    force: bool,
+    limit: Duration,
+) -> Result<(), String> {
     let mut args: Vec<&OsStr> = git::SAFETY_CONFIG
         .into_iter()
         .chain(git::mode_config(path).iter().copied())
@@ -2232,10 +2575,7 @@ fn worktree_remove(repo: &Path, path: &Path, force: bool) -> Result<(), String> 
         args.push(OsStr::new("--force"));
     }
     args.push(path.as_os_str());
-    // In place this deletes the whole tree (a big `node_modules`, `target`
-    // or `.venv`), which can take minutes: only the leak guard bounds it
-    // (ADR-208). After a move aside it only drops the registration.
-    git::run_with_timeout(repo, args, crate::process_tree::LONG_WRITE_CEILING).map(|_| ())
+    git::run_with_timeout(repo, args, limit).map(|_| ())
 }
 
 /// Whether two paths name the same directory entry (without following a final
@@ -2258,9 +2598,17 @@ fn same_entry(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The reason a nested-checkout scan could not finish (not forceable: the scan
-/// must finish even for a forced clear).
+/// The reason a nested-checkout scan could not finish (forceable).
 const NESTED_SCAN_UNKNOWN: &str = "could not check for nested checkouts";
+
+/// The reason of a clear that could not look for another repository's worktree
+/// everywhere in the folder. Forceable, but only by a person who read exactly
+/// this: the identity that goes with it says so ([`UNSEEN_SHOWN`]).
+const UNSEEN: &str = "rein could not look through all of it; a worktree of another repository inside would be lost with it";
+
+/// What the identity that goes with [`UNSEEN`] ends in, for a request to remove it
+/// anyway to bring back.
+const UNSEEN_SHOWN: &str = "/unseen";
 
 #[cfg(test)]
 thread_local! {
@@ -2314,6 +2662,14 @@ fn is_own_submodule(gitfile: &Path, common: &Path) -> bool {
             .all(|part| part.as_os_str() != "worktrees")
 }
 
+/// A repository inside a checkout.
+#[derive(Debug, PartialEq, Eq)]
+struct Nested {
+    /// The folder of the checkout, or the repository itself when it is bare.
+    at: PathBuf,
+    bare: bool,
+}
+
 /// The first checkout nested inside `root`, of any repository.
 ///
 /// Walks the tree without following symlinks and looks for a `.git` file or
@@ -2324,11 +2680,20 @@ fn is_own_submodule(gitfile: &Path, common: &Path) -> bool {
 /// first time a nested `.git` file is met and bounded by the time left), and
 /// its `gitdir:` is a submodule repository under this repository's common dir
 /// (`common`, see [`is_own_submodule`]). Git itself refuses (without force) to
-/// remove a checkout holding a submodule. Bounded by `limit`, checked for every directory entry
+/// remove a checkout holding a submodule.
+///
+/// Without `common`, a submodule is a hit as well, and so is a bare repository:
+/// what [`ownership`] asks before anything goes that nobody gave up.
+///
+/// Bounded by `limit`, checked for every directory and directory entry
 /// and once more before answering "nothing found"; running out of time, or a
 /// directory that cannot be read, is "could not check", never "nothing
 /// found".
-fn nested_checkout(root: &Path, common: &Path, limit: Duration) -> Result<Option<PathBuf>, String> {
+fn nested_checkout(
+    root: &Path,
+    common: Option<&Path>,
+    limit: Duration,
+) -> Result<Option<Nested>, String> {
     let deadline = Instant::now() + limit;
     let expired = || Instant::now() >= deadline;
     let mut stack = vec![root.to_path_buf()];
@@ -2343,7 +2708,13 @@ fn nested_checkout(root: &Path, common: &Path, limit: Duration) -> Result<Option
     // refused.
     let mut gitlinks: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
     while let Some(dir) = stack.pop() {
+        // An empty folder has no entry to ask it for.
+        if expired() {
+            return Err(NESTED_SCAN_UNKNOWN.into());
+        }
         let entries = std::fs::read_dir(&dir).map_err(|_| NESTED_SCAN_UNKNOWN.to_owned())?;
+        // What every git dir has, whatever it is called.
+        let mut git_parts = 0;
         for entry in entries {
             if expired() {
                 return Err(NESTED_SCAN_UNKNOWN.into());
@@ -2367,7 +2738,7 @@ fn nested_checkout(root: &Path, common: &Path, limit: Duration) -> Result<Option
                 {
                     continue;
                 }
-                if file_type.is_file() {
+                if let Some(common) = common.filter(|_| file_type.is_file()) {
                     // The nearest enclosing checkout (the root or an exempt
                     // submodule) whose index may list `dir` as a gitlink.
                     let parent = exempt
@@ -2388,11 +2759,22 @@ fn nested_checkout(root: &Path, common: &Path, limit: Duration) -> Result<Option
                         continue;
                     }
                 }
-                return Ok(Some(dir));
+                return Ok(Some(Nested {
+                    at: dir,
+                    bare: false,
+                }));
             }
+            let part = |name: &str| entry.file_name() == name;
+            git_parts += usize::from(part("HEAD") || part("objects") || part("refs"));
             if file_type.is_dir() {
                 stack.push(entry.path());
             }
+        }
+        if common.is_none() && git_parts == 3 {
+            return Ok(Some(Nested {
+                at: dir,
+                bare: true,
+            }));
         }
     }
     if expired() {
@@ -2401,16 +2783,93 @@ fn nested_checkout(root: &Path, common: &Path, limit: Duration) -> Result<Option
     Ok(None)
 }
 
+/// Refuses a checkout with a worktree of another repository in it: that repository
+/// would keep a registration without a folder, and a lock there is somebody's word
+/// that it is still needed. `common`'s own are in its snapshot
+/// ([`verify_registered`]), and a repository that goes with `root`, a clone in it
+/// or one of its submodules, takes its worktrees along, unless one is locked.
+///
+/// `Ok(false)` when it could not look everywhere: something could not be read, or
+/// not within `limit`.
+fn verify_no_foreign_worktree(root: &Path, common: &Path, limit: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + limit;
+    let record = git::checkout_at(root).map(|found| found.admin);
+    let goes_too = |repository: &Path| {
+        repository.starts_with(git::norm(root))
+            || record
+                .as_ref()
+                .is_some_and(|record| repository.starts_with(record))
+    };
+    let mut all = true;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            all = false;
+            continue;
+        };
+        for entry in entries {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            let Ok((entry, file_type)) = entry.and_then(|it| it.file_type().map(|kind| (it, kind)))
+            else {
+                all = false;
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            if dir == root || !entry.file_name().eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let Some(found) = git::checkout_at(&dir) else {
+                if let Some(admin) = git::led_to(&dir)
+                    && admin.join("locked").symlink_metadata().is_ok()
+                {
+                    return Err(format!(
+                        "contains a locked worktree at {}; git's record of it is {}. Unlock it in its repository first",
+                        dir.display(),
+                        admin.display()
+                    ));
+                }
+                all &= !git::is_unreadable(&dir);
+                continue;
+            };
+            if found.common == git::norm(common) {
+                continue;
+            }
+            let at = dir.display();
+            let word = git::shell_word(&dir);
+            if found.admin.join("locked").symlink_metadata().is_ok() {
+                return Err(format!(
+                    "contains a locked worktree at {at}; run `git worktree unlock {word}` in its repository {} first",
+                    found.common.display()
+                ));
+            }
+            if !goes_too(&found.common) {
+                return Err(format!(
+                    "contains a worktree of another repository at {at}; remove or move it there first: `git -C {} worktree remove {word}`",
+                    git::shell_word(&found.common)
+                ));
+            }
+        }
+    }
+    Ok(all)
+}
+
 /// The reason for a checkout holding files git hides from `status`.
 const HIDDEN_FILES: &str = "has files hidden from git status";
 
 /// The checks for the checkout's state as it is now. Blocking.
 ///
-/// An existing checkout must be registered at exactly its path and hold no
-/// registered worktree (both from `snapshot`, which must be complete; see
-/// [`verify_registered`]), and, when `thorough`, no
-/// nested checkout of any
-/// repository. Without force it must still be on its listed branch with no
+/// An existing checkout must be registered at exactly its path. Without force it
+/// must hold no registered worktree (both from `snapshot`, which must be
+/// complete; see [`verify_registered`]), and, when `thorough`, no nested checkout
+/// of any repository; and it must still be on its listed branch with no
 /// unreachable detached work and no file git hides from `status`
 /// (assume-unchanged or skip-worktree). For a missing checkout, a partial
 /// snapshot without its registration is refused (see [`own_registration`]);
@@ -2421,7 +2880,9 @@ const HIDDEN_FILES: &str = "has files hidden from git status";
 /// Without force, a registered checkout (existing or missing) must have no git
 /// operation in progress in its own admin dir (see [`verify_no_operation`]).
 ///
-/// `thorough` gates only the nested-checkout scan, a whole tree walk: it runs
+/// A person who read that a scan could not finish gave that up with `unseen`.
+///
+/// `thorough` gates only the nested-checkout scans, a whole tree walk each: they run
 /// in [`prepare`] and again on a state flip, never in the final pass before an
 /// unchanged checkout's removal, which must stay short. The hidden-file check
 /// is one `ls-files` and runs in every pass, as does the operation check.
@@ -2432,16 +2893,30 @@ fn verify_current(
     common: &Path,
     exists: bool,
     force: bool,
+    unseen: bool,
     thorough: bool,
 ) -> Result<(), String> {
     let path = PathBuf::from(&entry.path);
     let repo = PathBuf::from(&entry.repo);
     if exists {
-        verify_registered(snapshot, &path)?;
-        if thorough && let Some(nested) = nested_checkout(&path, common, nested_scan_limit())? {
+        verify_registered(snapshot, &path, &repo, common, force)?;
+        let nested = if thorough && !force {
+            nested_checkout(&path, Some(common), nested_scan_limit())
+                .map_err(|_| UNSEEN.to_owned())?
+        } else {
+            None
+        };
+        // Named at once, before anybody is offered to give it up.
+        if (nested.is_some() || (thorough && force))
+            && !verify_no_foreign_worktree(&path, common, nested_scan_limit())?
+            && !unseen
+        {
+            return Err(UNSEEN.into());
+        }
+        if let Some(nested) = nested {
             return Err(format!(
                 "contains another git checkout at {}",
-                nested.display()
+                nested.at.display()
             ));
         }
         if !force {
@@ -2488,6 +2963,7 @@ async fn run_clear_entry<F, Fut>(
     inner: &Arc<Inner>,
     entry: TrackedWorktree,
     force: bool,
+    unseen: bool,
     bulk: bool,
     commons: Arc<git::CommonDirs>,
     after_preflight: F,
@@ -2514,25 +2990,35 @@ where
     after_preflight(path.clone()).await;
     let prepare_entry = entry.clone();
     let prepare_commons = Arc::clone(&commons);
-    let prepared =
-        match tokio::task::spawn_blocking(move || prepare(&prepare_entry, force, &prepare_commons))
-            .await
-        {
-            Ok(Ok(prepared)) => prepared,
-            Ok(Err(reason)) => return Err(reason),
-            Err(error) => {
-                tracing::warn!(%error, %path, "worktree prepare task failed");
-                return Err("the clear task failed".into());
-            }
-        };
+    let prepared = match tokio::task::spawn_blocking(move || {
+        prepare(&prepare_entry, force, unseen, &prepare_commons)
+    })
+    .await
+    {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(reason)) => return Err(reason),
+        Err(error) => {
+            tracing::warn!(%error, %path, "worktree prepare task failed");
+            return Err("the clear task failed".into());
+        }
+    };
     match inner.still_active(&entry, bulk).await {
         Some(LiveUse::Active(active)) => return Err(in_use_reason(&active)),
         Some(LiveUse::ThreadWorkspace) => return Err(THREAD_WORKSPACE.into()),
         Some(LiveUse::ScheduledThread) => return Err(SCHEDULED_THREAD.into()),
         None => {}
     }
+    // The last look before the folder goes: with it, a message to one of its
+    // threads brings the worktree back (ADR-264).
+    inner.note_checkouts(&path).await;
     let data_dir = inner.data_dir.clone();
     let trash_roots = inner.trash_roots();
+    // A shell left at its prompt in the checkout outlives the thread's view
+    // (ADR-258) and would only make the clear say the folder is in use.
+    let terminals = lock(&inner.terminals).clone();
+    if let Some(terminals) = terminals {
+        terminals.close_idle_in(Path::new(&path)).await;
+    }
     match tokio::task::spawn_blocking(move || {
         execute(
             &entry,
@@ -2578,15 +3064,15 @@ fn preflight(
     let exists = checkout_at(&path)?;
     // One snapshot answers the exact-registration check, the nested-worktree
     // check and the missing checkout's own registration.
-    let (_, registrations) = snapshot(&repo, commons)?;
+    let (common, registrations) = snapshot(&repo, commons)?;
     // Git would happily remove a checkout that holds another worktree, leaving
     // the nested registration pointing into a directory that no longer exists.
-    // That checkout is never removed, with or without force. Only an existing
+    // Only a person who read that it does may give both up. Only an existing
     // checkout can hold a nested one: when the selected directory is gone there
     // is no working tree to protect, and dropping its own registration must
     // leave the nested registration alone.
     if exists {
-        verify_registered(&registrations, &path)?;
+        verify_registered(&registrations, &path, &repo, &common, force)?;
     } else {
         own_registration(&registrations, &path)?;
     }
@@ -2627,12 +3113,24 @@ fn preflight(
             // deletes the admin dir, index included.
             verify_nothing_staged(&registrations, &path, registration)?;
         }
-        if entry.owned
-            && let Some(name) = &entry.branch
-            && rein_protocol::legacy::has_managed_branch_prefix(name, "rein/")
-        {
+        if let Some(name) = owned_branch(entry) {
             branch = verified_branch(&repo, name)?;
         }
+    } else if let Some(name) = owned_branch(entry) {
+        branch = if branch_is_symbolic(&repo, name)? {
+            Some(BranchDelete::Symbolic)
+        } else {
+            let tip = branch_tip(&repo, name);
+            let registration = registration_part(entry.identity.as_deref())
+                .ok_or_else(|| NOT_AS_SHOWN.to_owned())?;
+            let now = with_tip(registration, &repo, name, shown_tip(&tip).as_deref());
+            if entry.identity.as_deref() != Some(now.as_str()) {
+                return Err(NOT_AS_SHOWN.into());
+            }
+            // One that cannot be read stays, and does not keep the checkout.
+            tip.unwrap_or_default()
+                .map(|sha| BranchDelete::GivenUp { sha })
+        };
     }
     Ok(Preflight { branch })
 }
@@ -2645,11 +3143,13 @@ fn preflight(
 /// created in the meantime (the nested-checkout scan runs here), files hidden
 /// from `status`, and a missing checkout's registration `HEAD`. An owned row
 /// with no branch and no directory whose directory exists now is refused as
-/// recreated. The live activity check runs after this, and only then does
+/// recreated, and any other whose registration is not the one the row was about
+/// as [`NOT_AS_SHOWN`]. The live activity check runs after this, and only then does
 /// [`execute`] touch the disk.
 fn prepare(
     entry: &TrackedWorktree,
     force: bool,
+    unseen: bool,
     commons: &git::CommonDirs,
 ) -> Result<Prepared, String> {
     let repo = PathBuf::from(&entry.repo);
@@ -2658,8 +3158,18 @@ fn prepare(
     if recreated(entry, was_dir) {
         return Err(RECREATED.into());
     }
-    verify_current(entry, &registrations, &common, was_dir, force, true)?;
-    Ok(Prepared { was_dir })
+    verify_current(entry, &registrations, &common, was_dir, force, unseen, true)?;
+    let identity = row_identity(&registrations, Path::new(&entry.path));
+    if identity.as_deref() != registration_part(entry.identity.as_deref())
+        && identity.as_deref() != Some(UNREGISTERED)
+    {
+        return Err(NOT_AS_SHOWN.into());
+    }
+    Ok(Prepared {
+        was_dir,
+        identity,
+        unseen,
+    })
 }
 
 /// Removes one entry from disk and settles its owned branch. Blocking.
@@ -2714,28 +3224,55 @@ fn execute(
     // missing checkout's registration (already missing at prepare or just
     // vanished) gets its HEAD checks here too, so a ref deleted since prepare
     // is seen. Only a flip repeats the nested-checkout scan.
-    verify_current(entry, &registrations, &common, exists, force, flipped)?;
+    verify_current(
+        entry,
+        &registrations,
+        &common,
+        exists,
+        force,
+        prepared.unseen,
+        flipped,
+    )?;
+    let picked = prepared.identity.as_deref();
     if exists {
+        // Worktrees inside go with their folders; only one whose folder is away
+        // just now keeps its registration.
+        let inside: Vec<(PathBuf, String)> = contained_worktrees(&registrations, &path)
+            .filter(|inner| force && is_real_dir(&inner.path))
+            .filter_map(|inner| {
+                Some((
+                    inner.path.clone(),
+                    row_identity(&registrations, &inner.path)?,
+                ))
+            })
+            .collect();
+        let admin = own_admin_dir(&registrations, &path)?;
         match trash::trash_dir_for(&path, trash_roots) {
-            Some(trash) => remove_by_moving(&repo, &path, &trash, force, &registrations)?,
-            None => remove_in_place(&repo, &path, force)?,
+            Some(trash) => remove_by_moving(&repo, &path, &trash, force, picked, admin)?,
+            None => remove_in_place(&repo, &path, force, picked, admin)?,
         }
-    } else if let Some(registration) = exact_registration(&registrations, &path) {
+        for (at, identity) in inside {
+            let is_it =
+                |admin: &Path, _: bool| ownership::identity(admin).as_deref() == Some(&*identity);
+            let dropped = ownership::forget(&common, &at, &is_it, content(force), &|_| Ok(()));
+            if let Err(refusal) = dropped {
+                tracing::warn!(path = %at.display(), "left the registration of a worktree that went with the one around it: {refusal}");
+            }
+        }
+    } else {
         // The directory is already gone (the supervisor removed it, or the user
         // did) but its own registration may still be there. Drop exactly that
         // registration; never prune the repository, which would also forget a
         // worktree whose directory is only temporarily away. A failure is a
         // reported skip rather than a removal: the row is still clearable.
-        if registration.locked {
-            return Err(LOCKED.into());
-        }
-        drop_registration(&repo, &path, force)?;
+        let is_picked = |admin: &Path, _: bool| {
+            picked.is_some() && ownership::identity(admin).as_deref() == picked
+        };
+        ownership::forget(&common, &path, &is_picked, content(force), &|_| Ok(()))
+            .map_err(clear_reason)?;
     }
     let mut branch_failure = None;
-    if entry.owned
-        && let Some(branch) = &entry.branch
-        && rein_protocol::legacy::has_managed_branch_prefix(branch, "rein/")
-    {
+    if let Some(branch) = owned_branch(entry) {
         // The checkout is gone (or was never there), so every failure from
         // here on is a left-behind branch, timeouts included.
         let exists = match branch_tip(&repo, branch) {
@@ -2747,7 +3284,7 @@ fn execute(
             }
         };
         if exists {
-            branch_failure = delete_owned_branch(&repo, branch, plan, force, commons)?;
+            branch_failure = delete_owned_branch(&repo, branch, plan, commons)?;
         }
     }
     if let Some(subagent_id) = &entry.subagent_id {
@@ -2767,14 +3304,71 @@ const LOCKED: &str = "is locked; unlock it first";
 const IN_USE_BY_PROGRAM: &str =
     "in use by another program; close what has its files open and try again";
 
+/// The admin dir of the one registration at `path`.
+fn own_admin_dir<'a>(
+    registrations: &'a git::RegistrationSnapshot,
+    path: &Path,
+) -> Result<&'a Path, String> {
+    match registrations.admin_dirs(path) {
+        Ok([admin]) => Ok(admin),
+        Err(git::AdminLookup::TimedOut(message)) => Err(message),
+        // No admin dir, or two naming the same checkout: which one is its
+        // own is not known.
+        Ok(_) | Err(_) => Err(NOT_PROVEN.into()),
+    }
+}
+
+/// What a person may give up with a checkout: everything with **Remove
+/// anyway**, nothing git would call work without.
+fn content(force: bool) -> ownership::Content<'static> {
+    if force {
+        ownership::Content::GivenUp
+    } else {
+        ownership::Content::Clean
+    }
+}
+
+/// A refusal in the words the listing uses, some of which offer to clear the
+/// row anyway.
+fn clear_reason(refusal: ownership::Refusal) -> String {
+    use ownership::Refusal;
+    match refusal {
+        Refusal::NotTheirs(why) => {
+            tracing::info!("a worktree to clear is not the one that was picked: {why}");
+            NOT_PROVEN.to_owned()
+        }
+        Refusal::Locked => LOCKED.to_owned(),
+        Refusal::InUse => IN_USE_BY_PROGRAM.to_owned(),
+        Refusal::Failed(reason) if reason == ownership::FOLDER_IS_BACK => RECREATED.to_owned(),
+        Refusal::Holds { reason, .. } | Refusal::Failed(reason) => reason,
+    }
+}
+
 /// Removes an existing checkout in place with `git worktree remove`, for a
 /// checkout outside rein's folders or one whose trash folder is on another
-/// filesystem.
+/// filesystem, once [`ownership::may_delete`] allows it.
 ///
 /// Git's own remove semantics: without `--force` it refuses a checkout with
 /// modifications, which is what we want. Ignored files go with the checkout
 /// either way; that is git's contract.
-fn remove_in_place(repo: &Path, path: &Path, force: bool) -> Result<(), String> {
+fn remove_in_place(
+    repo: &Path,
+    path: &Path,
+    force: bool,
+    picked: Option<&str>,
+    admin: &Path,
+) -> Result<(), String> {
+    ownership::may_delete(&ownership::Delete {
+        admin,
+        path,
+        folder: path,
+        whose: ownership::Whose::Picked(picked),
+        content: content(force),
+        running: &|| ownership::in_use(path),
+        own_lock: false,
+    })
+    .map_err(clear_reason)?;
+    ownership::drop_empty_modules(admin);
     let Err(error) = worktree_remove(repo, path, force) else {
         return Ok(());
     };
@@ -2804,7 +3398,7 @@ const SUBMODULES: &str = "contains submodules";
 
 /// The reason for a checkout whose folder could not be proven to be its
 /// registration's own (blocked: nothing moved).
-const NOT_PROVEN: &str = "could not confirm the folder is this worktree's checkout";
+const NOT_PROVEN: &str = "could not confirm the folder is this worktree's checkout; reload this page, or move or delete the folder yourself";
 
 /// Removes an existing checkout by moving it into `trash` first (ADR-208,
 /// t3code #53508). Blocking.
@@ -2821,12 +3415,11 @@ const NOT_PROVEN: &str = "could not confirm the folder is this worktree's checko
 ///    filesystem, and it fails before anything is lost when something holds
 ///    the folder open (Windows). A trash on another filesystem falls back to
 ///    [`remove_in_place`].
-/// 5. The moved folder is checked to be the one proven. Without force,
-///    git's own refusal is repeated on it through the admin dir
-///    ([`still_clean`]): a populated submodule, or anything `git status`
-///    reports. Then a program working inside it (Linux, macOS) refuses the
-///    clear too, since it could still write there. A refusal puts the
-///    checkout back and lifts the lock.
+/// 5. The moved folder is checked to be the one proven, and then
+///    [`ownership::may_delete`] is asked about it: the registration is still the
+///    one that was picked, without force there is nothing in it git would call
+///    work, and no program works inside it (Linux, macOS), which could still
+///    write there. A refusal puts the checkout back and lifts the lock.
 /// 6. The registration is dropped (`--force --force`: the lock is rein's).
 /// 7. The folder is deleted in the background: after a grace period when it
 ///    was checked, and kept instead if anything wrote to it after the check.
@@ -2837,22 +3430,20 @@ fn remove_by_moving(
     path: &Path,
     trash: &Path,
     force: bool,
-    registrations: &git::RegistrationSnapshot,
+    picked: Option<&str>,
+    admin: &Path,
 ) -> Result<(), String> {
-    let Some(registration) = exact_registration(registrations, path) else {
-        return Err(NOT_REGISTERED.into());
+    let mut ask = ownership::Delete {
+        admin,
+        path,
+        folder: path,
+        whose: ownership::Whose::Picked(picked),
+        content: content(force),
+        running: &|| false,
+        own_lock: false,
     };
-    if registration.locked {
-        return Err(LOCKED.into());
-    }
-    let admin = match registrations.admin_dirs(path) {
-        Ok([admin]) => admin.clone(),
-        Err(git::AdminLookup::TimedOut(message)) => return Err(message),
-        // No admin dir, or two naming the same checkout: which one is its
-        // own is not known.
-        Ok(_) | Err(_) => return Err(NOT_PROVEN.into()),
-    };
-    let identity = trash::prove(path, &admin).map_err(|why| {
+    ask.still_theirs().map_err(clear_reason)?;
+    let identity = trash::prove(path, admin).map_err(|why| {
         tracing::info!(path = %path.display(), "a worktree to clear did not prove its identity: {why}");
         NOT_PROVEN.to_owned()
     })?;
@@ -2874,7 +3465,7 @@ fn remove_by_moving(
         trash::MoveAside::Moved => {}
         trash::MoveAside::CrossDevice => {
             aside.abandon();
-            return remove_in_place(repo, path, force);
+            return remove_in_place(repo, path, force, picked, admin);
         }
         trash::MoveAside::InUse(error) => {
             aside.abandon();
@@ -2906,15 +3497,18 @@ fn remove_by_moving(
             format!("could not record the clear, so nothing was removed: {error}"),
         ));
     }
-    if !force && let Err(reason) = still_clean(&admin, &moved) {
-        return Err(put_back_or_say(aside, path, reason));
-    }
-    #[cfg(test)]
-    if let Some(hook) = AFTER_CLEAN_CHECK.with(|hook| hook.borrow_mut().take()) {
-        hook(moved.as_path());
-    }
-    if trash::in_use_by_process(&moved) {
-        return Err(put_back_or_say(aside, path, IN_USE_BY_PROGRAM.into()));
+    let running = || {
+        #[cfg(test)]
+        if let Some(hook) = AFTER_CLEAN_CHECK.with(|hook| hook.borrow_mut().take()) {
+            hook(moved.as_path());
+        }
+        ownership::in_use(&moved)
+    };
+    ask.folder = &moved;
+    ask.running = &running;
+    ask.own_lock = true;
+    if let Err(refusal) = ownership::may_delete(&ask) {
+        return Err(put_back_or_say(aside, path, clear_reason(refusal)));
     }
     // Git only drops a registration whose folder is missing or proves to be
     // its own, but nothing new at the old path is ever handed to it.
@@ -2925,7 +3519,7 @@ fn remove_by_moving(
     if let Err(reason) = drop_locked_registration(repo, path) {
         return Err(put_back_or_say(aside, path, reason));
     }
-    aside.finish(!force);
+    aside.finish(force);
     Ok(())
 }
 
@@ -2964,36 +3558,6 @@ fn drop_locked_registration(repo: &Path, path: &Path) -> Result<(), String> {
     .map_err(|error| format!("registration left in place: {error}"))
 }
 
-/// Git's checks before a removal without force, on the moved checkout,
-/// through its admin dir `admin` (never the moved folder's own `.git` file,
-/// whose relative link would now resolve from the wrong place): no populated
-/// submodule (a `modules` folder in the admin dir, or a gitlink in its index
-/// whose folder holds a `.git`), and nothing `git status` reports.
-fn still_clean(admin: &Path, moved: &Path) -> Result<(), String> {
-    let unknown = |error: String| {
-        if git::timed_out(&error) {
-            error
-        } else {
-            "could not check for uncommitted changes".to_owned()
-        }
-    };
-    if admin.join("modules").is_dir() {
-        return Err(SUBMODULES.into());
-    }
-    let links = git::gitlinks_through(admin, moved, CLEAR_GIT_TIMEOUT).map_err(unknown)?;
-    if links
-        .iter()
-        .any(|link| moved.join(link).join(".git").exists())
-    {
-        return Err(SUBMODULES.into());
-    }
-    match git::status_through(admin, moved, CLEAR_GIT_TIMEOUT) {
-        Ok(out) if !out.is_empty() => Err(UNCOMMITTED.into()),
-        Ok(_) => Ok(()),
-        Err(error) => Err(unknown(error)),
-    }
-}
-
 /// Moves a checkout back from the trash after a refusal and lifts rein's
 /// lock; returns the reason to report, which says where the checkout is when
 /// it could not go back. Its registration then stays locked and recorded, so
@@ -3016,17 +3580,12 @@ fn put_back_or_say(aside: trash::Aside, path: &Path, reason: String) -> String {
     }
 }
 
-/// Drops the registration of a checkout whose folder is already gone. A
-/// registration rein locked for a clear whose put-back failed stays locked
-/// and is refused here. A forced clear may need `--force` for a prunable
-/// registration; the plain form is tried after in case git accepts only that.
-fn drop_registration(repo: &Path, path: &Path, force: bool) -> Result<(), String> {
-    let removed = if force {
-        worktree_remove(repo, path, true).or_else(|_| worktree_remove(repo, path, false))
-    } else {
-        worktree_remove(repo, path, false)
-    };
-    removed.map_err(|error| {
+/// Drops the registration of a checkout whose folder is already gone, for
+/// [`ownership`]. A registration rein locked for a clear whose put-back failed
+/// stays locked and is refused here. Never forced: git then looks at a folder
+/// that is back by now.
+fn drop_registration(repo: &Path, path: &Path) -> Result<(), String> {
+    worktree_remove(repo, path, false).map_err(|error| {
         if locked_worktree(&error) {
             LOCKED.to_owned()
         } else {
@@ -3064,33 +3623,100 @@ fn locked_worktree(error: &str) -> bool {
     error.contains("cannot remove a locked working tree") || error.contains("is locked")
 }
 
+/// Refuses a branch that a worktree, a rebase or a bisect uses, or may use for all
+/// this snapshot can say. The error is the reason a clear gives.
+fn verify_branch_free(
+    common: &Path,
+    registrations: &git::RegistrationSnapshot,
+    branch: &str,
+) -> Result<(), String> {
+    if let Some(holder) = registrations
+        .iter()
+        .find(|registration| registration.branch() == Some(branch))
+    {
+        return Err(branch_delete_failure(
+            branch,
+            &format!("it is checked out in {}", holder.path.display()),
+        ));
+    }
+    // No holder in a partial snapshot proves nothing: the unreadable
+    // registration may have the branch checked out.
+    if !registrations.complete {
+        return Err(format!(
+            "checkout removed, but branch {branch} could not be checked: the worktree list \
+             is incomplete"
+        ));
+    }
+    // Likewise a registration whose HEAD could not be read may be the one holding
+    // the branch. A bare repository's main registration has no working tree and
+    // never holds a branch, so its (always unknown) HEAD proves nothing either way.
+    if let Some(unknown) = registrations
+        .iter()
+        .find(|registration| !registration.bare && registration.head == git::Head::Unknown)
+    {
+        return Err(format!(
+            "checkout removed, but branch {branch} could not be checked: the HEAD of {} \
+             could not be read",
+            unknown.path.display()
+        ));
+    }
+    match branch_in_progress(common, branch) {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) | Err(why) => Err(branch_delete_failure(branch, &why)),
+    }
+}
+
+/// Deletes `branch` while it is still at `sha`: git compares in the same step.
+fn delete_ref(repo: &Path, branch: &str, sha: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_UPDATE_REF.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+    let reference = format!("refs/heads/{branch}");
+    git::run_with_timeout(
+        repo,
+        ["update-ref", "--no-deref", "-d", &reference, sha],
+        CLEAR_GIT_TIMEOUT,
+    )
+    .map(drop)
+}
+
+/// **The one way rein deletes a branch by itself**: one it made, while it is at
+/// `sha`, the commit that is given up with it, and under the same rules as a clear
+/// ([`delete_owned_branch`]). `Ok` when it is gone, or at another commit and so
+/// somebody's. Blocking.
+pub(crate) fn delete_branch_at(repo: &Path, branch: &str, sha: &str) -> Result<(), String> {
+    match branch_tip(repo, branch)? {
+        Some(tip) if tip == sha => {}
+        _ => return Ok(()),
+    }
+    if branch_is_symbolic(repo, branch)? {
+        return Err(format!("branch {branch} is a symbolic ref"));
+    }
+    let (common, registrations) = snapshot(repo, &git::CommonDirs::default())?;
+    verify_branch_free(&common, &registrations, branch)?;
+    delete_ref(repo, branch, sha).or_else(|error| match branch_tip(repo, branch) {
+        Ok(tip) if tip.as_deref() != Some(sha) => Ok(()),
+        _ => Err(error),
+    })
+}
+
 /// Deletes one owned `rein/` branch after its checkout is gone. Blocking.
 ///
 /// An ordinary clear re-checks everything immediately before `update-ref`,
 /// from a fresh registration snapshot: occupancy (refused when the snapshot is
 /// not complete, since then no holder proves nothing, or when a registration
 /// other than a bare main one has an unknown `HEAD`), an in-progress rebase or
-/// bisect, and the verified sha's ancestry in `HEAD`. A forced clear keeps
-/// git's own `branch -D`. `Err` is a forceable skip; `Ok(Some(reason))` is a
+/// bisect, and the verified sha's ancestry in `HEAD`. A forced clear checks all
+/// but the last, and deletes only the commit the person saw
+/// ([`BranchDelete::GivenUp`]). `Err` is a forceable skip; `Ok(Some(reason))` is a
 /// branch left in place that force cannot fix.
 fn delete_owned_branch(
     repo: &Path,
     branch: &str,
     plan: &Preflight,
-    force: bool,
     commons: &git::CommonDirs,
 ) -> Result<Option<String>, String> {
-    if force {
-        // Forced clears keep git's own command; it still refuses a branch
-        // checked out in any worktree.
-        return match git::run_with_timeout(repo, ["branch", "-D", branch], CLEAR_GIT_TIMEOUT) {
-            Ok(_) => Ok(None),
-            Err(error) => {
-                tracing::warn!(%error, %branch, "could not delete the subagent branch");
-                Ok(Some(branch_delete_failure(branch, &error)))
-            }
-        };
-    }
     // The checkout just went away, so a fresh snapshot no longer contains its
     // registration but does show any worktree that took the branch over.
     let (common, registrations) = match snapshot(repo, commons) {
@@ -3104,68 +3730,24 @@ fn delete_owned_branch(
             "checkout removed, but branch {branch} was left in place"
         ))),
         Some(BranchDelete::Symbolic) => Ok(Some(format!("branch {branch} is a symbolic ref"))),
-        Some(BranchDelete::Verified { sha }) => {
-            if let Some(holder) = registrations
-                .iter()
-                .find(|registration| registration.branch() == Some(branch))
-            {
-                return Ok(Some(branch_delete_failure(
-                    branch,
-                    &format!("it is checked out in {}", holder.path.display()),
-                )));
-            }
-            // No holder in a partial snapshot proves nothing: the unreadable
-            // registration may have the branch checked out.
-            if !registrations.complete {
-                return Ok(Some(format!(
-                    "checkout removed, but branch {branch} could not be checked: the worktree list \
-                     is incomplete"
-                )));
-            }
-            // Likewise a registration whose HEAD could not be read may be the
-            // one holding the branch. A bare repository's main registration
-            // has no working tree and never holds a branch, so its (always
-            // unknown) HEAD proves nothing either way.
-            if let Some(unknown) = registrations
-                .iter()
-                .find(|registration| !registration.bare && registration.head == git::Head::Unknown)
-            {
-                return Ok(Some(format!(
-                    "checkout removed, but branch {branch} could not be checked: the HEAD of {} \
-                     could not be read",
-                    unknown.path.display()
-                )));
-            }
-            match branch_in_progress(&common, branch) {
-                Ok(Some(why)) => return Ok(Some(branch_delete_failure(branch, &why))),
-                Ok(None) => {}
-                Err(error) => return Ok(Some(branch_delete_failure(branch, &error))),
+        Some(BranchDelete::Verified { sha } | BranchDelete::GivenUp { sha }) => {
+            let given_up = matches!(plan.branch, Some(BranchDelete::GivenUp { .. }));
+            if let Err(why) = verify_branch_free(&common, &registrations, branch) {
+                return Ok(Some(why));
             }
             // The repository's HEAD can move behind an ordinary clear. If the
             // verified tip is no longer an ancestor, the branch gained work
             // that only force may discard.
-            match branch_is_merged(repo, sha) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(format!("branch {branch} has unmerged commits"));
+            if !given_up {
+                match branch_is_merged(repo, sha) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(format!("branch {branch} has unmerged commits"));
+                    }
+                    Err(error) => return Ok(Some(branch_delete_failure(branch, &error))),
                 }
-                Err(error) => return Ok(Some(branch_delete_failure(branch, &error))),
             }
-            #[cfg(test)]
-            if let Some(hook) = BEFORE_UPDATE_REF.with(|hook| hook.borrow_mut().take()) {
-                hook();
-            }
-            if let Err(error) = git::run_with_timeout(
-                repo,
-                [
-                    "update-ref",
-                    "--no-deref",
-                    "-d",
-                    &format!("refs/heads/{branch}"),
-                    sha,
-                ],
-                CLEAR_GIT_TIMEOUT,
-            ) {
+            if let Err(error) = delete_ref(repo, branch, sha) {
                 // The delete may have raced another writer. Re-read the ref:
                 // gone means the branch is gone; a new tip already merged
                 // into HEAD changed during the clear, and an unmerged one is
@@ -3212,9 +3794,10 @@ fn trim_separator(path: &str) -> &str {
 /// thread's workspace (or its checkout's top level), or that holds one
 /// anywhere inside it, from the fresh listing, is left alone (see
 /// [`workspace_inside`]). Only an owned entry's own subagent child does not
-/// count (see [`own_child_threads`]).
+/// count (see [`own_child_threads`]). What a failed create left has no thread
+/// ([`create::left_behind`]).
 fn thread_workspace(entry: &TrackedWorktree, thread_workspaces: &[ThreadWorkspace]) -> bool {
-    if entry.origin == WorktreeOrigin::Thread {
+    if entry.origin == WorktreeOrigin::Thread && !entry.accessed_by.is_empty() {
         return true;
     }
     let path = Path::new(&entry.path);
@@ -3251,6 +3834,7 @@ fn select_entries<'a>(
                     skipped.push(SkippedWorktree {
                         path: entry.path.clone(),
                         reason: THREAD_WORKSPACE.into(),
+                        identity: None,
                     });
                 } else {
                     targets.push(entry);
@@ -3272,12 +3856,14 @@ fn select_entries<'a>(
                         skipped.push(SkippedWorktree {
                             path: requested.clone(),
                             reason: THREAD_WORKSPACE.into(),
+                            identity: None,
                         });
                     }
                     Some(entry) => targets.push(entry),
                     None => skipped.push(SkippedWorktree {
                         path: requested.clone(),
                         reason: "not tracked".into(),
+                        identity: None,
                     }),
                 }
             }

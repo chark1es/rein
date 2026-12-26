@@ -275,3 +275,73 @@ describe("line endings", () => {
     expect(text(container)).toBe("a\n");
   });
 });
+
+describe("find in the file", () => {
+  const press = (target: Element, key: string, init: object = {}) =>
+    act(() => {
+      fireEvent.keyDown(target, { key, ...init });
+    });
+  const field = (container: HTMLElement) =>
+    container.querySelector<HTMLInputElement>(".cm-search [name=search]");
+
+  function find(container: HTMLElement, query: string): HTMLInputElement {
+    press(view(container).contentDOM, "f", { code: "KeyF", ctrlKey: true });
+    const input = field(container);
+    if (!input) throw new Error("no find panel");
+    act(() => {
+      fireEvent.change(input, { target: { value: query } });
+    });
+    return input;
+  }
+
+  it("selects a match far below what is drawn, and Escape closes only the panel", () => {
+    const lines = Array.from({ length: 5_000 }, (_, index) => `line ${index}`);
+    lines[4_321] = "the needle";
+    const { container } = render(editor({ path: "a.ts", content: lines.join("\n") }));
+    const input = find(container, "needle");
+    expect(document.activeElement).toBe(input);
+    expect(input.getAttribute("aria-label")).toBe("Find");
+    press(input, "Enter", { keyCode: 13 });
+    const { state } = view(container);
+    expect(state.sliceDoc(state.selection.main.from, state.selection.main.to)).toBe("needle");
+    expect(state.doc.lineAt(state.selection.main.from).number).toBe(4_322);
+
+    const seen = vi.fn();
+    const onKey = (event: KeyboardEvent) => seen(event.key, event.defaultPrevented);
+    window.addEventListener("keydown", onKey);
+    press(input, "Escape", { keyCode: 27 });
+    window.removeEventListener("keydown", onKey);
+    // Prevented, so the pane's own Escape leaves its panel open.
+    expect(seen).toHaveBeenCalledWith("Escape", true);
+    expect(field(container)).toBeNull();
+    expect(document.activeElement).toBe(view(container).contentDOM);
+  });
+
+  it("stays open with its query over a tab switch and an agent's edit", () => {
+    const { container, rerender } = render(editor({ path: "a.ts", content: "one\n" }));
+    const input = find(container, "two");
+    expect(document.activeElement).toBe(input);
+    rerender(editor({ path: "b.ts", content: "two\n" }));
+    expect(field(container)?.value).toBe("two");
+    expect(document.activeElement).toBe(field(container));
+    act(() => view(container).focus());
+    rerender(editor({ path: "b.ts", content: "two, too\n", revision: 1 }));
+    expect(field(container)?.value).toBe("two");
+    expect(document.activeElement).toBe(view(container).contentDOM);
+  });
+
+  it("leaves rein's own chords alone", () => {
+    const { container } = render(editor({ path: "a.ts", content: "one one\n" }));
+    for (const init of [
+      { key: "d", code: "KeyD", ctrlKey: true },
+      { key: "l", code: "KeyL", ctrlKey: true, shiftKey: true },
+      { key: "g", code: "KeyG", ctrlKey: true, altKey: true },
+    ]) {
+      const event = new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true });
+      act(() => {
+        view(container).contentDOM.dispatchEvent(event);
+      });
+      expect(event.defaultPrevented).toBe(false);
+    }
+  });
+});

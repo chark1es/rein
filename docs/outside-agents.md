@@ -171,9 +171,10 @@ never spends a rate-limit hit.
   record is kept while its family is live, so a replay after the code's own ten-minute lifetime is
   still recognised as a replay and still revokes the family; a revocation that could not be
   written is reported, not swallowed.
-- If `outside_agents.json` cannot be read (corrupt, or written by an older build), the daemon
-  quarantines it as `outside_agents.corrupt-<time>.json`, starts with no grants, and logs a
-  warning. Agents reconnect by signing in again.
+- If `outside_agents.json` is damaged, the daemon quarantines it as
+  `outside_agents.corrupt-<time>.json`, starts with no grants, and logs a warning. Agents reconnect by
+  signing in again. One that a newer rein wrote waits as `outside_agents.unread.json`, and that rein
+  takes it back unless something was saved meanwhile (ADR-262).
 - Registration is capped and unused registrations expire after a day. The unauthenticated OAuth
   endpoints — registration, authorize, the token endpoint and revocation — have an aggregate rate
   limit checked before the body is read, and `DELETE /mcp` shares it, because that is the other way

@@ -66,11 +66,22 @@ Changing a one-thread task's workspace or harness starts a new thread on its
 next run, because the old conversation belongs to a different checkout or
 agent. Switching to **New thread each run** drops the task's link to its old
 thread; the thread itself is not deleted. Before each run into an existing
-thread, the daemon switches the thread to the task's model. The permission mode
+thread, the daemon switches the thread to the task's model, and to its
+reasoning effort and fast tier when the task names them. The permission mode
 is never raised: the thread keeps the mode the person last gave it, and the run
 is capped at the task's saved mode, so it runs with the stricter of the two. A
 task saved with Full Access cannot undo a later downgrade to Approval Required,
 and narrowing the task narrows its next run.
+
+**Reasoning effort** offers the levels the chosen model reports. Left at **Not
+set**, an existing thread keeps its own level and a new one uses the model's
+default. **Fast** shows for a model a thread on that computer has already
+found to have the tier. A daemon from before these were added ignores them, so
+the editor hides both for a computer whose tasks come without them.
+
+When a one-thread task's thread [moves to another computer](thread-move.md),
+the next run records one **Failed** entry saying so and pauses the task in the
+same write. Create the task on that computer, or edit it to start a new thread.
 
 A thread with an enabled one-thread task keeps its worktree through a clear.
 Settings → Worktrees reports it as skipped with **has an enabled scheduled
@@ -81,7 +92,7 @@ task**; pausing, deleting or disarming the task releases it.
 An agent can schedule work into its own thread with the `schedule_wakeup` and `schedule_task`
 tools ([mcp.md](mcp.md#waiting-tools)). Such a task is bound to that thread from the start
 (destination **One thread, continuing**) and copies the thread's workspace, harness, model and
-permission mode. It is listed here like any other task and can be edited, paused or deleted.
+permission mode. It names no reasoning effort, so each run uses the thread's own at that time. It is listed here like any other task and can be edited, paused or deleted.
 
 A **wake-up** is an enabled **Once** task that continues a thread it already has. Until it runs,
 its thread shows Waiting rather than Done; deleting or pausing it ends the wait. When it comes
@@ -119,13 +130,21 @@ itself, so a restart never starts the same slot twice; a run admitted but not
 yet starting gives its once slot back, so it runs after the restart.
 
 A task whose previous run is still working, or whose slot is already being
-started, skips its slot and records the skip in the history. Admission is
+started, skips its slot and records the skip in the history. For **One thread,
+fresh session** that includes a thread whose turn ended but which still waits
+on a background agent, a marked task or a wake-up in its session: the fresh
+session would end that work. A watched pull request does not hold the task. Admission is
 atomic: it rechecks that the task is still enabled, still due and not already
 in flight before any harness is asked to start, so a pause or an edit that
 lands first wins. A manual **Run now** on a busy task is refused with a reason
 instead of queuing a second prompt, except for a **One thread, continuing** task
 whose thread exists: its prompt queues behind the running turn (so an agent can
 run its own thread's task from inside a turn), and the schedule is unchanged.
+When the thread's queue is paused with your messages waiting (after **Stop**, or
+after two failed turns in a row), a **One thread, continuing** run waits behind
+them, once however many slots pass, and a **One thread, fresh session** run is
+recorded as failed with that reason, because it would drop the conversation your
+messages belong to ([composer.md](composer.md#follow-ups-the-queue-and-the-outbox)).
 **Run now** on a wake-up spends its one slot, so its clock run does not wake the
 thread a second time. **Run now** also works while a task is
 paused: the person asked for that run, and it leaves the schedule and the

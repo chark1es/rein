@@ -22,7 +22,10 @@
     "deletedOnDisk": "このファイルはディスク上で削除されました。",
     "changedOnDisk": "編集中に、このファイルがディスク上で変更されました。",
     "reload": "再読み込み",
-    "keepMine": "自分のバージョンを残す"
+    "keepMine": "自分のバージョンを残す",
+    "reloadKept": "{{path}} に新しく入力した内容は残しました",
+    "reloadKeptBody": "再読み込みを選んだ後に入力がありました。その内容も破棄するには、もう一度選んでください。",
+    "reloadFailed": "{{path}} を読み直せませんでした"
   },
   "header": {
     "backToThread": "スレッドに戻る",
@@ -84,6 +87,20 @@
     "matches_other": "{{count, number}} 件の一致",
     "capped": "結果の上限に達しました"
   },
+  "find": {
+    "find": "検索",
+    "replace": "置換",
+    "next": "次へ",
+    "previous": "前へ",
+    "all": "すべて選択",
+    "wholeWord": "単語単位",
+    "replaceAll": "すべて置換",
+    "close": "検索を閉じる",
+    "current": "現在の一致",
+    "onLine": "行",
+    "replacedOne": "$ 行目の一致を置換しました",
+    "replacedAll": "$ 件の一致を置換しました"
+  },
   "status": {
     "position": "行 {{line}}、列 {{column}}",
     "spaces": "スペース: {{size}}",
@@ -126,6 +143,9 @@
     "tooLarge": "このファイルは差分を表示するには大きすぎます。エディターかターミナルで開いてください。",
     "binary": "少なくとも一方がバイナリのため、表示できるテキストの差分はありません。",
     "noChanges": "変更はありません。両方の内容は同じです。",
+    "whitespaceOnly": "スペースかタブだけが変更されました。",
+    "hideWhitespace": "空白の変更を隠す",
+    "whitespaceHidden": "空白の変更は非表示",
     "emptyAdded": "空のファイルが追加されました。",
     "emptyDeleted": "空のファイルが削除されました。",
     "noBaseline": "比較できるこのファイルの以前のバージョンがありません。",
@@ -147,6 +167,12 @@
     "bannerSince": "{{time}} 以降の <b>{{title}}</b> での {{harness}} の変更",
     "thisTurn": "このターン",
     "revertFile": "ファイルを元に戻す",
+    "revertUnavailable": "このファイルは元に戻せません。ここでは2つの版を比較できません。",
+    "revertChanged": "この差分を読み込んだ後に {{path}} が変更されました",
+    "revertChangedBody": "何も元に戻していません。差分に現在のファイルを表示しました。確認してからもう一度元に戻してください。",
+    "revertUnsaved": "{{path}} に未保存の編集があります",
+    "revertUnsavedBody": "何も元に戻していません。先に編集を保存するか破棄してください。",
+    "revertFailed": "{{path}} を元に戻せませんでした",
     "accept": "受け入れる"
   },
   "files": {
@@ -185,7 +211,7 @@
     "placeholder": "ここでエージェントに何を変えてほしいですか？",
     "add": "コメントを追加",
     "elsewhere_other": "{{count, number}} 件のコメントは別の差分の対象に属するため、書かれた対象と一緒にここに表示しています。",
-    "hidden_other": "{{count, number}} 件のコメントは、折りたたまれたコンテキストの行にあります。",
+    "hidden_other": "{{count, number}} 件のコメントは、この差分に表示されていない行にあります。",
     "added_other": "{{count, number}} 件のレビューコメントを下書きに追加しました",
     "addedBody": "コンポーザーで送信を押すと送信されます。"
   },
@@ -196,6 +222,7 @@
     "loading": "ファイルを読み込み中",
     "failed": "ファイルを読み込めませんでした。",
     "noMatch": "「{{query}}」に一致するファイルはありません。",
+    "firstMatches_other": "最初の {{count, number}} 件を表示しています。さらに入力すると絞り込めます。",
     "empty": "このワークスペースにはファイルがありません。",
     "tree": "ワークスペースのファイル",
     "openPreview": "プレビューを開く",
@@ -208,7 +235,7 @@
     "download": "ダウンロード",
     "pathCopied": "パスをコピーしました",
     "copyFailed": "クリップボードへのコピーが拒否されました。",
-    "downloadTooLarge": "{{name}} は大きすぎるため、ここではダウンロードできません。",
+    "downloadTooLarge": "{{name}} は大きすぎるため、ここではダウンロードできません。上限は {{limit}} です。",
     "downloadFailed": "{{name}} をダウンロードできませんでした。",
     "markdownLoading": "ファイルを読み込み中",
     "markdownTooLarge": "このファイルは大きすぎるためプレビューできません。",

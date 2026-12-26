@@ -1,0 +1,230 @@
+//! What holds a thread's queue, and what waits behind it (ADR-251): a second
+//! turn in a row that fails without working, and rein's own messages behind the
+//! ones a Stop left waiting.
+
+use super::*;
+
+/// The waiting messages' texts, first to last.
+async fn waiting(manager: &ThreadManager, thread_id: &ThreadId) -> Vec<String> {
+    let page = manager.thread_queue(thread_id, 0).await.expect("queue");
+    queued_texts(&page).into_iter().map(str::to_owned).collect()
+}
+
+async fn queue_held(manager: &ThreadManager, thread_id: &ThreadId) -> bool {
+    manager
+        .thread_summary(thread_id)
+        .await
+        .expect("summary")
+        .turn_controls
+        .expect("turn controls")
+        .queue_held
+}
+
+/// A thread whose every session start fails, held at its first start with
+/// `typed` queued behind the first message.
+async fn failing_thread(
+    typed: &[&str],
+) -> (
+    ThreadManager,
+    broadcast::Receiver<WireEvent>,
+    ThreadId,
+    rein_harness::Gate,
+    tempfile::TempDir,
+) {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let (harness, gate) = FakeHarness::new().with_start_gate();
+    let harness = harness.with_start_failure("not signed in");
+    let host = HostId::new("host_test");
+    let manager = open_test_manager(harness, host.clone()).await;
+    let events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .expect("create");
+    for text in typed {
+        manager
+            .send_message(&created.thread_id, (*text).to_owned(), Vec::new())
+            .await
+            .expect("queue");
+    }
+    (manager, events, created.thread_id, gate, workspace)
+}
+
+#[tokio::test]
+async fn a_second_failure_without_work_holds_the_typed_messages() {
+    let (manager, mut events, thread_id, gate, _workspace) =
+        failing_thread(&["a", "b", "c", "d"]).await;
+    gate.release();
+    // One failure moves the queue on (ADR-201); the second one stops it.
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+    assert_eq!(waiting(&manager, &thread_id).await, ["b", "c", "d"]);
+    assert!(queue_held(&manager, &thread_id).await);
+
+    // Send now tries again. The provider is still down, so only the message
+    // the person sent is spent.
+    let page = manager.thread_queue(&thread_id, 0).await.expect("queue");
+    manager
+        .queue_message(
+            &thread_id,
+            &page.queued[0].message_id,
+            QueueAction::SendNow { turn_id: None },
+        )
+        .await
+        .expect("send now");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+    assert_eq!(waiting(&manager, &thread_id).await, ["c", "d"]);
+    assert!(queue_held(&manager, &thread_id).await);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_failure_moves_the_queue_on() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let (harness, gate) = FakeHarness::new().with_start_gate();
+    let harness = harness.with_start_failure_once("the harness could not start");
+    let host = HostId::new("host_test");
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .expect("create");
+    for text in ["a", "b"] {
+        manager
+            .send_message(&created.thread_id, text.into(), Vec::new())
+            .await
+            .expect("queue");
+    }
+    gate.release();
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    assert!(waiting(&manager, &created.thread_id).await.is_empty());
+    manager.shutdown().await;
+}
+
+/// Nobody presses Send now in a subagent's thread: its parent agent has to
+/// hear that the work failed.
+#[tokio::test]
+async fn a_subagents_queue_is_not_held_for_failures() {
+    let (manager, mut events, thread_id, gate, _workspace) = failing_thread(&["a", "b", "c"]).await;
+    {
+        let handle = manager.inner.handle(&thread_id).await.expect("handle");
+        handle.lock().await.meta.subagent_id = Some(rein_protocol::SubagentId::new("sa_test"));
+    }
+    gate.release();
+    for _ in 0..4 {
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+    }
+    assert!(waiting(&manager, &thread_id).await.is_empty());
+    manager.shutdown().await;
+}
+
+/// A thread the person stopped, with `typed` left waiting, and the prompts
+/// its agent was sent.
+async fn stopped_thread(
+    typed: &[&str],
+) -> (
+    ThreadManager,
+    ThreadId,
+    rein_harness::SentPrompts,
+    tempfile::TempDir,
+) {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let (harness, sent) = FakeHarness::with_events(running_script())
+        .with_kind(HarnessKind::Codex)
+        .with_sent_prompts();
+    let host = HostId::new("host_test");
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+    let mut request = new_thread(host, workspace.path(), "first");
+    request.harness = HarnessKind::Codex;
+    let created = manager.create_thread(request).await.expect("create");
+    wait_for_running_turn(&mut events).await;
+    for text in typed {
+        manager
+            .send_message(&created.thread_id, (*text).to_owned(), Vec::new())
+            .await
+            .expect("queue");
+    }
+    manager.interrupt(&created.thread_id).await.expect("stop");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+    (manager, created.thread_id, sent, workspace)
+}
+
+async fn send_scheduled(
+    manager: &ThreadManager,
+    thread_id: &ThreadId,
+    text: &str,
+) -> AcceptedMessage {
+    manager
+        .send_automatic_message(thread_id, text.to_owned(), Vec::new(), None, None)
+        .await
+        .expect("automatic message")
+}
+
+#[tokio::test]
+async fn an_automatic_message_waits_behind_the_messages_a_stop_holds() {
+    let (manager, thread_id, sent, _workspace) = stopped_thread(&["one", "two"]).await;
+
+    let first = send_scheduled(&manager, &thread_id, "nightly").await;
+    assert!(first.queued_message_id.is_some(), "it waits");
+    let again = send_scheduled(&manager, &thread_id, "nightly").await;
+    assert_eq!(
+        again.queued_message_id, first.queued_message_id,
+        "a schedule's next fire does not add a second copy"
+    );
+    assert_eq!(
+        waiting(&manager, &thread_id).await,
+        ["one", "two", "nightly"]
+    );
+    let summary = manager.thread_summary(&thread_id).await.expect("summary");
+    assert!(summary.active_turn_id.is_none(), "nothing started");
+    assert_eq!(sent.get().len(), 1, "only the stopped turn's prompt");
+
+    // Send now runs the person's message; the automatic one keeps its place.
+    let page = manager.thread_queue(&thread_id, 0).await.expect("queue");
+    manager
+        .queue_message(
+            &thread_id,
+            &page.queued[0].message_id,
+            QueueAction::SendNow { turn_id: None },
+        )
+        .await
+        .expect("send now");
+    assert!(
+        wait_until(|| sent.get().iter().any(|text| text.contains("one"))).await,
+        "the person's message runs first"
+    );
+    assert_eq!(waiting(&manager, &thread_id).await, ["two", "nightly"]);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_automatic_message_still_runs_on_a_stopped_thread_with_nothing_waiting() {
+    let (manager, thread_id, _sent, _workspace) = stopped_thread(&[]).await;
+    let accepted = send_scheduled(&manager, &thread_id, "nightly").await;
+    assert!(accepted.queued_message_id.is_none(), "a turn of its own");
+    let summary = manager.thread_summary(&thread_id).await.expect("summary");
+    assert_eq!(summary.active_turn_id, Some(accepted.turn_id));
+    manager.shutdown().await;
+}
+
+/// A fresh-session run would drop the conversation the held messages belong
+/// to and then wait behind them, so it is refused before it touches either.
+#[tokio::test]
+async fn a_fresh_session_run_is_refused_while_messages_are_held() {
+    let (manager, thread_id, _sent, _workspace) = stopped_thread(&["one"]).await;
+    let refused = manager
+        .send_message_fresh(&thread_id, "nightly".into(), None)
+        .await
+        .expect_err("the queue is held");
+    assert!(
+        matches!(&refused, ManagerError::Conflict(message) if message.contains("paused")),
+        "{refused:?}"
+    );
+    assert_eq!(waiting(&manager, &thread_id).await, ["one"]);
+    assert!(session_is_live(&manager, &thread_id).await);
+    manager.shutdown().await;
+}

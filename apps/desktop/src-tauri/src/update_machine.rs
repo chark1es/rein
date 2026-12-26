@@ -584,6 +584,50 @@ impl CheckSchedule {
     }
 }
 
+/// The file in the app's data folder that holds a [`DownloadRetry`].
+pub const DOWNLOAD_RETRY_FILE: &str = "update-retry.json";
+
+/// How long the background leaves alone a version whose download arrived but
+/// could not be used.
+pub const DOWNLOAD_RETRY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// A version whose bundle arrived whole and could not be used (a proxy that
+/// changed it, a full disk). Every hourly check would fetch all of it again,
+/// for nothing (ADR-261). A download the connection broke is not recorded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadRetry {
+    pub version: String,
+    /// When the background may try once more, in milliseconds since the Unix
+    /// epoch.
+    pub retry_at_ms: u64,
+}
+
+impl DownloadRetry {
+    /// `version` failed at `now_ms`.
+    pub fn after_failure(version: &str, now_ms: u64) -> Self {
+        Self {
+            version: version.to_owned(),
+            retry_at_ms: now_ms.saturating_add(DOWNLOAD_RETRY_MS),
+        }
+    }
+}
+
+/// Whether the background may download `version` at `now_ms`. A person's own
+/// Retry never asks this.
+pub fn may_download_in_background(
+    failed: Option<&DownloadRetry>,
+    version: &str,
+    now_ms: u64,
+) -> bool {
+    failed.is_none_or(|failed| {
+        failed.version != version
+            || now_ms >= failed.retry_at_ms
+            // The clock moved back: the wait means nothing.
+            || failed.retry_at_ms - now_ms > DOWNLOAD_RETRY_MS
+    })
+}
+
 /// Runs an installer with the shell's other children stopped first: on
 /// Windows the installer ends this process without `RunEvent::Exit`, so SSH
 /// forwards and supervised WSL daemons would otherwise outlive it and hold
@@ -705,6 +749,24 @@ mod tests {
     fn downloaded(version: &str) -> UpdateStatus {
         let available = on_update_available(&base(), version, Some("notes".to_owned()), 1);
         on_download_complete(&on_download_start(&available), version)
+    }
+
+    #[test]
+    fn a_bundle_that_could_not_be_used_is_fetched_once_a_day() {
+        let failed = DownloadRetry::after_failure("1.3.0", 1_000);
+        let may = |version, now_ms| may_download_in_background(Some(&failed), version, now_ms);
+        assert!(may_download_in_background(None, "1.3.0", 1_000));
+        assert!(!may("1.3.0", 1_000));
+        assert!(!may("1.3.0", 1_000 + CHECK_INTERVAL_MS));
+        assert!(may("1.3.0", 1_000 + DOWNLOAD_RETRY_MS));
+        assert!(may("1.4.0", 1_000), "another release is another bundle");
+        assert!(may("1.3.0", 0), "a clock set back never stretches the wait");
+        let json = serde_json::to_string(&failed).unwrap();
+        assert_eq!(json, r#"{"version":"1.3.0","retryAtMs":86401000}"#);
+        assert_eq!(
+            serde_json::from_str::<DownloadRetry>(&json).unwrap(),
+            failed
+        );
     }
 
     #[test]

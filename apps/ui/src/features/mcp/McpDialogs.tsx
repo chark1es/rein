@@ -19,6 +19,7 @@ import type {
   HarnessKind,
   HostId,
   McpImportConflict,
+  McpImportNotes,
   McpServerView,
   McpSharePolicy,
   McpTestCallResult,
@@ -463,6 +464,7 @@ type FoundServer = {
   key: string;
   name: string;
   transport: McpTransportView;
+  notes: McpImportNotes | undefined;
   harnesses: HarnessKind[];
 };
 
@@ -489,6 +491,22 @@ function sameTransport(left: McpTransportView, right: McpTransportView): boolean
 }
 
 /**
+ * Whether importing from either harness gives the same server. One that is off,
+ * or takes values from variables, is its own choice.
+ */
+function sameImport(
+  left: { transport: McpTransportView; notes?: McpImportNotes | undefined },
+  right: { transport: McpTransportView; notes?: McpImportNotes | undefined },
+): boolean {
+  const reads = (left.notes?.reads?.length ?? 0) + (right.notes?.reads?.length ?? 0);
+  return (
+    reads === 0 &&
+    Boolean(left.notes?.off) === Boolean(right.notes?.off) &&
+    sameTransport(left.transport, right.transport)
+  );
+}
+
+/**
  * Builds the dialog's rows. The same name and config in several harnesses is
  * one row; the same name with different configs is one row each, and only one
  * of them can be checked because rein keeps one server per name. Each row is
@@ -503,15 +521,14 @@ function collectFound(scans: McpHarnessScan[]) {
     for (const candidate of scan.preview?.candidates ?? []) {
       listed.add(candidate.name);
       if (candidate.existing) continue;
-      const same = servers.find(
-        (row) => row.name === candidate.name && sameTransport(row.transport, candidate.transport),
-      );
+      const same = servers.find((row) => row.name === candidate.name && sameImport(row, candidate));
       if (same) same.harnesses.push(scan.harness);
       else
         servers.push({
           key: `${scan.harness}:${candidate.name}`,
           name: candidate.name,
           transport: candidate.transport,
+          notes: candidate.notes,
           harnesses: [scan.harness],
         });
     }
@@ -524,7 +541,10 @@ function collectFound(scans: McpHarnessScan[]) {
       const same = conflicts.find(
         (row) =>
           row.conflict.name === conflict.name &&
-          sameTransport(row.conflict.incoming, conflict.incoming),
+          sameImport(
+            { transport: row.conflict.incoming, notes: row.conflict.notes },
+            { transport: conflict.incoming, notes: conflict.notes },
+          ),
       );
       if (same) same.harnesses.push(scan.harness);
       else
@@ -541,6 +561,25 @@ function collectFound(scans: McpHarnessScan[]) {
 function suggestedRename(conflict: McpImportConflict): string {
   const option = conflict.options.find((entry) => entry.action === "rename");
   return option?.action === "rename" ? option.name : "";
+}
+
+/** What importing a server does that its command or address does not show. */
+function ImportNotes({ id, notes }: { id: string; notes: McpImportNotes | undefined }) {
+  const { t } = useTranslation("dialogs");
+  if (!notes) return null;
+  const missing = notes.missing ?? [];
+  const read = (notes.reads ?? []).filter((name) => !missing.includes(name));
+  return (
+    <div id={id} className="wrap-anywhere">
+      {notes.off ? <div className="s">{t("mcp.import.off")}</div> : null}
+      {read.length > 0 ? (
+        <div className="s">{t("mcp.import.reads", { names: formatList(read) })}</div>
+      ) : null}
+      {missing.length > 0 ? (
+        <div className="s">{t("mcp.import.missing", { names: formatList(missing) })}</div>
+      ) : null}
+    </div>
+  );
 }
 
 /** Lists the servers every harness already has, read as soon as it opens. */
@@ -616,6 +655,10 @@ export function McpImportDialog({
   const host = localHostId ? hosts[localHostId] : Object.values(hosts)[0];
   const { servers, conflicts } = collectFound(scans ?? []);
   const failed = (scans ?? []).filter((entry) => entry.error);
+  const skipped = (scans ?? []).flatMap((entry) => {
+    const names = new Set(entry.preview?.skipped?.map((server) => server.name));
+    return names.size > 0 ? [{ harness: entry.harness, names: [...names] }] : [];
+  });
   const choiceOf = (key: string) => resolutions[key] ?? "keep_mine";
   const picked = servers.filter((row) => checked[row.key]);
   const settling = conflicts.filter((row) => choiceOf(row.key) !== "keep_mine");
@@ -810,6 +853,7 @@ export function McpImportDialog({
                       name: row.name,
                       harnesses: sources(row.harnesses),
                     })}
+                    aria-describedby={row.notes ? `mcp-import-notes-${row.key}` : undefined}
                   />
                   <div className="grow min-w-0">
                     <div className="t truncate">{row.name}</div>
@@ -817,6 +861,7 @@ export function McpImportDialog({
                       {sources(row.harnesses)} ·{" "}
                       <span className="q-mono">{origin(row.transport)}</span>
                     </div>
+                    <ImportNotes id={`mcp-import-notes-${row.key}`} notes={row.notes} />
                   </div>
                 </label>
               ))}
@@ -825,6 +870,7 @@ export function McpImportDialog({
                 const renaming = choiceOf(row.key) === "rename";
                 const why = renaming ? renameProblem(row.key) : null;
                 const whyId = `mcp-import-why-${row.key}`;
+                const notesId = `mcp-import-notes-${row.key}`;
                 return (
                   <div key={row.key} className="q-li flex-wrap">
                     <div className="min-w-0 flex-[1_1_14rem] wrap-anywhere">
@@ -843,8 +889,13 @@ export function McpImportDialog({
                           <span className="q-mono">{origin(row.conflict.incoming)}</span>
                         </div>
                       )}
+                      <ImportNotes id={notesId} notes={row.conflict.notes} />
                     </div>
-                    <fieldset className="flex min-w-0 flex-wrap gap-x-3 gap-y-1" disabled={busy}>
+                    <fieldset
+                      className="flex min-w-0 flex-wrap gap-x-3 gap-y-1"
+                      disabled={busy}
+                      aria-describedby={row.conflict.notes ? notesId : undefined}
+                    >
                       <legend className="sr-only">
                         {t("mcp.import.resolutionFor", { name, harnesses: sources(row.harnesses) })}
                       </legend>
@@ -892,6 +943,15 @@ export function McpImportDialog({
               })}
             </div>
           ) : null}
+
+          {skipped.map((entry) => (
+            <p key={entry.harness} className="q-faint wrap-anywhere">
+              {t("mcp.import.skipped", {
+                harness: HARNESS_LABELS[entry.harness],
+                names: formatList(entry.names),
+              })}
+            </p>
+          ))}
 
           {problem ? (
             <div className="q-banner err" style={{ margin: 0 }}>

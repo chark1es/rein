@@ -42,6 +42,10 @@ group, harness, model and mode. The harness starts a fresh session with a short
 continuation note drawn from the conversation. Native session data, tool logs,
 attachment files, approvals and queued prompts do not travel.
 
+[Scheduled tasks](scheduled-tasks.md) that continue the thread stay on the first computer.
+The next run there records why it can't continue and pauses the task, so create it again on the
+new computer. The thread's pull request watches end when it leaves.
+
 ## Limits
 
 - Changed and untracked files together can be at most 32 MiB before compression.

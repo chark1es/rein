@@ -53,12 +53,14 @@ import { setPanelTab, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { hostLabel, loopbackPort } from "./address";
 import { startAgentHost } from "./agentHost";
+import { type PaneKey, useBrowserKeys } from "./browserKeys";
 import {
   annotatePage,
   attachPicked,
   browserBridge,
   ComputerChanged,
   closeTab,
+  dismissDownload,
   goBack,
   goForward,
   navigateTab,
@@ -70,6 +72,7 @@ import {
   setLockLabel,
   setStage,
   setViewport,
+  showDownload,
   takeControl,
 } from "./controller";
 import { attachDemoHost, demoDocument, demoTabUrl, onDemoPages, shadowParts } from "./demoBridge";
@@ -277,6 +280,7 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
   const computer = useApp((app) => app.hosts[thread.host]?.name ?? thread.host);
   const sameComputer = useFrontClient().sameComputer;
   const harness = harnessLabel(thread.harness);
+  const [root, setRoot] = useState<HTMLElement | null>(null);
   const [box, setBox] = useState<HTMLElement | null>(null);
   const [address, setAddress] = useState("");
   const [editing, setEditing] = useState(false);
@@ -334,13 +338,30 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
   // (`.q-bw-line`) while the panel is maximized: attributes, not a :has()
   // over the pane that holds the stream (streamRestyle.sweep.test.ts).
   const drawn = support !== "loading" && support !== "linux" && support !== "web";
+  const download = showingTab?.download ?? null;
   const lines =
+    (download ? 1 : 0) +
     (addressError ? 1 : 0) +
     (picking || showingTab?.owner === "agent" || notice ? 1 : 0) +
     (showingTab?.problem && !blocking ? 1 : 0);
   useRootFlag("bw-tabs", drawn && tabs.length > 0);
   useRootFlag("bw-line", drawn && lines > 0);
   useRootFlag("bw-lines", drawn && lines > 1);
+
+  const newTab = () => {
+    setBlank(true);
+    setAddress("");
+    setAddressError(null);
+    queueMicrotask(() => addressRef.current?.focus());
+  };
+
+  const onPaneKey = (key: PaneKey) => {
+    if (key === "newTab") newTab();
+    else if (key === "address") addressRef.current?.focus();
+    else if (showingTab && key === "reload") void reloadTab(showingTab.id);
+    else if (showingTab && key === "closeTab") closeTab(showingTab.id);
+  };
+  useBrowserKeys(support === "native", root, onPaneKey);
 
   if (support === "loading") return <div className="q-bw" />;
   if (support === "linux" || support === "web") {
@@ -395,13 +416,6 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
     }
   };
 
-  const newTab = () => {
-    setBlank(true);
-    setAddress("");
-    setAddressError(null);
-    queueMicrotask(() => addressRef.current?.focus());
-  };
-
   const startPick = async () => {
     const tab = showingTab;
     if (!tab) return;
@@ -453,7 +467,7 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
   const problemText = problem ? problemWords(t, problem, computer) : null;
 
   return (
-    <div className="q-bw">
+    <div className="q-bw" ref={setRoot}>
       {tabs.length > 0 ? (
         <div className="q-bw-tabs" role="tablist" aria-label={t("browser:tabs")}>
           {tabs.map((item) => {
@@ -679,6 +693,32 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
         <p className="q-bw-line bad" role="alert">
           {problemText.title}. {problemText.body}
         </p>
+      ) : null}
+      {download && showingTab ? (
+        <div className="q-bw-line" role="status">
+          <span className="grow">
+            {t(`browser:download.${agentTab ? "refusedAgent" : download.state}`, {
+              name: download.name,
+            })}
+          </span>
+          {download.id !== null ? (
+            <button
+              type="button"
+              className="q-btn secondary"
+              onClick={() => download.id !== null && void showDownload(download.id)}
+            >
+              {t("browser:download.show")}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="q-ibtn"
+            aria-label={t("common:close")}
+            onClick={() => dismissDownload(showingTab.id)}
+          >
+            <XIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
+          </button>
+        </div>
       ) : null}
 
       <div className="q-bw-body">

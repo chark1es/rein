@@ -89,14 +89,7 @@ impl AcpAgentService {
     /// Loads the list from `data_dir`, treating a missing file as empty.
     pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
         let path = data_dir.join(FILE);
-        let file: AgentsFile = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(%error, path = %path.display(), "ignoring an unreadable ACP agent list");
-                AgentsFile::default()
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => AgentsFile::default(),
-            Err(error) => return Err(error.into()),
-        };
+        let file: AgentsFile = crate::atomic_file::read_json(&path)?.unwrap_or_default();
         // A hand-edited file can hold an entry the add/update path would have
         // refused (a NUL in an argument, an empty command). Validate on load so
         // that entry is dropped here instead of panicking the spawn later.
@@ -621,27 +614,8 @@ fn save(path: &Path, agents: &[StoredAgent]) -> Result<(), ProtoError> {
             format!("could not encode the ACP agent list: {error}"),
         )
     })?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, body).map_err(|error| {
-        ProtoError::plain(
-            ProtoErrorCode::Internal,
-            format!("could not save the ACP agent list: {error}"),
-        )
-    })?;
-    // Environment overrides can carry credentials, so the file is private.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(
-            |error| {
-                ProtoError::plain(
-                    ProtoErrorCode::Internal,
-                    format!("could not protect the ACP agent list: {error}"),
-                )
-            },
-        )?;
-    }
-    std::fs::rename(&tmp, path).map_err(|error| {
+    // Environment overrides can carry credentials; the write is private.
+    crate::atomic_file::write_atomic(path, &body).map_err(|error| {
         ProtoError::plain(
             ProtoErrorCode::Internal,
             format!("could not save the ACP agent list: {error}"),
@@ -700,6 +674,23 @@ mod tests {
             args: vec!["acp".into()],
             env: BTreeMap::new(),
             working_dir: AcpWorkingDir::ThreadWorkspace,
+        }
+    }
+
+    #[test]
+    fn a_damaged_list_is_set_aside_before_the_next_save() {
+        for damaged in crate::atomic_file::DAMAGED {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join(FILE), damaged).expect("damage");
+            let service = AcpAgentService::open(dir.path()).expect("open");
+            assert!(service.list().is_empty());
+            service.add(spec("demo")).expect("add");
+            assert_eq!(
+                crate::atomic_file::set_aside_in(dir.path()),
+                [damaged.to_vec()]
+            );
+            let reopened = AcpAgentService::open(dir.path()).expect("reopen");
+            assert_eq!(reopened.list().len(), 1);
         }
     }
 

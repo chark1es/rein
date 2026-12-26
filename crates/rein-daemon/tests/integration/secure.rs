@@ -2376,6 +2376,7 @@ async fn updating_the_machine_needs_the_admin_scope() {
         ClientRequest::CommitHostUpdate {
             request_id: "r1".into(),
             stop_running_turns: true,
+            stop_terminals: None,
         },
         ClientRequest::CancelHostUpdate {
             request_id: "r1".into(),
@@ -3351,6 +3352,8 @@ fn webhook_task(daemon: &TestDaemon) -> ScheduleDraft {
         harness: HarnessKind::ClaudeCode,
         agent_id: None,
         model: "fake-model".into(),
+        reasoning_effort: None,
+        fast: None,
         runtime_mode: RuntimeMode::ApprovalRequired,
         prompt: "Review {{body.ref}}".into(),
         schedule: ScheduleSpec::Webhook,

@@ -1517,14 +1517,10 @@ impl McpHub {
             if let Some(server) =
                 self.find_import(harness, workspace.as_deref(), &candidate.name)?
             {
-                applied.push(
-                    self.upsert(import_input(
-                        &candidate.name,
-                        &server,
-                        Some(candidate.origin.clone()),
-                    ))
-                    .await?,
-                );
+                let view = self
+                    .upsert(import_input(&candidate.name, &server, &self.local_host))
+                    .await?;
+                applied.push(self.note_missing(view, &server).await);
             }
         }
         Ok(applied)
@@ -1547,12 +1543,30 @@ impl McpHub {
         let Some(server) = self.find_import(harness, workspace.as_deref(), name)? else {
             return Err(HubError::NotFound(name.to_owned()));
         };
-        let input = import_input(&target, &server, Some(server.origin.clone()));
-        Ok(Some(if create {
+        let input = import_input(&target, &server, &self.local_host);
+        let view = if create {
             self.create(input).await?
         } else {
             self.upsert(input).await?
-        }))
+        };
+        Ok(Some(self.note_missing(view, &server).await))
+    }
+
+    /// Shows on an imported server which variables its import could not read.
+    async fn note_missing(
+        &self,
+        mut view: McpServerView,
+        server: &ImportedServer,
+    ) -> McpServerView {
+        if !server.missing.is_empty() {
+            let note = format!(
+                "not set on this computer when it was imported: {}",
+                server.missing.join(", ")
+            );
+            self.upstreams.note(&view.name, note).await;
+            view.last_error = self.upstreams.status(&view.name).await.last_error;
+        }
+        view
     }
 
     fn read_import(
@@ -1562,7 +1576,12 @@ impl McpHub {
     ) -> Result<import::ImportScan, HubError> {
         let home = dirs::home_dir().unwrap_or_default();
         let workspace = workspace.map(PathBuf::from);
-        Ok(import::read_native(harness, workspace.as_deref(), &home)?)
+        Ok(import::read_native(
+            harness,
+            workspace.as_deref(),
+            &home,
+            &|name| std::env::var(name).ok(),
+        )?)
     }
 
     fn find_import(
@@ -3039,7 +3058,9 @@ pub fn decode_resource_uri(qualified: &str) -> Option<(String, String)> {
     Some((server.to_owned(), uri))
 }
 
-fn import_input(name: &str, server: &ImportedServer, origin: Option<String>) -> McpServerInput {
+/// The input that adds `server` under `name`. One its harness had switched
+/// off is off on this computer (`host`), the switch on the server's row.
+fn import_input(name: &str, server: &ImportedServer, host: &HostId) -> McpServerInput {
     let transport = match &server.transport {
         ImportedTransport::Stdio {
             command,
@@ -3079,12 +3100,15 @@ fn import_input(name: &str, server: &ImportedServer, origin: Option<String>) -> 
                 .collect(),
         },
     };
-    let _ = origin;
+    let mut enabled = McpEnabledMatrix::default();
+    if !server.enabled {
+        enabled.set_machine(host.clone(), false);
+    }
     McpServerInput {
         name: name.to_owned(),
         transport,
         tags: Vec::new(),
-        enabled: McpEnabledMatrix::default(),
+        enabled,
     }
 }
 
@@ -3502,6 +3526,9 @@ mod tests {
         let server = ImportedServer {
             name: "x".into(),
             origin: "test".into(),
+            enabled: true,
+            reads: Vec::new(),
+            missing: Vec::new(),
             transport: ImportedTransport::Http {
                 url: "https://x".into(),
                 headers: vec![import::ImportedSecret {
@@ -3510,7 +3537,7 @@ mod tests {
                 }],
             },
         };
-        let input = import_input("x", &server, None);
+        let input = import_input("x", &server, &HostId::new("host_a"));
         let json = serde_json::to_string(&input).unwrap();
         assert!(json.contains("secret"));
     }
@@ -3549,6 +3576,54 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A server its harness had off arrives off here, and one whose variable
+    /// is not set says so instead of keeping the reference as the value.
+    #[tokio::test]
+    async fn an_import_keeps_a_server_off_and_names_an_unset_variable() {
+        let hub = hub().await;
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join(".mcp.json"),
+            json!({ "mcpServers": {
+                "rein-import-off": { "command": "npx", "disabled": true },
+                "rein-import-unset": {
+                    "command": "npx",
+                    "env": { "TOKEN": "${REIN_TEST_IMPORT_NEVER_SET}" }
+                }
+            } })
+            .to_string(),
+        )
+        .unwrap();
+        let applied = hub
+            .apply_import(
+                HarnessKind::ClaudeCode,
+                Some(workspace.path().display().to_string()),
+                Some(vec!["rein-import-off".into(), "rein-import-unset".into()]),
+            )
+            .await
+            .unwrap();
+        let host = HostId::new("host_a");
+        let [off, unset] = applied.as_slice() else {
+            panic!("expected two servers: {applied:?}");
+        };
+        assert_eq!(off.name, "rein-import-off");
+        assert!(!off.enabled.is_enabled(HarnessKind::ClaudeCode, &host));
+        assert!(!off.enabled.is_enabled(HarnessKind::Codex, &host));
+        assert_eq!(off.last_error, None);
+
+        assert!(unset.enabled.is_enabled(HarnessKind::ClaudeCode, &host));
+        assert!(matches!(
+            &unset.transport,
+            rein_protocol::McpTransportView::Stdio { env_keys, .. } if env_keys.is_empty()
+        ));
+        let listed = hub.server("rein-import-unset").await.unwrap();
+        for view in [unset, &listed] {
+            let error = view.last_error.as_deref().unwrap_or_default();
+            assert!(error.contains("not set"), "{error}");
+            assert!(error.contains("REIN_TEST_IMPORT_NEVER_SET"), "{error}");
+        }
     }
 
     /// A rename makes a new server and never replaces one rein already has.

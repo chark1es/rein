@@ -9,6 +9,11 @@
 //!   the app's cache folder and verifies it; memory keeps only the path
 //!   (`update_files`). Nothing installs on its own: the view offers "Restart
 //!   to update" and the person chooses when.
+//! - A download that breaks off is resumed from the bytes it has
+//!   (`update_resume`). A bundle that arrives but cannot be used is left alone
+//!   by the background for a day (`DownloadRetry`); Retry always works. The
+//!   verified file outlives the app: the next launch verifies it again
+//!   instead of downloading it (ADR-261).
 //! - Installing re-checks first (a release published since the download
 //!   replaces it), reads the file back and verifies it before anything
 //!   stops (a file that is gone, cut short or corrupt is downloaded once
@@ -48,9 +53,11 @@ use crate::stall;
 use crate::tray;
 use crate::update_files;
 use crate::update_machine::{
-    self as machine, Action, CheckSchedule, InstallAdmission, InstallOrigin, InstallRecord,
-    InstallRecordState, InstallerProbe, LaunchDecision, UpdateStatus,
+    self as machine, Action, CheckSchedule, DownloadRetry, InstallAdmission, InstallOrigin,
+    InstallRecord, InstallRecordState, InstallerProbe, LaunchDecision, UpdateStatus,
 };
+
+use crate::update_resume::{self as resume, Answer, Held};
 
 /// Wait this long after launch so the window and daemon get the first seconds.
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
@@ -124,9 +131,10 @@ impl UpdateState {
         let current = app.package_info().version.to_string();
         let enabled = updater_enabled(app);
         let mut status = machine::initial(current.clone(), enabled, true);
-        // Downloads live only as long as the process that verified them.
+        // A finished download of a newer version is taken up again once a
+        // check offers that version (`download_held`).
         if let Some(dir) = update_dir(app) {
-            update_files::prune(&dir, None);
+            update_files::prune(&dir, |version| machine::is_newer(version, &current));
         }
         let record = install_record_path(app).map_or(InstallRecordState::Clear, |path| {
             machine::read_install_record(&path, &current, now_ms(), install_grace_ms())
@@ -414,53 +422,74 @@ fn download_client(update: &Update) -> Result<reqwest::Client, String> {
     builder.build().map_err(|error| error.to_string())
 }
 
+/// Why a download failed.
+struct FetchError {
+    reason: String,
+    /// The bundle arrived but could not be used, or not kept: fetching it
+    /// again soon would only end the same way ([`DownloadRetry`]).
+    unusable: bool,
+}
+
+impl FetchError {
+    /// The connection or the server failed.
+    fn link(reason: impl ToString) -> Self {
+        Self {
+            reason: reason.to_string(),
+            unusable: false,
+        }
+    }
+
+    /// The file could not be written, or is not what was signed.
+    fn unusable(reason: impl ToString) -> Self {
+        Self {
+            reason: reason.to_string(),
+            unusable: true,
+        }
+    }
+}
+
 /// Streams `update` into a file in `dir`, verifies its signature, and
 /// returns the verified file. Memory holds one chunk at a time while it
 /// downloads, and the whole bundle only for the moment of the check. A
-/// download that fails or is dropped leaves no file behind.
+/// connection that breaks is taken up again where it stopped, up to
+/// [`resume::RETRIES`] times; a download that fails or is dropped leaves no
+/// file behind. `on_progress` gets the bytes held and the file's size.
 async fn fetch_to_disk(
     update: &Update,
     dir: &Path,
-    mut on_chunk: impl FnMut(usize, Option<u64>),
-) -> Result<PathBuf, String> {
-    use reqwest::header::{ACCEPT, CONTENT_LENGTH, HeaderValue};
-
-    update_files::prepare_dir(dir).map_err(|error| error.to_string())?;
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, FetchError> {
+    update_files::prepare_dir(dir).map_err(FetchError::unusable)?;
     let mut part = update_files::PartFile::create(update_files::part_path(dir, &update.version))
-        .map_err(|error| error.to_string())?;
-
-    let mut headers = update.headers.clone();
-    if !headers.contains_key(ACCEPT) {
-        headers.insert(ACCEPT, HeaderValue::from_static("application/octet-stream"));
-    }
-    // Errors leave out the URL: a release asset's link can carry a signed
-    // query, and these errors reach the log.
-    let mut response = download_client(update)?
-        .get(update.download_url.clone())
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|error| error.without_url().to_string())?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "the download answered with status {}",
-            response.status()
+        .map_err(FetchError::unusable)?;
+    let client = download_client(update).map_err(FetchError::link)?;
+    let mut held = Held::default();
+    let mut retry = 0;
+    loop {
+        let outcome = fetch_once(&client, update, &mut part, &mut held, &mut on_progress).await?;
+        let reason = match outcome {
+            Answer::Complete => break,
+            Answer::Retry(reason) => reason,
+            Answer::StartOver(reason) => {
+                part.restart().map_err(FetchError::unusable)?;
+                reason
+            }
+            Answer::Fail(reason) => return Err(FetchError::link(reason)),
+            // Read to its end within the attempt.
+            Answer::Continues | Answer::Whole => continue,
+        };
+        if retry >= resume::RETRIES {
+            return Err(FetchError::link(reason));
+        }
+        let wait = resume::wait(retry);
+        retry += 1;
+        diagnostics::info(&format!(
+            "the update download was interrupted ({reason}); trying again in {} s",
+            wait.as_secs()
         ));
+        tokio::time::sleep(wait).await;
     }
-    let total = response
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok());
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| error.without_url().to_string())?
-    {
-        on_chunk(chunk.len(), total);
-        part.write(&chunk).map_err(|error| error.to_string())?;
-    }
-    let written = part.finish().map_err(|error| error.to_string())?;
+    let written = part.finish().map_err(FetchError::unusable)?;
 
     // The plugin verifies a buffer; read the file back once, off the async
     // threads, and keep it only when the signature holds. A check or rename
@@ -468,20 +497,143 @@ async fn fetch_to_disk(
     let verifier = update.clone();
     let ready = update_files::ready_path(dir, &update.version);
     tauri::async_runtime::spawn_blocking(move || {
-        let bytes = std::fs::read(written.path()).map_err(|error| error.to_string())?;
-        verifier.verify(&bytes).map_err(|error| error.to_string())?;
-        drop(bytes);
+        verify_file(&verifier, written.path())?;
         written.publish(&ready).map_err(|error| error.to_string())?;
         Ok(ready)
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+    .and_then(|verified: Result<PathBuf, String>| verified)
+    .map_err(FetchError::unusable)
+}
+
+/// One request of a download, written to `part` from where `held` ends:
+/// [`Answer::Complete`] once the whole file is there, else what to do next.
+/// An error is about the file on disk.
+async fn fetch_once(
+    client: &reqwest::Client,
+    update: &Update,
+    part: &mut update_files::PartFile,
+    held: &mut Held,
+    on_progress: &mut impl FnMut(u64, Option<u64>),
+) -> Result<Answer, FetchError> {
+    use reqwest::header::{ACCEPT, HeaderValue};
+
+    let mut headers = update.headers.clone();
+    if !headers.contains_key(ACCEPT) {
+        headers.insert(ACCEPT, HeaderValue::from_static("application/octet-stream"));
+    }
+    headers.extend(held.resume_headers());
+    // Errors leave out the URL: a release asset's link can carry a signed
+    // query, and these errors reach the log.
+    let mut response = match client
+        .get(update.download_url.clone())
+        .headers(headers)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => return Ok(Answer::Retry(error.without_url().to_string())),
+    };
+    match held.on_answer(response.status(), response.headers()) {
+        Answer::Continues => {}
+        Answer::Whole => part.restart().map_err(FetchError::unusable)?,
+        other => return Ok(other),
+    }
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                part.write(&chunk).map_err(FetchError::unusable)?;
+                held.bytes = held.bytes.saturating_add(chunk.len() as u64);
+                on_progress(held.bytes, held.total);
+            }
+            Ok(None) => return Ok(held.on_end().err().unwrap_or(Answer::Complete)),
+            Err(error) => return Ok(Answer::Retry(error.without_url().to_string())),
+        }
+    }
+}
+
+/// Reads the file at `path` back and checks it against `update`'s signature.
+/// Returns the exact bytes that were checked. Synchronous.
+fn verify_file(update: &Update, path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    update.verify(&bytes).map_err(|error| error.to_string())?;
+    Ok(bytes)
+}
+
+/// The finished download of `update` an earlier launch left in `dir`, when it
+/// is still what was signed. A file that is not (cut short, corrupt) goes.
+async fn kept_download(update: &Update, dir: &Path) -> Option<PathBuf> {
+    let ready = update_files::ready_path(dir, &update.version);
+    let verifier = update.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if !ready.is_file() {
+            return None;
+        }
+        match verify_file(&verifier, &ready) {
+            Ok(_) => {
+                diagnostics::info("the update an earlier launch downloaded is still good");
+                Some(ready)
+            }
+            Err(error) => {
+                diagnostics::warn(&format!(
+                    "the update an earlier launch downloaded can't be used ({error})"
+                ));
+                let _ = std::fs::remove_file(&ready);
+                None
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn download_retry_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|directory| directory.join(machine::DOWNLOAD_RETRY_FILE))
+}
+
+/// Whether the background may download the offered release now.
+fn background_may_download(app: &AppHandle, status: &UpdateStatus) -> bool {
+    let Some(version) = status.available_version.as_deref() else {
+        return false;
+    };
+    let failed = download_retry_path(app)
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<DownloadRetry>(&bytes).ok());
+    machine::may_download_in_background(failed.as_ref(), version, now_ms())
+}
+
+/// Notes a bundle that could not be used, or forgets the note once one could.
+fn note_download(app: &AppHandle, version: &str, unusable: bool) {
+    let Some(path) = download_retry_path(app) else {
+        return;
+    };
+    if !unusable {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let written = serde_json::to_vec(&DownloadRetry::after_failure(version, now_ms()))
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, bytes)
+        });
+    if let Err(error) = written {
+        diagnostics::warn(&format!("could not record the failed download: {error}"));
+    }
 }
 
 /// Downloads and verifies `update` to disk, run by whoever holds the action
 /// slot (so one download at a time). Returns the version now ready; a
-/// download already here stays ready when this one fails, and its file is
-/// removed once a newer one has replaced it.
+/// download already here stays ready when this one fails. Once this one is
+/// ready, every other finished download goes, also one an earlier launch
+/// never installed; only what a check offers now is kept beside it.
 ///
 /// A download that receives nothing for [`stall::DOWNLOAD_STALL`] fails like
 /// any other, so a dead connection cannot hold the action slot forever.
@@ -489,15 +641,19 @@ async fn download_held(app: &AppHandle, update: Update) -> Result<String, ()> {
     update_status(app, machine::on_download_start);
     diagnostics::info(&format!("downloading rein {}", update.version));
 
-    let mut received = 0_u64;
     let mut last_percent = Some(0);
     let progress = stall::Progress::new();
-    let result = match update_dir(app) {
-        None => Err("the app has no cache folder".to_owned()),
-        Some(dir) => {
-            let download = fetch_to_disk(&update, &dir, |chunk, total| {
+    let dir = update_dir(app);
+    let kept = match &dir {
+        Some(dir) => kept_download(&update, dir).await,
+        None => None,
+    };
+    let result = match (dir, kept) {
+        (_, Some(path)) => Ok(path),
+        (None, None) => Err(FetchError::link("the app has no cache folder")),
+        (Some(dir), None) => {
+            let download = fetch_to_disk(&update, &dir, |received, total| {
                 progress.touch();
-                received = received.saturating_add(chunk as u64);
                 let percent = machine::percent(received, total);
                 if percent != last_percent {
                     last_percent = percent;
@@ -506,10 +662,16 @@ async fn download_held(app: &AppHandle, update: Update) -> Result<String, ()> {
             });
             match stall::until_stalled(download, &progress, stall::DOWNLOAD_STALL).await {
                 Ok(downloaded) => downloaded,
-                Err(stalled) => Err(stalled.to_string()),
+                Err(stalled) => Err(FetchError::link(stalled)),
             }
         }
     };
+    match &result {
+        Ok(_) => note_download(app, &update.version, false),
+        Err(error) if error.unusable => note_download(app, &update.version, true),
+        // The connection's failure says nothing about the bundle.
+        Err(_) => {}
+    }
 
     let (status, ready) = {
         let state = app.state::<UpdateState>();
@@ -519,18 +681,22 @@ async fn download_held(app: &AppHandle, update: Update) -> Result<String, ()> {
                 diagnostics::info(&format!("downloaded rein {}", update.version));
                 let version = update.version.clone();
                 inner.apply(|status| machine::on_download_complete(status, &version));
-                let replaced = inner.download.replace(Downloaded {
+                if let Some(dir) = path.parent() {
+                    let mut keep = vec![path.clone()];
+                    if let Some(pending) = &inner.pending {
+                        keep.push(update_files::ready_path(dir, &pending.version));
+                    }
+                    update_files::prune_finished(dir, &keep);
+                }
+                inner.download = Some(Downloaded {
                     version: version.clone(),
                     update,
-                    path: path.clone(),
+                    path,
                 });
-                if let Some(older) = replaced.filter(|older| older.path != path) {
-                    let _ = std::fs::remove_file(&older.path);
-                }
                 Ok(version)
             }
             Err(error) => {
-                diagnostics::warn(&format!("update download failed: {error}"));
+                diagnostics::warn(&format!("update download failed: {}", error.reason));
                 let retained_notes = inner
                     .download
                     .as_ref()
@@ -633,13 +799,9 @@ async fn read_verified(app: &AppHandle, authorized: &str) -> Result<Vec<u8>, Str
             .map(|download| (download.path.clone(), download.update.clone()))
             .ok_or_else(|| "no download of this version is kept".to_owned())?
     };
-    tauri::async_runtime::spawn_blocking(move || {
-        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
-        update.verify(&bytes).map_err(|error| error.to_string())?;
-        Ok(bytes)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || verify_file(&update, &path))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// Drops the download of `authorized` whose file is gone (an OS cache
@@ -853,7 +1015,13 @@ pub fn spawn_background_checks(app: AppHandle) {
                 inner.status.auto_check && inner.schedule.due(now_ms())
             };
             if due && !quitting(&app) {
-                run_check(&app, true).await;
+                let status = run_check(&app, false).await;
+                if machine::can_download(&status) && background_may_download(&app, &status) {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        run_download(&handle).await;
+                    });
+                }
             }
             tokio::time::sleep(CHECK_TICK).await;
         }

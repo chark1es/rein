@@ -40,6 +40,7 @@ pub mod acp_agents;
 #[cfg(unix)]
 pub(crate) mod agent_ledger;
 pub mod alerts;
+pub(crate) mod atomic_file;
 pub mod auth;
 pub mod blobs;
 pub mod browser_agent;
@@ -66,12 +67,14 @@ pub mod harness_setup;
 pub mod harness_versions;
 pub mod harnesses;
 pub mod host_load;
+pub(crate) mod host_network;
 pub mod host_update;
 pub mod hosts;
 pub mod import;
 pub mod instructions;
 pub mod issue_links;
 pub mod journal;
+pub(crate) mod keep_awake;
 pub mod legacy;
 pub mod linear;
 pub mod local_servers;
@@ -95,6 +98,7 @@ pub mod secret_requests;
 pub mod secrets;
 pub mod server;
 pub mod service;
+pub mod serving;
 pub mod ssh_pair;
 pub mod subagents;
 pub mod supervisor;
@@ -776,7 +780,7 @@ async fn publish_machine(config: &Config, client: &remote::ConnectClient, connec
     {
         eprintln!("warning: could not publish hosts: {error}");
     }
-    let candidates = remote::advertised_addresses(config, Some(connect));
+    let candidates = remote::advertised_addresses(config, Some(connect), None);
     if let Err(error) = client.update_addresses(candidates).await {
         eprintln!("warning: could not publish addresses: {error}");
     }
@@ -785,11 +789,12 @@ async fn publish_machine(config: &Config, client: &remote::ConnectClient, connec
 /// Revokes the daemon's connect session and forgets it locally.
 async fn logout(config: &Config) -> anyhow::Result<()> {
     let client = connect_client(config)?;
-    if !client.is_logged_in() {
+    let signed_in = client.is_logged_in();
+    client.logout().await?;
+    if !signed_in {
         println!("This daemon is not signed in to rein-connect.");
         return Ok(());
     }
-    client.logout().await?;
     println!("Signed out of rein-connect and removed the local session.");
     Ok(())
 }
@@ -873,7 +878,7 @@ fn direct_pair(
         );
     }
     let identity = daemon_identity(config)?;
-    let endpoints = remote::advertised_addresses(config, None);
+    let endpoints = remote::advertised_addresses(config, None, None);
     if endpoints.is_empty() {
         anyhow::bail!(
             "no network address found to advertise; connect this machine to a LAN or tailnet, \

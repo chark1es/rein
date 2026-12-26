@@ -70,15 +70,17 @@ what that tool listed.
 ## Agents
 
 Turn on **Agents can use devices** in the same Labs group, and the agents rein runs on that
-computer get five tools from rein:
+computer get seven tools from rein:
 
 | Tool | What it does |
 | --- | --- |
 | `device_list` | Lists the devices, their ids and states |
+| `device_start` | Starts an emulator or Simulator, waits until it has booted (up to three minutes) and returns the id it runs under |
 | `device_screenshot` | Returns the screen as an image and its size |
 | `device_tap` | Taps at a position in the newest screenshot's pixels |
 | `device_swipe` | Drags between two positions (scrolls) |
 | `device_type` | Types text into the focused field, optionally pressing Enter |
+| `device_press` | Presses Back, Home, Recent apps, Enter or Backspace |
 
 An agent only reaches the devices of the computer its thread runs on. Input works on Android; an
 iOS Simulator can be listed and looked at. The harness's rein-tools switch in **Settings → MCP

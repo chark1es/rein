@@ -1987,3 +1987,121 @@ fn a_pause_under_a_hand_is_still_paused() {
     assert_eq!(answered.phase, Phase::RateLimited);
     assert_eq!(answered.agent_state, AgentState::RateLimited);
 }
+
+/// Every kind of lifecycle event at `at`, picked by `pick`: hands raised with
+/// and without a turn, pauses, rewinds, host losses and placements.
+fn any_event(pick: u64, at: DateTime<Utc>) -> ThreadEvent {
+    let flag = pick % 2 == 0;
+    let key = format!("k{}", pick % 5);
+    match (pick / 2) % 24 {
+        0 => ThreadEvent::TurnQueued { at },
+        1 | 2 => ThreadEvent::TurnStarted { at },
+        3..=5 => ThreadEvent::AgentStateChanged {
+            state: if flag {
+                AgentState::RunningTool
+            } else {
+                AgentState::Thinking
+            },
+            at,
+        },
+        6 | 7 => ThreadEvent::TurnCompleted {
+            status: if flag {
+                TurnStatus::Completed
+            } else {
+                TurnStatus::Failed
+            },
+            at,
+        },
+        8 => ThreadEvent::ApprovalRequested { at },
+        9 => ThreadEvent::ApprovalResolved { at },
+        10 => ThreadEvent::QuestionAsked {
+            at,
+            first_asked_at: flag.then_some(at - Duration::seconds(9)),
+        },
+        11 => ThreadEvent::QuestionAnswered {
+            at,
+            automatic: flag,
+        },
+        12 => ThreadEvent::UsageLimitHit {
+            reset_at: flag.then_some(at + Duration::hours(1)),
+            auto_resume: flag,
+            at,
+        },
+        13 => ThreadEvent::LimitAutoResumeSet {
+            auto_resume: flag,
+            at,
+        },
+        14 => ThreadEvent::LimitResumeReleased { at },
+        15 => ThreadEvent::HostLost { at },
+        16 => ThreadEvent::HostRestored { at },
+        17 => ThreadEvent::Rewound {
+            removed_turns: 1 + u32::from(flag),
+            at,
+        },
+        18 => ThreadEvent::MessageReceived {
+            source: if flag {
+                MessageSource::User
+            } else {
+                MessageSource::Automatic
+            },
+            at,
+        },
+        19 => ThreadEvent::GuestRequestAdded {
+            request_id: key,
+            at,
+        },
+        20 => ThreadEvent::GuestRequestRemoved {
+            request_id: key,
+            at,
+        },
+        21 => ThreadEvent::Snooze {
+            until: flag.then_some(at + Duration::days(1)),
+            at,
+        },
+        22 => ThreadEvent::Pinned {
+            order_key: Some(key),
+            at,
+        },
+        _ => ThreadEvent::Settled {
+            settled_at: at,
+            auto: flag,
+            migrated: false,
+            at,
+        },
+    }
+}
+
+/// ADR-263: a state stored part-way and read back folds the rest of the log to
+/// exactly what the whole log folds to, wherever it was stored. The clock
+/// jumps back now and then, as a corrected one does.
+#[test]
+fn a_stored_state_continues_like_the_whole_log() {
+    for seed in 1..=60_u64 {
+        let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random >> 8
+        };
+        let mut clock = 0_i64;
+        let events: Vec<ThreadEvent> = (0..60)
+            .map(|_| {
+                clock += (next() % 40) as i64 - 8;
+                any_event(next(), ms(clock * 250 + 1))
+            })
+            .collect();
+        let whole = state_after(&events);
+        for split in 0..=events.len() {
+            let (before, after) = events.split_at(split);
+            let json = serde_json::to_string(&state_after(before)).expect("write");
+            let stored: ThreadState = serde_json::from_str(&json).expect("read");
+            assert_eq!(stored, state_after(before), "seed {seed}, split {split}");
+            assert_eq!(
+                apply_all(stored, after),
+                whole,
+                "seed {seed}, split {split}"
+            );
+        }
+    }
+}

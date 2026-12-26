@@ -31,14 +31,26 @@
     "steer": "引导",
     "steerHint": "立即进入正在运行的回合",
     "choiceDefault": "当前默认",
-    "choiceHold": "长按可选择排队或引导"
+    "choiceHold": "长按可选择排队或引导",
+    "waiting": "上传完成后发送"
+  },
+  "unsent": {
+    "title": "未发送：{{thread}}",
+    "unreachable": "电脑一直无法连接。消息已保留为草稿。",
+    "upload": "有文件未能上传。消息已保留为草稿。",
+    "other": "消息已保留为草稿。",
+    "open": "打开线程"
   },
   "edit": {
     "title": "正在编辑排队的消息",
-    "titleNoSteer": "正在编辑排队的消息 · 此智能体无法在回合中途接收"
+    "titleNoSteer": "正在编辑排队的消息 · 此智能体无法在回合中途接收",
+    "stashed": "消息在你保存之前已离开队列。你的修改已暂存。",
+    "stashedOther": "另一条消息未保存的修改已暂存。"
   },
   "attach": {
     "label": "附加文件",
+    "files": "照片和文件",
+    "takePhoto": "拍照",
     "drop": "拖放文件以附加",
     "count_other": "已附加 {{count, number}} 个"
   },
@@ -269,6 +281,7 @@
     "micDenied": "rein 无法使用麦克风。请在浏览器或系统设置中允许。",
     "noMicrophone": "没有可用的麦克风。请连接一个麦克风，或确认没有其他应用正在使用它。",
     "interrupted": "录音在你说完之前就停止了，因此没有添加任何内容。请检查麦克风后重试。",
+    "interruptedKept": "录音在你说完之前就停止了，因此没有添加任何内容。点按“重试”可发送已录下的部分，也可以按麦克风按钮。",
     "serviceDown": "此浏览器的语音服务没有响应。请在 设置 → 语音 中选择“主机”。",
     "unavailable": "此设备尚未设置语音输入",
     "openSettings": "语音设置",
@@ -276,7 +289,16 @@
     "tooLarge": "这段录音超出了主机可转写的大小（25 MB）。请录一段更短的。",
     "connectionLost": "主机转写之前连接断开了。录音已保留；按麦克风按钮即可重新发送。",
     "kept": "录音会保留 10 分钟；按麦克风按钮即可重新发送。",
-    "sendAgain": "重新发送录音"
+    "sendAgain": "重新发送录音",
+    "muted": "麦克风已静音。请在设备或系统设置中取消静音，然后重试。",
+    "nothingHeard": "没有听到声音",
+    "nothingHeardHint": "请检查麦克风，然后重试。",
+    "cut": {
+      "limit": "听写已达到上限",
+      "muted": "麦克风被静音了",
+      "interrupted": "听写提前停止了",
+      "hint": "正在转写你目前说的内容。之后说的话没有录下来。"
+    }
   },
   "suggestion": {
     "use": "使用建议",

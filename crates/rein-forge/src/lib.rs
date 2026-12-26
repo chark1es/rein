@@ -42,7 +42,7 @@ use rein_protocol::{
 pub use azure::AzureDevOpsClient;
 pub use bitbucket::BitbucketClient;
 pub use common::{finish_checks, validate_repo};
-pub use context::pr_context_for_agent;
+pub use context::{pr_context_for_agent, quote_for_agent, review_thread_for_agent};
 pub use diff::{paginate, parse_unified_diff, unified_diff};
 pub use error::{ForgeError, Result};
 pub use gitea::GiteaClient;
@@ -54,7 +54,7 @@ pub use http::{
 };
 pub use remote::{
     ForgeHost, ForgeHosts, api_base_url, base_urls_match, detect_remote, detect_repos,
-    parse_remote, validate_base_url_for, validate_cloud_base_url,
+    parse_pr_url, parse_remote, validate_base_url_for, validate_cloud_base_url,
 };
 
 /// The authenticated identity behind one account.

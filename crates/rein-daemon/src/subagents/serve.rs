@@ -1090,9 +1090,14 @@ impl Inner {
                     run_since: None,
                     run_grant: family.clone(),
                     sent_family: None,
+                    replaced_run: None,
+                    followed_up: None,
                     run_from: None,
                     wake_owed: false,
                     continuing_until: None,
+                    waiting: false,
+                    unowed_since: None,
+                    answered: false,
                     wake_grant: None,
                     grant_recorded: true,
                 },
@@ -1148,7 +1153,7 @@ impl Inner {
                 {
                     let data_dir = self.data_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = worktree::remove(&data_dir, &repo, &worktree, &branch, true);
+                        worktree::abandon(&data_dir, &repo, &worktree, &branch, true);
                     })
                     .await;
                 }
@@ -1580,9 +1585,14 @@ mod tests {
                 run_since: None,
                 run_grant: None,
                 sent_family: None,
+                replaced_run: None,
+                followed_up: None,
                 run_from: None,
                 wake_owed: false,
                 continuing_until: None,
+                waiting: false,
+                unowed_since: None,
+                answered: false,
                 wake_grant: None,
                 grant_recorded: true,
             },

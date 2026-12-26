@@ -238,7 +238,7 @@ describe("labels", () => {
       label: "Changes requested",
       tone: "warn",
     });
-    expect(reviewChip("pending")?.label).toBe("Review requested");
+    expect(reviewChip("pending")).toBeNull();
     expect(reviewChip("dismissed")).toBeNull();
   });
 

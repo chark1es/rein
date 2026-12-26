@@ -21,8 +21,8 @@ const MAX_KEYCHAIN_SECRET: usize = 64 * 1024;
 
 /// Lists the daemon hosts this shell can reach.
 ///
-/// The local host is always first and its sidecar is started if nothing answers
-/// on `127.0.0.1:47800`. On Windows, each WSL distribution is listed after it.
+/// The local host is always first and its sidecar is started if no daemon of
+/// this user answers on this computer (`ownership`, ADR-261). On Windows, each WSL distribution is listed after it.
 /// Passing `activate` starts the daemon in that distribution on `127.0.0.1:47801`
 /// (WSL2 localhost forwarding) before the list is returned.
 #[tauri::command]

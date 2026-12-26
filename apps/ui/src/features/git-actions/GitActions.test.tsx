@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GitPushTarget, GitThreadStatus, ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -9,17 +10,30 @@ const request = vi.hoisted(() => vi.fn());
 const pushToast = vi.hoisted(() => vi.fn());
 const openExternalUrl = vi.hoisted(() => vi.fn(async () => {}));
 
+/** The computer in front (null: the only one) and the one whose client is asked. */
+const front = vi.hoisted(() => ({ focus: null as string | null, asked: [] as string[] }));
+const openThread = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request }),
+  clientFor: (machine: string) => ({
+    request: (...args: unknown[]) => {
+      front.asked.push(machine);
+      return request(...args);
+    },
+  }),
+  useApp: (select: (state: unknown) => unknown) => select({ focus: front.focus }),
   pushToast,
   onAppEvent: () => () => {},
   navigate: vi.fn(),
+  openThread,
 }));
 vi.mock("@/lib/platform/openExternal", () => ({ openExternalUrl }));
 
 import { CreatePullRequestDialog } from "@/components/thread/GitActionsDialog";
+import { noteMissingWorktree } from "@/features/worktrees/missingWorktree";
 
 import { GitActions } from "./GitActions";
+import { clearCommitDraft } from "./store";
 
 await ensureNamespaces(["dialogs", "pullRequests"]);
 
@@ -58,6 +72,11 @@ const DIRTY: GitThreadStatus = {
 /** A status with its push target changed. */
 function retarget(status: GitThreadStatus, overrides: Partial<GitPushTarget>): GitThreadStatus {
   return { ...status, push_target: { ...TARGET, ...status.push_target, ...overrides } };
+}
+
+/** The status of a feature branch, or of a daemon that makes no branches. */
+function withoutSuggestion({ suggested_branch: _, ...status }: GitThreadStatus): GitThreadStatus {
+  return status;
 }
 
 const COMMITTED_STATUS: GitThreadStatus = retarget(
@@ -108,6 +127,7 @@ function daemon({
     { remote: "origin", repo: REPO, url: "https://github.com/acme/widget.git" },
   ] as unknown[],
   repoInfo = null as unknown,
+  fetched = null as GitThreadStatus | null,
   fail = {} as Partial<Record<string, string>>,
 }: {
   status?: GitThreadStatus;
@@ -118,6 +138,8 @@ function daemon({
   remotes?: unknown[];
   /** What the forge says about the push repository; not a fork by default. */
   repoInfo?: unknown;
+  /** The status once the remote was fetched; the same one by default. */
+  fetched?: GitThreadStatus | null;
   fail?: Partial<Record<string, string>>;
 } = {}) {
   let current = status;
@@ -126,6 +148,18 @@ function daemon({
     if (failure) throw new Error(failure);
     switch (body.type) {
       case "git_status":
+        return { type: "git_status", status: current };
+      case "git_fetch":
+        current = fetched ?? current;
+        return { type: "git_status", status: current };
+      case "git_pull":
+        current = retarget(current, { behind: 0 });
+        return { type: "git_status", status: current };
+      case "git_create_branch":
+        current = retarget(
+          { ...withoutSuggestion(current), branch: String(body.name) },
+          { branch: String(body.name), remote_branch_exists: false, ahead: 0, ahead_of_default: 1 },
+        );
         return { type: "git_status", status: current };
       case "forge_detect_repo":
         return { type: "forge_repos", repos: remotes };
@@ -181,6 +215,7 @@ function daemon({
 function writes(): string[] {
   const reads = new Set([
     "git_status",
+    "git_fetch",
     "forge_detect_repo",
     "forge_list_accounts",
     "forge_list_prs",
@@ -202,11 +237,18 @@ function renderButton() {
   return { ...view, onPanelOpenChange };
 }
 
+/** The button beside a panel it can open, as in the thread header. */
+function WithPanel() {
+  const [open, setOpen] = useState(false);
+  return <GitActions summary={THREAD} showButton panelOpen={open} onPanelOpenChange={setOpen} />;
+}
+
 describe("GitActions button", () => {
   beforeEach(() => {
     request.mockReset();
     pushToast.mockReset();
     openExternalUrl.mockClear();
+    clearCommitDraft("th_1");
   });
 
   afterEach(cleanup);
@@ -273,6 +315,163 @@ describe("GitActions button", () => {
     expect(toast.description).toContain("pre-receive hook declined");
     expect(toast.description).toContain("Committed abc1234; it was not pushed.");
     expect(writes()).toEqual(["generate_git_commit_message", "git_commit", "git_push"]);
+  });
+
+  /** Dirty `main` of a daemon that can make a branch, two commits unpushed. */
+  const ON_MAIN: GitThreadStatus = retarget(
+    { ...DIRTY, branch: "main", suggested_branch: "rein/add-the-widget" },
+    { branch: "main", remote_branch_exists: true, ahead: 2, ahead_of_default: null },
+  );
+
+  it("takes work off the default branch: new branch, commit, push and PR", async () => {
+    daemon({ status: ON_MAIN });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    const name = (await screen.findByLabelText(/New branch/)) as HTMLInputElement;
+    expect(name.value).toBe("rein/add-the-widget");
+    expect(screen.getByText(/Your 2 unpushed commits go along/)).toBeTruthy();
+    fireEvent.change(name, { target: { value: " widget " } });
+    fireEvent.click(screen.getByRole("button", { name: "Create branch & open PR" }));
+
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Opened acme/widget#12.", variant: "success" }),
+      ),
+    );
+    expect(writes()).toEqual([
+      "git_create_branch",
+      "generate_git_commit_message",
+      "git_commit",
+      "git_push",
+      "generate_pull_request_text",
+      "forge_open_pr",
+    ]);
+    const sent = (type: string) =>
+      request.mock.calls.find(([body]) => (body as Body).type === type)?.[0];
+    expect(sent("git_create_branch")).toMatchObject({
+      name: "widget",
+      expect: { ...PINNED, branch: "main" },
+    });
+    // Every write after it is pinned to the new branch, never to main.
+    for (const type of ["git_commit", "git_push", "forge_open_pr"]) {
+      expect(sent(type)).toMatchObject({ expect: { ...PINNED, branch: "widget" } });
+    }
+    expect(sent("forge_open_pr")).toMatchObject({ base: "main" });
+  });
+
+  it("runs nothing when the branch could not be created", async () => {
+    daemon({ status: ON_MAIN, fail: { git_create_branch: "an agent is working here" } });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Create branch & open PR" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Could not create the branch",
+          description: "an agent is working here",
+        }),
+      ),
+    );
+    expect(writes()).toEqual(["git_create_branch"]);
+  });
+
+  it("offers no new branch to an older daemon or without a forge account", async () => {
+    daemon({ status: withoutSuggestion(ON_MAIN) });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(await screen.findByRole("button", { name: "Push to main" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Create branch & open PR" })).toBeNull();
+    cleanup();
+
+    daemon({ status: ON_MAIN, fail: { forge_list_accounts: "no account" } });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(await screen.findByRole("button", { name: "Push to main" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Create branch & open PR" })).toBeNull();
+  });
+
+  it("fetches behind the status on focus, then pulls a branch that is behind", async () => {
+    const clean = retarget({ ...PUSHED_STATUS, can_pull: true }, { ahead_of_default: 0 });
+    daemon({ status: clean, fetched: retarget(clean, { behind: 3 }) });
+    renderButton();
+    await screen.findByRole("button", { name: "Git action options" });
+    await waitFor(() => expect(request).toHaveBeenCalled());
+    expect(request.mock.calls.some(([body]) => body.type === "git_fetch")).toBe(false);
+    fireEvent.focus(window);
+    fireEvent.click(await screen.findByRole("button", { name: "Pull" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Pulled feature/widget from origin/feature/widget.",
+          variant: "success",
+        }),
+      ),
+    );
+    const pull = request.mock.calls.find(([body]) => body.type === "git_pull")?.[0];
+    expect(pull).toMatchObject({ expect: PINNED });
+    fireEvent.focus(window);
+    await waitFor(() => expect(request.mock.calls.at(-1)?.[0].type).not.toBe("git_pull"));
+    expect(request.mock.calls.filter(([body]) => body.type === "git_fetch")).toHaveLength(1);
+  });
+
+  it("keeps the status when the fetch behind it fails", async () => {
+    const clean = retarget({ ...PUSHED_STATUS, can_pull: true }, {});
+    daemon({ status: clean, fail: { git_fetch: "offline" } });
+    renderButton();
+    await screen.findByRole("button", { name: "Create PR" });
+    fireEvent.focus(window);
+    await waitFor(() =>
+      expect(request.mock.calls.some(([body]) => body.type === "git_fetch")).toBe(true),
+    );
+    expect(await screen.findByRole("button", { name: "Create PR" })).toBeTruthy();
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("leaves a removed worktree to the strip, and comes back with it", async () => {
+    daemon({
+      status: {
+        ...DIRTY,
+        missing_worktree: { path: "/w", branch: "feature/widget", restore: { state: "ready" } },
+      },
+    });
+    renderButton();
+    await waitFor(() => expect(request).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryAllByRole("button")).toHaveLength(0));
+    daemon();
+    act(() => noteMissingWorktree(THREAD.thread_id, null));
+    expect(await screen.findByRole("button", { name: "Commit, push & PR" })).toBeTruthy();
+  });
+
+  it("reopens the panel with the message a hook turned down", async () => {
+    daemon({ message: "", fail: { git_commit: "lint failed" } });
+    render(<WithPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    const field = () => screen.getByLabelText("Commit message") as HTMLTextAreaElement;
+    await screen.findByText(/generation is off/i);
+    fireEvent.change(field(), { target: { value: "Typed by hand" } });
+    const primary = () =>
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Commit, push & PR" });
+    await waitFor(() => expect(primary().hasAttribute("disabled")).toBe(false));
+    fireEvent.click(primary());
+
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Commit failed" })),
+    );
+    const toast = pushToast.mock.calls.at(-1)?.[0];
+    expect(toast.action.label).toBe("Edit message");
+    act(() => toast.action.onClick());
+    expect((await screen.findByLabelText<HTMLTextAreaElement>("Commit message")).value).toBe(
+      "Typed by hand",
+    );
+    expect(screen.getByRole("alert").textContent).toBe("lint failed");
+
+    // The same chain goes on once the commit lands, and the draft is done.
+    daemon({});
+    await waitFor(() => expect(primary().hasAttribute("disabled")).toBe(false));
+    fireEvent.click(primary());
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    const commit = request.mock.calls.filter(([body]) => body.type === "git_commit").at(-1)?.[0];
+    expect(commit).toMatchObject({ message: "Typed by hand", include_unstaged: true });
   });
 
   it("views the PR that is already open instead of opening another", async () => {
@@ -697,5 +896,170 @@ describe("GitActions button", () => {
     await waitFor(() => expect(button.getAttribute("aria-disabled")).toBe("true"));
     fireEvent.click(button);
     expect(writes()).toEqual([]);
+  });
+});
+
+/** The header's button for one thread, as the pane reuses it for the next. */
+function Header({ summary }: { summary: ThreadSummary }) {
+  const [open, setOpen] = useState(false);
+  return <GitActions summary={summary} showButton panelOpen={open} onPanelOpenChange={setOpen} />;
+}
+
+describe("a thread left while git works or asks (ADR-260)", () => {
+  const OTHER = { ...THREAD, thread_id: "th_2", title: "Another" } as ThreadSummary;
+  const ON_MAIN: GitThreadStatus = retarget(
+    { ...DIRTY, branch: "main", suggested_branch: "rein/widget" },
+    { branch: "main" },
+  );
+  const threadsWrittenTo = () =>
+    request.mock.calls
+      .map(([body]) => body as Body)
+      .filter((body) => writes().includes(body.type))
+      .map((body) => body.thread_id);
+  /** Holds the daemon's answer to one kind of request. */
+  function hold(type: string) {
+    const answer = request.getMockImplementation() as (body: Body) => Promise<unknown>;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    request.mockImplementation(async (body: Body) => {
+      if (body.type === type) await gate;
+      return answer(body);
+    });
+    return () => act(async () => release());
+  }
+
+  beforeEach(() => {
+    request.mockReset();
+    pushToast.mockReset();
+    openThread.mockReset();
+    front.focus = null;
+    front.asked = [];
+    clearCommitDraft("th_1");
+    clearCommitDraft("th_2");
+  });
+  afterEach(() => {
+    cleanup();
+    front.focus = null;
+  });
+
+  it("drops the push question when another thread is shown", async () => {
+    daemon({ status: ON_MAIN });
+    const view = render(<Header summary={THREAD} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(await screen.findByText("Push to main?")).toBeTruthy();
+    view.rerender(<Header summary={OTHER} />);
+    await waitFor(() => expect(screen.queryByText("Push to main?")).toBeNull());
+    expect(writes()).toEqual([]);
+    view.rerender(<Header summary={THREAD} />);
+    await screen.findByRole("button", { name: "Commit & push" });
+    expect(screen.queryByText("Push to main?")).toBeNull();
+  });
+
+  it("keeps a chain on its thread, and allows no second one on the way back", async () => {
+    daemon();
+    const release = hold("git_commit");
+    const view = render(<Header summary={THREAD} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    await screen.findByText("Committing…");
+
+    view.rerender(<Header summary={OTHER} />);
+    // The next thread is not busy with it.
+    await screen.findByRole("button", { name: "Commit, push & PR" });
+    view.rerender(<Header summary={THREAD} />);
+    expect(screen.getByText("Committing…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Commit, push & PR" })).toBeNull();
+
+    await release();
+    await waitFor(() => expect(screen.queryByText("Committing…")).toBeNull());
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Opened acme/widget#12." }),
+      ),
+    );
+    expect(writes().filter((type) => type === "git_commit")).toHaveLength(1);
+    expect(new Set(threadsWrittenTo())).toEqual(new Set(["th_1"]));
+  });
+
+  it("asks for the message on its own thread, not on the one shown by then", async () => {
+    daemon({ message: "" });
+    const release = hold("generate_git_commit_message");
+    const view = render(<Header summary={THREAD} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    await screen.findByText("Writing commit message…");
+    view.rerender(<Header summary={OTHER} />);
+    await release();
+
+    await waitFor(() => expect(pushToast).toHaveBeenCalledTimes(1));
+    const toast = pushToast.mock.calls[0]?.[0];
+    expect(toast.title).toBe("“Add the widget” needs a commit message to go on.");
+    expect(screen.queryByLabelText("Commit message")).toBeNull();
+    toast.action.onClick();
+    expect(openThread).toHaveBeenCalledWith("th_1");
+
+    view.rerender(<Header summary={THREAD} />);
+    fireEvent.change(await screen.findByLabelText("Commit message"), {
+      target: { value: "My words" },
+    });
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(await within(dialog).findByRole("button", { name: "Commit, push & PR" }));
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    expect(new Set(threadsWrittenTo())).toEqual(new Set(["th_1"]));
+  });
+
+  it("goes on at the thread's computer when another comes to the front", async () => {
+    daemon();
+    front.focus = "machine:a";
+    const release = hold("git_commit");
+    const view = render(<Header summary={THREAD} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    await screen.findByText("Committing…");
+    view.unmount();
+    front.focus = "machine:b";
+    await release();
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    expect(new Set(front.asked)).toEqual(new Set(["machine:a"]));
+  });
+
+  it("does not fetch for, or show, a thread that was left while its status was read", async () => {
+    daemon({ status: { ...DIRTY, can_pull: true } });
+    const view = render(<Header summary={THREAD} />);
+    await screen.findByRole("button", { name: "Commit, push & PR" });
+    const release = hold("git_status");
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    view.rerender(<Header summary={OTHER} />);
+    await release();
+    await screen.findByRole("button", { name: "Commit, push & PR" });
+    expect(
+      request.mock.calls.filter(([body]) => body.type === "git_fetch" && body.thread_id === "th_1"),
+    ).toEqual([]);
+  });
+
+  it("keeps a typed branch name while another thread is shown", async () => {
+    daemon({ status: ON_MAIN });
+    const view = render(<Header summary={THREAD} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    fireEvent.change(await screen.findByLabelText("New branch"), {
+      target: { value: "my/branch" },
+    });
+    view.rerender(<Header summary={OTHER} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(((await screen.findByLabelText("New branch")) as HTMLInputElement).value).toBe(
+      "rein/widget",
+    );
+    view.rerender(<Header summary={THREAD} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(((await screen.findByLabelText("New branch")) as HTMLInputElement).value).toBe(
+      "my/branch",
+    );
+    // Cancel gives it up.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    expect(((await screen.findByLabelText("New branch")) as HTMLInputElement).value).toBe(
+      "rein/widget",
+    );
   });
 });

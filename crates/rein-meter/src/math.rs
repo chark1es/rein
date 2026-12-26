@@ -71,18 +71,15 @@ impl MeteredTurn {
     /// What this turn costs under `prices`: the person's custom price for
     /// `model` when there is one, else the baseline it was recorded with.
     pub fn cost_under(&self, prices: &PriceTable, model: &str) -> u64 {
-        if prices.custom_price(model).is_none() {
+        let Some(price) = prices.custom_price(model) else {
             return self.baseline.cost_micros;
-        }
-        prices
-            .estimate(
-                model,
-                self.usage.input_tokens,
-                self.usage.output_tokens,
-                self.usage.cached_input_tokens,
-                self.cached_creation_tokens,
-            )
-            .cost_micros
+        };
+        price.cost_micros(
+            self.usage.input_tokens,
+            self.usage.output_tokens,
+            self.usage.cached_input_tokens,
+            self.cached_creation_tokens,
+        )
     }
 }
 
@@ -232,6 +229,7 @@ impl TurnMeter {
             let priced = prices
                 .estimate(
                     model,
+                    now,
                     usage.input_tokens,
                     usage.output_tokens,
                     usage.cached_input_tokens,
@@ -277,6 +275,7 @@ impl TurnMeter {
         let estimate_with = |prices: &PriceTable| {
             prices.estimate(
                 model,
+                at,
                 self.usage.input_tokens,
                 self.usage.output_tokens,
                 self.usage.cached_input_tokens,
@@ -481,7 +480,7 @@ mod tests {
             ..Usage::default()
         });
         let live = meter.live(at(1_000), &prices, "claude-sonnet-5-5");
-        let table = prices.estimate("claude-sonnet-5-5", 1_000_000, 1_000, 0, 0);
+        let table = prices.estimate("claude-sonnet-5-5", at(1_000), 1_000_000, 1_000, 0, 0);
         assert!(
             table.cost_micros > 0,
             "the built-in table prices this model"

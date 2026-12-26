@@ -5,6 +5,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { useRootFlag } from "@/hooks/use-root-flag";
 import { formatNumber } from "@/lib/i18n";
 import { fold } from "@/lib/palette";
+import { useBackLayer } from "@/lib/platform/backStack";
 import { loadEarlierUntil, useApp } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
 import { findMatches, rangesIn, stepMatch } from "@/lib/threadFind";
@@ -216,14 +217,16 @@ export function ThreadFindBar({
     return clearHighlights;
   }, [open]);
 
-  if (!open) return null;
-
   const close = () => {
     closeThreadFind();
     const back = returnFocus.current;
     returnFocus.current = null;
     if (back?.isConnected) back.focus();
   };
+  useBackLayer(open, close);
+
+  if (!open) return null;
+
   const step = (direction: 1 | -1) => setIndex((at) => stepMatch(at, matches.length, direction));
   const hasQuery = find.query.trim().length > 0;
 
@@ -236,6 +239,8 @@ export function ThreadFindBar({
         placeholder={t("find.placeholder")}
         aria-label={t("find.label")}
         spellCheck={false}
+        autoCapitalize="none"
+        autoCorrect="off"
         onChange={(event) => setThreadFindQuery(event.target.value)}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing) return;

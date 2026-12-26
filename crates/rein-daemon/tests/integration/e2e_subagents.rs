@@ -827,6 +827,649 @@ async fn a_finished_subagent_takes_a_follow_up_through_the_mcp_hub() {
     daemon.stop().await;
 }
 
+/// t3code #42432: a worktree child that finishes without committing keeps its
+/// checkout, the only place its work exists. The parent is told where it is,
+/// a follow-up works there again, and once the work is committed the folder
+/// goes and the branch holds it.
+#[tokio::test]
+async fn a_finished_worktree_child_keeps_uncommitted_work() {
+    let repo = git_repo();
+    let (codex, gate) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_completion_gate();
+    let daemon = boot_with_catalog(catalog_with_child(codex)).await;
+    let parent = create_parent(&daemon, repo.path()).await;
+    let hub = HubClient::new(&daemon, &parent);
+    let spawned = hub
+        .spawn(json!({
+            "task": "add the retry loop",
+            "harness": "codex",
+            "isolation": "worktree"
+        }))
+        .await;
+    let id = subagent_id(&spawned);
+    let checkout = std::path::PathBuf::from(spawned["workspace_path"].as_str().expect("path"));
+    let branch = spawned["branch"].as_str().expect("branch").to_owned();
+    std::fs::write(checkout.join("retry.rs"), "loop {}\n").expect("the child's work");
+    gate.release();
+
+    let result = async || {
+        let finished = hub
+            .call(
+                "rein__get_subagent_result",
+                json!({"subagent_id": id, "wait_secs": 10}),
+            )
+            .await;
+        finished["structuredContent"]["subagent"].clone()
+    };
+    let first = result().await;
+    assert_eq!(first["state"], "completed", "{first}");
+    assert_eq!(
+        first["result"]["files_changed"][0]["path"], "retry.rs",
+        "{first}"
+    );
+    let text = first["result"]["text"].as_str().expect("text");
+    assert!(text.contains("echo: add the retry loop"), "{text}");
+    assert!(text.contains("it has uncommitted changes"), "{text}");
+    assert!(text.contains(&checkout.display().to_string()), "{text}");
+    assert!(text.contains(&branch), "{text}");
+    assert!(
+        checkout.join("retry.rs").exists(),
+        "the work is still there"
+    );
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&checkout, &["add", "retry.rs"]);
+    git(&checkout, &["commit", "-q", "-m", "retry"]);
+    let followed = hub
+        .call(
+            "rein__follow_up_subagent",
+            json!({"subagent_id": id, "message": "anything left?"}),
+        )
+        .await;
+    assert_eq!(followed["isError"], false, "{followed}");
+    let second = result().await;
+    assert_eq!(second["state"], "completed", "{second}");
+    assert!(!checkout.exists(), "a clean checkout is removed");
+    git(
+        repo.path(),
+        &["cat-file", "-e", &format!("{branch}:retry.rs")],
+    );
+
+    daemon.stop().await;
+}
+
+/// What a parent reads once a worktree child on `branch` is done, after
+/// `meanwhile` happened to the child's checkout.
+async fn settled_text(meanwhile: impl FnOnce(&std::path::Path)) -> (String, String) {
+    let repo = git_repo();
+    let (codex, gate) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_completion_gate();
+    let daemon = boot_with_catalog(catalog_with_child(codex)).await;
+    let parent = create_parent(&daemon, repo.path()).await;
+    let child = daemon
+        .subagents
+        .spawn(worktree_request(&parent, "add the retry loop"))
+        .await
+        .expect("child");
+    meanwhile(std::path::Path::new(&child.workspace_path));
+    gate.release();
+    let done = daemon
+        .subagents
+        .wait(&child.subagent_id, Duration::from_secs(10))
+        .await
+        .expect("record");
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+    let text = done.result.expect("result").text;
+    assert!(text.contains(&child.workspace_path), "{text}");
+    daemon.stop().await;
+    (text, child.branch.expect("branch"))
+}
+
+/// The kept files are on the branch the child left its checkout on, which
+/// need not be the one rein made for it.
+#[tokio::test]
+async fn a_kept_checkout_is_reported_on_the_branch_it_is_on() {
+    for (switch, on) in [
+        (
+            &["checkout", "-q", "-b", "feature/x"][..],
+            "(branch feature/x)",
+        ),
+        (&["checkout", "-q", "--detach"][..], "(detached HEAD)"),
+    ] {
+        let (text, made_for_it) = settled_text(|checkout| {
+            assert!(git_ok(checkout, switch));
+            std::fs::write(checkout.join("retry.rs"), "loop {}\n").expect("the child's work");
+        })
+        .await;
+        assert!(text.contains(on), "{text}");
+        assert!(!text.contains(&made_for_it), "{text}");
+    }
+}
+
+/// Files rein could not read may be the child's work all the same, so the
+/// parent hears where they are and why nothing else is said of them.
+#[tokio::test]
+async fn a_checkout_that_cannot_be_confirmed_is_reported() {
+    let (text, made_for_it) = settled_text(|checkout| {
+        std::fs::remove_file(checkout.join(".git")).expect("cut it off");
+        std::fs::write(checkout.join("retry.rs"), "loop {}\n").expect("the child's work");
+    })
+    .await;
+    assert!(text.contains("could not be confirmed"), "{text}");
+    assert!(!text.contains(&format!("(branch {made_for_it})")), "{text}");
+}
+
+/// Waits until `id` has ended its turn and waits for work it started.
+async fn until_waiting(daemon: &TestDaemon, id: &SubagentId) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let view = daemon.subagents.get(id).await.expect("record");
+        assert!(!view.is_terminal(), "the run ended early: {view:?}");
+        if view.progress.current.as_deref() == Some("waiting for background work") {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the child never waited: {view:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn shared_request(
+    parent: &ThreadId,
+    harness: HarnessKind,
+    task: &str,
+) -> rein_protocol::SpawnSubagentRequest {
+    rein_protocol::SpawnSubagentRequest {
+        parent_thread: parent.clone(),
+        task: task.into(),
+        harness: Some(harness),
+        host: None,
+        workspace: None,
+        model: None,
+        reasoning_effort: None,
+        fast: None,
+        isolation: rein_protocol::SubagentIsolation::Shared,
+        context: Default::default(),
+        budget: Default::default(),
+    }
+}
+
+/// t3code #34958: a child that starts a helper and ends its turn is still
+/// working. It is woken with the helper's result, and its parent hears once,
+/// with the answer that came after it.
+#[tokio::test]
+async fn a_child_waiting_on_its_own_helper_is_not_finished() {
+    let repo = git_repo();
+    let (codex, child_gate) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_completion_gate();
+    let (opencode, helper_gate) = FakeHarness::new()
+        .with_kind(HarnessKind::Opencode)
+        .with_completion_gate();
+    let mut catalog = StaticHarnessCatalog::new();
+    catalog.register(Arc::new(FakeHarness::new()));
+    catalog.register(Arc::new(codex));
+    catalog.register(Arc::new(opencode));
+    let daemon = boot_with_catalog(Arc::new(catalog)).await;
+    let root = create_parent(&daemon, repo.path()).await;
+    until_idle(&daemon, &root).await;
+
+    let child = daemon
+        .subagents
+        .spawn(shared_request(&root, HarnessKind::Codex, "delegate"))
+        .await
+        .expect("child");
+    let child_thread = child.child_thread_id.clone().expect("child thread");
+    let helper = daemon
+        .subagents
+        .spawn(shared_request(
+            &child_thread,
+            HarnessKind::Opencode,
+            "count",
+        ))
+        .await
+        .expect("helper");
+    child_gate.release();
+    until_waiting(&daemon, &child.subagent_id).await;
+    tokio::time::sleep(PAST_THE_SETTLE).await;
+    until_waiting(&daemon, &child.subagent_id).await;
+    assert!(
+        wake_messages(&daemon, &root).await.is_empty(),
+        "the interim answer is not news"
+    );
+
+    helper_gate.release();
+    let wakes = until_wakes(&daemon, &child_thread, 1).await;
+    assert!(
+        wakes[0].contains(helper.subagent_id.as_str()),
+        "{}",
+        wakes[0]
+    );
+    let done = daemon
+        .subagents
+        .wait(&child.subagent_id, Duration::from_secs(10))
+        .await
+        .expect("record");
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+    assert_eq!(done.progress.turns_started, 2, "{done:?}");
+    let text = done.result.expect("result").text;
+    assert!(
+        text.contains(helper.subagent_id.as_str()) && !text.contains("echo: delegate"),
+        "the answer after the helper's result is the child's: {text}"
+    );
+
+    let told = until_wakes(&daemon, &root, 1).await;
+    assert!(told[0].contains(child.subagent_id.as_str()), "{}", told[0]);
+    until_idle(&daemon, &root).await;
+    tokio::time::sleep(PAST_THE_SETTLE).await;
+    assert_eq!(wake_messages(&daemon, &root).await.len(), 1, "one wake");
+    daemon.stop().await;
+}
+
+/// A child on a harness that keeps a background agent running after its turn.
+fn child_with_a_background_agent() -> (FakeHarness, rein_harness::EventInjector) {
+    child_with_background_work(rein_protocol::WaitTaskKind::Agent, true)
+}
+
+/// A child on a harness that keeps a task of `kind` running, whose turn ends
+/// by itself when it `completes`.
+fn child_with_background_work(
+    kind: rein_protocol::WaitTaskKind,
+    completes: bool,
+) -> (FakeHarness, rein_harness::EventInjector) {
+    let mut events = vec![
+        HarnessEvent::BackgroundWork {
+            tasks: vec![rein_harness::NativeBackgroundTask {
+                task_id: "agent_bg".into(),
+                kind,
+                label: Some("review the diff".into()),
+            }],
+            wakeup_at: None,
+            crons: Vec::new(),
+        },
+        HarnessEvent::TextDelta {
+            text: "started a reviewer".into(),
+        },
+    ];
+    if completes {
+        events.push(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        });
+    }
+    FakeHarness::with_events(events)
+        .with_kind(HarnessKind::Codex)
+        .with_event_injector()
+}
+
+/// t3code #36411: a harness's own background agent ends the child's wait with
+/// a turn of the harness's own, whose answer is the result.
+#[tokio::test]
+async fn a_child_waiting_on_a_background_agent_answers_with_its_later_turn() {
+    let repo = git_repo();
+    let (child, injector) = child_with_a_background_agent();
+    let daemon = boot_with_catalog(catalog_with_child(child)).await;
+    let root = create_parent(&daemon, repo.path()).await;
+    let child = daemon
+        .subagents
+        .spawn(shared_request(&root, HarnessKind::Codex, "review"))
+        .await
+        .expect("child");
+    until_waiting(&daemon, &child.subagent_id).await;
+
+    // The task is reported gone a moment before the turn it wakes starts.
+    injector.emit(HarnessEvent::BackgroundWork {
+        tasks: Vec::new(),
+        wakeup_at: None,
+        crons: Vec::new(),
+    });
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    until_waiting(&daemon, &child.subagent_id).await;
+    injector.emit(HarnessEvent::ProviderTurnStarted);
+    injector.emit(HarnessEvent::TextDelta {
+        text: "two bugs found".into(),
+    });
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+    });
+    let done = daemon
+        .subagents
+        .wait(&child.subagent_id, Duration::from_secs(10))
+        .await
+        .expect("record");
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+    assert_eq!(done.result.expect("result").text, "two bugs found");
+    daemon.stop().await;
+}
+
+/// Cancelling a child that only waits ends it at once: no turn has to end
+/// first.
+#[tokio::test]
+async fn a_waiting_child_is_cancelled_at_once() {
+    let repo = git_repo();
+    let (child, _injector) = child_with_a_background_agent();
+    let daemon = boot_with_catalog(catalog_with_child(child)).await;
+    let root = create_parent(&daemon, repo.path()).await;
+    let child = daemon
+        .subagents
+        .spawn(shared_request(&root, HarnessKind::Codex, "review"))
+        .await
+        .expect("child");
+    until_waiting(&daemon, &child.subagent_id).await;
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(4),
+        daemon.subagents.cancel(&child.subagent_id),
+    )
+    .await
+    .expect("the cancel waited for a turn")
+    .expect("cancel");
+    assert_eq!(stopped.state, SubagentState::Cancelled, "{stopped:?}");
+    daemon.stop().await;
+}
+
+/// [`shared_request`] for a child on Codex in a checkout of its own.
+fn worktree_request(parent: &ThreadId, task: &str) -> rein_protocol::SpawnSubagentRequest {
+    rein_protocol::SpawnSubagentRequest {
+        isolation: rein_protocol::SubagentIsolation::Worktree,
+        ..shared_request(parent, HarnessKind::Codex, task)
+    }
+}
+
+fn git_ok(dir: &std::path::Path, args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run git")
+        .success()
+}
+
+/// Commits `file` in the child's checkout, as its first turn would have.
+fn commit_in(checkout: &std::path::Path, file: &str) {
+    std::fs::write(checkout.join(file), "work\n").expect("the child's work");
+    assert!(git_ok(checkout, &["add", file]));
+    assert!(git_ok(checkout, &["commit", "-q", "-m", "work"]));
+}
+
+/// A child that has answered handed its work over: cancelling it while it
+/// waits for a background agent keeps the branch with its commits, and a
+/// follow-up goes on there.
+#[tokio::test]
+async fn cancelling_a_child_that_answered_keeps_its_branch() {
+    let repo = git_repo();
+    let (child, _injector) = child_with_a_background_agent();
+    let daemon = boot_with_catalog(catalog_with_child(child)).await;
+    let root = create_parent(&daemon, repo.path()).await;
+    let child = daemon
+        .subagents
+        .spawn(worktree_request(&root, "review"))
+        .await
+        .expect("child");
+    until_waiting(&daemon, &child.subagent_id).await;
+    commit_in(std::path::Path::new(&child.workspace_path), "done.rs");
+
+    let stopped = daemon
+        .subagents
+        .cancel(&child.subagent_id)
+        .await
+        .expect("cancel");
+    assert_eq!(stopped.state, SubagentState::Cancelled, "{stopped:?}");
+    let branch = child.branch.expect("branch");
+    assert!(
+        git_ok(
+            repo.path(),
+            &["cat-file", "-e", &format!("{branch}:done.rs")]
+        ),
+        "the committed work is still on its branch"
+    );
+    daemon
+        .subagents
+        .follow_up(&child.subagent_id, "go on", None)
+        .await
+        .expect("its branch is there to go on with");
+    daemon.stop().await;
+}
+
+/// The child's run is over while its work goes on: its checkout stays, clean
+/// as it is, and the parent reads where.
+fn assert_kept_for_its_work(done: &rein_protocol::SubagentView, how: &str) {
+    let checkout = std::path::Path::new(&done.workspace_path);
+    assert!(checkout.join(".git").exists(), "{how}: {done:?}");
+    let text = &done.result.as_ref().expect("result").text;
+    assert!(text.contains(&done.workspace_path), "{how}: {text}");
+    assert!(
+        text.contains("work it started may still be using it"),
+        "{how}: {text}"
+    );
+}
+
+/// A Stop or a cancel ends the wait for a child's background work, not the
+/// work: a harness goes on with it. Its clean checkout stays under it.
+#[tokio::test]
+async fn ending_a_wait_never_removes_the_checkout_under_its_work() {
+    for by_the_person in [true, false] {
+        let repo = git_repo();
+        let (child, _injector) = child_with_a_background_agent();
+        let daemon = boot_with_catalog(catalog_with_child(child)).await;
+        let root = create_parent(&daemon, repo.path()).await;
+        let child = daemon
+            .subagents
+            .spawn(worktree_request(&root, "review"))
+            .await
+            .expect("child");
+        until_waiting(&daemon, &child.subagent_id).await;
+        commit_in(std::path::Path::new(&child.workspace_path), "done.rs");
+        if by_the_person {
+            daemon
+                .manager
+                .interrupt(child.child_thread_id.as_ref().expect("child thread"))
+                .await
+                .expect("the person's Stop");
+        } else {
+            daemon
+                .subagents
+                .cancel(&child.subagent_id)
+                .await
+                .expect("cancel");
+        }
+        let done = daemon
+            .subagents
+            .wait(&child.subagent_id, Duration::from_secs(10))
+            .await
+            .expect("record");
+        if by_the_person {
+            assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+            let text = &done.result.as_ref().expect("result").text;
+            assert!(text.contains("interim"), "its work was not done: {text}");
+            assert_kept_for_its_work(&done, "Stop");
+        } else {
+            assert_eq!(done.state, SubagentState::Cancelled, "{done:?}");
+            assert_kept_for_its_work(&done, "cancel");
+        }
+        daemon.stop().await;
+    }
+}
+
+/// A command the agent left running without marking it holds no wait, and is
+/// still a reason to leave the checkout. So is a child cancelled before it
+/// answered, whose checkout is otherwise thrown away.
+#[tokio::test]
+async fn an_unmarked_command_keeps_the_checkout() {
+    for cancelled in [false, true] {
+        let repo = git_repo();
+        let (child, _injector) =
+            child_with_background_work(rein_protocol::WaitTaskKind::Command, !cancelled);
+        let daemon = boot_with_catalog(catalog_with_child(child)).await;
+        let root = create_parent(&daemon, repo.path()).await;
+        let child = daemon
+            .subagents
+            .spawn(worktree_request(&root, "build"))
+            .await
+            .expect("child");
+        let id = &child.subagent_id;
+        let state = if cancelled {
+            until_streamed(&daemon, child.child_thread_id.as_ref().expect("thread")).await;
+            daemon.subagents.cancel(id).await.expect("cancel");
+            SubagentState::Cancelled
+        } else {
+            SubagentState::Completed
+        };
+        let done = daemon
+            .subagents
+            .wait(id, Duration::from_secs(10))
+            .await
+            .expect("record");
+        assert_eq!(done.state, state, "{done:?}");
+        assert_kept_for_its_work(&done, "unmarked");
+        daemon.stop().await;
+    }
+}
+
+/// Waits until the child's harness has said something, so what it reported
+/// before that is known.
+async fn until_streamed(daemon: &TestDaemon, child: &ThreadId) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let thread = daemon.manager.get_thread(child, 0).await.expect("thread");
+        if thread
+            .events
+            .iter()
+            .any(|wire| matches!(wire.event, Event::MessageDelta { .. }))
+        {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "nothing streamed");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The turn a wake starts can run over the budget. The answer from before it
+/// stands, marked as an interim one, and so does the work.
+#[tokio::test]
+async fn an_overrun_after_a_wake_keeps_the_answer_and_the_branch() {
+    let repo = git_repo();
+    let (child, injector) = child_with_a_background_agent();
+    let daemon = boot_with_catalog(catalog_with_child(child)).await;
+    let root = create_parent(&daemon, repo.path()).await;
+    let mut request = worktree_request(&root, "review");
+    request.budget.max_turns = Some(1);
+    let child = daemon.subagents.spawn(request).await.expect("child");
+    until_waiting(&daemon, &child.subagent_id).await;
+    commit_in(std::path::Path::new(&child.workspace_path), "done.rs");
+
+    injector.emit(HarnessEvent::BackgroundWork {
+        tasks: Vec::new(),
+        wakeup_at: None,
+        crons: Vec::new(),
+    });
+    injector.emit(HarnessEvent::ProviderTurnStarted);
+    injector.emit(HarnessEvent::TextDelta {
+        text: "half a second answer".into(),
+    });
+    let done = daemon
+        .subagents
+        .wait(&child.subagent_id, Duration::from_secs(10))
+        .await
+        .expect("record");
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+    let text = done.result.expect("result").text;
+    assert!(text.starts_with("started a reviewer"), "{text}");
+    assert!(text.contains("turn budget of 1 turns exceeded"), "{text}");
+    assert!(text.contains("interim"), "{text}");
+    assert!(!text.contains("half a second answer"), "{text}");
+    let branch = child.branch.expect("branch");
+    assert!(git_ok(
+        repo.path(),
+        &["cat-file", "-e", &format!("{branch}:done.rs")]
+    ));
+    daemon.stop().await;
+}
+
+/// A person's Stop during a follow-up ends that run, not the work of the run
+/// before it. A child stopped in its very first turn leaves nothing.
+#[tokio::test]
+async fn stopping_a_follow_up_keeps_the_earlier_runs_branch() {
+    let repo = git_repo();
+    let working = HarnessEvent::TextDelta {
+        text: "working".into(),
+    };
+    let child = FakeHarness::with_session_scripts(vec![
+        vec![
+            working.clone(),
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                usage: Usage::default(),
+            },
+        ],
+        vec![working],
+    ])
+    .with_kind(HarnessKind::Codex);
+    let daemon = boot_with_catalog(catalog_with_child(child)).await;
+    let root = create_parent(&daemon, repo.path()).await;
+    let child = daemon
+        .subagents
+        .spawn(worktree_request(&root, "write it"))
+        .await
+        .expect("child");
+    let id = &child.subagent_id;
+    let first = daemon
+        .subagents
+        .wait(id, Duration::from_secs(10))
+        .await
+        .expect("record");
+    assert_eq!(first.state, SubagentState::Completed, "{first:?}");
+    let branch = child.branch.clone().expect("branch");
+    let reference = format!("refs/heads/{branch}");
+
+    daemon
+        .subagents
+        .follow_up(id, "and the tests", None)
+        .await
+        .expect("follow up");
+    daemon
+        .manager
+        .interrupt(child.child_thread_id.as_ref().expect("child thread"))
+        .await
+        .expect("the person's Stop");
+    let second = daemon
+        .subagents
+        .wait(id, Duration::from_secs(10))
+        .await
+        .expect("record");
+    assert_eq!(second.state, SubagentState::Cancelled, "{second:?}");
+    assert!(git_ok(repo.path(), &["rev-parse", "--verify", &reference]));
+
+    // The scripts' last one repeats: this child never completes a turn.
+    let unwanted = daemon
+        .subagents
+        .spawn(worktree_request(&root, "never mind"))
+        .await
+        .expect("child");
+    daemon
+        .subagents
+        .cancel(&unwanted.subagent_id)
+        .await
+        .expect("cancel");
+    assert!(!std::path::Path::new(&unwanted.workspace_path).exists());
+    let reference = format!("refs/heads/{}", unwanted.branch.expect("branch"));
+    assert!(!git_ok(repo.path(), &["rev-parse", "--verify", &reference]));
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn a_wall_time_budget_interrupts_the_child() {
     let daemon = boot().await;
@@ -1074,53 +1717,41 @@ async fn a_grandchild_nests_under_its_child_and_asks_on_the_root() {
     daemon.stop().await;
 }
 
-/// A grandchild that finishes after its child reaches a root that is
-/// already following: the child is sent again with the grandchild ended in
-/// its nested rows, with no list request and no other update to carry it.
+/// A grandchild that finishes while its child waits for it reaches a root
+/// that is already following: the child is sent again with the grandchild
+/// ended in its nested rows, with no list request and no other update to
+/// carry it. The child's own run then ends too.
 #[tokio::test]
 async fn a_root_following_along_sees_the_last_grandchild_finish() {
     let repo = git_repo();
-    let daemon = boot().await;
+    let (codex, child_gate) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_completion_gate();
+    let mut harnesses = StaticHarnessCatalog::new();
+    harnesses.register(Arc::new(FakeHarness::new()));
+    harnesses.register(Arc::new(codex));
+    harnesses.register(
+        catalog()
+            .get(HarnessKind::Opencode)
+            .expect("the asking harness"),
+    );
+    let daemon = boot_with_catalog(Arc::new(harnesses)).await;
     let root = create_parent(&daemon, repo.path()).await;
-    let request = |parent: &ThreadId, harness: HarnessKind| rein_protocol::SpawnSubagentRequest {
-        parent_thread: parent.clone(),
-        task: "work".into(),
-        harness: Some(harness),
-        host: None,
-        workspace: None,
-        model: None,
-        reasoning_effort: None,
-        fast: None,
-        isolation: rein_protocol::SubagentIsolation::Shared,
-        context: Default::default(),
-        budget: Default::default(),
-    };
     let child = daemon
         .subagents
-        .spawn(request(&root, HarnessKind::Codex))
+        .spawn(shared_request(&root, HarnessKind::Codex, "work"))
         .await
         .expect("child");
     let child_thread = child.child_thread_id.clone().expect("child thread");
     let grandchild = daemon
         .subagents
-        .spawn(request(&child_thread, HarnessKind::Opencode))
+        .spawn(shared_request(&child_thread, HarnessKind::Opencode, "work"))
         .await
         .expect("grandchild");
     let on_root = wait_for_parent_approval(&daemon.manager, &root, &grandchild.subagent_id).await;
-    // The child's own run ends first.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !daemon
-        .subagents
-        .get(&child.subagent_id)
-        .await
-        .is_some_and(|view| view.is_terminal())
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the child never finished"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // The child's own turn ends first.
+    child_gate.release();
+    until_waiting(&daemon, &child.subagent_id).await;
 
     // From here the root only listens.
     let mut updates = daemon.subagents.subscribe();
@@ -1157,6 +1788,13 @@ async fn a_root_following_along_sees_the_last_grandchild_finish() {
         seen.is_ok(),
         "the root never heard that the grandchild finished"
     );
+    // A stopped helper wakes nobody, so nothing is left to wait for.
+    let done = daemon
+        .subagents
+        .wait(&child.subagent_id, Duration::from_secs(15))
+        .await
+        .expect("record");
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
     daemon.stop().await;
 }
 

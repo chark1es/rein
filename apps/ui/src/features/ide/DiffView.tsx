@@ -2,10 +2,19 @@ import {
   FileDiffIcon,
   FileTextIcon,
   MessageSquareIcon,
+  PilcrowIcon,
   RefreshCwIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
@@ -28,18 +37,26 @@ import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { collapseDiff, computeDiff, type DiffLine, diffStats } from "./diff";
+import { collapseDiff, computeDiff, type DiffLine, diffStats, sideLines } from "./diff";
 import { diffBaseline, diffSummary } from "./diffNotes";
 import { renderTokens, useDiffTokens } from "./highlight";
 import {
   addReviewComment,
   commentRange,
   deleteReviewComment,
+  editReviewComment,
+  followQuote,
+  lineIndex,
+  moveReviewComments,
   type ReviewComment,
+  type ReviewQuote,
   updateReviewComment,
   useReviewComments,
+  useReviewDraft,
+  useReviewEdits,
 } from "./reviewComments";
 import { type DiffSource, describeSource, diffScopeKey, resolvedAgainst } from "./sources";
+import { setHideWhitespace, useHideWhitespace } from "./whitespace";
 
 type DiffViewProps = {
   path: string | null;
@@ -65,7 +82,8 @@ type DiffViewProps = {
   changeAt?: string | null;
   onSelectFile: (path: string) => void;
   onOpenFile: (path: string) => void;
-  onRevert: (path: string, content: string) => void;
+  /** Puts the file back to the earlier side of the diff on screen. */
+  onRevert: (diff: FsDiff) => void;
   onSendComments: (comments: ReviewComment[]) => void;
   /** A branch review has no base; the fallback is the uncommitted source. */
   onCompareHead: () => void;
@@ -122,52 +140,34 @@ export const LINE_PAGE = 2_000;
 const MOUNT_WINDOW = 20;
 
 /** The new comment's heading: "New lines 3–5 · branch vs main". */
-function draftLabel(
-  range: { start: number; end: number; side: string } | null,
-  source: string,
-): string {
-  if (!range) return source;
+function draftLabel(quote: ReviewQuote, source: string): string {
   const lines =
-    range.end === range.start
-      ? lineNumber(range.start)
-      : `${lineNumber(range.start)}–${lineNumber(range.end)}`;
-  return range.side === "new"
+    quote.endLine === quote.startLine
+      ? lineNumber(quote.startLine)
+      : `${lineNumber(quote.startLine)}–${lineNumber(quote.endLine)}`;
+  return quote.side === "new"
     ? i18n.t("ide:comments.newLines", { lines, source })
     : i18n.t("ide:comments.oldLines", { lines, source });
 }
 
-function rangeLabel(
-  visible: DiffLine[],
-  selection: LineSelection | null,
-): { start: number; end: number; side: string } | null {
-  if (!selection) return null;
-  const range = commentRange(visible, selection.anchor, selection.focus);
-  if (!range) return null;
-  return {
-    start: range.startLine,
-    end: range.endLine,
-    side: range.side === "new" ? "new" : "old",
-  };
-}
-
 function CommentEditor({
   label,
+  text,
+  field,
+  onText,
   onSubmit,
   onCancel,
 }: {
   label: string;
-  onSubmit: (text: string) => void;
+  text: string;
+  field: RefObject<HTMLTextAreaElement | null>;
+  onText: (text: string) => void;
+  onSubmit: () => void;
   onCancel: () => void;
 }) {
   const { t } = useTranslation(["ide", "common"]);
-  const [text, setText] = useState("");
-  const ref = useRef<HTMLTextAreaElement | null>(null);
-  useEffect(() => {
-    ref.current?.focus();
-  }, []);
   const submit = () => {
-    if (text.trim().length === 0) return;
-    onSubmit(text);
+    if (text.trim().length > 0) onSubmit();
   };
   return (
     <form
@@ -180,12 +180,12 @@ function CommentEditor({
     >
       <div className="q-review-meta">{label}</div>
       <textarea
-        ref={ref}
+        ref={field}
         value={text}
         rows={2}
         aria-label={t("comments.field")}
         placeholder={t("comments.placeholder")}
-        onChange={(event) => setText(event.target.value)}
+        onChange={(event) => onText(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Escape") {
             event.stopPropagation();
@@ -216,16 +216,22 @@ function CommentEditor({
 
 function CommentNote({
   comment,
+  edit,
+  onEdit,
   onUpdate,
   onDelete,
 }: {
   comment: ReviewComment;
+  /** The text being edited, held by the pane so it outlives a move of the note. */
+  edit: string | undefined;
+  /** Changes the text being edited; null ends the edit. */
+  onEdit: (text: string | null) => void;
   onUpdate: (text: string) => void;
   onDelete: () => void;
 }) {
   const { t } = useTranslation(["ide", "common"]);
-  const [editing, setEditing] = useState(false);
-  const [text, setText] = useState(comment.text);
+  const editing = edit !== undefined;
+  const text = edit ?? comment.text;
   const range =
     comment.startLine === comment.endLine
       ? t("comments.line", { line: lineNumber(comment.startLine) })
@@ -245,29 +251,21 @@ function CommentNote({
             value={text}
             rows={2}
             aria-label={t("comments.editField")}
-            onChange={(event) => setText(event.target.value)}
+            onChange={(event) => onEdit(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Escape") {
                 event.stopPropagation();
-                setText(comment.text);
-                setEditing(false);
+                onEdit(null);
               }
               if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
                 event.preventDefault();
                 if (text.trim()) onUpdate(text);
-                setEditing(false);
+                onEdit(null);
               }
             }}
           />
           <div className="q-review-actions">
-            <button
-              type="button"
-              className="q-btn ghost"
-              onClick={() => {
-                setText(comment.text);
-                setEditing(false);
-              }}
-            >
+            <button type="button" className="q-btn ghost" onClick={() => onEdit(null)}>
               {t("common:cancel")}
             </button>
             <button
@@ -276,7 +274,7 @@ function CommentNote({
               disabled={text.trim().length === 0}
               onClick={() => {
                 onUpdate(text);
-                setEditing(false);
+                onEdit(null);
               }}
             >
               {t("common:save")}
@@ -290,7 +288,7 @@ function CommentNote({
             <button type="button" className="q-btn ghost" onClick={onDelete}>
               {t("common:delete")}
             </button>
-            <button type="button" className="q-btn ghost" onClick={() => setEditing(true)}>
+            <button type="button" className="q-btn ghost" onClick={() => onEdit(comment.text)}>
               {t("common:edit")}
             </button>
           </div>
@@ -379,9 +377,13 @@ export function DiffView({
   // there is no diff: drawing the file as all added would claim an addition
   // nothing confirms. No rows and no counts; the body says why.
   const unknownBaseline = diff !== null && diffBaseline(diff) === "unavailable";
+  const hideWhitespace = useHideWhitespace();
   const flat = useMemo(
-    () => (unknownBaseline ? [] : computeDiff(diff?.before ?? "", diff?.after ?? "")),
-    [diff, unknownBaseline],
+    () =>
+      unknownBaseline
+        ? []
+        : computeDiff(diff?.before ?? "", diff?.after ?? "", { ignoreWhitespace: hideWhitespace }),
+    [diff, unknownBaseline, hideWhitespace],
   );
   const rows = useMemo(() => {
     let index = 0;
@@ -416,7 +418,12 @@ export function DiffView({
   // picking that branch by name is the same comparison.
   const scopeKey = diffScopeKey(resolvedAgainst(diff?.against ?? null, files?.base ?? null));
   const [selection, setSelection] = useState<LineSelection | null>(null);
-  const [draft, setDraft] = useState<LineSelection | null>(null);
+  // The comment being written stays with the file and scope it is about: it is
+  // there again when the person comes back to them.
+  const [draft, setDraft] = useReviewDraft({ threadId, path, scope: scopeKey });
+  /** Counts the times a comment box was opened here, each of which takes the focus. */
+  const [draftOpened, setDraftOpened] = useState(0);
+  const edits = useReviewEdits();
   // A large new file (a lockfile, a generated bundle) is tens of thousands of
   // rows; mounting them all at once holds the page for seconds, so they arrive
   // a page at a time. These are the line ranges "Show more" clicks mounted,
@@ -448,20 +455,51 @@ export function DiffView({
         : null;
   const shownCounts = unknownBaseline ? null : textDiff ? stats : listedCounts;
 
-  // A new file or scope is a new set of line numbers; stale selections would
-  // point at the wrong lines.
-  const diffKey = `${path ?? ""}\u0000${source}\u0000${diff?.label ?? ""}\u0000${diff?.before?.length ?? 0}:${diff?.after?.length ?? 0}`;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the key is the reset trigger.
-  useEffect(() => {
-    setSelection(null);
-    setDraft(null);
-    setExpanded([]);
-  }, [diffKey]);
+  // Both sides' lines, to find a comment's lines again after the file changed.
+  // Nothing is looked up while `diff` is still the previous file's.
+  const sides = useMemo(
+    () =>
+      diff && !loading && diff.path === path && textDiff && !unknownBaseline
+        ? { old: sideLines(diff.before), new: sideLines(diff.after) }
+        : null,
+    [diff, loading, path, textDiff, unknownBaseline],
+  );
+  const follow = <T extends ReviewQuote>(quote: T): T | null =>
+    sides ? followQuote(quote, sides[quote.side]) : quote;
 
+  // A new file or scope is a new set of lines: nothing selected on the old one
+  // belongs to it. The same file read again keeps the selection.
+  const diffKey = `${path ?? ""}\u0000${source}\u0000${scopeKey}`;
+  const shown = useRef({ key: diffKey, visible });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new key or new lines are the triggers.
+  useLayoutEffect(() => {
+    const before = shown.current;
+    shown.current = { key: diffKey, visible };
+    if (before.key !== diffKey) {
+      setSelection(null);
+      setExpanded([]);
+      return;
+    }
+    if (before.visible === visible) return;
+    setSelection((current) => {
+      const quote = current && commentRange(before.visible, current.anchor, current.focus);
+      const now = quote && follow(quote);
+      if (!now) return null;
+      const start = lineIndex(visible, now.side, now.startLine);
+      const end = lineIndex(visible, now.side, now.endLine);
+      if (start < 0 || end < 0) return null;
+      return current.anchor <= current.focus
+        ? { anchor: start, focus: end }
+        : { anchor: end, focus: start };
+    });
+  }, [diffKey, visible]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `follow` reads only `sides`.
   const lineComments = useMemo(() => {
     const byLine = new Map<number, ReviewComment[]>();
     const hidden: ReviewComment[] = [];
     const elsewhere: ReviewComment[] = [];
+    const moved: ReviewComment[] = [];
     for (const comment of commentsForPath) {
       // A comment belongs to the diff it was written on. Showing it under a
       // line of another scope would move the note to a place it never meant,
@@ -470,41 +508,54 @@ export function DiffView({
         elsewhere.push(comment);
         continue;
       }
-      let anchor = -1;
-      for (let index = 0; index < visible.length; index += 1) {
-        const line = visible[index];
-        const number = comment.side === "new" ? line?.newLine : line?.oldLine;
-        if (number === comment.endLine) {
-          anchor = index;
-          break;
-        }
-      }
-      if (anchor < 0) {
-        hidden.push(comment);
+      const now = follow(comment);
+      if (now && now !== comment) moved.push(now);
+      const anchor = now ? lineIndex(visible, now.side, now.endLine) : -1;
+      if (!now || anchor < 0) {
+        hidden.push(now ?? comment);
         continue;
       }
-      byLine.set(anchor, [...(byLine.get(anchor) ?? []), comment]);
+      byLine.set(anchor, [...(byLine.get(anchor) ?? []), now]);
     }
-    return { byLine, hidden, elsewhere };
-  }, [commentsForPath, scopeKey, visible]);
+    return { byLine, hidden, elsewhere, moved };
+  }, [commentsForPath, scopeKey, visible, sides]);
+  // The numbers a comment is sent with are the ones it is shown under.
+  useEffect(() => moveReviewComments(lineComments.moved), [lineComments]);
 
-  const addComment = (range: LineSelection, text: string) => {
-    if (!threadId || !path) return;
-    const selected = commentRange(visible, range.anchor, range.focus);
-    if (!selected) return;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `follow` reads only `sides`.
+  const draftQuote = useMemo(() => (draft ? follow(draft.quote) : null), [draft, sides]);
+  const draftIndex = draftQuote ? lineIndex(visible, draftQuote.side, draftQuote.endLine) : -1;
+  useEffect(() => {
+    if (draftQuote) {
+      setDraft((current) =>
+        current && current.quote !== draftQuote ? { ...current, quote: draftQuote } : current,
+      );
+    }
+  }, [draftQuote, setDraft]);
+  const draftField = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => {
+    if (draftOpened > 0) draftField.current?.focus();
+  }, [draftOpened]);
+  // Lines that vanish under the draft move it to the list below, and with it
+  // the focus its box had.
+  const draftHidden = draft !== null && draftIndex < 0;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the move is the trigger.
+  useEffect(() => {
+    if (document.activeElement === document.body) draftField.current?.focus();
+  }, [draftHidden]);
+
+  const addComment = () => {
+    if (!threadId || !path || !draft) return;
     addReviewComment({
       threadId,
       path,
-      side: selected.side,
-      startLine: selected.startLine,
-      endLine: selected.endLine,
-      lines: selected.lines,
-      text,
+      ...(draftQuote ?? draft.quote),
+      text: draft.text,
       scope: scopeKey,
       source,
       sourceLabel: scopeLabel,
     });
-    setDraft(null);
+    setDraft(() => null);
   };
 
   // Which lines are in the DOM: the first pages, plus a window around every
@@ -513,7 +564,7 @@ export function DiffView({
   // out is one "Show more" row.
   const mountedRanges = (() => {
     const ranges: Array<[number, number]> = [[0, LINE_PAGE], ...expanded];
-    const pinned = [...lineComments.byLine.keys(), selection?.focus, draft?.focus];
+    const pinned = [...lineComments.byLine.keys(), selection?.focus, draftIndex];
     for (const line of pinned) {
       if (line === undefined || line < LINE_PAGE) continue;
       ranges.push([Math.max(0, line - MOUNT_WINDOW), line + MOUNT_WINDOW + 1]);
@@ -562,8 +613,11 @@ export function DiffView({
 
   const openDraft = (index: number) => {
     const range = selection ?? { anchor: index, focus: index };
+    const quote = commentRange(visible, range.anchor, range.focus);
+    if (!quote) return;
     setSelection(range);
-    setDraft(range);
+    setDraft((current) => ({ quote, text: current?.text ?? "" }));
+    setDraftOpened((count) => count + 1);
   };
 
   if (loading) {
@@ -692,8 +746,30 @@ export function DiffView({
     </span>
   ) : null;
 
-  const range = rangeLabel(visible, selection);
-  const draftRange = rangeLabel(visible, draft);
+  const range = selection ? commentRange(visible, selection.anchor, selection.focus) : null;
+  const note = (comment: ReviewComment) => (
+    <div key={comment.id} className="q-review-row">
+      <CommentNote
+        comment={comment}
+        edit={edits[comment.id]}
+        onEdit={(text) => editReviewComment(comment.id, text)}
+        onUpdate={(text) => updateReviewComment(comment.id, text)}
+        onDelete={() => deleteReviewComment(comment.id)}
+      />
+    </div>
+  );
+  const draftNode = draft ? (
+    <div key="draft" className="q-review-row">
+      <CommentEditor
+        label={draftLabel(draftQuote ?? draft.quote, sourceText)}
+        text={draft.text}
+        field={draftField}
+        onText={(text) => setDraft((current) => (current ? { ...current, text } : current))}
+        onSubmit={addComment}
+        onCancel={() => setDraft(() => null)}
+      />
+    </div>
+  ) : null;
   const showFileList = source === "branch" || source === "commit";
 
   const fileList = (
@@ -851,7 +927,11 @@ export function DiffView({
               type="button"
               className="q-btn ghost"
               style={{ height: 24 }}
-              onClick={() => onRevert(path, diff.before ?? "")}
+              // Without both sides nobody can tell that the file is still
+              // what is on screen, and an edit since would be lost.
+              disabled={diff.binary || diff.too_large}
+              title={diff.binary || diff.too_large ? t("diff.revertUnavailable") : undefined}
+              onClick={() => onRevert(diff)}
             >
               {t("diff.revertFile")}
             </button>
@@ -882,7 +962,22 @@ export function DiffView({
           </span>
         ) : null}
         {countsNode}
+        {countsNode && hideWhitespace && textDiff ? (
+          <span className="q-faint">{t("diff.whitespaceHidden")}</span>
+        ) : null}
         <span className="grow" />
+        <Tip label={t("diff.hideWhitespace")}>
+          <button
+            type="button"
+            aria-pressed={hideWhitespace}
+            aria-label={t("diff.hideWhitespace")}
+            className={cn("q-ibtn", hideWhitespace && "on")}
+            style={{ width: 24, height: 24 }}
+            onClick={() => setHideWhitespace(!hideWhitespace)}
+          >
+            <PilcrowIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          </button>
+        </Tip>
         {source === "branch" || source === "commit" ? (
           <Tip label={t("diff.refreshHint")}>
             <button
@@ -902,15 +997,13 @@ export function DiffView({
             type="button"
             className="q-btn ghost"
             style={{ height: 24 }}
-            onClick={() =>
-              setDraft({ anchor: selection?.anchor ?? 0, focus: selection?.focus ?? 0 })
-            }
+            onClick={() => openDraft(0)}
           >
-            {range.end === range.start
-              ? t("comments.commentOn", { line: lineNumber(range.start) })
+            {range.endLine === range.startLine
+              ? t("comments.commentOn", { line: lineNumber(range.startLine) })
               : t("comments.commentOnRange", {
-                  start: lineNumber(range.start),
-                  end: lineNumber(range.end),
+                  start: lineNumber(range.startLine),
+                  end: lineNumber(range.endLine),
                 })}
           </button>
         ) : null}
@@ -939,9 +1032,11 @@ export function DiffView({
             </div>
           ) : (
             <section className="q-diff-lines" aria-label={t("diff.lines")}>
-              {plan.map((item) => {
+              {/* Lines, comments and the draft are keyed siblings: one that moves
+                  keeps its element, so its caret and focus stay. */}
+              {plan.flatMap((item): ReactNode[] => {
                 if (item.type === "gap") {
-                  return (
+                  return [
                     <div key={`gap-${item.start}`} className="q-diff-more">
                       <button
                         type="button"
@@ -955,163 +1050,118 @@ export function DiffView({
                       >
                         {t("diff.showMore", { count: item.end - item.start })}
                       </button>
-                    </div>
-                  );
+                    </div>,
+                  ];
                 }
                 const { key, row, visibleIndex } = item.entry;
                 if (row.kind === "hunk") {
-                  return (
+                  return [
                     <div key={key} className="hh">
                       @@ -{row.oldStart},{row.oldCount} +{row.newStart},{row.newCount} @@
                       {row.context ? ` ${row.context}` : ""}
-                    </div>
-                  );
+                    </div>,
+                  ];
                 }
-                const lineIndex = visibleIndex ?? 0;
+                const at = visibleIndex ?? 0;
                 const selected =
                   selection !== null &&
-                  lineIndex >= Math.min(selection.anchor, selection.focus) &&
-                  lineIndex <= Math.max(selection.anchor, selection.focus);
+                  at >= Math.min(selection.anchor, selection.focus) &&
+                  at <= Math.max(selection.anchor, selection.focus);
                 const number = row.newLine ?? row.oldLine ?? "";
-                return (
-                  <Fragment key={key}>
-                    <button
-                      type="button"
-                      ref={(node) => {
-                        if (node) rowRefs.current.set(lineIndex, node);
-                        else rowRefs.current.delete(lineIndex);
-                      }}
-                      aria-pressed={selected}
-                      aria-label={
-                        row.text
-                          ? t("diff.line", { number, text: row.text })
-                          : t("diff.blankLine", { number })
+                return [
+                  <button
+                    key={key}
+                    type="button"
+                    ref={(node) => {
+                      if (node) rowRefs.current.set(at, node);
+                      else rowRefs.current.delete(at);
+                    }}
+                    aria-pressed={selected}
+                    aria-label={
+                      row.text
+                        ? t("diff.line", { number, text: row.text })
+                        : t("diff.blankLine", { number })
+                    }
+                    tabIndex={selection ? (selection.focus === at ? 0 : -1) : at === 0 ? 0 : -1}
+                    className={cn(
+                      "q-ln",
+                      row.kind === "added" && "a",
+                      row.kind === "removed" && "d",
+                      selected && "sel",
+                    )}
+                    onClick={(event) => {
+                      if (event.shiftKey && selection) {
+                        setSelection({ anchor: selection.anchor, focus: at });
+                      } else {
+                        setSelection({ anchor: at, focus: at });
                       }
-                      tabIndex={
-                        selection
-                          ? selection.focus === lineIndex
-                            ? 0
-                            : -1
-                          : lineIndex === 0
-                            ? 0
-                            : -1
+                      rowRefs.current.get(at)?.focus();
+                    }}
+                    onFocus={() => {
+                      if (!selection) setSelection({ anchor: at, focus: at });
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                        event.preventDefault();
+                        moveSelection(at, event.key === "ArrowDown" ? 1 : -1, event.shiftKey);
+                        return;
                       }
-                      className={cn(
-                        "q-ln",
-                        row.kind === "added" && "a",
-                        row.kind === "removed" && "d",
-                        selected && "sel",
-                      )}
-                      onClick={(event) => {
-                        if (event.shiftKey && selection) {
-                          setSelection({ anchor: selection.anchor, focus: lineIndex });
-                        } else {
-                          setSelection({ anchor: lineIndex, focus: lineIndex });
-                        }
-                        rowRefs.current.get(lineIndex)?.focus();
-                      }}
-                      onFocus={() => {
-                        if (!selection) setSelection({ anchor: lineIndex, focus: lineIndex });
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                          event.preventDefault();
-                          moveSelection(
-                            lineIndex,
-                            event.key === "ArrowDown" ? 1 : -1,
-                            event.shiftKey,
-                          );
-                          return;
-                        }
-                        if (event.key === "Enter" || event.key === "c") {
-                          event.preventDefault();
-                          openDraft(lineIndex);
-                          return;
-                        }
-                        if (event.key === "Escape") {
-                          setDraft(null);
-                          setSelection(null);
-                        }
-                      }}
-                    >
-                      {/* Both sides' numbers, as git and every review tool show
+                      if (event.key === "Enter" || event.key === "c") {
+                        event.preventDefault();
+                        openDraft(at);
+                        return;
+                      }
+                      if (event.key === "Escape") {
+                        // Text is given up in its own box, never from a line.
+                        setDraft((current) => (current?.text.trim() ? current : null));
+                        setSelection(null);
+                      }
+                    }}
+                  >
+                    {/* Both sides' numbers, as git and every review tool show
                           them: one column would read 54, 47, 55 across a change. */}
-                      <span className="n" aria-hidden>
-                        {row.oldLine ?? ""}
-                      </span>
-                      <span className="n" aria-hidden>
-                        {row.newLine ?? ""}
-                      </span>
-                      <span className="sg" aria-hidden>
-                        {row.kind === "added" ? "+" : row.kind === "removed" ? "−" : " "}
-                      </span>
-                      <span
-                        className="q-cx"
-                        style={
-                          isPhone
-                            ? { whiteSpace: "pre-wrap", wordBreak: "break-word", paddingRight: 16 }
-                            : undefined
-                        }
-                      >
-                        {row.text ? renderTokens(row.text, lineTokens(row)) : " "}
-                        {row.noNewline ? (
-                          <span className="q-nonl">{t("diff.noNewline")}</span>
-                        ) : null}
-                      </span>
-                    </button>
-                    {(lineComments.byLine.get(lineIndex) ?? []).map((comment) => (
-                      <div key={comment.id} className="q-review-row">
-                        <CommentNote
-                          comment={comment}
-                          onUpdate={(text) => updateReviewComment(comment.id, text)}
-                          onDelete={() => deleteReviewComment(comment.id)}
-                        />
-                      </div>
-                    ))}
-                    {draft && draft.focus === lineIndex ? (
-                      <div className="q-review-row">
-                        <CommentEditor
-                          label={draftLabel(draftRange, sourceText)}
-                          onSubmit={(text) => addComment(draft, text)}
-                          onCancel={() => setDraft(null)}
-                        />
-                      </div>
-                    ) : null}
-                  </Fragment>
-                );
+                    <span className="n" aria-hidden>
+                      {row.oldLine ?? ""}
+                    </span>
+                    <span className="n" aria-hidden>
+                      {row.newLine ?? ""}
+                    </span>
+                    <span className="sg" aria-hidden>
+                      {row.kind === "added" ? "+" : row.kind === "removed" ? "−" : " "}
+                    </span>
+                    <span
+                      className="q-cx"
+                      style={
+                        isPhone
+                          ? { whiteSpace: "pre-wrap", wordBreak: "break-word", paddingRight: 16 }
+                          : undefined
+                      }
+                    >
+                      {row.text ? renderTokens(row.text, lineTokens(row)) : " "}
+                      {row.noNewline ? <span className="q-nonl">{t("diff.noNewline")}</span> : null}
+                    </span>
+                  </button>,
+                  ...(lineComments.byLine.get(at) ?? []).map(note),
+                  at === draftIndex ? draftNode : null,
+                ];
               })}
             </section>
           )}
-          {lineComments.hidden.length + lineComments.elsewhere.length > 0 ? (
+          {draftHidden || lineComments.hidden.length + lineComments.elsewhere.length > 0 ? (
             <div className="q-review-hidden">
+              {draftHidden ? draftNode : null}
               {lineComments.elsewhere.length > 0 ? (
                 <p className="q-review-meta">
                   {t("comments.elsewhere", { count: lineComments.elsewhere.length })}
                 </p>
               ) : null}
-              {lineComments.elsewhere.map((comment) => (
-                <div key={comment.id} className="q-review-row">
-                  <CommentNote
-                    comment={comment}
-                    onUpdate={(text) => updateReviewComment(comment.id, text)}
-                    onDelete={() => deleteReviewComment(comment.id)}
-                  />
-                </div>
-              ))}
+              {lineComments.elsewhere.map(note)}
               {lineComments.hidden.length > 0 ? (
                 <p className="q-review-meta">
                   {t("comments.hidden", { count: lineComments.hidden.length })}
                 </p>
               ) : null}
-              {lineComments.hidden.map((comment) => (
-                <div key={comment.id} className="q-review-row">
-                  <CommentNote
-                    comment={comment}
-                    onUpdate={(text) => updateReviewComment(comment.id, text)}
-                    onDelete={() => deleteReviewComment(comment.id)}
-                  />
-                </div>
-              ))}
+              {lineComments.hidden.map(note)}
             </div>
           ) : null}
         </div>

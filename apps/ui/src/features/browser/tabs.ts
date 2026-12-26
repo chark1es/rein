@@ -56,6 +56,18 @@ export type TabProblem =
   /** Anything else, in the words the error came with. */
   | { kind: "failed"; message: string };
 
+/**
+ * What became of the last file the tab's page sent (ADR-259): a person's tab
+ * saves it to the Downloads folder, an agent's refuses it. `name` is the
+ * page's own choice, made safe by the shell; `id` finds the saved file again.
+ * `unclear`: the shell cannot tell whether it failed or still runs.
+ */
+export type TabDownload = {
+  state: "saving" | "saved" | "failed" | "unclear" | "refused";
+  name: string;
+  id: number | null;
+};
+
 export type BrowserTab = {
   id: string;
   threadId: string;
@@ -70,6 +82,8 @@ export type BrowserTab = {
   /** Who may use an agent's tab now; the person's own tab is always theirs. */
   control: TabOwner;
   problem: TabProblem | null;
+  /** The last file the page now shown sent, if any. */
+  download: TabDownload | null;
   /** The forward a thread's `localhost` page loads through, if any. */
   forwarded: Forwarded | null;
   /** The shell holds this tab's page. */
@@ -111,6 +125,7 @@ export function addTab(
     viewport: "fill",
     control: tab.owner,
     problem: null,
+    download: null,
     forwarded: null,
     live: false,
     ...tab,

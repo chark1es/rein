@@ -230,26 +230,32 @@ impl Inner {
             .clone()
             .expect("checked above");
 
-        // A worktree is removed when its child finishes; the branch is kept
-        // unless the child was stopped. The follow-up runs in the same place.
+        // A clean worktree is removed when its child finishes, one with
+        // uncommitted work stays (ADR-250); the branch is kept unless the
+        // child was stopped before it ever answered. The follow-up runs in the
+        // same place.
         let reattached = match (&previous.repo, &previous.worktree) {
             (Some(repo), Some(dest)) => {
                 let branch = previous.view.branch.clone().ok_or_else(|| {
                     SubagentError::Conflict("the subagent's worktree has no branch".into())
                 })?;
-                if matches!(
-                    previous.view.state,
-                    SubagentState::Cancelled | SubagentState::BudgetExceeded
-                ) {
+                // Unless something still ran in it then: both were kept.
+                if !previous.answered
+                    && std::fs::symlink_metadata(dest).is_err()
+                    && matches!(
+                        previous.view.state,
+                        SubagentState::Cancelled | SubagentState::BudgetExceeded
+                    )
+                {
                     return Err(SubagentError::Conflict(format!(
                         "the subagent was stopped, and its worktree and branch {branch} were \
                          removed with it; spawn a new subagent instead"
                     )));
                 }
                 // Only the folder rein keeps this child's checkout in, and only
-                // when that folder is still the checkout of its repository
-                // (whatever branch the child left it on); anything else there
-                // is refused and left alone.
+                // when that folder is still the child's checkout (whatever
+                // branch the child left it on); anything else there is refused
+                // and left alone.
                 let expected = worktree::worktree_path(&self.data_dir, subagent_id.as_str())
                     .map_err(SubagentError::Conflict)?;
                 let (repo, dest, data_dir) = (repo.clone(), dest.clone(), self.data_dir.clone());
@@ -264,12 +270,13 @@ impl Inner {
                     if std::fs::symlink_metadata(&dest).is_err() {
                         return worktree::reattach(&repo, &dest, &branch).map(|()| true);
                     }
-                    worktree::verify(&data_dir, &repo, &dest)
+                    worktree::take(&data_dir, &repo, &dest, &branch)
                         .map(|()| false)
                         .map_err(|reason| {
                             format!(
                                 "{} is not the subagent's checkout of {} ({reason}), so it was \
-                                 left as it is; move it away and follow up again",
+                                 left as it is; check out {branch} there if it is, or move it \
+                                 away, and follow up again",
                                 dest.display(),
                                 repo.display()
                             )
@@ -328,6 +335,10 @@ impl Inner {
             record.turns_started = 0;
             record.turns_completed = 0;
             record.cancel_requested = false;
+            record.waiting = false;
+            // The earlier run's work is in the same checkout, or on its
+            // branch: this run's end never discards it.
+            record.answered = true;
             // A new run owes its own news; the last run's is moot.
             record.wake_owed = false;
             // Its end wakes the parent under the calling turn's authority.
@@ -379,7 +390,7 @@ impl Inner {
             {
                 let data_dir = self.data_dir.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = worktree::remove(&data_dir, &repo, &dest, &branch, false);
+                    worktree::abandon(&data_dir, &repo, &dest, &branch, false);
                 })
                 .await;
             }

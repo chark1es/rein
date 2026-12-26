@@ -22,6 +22,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Daemon write path | `crates/rein-daemon/src/threads/tests/write_path.rs` | A reply streamed as 10,000 chunks costs over 100 journal commits, 20 thread-row writes or 20 summaries, or the journaled text differs from what was streamed (ADR-124). |
 | Idle threads on the tick | `write_path.rs` (`a_quiet_settled_thread_is_left_to_the_slow_lane`) | A settled thread that waits on nothing is re-checked on a tick between slow-lane passes. |
 | Journal storage | `crates/rein-core/src/store/sqlite.rs`, `crates/rein-daemon/src/journal.rs` tests | The journal opens without write-ahead logging, an unchanged thread row is rewritten, a replaced summary below the horizon survives compaction, or the auto-resume check decodes finished schedules. A settled reply keeps more than its first streamed piece after compaction or rebuilds differently, or a tail-first read splits a turn, misses an event or returns one twice (ADR-229). |
+| Journal upkeep | `crates/rein-daemon/src/journal/upkeep.rs`, `crates/rein-daemon/src/threads/tests/upkeep.rs`, `crates/rein-core/src/lifecycle/tests.rs` | A thread's restored state differs from a full replay of its lifecycle log, or a start reads more of the log than what follows the stored state. A finished tool call keeps more than its first and last row (or loses something only an older row held), a card at the end of a long thread costs more to find than in a short one, or a start after a crash reads a whole transcript (ADR-263). |
 | Worktree listing git | `crates/rein-daemon/src/worktrees/tests.rs` (`a_burst_of_worktree_listings_runs_git_once`) | Ten concurrent listings run more git than one, a repeat with nothing changed runs any, or a workspace probe takes more than one git (ADR-125). |
 | Git status reads | `crates/rein-daemon/src/git_actions/tests.rs` (`a_burst_of_status_requests_shares_its_git_reads`) | Ten concurrent status requests cost more than two reads, or a write right after a read is missed. |
 | Restore git | `crates/rein-daemon/src/threads.rs` (`restoring_fifty_threads_runs_no_git`) | Restoring 50 threads over 5 checkouts runs any git. |
@@ -172,8 +173,14 @@ otherwise load it lazily (see below).
   journaled, so a reply costs a few commits a second; the journal runs in write-ahead-log mode
   and does not wait for the disk on every commit; a thread row and its summary are written only
   when they change; summaries a newer one replaced are compacted (ADR-124); and once a reply's
-  whole text is journaled, its streamed pieces are folded down to the first (ADR-229). The tick checks a
+  whole text is journaled, its streamed pieces are folded down to the first (ADR-229). A finished tool call keeps its first
+  and last row, and an agent that reports the same running call again writes nothing (ADR-263). The tick checks a
   settled, idle thread every 4 seconds instead of four times a second.
+- **A start does not replay the past (ADR-263).** The background pass stores the state each long
+  thread's lifecycle log folds to, and a start reads that and the events after it. The log itself
+  is kept whole: a stored state that is missing, damaged, behind another version of the rules or
+  does not fit the log is ignored, and the log is replayed. After a crash, the turn that was running
+  is read from the end of its thread, once.
 - **Storage and file work stay bounded (ADR-209).** Every SQLite store shares one set of settings
   (`rein_core::wal_store_options`): write-ahead log, no disk wait per commit, the log cut back to
   128 MB after a checkpoint, and `checkpoint_fullfsync` so a checkpoint really reaches a Mac's

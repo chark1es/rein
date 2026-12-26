@@ -37,6 +37,8 @@ vi.mock("@/lib/store/appStore", () => ({
 
 function clientNumbered(number: number) {
   return {
+    getSnapshot: () => ({ status: "online" }),
+    onStatus: () => () => undefined,
     onBinary: (listener: (data: ArrayBuffer) => void) => {
       daemon.binary.add(listener);
       return () => daemon.binary.delete(listener);
@@ -215,6 +217,46 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     expect(latest?.tasks[0]?.file.name).toBe("paste.png");
     expect(latest?.tasks[0]?.file.size).toBe(4);
     await waitFor(() => expect(requested("begin_upload")).toBe(1), SLOW);
+  });
+
+  it("uploads, names and stores what an image was readied into", async () => {
+    vi.stubGlobal("createImageBitmap", async () => ({ width: 8, height: 8, close: () => {} }));
+    const context = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue({ fillRect: () => {}, drawImage: () => {} } as never);
+    const encode = vi
+      .spyOn(HTMLCanvasElement.prototype, "toBlob")
+      .mockImplementation((done, type) =>
+        done(new Blob([new Uint8Array([5, 6])], { type: type ?? "" })),
+      );
+    try {
+      await load();
+      render(<Probe tray={TRAY} />);
+      act(() => {
+        latest?.addFiles([new File([new Uint8Array([1, 2, 3])], "IMG_1.HEIC")]);
+      });
+      await waitFor(() => expect(requested("begin_upload")).toBe(1), SLOW);
+      expect(daemon.requests.find((request) => request.type === "begin_upload")).toMatchObject({
+        name: "IMG_1.jpg",
+        size: 2,
+        mime_hint: "image/jpeg",
+      });
+      expect(latest?.tasks[0]?.file.name).toBe("IMG_1.jpg");
+      expect(latest?.tasks[0]?.previewUrl).toBe("blob:preview");
+      await waitFor(
+        () =>
+          expect(stored(TRAY)?.[0]).toMatchObject({
+            name: "IMG_1.jpg",
+            size: 2,
+            data: bytesToBase64(new Uint8Array([5, 6])),
+          }),
+        SLOW,
+      );
+    } finally {
+      context.mockRestore();
+      encode.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("waits for the host before uploading what a reload brought back", async () => {
@@ -567,6 +609,75 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     });
     expect(latest?.tasks.map((task) => task.key)).toEqual(["restored-kept"]);
     expect(stored(TRAY)?.map((item) => item.key)).toEqual(["restored-kept"]);
+  });
+
+  it("keeps files picked while the host was out of reach, and uploads them once it is back", async () => {
+    daemon.commitAs = "ab".repeat(32);
+    await load();
+    const view = render(<Probe tray={TRAY} enabled={false} />);
+    act(() => {
+      expect(latest?.addFiles([new File(["abc"], "shot.txt")])).toBe(1);
+    });
+    expect(latest?.tasks).toHaveLength(1);
+    expect(latest?.sendBlockedReason).toBe("off");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(requested("begin_upload")).toBe(0);
+
+    view.rerender(<Probe tray={TRAY} enabled />);
+    await waitFor(() => expect(latest?.attachments).toHaveLength(1), SLOW);
+    expect(latest?.sendBlockedReason).toBeNull();
+  });
+
+  it("does not block a send of words alone while the host is out of reach", async () => {
+    await load();
+    render(<Probe tray={TRAY} enabled={false} />);
+    expect(latest?.sendBlockedReason).toBeNull();
+    expect(latest?.blockedReason).toBe("off");
+  });
+
+  it("waits for running uploads when the send asks it to, until it is aborted", async () => {
+    await load();
+    render(<Probe tray={TRAY} />);
+    act(() => {
+      latest?.addFiles([new File(["abc"], "a.txt"), new File(["abd"], "b.txt")]);
+    });
+    // The upload holds the tray, not the send that waits for it.
+    expect(latest?.blockedReason).toBe("Wait for the attachments to finish uploading.");
+    expect(latest?.sendBlockedReason).toBeNull();
+    // Every upload stays in flight here.
+    const wait = new AbortController();
+    let settled = false;
+    const pending = latest?.prepareSubmit({ signal: wait.signal }).then((submission) => {
+      settled = true;
+      return submission;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).toBe(false);
+    wait.abort();
+    expect(await pending).toBeNull();
+    // Its chips stay.
+    expect(latest?.tasks).toHaveLength(2);
+
+    // Removed while the send waits: it goes without them.
+    const second = latest?.prepareSubmit({ signal: new AbortController().signal });
+    act(() => {
+      for (const task of latest?.tasks ?? []) latest?.remove(task.key);
+    });
+    expect(await second).toEqual({ keys: [], attachments: [] });
+  });
+
+  it("sends what finished uploading while the send waited", async () => {
+    daemon.commitAs = "ab".repeat(32);
+    await load();
+    render(<Probe tray={TRAY} />);
+    act(() => {
+      latest?.addFiles([new File(["abc"], "a.txt")]);
+    });
+    const submission = await act(() =>
+      latest?.prepareSubmit({ signal: new AbortController().signal }),
+    );
+    expect(submission?.attachments.map((attachment) => attachment.id)).toEqual(["ab".repeat(32)]);
+    expect(submission?.keys).toEqual([latest?.tasks[0]?.key]);
   });
 
   it("does not send a chip removed while the submit check ran", async () => {

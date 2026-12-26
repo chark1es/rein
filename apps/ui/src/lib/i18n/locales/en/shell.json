@@ -711,6 +711,10 @@
       "move": "Couldn’t move the queued message.",
       "send": "Couldn’t send the queued message.",
       "steer": "Couldn’t steer the queued message."
+    },
+    "addedToDraft": {
+      "title": "Added to the thread’s draft",
+      "description": "It sends when you press Send in the composer."
     }
   },
   "glance": {
@@ -804,7 +808,17 @@
   },
   "localDaemon": {
     "newerDataTitle": "rein can’t start on this computer",
-    "newerDataBody": "Its data was saved by a newer version of rein. Install that version or a newer one again, then reopen rein."
+    "newerDataBody": "Its data was saved by a newer version of rein. Install that version or a newer one again, then reopen rein.",
+    "damagedDataTitle": "rein can’t start on this computer",
+    "damagedDataBody": "The file with this computer’s threads is damaged. rein has left it as it is. Restore events.db from a backup, or move events.db, events.db-wal and events.db-shm out of rein’s data folder to start with no threads. Then reopen rein.",
+    "damagedDataBodyIn": "The file with this computer’s threads is damaged. rein has left it as it is. Restore events.db from a backup, or move events.db, events.db-wal and events.db-shm out of {{folder}} to start with no threads. Then reopen rein."
+  },
+  "quitQuestion": {
+    "title": "Quit rein?",
+    "body_one": "{{count, number}} agent is working on this computer. Quitting stops it.",
+    "body_other": "{{count, number}} agents are working on this computer. Quitting stops them.",
+    "keep": "Keep running",
+    "quit": "Quit"
   },
   "threadLink": {
     "otherComputer": "This thread isn’t on this device",

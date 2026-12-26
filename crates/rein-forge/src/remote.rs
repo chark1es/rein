@@ -46,36 +46,46 @@ pub struct ForgeHosts {
     hosts: BTreeMap<String, ForgeHost>,
 }
 
+/// The well-known public forges: every host that serves one, with its web
+/// base URL. An SSH host serves the same web/API account as the web host.
+const BUILT_IN_HOSTS: &[(&str, ForgeKind, &str)] = &[
+    ("github.com", ForgeKind::GitHub, "https://github.com"),
+    // The documented SSH hosts for networks that block port 22.
+    ("ssh.github.com", ForgeKind::GitHub, "https://github.com"),
+    ("gitlab.com", ForgeKind::GitLab, "https://gitlab.com"),
+    ("altssh.gitlab.com", ForgeKind::GitLab, "https://gitlab.com"),
+    ("codeberg.org", ForgeKind::Forgejo, "https://codeberg.org"),
+    ("gitea.com", ForgeKind::Gitea, "https://gitea.com"),
+    (
+        "bitbucket.org",
+        ForgeKind::Bitbucket,
+        "https://bitbucket.org",
+    ),
+    (
+        "ssh.bitbucket.org",
+        ForgeKind::Bitbucket,
+        "https://bitbucket.org",
+    ),
+    (
+        "dev.azure.com",
+        ForgeKind::AzureDevOps,
+        "https://dev.azure.com",
+    ),
+    (
+        "ssh.dev.azure.com",
+        ForgeKind::AzureDevOps,
+        "https://dev.azure.com",
+    ),
+];
+
 impl Default for ForgeHosts {
     fn default() -> Self {
         let mut hosts = Self {
             hosts: BTreeMap::new(),
         };
-        hosts.insert("github.com", ForgeKind::GitHub, "https://github.com");
-        hosts.insert("gitlab.com", ForgeKind::GitLab, "https://gitlab.com");
-        hosts.insert("codeberg.org", ForgeKind::Forgejo, "https://codeberg.org");
-        hosts.insert("gitea.com", ForgeKind::Gitea, "https://gitea.com");
-        hosts.insert(
-            "bitbucket.org",
-            ForgeKind::Bitbucket,
-            "https://bitbucket.org",
-        );
-        // The SSH host serves the same web/API account as bitbucket.org.
-        hosts.insert(
-            "ssh.bitbucket.org",
-            ForgeKind::Bitbucket,
-            "https://bitbucket.org",
-        );
-        hosts.insert(
-            "dev.azure.com",
-            ForgeKind::AzureDevOps,
-            "https://dev.azure.com",
-        );
-        hosts.insert(
-            "ssh.dev.azure.com",
-            ForgeKind::AzureDevOps,
-            "https://dev.azure.com",
-        );
+        for (host, kind, base_url) in BUILT_IN_HOSTS {
+            hosts.insert(host, *kind, base_url);
+        }
         hosts
     }
 }
@@ -107,15 +117,39 @@ impl ForgeHosts {
         self.hosts.get(&host.trim().to_ascii_lowercase())
     }
 
+    /// The well-known forge an ssh alias such as `github.com-work` stands for.
+    ///
+    /// People with two accounts on one forge give the second an ssh alias
+    /// named after the forge's host. The alias resolves to the forge it is
+    /// named after and nothing else, so a token still only goes there. A
+    /// suffix with a dot could be a real host name and stays unknown.
+    fn built_in_alias(&self, host: &str) -> Option<&ForgeHost> {
+        BUILT_IN_HOSTS.iter().find_map(|(built_in, _, _)| {
+            let suffix = host.strip_prefix(built_in)?.strip_prefix('-')?;
+            (!suffix.is_empty() && !suffix.contains('.')).then(|| self.get(built_in))?
+        })
+    }
+
     /// Every configured host, sorted by name.
     pub fn entries(&self) -> impl Iterator<Item = &ForgeHost> {
         self.hosts.values()
     }
 
     /// Reads `forge-hosts.json`. A missing file yields the defaults.
+    ///
+    /// People write this file by hand, so one that does not parse yields the
+    /// defaults too, with a warning: a typo must not stop the daemon. rein
+    /// never writes the file, so it stays in place to be corrected.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read(path) {
-            Ok(bytes) => Self::from_json(&bytes),
+            Ok(bytes) => Ok(Self::from_json(&bytes).unwrap_or_else(|error| {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "ignoring the forge host config; correct it and restart rein"
+                );
+                Self::default()
+            })),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(ForgeError::Local(format!(
                 "read forge host config {}: {error}",
@@ -395,6 +429,7 @@ pub fn detect_remote(remote: &str, url: &str, hosts: &ForgeHosts) -> Option<Forg
             kind: ForgeKind::AzureDevOps,
             base_url: format!("https://{}", parsed.host),
         },
+        None if parsed.ssh => hosts.built_in_alias(&parsed.host)?.clone(),
         None => return None,
     };
     if host.kind == ForgeKind::AzureDevOps {
@@ -593,6 +628,8 @@ pub struct ParsedRemote {
     pub host: String,
     /// Path after the host, without `.git` or leading slashes.
     pub path: String,
+    /// The remote is reached over ssh, so its host may be an ssh alias.
+    pub ssh: bool,
 }
 
 /// Parses an https, ssh or scp-like git remote URL.
@@ -609,7 +646,11 @@ pub fn parse_remote(value: &str) -> Option<ParsedRemote> {
         }
         let host = url.host_str()?.to_ascii_lowercase();
         let path = trim_remote_path(url.path())?;
-        return Some(ParsedRemote { host, path });
+        return Some(ParsedRemote {
+            host,
+            path,
+            ssh: url.scheme() == "ssh",
+        });
     }
 
     // scp-like shorthand: [user@]host:path. A slash before the first colon
@@ -627,7 +668,54 @@ pub fn parse_remote(value: &str) -> Option<ParsedRemote> {
         return None;
     }
     let path = trim_remote_path(path)?;
-    Some(ParsedRemote { host, path })
+    Some(ParsedRemote {
+        host,
+        path,
+        ssh: true,
+    })
+}
+
+/// Parses the web page URL of one pull or merge request on a known forge.
+///
+/// Covers the forges whose command line prints such a URL: GitHub, GitLab,
+/// Gitea and Forgejo. The URL must be on the forge's own web origin, so an
+/// unknown host is never guessed.
+pub fn parse_pr_url(value: &str, hosts: &ForgeHosts) -> Option<(ForgeRepoRef, u32)> {
+    let url = Url::parse(value.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = hosts.get(url.host_str()?)?;
+    if Url::parse(&host.base_url).ok()?.origin() != url.origin() {
+        return None;
+    }
+    let segments: Vec<&str> = url
+        .path()
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let (owner, repo, number) = match (host.kind, segments.as_slice()) {
+        (ForgeKind::GitHub, [owner, repo, "pull", number])
+        | (ForgeKind::Gitea | ForgeKind::Forgejo, [owner, repo, "pulls", number]) => {
+            ((*owner).to_owned(), *repo, *number)
+        }
+        (ForgeKind::GitLab, [namespace @ .., repo, "-", "merge_requests", number])
+            if !namespace.is_empty() =>
+        {
+            (namespace.join("/"), *repo, *number)
+        }
+        _ => return None,
+    };
+    let number = number.parse::<u32>().ok().filter(|number| *number > 0)?;
+    Some((
+        ForgeRepoRef {
+            forge: host.kind,
+            base_url: host.base_url.clone(),
+            owner,
+            repo: repo.to_owned(),
+        },
+        number,
+    ))
 }
 
 /// Trims a remote path and drops the `.git` suffix, keeping any empty
@@ -767,6 +855,119 @@ mod tests {
     }
 
     #[test]
+    fn ssh_hosts_on_port_443_and_named_aliases_are_the_public_forge() {
+        for (url, forge, base_url, owner) in [
+            (
+                "ssh://git@ssh.github.com:443/chark1es/rein.git",
+                ForgeKind::GitHub,
+                "https://github.com",
+                "chark1es",
+            ),
+            (
+                "ssh://git@altssh.gitlab.com:443/team/platform/rein.git",
+                ForgeKind::GitLab,
+                "https://gitlab.com",
+                "team/platform",
+            ),
+            (
+                "git@github.com-work:chark1es/rein.git",
+                ForgeKind::GitHub,
+                "https://github.com",
+                "chark1es",
+            ),
+            (
+                "ssh://git@GitHub.com-Work/chark1es/rein",
+                ForgeKind::GitHub,
+                "https://github.com",
+                "chark1es",
+            ),
+            (
+                "git@gitlab.com-client-a:team/rein.git",
+                ForgeKind::GitLab,
+                "https://gitlab.com",
+                "team",
+            ),
+        ] {
+            let detected = detect(url).unwrap_or_else(|| panic!("{url}"));
+            assert_eq!(detected.repo.forge, forge, "{url}");
+            assert_eq!(detected.repo.base_url, base_url, "{url}");
+            assert_eq!(detected.repo.owner, owner, "{url}");
+            assert_eq!(detected.repo.repo, "rein", "{url}");
+        }
+        for url in [
+            // Only ssh reads aliases, so an https host of that name is unknown.
+            "https://github.com-work/chark1es/rein.git",
+            // A real host name can start like that.
+            "git@github.com-work.example.org:chark1es/rein.git",
+            "git@github.com-:chark1es/rein.git",
+            "git@github.comwork:chark1es/rein.git",
+            // A declared self-hosted host lends its name to nothing.
+            "git@ghe.example.com-work:team/rein.git",
+            "git@personal:chark1es/rein.git",
+        ] {
+            assert!(detect(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_declared_host_overrides_the_named_alias() {
+        let json = br#"{"hosts":[{"host":"github.com-work","forge":"github","base_url":"https://ghe.example.com"}]}"#;
+        let hosts = ForgeHosts::from_json(json).unwrap();
+        let detected = detect_remote("origin", "git@github.com-work:team/api.git", &hosts).unwrap();
+        assert_eq!(detected.repo.base_url, "https://ghe.example.com");
+    }
+
+    #[test]
+    fn pull_request_urls_name_a_known_forge() {
+        for (url, forge, name, number) in [
+            (
+                "https://github.com/chark1es/rein/pull/7",
+                ForgeKind::GitHub,
+                "chark1es/rein",
+                7,
+            ),
+            (
+                "https://ghe.example.com/team/api/pull/12",
+                ForgeKind::GitHub,
+                "team/api",
+                12,
+            ),
+            (
+                "https://gitlab.com/team/platform/api/-/merge_requests/3",
+                ForgeKind::GitLab,
+                "team/platform/api",
+                3,
+            ),
+            (
+                "https://codeberg.org/forgejo/forgejo/pulls/9",
+                ForgeKind::Forgejo,
+                "forgejo/forgejo",
+                9,
+            ),
+        ] {
+            let (repo, parsed) = parse_pr_url(url, &hosts()).unwrap_or_else(|| panic!("{url}"));
+            assert_eq!(repo.forge, forge, "{url}");
+            assert_eq!(repo.full_name(), name, "{url}");
+            assert_eq!(parsed, number, "{url}");
+        }
+        for url in [
+            "https://example.org/owner/repo/pull/7",
+            "https://github.com/owner/repo/pull/new/branch",
+            "https://github.com/owner/repo/pull/7/files",
+            "https://github.com/owner/repo/pull/0",
+            "https://github.com/owner/repo/issues/7",
+            "https://gitlab.com/api/-/merge_requests/3",
+            // An ssh host has no web pages.
+            "https://ssh.github.com/owner/repo/pull/7",
+            // Another port is another server.
+            "https://github.com:8443/owner/repo/pull/7",
+            "git@github.com:owner/repo/pull/7",
+        ] {
+            assert!(parse_pr_url(url, &hosts()).is_none(), "{url}");
+        }
+    }
+
+    #[test]
     fn bitbucket_remote_forms() {
         for url in [
             "git@bitbucket.org:acme/widget.git",
@@ -890,6 +1091,20 @@ mod tests {
 
         let missing = br#"{"hosts":[{"host":"ghe.example.com","forge":"github"}]}"#;
         assert!(ForgeHosts::from_json(missing).is_err());
+    }
+
+    #[test]
+    fn a_config_that_does_not_parse_yields_the_defaults_and_stays_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge-hosts.json");
+        let missing_url = br#"{"hosts":[{"host":"ghe.example.com","forge":"github"}]}"#;
+        for damaged in [&b""[..], b"\0\0\0\0", b"{\"trunc", missing_url] {
+            std::fs::write(&path, damaged).unwrap();
+            let hosts = ForgeHosts::load(&path).unwrap();
+            assert!(hosts.get("github.com").is_some());
+            assert!(hosts.get("ghe.example.com").is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        }
     }
 
     #[test]

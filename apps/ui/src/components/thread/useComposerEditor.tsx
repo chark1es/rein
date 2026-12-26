@@ -21,6 +21,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
+import { pasteAttachesFiles } from "@/features/attachments/paste";
 import {
   type CommandTarget,
   useHarnessCommands,
@@ -59,6 +60,7 @@ import { HARNESS_LABELS, harnessLabel } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { useActiveLocale } from "@/lib/i18n";
 import { chordFromEvent, matchCommand } from "@/lib/keybindings";
+import { useBackLayer } from "@/lib/platform/backStack";
 import { isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 import { getState, useApp } from "@/lib/store/appStore";
 import { ComposerMenu } from "./ComposerMenu";
@@ -261,7 +263,11 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const language = useActiveLocale();
 
   const kind = menu?.trigger.kind ?? null;
-  const fileIndex = useWorkspaceFiles(workspace ?? NO_WORKSPACE, kind === "file" && !!workspace);
+  const fileIndex = useWorkspaceFiles(
+    workspace ?? NO_WORKSPACE,
+    kind === "file" && !!workspace,
+    menu?.trigger.query,
+  );
   const harnessCommands = useHarnessCommands(commandTarget, kind === "command");
   const pulls = useWorkspacePulls(workspace?.workspace ?? null, kind === "pr");
   const threadMap = useApp((state) => state.threads);
@@ -422,6 +428,8 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       return null;
     });
   }, []);
+  // On a phone the picker is a sheet of its own (ADR-260).
+  useBackLayer(isPhone && menu !== null, () => closeMenu(true));
 
   const reset = useCallback(() => {
     closeRecall();
@@ -687,12 +695,13 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     onPaste: (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
       if (!latest.current.menusEnabled) return;
       const files = Array.from(event.clipboardData.files);
-      if (files.length > 0) {
+      const pasted = event.clipboardData.getData("text/plain");
+      const html = files.length > 0 ? event.clipboardData.getData("text/html") : "";
+      if (pasteAttachesFiles({ files, text: pasted, html })) {
         event.preventDefault();
         latest.current.attachments.addFiles(files);
         return;
       }
-      const pasted = event.clipboardData.getData("text/plain");
       // A rein thread link becomes a chip instead of a URL in the prompt.
       const state = getState();
       const linked = threadIdFromLink(pasted, (id) => id in state.threads);

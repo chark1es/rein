@@ -22,6 +22,7 @@ import {
 import type { RuntimeMode, ThreadLifecycleSettings } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import { errorWords } from "@/lib/client/errors";
+import { formatList } from "@/lib/i18n";
 import { clientFor, getState, patchMachine, useApp } from "@/lib/store/appStore";
 import { MODE_CHOICES } from "@/lib/threadControls";
 import { setThreadGroupsOn } from "./groups";
@@ -132,6 +133,10 @@ const RESTART_FIELD: FieldSpec<ThreadLifecycleSettings> = {
 /** Suggest next prompt: a daemon that sends the value at all (ADR-143). */
 const SUGGEST_FIELD: FieldSpec<ThreadLifecycleSettings> = {
   present: (value) => value.suggest_next_prompt !== undefined,
+};
+/** Keep awake: a daemon that can do it where it runs sends the value (ADR-262). */
+const AWAKE_FIELD: FieldSpec<ThreadLifecycleSettings> = {
+  present: (value) => value.keep_awake !== undefined,
 };
 
 /**
@@ -311,6 +316,51 @@ export function RestartSettings() {
         </div>
       </div>
       <OutdatedNote computers={restart.skipped} />
+    </div>
+  );
+}
+
+/**
+ * Settings → Threads → Sleep (ADR-262): the computer stays awake while its
+ * agents work. The daemon holds the system's sleep lock, so the switch is per
+ * computer; one that sends no value (an older rein, or one inside WSL) is
+ * named and left out of the write.
+ */
+export function KeepAwakeSettings() {
+  const { t } = useTranslation("settings");
+  const awake = useScopedSettings(lifecycleResource, AWAKE_FIELD);
+  const { value: settings, saving, mixed, writable, targets, skipped } = awake;
+  if (writable.length === 0) return null;
+  const supported = targets.length > 0;
+  // The auto-settle group above shows the loading and error states the groups share.
+  if (supported && !settings) return null;
+  return (
+    <div className="q-group">
+      <h2>{t("threads.sleep.title")}</h2>
+      {supported ? (
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("threads.sleep.keepAwake")}</div>
+            <div className="s">{t("threads.sleep.keepAwakeHint")}</div>
+          </div>
+          <div className="ctl">
+            <ScopedSwitch
+              checked={settings?.keep_awake === true}
+              mixed={mixed((value) => value.keep_awake === true)}
+              label={t("threads.sleep.keepAwake")}
+              disabled={saving}
+              onChange={(next) => void awake.save({ keep_awake: next })}
+            />
+          </div>
+        </div>
+      ) : null}
+      {skipped.length > 0 ? (
+        <p className="q-field-note">
+          {t("threads.sleep.unavailable", {
+            computers: formatList(skipped.map((computer) => computer.name)),
+          })}
+        </p>
+      ) : null}
     </div>
   );
 }

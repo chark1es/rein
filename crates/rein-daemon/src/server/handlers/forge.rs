@@ -649,6 +649,7 @@ pub(super) async fn handle(
             number,
             thread_id,
             target,
+            review_thread_id,
         } => {
             if let Some(target) = &target
                 && let Some(error) = conn.local_host_error(&target.host)
@@ -664,6 +665,7 @@ pub(super) async fn handle(
                         number,
                         thread_id.as_ref(),
                         target,
+                        review_thread_id.as_deref(),
                     )
                     .await
                     .map(|handoff| ResponseBody::ForgeHandoff { handoff })
@@ -766,7 +768,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "forge checks broadcast",
             topic: None,
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |update: ForgeChecksUpdate, last| {

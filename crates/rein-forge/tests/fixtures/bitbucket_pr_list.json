@@ -25,6 +25,22 @@
           "account_id": "557058:bob"
         }
       ],
+      "participants": [
+        {
+          "type": "participant",
+          "role": "REVIEWER",
+          "approved": true,
+          "state": "approved",
+          "participated_on": "2024-05-01T11:00:00.000000+00:00",
+          "user": {
+            "type": "user",
+            "display_name": "Bob Reviewer",
+            "nickname": "bob",
+            "uuid": "{bob-uuid}",
+            "account_id": "557058:bob"
+          }
+        }
+      ],
       "source": {
         "branch": { "name": "alice/fix" },
         "commit": { "hash": "aaaa1111bbbb2222cccc3333dddd4444eeee5555" },

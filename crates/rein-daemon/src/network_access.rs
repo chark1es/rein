@@ -73,15 +73,8 @@ pub fn read_enabled(data_dir: &Path) -> bool {
 /// Persists the setting, replacing the file atomically.
 pub fn write_enabled(data_dir: &Path, enabled: bool) -> anyhow::Result<()> {
     std::fs::create_dir_all(data_dir)?;
-    let path = network_access_path(data_dir);
-    let temp = path.with_extension("json.tmp");
     let body = serde_json::to_vec(&NetworkAccessFile { enabled })?;
-    std::fs::write(&temp, body)?;
-    if let Err(error) = std::fs::rename(&temp, &path) {
-        // Windows does not replace an existing file on rename.
-        std::fs::remove_file(&path).ok();
-        std::fs::rename(&temp, &path).map_err(|_| error)?;
-    }
+    crate::atomic_file::write_atomic(&network_access_path(data_dir), &body)?;
     Ok(())
 }
 
@@ -359,9 +352,25 @@ impl NetworkAccess {
     }
 }
 
-struct Running {
+/// One listener's server. Dropping it asks the server to stop.
+pub(crate) struct Running {
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
+}
+
+impl Running {
+    /// Stops the server, dropping the sessions that outlast [`STOP_GRACE`].
+    pub(crate) async fn stop(mut self) {
+        let _ = self.shutdown.send(true);
+        if tokio::time::timeout(STOP_GRACE, &mut self.task)
+            .await
+            .is_err()
+        {
+            tracing::warn!("network listener did not stop gracefully; dropping its sessions");
+            self.task.abort();
+            let _ = self.task.await;
+        }
+    }
 }
 
 struct Supervisor {
@@ -451,12 +460,7 @@ impl Supervisor {
             let _ = listener.shutdown.send(true);
         }
         for listener in listeners {
-            let mut task = listener.task;
-            if tokio::time::timeout(STOP_GRACE, &mut task).await.is_err() {
-                tracing::warn!("network listener did not stop gracefully; dropping its sessions");
-                task.abort();
-                let _ = task.await;
-            }
+            listener.stop().await;
         }
         let mut status = lock(&self.status);
         if status.listening.take().is_some() {
@@ -473,7 +477,7 @@ impl Supervisor {
     }
 }
 
-fn spawn_listener(listener: TcpListener, app: Router) -> Running {
+pub(crate) fn spawn_listener(listener: TcpListener, app: Router) -> Running {
     let (shutdown, mut receiver) = watch::channel(false);
     let task = tokio::spawn(async move {
         let _ = crate::server::serve_listener(listener, app, async move {

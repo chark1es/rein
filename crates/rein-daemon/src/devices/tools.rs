@@ -1,7 +1,7 @@
 //! The `rein__device_*` tools for the agents rein runs (ADR-153).
 //!
-//! An agent lists this computer's devices, looks at one and drives it with
-//! taps, swipes and text. The tools are listed only while Settings → Labs →
+//! An agent lists this computer's devices, starts one, looks at it and drives
+//! it with taps, swipes, text and keys. The tools are listed only while Settings → Labs →
 //! **Devices** and **Agents can use devices** are both on, the harness's
 //! rein-tools switch is on, and the session belongs to a thread on this
 //! computer: the devices an agent reaches are the ones beside its own thread,
@@ -24,10 +24,21 @@ use crate::mcp_server::AgentToolSettingsStore;
 /// Every device tool.
 pub const TOOL_NAMES: &[&str] = &[
     "device_list",
+    "device_start",
     "device_screenshot",
     "device_tap",
     "device_swipe",
     "device_type",
+    "device_press",
+];
+
+/// The keys `device_press` sends, by the names it takes.
+const KEYS: &[(&str, DeviceKey)] = &[
+    ("back", DeviceKey::Back),
+    ("home", DeviceKey::Home),
+    ("recents", DeviceKey::Recents),
+    ("enter", DeviceKey::Enter),
+    ("backspace", DeviceKey::Delete),
 ];
 
 fn definition(name: &str, description: &str, schema: Value, read_only: bool) -> ToolDefinition {
@@ -51,6 +62,17 @@ fn definitions() -> Vec<ToolDefinition> {
             "List the Android emulators, Android phones and iOS Simulators on this computer, with their ids and whether they are running. The person may be watching them in the Device panel.",
             json!({"type": "object", "properties": {}, "additionalProperties": false}),
             true,
+        ),
+        definition(
+            "device_start",
+            "Start an Android emulator or iOS Simulator that is off, and wait until it has booted (up to three minutes). Returns the id to use from then on: an emulator listed as avd:<name> gets a new one, like emulator-5554. One that already runs is left as it is.",
+            json!({
+                "type": "object",
+                "properties": {"device_id": device_id_schema()},
+                "required": ["device_id"],
+                "additionalProperties": false
+            }),
+            false,
         ),
         definition(
             "device_screenshot",
@@ -107,6 +129,20 @@ fn definitions() -> Vec<ToolDefinition> {
                     "submit": {"type": "boolean", "default": false}
                 },
                 "required": ["device_id", "text"],
+                "additionalProperties": false
+            }),
+            false,
+        ),
+        definition(
+            "device_press",
+            "Press a key on a running Android device: back, home, recents (the recent apps), enter or backspace.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "device_id": device_id_schema(),
+                    "key": {"type": "string", "enum": KEYS.iter().map(|(name, _)| *name).collect::<Vec<_>>()}
+                },
+                "required": ["device_id", "key"],
                 "additionalProperties": false
             }),
             false,
@@ -273,6 +309,19 @@ impl ToolProvider for DeviceToolsProvider {
                     meta: None,
                 })
             }
+            "device_start" => {
+                let device = string(&arguments, "device_id")?;
+                let running = tokio::select! {
+                    running = self.service.start_and_wait(device, InputOrigin::Agent) => {
+                        running.map_err(proto_error)?
+                    }
+                    () = context.cancel.cancelled() => return Err(ToolError::cancelled()),
+                };
+                Ok(CallToolResult::text(format!(
+                    "{} ({}) is running.",
+                    running.id, running.name
+                )))
+            }
             "device_screenshot" => {
                 let device = string(&arguments, "device_id")?;
                 let still = self.service.screenshot(device).await.map_err(proto_error)?;
@@ -374,6 +423,22 @@ impl ToolProvider for DeviceToolsProvider {
                         .map_err(proto_error)?;
                 }
                 Ok(CallToolResult::text("Typed."))
+            }
+            "device_press" => {
+                let device = string(&arguments, "device_id")?;
+                let name = string(&arguments, "key")?;
+                let key = KEYS
+                    .iter()
+                    .find(|(known, _)| *known == name)
+                    .map(|(_, key)| *key)
+                    .ok_or_else(|| {
+                        ToolError::invalid("`key` must be back, home, recents, enter or backspace")
+                    })?;
+                self.service
+                    .input(device, DeviceInput::Key { key }, InputOrigin::Agent)
+                    .await
+                    .map_err(proto_error)?;
+                Ok(CallToolResult::text("Pressed."))
             }
             _ => unreachable!("checked against TOOL_NAMES"),
         }

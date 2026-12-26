@@ -674,7 +674,7 @@ impl ProjectActions {
             cols: size.0,
             rows: size.1,
         };
-        let terminal = match self.terminals.open(spec, device).await {
+        let terminal = match self.terminals.open_command(spec, device).await {
             Ok(terminal) => terminal,
             Err(error) => {
                 tracing::warn!(%error, action = %action.name, "could not start a project action");
@@ -1779,9 +1779,9 @@ mod tests {
             assert_eq!(ended, 1);
         }
 
-        /// Terminals nobody viewed are reaped: a running action ended that
-        /// way was stopped, not failed, and a failure's kept terminal is no
-        /// longer offered once it is gone.
+        /// Terminals nobody viewed are reaped: a failure's kept terminal is no
+        /// longer offered once it is gone. A running action is never reaped
+        /// (ADR-258); closed by hand, it was stopped, not failed.
         #[tokio::test]
         async fn a_reaped_terminal_is_no_longer_offered() {
             let fixture = fixture_with(
@@ -1807,7 +1807,16 @@ mod tests {
             assert!(fail.terminal_id.is_some(), "a failure keeps its output");
 
             let later = std::time::Instant::now() + 3 * crate::terminal::UNVIEWED_TERMINAL_GRACE;
-            assert_eq!(fixture.actions.terminals.reap_unviewed(later).await, 2);
+            assert_eq!(fixture.actions.terminals.reap_unviewed(later).await, 1);
+            let running = named(&fixture.actions.runs(Some(&thread)), "Dev")
+                .and_then(|run| run.terminal_id.clone())
+                .expect("the dev server keeps running unviewed");
+            fixture
+                .actions
+                .terminals
+                .close(&running)
+                .await
+                .expect("close");
             let runs = fixture
                 .until("the dev server ends", |runs| {
                     named(runs, "Dev").is_some_and(|run| run.exit.is_some())

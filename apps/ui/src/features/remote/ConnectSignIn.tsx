@@ -137,6 +137,8 @@ export function ConnectSignIn() {
               value={draftUrl}
               aria-label={t("connect.urlLabel")}
               spellCheck={false}
+              autoCapitalize="none"
+              autoCorrect="off"
               style={{ maxWidth: 320, fontSize: 12 }}
               // A sign-in in progress belongs to the relay it started on.
               disabled={signingIn}

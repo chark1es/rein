@@ -95,16 +95,16 @@ Each run opens its own terminal on the thread's computer, in the thread's worksp
 is viewable from any device like any other terminal. A run you start opens in the thread's terminal
 panel. Automatic runs appear under **Recent runs** in the menu. A failure (non-zero exit, could not
 start, stopped after 10 minutes) shows a notice with **Show output**, which opens the thread and its
-terminal panel from wherever you are (Settings included), and its terminal is kept for an hour, as a
-running one is. A run that succeeds closes like any finished terminal after a minute
-with no one viewing it. A run rein ends on purpose (`stopOnSettle` when its thread settles, its tab
-closed, or an hour with nobody viewing it) shows as **Stopped**, with no failure notice. Once a
+terminal panel from wherever you are (Settings included), and its terminal is kept for an hour.
+A run that succeeds closes like any finished terminal after a minute
+with no one viewing it. A run rein ends on purpose (`stopOnSettle` when its thread settles, or its tab
+closed) shows as **Stopped**, with no failure notice. Once a
 run's terminal is gone, **Recent runs** no longer offers its output.
 
 Closing an action's tab closes its terminal and stops the command. Switching to another thread
-only stops viewing it: the command keeps running, and the terminal closes like any other once
-nobody has viewed it for an hour. A dev server you stop watching therefore stops an hour later;
-open its tab again before then to keep it.
+only stops viewing it: the command keeps running however long nobody looks, and its tab is there
+when you come back ([terminal.md](terminal.md)). Give a dev server `stopOnSettle` so it doesn't
+outlive the work it was started for.
 
 ## Settings and where each value comes from
 

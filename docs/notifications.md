@@ -57,6 +57,9 @@ daemon's 2-second grace and no turn is left running. A pinned thread can finish 
 normal streaming the app also waits for the turn's `turn_completed` event. A routine list
 refresh that arrives ahead of that event cannot swallow the alert. A manual placement
 (`placed_by_user`) stays quiet. A failure can still alert while the thread is pinned.
+A snoozed thread that finishes stays quiet; an approval, a question, a failure or a limit there still
+alerts. The phone is quiet too, unless it was told that this turn works or waits for you: then the
+finish replaces that (see [mobile-notifications.md](mobile-notifications.md)).
 A turn that hands off to a queued turn says
 nothing; an interrupted turn reads “Stopped: the turn was interrupted.”, and token and turn limits
 say “Stopped”, never “Finished”. A subagent child thread never notifies on its own; the parent's

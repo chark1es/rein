@@ -1,16 +1,21 @@
 /**
- * The `@` picker's file index.
+ * The files the `@` picker and the Files filter choose from.
  *
- * The daemon has no filename-search request, so the index is a bounded,
- * breadth-first walk of `fs_list` from the workspace root. The daemon has
- * already applied `.gitignore` filtering to every listing; the walk additionally
- * skips dependency, build and metadata directories so a picker never turns into
- * a full repository scan. Results are cached per host and workspace for a
+ * The daemon finds files by name (`fs_find_files`, ADR-256). Its answers are
+ * gathered here and the caller ranks them again for the text on screen, so an
+ * answer that arrives late can add files but never a row for older text.
+ *
+ * A daemon that cannot is read folder by folder: a bounded, breadth-first walk
+ * of `fs_list` from the workspace root. The daemon has already applied
+ * `.gitignore` filtering to every listing; the walk additionally skips
+ * dependency, build and metadata directories so a picker never turns into a
+ * full repository scan. Results are cached per host and workspace for a
  * minute, and concurrent opens share one walk.
  */
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { FsListing, HostId } from "@/gen";
 import { setBounded } from "@/lib/boundedMap";
+import { fuzzyScore } from "@/lib/composerMenu";
 import { i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
 
@@ -204,6 +209,7 @@ export function workspaceIndexCount(): number {
 /** Clears every indexed workspace; tests use this to start clean. */
 export function clearWorkspaceFilesCache(): void {
   cache.clear();
+  lastFound.clear();
 }
 
 export type WorkspaceFilesState = {
@@ -216,12 +222,171 @@ export type WorkspaceFilesState = {
 
 const EMPTY: WorkspaceFilesState = { files: [], truncated: false, loading: false, error: null };
 
+/** How long typing rests before the daemon is asked. */
+const FIND_DEBOUNCE_MS = 60;
+
+/** Matches asked for at once. */
+export const FIND_LIMIT = 100;
+
+/** Files gathered for one workspace; the ones found longest ago go first. */
+const MAX_FOUND = 2_000;
+
+/** What was found last, for a flash-free first render. */
+const lastFound = new Map<string, string[]>();
+
+type Found = {
+  /** The workspace this was found in. */
+  key: string;
+  files: string[];
+  /** The text the newest answer was for; null before the first one. */
+  answered: string | null;
+  /** A text whose every match is in `files`, so a longer one needs no asking. */
+  complete: string | null;
+  truncated: boolean;
+  error: string | null;
+};
+
+function foundIn(key: string): Found {
+  return {
+    key,
+    files: lastFound.get(key) ?? [],
+    answered: null,
+    complete: null,
+    truncated: false,
+    error: null,
+  };
+}
+
 /**
- * The index for the open picker. It loads only while the menu asks for it and
- * keeps the previous files on screen while a refresh is in flight.
+ * The newest answer first, then what was found before. A file that matches the
+ * text and is missing from a whole answer is gone from the workspace.
  */
-export function useWorkspaceFiles(target: WorkspaceTarget, enabled: boolean): WorkspaceFilesState {
+function gather(
+  known: readonly string[],
+  needle: string,
+  answer: { paths: string[]; truncated: boolean },
+): string[] {
+  const listed = new Set(answer.paths);
+  const rest = known.filter(
+    (path) => !listed.has(path) && (answer.truncated || fuzzyScore(needle, path) === null),
+  );
+  return [...answer.paths, ...rest].slice(0, MAX_FOUND);
+}
+
+/** Whether the daemon in front finds files by name (ADR-256). */
+export function daemonFindsFiles(): boolean {
+  return getClient().fsFindFiles === true;
+}
+
+/**
+ * Files whose path may match `query`, asked of the daemon as the person types.
+ * The list also holds matches of earlier texts: rank it for the one on screen.
+ * `truncated` says that more files match than were sent.
+ */
+export function useFoundFiles(
+  target: WorkspaceTarget,
+  enabled: boolean,
+  query: string,
+): WorkspaceFilesState {
+  const { host, workspace } = target;
+  const key = cacheKey(target);
+  const needle = query.trim().toLowerCase();
+  const [state, setState] = useState<Found>(() => foundIn(key));
+  const found = state.key === key ? state : foundIn(key);
+  const latest = useRef({ key, needle });
+  latest.current = { key, needle };
+
+  const local = found.complete !== null && needle.startsWith(found.complete);
+  const settled = local || found.answered === needle;
+  const first = found.answered === null;
+
+  useEffect(() => {
+    if (!enabled) {
+      // The files may change while nobody looks: ask again next time.
+      setState((current) =>
+        current.answered === null ? current : { ...current, answered: null, complete: null },
+      );
+      return;
+    }
+    if (settled) return;
+    // An answer for text typed over since still brings files, so only the wait
+    // before asking is cancelled; what it says of the text itself is dropped.
+    const answer = (change: (current: Found, newest: boolean) => Found) => {
+      if (latest.current.key !== key) return;
+      const newest = latest.current.needle === needle;
+      setState((current) => change(current.key === key ? current : foundIn(key), newest));
+    };
+    const ask = async () => {
+      try {
+        const response = await getClient().request({
+          type: "fs_find_files",
+          host,
+          workspace,
+          query: needle,
+          limit: FIND_LIMIT,
+        });
+        if (response.type !== "fs_files") {
+          throw new Error(i18n.t("composer:menu.errors.unexpected"));
+        }
+        answer((current, newest) => {
+          const files = gather(current.files, needle, response);
+          setBounded(lastFound, key, files, WORKSPACE_INDEXES_MAX);
+          if (!newest) return { ...current, files };
+          return {
+            key,
+            files,
+            answered: needle,
+            complete: response.truncated ? null : needle,
+            truncated: response.truncated,
+            error: null,
+          };
+        });
+      } catch (cause) {
+        const error =
+          cause instanceof Error ? cause.message : i18n.t("composer:menu.errors.unreadable");
+        answer((current, newest) =>
+          newest
+            ? { ...current, answered: needle, complete: null, truncated: false, error }
+            : current,
+        );
+      }
+    };
+    const timer = setTimeout(() => void ask(), first ? 0 : FIND_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [enabled, host, workspace, key, needle, settled, first]);
+
+  return {
+    files: found.files,
+    truncated: settled && !local && found.truncated,
+    loading: enabled && !settled,
+    error: settled && !local ? found.error : null,
+  };
+}
+
+/**
+ * The files the open picker ranks for `query`. They load only while the menu
+ * asks for them and stay on screen while newer ones are on their way.
+ */
+export function useWorkspaceFiles(
+  target: WorkspaceTarget,
+  enabled: boolean,
+  query = "",
+): WorkspaceFilesState {
   const injected = useContext(WorkspaceFilesContext);
+  const finds = !injected && daemonFindsFiles();
+  const walked = useWalkedFiles(target, enabled && !finds, injected);
+  const found = useFoundFiles(target, enabled && finds, query);
+  // More matches than the menu lists is what typing on is for; the note is
+  // about files the index never looked at.
+  return finds ? { ...found, truncated: false } : walked;
+}
+
+/** The folder-by-folder index, for a daemon that does not find files itself. */
+function useWalkedFiles(
+  target: WorkspaceTarget,
+  enabled: boolean,
+  injected: WorkspaceFileLister | null,
+): WorkspaceFilesState {
   const { host, workspace } = target;
   const targetKey = `${host}\u0000${workspace}`;
   // The state remembers which workspace produced it. A render for a different

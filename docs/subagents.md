@@ -30,7 +30,7 @@ with T3 Code's orchestrator, the parent decides what to spawn: it reads
 | `spawn_subagent` | Create the child on the chosen harness, model, effort and computer, start its first turn, return its id immediately. |
 | `get_subagent_status` | Read state, budget counters and the current activity. |
 | `get_subagent_result` | Wait up to `wait_secs` (default 30, max 45) and return the handoff; a timed-out wait says `wait_timed_out` and the child keeps running. A long result comes in 24 KiB pages: pass the `next_offset` it returns as `offset` to read on. |
-| `cancel_subagent` | Interrupt the child and clean up its worktree. |
+| `cancel_subagent` | Interrupt the child. Its worktree is cleaned up as in [Isolation](#isolation). |
 | `list_subagents` | List this thread's children, newest first. |
 | `follow_up_subagent` | Send a finished child a follow-up `message`; its thread continues and `get_subagent_result` waits for the new answer. |
 
@@ -124,6 +124,11 @@ Subagent sa_… (Review the diff) in child thread th_… [completed]:
 - A child that was stopped (by the parent's `cancel_subagent` or by you) is not
   news, and nothing is sent to a parent that is settled, deleted, or is itself
   a subagent whose own run has already ended.
+- A child is finished only once the work it started is too. One that ends its
+  turn while its own subagent, a background agent, a task it marked with
+  `background_wait` or a wake-up is still to come reads as working, with
+  "waiting for background work". That work starts its next turn, and the parent
+  hears the answer that comes last, once. See [Waiting children](#waiting-children).
 - When you press **Stop** on the parent, children that finish afterwards wake
   nothing until you write to the parent again: a new message, or **Send now**
   or **Steer** on a message the Stop held in the queue. Any send that is not
@@ -148,6 +153,33 @@ Subagent sa_… (Review the diff) in child thread th_… [completed]:
   a transport error. The parent can also end its turn and wait to be told.
 
 The parent's computer sends the message for a child on another computer too.
+
+### Waiting children
+
+A child's run goes on after a completed turn while the child still owes one
+([ADR-250](decisions.md#adr-250-subagents-finish-with-the-work-they-started-keep-uncommitted-checkouts-and-schedules-leave-waited-work-alone)):
+
+- **What it waits for:** a subagent it started that is unfinished or whose
+  result it has not had, its harness's own background agent, a background task
+  marked with `background_wait`, and a wake-up. A plain background command (as
+  often a dev server) does not count, nor does a watched pull request, which
+  can stay open for days, nor a message left in its paused queue.
+- **When it ends:** when its latest turn leaves nothing owed, as that turn
+  ended. If the work ends without waking it, the run ends 5 seconds later.
+  A failed or interrupted turn ends the run at once, and so do cancelling it
+  and pressing **Stop** on its thread.
+- **Its budget goes on.** Waiting counts against the wall-time budget (900
+  seconds unless the parent sets `max_wall_time_secs`). When that or the token
+  budget runs out while the child only waits, the run ends `completed` with the
+  answer it has and a line saying it may be an interim one. Its work keeps
+  running and its checkout is kept. A turn that its work wakes and that goes over
+  a budget is interrupted, and the run ends the same way, with the answer from
+  before that turn.
+- **After a restart** the run goes on if a subagent or a wake-up can still wake
+  the child. A harness's own background work ends with the daemon, so a child
+  that waited only for that ends `failed`.
+- A run another computer asked for under a sign-in ends with its turn, because
+  nothing may run under that sign-in afterwards (ADR-157).
 
 ## On another computer
 
@@ -328,7 +360,7 @@ session) run subagents inside the same server process. Their child's events
 arrive on the parent's stream; the adapters keep them out of the parent's turn
 and report each child as a native subagent: title, model, status, nesting,
 activity, tool calls, tokens and its last reply as the report. A child's
-permission asks on the parent's card, naming it. Stop interrupts the child's
+permission or question asks on the parent's card, naming it. Stop interrupts the child's
 own turn. ACP agents have no standard subagent, so none are shown for them.
 
 ## Questions and plans (ADR-156)
@@ -338,8 +370,13 @@ suggestions as buttons and a field for your own words. A single question with
 choices is answered by one tap; Skip lets Claude carry on without an answer.
 `ExitPlanMode` is a plan card showing the plan; **Approve plan** lets Claude
 start (in the thread's own mode, accept-edits or full access included), and
-**Keep planning** sends your optional feedback back. A subagent's question or
-plan asks on the parent's card, naming the subagent.
+**Keep planning** sends your optional feedback back. What you typed or picked
+is kept on this device until the card is answered, so closing the phone's sheet,
+opening another thread or a reload loses nothing; tapping a suggestion keeps your
+own words, and unpicking it brings them back. If the turn ends before anyone
+answers, your words join the thread's draft (ADR-260). A subagent's question or
+plan asks on the parent's card, naming the subagent. OpenCode's questions use
+the same card ([opencode.md](opencode.md#questions)).
 
 ## The Subagents tab
 
@@ -410,14 +447,20 @@ new run:
 - its result is that run's only: the text and usage after the follow-up
   began, an empty answer included when the run only used tools;
 - it runs in the parent's mode as it is now, not the mode an earlier run had;
-- a worktree child's worktree is checked out again on its kept branch, and
-  removed again when it settles; a child that was stopped or went over budget
-  lost its branch, so it is refused. rein reuses or removes the folder only
-  when git has it registered as that child's worktree on its branch; anything
-  else at that path is refused and left as it is;
+- a worktree child works in its kept checkout, or has its branch checked out
+  again when the clean checkout was removed, and the same rule applies when it
+  settles (see [Isolation](#isolation)); a child that was stopped or went over budget
+  before any of its turns completed lost its branch with its worktree, so it is refused. rein goes on in
+  the folder only when it is the child's own worktree, known by a mark rein
+  left in git's record of it, or another one on the child's branch, and removes
+  only the child's own; anything else at that path is refused and left as it is;
 - a child on another computer is followed up there (`follow_up` on the peer
   route), by that computer's daemon and policy; while the computer is out of
-  reach the follow-up is refused and the record reads as before;
+  reach the follow-up is refused and the record reads as before. Checking the
+  child's worktree out again may take minutes there. The caller waits 30 seconds;
+  the record then reads as starting, without the earlier result, until that computer
+  answers, and a refusal ends it with the reason. Only when the link drops first does rein ask how the child is
+  doing on the next one;
 - a subagent that is still working is refused: wait for it, or cancel it.
 
 The parent agent's follow-up inherits its calling turn's authority, as a spawn
@@ -453,8 +496,32 @@ OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
   parent will review as it happens.
 - **worktree** — the child gets `git worktree` at
   `<data_dir>/subagents/<subagent id>/worktree` on branch `rein/sa-<short id>`.
-  On success the worktree is removed and the branch is kept so the parent can
-  merge or inspect it. On cancel or a budget overrun the branch is deleted too.
+  When the child finishes or fails, the branch is kept so the parent can merge
+  or inspect it, and the worktree is removed only if nothing in it can be lost.
+  A worktree with uncommitted changes stays where it is, and so does one with
+  commits on no branch or an unfinished git operation, one with another repository
+  in it (a clone in an ignored folder, a submodule that was checked out), one git
+  cannot read or refuses to remove, and one that work the child started may still
+  be using.
+  The child's result then says where the worktree is, which branch it is on now and
+  why it was kept. When rein cannot confirm that the folder is the child's checkout,
+  the result says that instead, and lists no changed files unless it is on the
+  child's branch. A
+  follow-up works there again, and **Settings → Worktrees** lists it as orphaned.
+  The project's `post-checkout` hook sees a new worktree each time one is made, as after
+  `git worktree add`. If it fails, the start fails and leaves neither the worktree nor its
+  branch, unless the hook made files git does not ignore: then **Settings → Worktrees** lists it.
+  Removing it there names what is in it, such as a clone your build tool made, and
+  **Remove anyway** then removes all of it. The same holds for a cancel, a Stop or a budget overrun once
+  a turn of the child has completed, in this run or an earlier one. Before that,
+  they delete the worktree and its branch, unless something still runs there,
+  another repository is in it, or a ref only it has (`refs/worktree`, a bisect).
+  A Stop or a cancel ends the wait for the child's background work, not always
+  the work itself, so rein looks at what really runs: tasks the harness reports,
+  whether the child marked them or not, commands left running, open terminals,
+  helpers that share the folder, and any other program that works in it. When
+  that cannot be read, the worktree stays.
+  rein never commits for the child, so ask it to commit its work.
 
 There is no automatic merge. A parent that wants the work uses the branch name
 shown in the subagent view.
@@ -770,6 +837,14 @@ selection does no filesystem work at all.
 
 **Clearing rules.**
 
+- A row names one checkout, not just a path. Its `identity` is opaque and differs
+  for any two git registrations, also two at one path that rein marked neither of.
+  A skip carries it too. A client sends back the ones it showed as `seen`; a path
+  that another registration has by then is skipped (`may not be the worktree you
+  were shown…`, not forceable), before the clear starts, in prepare and right
+  before the removal. With `force`, a path that is not in `seen` is skipped the
+  same way, so an older client has to reload. For an owned row the identity also
+  covers its branch: the repository, the full ref and its commit.
 - Active worktrees are never removed, even with `force`. Each target is handled
   in a fixed order: a blocking preflight (repository and main-worktree checks, a
   nested worktree, dirtiness, whether the checkout is still on its listed
@@ -806,7 +881,9 @@ selection does no filesystem work at all.
   it after the verification would put an async wait in front of the destructive
   call. And the nested-checkout scan is not re-run here for a checkout whose
   state did not flip: a whole tree walk would widen the window between the
-  activity check and the removal; it runs in prepare and on a state flip only. The live re-check collects every candidate —
+  activity check and the removal; it runs in prepare and on a state flip only.
+  Without `force`, ADR-264's check before every removal walks the folder once
+  more, after it was moved aside. The live re-check collects every candidate —
   the accessors the listing named, the accesses recorded for the path in the
   store, and every current thread (children and snoozed included) whose
   workspace is the entry or inside it — and then checks activity once, at the
@@ -923,7 +1000,7 @@ selection does no filesystem work at all.
   valid name doubled, so the two can never collide;
   an untracked directory is one row, so a child's build output cannot flood the
   card), bounded at 30 seconds and off the async runtime. The subagent
-  worktree's own cleanup (`worktree remove`, `prune`, `branch -D`) has the same
+  worktree's own cleanup (`worktree remove`, `branch -D`) has the same
   per-command deadline.
 - Without `force`, an existing checkout must still be on the branch the listing
   gave it. If the current branch differs, the entry is skipped as
@@ -1002,9 +1079,10 @@ selection does no filesystem work at all.
   snapshot are refused when the snapshot is incomplete (an admin entry that
   could not be read, or that `-z` omitted): containment for an existing checkout (and
   its exact registration) is skipped as
-  `could not read every worktree registration` (not forceable); so is a missing
+  `could not read every worktree registration` (forceable when its own
+  registration can be read); so is a missing
   checkout whose own registration is not in the snapshot, since "nothing
-  remains" cannot be shown; and before deleting an owned branch, an
+  remains" cannot be shown (force does not help there); and before deleting an owned branch, an
   incomplete snapshot with no holder is reported as
   `checkout removed, but branch <b> could not be checked: the worktree list is incomplete`
   (not forceable), and the branch stays. The same holds when any registration's
@@ -1013,21 +1091,22 @@ selection does no filesystem work at all.
   repository's main registration is the exception: it has no working tree and
   never holds a branch, so its always-unknown `HEAD` does not block the
   delete.
-- An existing checkout that contains another registered worktree is never
-  removed, with or without force: it is skipped as
-  `contains another worktree at <path>` (not forceable). Git would otherwise
-  remove the parent and leave the nested registration pointing at a directory
-  that no longer exists. The check applies only while the selected directory
+- An existing checkout that contains another registered worktree is skipped as
+  `contains another worktree at <path>` (forceable). With `force` both go, and
+  so does the nested registration, which would otherwise point at a directory
+  that no longer exists and hold its branch. A locked one inside (`contains a locked
+  worktree at …`) and the repository itself (`contains the repository itself at
+  …`) are never removed with it. The check applies only while the selected directory
   exists: a registration whose checkout is already gone has no nested working
   tree to protect, and removing that registration must leave the nested
   registration alone.
-- Before an existing checkout is removed (force or not), its tree is scanned,
+- Before an existing checkout is removed without force, its tree is scanned,
   without following symlinks, for a nested `.git` file or directory (matched
   case-insensitively, since `.GIT` is a working git dir on a case-insensitive
   volume) other than the checkout's own top-level one (the exact `.git`, or a
   case variant that is the very same entry), so an ignored clone of any repository (not
   only a registered worktree) is found. One is skipped as
-  `contains another git checkout at <path>` (never forceable). Only a real
+  `contains another git checkout at <path>` (forceable). Only a real
   submodule checkout of this repository is exempt, and only when both hold: its
   directory, relative to its superproject, is a gitlink (mode `160000`) in that
   superproject's index (`git ls-files -s -z`, run once per superproject the first
@@ -1040,7 +1119,7 @@ selection does no filesystem work at all.
   make it a linked worktree *of* the submodule, a separate checkout). Git's own
   non-forced `git worktree remove` then refuses a checkout holding submodules,
   reported as `contains submodules` (forceable); with `force` git removes it.
-  Any other nested `.git` is the never-forceable reason above: a linked
+  Any other nested `.git` is the reason above: a linked
   worktree of a submodule placed inside the checkout, a gitfile at a path that
   is not a gitlink, a gitfile pointing elsewhere, one that cannot be read, is
   not a regular file, or is larger than 4 KiB (only a regular `.git` file is
@@ -1049,8 +1128,7 @@ selection does no filesystem work at all.
   30-second per-command deadline, checked for every directory entry and once
   more before answering "nothing found"; running out of time, or a directory
   that cannot be read, is skipped as `could not check for nested checkouts`
-  (not forceable: the scan must finish even for a forced clear), never read as
-  clean.
+  (forceable), never read as clean.
 - Without `force`, prepare, and the final verification immediately before
   removal, also run `git ls-files -v` in an existing checkout, bounded like
   every other call. An
@@ -1126,8 +1204,8 @@ selection does no filesystem work at all.
   `checkout removed, but branch <b> could not be deleted: <why>`. A symbolic
   owned ref is never deleted: the checkout still goes, and the path is skipped
   as `branch <b> is a symbolic ref` with the symref and its target intact. A
-  forced clear uses git's own `git branch -D <b>` (git still refuses a branch
-  checked out in any worktree). Any other refusal after the checkout is gone is
+  forced clear makes the same checks except the ancestry, and deletes the commit
+  the row's `identity` was made for, never another one. Any other refusal after the checkout is gone is
   reported as
   `checkout removed, but branch <b> could not be deleted: <git's message>` so
   the leftover branch is not mistaken for a clean removal.
