@@ -43,7 +43,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "host load",
             topic: Some(Topic::Hosts),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |load: rein_protocol::HostLoad, _last| {

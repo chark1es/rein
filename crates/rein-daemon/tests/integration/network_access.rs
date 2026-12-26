@@ -154,6 +154,13 @@ impl Client {
     }
 }
 
+/// How long a closed port may still look open.
+///
+/// Another test in this program starting a process holds a copy of every open
+/// socket until that process runs its own program, so a port this test closed
+/// can stay busy for a moment.
+const PORT_RELEASE: Duration = Duration::from_secs(5);
+
 /// A plain HTTP status line, for probes that are not WebSocket upgrades.
 async fn http_status(port: u16, path: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
@@ -272,10 +279,13 @@ async fn network_access_turns_off_and_on_without_a_restart() {
     assert!(!listening);
     assert!(addresses.is_empty(), "an off listener has nothing to dial");
     assert!(error.is_none());
-    assert!(
-        TcpStream::connect(("127.0.0.1", port)).await.is_err(),
-        "the old port must be closed"
-    );
+    tokio::time::timeout(PORT_RELEASE, async {
+        while TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the old port must be closed");
 
     let ResponseBody::NetworkAccess {
         enabled,
@@ -341,17 +351,24 @@ async fn a_bind_failure_is_reported_and_retried() {
 
     // Free the port and retry: enabling again rebinds without a restart.
     drop(blocker);
-    let ResponseBody::NetworkAccess {
-        listening,
-        error,
-        port: bound,
-        ..
-    } = client
-        .request(ClientRequest::SetNetworkAccess { enabled: true })
-        .await
-        .expect("retry")
-    else {
-        panic!("unexpected response");
+    let deadline = tokio::time::Instant::now() + PORT_RELEASE;
+    let (listening, error, bound) = loop {
+        let ResponseBody::NetworkAccess {
+            listening,
+            error,
+            port,
+            ..
+        } = client
+            .request(ClientRequest::SetNetworkAccess { enabled: true })
+            .await
+            .expect("retry")
+        else {
+            panic!("unexpected response");
+        };
+        if listening || tokio::time::Instant::now() >= deadline {
+            break (listening, error, port);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(listening, "a retry must bind: {error:?}");
     assert!(error.is_none());

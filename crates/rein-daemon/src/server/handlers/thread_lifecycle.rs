@@ -275,7 +275,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "thread groups switch",
             topic: Some(Topic::Threads),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |enabled: bool, _last| {
@@ -291,7 +291,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "thread moves switch",
             topic: Some(Topic::Threads),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |enabled: bool, _last| {

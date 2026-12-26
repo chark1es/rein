@@ -136,6 +136,9 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **An app that connects while rein starts no longer misses which agents are installed.** The list could
+  arrive just before the answer it corrects, or be dropped while the app caught up on a long history, and
+  the app then showed no agents until it reconnected.
 - **A follow-up to a subagent on another computer survives a dropped connection.** Sent right after the
   link came back, it could end at once with the earlier run's error, and the other computer then refused
   to run it.

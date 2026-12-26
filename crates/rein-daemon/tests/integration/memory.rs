@@ -1347,7 +1347,6 @@ async fn a_slow_or_failing_memory_store_leaves_the_turn_untouched() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_hung_git_leaves_the_turn_untouched_and_is_counted() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let daemon = boot(dir.path()).await;
     let mut client = Client::connect(&daemon).await;
@@ -1364,8 +1363,7 @@ async fn a_hung_git_leaves_the_turn_untouched_and_is_counted() {
 
     let bin = tempfile::tempdir().unwrap();
     let hung = bin.path().join("git");
-    std::fs::write(&hung, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    std::fs::set_permissions(&hung, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::support::write_executable(&hung, "#!/bin/sh\nexec sleep 30\n");
     daemon.memory.use_git_for_project_tests(hung);
     // Warm-up ran with the wide budget; the deadline itself is production's.
     daemon.memory.set_budget_for_tests(MEMORY_DEADLINE);
@@ -1415,7 +1413,6 @@ async fn a_hung_git_leaves_the_turn_untouched_and_is_counted() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_pre_send_check_that_misses_its_deadline_is_counted_apart_from_retrieval() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let daemon = boot(dir.path()).await;
     let mut client = Client::connect(&daemon).await;
@@ -1438,8 +1435,7 @@ async fn a_pre_send_check_that_misses_its_deadline_is_counted_apart_from_retriev
     // only the pre-send check waits for it, at production's budget.
     let bin = tempfile::tempdir().unwrap();
     let hung = bin.path().join("git");
-    std::fs::write(&hung, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    std::fs::set_permissions(&hung, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::support::write_executable(&hung, "#!/bin/sh\nexec sleep 30\n");
     let memory = Arc::clone(&daemon.memory);
     daemon.memory.after_next_prepare_for_tests(move || {
         memory.use_git_for_project_tests(hung);

@@ -1231,7 +1231,7 @@ git's removal backstop can see it (the forced `core.trustctime=true` and
 
 ## Tests
 
-`crates/rein-daemon/tests/e2e_subagents.rs` drives the real `/mcp` endpoint with
+`crates/rein-daemon/tests/integration/e2e_subagents.rs` drives the real `/mcp` endpoint with
 a token minted for the parent thread and covers spawn, status, result, cancel,
 approval mirroring/cleanup, worktree create/remove and wall-time enforcement
 using `FakeHarness`. The ignored
@@ -1245,20 +1245,20 @@ Claude Code 2.1.346 probe), the daemon test
 `a_native_subagent_prompt_names_it_and_a_withdrawal_takes_the_card_down`, and
 the UI tests in `apps/ui/src/features/subagents/`.
 
-`crates/rein-daemon/tests/e2e_remote_subagents.rs` boots two daemons that know
+`crates/rein-daemon/tests/integration/e2e_remote_subagents.rs` boots two daemons that know
 each other as peers and drives the real `/secure-mcp` route: spawning through
 the MCP tool by computer name, the child thread on the other computer, the
 result handoff, answering a remote approval from the parent's card, stopping,
 resyncing after either daemon restarts, and a computer that no longer lists the
 caller refusing it.
 
-`crates/rein-daemon/tests/e2e_worktrees.rs` lists and clears a settled subagent
+`crates/rein-daemon/tests/integration/e2e_worktrees.rs` lists and clears a settled subagent
 worktree over the wire, and the unit tests in `crates/rein-daemon/src/worktrees/`
 use real temporary git repositories.
 
 ```text
-cargo test -p rein-daemon --test e2e_subagents
-cargo test -p rein-daemon --test e2e_worktrees
-cargo test -p rein-daemon --test e2e_remote_subagents
-cargo test -p rein-daemon --test e2e_subagents -- --ignored --nocapture
+cargo test -p rein-daemon --test integration e2e_subagents::
+cargo test -p rein-daemon --test integration e2e_worktrees::
+cargo test -p rein-daemon --test integration e2e_remote_subagents::
+cargo test -p rein-daemon --test integration e2e_subagents:: -- --ignored --nocapture
 ```
