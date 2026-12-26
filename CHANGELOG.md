@@ -5,6 +5,11 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- **Computer faces sit in the middle of their ring.** In Settings, lopsided faces were drawn off to
+  one side. All faces are also slightly smaller, so none crowds the ring.
+
 ## 2.9.1 — 2026-12-25
 
 ### Fixed
