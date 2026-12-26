@@ -143,13 +143,24 @@ pub(crate) fn populate_worktree(
 const CONFIG_HOOKS_GIT: (u32, u32) = (2, 54);
 
 /// Whether git runs `post-checkout` hooks that its config names in `dest`. When its
-/// version could not be read, it is asked for them, which an older one cannot answer.
-fn runs_config_hooks(dest: &Path, version: Option<(u32, u32)>) -> bool {
+/// version could not be read, it is asked for them within `limit`: it exits with 1
+/// when there is none or it has no `git hook`, and with 129 when that has no `list`.
+/// Any other failure is an error, since there may be some.
+fn runs_config_hooks(
+    dest: &Path,
+    version: Option<(u32, u32)>,
+    limit: Duration,
+) -> Result<bool, String> {
+    if let Some(version) = version {
+        return Ok(version >= CONFIG_HOOKS_GIT);
+    }
     let list = ["-c", super::NO_HOOKS, "hook", "list", "post-checkout"];
-    version.map_or_else(
-        || super::run_with_timeout(dest, list, super::OBSERVATION_GIT_TIMEOUT).is_ok(),
-        |version| version >= CONFIG_HOOKS_GIT,
-    )
+    let (status, _, stderr) = super::run_raw(dest, list, limit)?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1 | 129) => Ok(false),
+        _ => Err(super::failure_message(status, &stderr)),
+    }
 }
 
 /// Runs the project's `post-checkout` hooks in the new worktree at `dest` the way
@@ -178,7 +189,7 @@ fn run_new_worktree_hooks(
             .and_then(super::into_text)
             .map(drop)
     };
-    if runs_config_hooks(dest, super::repack::git_version(dest)) {
+    if runs_config_hooks(dest, super::repack::git_version(dest), read)? {
         let mut command = super::command(dest);
         command.args(["-c", super::NO_HOOKS, "hook", "run", "--ignore-missing"]);
         run(command.args(["post-checkout", "--"]))?;
@@ -395,7 +406,13 @@ mod tests {
         let known = super::super::run(repo.path(), ["hook", "list", "post-checkout"])
             .is_ok_and(|hooks| hooks.lines().any(|hook| hook == "mine"));
         // Also when git's version cannot be read; the folder's hook is not one.
-        assert_eq!(runs_config_hooks(repo.path(), None), known);
+        let asked = |dir: &Path, limit| runs_config_hooks(dir, None, limit);
+        let limit = Duration::from_secs(30);
+        assert_eq!(asked(repo.path(), limit), Ok(known));
+        // No answer is not a no.
+        let slow = asked(repo.path(), Duration::ZERO).expect_err("no time");
+        assert!(super::super::timed_out(&slow), "{slow}");
+        asked(&repo.path().join("gone"), limit).expect_err("git could not run there");
 
         let ran = || -> Vec<String> {
             let text = std::fs::read_to_string(&log).unwrap_or_default();
@@ -441,7 +458,7 @@ mod tests {
         let _ = ran();
         remove();
         git(repo.path(), &["config", "--remove-section", "hook.mine"]);
-        assert!(!runs_config_hooks(repo.path(), None));
+        assert_eq!(asked(repo.path(), limit), Ok(false));
         write(repo.path(), &says("main's"), 0o644);
         add(repo.path()).expect("not executable");
         assert_eq!(ran(), Vec::<String>::new());

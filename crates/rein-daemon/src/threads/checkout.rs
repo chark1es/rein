@@ -10,7 +10,7 @@ use rein_protocol::MissingWorktree;
 
 use super::*;
 pub use crate::worktrees::create::restore::RestoreChoice;
-use crate::worktrees::create::restore::{Look, RestoreError, Restored, Target, proven};
+use crate::worktrees::create::restore::{FolderHold, Look, RestoreError, Restored, Target, proven};
 use crate::worktrees::create::{WorktreeCreator, was_made_by_rein};
 use crate::worktrees::ownership::{Minted, minted};
 
@@ -282,6 +282,50 @@ impl Inner {
         }
         target.told_by(threads);
         target
+    }
+
+    /// Before the thread moves away: what its restore left that was cut short is from
+    /// then on for the other threads to decide about that have the same path and
+    /// branch. Nobody restores it while the answer is held, and a move does not wait
+    /// for a restore that runs the project's hooks.
+    pub(super) async fn pass_on_restore(
+        &self,
+        handle: &ThreadHandle,
+    ) -> Result<Option<FolderHold>, ManagerError> {
+        let path = std::path::PathBuf::from(&handle.lock().await.meta.workspace_path);
+        let Some(creator) = self.worktrees.get() else {
+            return Ok(None);
+        };
+        let folder = tokio::time::timeout(Duration::from_secs(2), creator.hold_folder(&path));
+        let folder = folder.await.map_err(|_| ManagerError::Refused {
+            message:
+                "This thread's worktree is being checked out. Move the thread once that is done."
+                    .into(),
+            hint: None,
+        })?;
+        let Some(leaving) = Target::of(&handle.lock().await.meta) else {
+            return Ok(Some(folder));
+        };
+        let leaving = self.known(leaving).await;
+        let left = leaving.clone();
+        let left = tokio::task::spawn_blocking(move || left.interrupted().is_some()).await;
+        if !left.map_err(|error| ManagerError::Internal(error.to_string()))? {
+            return Ok(Some(folder));
+        }
+        let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
+        for handle in handles {
+            let mut record = handle.lock().await;
+            let other = Target::of(&record.meta).filter(|_| !record.closed);
+            let Some(checkout) = other.and_then(|other| other.taking_over(&leaving)) else {
+                continue;
+            };
+            let before = record.meta.checkout.replace(checkout);
+            if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                record.meta.checkout = before;
+                return Err(ManagerError::Internal(error.to_string()));
+            }
+        }
+        Ok(Some(folder))
     }
 
     /// Whether the thread's worktree is there, for one that has any.

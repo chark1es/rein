@@ -274,6 +274,7 @@ impl ThreadManager {
             }
         }
 
+        let _folder = self.inner.pass_on_restore(&handle).await?;
         let (summary, mut ended) = {
             let mut record = handle.lock().await;
             self.inner.apply_move(&mut record, project_path).await?
