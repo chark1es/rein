@@ -110,6 +110,8 @@ in the [root README](../README.md).
 - [research/cliproxyapi.md](research/cliproxyapi.md) and
   [research/orbitid.md](research/orbitid.md): the source studies the CLIProxyAPI and OrbitID
   integrations were built on.
+- [research/t3code-whats-left.md](research/t3code-whats-left.md): what is left to do after the t3code
+  comparison: the release, known bugs that can wait, features not built, and tests.
 
 ## Internals
 
