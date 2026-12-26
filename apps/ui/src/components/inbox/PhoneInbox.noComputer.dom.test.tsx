@@ -82,7 +82,7 @@ describe("the phone home with no computer (ADR-083)", () => {
     expect(screen.getByRole("button", { name: "Retry now" })).toBeTruthy();
   });
 
-  it("says the saved threads on screen are from the cache, not that it is connecting", () => {
+  it("leaves a first connect over saved threads to the loading toast", () => {
     store.setState({
       ...getState(),
       noComputer: false,
@@ -102,9 +102,7 @@ describe("the phone home with no computer (ADR-083)", () => {
       } as object),
     });
     render(<PhoneInbox />);
-    expect(screen.getByRole("status").textContent).toBe("Showing saved threads from 13:58");
-    // In the nav bar, whose height is fixed: connecting a moment later does
-    // not move the list under the reader's thumb.
-    expect(screen.getByRole("status").closest(".q-ph-nav")).not.toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByText(/Showing saved threads/)).toBeNull();
   });
 });

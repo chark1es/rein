@@ -1091,7 +1091,8 @@ may have been switched back on.
 **Resume** (ADR-113). When the phone app returns to the foreground
 (`rein-app-resumed`), or a page hidden for at least 10 s is shown again,
 `ReinClient` calls `SecureTransport.resume()`: `redialNow()`, and if the path
-carrying the session has received nothing 150 ms later, a replacement socket
+carrying the session has received nothing 150 ms later (40 ms for a `direct`
+path, which answers in a few milliseconds when it is alive), a replacement socket
 on the same route is added to the running session (`add_path`) and dialed
 beside it. The engine moves the session to whichever answers first, and the
 transport withdraws the loser (`remove_path`): the old socket once the
@@ -1100,7 +1101,18 @@ the old one still carries it, or when it fails. It is one session throughout,
 so `ReinClient` sees no close and its outbox is never replayed. The engine
 lists one status candidate per live path in the order they were added, which
 is how the transport tells the two sockets of one route apart. A dead socket
-costs about 150 ms plus one connect instead of 1.5 s before the re-dial.
+costs that wait plus one connect instead of 1.5 s before the re-dial.
+
+An attempt under way when the network changes or the app resumes may be
+dialing through a network that is gone, so either signal acts on it. If its
+socket has not opened, the attempt starts again when it is at least a second
+old, rather than waiting out the 8 s open limit; a first connect stays
+`connecting` through that restart. If the socket is open but the hello is
+unanswered, a secure transport re-dials its paths. A plain `/ws` socket
+cannot, so it is replaced, but only when the attempt is at least a second old
+and nothing has arrived for at least a second. No timer does this at one
+second: without a signal, the 8 s open limit (the same for plain and secure
+sockets) and the 6 s hello limit apply.
 
 **Timing marks.** In a dev build, or with
 `localStorage["rein.debug.connect-timing"] = "1"`, the transport records

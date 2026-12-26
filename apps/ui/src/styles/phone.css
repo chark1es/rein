@@ -97,7 +97,9 @@
   /* Fields on a phone: 16 px text and 44 px single-line height, like the
      Select triggers. Under 16 px, iOS zooms the whole page when a field
      takes focus; the viewport keeps pinch zoom, so the fix is the size. Mono
-     fields too. Textareas keep their own height. */
+     fields too. Text starts 13 px in, where a trigger's does (its 1 px
+     border and 12 px of padding; a field's edge is a shadow). A textarea is
+     as tall as its rows. */
   .q-input,
   .q-input.q-mono,
   .q-fb-bar .q-input,
@@ -109,11 +111,14 @@
   }
   input.q-input:not([type="checkbox"], [type="radio"]) {
     height: 44px;
-    padding-inline: 12px;
+    padding-inline: 13px;
     border-radius: 8px;
   }
   textarea.q-input {
+    height: auto;
+    padding: 10px 13px;
     border-radius: 8px;
+    line-height: 22px;
   }
   /* A button in the same row as a field matches the field's height, so the
      row lines up (Find computer, Add account, Save, Connect and test). */
@@ -313,6 +318,23 @@
   .q-draft-ph-dock .q-draft-strip {
     min-height: 44px;
     padding: 0 4px;
+  }
+  /* The draft's dropdowns share the heading chips' 14 px text: 44 px tall in
+     the row over the box, and Send's 36 px inside it. */
+  .q-draft-ph-dock .q-draft-strip,
+  .q-draft-ph-dock .q-draft-strip > label {
+    font-size: 14px;
+    line-height: 20px;
+  }
+  .q-draft-ph-dock .q-model {
+    height: 36px;
+    padding: 0 10px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 400;
+  }
+  .q-draft-ph-dock .q-draft-strip .q-model {
+    height: 44px;
   }
   .q-ph-hero {
     display: flex;
@@ -645,13 +667,9 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  /* Focus shows on the pill's edge, as the desktop composer's does, not as a
-     square ring inside it. */
+  /* The caret shows the focus, as in the desktop composer. */
   .q-ph-text textarea:focus-visible {
     outline: none;
-  }
-  .q-ph-pill:has(textarea:focus) {
-    border-color: var(--focus);
   }
   .q-ph-pill[data-expanded] .q-ph-text textarea {
     padding: 10px 14px 4px;

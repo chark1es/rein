@@ -30,13 +30,7 @@ import {
   reopenReferences,
   writeReferences,
 } from "@/lib/composerReferences";
-import {
-  belowDraft,
-  type DraftRevision,
-  type DraftTarget,
-  drafts,
-  normalizeWorkspace,
-} from "@/lib/drafts";
+import { belowDraft, type DraftRevision, drafts } from "@/lib/drafts";
 import { i18n } from "@/lib/i18n";
 import {
   type Draft,
@@ -46,20 +40,19 @@ import {
   popStash,
   pushStash,
   readStashes,
-  stashKey,
 } from "@/lib/promptStash";
 import { pushToast } from "@/lib/toast";
+import {
+  type DraftSlot,
+  draftTitle,
+  newThreadSlot,
+  slotMoves,
+  slotStashKey,
+  subscribeSlots,
+  tellSlots,
+} from "./changes";
 
-/** Where a draft is: a thread's composer, or a project's next thread. */
-export type DraftSlot = DraftTarget;
-
-export function newThreadSlot(host: string, workspace: string): DraftSlot {
-  return { scope: "new-thread", host, target: normalizeWorkspace(workspace) };
-}
-
-export function slotStashKey(slot: DraftSlot): string {
-  return stashKey(slot.scope, slot.host, slot.target);
-}
+export { type DraftSlot, draftTitle, newThreadSlot, slotMoves, slotStashKey, subscribeSlots };
 
 const chipsOf = (slot: DraftSlot) => referencesKey(slot.scope, slot.host, slot.target);
 const trayOf = (slot: DraftSlot) =>
@@ -76,26 +69,6 @@ export type SlotDraft = {
 
 /** A draft that is under way, with who waits for it. */
 export type TakenDraft = Draft & { receipt: DraftReceipt };
-
-type SlotListener = (slot: DraftSlot, change: "put" | "take" | "add") => void;
-const listeners = new Set<SlotListener>();
-const moves = new Map<string, number>();
-
-/** Told when this tab put a whole draft into a slot, took one out, or added words. */
-export function subscribeSlots(listener: SlotListener): () => void {
-  listeners.add(listener);
-  return () => void listeners.delete(listener);
-}
-
-/** Another number once the slot's draft is another one; editing it changes nothing. */
-export function slotMoves(slot: DraftSlot): number {
-  return moves.get(slotStashKey(slot)) ?? 0;
-}
-
-function tell(...[slot, change]: Parameters<SlotListener>): void {
-  if (change !== "add") moves.set(slotStashKey(slot), slotMoves(slot) + 1);
-  for (const listener of [...listeners]) listener(slot, change);
-}
 
 /** Whether storage has exactly what this tab last loaded or wrote. Reads only. */
 export function isAsLoaded(slot: DraftSlot): boolean {
@@ -159,7 +132,7 @@ function take(slot: DraftSlot, { draft, revision, keys }: SlotDraft, sent: boole
       readReferences(chipsOf(slot)).filter((chip) => !gone.has(referenceKey(chip))),
     );
   }
-  tell(slot, "take");
+  tellSlots(slot, "take");
   const safe = () => {
     words();
     files.safe();
@@ -177,7 +150,7 @@ export function putDraft(slot: DraftSlot, draft: Draft): void {
   if (receipt) receipt.unpack(trayOf(slot));
   // Files that were in a stored stash come back by reference.
   else restoreAttachments(trayOf(slot), attachments);
-  tell(slot, "put");
+  tellSlots(slot, "put");
   if (!receipt) return;
   if (draft.text && revision) void drafts.slots.kept(slot, revision).then(receipt.words);
   else receipt.words();
@@ -256,12 +229,6 @@ export function bringBack(slot: DraftSlot): Draft | "stays" | null {
 export async function addWords(slot: DraftSlot, words: string): Promise<void> {
   const held = drafts.slots.read(slot);
   const revision = drafts.slots.write(slot, { ...held, text: belowDraft(held.text, words) });
-  tell(slot, "add");
+  tellSlots(slot, "add");
   if (revision) await drafts.slots.kept(slot, revision);
-}
-
-/** What to call a draft in a notice: its first line, else what it is about. */
-export function draftTitle({ text, pull, attachments, references }: Draft): string {
-  const line = text.trim().split("\n")[0]?.slice(0, 56);
-  return line || pull?.title || attachments[0]?.name || references[0]?.title || "";
 }

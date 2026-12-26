@@ -555,6 +555,10 @@
     "retrying": "再試行中",
     "lineBreak": "、",
     "toast": {
+      "connecting": "{{name}} に接続しています",
+      "connectingUnnamed": "コンピューターに接続しています",
+      "reconnecting": "{{name}} に再接続しています",
+      "reconnectingUnnamed": "コンピューターに再接続しています",
       "title": "{{name}} に再接続できません",
       "titleUnnamed": "コンピューターに再接続できません",
       "stillTrying": "rein は再試行を続けています"

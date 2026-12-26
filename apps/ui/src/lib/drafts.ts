@@ -853,6 +853,27 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     return removeIfRevision("new-thread", host, normalizeWorkspace(workspace), expected);
   }
 
+  /**
+   * The saved words of every new-thread slot of `hosts`, waiting writes
+   * included. Reads only: nothing is loaded, repaired or expired for a list.
+   */
+  function newThreadEntries(hosts: ReadonlySet<string>): DraftChange[] {
+    const cutoff = now() - maxAgeMs;
+    const keys = new Set([...(storage ? storageDraftKeys(storage) : []), ...memory.keys()]);
+    return [...keys].flatMap((key) => {
+      const slot = parseDraftStorageKey(key);
+      if (slot?.scope !== "new-thread" || !hosts.has(slot.host)) return [];
+      if (pendingRemoves.has(key)) return [];
+      let value = pendingWrites.get(key);
+      if (!value) {
+        const read = storage ? readStored(storage, key) : null;
+        if (read?.state === "ok") value = read.value;
+        else if (!read || read.state === "unreadable") value = memory.get(key);
+      }
+      return value && value.updatedAt >= cutoff ? [{ ...slot, ...draftEntry(value) }] : [];
+    });
+  }
+
   function readLastWorkspace(host: HostId): string {
     if (!storage) return "";
     try {
@@ -923,6 +944,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     writeNewThreadDraft: writeNewThread,
     /** The words of one slot; `features/drafts/slot.ts` has the whole draft. */
     slots: {
+      newThreads: newThreadEntries,
       read: ({ scope, host, target }: DraftTarget) => entry(scope, host, target),
       write: (
         { scope, host, target }: DraftTarget,

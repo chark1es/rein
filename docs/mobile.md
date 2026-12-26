@@ -25,10 +25,11 @@ setup screen in front of it:
 
 - A phone signed in to rein-connect with a computer it may use, a direct LAN/Tailscale pairing or
   a stored daemon pairing goes straight to home, connected to all of them at once
-  ([computers.md](computers.md), ADR-115). The transport reconnects on its own and the phone stays
-  quiet while it does: no "Connecting to atlas", no bar. If it still can't reconnect after 10 s, a
+  ([computers.md](computers.md), ADR-115). The transport reconnects on its own, and the phone says
+  nothing about it for 3 s. Then a loading toast says "Reconnecting to atlas" ("Connecting to atlas"
+  on a first connect that has saved threads to show); a phone with no network skips it. If it still can't reconnect after 10 s, a
   toast says so ("Can't reconnect to atlas", with the cause when it says more, such as "This device
-  is offline") and offers **Retry now**; it goes away when the connection comes back (ADR-160).
+  is offline") and offers **Retry now** unless the phone has no network; it goes away when the connection comes back (ADR-160).
   Only a problem the person must fix, or a connection rein stopped retrying, shows as a line under
   the title, with the one action that helps and **Details** ("Sign in again to reach atlas", "atlas
   no longer accepts this device"; docs/ux.md, ADR-092).

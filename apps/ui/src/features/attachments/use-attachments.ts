@@ -23,6 +23,7 @@ import {
   createAttachmentStore,
   isPersistentTrayKey,
   MAX_STORED_FILE_BYTES,
+  provideLiveTrays,
   readBrowserStorage,
   type StoredAttachment,
   threadTrayKey,
@@ -296,6 +297,18 @@ export function isTrayStored(trayKey: string, expected: readonly Attachment[] = 
   persistNow(trayKey);
   return all();
 }
+
+provideLiveTrays({
+  keys: () => draftsByThread.keys(),
+  files: (trayKey) => {
+    const had = loadedAs.last(trayKey);
+    return (draftsByThread.get(trayKey) ?? NO_TASKS).map((task) => ({
+      key: task.key,
+      name: task.restored?.name ?? task.file.name,
+      stored: had.includes(task.key),
+    }));
+  },
+});
 
 /** What a tray holds: the item ids of all its files, and the files that are uploaded. */
 export function readTray(trayKey: string): AttachmentSubmission {

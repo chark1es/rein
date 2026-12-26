@@ -206,6 +206,7 @@
     "pulls": "PRs"
   },
   "sections": {
+    "drafts": "Borradores",
     "pinned": "Fijados",
     "active": "Activos",
     "working": "En curso",

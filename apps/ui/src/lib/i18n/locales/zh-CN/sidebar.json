@@ -196,6 +196,7 @@
     "pulls": "PR"
   },
   "sections": {
+    "drafts": "草稿",
     "pinned": "已置顶",
     "active": "活跃",
     "working": "进行中",

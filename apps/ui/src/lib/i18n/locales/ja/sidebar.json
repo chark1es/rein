@@ -196,6 +196,7 @@
     "pulls": "PR"
   },
   "sections": {
+    "drafts": "下書き",
     "pinned": "ピン留め",
     "active": "アクティブ",
     "working": "作業中",

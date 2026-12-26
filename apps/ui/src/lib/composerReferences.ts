@@ -203,6 +203,42 @@ export function referencesKey(
   return `${STORAGE_PREFIX}${scope}.${encodeURIComponent(host)}.${encodeURIComponent(target)}`;
 }
 
+const NEW_THREAD_PREFIX = `${STORAGE_PREFIX}new-thread.`;
+
+/** Whether a storage key holds a new-thread draft's chips. */
+export function isNewThreadReferencesKey(key: string): boolean {
+  return key.startsWith(NEW_THREAD_PREFIX);
+}
+
+/** The new-thread slots of `hosts` whose chips are kept on this device. */
+export function newThreadReferenceSlots(
+  hosts: ReadonlySet<string>,
+): { host: string; target: string }[] {
+  const keys = new Set(memory.keys());
+  try {
+    const place = storage();
+    for (let index = 0; index < (place?.length ?? 0); index += 1) {
+      const key = place?.key(index);
+      if (key) keys.add(key);
+    }
+  } catch {
+    // Storage blocked: only what this session holds.
+  }
+  return [...keys].flatMap((key) => {
+    if (!isNewThreadReferencesKey(key)) return [];
+    // Host ids have no dots; a folder may.
+    const rest = key.slice(NEW_THREAD_PREFIX.length);
+    const dot = rest.indexOf(".");
+    if (dot < 0) return [];
+    try {
+      const host = decodeURIComponent(rest.slice(0, dot));
+      return hosts.has(host) ? [{ host, target: decodeURIComponent(rest.slice(dot + 1)) }] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
 function storage(): Storage | null {
   try {
     return typeof window === "undefined" ? null : window.localStorage;
@@ -280,6 +316,12 @@ function store(key: string, value: readonly ComposerReference[]): void {
 
 const loadedAs = createAsLoaded(readStored);
 export const areReferencesAsLoaded = loadedAs.isSame;
+
+/** The chips a box that opens now would show, without loading them for one. */
+export function peekReferences(key: string): readonly ComposerReference[] {
+  const cached = memory.get(key);
+  return cached && areReferencesAsLoaded(key) ? cached : parseReferences(readStored(key));
+}
 
 /** Reads the list again for a box that opens, when another tab changed it. */
 export function reopenReferences(key: string): void {

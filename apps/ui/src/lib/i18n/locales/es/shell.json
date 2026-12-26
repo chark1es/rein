@@ -585,6 +585,10 @@
     "retrying": "reintentando",
     "lineBreak": ", ",
     "toast": {
+      "connecting": "Conectando con {{name}}",
+      "connectingUnnamed": "Conectando con tu ordenador",
+      "reconnecting": "Reconectando con {{name}}",
+      "reconnectingUnnamed": "Reconectando con tu ordenador",
       "title": "No se puede volver a conectar con {{name}}",
       "titleUnnamed": "No se puede volver a conectar con tu ordenador",
       "stillTrying": "rein sigue intentándolo"

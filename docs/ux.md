@@ -633,9 +633,9 @@ The desktop banner and the phone's line under Inbox read the same model and say 
 
 | Reason | Kind | Headline | Action |
 |---|---|---|---|
-| `network` | transient | “This device is offline · showing threads from 12:04” | none; shows at once |
+| `network` | transient | “This device is offline · showing threads from 12:04” | none; shows at once on the desktop, after 10 s on the phone |
 | `relay_unavailable` | transient | “Can't reach rein-connect” | Retry now |
-| `relay_restarting` | transient | “Reconnecting to **atlas**” (rein-connect closed with 1012) | Retry now; waits 4 s before showing |
+| `relay_restarting` | transient | “Reconnecting to **atlas**” (rein-connect closed with 1012) | Retry now |
 | `host_offline` | transient | “**atlas** is offline · since 14:02” (the time only when rein-connect says it) | Retry now |
 | `host_unreachable` | transient | “Can't reach **atlas**” | Retry now |
 | `approval_pending` | transient | “Waiting for **atlas** to let this device in” | Retry now |
@@ -644,23 +644,28 @@ The desktop banner and the phone's line under Inbox read the same model and say 
 | `host_disabled` | blocked | “**atlas** is switched off” | Open settings |
 | `unsupported_version` | blocked | “**atlas** runs a rein version this app can't use” | Retry now (after updating) |
 
-A transient problem waits about a second before it shows, so a blip never flashes; a blocked one,
-this device being offline, or a client that stopped retrying shows at once. On the phone only a
+Connecting is loading, not a failure, so it never uses the banner. While rein reconnects on its own a
+blip shows nothing; after 3 s a loading toast says "Reconnecting to **atlas**", on the desktop and the
+phone. If that has not worked after 10 s, the desktop banner names the problem. A blocked problem or
+a client that stopped retrying shows at once, and so does this device being offline on the desktop; the
+phone shows no loading toast for that and says it in the 10 s toast, without Retry now. On the phone only a
 problem that needs the person (a blocked reason, approval pending, or a client that stopped
-retrying) shows as a line; while rein is still retrying it shows nothing, then a "Can't reconnect
+retrying) shows as a line; while rein is still retrying it shows the loading toast, then a "Can't reconnect
 to **atlas**" toast with Retry now after 10 s, cleared when the link is back (ADR-160). **Details** opens the
 steps that fix it, the hops with where it stopped (“This device ✓ › rein-connect ✓ › atlas ✕”), and
 the facts (reason, last error, attempts, next retry, down since, route, app version) with **Copy
 details**. While a rein-connect computer is unreachable the app re-reads its presence every 15 s, and
 a presence push saying it is back retries at once.
 
-**Recovery.** The first retry comes about 250 ms after a drop, then the jittered backoff (capped at
-8 s for a remote computer). A link that drops within 30 s of its handshake keeps its backoff, so a
+**Recovery.** The first retry starts about 25 ms after a drop (how long the connect then takes depends
+on the network), then the jittered backoff (capped at 8 s for a remote computer, 3 s for the desktop's
+own daemon). A link that drops within 30 s of its handshake keeps its backoff, so a
 flapping link slows down. The app coming to the foreground, the window gaining focus, the network
 returning and the phone app resuming all reset the backoff and retry at once; on a socket the
 client still believes is open they send one cheap request with a 3 s deadline instead, asking the
 transport to re-dial its paths first on a network change (including a handoff the browser reports
-only through `navigator.connection`) or resume. With nothing received for
+only as a new `type` on `navigator.connection`) or resume. A `navigator.connection` change that only
+brings new speed estimates leaves a dial alone and at most probes an established session. With nothing received for
 10 s the client asks the same; 15 s with nothing at all and it asks the transport to re-dial,
 then replaces the connection if that does not answer within 3 s. A liveness check that runs far
 later than planned means the device slept, so it probes rather than dropping. While the transport
@@ -673,10 +678,10 @@ signs in again or the person presses Retry. **Retry now** keeps showing the prob
 presence read earlier, and a hop known only from stale evidence shows as not checked. Beside the
 thread list, a blocked reason shows in the banner and the sidebar's generic notice stands down. While the
 threads on screen come from this device's cache and no live daemon has reconciled them (ADR-094),
-the same line says so quietly: "Showing saved threads from 13:58" on its own during a first
-connect, or "· showing saved threads from 13:58" after a problem's headline, in place of the last
-sync time. Pages that show no threads (Settings, Usage, Pull requests) leave threads out of
-the line.
+the loading toast says "Showing saved threads from 13:58" under "Connecting to **atlas**" when a first
+connect takes over 3 s, and the banner adds "· showing saved threads from 13:58" after a problem's
+headline, in place of the last sync time. Pages that show no threads (Settings, Usage, Pull
+requests) leave threads out of both.
 
 ---
 

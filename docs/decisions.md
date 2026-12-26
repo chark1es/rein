@@ -5715,8 +5715,9 @@ computer going offline showed up only at the next 30 s poll.
   with its action and Details, and the sidebar's notice stands down for it.
 - A failed hello closes its socket through the normal close path, so a Retry after an
   `unsupported` hello opens a new socket and a hello timeout schedules a reconnect.
-- A Network Information API `change` (a Wi-Fi to cellular handoff that fires no `online`) is the
-  same wake as `online`.
+- A Network Information API `change` that reports another `type` (a Wi-Fi to cellular handoff that
+  fires no `online`) is the same wake as `online`. One that only brings new speed estimates (`rtt`,
+  `downlink`) leaves a dial alone and at most probes an established session.
 - *The newest evidence wins* (council round 2). Every close replaces the recorded reason with its
   typed one; a close that only says the link went (`allPathsClosed`, `noSecurePath`, `noAnswer`,
   …) keeps a more specific reason the same socket reported. Events from a socket that was already
@@ -7225,6 +7226,11 @@ Measured with simulated latency (virtual clocks in the tests):
 | Same, old socket answering at 140 ms | 150 ms (no replacement) | 150 ms (no replacement) |
 
 Debug-only User Timing marks (`connectTiming.ts`) measure the same two spans in a real app.
+
+**Amended 2026-12-26.** A `direct` path waits 40 ms, not 150 ms, before its replacement is dialed
+(`RESUME_REPLACEMENT_AFTER_DIRECT_MS`): a live LAN socket answers in a few milliseconds, so the
+longer wait was most of what a dead one cost. Tailscale and relay paths keep 150 ms, where a slower
+answer is normal. A phone whose radio wakes slowly dials one spare socket, which is withdrawn.
 
 Rejected: closing the old socket at 150 ms and re-dialing it (a slow but live socket would be
 thrown away); a second `SecureTransport` beside the first (two sessions for one device, and
@@ -21702,3 +21708,29 @@ content or paths. An older daemon can still host a thread without supplying a re
 
 See [Choosing a computer](computers.md#choosing-the-computer-by-free-memory-and-cpu) and
 [How capacity is measured](load-warnings.md#free-memory-and-cpu-for-choosing-a-computer).
+
+## ADR-286: Connecting shows as a loading toast, and the banner is for failures
+
+Date: 2026-12-26. Amends ADR-092 and ADR-160.
+
+### Decision
+
+A connection that is still coming up is loading. When it takes longer than 3 seconds, one loading
+toast says "Connecting to atlas" or "Reconnecting to atlas", and names the saved threads on screen.
+"Reconnecting" is for a link that has been up before. A first dial that fails still says "Connecting",
+and its toast stays up while rein tries again. A first connect with nothing saved keeps its skeletons
+and raises no toast until a dial fails.
+
+After 10 seconds of reconnecting the failure takes over: the banner with Details on the desktop, the
+error toast with Retry now on the phone. A problem the person must fix and a client that stopped
+retrying still show at once in their existing places. So does a device with no network on the desktop;
+the phone says that in its 10 second toast.
+
+The saved-threads strip on the desktop and in the phone's nav bar is gone. A running thread no longer
+adds its own "unreachable" banner while rein is reconnecting; its last turn still says when the stream
+paused.
+
+### Consequences
+
+Starting the app and short drops move nothing on screen. The desktop names the cause of a drop, and
+offers Retry now, up to 9 seconds later than before.

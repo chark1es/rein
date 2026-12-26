@@ -9,19 +9,30 @@ import {
   problemNeedsPerson,
 } from "@/lib/client/connectionStatus";
 import { absoluteTime } from "@/lib/format";
-import { onClientChange } from "@/lib/store/appStore";
-import { dismissToast, pushToast } from "@/lib/toast";
+import { onClientChange, useApp } from "@/lib/store/appStore";
+import { dismissToast, progressToast, pushToast } from "@/lib/toast";
 import { actionLabel, runConnectionAction } from "./ConnectionDetails";
-import { connectionHeadline } from "./connectionCopy";
-import { useConnectionProblem } from "./useConnectionProblem";
+import { connectionHeadline, savedThreadsLine, savedThreadsPart } from "./connectionCopy";
+import {
+  isReconnecting,
+  RECONNECT_GRACE_MS,
+  useConnectionProblem,
+  useDeadline,
+  useReconnectGrace,
+  useSavedAt,
+  useSince,
+} from "./useConnectionProblem";
 
 /** How long rein keeps reconnecting on its own before the phone says it can't. */
-export const RECONNECT_TOAST_AFTER_MS = 10_000;
+export const RECONNECT_TOAST_AFTER_MS = RECONNECT_GRACE_MS;
+
+/** How long connecting takes before a toast says so: most are over sooner. */
+export const LOADING_TOAST_AFTER_MS = 3_000;
 
 /** A wait timer this much later than planned means the device slept. */
 const LATE_TIMER_MS = 3_000;
 
-/** A fresh id for each toast this raises (see `PhoneReconnectToast`). */
+/** A fresh id for each toast raised here (see `PhoneReconnectToast`). */
 let toastSeq = 0;
 
 /** Reasons whose headline says more than "can't reconnect" does. */
@@ -35,6 +46,7 @@ function toastWords(
   problem: ConnectionProblem,
   name: string | null,
   t: TFunction<"shell">,
+  savedAt: number | null,
 ): { title: string; description: string } {
   const title = name ? t("connection.toast.title", { name }) : t("connection.toast.titleUnnamed");
   const parts: string[] = [];
@@ -46,8 +58,75 @@ function toastWords(
       }),
     );
   }
+  if (savedAt !== null) parts.push(savedThreadsPart(savedAt, t));
   parts.push(t("connection.toast.stillTrying"));
   return { title, description: parts.join(" · ") };
+}
+
+/**
+ * The one toast that says rein is connecting, while `since` is set and past
+ * `LOADING_TOAST_AFTER_MS`. Sonner's loading toast has no close button; it
+ * goes away on its own when the link is up or a failure takes over.
+ */
+function useLoadingToast(since: number | null, name: string | null, threadsOnScreen: boolean) {
+  const { t } = useTranslation("shell");
+  // Only a link that was up before is being brought back; a first dial that
+  // failed has a `downSince` too.
+  const again = useApp((state) => state.connection.lastConnectedAt !== null);
+  const savedAt = useSavedAt();
+  const due = useDeadline(since === null ? null : since + LOADING_TOAST_AFTER_MS);
+  const key = again ? "reconnecting" : "connecting";
+  const title = !due
+    ? null
+    : name
+      ? t(`connection.toast.${key}`, { name })
+      : t(`connection.toast.${key}Unnamed`);
+  const description = threadsOnScreen && savedAt !== null ? savedThreadsLine(savedAt, t) : null;
+
+  const shown = useRef<{ id: string; described: boolean } | null>(null);
+  const takeDown = useCallback(() => {
+    const current = shown.current;
+    shown.current = null;
+    if (current) dismissToast(current.id);
+  }, []);
+  useEffect(() => {
+    if (title === null) {
+      takeDown();
+      return;
+    }
+    // New words update it in place. Sonner would keep a description that went
+    // away, so losing one puts up a new toast.
+    const described = description !== null;
+    if (shown.current?.described && !described) takeDown();
+    if (shown.current === null) {
+      toastSeq += 1;
+      shown.current = { id: `connection-loading:${toastSeq}`, described };
+    }
+    shown.current.described = described;
+    progressToast(shown.current.id, {
+      title,
+      ...(description === null ? {} : { description }),
+    });
+  }, [title, description, takeDown]);
+  useEffect(() => takeDown, [takeDown]);
+}
+
+/**
+ * The desktop's word that rein is connecting: a first connect with saved
+ * threads on screen (without them the skeletons show it), or a dropped link
+ * rein is still bringing back. After `RECONNECT_GRACE_MS` the banner takes
+ * over, with its Details and Retry now. The banner runs the connection
+ * hook's effects.
+ */
+export function DesktopReconnectToast({ threadsOnScreen }: { threadsOnScreen: boolean }): null {
+  const { problem, name } = useConnectionProblem({ effects: false });
+  const reconnecting = useReconnectGrace(problem);
+  const savedAt = useSavedAt();
+  const online = useApp((state) => state.connection.status === "online");
+  const downSince = useApp((state) => state.connection.downSince ?? null);
+  const loading = !online && (problem === null ? savedAt !== null : reconnecting);
+  useLoadingToast(useSince(loading, downSince), name, threadsOnScreen);
+  return null;
 }
 
 /**
@@ -110,20 +189,24 @@ export function forgetReconnectToast(): void {
 }
 
 /**
- * The phone's word on a dropped connection (ADR-160). While rein reconnects
- * on its own the phone shows nothing; once it has not reconnected for
- * `RECONNECT_TOAST_AFTER_MS` one toast says so, with Retry now where
- * retrying helps. The toast goes away when the connection comes back, and a
+ * The phone's word on a dropped connection (ADR-160). A blip shows nothing;
+ * after `LOADING_TOAST_AFTER_MS` a loading toast says rein is connecting, and
+ * once it has not reconnected for `RECONNECT_TOAST_AFTER_MS` an error toast
+ * takes its place, with Retry now where retrying helps. The toast goes away when the connection comes back, and a
  * Retry that fails says so again after the same wait. A problem the person
  * must fix (sign in, a refused device, waiting to be let in, a client that
  * stopped retrying) is not this toast's: the bar under the title says it,
  * with its action.
  *
  * On the phone this is the one reader of `useConnectionProblem` that runs its
- * effects (presence re-reads, the wake when the computer is back); the bar,
- * the banner and the saved-threads line pass `effects: false`.
+ * effects (presence re-reads, the wake when the computer is back); the bar
+ * and the banner pass `effects: false`.
  */
-export function PhoneReconnectToast(): null {
+export function PhoneReconnectToast({
+  threadsOnScreen = true,
+}: {
+  threadsOnScreen?: boolean;
+}): null {
   const { problem, name } = useConnectionProblem();
   const { t } = useTranslation("shell");
   const needsPerson = problem !== null && problemNeedsPerson(problem);
@@ -181,6 +264,26 @@ export function PhoneReconnectToast(): null {
     return () => clearTimeout(timer);
   }, [dueAt, due, tick]);
 
+  // Before that it is loading: a first connect with saved threads on screen,
+  // or a link rein is bringing back. An outage whose toast the person closed
+  // stays quiet.
+  const cachedAt = useSavedAt();
+  const savedAt = threadsOnScreen ? cachedAt : null;
+  const online = useApp((state) => state.connection.status === "online");
+  const downSince = useApp((state) => state.connection.downSince ?? null);
+  const loading =
+    !online &&
+    !due &&
+    (problem === null
+      ? cachedAt !== null
+      : isReconnecting(problem) && memory.closedFor !== `${computer}:${start}`);
+  const loadingSince = useSince(loading, downSince);
+  useLoadingToast(
+    loadingSince === null ? null : Math.max(loadingSince, restartedAt),
+    name,
+    threadsOnScreen,
+  );
+
   // What is on screen: the toast's id, the outage it is for, its words and
   // its action. New words update it in place; a different action (the
   // network came back, so Retry now helps) puts up a new toast instead, since
@@ -205,7 +308,7 @@ export function PhoneReconnectToast(): null {
     // this computer, through Retries and resumes.
     const closedKey = `${computer}:${start}`;
     if (memory.closedFor === closedKey) return;
-    const { title, description } = toastWords(quiet, name, t);
+    const { title, description } = toastWords(quiet, name, t, savedAt);
     const action = problemAction(quiet);
     const label = action ? actionLabel(action, t) : null;
     const words = `${title}\u0000${description}`;
@@ -245,7 +348,7 @@ export function PhoneReconnectToast(): null {
           }
         : {}),
     });
-  }, [quiet, due, since, start, computer, name, t, takeDown]);
+  }, [quiet, due, since, start, computer, name, savedAt, t, takeDown]);
 
   // Leaving the phone layout takes it down (a closed one stays closed, in
   // `memory`); StrictMode's replay puts it back.

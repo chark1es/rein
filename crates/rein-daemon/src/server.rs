@@ -1062,6 +1062,9 @@ struct ConnectionEnds {
 
 impl Connected<serve::IncomingStream<'_, TcpListener>> for ConnectionEnds {
     fn connect_info(stream: serve::IncomingStream<'_, TcpListener>) -> Self {
+        // Runs once per accepted socket, before it serves anything. Nagle's
+        // algorithm would hold a small frame until the last one is acked.
+        let _ = stream.io().set_nodelay(true);
         Self {
             peer: *stream.remote_addr(),
             local: stream.io().local_addr().ok(),

@@ -1,4 +1,4 @@
-import { ChevronDownIcon, HistoryIcon } from "lucide-react";
+import { ChevronDownIcon } from "lucide-react";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -11,14 +11,22 @@ import {
   ConnectionIcon,
   runConnectionAction,
 } from "./ConnectionDetails";
-import { connectionHeadline, connectionSecondary, savedThreadsLine } from "./connectionCopy";
-import { sidebarSpeaksFor, useConnectionProblem, useSavedAt } from "./useConnectionProblem";
+import { connectionHeadline, connectionSecondary } from "./connectionCopy";
+import {
+  sidebarSpeaksFor,
+  useConnectionProblem,
+  useReconnectGrace,
+  useSavedAt,
+} from "./useConnectionProblem";
 
 /**
  * The desktop connection banner (ADR-092): what is wrong in one plain
  * sentence, the one action that helps, and a Details disclosure with the
- * steps and the facts to copy. Cached content stays on screen beneath it;
- * a blip that heals within a second never shows it.
+ * steps and the facts to copy. Cached content stays on screen beneath it.
+ *
+ * It is for failures only. A connection still coming up, or one rein has been
+ * bringing back for less than `RECONNECT_GRACE_MS`, is loading: the toast in
+ * ReconnectToast.tsx says that.
  *
  * `beside` names where it sits: next to the thread list, a stopped
  * connection retrying could fix is the sidebar notice's to say; a blocked
@@ -46,30 +54,13 @@ export function OfflineBanner({
   const status = useApp((state) => state.connection.status);
   const sidebarOpen = useApp((state) => state.ui.layout.sidebarOpen);
   const { t } = useTranslation("shell");
+  const reconnecting = useReconnectGrace(problem);
   const [open, setOpen] = useState(false);
   const detailsId = useId();
 
   if (beside === "threads" && sidebarOpen && sidebarSpeaksFor(problem, status)) return null;
   if (needsPersonOnly && !(problem && problemNeedsPerson(problem))) return null;
-  if (!problem) {
-    // Nothing wrong (yet), but the threads on screen are this device's saved
-    // copy: say so, quietly, until a live daemon has reconciled them.
-    if (savedAt === null || status === "online") return null;
-    return (
-      <div
-        className={cn("q-banner", !inline && "q-banner-top")}
-        style={inline ? { flex: "none", margin: "0 12px 8px" } : undefined}
-        data-reason="saved"
-      >
-        <span className="ic">
-          <HistoryIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        </span>
-        <span className="grow" role="status">
-          {savedThreadsLine(savedAt, t)}
-        </span>
-      </div>
-    );
-  }
+  if (!problem || reconnecting) return null;
 
   const secondary = connectionSecondary(problem, lastSyncAt, t, savedAt, beside === "threads");
   const action = problemAction(problem);

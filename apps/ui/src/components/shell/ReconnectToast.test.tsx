@@ -12,6 +12,7 @@ const mock = vi.hoisted(() => ({
     connection: {} as Record<string, unknown>,
     noComputer: false,
     localHostId: "host_atlas" as string | null,
+    savedData: null as { savedAt: number; hostKey: string } | null,
     hosts: { host_atlas: { host_id: "host_atlas", name: "atlas" } } as Record<string, unknown>,
   },
   reconnectNow: vi.fn(),
@@ -33,7 +34,9 @@ vi.mock("@/lib/store/appStore", () => ({
 import { Toaster } from "@/components/ui/sonner";
 import { clientProto } from "@/lib/client/errors";
 import {
+  DesktopReconnectToast,
   forgetReconnectToast,
+  LOADING_TOAST_AFTER_MS,
   PhoneReconnectToast,
   RECONNECT_TOAST_AFTER_MS,
 } from "./ReconnectToast";
@@ -43,7 +46,7 @@ function connection(next: Partial<ConnectionSnapshot>): void {
     status: "degraded",
     attempt: 1,
     transport: "encrypted",
-    lastConnectedAt: null,
+    lastConnectedAt: 1,
     lastEventAt: null,
     latencyMs: null,
     error: null,
@@ -87,6 +90,7 @@ function settle() {
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: false });
   online();
+  mock.state.savedData = null;
   mock.reconnectNow.mockReset();
   forgetReconnectToast();
 });
@@ -385,5 +389,95 @@ describe("the phone's reconnect toast (ADR-160)", () => {
     await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS));
     await settle();
     expect(shown(TITLE)).not.toBeNull();
+  });
+});
+
+describe("the loading toast while rein connects", () => {
+  const RECONNECTING = "Reconnecting to atlas";
+
+  function desktop(threadsOnScreen = true) {
+    return (
+      <>
+        <Toaster />
+        <DesktopReconnectToast threadsOnScreen={threadsOnScreen} />
+      </>
+    );
+  }
+
+  it("shows on the phone after a few seconds and gives way to the error", async () => {
+    connection({ downSince: Date.now() });
+    render(shell());
+    await act(() => vi.advanceTimersByTimeAsync(LOADING_TOAST_AFTER_MS - 100));
+    expect(shown(RECONNECTING)).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    await settle();
+    expect(shown(RECONNECTING)).not.toBeNull();
+    expect(shown(TITLE)).toBeNull();
+
+    await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS));
+    await settle();
+    expect(shown(RECONNECTING)).toBeNull();
+    expect(shown(TITLE)).not.toBeNull();
+  });
+
+  it("never shows on the desktop for a drop that heals quickly", async () => {
+    connection({ downSince: Date.now() });
+    const view = render(desktop());
+    await act(() => vi.advanceTimersByTimeAsync(LOADING_TOAST_AFTER_MS - 500));
+    online();
+    view.rerender(desktop());
+    await act(() => vi.advanceTimersByTimeAsync(LOADING_TOAST_AFTER_MS));
+    await settle();
+    expect(shown(RECONNECTING)).toBeNull();
+  });
+
+  it("leaves the desktop to the banner once reconnecting takes too long", async () => {
+    connection({ downSince: Date.now() });
+    render(desktop());
+    await act(() => vi.advanceTimersByTimeAsync(LOADING_TOAST_AFTER_MS + 100));
+    await settle();
+    expect(shown(RECONNECTING)).not.toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS));
+    await settle();
+    expect(shown(RECONNECTING)).toBeNull();
+    expect(shown(TITLE)).toBeNull();
+  });
+
+  it("says a slow first connect is showing saved threads, only where threads are", async () => {
+    mock.state.savedData = {
+      savedAt: new Date(2026, 11, 6, 13, 58).getTime(),
+      hostKey: "host",
+    };
+    connection({ status: "connecting", attempt: 0, lastConnectedAt: null, downSince: null });
+    const view = render(desktop());
+    await act(() => vi.advanceTimersByTimeAsync(LOADING_TOAST_AFTER_MS + 100));
+    await settle();
+    expect(shown("Connecting to atlas")?.textContent).toContain("Showing saved threads from 13:58");
+
+    view.rerender(desktop(false));
+    await settle();
+    expect(shown("Connecting to atlas")?.textContent).not.toContain("saved threads");
+  });
+
+  it.each([
+    ["desktop", desktop],
+    ["phone", shell],
+  ])("keeps the %s's toast up when the first dial fails", async (_name, ui) => {
+    mock.state.savedData = { savedAt: Date.now(), hostKey: "host" };
+    connection({ status: "connecting", attempt: 0, lastConnectedAt: null, downSince: null });
+    const view = render(ui());
+    await act(() => vi.advanceTimersByTimeAsync(LOADING_TOAST_AFTER_MS + 100));
+    await settle();
+    const before = shown("Connecting to atlas");
+    expect(before).not.toBeNull();
+
+    connection({ lastConnectedAt: null, downSince: Date.now() });
+    view.rerender(ui());
+    await settle();
+    expect(shown("Connecting to atlas")).toBe(before);
+    expect(shown(RECONNECTING)).toBeNull();
+    // Past the hook's own delay, when the failure becomes a problem.
+    await act(() => vi.advanceTimersByTimeAsync(1_500));
+    expect(shown("Connecting to atlas")).toBe(before);
   });
 });

@@ -13,6 +13,7 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { RegionBoundary } from "@/components/shell/ErrorBoundaries";
 import { PhoneApprovalSheet, PhonePanelSheet, RewindDialog } from "@/components/shell/lazyDialogs";
 import { TerminalPanel } from "@/components/shell/lazyPanes";
+import { useConnectionProblem } from "@/components/shell/useConnectionProblem";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { toastClearance } from "@/components/ui/sonner";
 import { Tip } from "@/components/ui/tooltip";
@@ -25,6 +26,7 @@ import { UsageFooter } from "@/features/usage/UsageFooter";
 import { MissingWorktreeBar } from "@/features/worktrees/MissingWorktreeBar";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { canStopTurn, glyphForAgentState } from "@/lib/agent";
+import { problemNeedsPerson } from "@/lib/client/connectionStatus";
 import { harnessLabel } from "@/lib/entities";
 import { useFormat } from "@/lib/format";
 import { isUnread, isWorking } from "@/lib/inbox";
@@ -103,6 +105,38 @@ function pendingApprovalsOf(log: ThreadLog | undefined): ApprovalItem[] {
     .flatMap((turn) => turn.items)
     .filter((item): item is ApprovalItem => item.kind === "approval")
     .filter((item) => (log?.approvals?.[item.approvalId]?.status ?? "pending") !== "resolved");
+}
+
+/**
+ * Says a running thread's computer can't be reached. A link rein is still
+ * bringing back is the shell's to say (its toast or banner), and the running
+ * turn reads "Stream paused": no banner here too. Its own component, so the
+ * pane is not drawn again for every change to the connection.
+ */
+function UnreachableBanner({ host, seenAt }: { host: string; seenAt: string }) {
+  "use memo";
+  const { t } = useTranslation("thread");
+  const connection = useApp((state) => state.connection.status);
+  const { problem } = useConnectionProblem({ effects: false });
+  // Online, it is the computer that is offline.
+  const unreachable =
+    connection === "online" ||
+    connection === "offline" ||
+    (problem !== null && problemNeedsPerson(problem));
+  if (!unreachable) return null;
+  return (
+    <div
+      className="q-banner wrap"
+      style={{ margin: "12px auto 0", maxWidth: 656, width: "calc(100% - 64px)" }}
+    >
+      <span className="ic">
+        <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+      </span>
+      <span className="grow">
+        <b>{t("pane.unreachable", { host })}</b> {t("pane.readingAsOf", { time: seenAt })}
+      </span>
+    </div>
+  );
 }
 
 export function ThreadPane({ threadId }: { threadId: string }) {
@@ -355,19 +389,8 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       {loaded ? <ThreadFindBar threadId={threadId} turns={turns} root={mainEl} /> : null}
       <ThreadCite threadId={threadId} container={mainEl} />
 
-      {loaded && offline && isWorking(summary) ? (
-        <div
-          className="q-banner wrap"
-          style={{ margin: "12px auto 0", maxWidth: 656, width: "calc(100% - 64px)" }}
-        >
-          <span className="ic">
-            <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          </span>
-          <span className="grow">
-            <b>{t("pane.unreachable", { host: hostName })}</b>{" "}
-            {t("pane.readingAsOf", { time: seenAt })}
-          </span>
-        </div>
+      {loaded && (connection !== "online" || !hostOnline) && isWorking(summary) ? (
+        <UnreachableBanner host={hostName} seenAt={seenAt} />
       ) : null}
 
       {threadError && log?.loaded ? (

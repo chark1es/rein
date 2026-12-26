@@ -260,6 +260,14 @@ export type SecureTransportOptions = {
 export const RESUME_REPLACEMENT_AFTER_MS = 150;
 
 /**
+ * The same wait for a path on the local network, which answers in a few
+ * milliseconds: a dead socket there costs about 40 ms plus one connect. A
+ * phone whose radio is slow to wake dials one spare socket, which is
+ * withdrawn when the old one answers first.
+ */
+export const RESUME_REPLACEMENT_AFTER_DIRECT_MS = 40;
+
+/**
  * The factories whose `pairing` the decoder refused. A factory is made once
  * per page load and keeps its options for every reconnect, so this is how a
  * refused pairing stays refused until the page reloads, when the forgotten
@@ -550,7 +558,8 @@ export class SecureTransport implements Transport {
   /**
    * The app came back from the background (ADR-113). Like `redialNow`, and
    * if the path carrying the session has not answered within
-   * {@link RESUME_REPLACEMENT_AFTER_MS}, a replacement socket is dialed on
+   * {@link RESUME_REPLACEMENT_AFTER_MS} (sooner on the local network,
+   * {@link RESUME_REPLACEMENT_AFTER_DIRECT_MS}), a replacement socket is dialed on
    * the same route beside it. Both belong to the one session: the engine
    * moves it to whichever answers first, unacknowledged frames go with it
    * and the daemon drops any copy delivered twice, and the loser is
@@ -565,10 +574,14 @@ export class SecureTransport implements Transport {
     // Before a session exists there is nothing to keep: `ReinClient` owns
     // the first connection's retries. A race already running carries on.
     if (active === null || !this.established || this.replacement || this.resumeTimer) return;
+    const wait =
+      this.paths[active]?.kind === "direct"
+        ? RESUME_REPLACEMENT_AFTER_DIRECT_MS
+        : RESUME_REPLACEMENT_AFTER_MS;
     this.resumeTimer = setTimeout(() => {
       this.resumeTimer = null;
       this.replaceAfterResume(active, seen);
-    }, RESUME_REPLACEMENT_AFTER_MS);
+    }, wait);
   }
 
   /** Dials a replacement beside path `of`, unless it answered meanwhile. */

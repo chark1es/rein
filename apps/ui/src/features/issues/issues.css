@@ -381,6 +381,7 @@
   .q-issues-fields input,
   .q-issue-duplicate {
     min-height: 44px;
+    padding-inline: 12px;
   }
   .q-issues-list {
     flex: 1;

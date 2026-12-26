@@ -284,6 +284,10 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Connecting shows as a small toast instead of a banner,** once it has taken 3 seconds. The desktop
+  banner, or the phone's error toast, appears when reconnecting has not worked after 10 seconds.
+- **Message boxes stay quiet while you type.** Their edge no longer lights up; the caret shows the focus.
+  On a phone, text fields and the new-thread dropdowns now match the controls around them.
 - **The Android app works with a self-hosted rein-connect behind a private certificate authority** that you
   installed on the phone. Whoever holds such an authority's key can intercept the app's connection to
   rein-connect, sign-in included, so install only one you control (ADR-270).
@@ -348,6 +352,13 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Connecting and reconnecting wait less.** The daemon and relay send small replies without waiting for
+  earlier ones to be acknowledged. The phone app reads its saved credentials together at start, and tries a
+  new connection after 40 ms instead of 150 ms when one on the local network does not answer on wake. A
+  network change while a connection is opening starts it again, and one that never opens is given up
+  after 8 seconds.
+- **A phone's inbox shows your unfinished new threads.** After Back or a restart, a draft was saved but
+  nothing led to it unless you picked the same project again. They are listed under **Drafts** now.
 - **Subagents, skills, memory, MCP servers and pull request checks update by themselves again.** An app that
   was up to date ignored these changes, and a shared MCP call waiting for your approval, until something
   reloaded the list.
