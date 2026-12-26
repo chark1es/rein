@@ -225,6 +225,8 @@ function RegistryList({
         <SearchIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
         <input
           type="search"
+          autoCapitalize="none"
+          autoCorrect="off"
           value={query}
           placeholder={t("harnesses.registry.search")}
           aria-label={t("harnesses.registry.search")}

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { ClientRequest, ForgeFileDiff, ForgePullRequest, ResponseBody } from "@/gen";
@@ -257,14 +257,14 @@ describe("the guide", () => {
         throw new Error("no access");
       });
       await writeGuide({ request: refused }, repo, 7, source, writer);
-      function State({ of }: { of: string }) {
-        const { guide, work } = useGuide(of);
-        return <p>{`${guide ? "written" : "none"}, ${work?.state ?? "idle"}`}</p>;
-      }
-      const view = render(<State of={other} />);
-      expect(screen.getByText("none, failed")).toBeTruthy();
-      view.rerender(<State of={GUIDE} />);
-      expect(screen.getByText("written, idle")).toBeTruthy();
+      const { result, rerender } = renderHook((key: string) => useGuide(key), {
+        initialProps: other,
+      });
+      expect(result.current.guide).toBeFalsy();
+      expect(result.current.work?.state).toBe("failed");
+      rerender(GUIDE);
+      expect(result.current.guide).toBeTruthy();
+      expect(result.current.work).toBeFalsy();
     },
   );
 
@@ -297,11 +297,8 @@ describe("the guide", () => {
     const legacy = { [KEY]: guide, [`${KEY} acct_1`]: guide };
     window.localStorage.setItem(GUIDES_KEY, JSON.stringify(legacy));
     reloadGuides();
-    function State() {
-      return <p>{useGuide(GUIDE).guide ? "written" : "none"}</p>;
-    }
-    render(<State />);
-    expect(screen.getByText("none")).toBeTruthy();
+    const { result } = renderHook(() => useGuide(GUIDE));
+    expect(result.current.guide).toBeFalsy();
   });
 
   it("keeps the twenty newest guides", async () => {

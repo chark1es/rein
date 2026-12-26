@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import type { SubagentView, ThreadSummary } from "@/gen";
@@ -88,8 +88,8 @@ describe("a subagent that came with a moved thread", () => {
     const { container } = show(
       finished({ state: "left_behind", commit: "a".repeat(40), computer: "Laptop" }),
     );
-    expect(screen.getByText("The parser is fixed.")).toBeTruthy();
     const moved = container.querySelector("[data-subagent-moved='left_behind']");
+    expect(moved?.textContent).toContain("The parser is fixed.");
     expect(moved?.textContent).toContain("Only on Laptop, not in this thread’s branch");
     expect(moved?.textContent).toContain("rein/sa-1 @ aaaaaaaaaaaa");
     expect(container.querySelector("[data-subagent-follow-up]")).toBeNull();

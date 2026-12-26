@@ -116,9 +116,9 @@ describe("account matching", () => {
   });
 
   test("does not match a self-hosted account", () => {
-    expect(
-      accountsForRepo([account], { ...repo, base_url: "https://ghe.example.com" }),
-    ).toEqual([]);
+    expect(accountsForRepo([account], { ...repo, base_url: "https://ghe.example.com" })).toEqual(
+      [],
+    );
   });
 
   test("matches an Azure DevOps DefaultCollection alias in both directions", () => {
@@ -218,9 +218,7 @@ describe("labels", () => {
           "cursor_origin",
           "tanstack_source",
         ] as const
-      ).map(
-        forgeLabel,
-      ),
+      ).map(forgeLabel),
     ).toEqual([
       "GitHub",
       "GitLab",

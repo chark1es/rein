@@ -1,8 +1,8 @@
 import type {
-  ForgePrLifecycleAction,
   ForgePrActionKind,
   ForgePrActionOutcome,
   ForgePrLifecycle,
+  ForgePrLifecycleAction,
   ForgePrState,
   ForgePrSummary,
 } from "@/gen";

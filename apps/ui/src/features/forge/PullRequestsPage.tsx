@@ -80,7 +80,6 @@ import { FileViewed, ViewedProgress } from "@/features/forge/review/ViewedContro
 import { useViewedFiles } from "@/features/forge/review/viewedFiles";
 import type { AccessRead } from "@/features/forge/route/account";
 import { repoKey } from "@/features/forge/route/choice";
-import { frontApi, NotSentError, WriteUnconfirmedError } from "@/features/forge/route/request";
 import {
   AccountPicker,
   AccountQuestion,
@@ -88,6 +87,7 @@ import {
   RouteOffer,
   RoutePicker,
 } from "@/features/forge/route/RouteControls";
+import { frontApi, NotSentError, WriteUnconfirmedError } from "@/features/forge/route/request";
 import {
   PrApiProvider,
   type PrRoute,
@@ -1813,7 +1813,7 @@ function PrDetail({
       }
       refreshInPlace(true);
     },
-    [refreshInPlace, shownPr, panel, t],
+    [refreshInPlace, panel, t],
   );
 
   // A change to the discussion is read back in place too, without the loading

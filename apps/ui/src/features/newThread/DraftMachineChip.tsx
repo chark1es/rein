@@ -168,7 +168,10 @@ export function DraftMachineChip({
         // A thread is named from the computer in front, which changes.
         const references = (draft.references ?? []).map((chip) =>
           chip.kind === "thread"
-            ? { ...chip, threadId: rescopeThreadId(chip.threadId, focus, place.machine) ?? chip.threadId }
+            ? {
+                ...chip,
+                threadId: rescopeThreadId(chip.threadId, focus, place.machine) ?? chip.threadId,
+              }
             : chip,
         );
         const carries = isOccupied({

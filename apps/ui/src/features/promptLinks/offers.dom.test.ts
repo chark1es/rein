@@ -18,8 +18,8 @@ function prompt(): string | null {
 function shell(label: string, invoke: (command: string) => Promise<unknown>) {
   (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
     invoke,
-    transformCallback: (callback: () => void) => {
-      ping = callback;
+    transformCallback: (callback: (message: { payload: null }) => void) => {
+      ping = () => callback({ payload: null });
       return 1;
     },
     metadata: { currentWebview: { label } },

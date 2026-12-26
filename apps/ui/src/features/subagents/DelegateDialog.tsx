@@ -25,7 +25,12 @@ import {
 } from "@/features/harnesses/harnessStore";
 import { modelSuggestions } from "@/features/models/ModelField";
 import { isNativeList, modelToSend, useModelChoice } from "@/features/models/modelChoice";
-import { catalogKey, detectedModel, useHarnessModels, useModels } from "@/features/models/modelStore";
+import {
+  catalogKey,
+  detectedModel,
+  useHarnessModels,
+  useModels,
+} from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
 import type {
   AcpAgent,

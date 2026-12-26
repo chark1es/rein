@@ -96,6 +96,9 @@ export function polishDictation(
     onPhase: (phase) => {
       if (!over) callbacks.onPhase(phase);
     },
+    onCut: (reason) => {
+      if (!over) callbacks.onCut?.(reason);
+    },
     onFailure: (failure) => {
       if (over) return;
       over = true;

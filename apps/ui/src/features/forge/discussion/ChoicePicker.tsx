@@ -151,6 +151,8 @@ function PickerBody({
       <input
         className="q-input"
         type="search"
+        autoCapitalize="none"
+        autoCorrect="off"
         data-autofocus
         aria-label={t("discussion.search")}
         placeholder={t("discussion.search")}

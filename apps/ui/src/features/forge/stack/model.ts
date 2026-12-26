@@ -43,7 +43,10 @@ export function pinsOf(layers: ForgeStackLayer[]): ForgeStackPin[] {
  * The methods that can merge `count` layers in one go. With a rebase the second
  * layer would bring the first one's old commits along, so only one layer can.
  */
-export function stackMethods(allowed: ForgeLifecycleMergeMethod[], count: number): ForgeLifecycleMergeMethod[] {
+export function stackMethods(
+  allowed: ForgeLifecycleMergeMethod[],
+  count: number,
+): ForgeLifecycleMergeMethod[] {
   return count > 1 ? allowed.filter((method) => method !== "rebase") : allowed;
 }
 

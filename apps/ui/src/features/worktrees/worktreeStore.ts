@@ -145,7 +145,12 @@ export const WORKTREE_SKIP_REASONS = {
    * `checkout is no longer on <branch>`: force removes it on the branch it is on
    * now.
    */
-  forceablePrefixes: ["checkout is no longer on", "has a ref of its own:", "git timed out", "the project's worktree remove command"],
+  forceablePrefixes: [
+    "checkout is no longer on",
+    "has a ref of its own:",
+    "git timed out",
+    "the project's worktree remove command",
+  ],
   /**
    * What is inside, which goes with it. A daemon that refuses these with force as
    * well does not say yet which checkout a reason is about.

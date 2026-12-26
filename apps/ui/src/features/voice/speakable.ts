@@ -27,11 +27,11 @@ export function speakableText(markdown: string): string {
       .replace(/^[ \t]*(?:[-*_][ \t]*){3,}$/gm, "")
       .replace(/^[ \t]*(?:>[ \t]*)*(?:#{1,6}[ \t]+|[-*+][ \t]+(?:\[[ xX]\][ \t]+)?)?/gm, "")
       .replace(/^\|?(.*\|.*?)\|?[ \t]*$/gm, (_row, cells: string) =>
+        // i18n-ignore-next-line: a pause between spoken cells, never shown
         cells
           .split("|")
           .map((cell) => cell.trim())
           .filter(Boolean)
-          // i18n-ignore-next-line: a pause between spoken cells, never shown
           .join(", "),
       )
       .replace(/`+([^`]*)`+/g, "$1")

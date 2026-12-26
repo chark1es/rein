@@ -799,12 +799,7 @@ export function NewThreadView() {
 export function ConversationWindowAway() {
   const { t } = useTranslation("common");
   return (
-    <LazyMainPage
-      pane={conversationWindowAway}
-      props={{}}
-      label={t("loading")}
-      skeleton={null}
-    />
+    <LazyMainPage pane={conversationWindowAway} props={{}} label={t("loading")} skeleton={null} />
   );
 }
 

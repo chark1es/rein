@@ -15,7 +15,12 @@ import type { HarnessKind, HarnessModel } from "@/gen";
 import { harnessLabel } from "@/lib/entities";
 import { translateNamespace } from "@/lib/i18n";
 import { type NewThreadTarget, pushToast } from "@/lib/store/appStore";
-import { type AcceptedPromptLink, acceptedPromptLink, handToDraft, useAcceptedLink } from "./offers";
+import {
+  type AcceptedPromptLink,
+  acceptedPromptLink,
+  handToDraft,
+  useAcceptedLink,
+} from "./offers";
 
 /**
  * How long a link's model may wait for the harness's list: past the daemon's

@@ -590,6 +590,7 @@ const withActions: ForgeCapabilityEntry = {
     conditional_poll: true,
     pull_request_actions: true,
     issues: {
+      create: true,
       read: true,
       write: true,
       comments: true,

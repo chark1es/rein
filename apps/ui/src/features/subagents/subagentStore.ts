@@ -391,7 +391,8 @@ export function useApprovalAsker(
     );
     return (
       remote.native_subagents?.find((nested) => nested.task_id === approval.nativeSubagent)
-        ?.title ?? (child && subagentTitle(child))
+        ?.title ??
+      (child && subagentTitle(child))
     );
   });
   if (!approval?.subagentId && !approval?.nativeSubagent) return undefined;

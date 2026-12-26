@@ -665,7 +665,15 @@ describe("ReinClient", () => {
     expect(client.devices).toBe(false);
     (answerList as unknown as (body: ResponseBody) => void)({
       type: "devices",
-      view: { enabled: true, tools: [], devices: [], problems: [], control: true },
+      view: {
+        enabled: true,
+        tools: [],
+        devices: [],
+        problems: [],
+        control: true,
+        hosts: [],
+        open: [],
+      },
     });
     await listing;
     expect(client.devices).toBe(false);
@@ -807,7 +815,15 @@ describe("ReinClient", () => {
               const answer = () =>
                 reply({
                   type: "devices",
-                  view: { enabled: true, tools: [], devices: [], problems: [], control: true },
+                  view: {
+                    enabled: true,
+                    tools: [],
+                    devices: [],
+                    problems: [],
+                    control: true,
+                    hosts: [],
+                    open: [],
+                  },
                 });
               if (holdList) void holdList.then(answer);
               else answer();

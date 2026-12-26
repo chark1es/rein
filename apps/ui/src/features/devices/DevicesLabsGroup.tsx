@@ -29,7 +29,7 @@ import {
 } from "./devicesStore";
 
 export function DevicesLabsGroup() {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "common"]);
   const client = useFrontClient();
   const enabled = useDevicesEnabled(client);
   const { switches, editable, hosts, providers, error: readError } = useDevicesSettings(client);
@@ -94,7 +94,7 @@ export function DevicesLabsGroup() {
 
 /** The computers this one reaches devices on over SSH. */
 function DeviceHosts({ client, hosts }: { client: ReinClient; hosts: DeviceHostConfig[] }) {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "common"]);
   const [label, setLabel] = useState("");
   const [target, setTarget] = useState("");
   const [saving, setSaving] = useState(false);

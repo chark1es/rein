@@ -131,12 +131,13 @@ function ReviewForm({
         </DialogDescription>
       </DialogHeader>
       <DialogBody>
-        <RadioGroup<ForgeDraftReviewVerdict>
+        <RadioGroup
           aria-label={t("discussion.verdict")}
           value={verdict}
           disabled={busy}
           onValueChange={(value) => {
-            if (value) setPicked(value);
+            const choice = verdicts.find((item) => item === value);
+            if (choice) setPicked(choice);
           }}
         >
           {verdicts.map((item) => (

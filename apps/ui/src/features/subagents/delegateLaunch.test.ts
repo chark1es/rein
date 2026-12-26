@@ -63,9 +63,9 @@ describe("a delegated child's permissions", () => {
 
 describe("the choices sent", () => {
   it("leaves out what was not chosen", () => {
-    expect(
-      launchChoices({ title: " ", role: "", permission: "inherit", agentId: null }),
-    ).toEqual({});
+    expect(launchChoices({ title: " ", role: "", permission: "inherit", agentId: null })).toEqual(
+      {},
+    );
   });
 
   it("asks for plan mode apart from a permission mode", () => {

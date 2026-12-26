@@ -216,6 +216,7 @@ function Reactions({ discussion, subject }: { discussion: PrDiscussion; subject:
             {REACTIONS.map((reaction) => (
               <MenuCheckboxItem
                 key={reaction}
+                value={reaction}
                 checked={mine(reaction)}
                 closeOnSelect
                 onCheckedChange={() => void toggle(reaction)}

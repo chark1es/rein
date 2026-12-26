@@ -253,6 +253,8 @@ export function JiraSettings({
           <input
             className="q-input"
             type="email"
+            autoCapitalize="none"
+            autoCorrect="off"
             aria-label={t("jira.email")}
             placeholder={t("jira.email")}
             value={email}

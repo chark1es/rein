@@ -101,7 +101,7 @@ export function DeviceProviders({
   client: ReinClient;
   providers: DeviceProviderEntry[];
 }) {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "common"]);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ProtoError | null>(null);
@@ -229,7 +229,7 @@ function ProviderForm({
   onCancel: () => void;
   onSubmit: (event: FormEvent) => void;
 }) {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "common"]);
   const eas = draft.kind === "eas";
   const id = useId();
   const set = (patch: Partial<Draft>) => onChange({ ...draft, ...patch });

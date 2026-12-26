@@ -41,9 +41,7 @@ export function windowConversation(): string | null {
 
 /** Whether this app can open another window: the desktop shell only. */
 export function canOpenConversationWindow(): boolean {
-  return (
-    tauriInternals() !== null && !/Android|iPhone|iPad|iPod/i.test(window.navigator.userAgent)
-  );
+  return tauriInternals() !== null && !/Android|iPhone|iPad|iPod/i.test(window.navigator.userAgent);
 }
 
 /**

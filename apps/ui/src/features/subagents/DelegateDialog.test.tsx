@@ -100,6 +100,7 @@ describe("DelegateDialog draft", () => {
   beforeEach(() => {
     cleanup();
     for (const key of Object.keys(mock.state)) delete mock.state[key];
+    mock.state.threads = {};
     mock.state.hosts = {
       host_a: { host_id: "host_a", name: "atlas", online: true, harnesses: ["claude_code"] },
     };

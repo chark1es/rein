@@ -1,11 +1,10 @@
 import { useSyncExternalStore } from "react";
 
 import type { ForgeFileDiff, ForgeRepoRef, HarnessKind } from "@/gen";
-import type { ReinClient } from "@/lib/client/client";
 import { activeLocale, i18n } from "@/lib/i18n";
 import type { MachineKey } from "@/lib/store/machines";
 import { storedSetting } from "@/lib/storedSetting";
-import { ForgeApi, mergeDiffPages } from "../store";
+import { ForgeApi, type ForgeRequest, mergeDiffPages } from "../store";
 import { prKey } from "./fingerprint";
 import { type Guide, type GuideStep, guideDraft, guideInstructions, newGuide } from "./guide";
 
@@ -149,7 +148,7 @@ export type GuideWriter = {
  * leaving the page does not lose it, and a failure keeps the guide before it.
  */
 export async function writeGuide(
-  client: Pick<ReinClient, "request">,
+  client: { request: ForgeRequest },
   repo: ForgeRepoRef,
   number: number,
   source: GuideSource,

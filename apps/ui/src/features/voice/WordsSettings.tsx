@@ -72,12 +72,7 @@ function SaveBar({
           {changed ? t("unsavedChanges") : ""}
         </span>
       )}
-      <button
-        type="button"
-        className="q-btn ghost"
-        disabled={saving || !changed}
-        onClick={onReset}
-      >
+      <button type="button" className="q-btn ghost" disabled={saving || !changed} onClick={onReset}>
         {t("reset")}
       </button>
       <button
@@ -117,6 +112,8 @@ function SpellingsForm({ host, path }: { host: string; path: string }) {
             aria-describedby="voice-spellings-hint"
             rows={6}
             spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
             placeholder={t("voice.words.spellingsExample")}
             value={draft}
             disabled={view === null}
@@ -242,6 +239,8 @@ function CleanupGroup({ host }: { host: string }) {
             value={model}
             placeholder={generator?.model}
             spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
             disabled={draft.generator_id === null}
             onChange={(event) => setDraft({ ...draft, model: event.target.value })}
           />

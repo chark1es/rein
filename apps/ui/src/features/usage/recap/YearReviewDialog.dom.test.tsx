@@ -1,5 +1,13 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { UsageReport, UsageTotals } from "@/gen";
@@ -244,11 +252,11 @@ describe("YearReviewDialog", () => {
   });
 
   it("asks only for totals, never by thread or folder", async () => {
+    const atlas = daemon(4);
+    mock.clients.atlas = atlas;
     await open();
     await screen.findByText("30 turns so far in 2026");
-    const asked = (mock.clients.atlas?.request as ReturnType<typeof vi.fn>).mock.calls.map(
-      ([body]) => body as Body,
-    );
+    const asked = atlas.request.mock.calls.map(([body]) => body);
     expect(new Set(asked.map((body) => body.type))).toEqual(
       new Set(["get_usage", "get_usage_prices"]),
     );

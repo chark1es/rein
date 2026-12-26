@@ -67,6 +67,8 @@ export function PrListTools({
     <search className="q-pr-tools">
       <input
         type="search"
+        autoCapitalize="none"
+        autoCorrect="off"
         className="q-input"
         value={refine.query}
         placeholder={t("refine.search")}

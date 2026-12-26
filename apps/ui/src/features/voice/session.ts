@@ -321,8 +321,7 @@ async function transcribeOnHost(
     }
   }
   const type = audio.type || "audio/webm";
-  const extension =
-    ["wav", "mp4", "ogg"].find((candidate) => type.includes(candidate)) ?? "webm";
+  const extension = ["wav", "mp4", "ogg"].find((candidate) => type.includes(candidate)) ?? "webm";
   const file = new File([audio], `dictation.${extension}`, { type });
   const client = getClient();
   const uploader = new AttachmentUploader(client, file);
@@ -400,10 +399,7 @@ export function retryTranscription(
 /** How long a recorder that failed gets to hand over its last data. */
 export const FINAL_DATA_MS = 2_000;
 
-function startHostSession(
-  callbacks: DictationCallbacks,
-  path: string | null,
-): DictationSession {
+function startHostSession(callbacks: DictationCallbacks, path: string | null): DictationSession {
   const out = guard(callbacks);
   let stream: MediaStream | null = null;
   let recorder: MediaRecorder | null = null;

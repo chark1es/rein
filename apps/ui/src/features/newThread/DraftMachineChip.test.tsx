@@ -222,7 +222,7 @@ describe("DraftMachineChip", () => {
   });
 
   it("offers no automatic choice while the setting is off", () => {
-    render(<DraftMachineChip preset={projectDraft} text="" fallback={null} />);
+    render(<DraftMachineChip preset={projectDraft} draft={{ text: "" }} fallback={null} />);
     expect(screen.queryByRole("button", { name: "Most free computer" })).toBeNull();
     expect(screen.getByRole("button", { name: "Studio" }).title).toBe("");
   });
@@ -238,21 +238,25 @@ describe("DraftMachineChip", () => {
       agents: [],
       agents_by: "memory",
     });
-    render(<DraftMachineChip preset={projectDraft} text="fix it" fallback={null} />);
+    render(<DraftMachineChip preset={projectDraft} draft={{ text: "fix it" }} fallback={null} />);
     // Being short of memory moves nothing by itself.
     expect(app.openNewThreadOn).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Studio" }).title).toBe("Load not known");
     fireEvent.click(screen.getByRole("button", { name: "Most free computer" }));
     expect(app.openNewThreadOn).toHaveBeenCalledWith(
       { machine: STUDIO, host: "host_studio", workspace: "/home/me/src/api" },
-      { places: projectDraft.places, project: projectDraft.project, carry: "fix it" },
+      {
+        places: projectDraft.places,
+        project: projectDraft.project,
+        carry: { text: "fix it", references: [] },
+      },
     );
   });
 
   it("still lets the person choose a computer the automatic choice leaves alone", () => {
     setAutomaticMachine(true);
     setMachinePreference(STUDIO, "manual");
-    render(<DraftMachineChip preset={projectDraft} text="" fallback={null} />);
+    render(<DraftMachineChip preset={projectDraft} draft={{ text: "" }} fallback={null} />);
     const studio = screen.getByRole("button", { name: "Studio" });
     expect(studio.title).toBe("Only when you choose it");
     fireEvent.click(screen.getByRole("button", { name: "Most free computer" }));

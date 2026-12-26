@@ -102,7 +102,10 @@ export const TimelineNav = memo(function TimelineNav({
   }, [shown, scroller, locate, entries]);
 
   const limit = compact ? 0 : marksThatFit(height);
-  const marks = useMemo(() => (shown ? timelineMarks(entries, limit) : []), [shown, entries, limit]);
+  const marks = useMemo(
+    () => (shown ? timelineMarks(entries, limit) : []),
+    [shown, entries, limit],
+  );
   if (!shown || (compact && place.atEnd)) return null;
 
   const current = currentEntry(entries, place);
@@ -182,7 +185,6 @@ function Marks({
   };
 
   return (
-    // biome-ignore lint/a11y/noNoninteractiveElementInteractions: arrow keys move between the buttons inside
     <ol
       ref={listRef}
       className="q-timeline-marks"
