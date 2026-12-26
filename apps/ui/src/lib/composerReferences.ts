@@ -309,7 +309,9 @@ if (typeof window !== "undefined") {
     window,
     () => typeof document !== "undefined" && document.visibilityState === "hidden",
     () => {
-      for (const key of [...unstored]) store(key, readReferences(key));
+      for (const key of [...unstored]) {
+        if (areReferencesAsLoaded(key)) store(key, readReferences(key));
+      }
     },
   );
 }

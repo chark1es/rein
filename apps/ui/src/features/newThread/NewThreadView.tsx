@@ -1394,13 +1394,14 @@ export function NewThreadView() {
     const slot = newThreadSlot(boundHost, workspace);
     const { draft, keys } = readSlot(slot);
     if (!isAsLoaded(slot)) {
-      // Another window changed the draft. An empty box shows it; one with
-      // something takes its place, once the stash has what is on screen.
+      // Another window changed the draft. An empty box, or one with a pull
+      // request only, shows it; one with something takes its place, once the
+      // stash has what is on screen.
       const { host: _host, workspace: _workspace, ...words } = session.snapshot();
       const { attachments, references } = draft;
       const mine = { ...words, attachments, references, at: Date.now() };
       const uploading = keys.length > attachments.length;
-      if (!isOccupied({ ...mine, attachments: keys })) {
+      if (!isOccupied({ ...mine, attachments: keys }, mine)) {
         openSlot(slot);
         showDraft(session.reloadSlot());
       } else if (uploading || !pushStash(draftStashKey, mine)) {

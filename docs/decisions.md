@@ -20859,10 +20859,10 @@ not in the app, which trusted only the system's authorities.
     over the other window's. **Start** sends what is on screen. Words and chips that it did not send stay: the chips it
     sent are taken from the list as it is stored by then. `⌘S` puts what is on screen in the stash, and only once
     that has it is the other window's draft gone. When the stash refuses, the slot stays as the other window left it.
-    With an empty box, `⌘S` shows the other window's draft and does nothing else. The one exception is a draft
-    with a pull request: its words belong to its worktree, so Start stops with the same notice.
-  - A window that is hidden or closed writes only what still waits, or what storage refused before, and never
-    over a tray that another window changed.
+    With an empty box, or one with only a pull request, `⌘S` shows the other window's draft and does nothing else. The
+    one exception is a draft with a pull request: its words belong to its worktree, so Start stops with the same notice.
+  - A window that is hidden or closed tries again to store the files and chips that storage refused before, but not
+    where another window changed them since. An edit that still waits to be written goes through, as before.
   - A file that has not reached storage (too large to store before its upload ends, or added a moment ago) is known to
     its own window only.
 - **The box shows what this window does to its slot, by subscription** (`subscribeSlots`). A refused start, a share and

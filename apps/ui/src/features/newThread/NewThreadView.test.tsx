@@ -4871,21 +4871,30 @@ describe("NewThreadView drafts", () => {
         expect(tab.readSlot(here).draft).toEqual(OTHER);
       });
 
-      it.each(all)("%s: the stash chord puts aside what is on screen", async (_what, onScreen) => {
-        putDraft(here, onScreen);
-        await show();
-        replace();
-        await chord();
-        expect(stashed()).toEqual([onScreen]);
-        expect(shown()).toMatchObject({ text: "", pull: null, chips: [] });
-        await show();
-        expect(draft()).toEqual(nothing);
-      });
+      it.each(startable)(
+        "%s: the stash chord puts aside what is on screen",
+        async (_, onScreen) => {
+          putDraft(here, onScreen);
+          await show();
+          replace();
+          await chord();
+          expect(stashed()).toEqual([onScreen]);
+          expect(shown()).toMatchObject({ text: "", pull: null, chips: [] });
+          await show();
+          expect(draft()).toEqual(nothing);
+        },
+      );
 
-      it.each(["nothing", "a prompt"])(
-        "the stash chord in an empty box shows the other tab's draft, with %s stashed",
-        async (what) => {
-          if (what === "a prompt") pushStash(key, { ...mine, at: 1 });
+      it.each([
+        ["an empty box", nothing, []],
+        ["an empty box", nothing, [mine]],
+        ["a box with a pull request only", contents["a pull request only"] as Draft, []],
+        ["a box with a pull request only", contents["a pull request only"] as Draft, [mine]],
+      ])(
+        "the stash chord in %s shows the other tab's draft (stashed: %#)",
+        async (_what, onScreen, waiting) => {
+          for (const draft of waiting) pushStash(key, { ...draft, at: 1 });
+          putDraft(here, onScreen);
           await show();
           replace();
           const before = { ...window.localStorage };
@@ -4898,9 +4907,10 @@ describe("NewThreadView drafts", () => {
           expect(shown().pull).toContain("Pull 8");
           expect(screen.getAllByText("c.png").length).toBeGreaterThan(0);
           expect({ ...window.localStorage }).toEqual(before);
+          expect(stashed()).toEqual(waiting);
           // It is this window's from then on.
           await chord();
-          expect(stashed().at(-1)).toEqual(OTHER);
+          expect(stashed()).toEqual([...waiting, OTHER]);
         },
       );
 
