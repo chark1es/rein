@@ -362,6 +362,40 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     expect(requested("begin_upload")).toBe(0);
   });
 
+  it("follows another tab's tray, and keeps the file only this one has", async () => {
+    const [mine, theirs] = ["ab".repeat(32), "ef".repeat(32)];
+    const names = () => latest?.tasks.map((task) => task.file.name);
+    const keyed = (key: string, id: string): StoredAttachment => ({
+      ...storedRef(id),
+      key,
+      name: `${key}.png`,
+      blob: { id, name: `${key}.png`, mime: "image/png", size: 4 },
+    });
+    seed(TRAY, [keyed("one", ID), keyed("two", mine)]);
+    await load();
+    render(<Probe tray={TRAY} />);
+    expect(names()).toEqual(["one.png", "two.png"]);
+    // Too large to store before it is uploaded: storage does not know it.
+    act(() => void latest?.addFiles([new File([new Uint8Array(800 * 1024)], "large.bin")]));
+    await waitFor(() => expect(stored(TRAY)).toHaveLength(2), SLOW);
+
+    // The other tab took one out, drew on two and added three.
+    seed(TRAY, [keyed("two", theirs), keyed("three", mine)]);
+    const event = new StorageEvent("storage", { key: attachmentStorageKey(TRAY) });
+    act(() => void window.dispatchEvent(event));
+    expect(names()).toEqual(["large.bin", "two.png", "three.png"]);
+    expect(latest?.tasks[1]?.restored?.id).toBe(theirs);
+
+    // Without an event, too: what this tab changes next starts from what is stored.
+    seed(TRAY, [keyed("four", mine)]);
+    act(() => void latest?.addFiles([new File(["x"], "five.txt")]));
+    expect(names()).toEqual(["large.bin", "four.png", "five.txt"]);
+    await waitFor(
+      () => expect(stored(TRAY)?.map((item) => item.name)).toEqual(["four.png", "five.txt"]),
+      SLOW,
+    );
+  });
+
   it("marks a reference the daemon swept as not attached, and forgets it", async () => {
     daemon.swept.add(ID);
     seed(TRAY, [storedRef()]);

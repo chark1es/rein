@@ -26,7 +26,19 @@ const tray = vi.hoisted(() => ({
         world.keep.set(key, resolve);
       }),
   ),
+  /** Answers the wait for the uploads of a share whose draft is gone. */
+  upload: (_done: boolean): void => undefined,
+  prepareSubmission: vi.fn(
+    () =>
+      new Promise((resolve) => {
+        tray.upload = (done) =>
+          resolve(done ? { keys: ["shot.png"], attachments: [{ id: "blob" }] } : null);
+      }),
+  ),
+  takeFiles: vi.fn(() => ({ unpack: vi.fn(), safe: vi.fn() })),
+  clearAttachmentDrafts: vi.fn(),
 }));
+const slots = vi.hoisted(() => ({ addWords: vi.fn(), returnDraft: vi.fn(() => "stashed") }));
 
 vi.mock("@/lib/store/appStore", () => ({
   frontMachine: () => "mac-a",
@@ -45,6 +57,7 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 vi.mock("@/lib/toast", () => ({ pushToast: world.pushToast, dismissToast: world.dismissToast }));
 vi.mock("@/features/attachments/use-attachments", () => tray);
+vi.mock("@/features/drafts/slot", () => slots);
 vi.mock("@/features/demo/demoMode", () => ({ isDemoMode: () => world.demo }));
 vi.mock("@/features/newThread/startableHosts", () => ({
   startableHosts: () => (world.online ? ["host-a"] : []),
@@ -62,6 +75,7 @@ const addText = vi.fn(
       storeDraft = resolve;
     }),
 );
+const SITE = { scope: "new-thread" as const, host: "host-a", target: "~/site" };
 const SHOT = { key: 0, name: "shot.png", mime: "image/png", size: 3 };
 const LOG = { key: 1, name: "build.log", mime: "text/plain", size: 3 };
 
@@ -95,7 +109,7 @@ function pick(): void {
     reason: null,
     selection,
     ready: true,
-    addText,
+    draft: SITE,
   });
 }
 
@@ -109,6 +123,7 @@ beforeEach(() => {
   world.listeners.clear();
   world.keep.clear();
   world.openNewThread.mockImplementation(() => chooserOpened());
+  slots.addWords.mockImplementation((_draft: unknown, text: string) => addText(text));
   resetShareFlow();
 });
 
@@ -176,6 +191,76 @@ describe("a share from another app", () => {
     reportChooser({ kind: "dismissed" });
     await vi.advanceTimersByTimeAsync(ASK_AGAIN_MS);
     await again;
+  });
+
+  describe("whose files are still being read when the project is picked", () => {
+    let read: () => void = () => undefined;
+    const slow = () => {
+      const bridge = inbox([share({ text: "a note", files: [SHOT] })]);
+      bridge.read.mockImplementation(
+        (_share, file) =>
+          new Promise((resolve) => {
+            read = () => resolve(new File(["abc"], file.name, { type: file.mime }));
+          }),
+      );
+      return bridge;
+    };
+
+    it("shows nothing of it before all of it is there", async () => {
+      const done = receiveShares(slow());
+      await settled();
+      pick();
+      await settled();
+      expect(addText).not.toHaveBeenCalled();
+      expect(tray.addAttachmentFiles).not.toHaveBeenCalled();
+      read();
+      await done;
+      expect(slots.addWords).toHaveBeenCalledExactlyOnceWith(SITE, "a note");
+      expect(tray.addAttachmentFiles).toHaveBeenCalledOnce();
+    });
+
+    it("goes whole to the draft's stash once another draft is on screen", async () => {
+      const bridge = slow();
+      const done = receiveShares(bridge);
+      await settled();
+      pick();
+      await settled();
+      // The same project, for a pull request now.
+      pick();
+      read();
+      await done;
+      expect(addText).not.toHaveBeenCalled();
+      expect(tray.addAttachmentFiles.mock.calls.map(([key]) => key)).not.toContain("tray-site");
+      expect(slots.returnDraft).not.toHaveBeenCalled();
+      tray.upload(true);
+      await settled();
+      expect(slots.returnDraft).toHaveBeenCalledExactlyOnceWith(
+        SITE,
+        expect.objectContaining({ text: "a note", attachments: [{ id: "blob" }] }),
+      );
+      expect(titles()).toContain("What you shared is in the stash of the project you picked");
+      // The shell lets go once the stash is stored, as with a refused start.
+      expect(bridge.wordsDone).not.toHaveBeenCalled();
+      expect(bridge.fileDone).not.toHaveBeenCalled();
+    });
+
+    it("stays with the shell when its files cannot be uploaded for the stash", async () => {
+      const bridge = slow();
+      const done = receiveShares(bridge);
+      await settled();
+      pick();
+      await settled();
+      resetCaptureSlots();
+      read();
+      await done;
+      tray.upload(false);
+      await settled();
+      expect(slots.returnDraft).not.toHaveBeenCalled();
+      expect(titles()).toContain("What you shared was not added");
+      expect(bridge.wordsDone).not.toHaveBeenCalled();
+      expect(bridge.fileDone).not.toHaveBeenCalled();
+      expect(bridge.discard).not.toHaveBeenCalled();
+    });
   });
 
   it("is asked about once, though the shell lists it until its files are stored", async () => {

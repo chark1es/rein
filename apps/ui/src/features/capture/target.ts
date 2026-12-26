@@ -13,8 +13,8 @@
 import { useEffect } from "react";
 
 import { type ChooserOutcome, onChooserOutcome } from "@/features/newThread/chooserOutcome";
-import { useLatest } from "@/hooks/use-latest";
 import type { ReinClient } from "@/lib/client/client";
+import { type DraftTarget, normalizeWorkspace } from "@/lib/drafts";
 import { hostEnabled } from "@/lib/host-switch";
 import {
   type AppState,
@@ -50,12 +50,8 @@ export type CaptureSlot = {
    * placeholder its first render has). Absent means ready.
    */
   ready?: boolean;
-  /**
-   * The New thread draft only: puts words under what its box holds (a share,
-   * ADR-270). Resolves once that draft is stored, or was sent or emptied;
-   * never while storage refuses it.
-   */
-  addText?: (text: string) => Promise<void>;
+  /** The New thread draft only: where it is, for a share's words (ADR-270). */
+  draft?: DraftTarget;
 };
 
 /** A capture bound to its draft and computer when it started. */
@@ -104,15 +100,11 @@ export function useCaptureSlot(
   active: boolean,
   enabled: boolean,
   reason: string | null,
-  draft: {
-    selection: object | null;
-    ready: boolean;
-    addText: (text: string) => Promise<void>;
-  } | null = null,
+  draft: { selection: object | null; ready: boolean; workspace: string } | null = null,
 ): void {
   const selection = draft?.selection;
   const ready = draft?.ready;
-  const addText = useLatest(draft?.addText);
+  const workspace = draft?.workspace;
   useEffect(() => {
     if (!active) return;
     return registerCaptureSlot({
@@ -122,9 +114,11 @@ export function useCaptureSlot(
       reason,
       ...(selection !== undefined ? { selection } : {}),
       ...(ready !== undefined ? { ready } : {}),
-      ...(addText.current ? { addText: async (text: string) => addText.current?.(text) } : {}),
+      ...(workspace !== undefined
+        ? { draft: { scope: "new-thread", host, target: normalizeWorkspace(workspace) } }
+        : {}),
     });
-  }, [trayKey, host, active, enabled, reason, selection, ready]);
+  }, [trayKey, host, active, enabled, reason, selection, ready, workspace]);
 }
 
 /**

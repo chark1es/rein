@@ -829,6 +829,8 @@
     "waiting": "What you shared is kept",
     "waitingBody": "Connect to a computer to pick a project for it.",
     "notAdded": "What you shared was not added",
+    "inDraft": "What you shared is in the draft of the project you picked",
+    "inStash": "What you shared is in the stash of the project you picked",
     "choose": "Pick a project",
     "leftOut_one": "{{count, number}} shared item was not added",
     "leftOut_other": "{{count, number}} shared items were not added",

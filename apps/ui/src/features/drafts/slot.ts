@@ -5,7 +5,9 @@
  * a draft goes through here, so none of them is left behind.
  *
  * Two drafts never mix. Where one is already, the one that arrives is kept
- * apart, and the caller says where.
+ * apart, and the caller says where. Another tab has the same slots, so what is
+ * there is read from storage each time, and an open composer shows the slot by
+ * subscription (`subscribeDraftChanges` and the two like it).
  */
 import { newThreadTrayKey, threadTrayKey } from "@/features/attachments/persistence";
 import {
@@ -27,6 +29,7 @@ import {
   type DraftTarget,
   drafts,
   normalizeWorkspace,
+  sameRevision,
 } from "@/lib/drafts";
 import {
   type Draft,
@@ -63,6 +66,10 @@ export type SlotDraft = {
   keys: readonly string[];
 };
 
+/** A draft that is under way, with who waits for it. */
+export type TakenDraft = Draft & { receipt: DraftReceipt };
+
+/** The slot's draft as every tab has it: each part is read from storage. */
 export function readSlot(slot: DraftSlot): SlotDraft {
   const { revision, ...words } = drafts.slots.read(slot);
   const { keys, attachments } = readTray(trayOf(slot));
@@ -77,14 +84,23 @@ export function isSlotOccupied(slot: DraftSlot, next?: Draft): boolean {
 }
 
 /**
- * Takes `taken` out of its slot; what came since stays. Whoever waits for the
- * words or the files waits on, until the draft's receipt says they are safe
- * or it is put somewhere.
+ * Takes the whole draft `held` out of its slot. Null, with nothing changed,
+ * when the slot has another one by now, in this tab or another: its words,
+ * mode and pull request (one revision), its files and its chips are compared.
  */
-export function takeDraft(
-  slot: DraftSlot,
-  { draft, revision, keys }: SlotDraft,
-): Draft & { receipt: DraftReceipt } {
+export function takeDraft(slot: DraftSlot, held: SlotDraft): TakenDraft | null {
+  const now = readSlot(slot);
+  const parts = ({ keys, draft }: SlotDraft) => JSON.stringify([keys, draft.references]);
+  const same = sameRevision(now.revision ?? null, held.revision ?? null);
+  return same && parts(now) === parts(held) ? takeSent(slot, held) : null;
+}
+
+/**
+ * Takes what a start sent out of its slot, part by part; what came since
+ * stays. Whoever waits for the words or the files waits on, until the draft's
+ * receipt says they are safe or it is put somewhere.
+ */
+export function takeSent(slot: DraftSlot, { draft, revision, keys }: SlotDraft): TakenDraft {
   const words = revision === undefined ? () => undefined : drafts.slots.takeWaits(slot, revision);
   if (revision !== undefined) drafts.slots.clearIfRevision(slot, revision);
   const files = takeFiles(trayOf(slot), keys);
@@ -105,7 +121,10 @@ export function takeDraft(
 /** Makes `draft` the slot's. The caller has seen that no other one is there. */
 export function putDraft(slot: DraftSlot, draft: Draft): void {
   const { receipt, attachments, references } = draft;
-  const revision = drafts.slots.write(slot, draft);
+  const parts = attachments.length + references.length > 0;
+  const revision = drafts.slots.write(slot, draft, parts);
+  // At once, like the other parts: another tab finds all of it or none.
+  drafts.flush();
   writeReferences(chipsOf(slot), references);
   if (receipt) receipt.unpack(trayOf(slot));
   // Files that were in a stored stash come back by reference.
@@ -147,8 +166,9 @@ export function setAside(slot: DraftSlot, options?: { below?: boolean }): boolea
   const held = readSlot(slot);
   if (held.draft.attachments.length < held.keys.length) return false;
   if (!pushStash(slotStashKey(slot), { ...held.draft, at: Date.now() }, options)) return false;
-  takeDraft(slot, held).receipt.safe();
-  return true;
+  const taken = takeDraft(slot, held);
+  taken?.receipt.safe();
+  return taken !== null;
 }
 
 /**

@@ -170,6 +170,9 @@ export function useComposerBox(initial: string | (() => string)) {
     history.current = place;
     setText(value);
   }, []);
+  const keepDraft = useCallback((draft: string) => {
+    history.current = { ...history.current, draft };
+  }, []);
   return useMemo(
     () => ({
       text,
@@ -178,8 +181,10 @@ export function useComposerBox(initial: string | (() => string)) {
       show,
       showRecalled,
       closeRecall,
+      /** The draft that comes back after an open recall is this one now. */
+      keepDraft,
     }),
-    [text, show, showRecalled, closeRecall],
+    [text, show, showRecalled, closeRecall, keepDraft],
   );
 }
 

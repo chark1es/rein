@@ -221,7 +221,8 @@ export function keepStash(key: string, stash: PromptStash): boolean {
 }
 
 /**
- * Puts a prompt aside, below the newest one with `below`. True only when this
+ * Puts a prompt aside, below the newest one with `below` (which is about to
+ * leave the list, so its place counts as free). True only when this
  * device's storage has it, so a caller may then clear the composer. False,
  * keeping everything as it was, when it is empty, the list is full, or
  * storage refuses it: the page's memory alone would lose what a stored draft
@@ -231,7 +232,7 @@ export function pushStash(key: string, stash: PromptStash, { below = false } = {
   // What waits for storage is older, and says that this one would not fit.
   if (!isOccupied(stash) || !storeHeld(key)) return false;
   const count = readStashes(key).length;
-  if (count >= MAX_STASHES) return false;
+  if (count >= MAX_STASHES + (below ? 1 : 0)) return false;
   return insert(key, stash, below ? Math.max(0, count - 1) : count);
 }
 

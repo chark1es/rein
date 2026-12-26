@@ -77,7 +77,11 @@ const stashes = () =>
   stash
     .readStashes(slot.slotStashKey(here))
     .map(({ at: _at, receipt: _receipt, ...draft }) => draft);
-const take = () => slot.takeDraft(here, slot.readSlot(here));
+const take = () => {
+  const taken = slot.takeDraft(here, slot.readSlot(here));
+  if (!taken) throw new Error("the slot changed");
+  return taken;
+};
 const settle = () => new Promise((resolve) => setTimeout(resolve));
 
 beforeEach(async () => {
@@ -255,6 +259,129 @@ describe.each(CONTENTS)("a draft with %s", (what, draft) => {
     await restart();
     expect(now()).toEqual({ ...draft, text });
   });
+});
+
+describe.each(CONTENTS)("two tabs, and a draft with %s", (_what, draft) => {
+  /** The tab that is not `slot`: a store of its own over the same storage. */
+  let other: Slot;
+  beforeEach(async () => {
+    // This one has looked at the slot before, and remembers that it was empty.
+    expect(now()).toEqual(nothing);
+    const mine = [slot, stash] as const;
+    await restart();
+    other = slot;
+    [slot, stash] = mine;
+  });
+
+  it("finds what the other one put there, before any event", () => {
+    other.putDraft(here, draft);
+    expect(slot.isSlotOccupied(here)).toBe(true);
+    expect(now()).toEqual(draft);
+    expect(slot.isDraftStored(here, draft)).toBe(true);
+  });
+
+  it("takes nothing once the other one has put another draft there", async () => {
+    slot.putDraft(here, draft);
+    const held = slot.readSlot(here);
+    other.takeDraft(here, other.readSlot(here))?.receipt.safe();
+    expect(slot.takeDraft(here, held)).toBeNull();
+    expect(now()).toEqual(nothing);
+    other.putDraft(here, OTHER);
+    expect(slot.takeDraft(here, held)).toBeNull();
+    expect(now()).toEqual(OTHER);
+    await restart();
+    expect(now()).toEqual(OTHER);
+  });
+
+  it("stashes what is there, not what it remembers", async () => {
+    slot.putDraft(here, draft);
+    slot.readSlot(here);
+    other.setAside(here);
+    other.putDraft(here, OTHER);
+    expect(slot.setAside(here)).toBe(true);
+    expect(stashes()).toEqual([draft, OTHER]);
+    await restart();
+    expect(now()).toEqual(nothing);
+    expect(stashes()).toEqual([draft, OTHER]);
+  });
+
+  it("keeps a refused start apart from the other one's draft", () => {
+    slot.putDraft(here, draft);
+    const sent = take();
+    other.putDraft(here, OTHER);
+    expect(slot.returnDraft(here, sent)).toBe("stashed");
+    expect(now()).toEqual(OTHER);
+    expect(stashes()).toEqual([draft]);
+  });
+
+  it("brings a stashed draft back beside the other one's pull request", () => {
+    slot.putDraft(here, draft);
+    slot.setAside(here);
+    const alone = { ...nothing, pull: pr(8) };
+    other.putDraft(here, alone);
+    slot.bringBack(here);
+    expect(now()).toEqual(draft);
+    expect(stashes()).toEqual([alone]);
+  });
+
+  it("does not write an edit that waits into the other one's draft", async () => {
+    const { drafts } = await import("@/lib/drafts");
+    // `other` loaded last, so this store is its: the roles are the other way round.
+    drafts.writeNewThreadDraft("h", here.target, "typed a moment ago", { pull: pr(9) });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    slot.putDraft(here, draft);
+    drafts.flush();
+    expect(now()).toEqual(draft);
+    expect(other.readSlot(here).draft).toEqual(draft);
+  });
+});
+
+it("reads a draft as the release before this one stored it, in all its parts", async () => {
+  const target = encodeURIComponent(here.target);
+  const put = (key: string, value: unknown) =>
+    window.localStorage.setItem(key, JSON.stringify(value));
+  put(`rein.draft.v2.new-thread.h.${target}`, {
+    text: "words",
+    pickedMode: "plan",
+    updatedAt: Date.now(),
+    nonce: "before",
+  });
+  put(`rein.composer-refs.v1.new-thread.h.${target}`, [chip("thr_a")]);
+  const { id, name, mime, size } = file("a");
+  const tray = encodeURIComponent(`new-thread:h\u001f${here.target}`);
+  put(`rein.attachments.v1.${tray}`, {
+    updatedAt: Date.now(),
+    // The second as the first builds with trays stored it, without an id.
+    items: [
+      { key: "att-1", name, mime, size, blob: { id, name, mime, size } },
+      { ...file("b"), blob: file("b") },
+    ],
+  });
+  const before: Draft = {
+    text: "words",
+    pickedMode: "plan",
+    attachments: [file("a"), file("b")],
+    references: [chip("thr_a")],
+  };
+  expect(now()).toEqual(before);
+  expect(now()).toEqual(before);
+  expect(slot.setAside(here)).toBe(true);
+  await restart();
+  expect(now()).toEqual(nothing);
+  slot.bringBack(here);
+  expect(now()).toEqual(before);
+});
+
+it("changes places with a pull request also when the stash is full (ADR-270)", () => {
+  const key = slot.slotStashKey(here);
+  for (let at = 0; at < stash.MAX_STASHES; at += 1) {
+    stash.pushStash(key, { ...nothing, text: `kept ${at}`, at });
+  }
+  const alone = { ...nothing, pull: pr(8) };
+  slot.putDraft(here, alone);
+  expect(slot.bringBack(here)).toMatchObject({ text: `kept ${stash.MAX_STASHES - 1}` });
+  expect(stashes()).toHaveLength(stash.MAX_STASHES);
+  expect(stashes().at(-1)).toEqual(alone);
 });
 
 describe("who waits for a draft's words", () => {

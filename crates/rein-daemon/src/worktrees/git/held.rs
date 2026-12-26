@@ -144,7 +144,10 @@ fn environment_through(dir: &Path, admin: Option<&Path>) -> Result<HeldEnvironme
     let var = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
     let place = Place {
         root: held_root(&dir).unwrap_or(&dir),
-        home: var("HOME").or_else(|| var("USERPROFILE").filter(|_| cfg!(windows))),
+        // A service's account can name one that does not exist.
+        home: var("HOME")
+            .or_else(|| var("USERPROFILE").filter(|_| cfg!(windows)))
+            .filter(|home| Path::new(home).is_dir()),
         windows: cfg!(windows),
     };
     let own = overrides(&entries(&listed), &place);
@@ -230,6 +233,16 @@ impl Entry {
             None => format!("{}.{variable}", self.section),
         }
     }
+
+    /// The setting, whichever of its names is written: git reads
+    /// `gpg.openpgp.program` and the older `gpg.program` as one, and the last
+    /// of the two counts.
+    fn setting(&self) -> String {
+        match self.key(&self.variable) {
+            key if key == "gpg.openpgp.program" => "gpg.program".to_owned(),
+            key => key,
+        }
+    }
 }
 
 fn entries(listed: &[u8]) -> Vec<Entry> {
@@ -274,7 +287,7 @@ fn overrides(entries: &[Entry], place: &Place) -> Overrides {
     let mut effective: Vec<&Entry> = entries
         .iter()
         .rev()
-        .filter(|entry| seen.insert(entry.key(&entry.variable)))
+        .filter(|entry| seen.insert(entry.setting()))
         .collect();
     effective.reverse();
     for entry in effective {
@@ -316,13 +329,18 @@ fn overrides(entries: &[Entry], place: &Place) -> Overrides {
                     set("ssh.variant".to_owned(), variant);
                 }
             }
-            ("core", "editor" | "alternaterefscommand")
-            | ("sequence", "editor")
-            | ("trailer", "cmd" | "command")
+            ("core", "editor" | "alternaterefscommand") | ("sequence", "editor")
                 if !value.is_empty() =>
             {
                 set(key(), &place.at_home(value));
             }
+            // This one often asks git about the commit.
+            ("trailer", "cmd" | "command") if !value.is_empty() => {
+                let repository = r#"export GIT_DIR="$(git rev-parse --absolute-git-dir)""#;
+                set(key(), &format!("{repository}; {}", place.at_home(value)));
+            }
+            // An empty one forgets those before it.
+            ("gc", "recentobjectshook") if !value.is_empty() => set(key(), ""),
             // Git splits this one into words itself.
             ("gpg", "defaultkeycommand") if !value.is_empty() => {
                 let start = r#"cd "$1" || exit; shift; exec "$@""#;
@@ -401,8 +419,9 @@ const PLAIN_DIFF: &str = r#"f() { [ $# -lt 7 ] || git --no-pager diff --no-index
 /// takes whatever comes from such a command for text.
 const PLAIN_TEXT: &str = r#"f() { if [ ! -s "$1" ] || LC_ALL=C grep -qI "" "$1"; then cat "$1"; else echo "binary, $(cksum < "$1")"; fi; }; f"#;
 
-/// Merges a file as git does without a driver.
-const PLAIN_MERGE: &str = "git merge-file --marker-size=%L %A %O %B";
+/// Merges a file as git does without a driver. A binary one is a conflict in
+/// that file, too: from 129 on, git gives up on the whole merge.
+const PLAIN_MERGE: &str = "git merge-file --marker-size=%L %A %O %B || exit 1";
 
 /// Whether git reads the value of a `pager.<command>` as yes or no.
 fn is_bool(value: &str) -> bool {
@@ -545,13 +564,16 @@ impl Place<'_> {
         }
     }
 
-    /// The person's `PATH` without what is relative or in the checkout, or
-    /// `None` when there is nothing of that in it.
+    /// The person's `PATH` without what is relative, in the checkout or no
+    /// text, or `None` when there is nothing of that in it.
     fn path_elsewhere(&self, path: &std::ffi::OsStr) -> Option<String> {
         let all: Vec<PathBuf> = std::env::split_paths(path).collect();
         let kept: Vec<&PathBuf> = all
             .iter()
-            .filter(|entry| entry.is_absolute() && !self.is_inside(&entry.to_string_lossy()))
+            .filter(|entry| {
+                let text = entry.to_str();
+                entry.is_absolute() && text.is_some_and(|path| !self.is_inside(path))
+            })
             .collect();
         (kept.len() < all.len())
             .then(|| std::env::join_paths(kept).ok()?.into_string().ok())
@@ -712,6 +734,7 @@ mod tests {
             ("core.pager", "delta --dark", "cat"),
             ("pager.diff", "./tools/pager", "cat"),
             ("interactive.difffilter", "delta --color-only", "cat"),
+            ("gc.recentobjectshook", "./tool", ""),
         ] {
             assert_eq!(
                 overridden(&[(key, value)]),
@@ -821,6 +844,19 @@ mod tests {
         assert_eq!(taken(&signers("./gpg", "gpg2")), Overrides::default());
         let out = taken(&signers("gpg2", "./gpg"));
         assert_eq!(out.config, pairs(&[("gpg.program", "false")]));
+        // Two names of one setting, and two settings of their own.
+        let (old, new) = ("gpg.program", "gpg.openpgp.program");
+        for (first, second) in [(old, new), (new, old)] {
+            let replaced = [(first, "./gpg"), (second, "/usr/bin/gpg2")];
+            assert_eq!(taken(&replaced), Overrides::default(), "{second}");
+            let out = taken(&[(first, "/usr/bin/gpg2"), (second, "./gpg")]);
+            assert_eq!(out.config, pairs(&[(second, "false")]));
+            assert_eq!(out.left_out, [second]);
+        }
+        for other in ["gpg.ssh.program", "gpg.x509.program"] {
+            let out = taken(&[(other, "./sign"), (new, "/usr/bin/gpg2")]);
+            assert_eq!(out.config, pairs(&[(other, "false")]));
+        }
         let lfs = "git-lfs filter-process";
         let filters = |first, second| [("filter.x.process", first), ("filter.x.process", second)];
         assert_eq!(overridden(&filters("./x", lfs)), []);
@@ -1101,6 +1137,24 @@ mod tests {
             assert!(Path::new(&ran[2]).is_absolute(), "{ran:?}");
         }
 
+        /// A trailer's command finds the repository from the home folder.
+        #[test]
+        fn a_trailer_can_ask_git_about_the_commit() {
+            let tried = Tried::new();
+            tried.run(&["commit", "-q", "--allow-empty", "-m", "first"]);
+            tried.run(&["config", "trailer.see.key", "See"]);
+            let show = "git show -s --format=%s";
+            tried.run(&["config", "trailer.see.cmd", show]);
+            let mut commit = vec!["commit", "-q", "--allow-empty", "-m", "second"];
+            commit.extend(["--trailer", "see=HEAD"]);
+            tried.held(&commit, "");
+            let body = ["log", "-1", "--format=%B"];
+            let body = git::run(&tried.path("fork"), body).expect("log");
+            assert!(format!("{body:?}").contains("See: first"), "{body:?}");
+            tried.run(&["config", "trailer.see.cmd", "./tool"]);
+            tried.held(&commit, "");
+        }
+
         #[test]
         fn a_signer_of_the_checkout_does_not_sign() {
             let tried = Tried::new();
@@ -1112,6 +1166,42 @@ mod tests {
             git::run(&tried.path("fork"), ["rev-parse", "HEAD"]).expect_err("no commit");
             let held = environment(&tried.path("fork")).expect("environment");
             assert_eq!(held.left_out, ["gpg.program"]);
+            // The newer name of the setting, after the older one.
+            tried.run(&["config", "gpg.openpgp.program", &tried.own("stand-in")]);
+            assert!(!tried.held(&sign, "").is_empty(), "the later one signs");
+        }
+
+        /// A binary file with a driver is a conflict in that file, and what is
+        /// under way goes on.
+        #[test]
+        fn a_binary_conflict_does_not_end_a_merge() {
+            for (how, state) in [
+                (&["merge", "side"][..], "MERGE_HEAD"),
+                (&["cherry-pick", "side"], "CHERRY_PICK_HEAD"),
+                (&["rebase", "side"], "REBASE_HEAD"),
+            ] {
+                let tried = Tried::new();
+                let at = tried.path("fork");
+                let commit = |bytes: &[u8], other: &str| {
+                    std::fs::write(at.join("x.bin"), bytes).expect("binary");
+                    std::fs::write(at.join(other), other).expect("text");
+                    tried.run(&["add", "."]);
+                    tried.run(&["commit", "-q", "-m", other]);
+                };
+                std::fs::write(at.join(".gitattributes"), "*.bin merge=own\n").expect("attributes");
+                tried.run(&["config", "merge.own.driver", "./tool %A"]);
+                commit(b"a\0b", "base");
+                tried.run(&["checkout", "-q", "-b", "side"]);
+                commit(b"a\0side", "theirs");
+                tried.run(&["checkout", "-q", "main"]);
+                commit(b"a\0main", "ours");
+                tried.held(how, "");
+                let show = |args: &[&str]| format!("{:?}", git::run(&at, args).expect("git"));
+                let status = show(&["status", "--porcelain"]);
+                assert!(status.contains("UU x.bin"), "{how:?}: {status}");
+                show(&["rev-parse", "--verify", state]);
+                assert!(at.join("theirs").exists(), "{how:?} took the other files");
+            }
         }
 
         /// Real git goes on with each value that takes another one's place.

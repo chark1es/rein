@@ -41,7 +41,7 @@ function clearSubmitted(
     { scope: "new-thread", host, target: slotWorkspace },
     revision,
   );
-  session.reloadSlot();
+  session.sync();
   return cleared;
 }
 
@@ -75,7 +75,8 @@ describe("NewThreadDraftSession", () => {
     other.flush();
     first.pickMode("full_access");
     store.flush();
-    expect(first.reloadSlot().text).toBe("new");
+    expect(first.sync()).toBe(true);
+    expect(first.snapshot().text).toBe("new");
     expect(first.snapshot().pickedMode).toBeUndefined();
   });
 
@@ -316,7 +317,12 @@ describe("NewThreadDraftSession", () => {
     dialog.adoptHost("host_a");
     dialog.setText("typed in the dialog");
 
-    expect(session.reloadSlot().text).toBe("typed in the dialog");
+    // Typed over words that nobody here has seen: they are shown instead.
+    expect(session.setText("in the dialog, more")).toBe(false);
+    expect(session.sync()).toBe(true);
+    expect(session.snapshot().text).toBe("typed in the dialog");
+    expect(session.setText("and on")).toBe(true);
+    expect(session.sync()).toBe(false);
   });
 
   it("sends the visible text to the folder on screen without moving it", () => {

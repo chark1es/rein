@@ -458,7 +458,7 @@ describe("draft store", () => {
     const tabA = createDraftStore(storage, {
       now: () => 5,
       nonce: "tab-a",
-      onAdopt: (change) => changes.push(change),
+      onChange: (change) => changes.push(change),
     });
     const tabB = createDraftStore(storage, { now: () => 9, nonce: "tab-b" });
 
@@ -474,6 +474,38 @@ describe("draft store", () => {
     expect(changes).toHaveLength(1);
     expect(changes[0]?.text).toBe("newer");
     expect(changes[0]?.revision).toEqual({ updatedAt: 9, nonce: "tab-b" });
+  });
+
+  it("shows another tab's later draft over an edit that waits, wherever it is read", () => {
+    const storage = memoryStorage();
+    const changes: DraftChange[] = [];
+    const onChange = (change: DraftChange) => void changes.push(change);
+    const tabA = createDraftStore(storage, { now: () => 5, nonce: "tab-a", onChange });
+    const tabB = createDraftStore(storage, { now: () => 9, nonce: "tab-b" });
+    tabA.writeThreadDraft("host_a", "thread_1", "waits");
+    tabB.writeThreadDraft("host_a", "thread_1", "newer");
+    tabB.flush();
+    expect(tabA.readThreadDraft("host_a", "thread_1")).toBe("newer");
+    expect(changes.map((change) => change.text)).toEqual(["newer"]);
+
+    // The event says which of the two counts, and does not wait for a flush.
+    tabA.writeThreadDraft("host_a", "thread_1", "waits again");
+    const key = threadKey("host_a", "thread_1");
+    expect(tabA.applyStorageEvent(key, storage.getItem(key))).toBeNull();
+    expect(storedText(storage, key)).toBe("waits again");
+  });
+
+  it("takes the older words out with those that a full storage refused", () => {
+    const storage = memoryStorage();
+    const store = createDraftStore(storage);
+    store.writeThreadDraft("host_a", "thread_1", "stored");
+    store.flush();
+    storage.setItem = () => {
+      throw new DOMException("full", "QuotaExceededError");
+    };
+    const revision = store.writeThreadDraft("host_a", "thread_1", "stored, and more");
+    expect(store.clearThreadDraftIfRevision("host_a", "thread_1", revision)).toBe(true);
+    expect(store.readThreadDraft("host_a", "thread_1")).toBe("");
   });
 
   it("reads the text and its revision together", () => {
@@ -572,7 +604,8 @@ describe("draft store", () => {
     expect(data.has(key)).toBe(true);
 
     // Another tab saves newer text before the removal can be retried.
-    data.set(key, JSON.stringify({ text: "newer", updatedAt: 9_999_999_999, nonce: "tab-b" }));
+    const updatedAt = (revision?.updatedAt ?? 0) + 1;
+    data.set(key, JSON.stringify({ text: "newer", updatedAt, nonce: "tab-b" }));
     failRemove = false;
     store.flush();
 

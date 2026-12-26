@@ -302,7 +302,9 @@ configures anything by itself
 - **Your own git settings** work as far as they cannot lead into the checkout:
   - Credential helpers, `core.sshCommand` and your editor run from your home folder. One that is a relative path, such as
     `./tools/ssh`, finds nothing there.
-  - External diffs, textconv, merge drivers and pagers are off: you see git's plain output.
+  - External diffs, textconv, merge drivers and pagers are off: you see git's plain output. With an external diff
+    configured, take a patch to save with `git diff --no-ext-diff`: the headers of the plain `git diff` name a
+    temporary file.
   - `gpg.program`, `core.askPass` and `core.gitProxy` need a full path or a bare name in your `PATH`. The thread tells
     you when one is left out; with a signing program left out, a signed commit fails.
 - **The agent** starts without the project's own configuration: its settings, hooks, permission rules,

@@ -1295,11 +1295,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    */
   const toggleStash = () => {
     if (editing || sending) return;
-    const sayNotStashed = () => {
+    const sayNotStashed = (uploading = false) => {
       const full = readStashes(draftStashKey).length >= MAX_STASHES;
       pushToast({
         variant: "error",
-        title: full ? t("stash.full", { count: MAX_STASHES }) : t("stash.failed"),
+        title: uploading
+          ? t("stash.files")
+          : full
+            ? t("stash.full", { count: MAX_STASHES })
+            : t("stash.failed"),
       });
     };
     /** The box follows the thread's stored draft. */
@@ -1322,7 +1326,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (action === "none") return;
     if (action === "stash") {
       if (setAside(draftSlot)) showStored();
-      else sayNotStashed();
+      else sayNotStashed(keys.length > draft.attachments.length);
       return;
     }
     const saved = bringBack(draftSlot);

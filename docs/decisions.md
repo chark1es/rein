@@ -20406,12 +20406,12 @@ checkout of something else.
   background that was refused, a move to another computer. **Work on this PR** puts it there once, and so
   taking it out lasts.
 - **A prompt and its pull request are one**, with the files and chips beside them (ADR-270 has the rule for a whole
-  draft). A draft that is there, be it only a pull request without words, is changed by none that arrives.
+  draft). A draft that is there, be it only a pull request without words, is changed by none that moves here.
   - One that moves to a computer with a draft for that project stays where it was, and says so.
   - **Work on this PR** and a stashed prompt take the place of the draft that is there, which goes to the stash
-    first, whole. When the stash cannot take it, nothing changes and rein says why. rein's own prompt for
-    another pull request, as the button left it, is replaced without that. While the draft that is there is
-    starting, the button changes nothing and says so.
+    first, whole. When the stash cannot take it, nothing changes and rein says why. Another pull request as rein
+    left it, with the button's own prompt or, after a start in the background, with none, is nobody's work: **Work on
+    this PR** replaces it without that. While the draft that is there is starting, the button changes nothing and says so.
   - Of the same pull request at the same commit there is one draft: the button leaves the one that is there.
     At another commit it is another pull request.
 - **A computer that cannot start on one waits.** Where rein is too old for it, the draft keeps it and Start waits: an
@@ -20445,17 +20445,24 @@ checkout of something else.
       set and a program that starts another one find nothing of the fork's. Git gives these to a shell and
       adds its arguments at the end, so the last command still gets them. Helpers are written again as a whole
       list, each kind (`!command`, a path, the end of a name) as the command git makes of it, and an empty one
-      still forgets those before it. Git tells by the first word how to talk to an ssh, so for `ssh`, `plink` and
+      still forgets those before it. A trailer's command often asks git about the commit, so it gets `GIT_DIR`. An editor
+      has that from git, and a git started in it takes the home folder for the work tree. Git tells by the first word how to talk to an ssh, so for `ssh`, `plink` and
       `tortoiseplink` rein sets `ssh.variant`, unless the person did.
     - A filter other than Git LFS, `diff.external`, a diff driver's command or textconv, a merge driver, a hook, the
       file monitor, every pager and `interactive.diffFilter` work on the checkout's files or are not needed. They are
       off, wherever they point. In their place comes what git does without them. A binary file with a textconv shows
-      as one line. `merge.<name>.driver = true` stays.
+      as one line. `merge.<name>.driver = true` stays. `gc.recentObjectsHook` is off, too, where git reads an empty value
+      as none (2.56 does).
     - `core.askPass`, `gpg.program` and its variants, `core.gitProxy` and a remote's `uploadpack` and `receivepack`
       name a program. An absolute path outside the checkout stays, and so does a bare name, which is found through
       the entries of `PATH` that are absolute and outside. Anything else is left out: no prompt, no signature (and so
       no commit), no proxy, git's own name. A row in the thread says once which settings those are and what to write.
-    - Git takes the last value of a setting that is there more than once, so that one is looked at. The helpers
+    - Not covered, each only with a relative path of the person's own: a Git LFS extension
+      (`lfs.extension.<name>.clean`); `difftool.<tool>.cmd`, `mergetool.<tool>.cmd` and `!` aliases, when the agent
+      types that command; and the variables `GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_EDITOR`, `GIT_SSH` and `GIT_ASKPASS`,
+      which win over the settings.
+    - Git takes the last value of a setting that is there more than once, so that one is looked at. `gpg.program` and
+      `gpg.openpgp.program` are two names of one setting. The helpers
       add up, the first proxy that fits wins, and a pager's `false` does not forget the command before it.
   - *The harness does without the project's configuration*: settings, hooks, permission rules, plugins, MCP
     servers, commands, agents and environment. `SessionSpec::foreign` says so for every start, since a thread,
@@ -20805,10 +20812,22 @@ not in the app, which trusted only the system's authorities.
   box. In a full or blocked storage they are on the screen alone, so the inbox keeps its copy until a later save
   lands.
 - **A draft is one value** (`features/drafts/slot.ts`): its words, permission mode, pull request with the commit, files
-  and chips, and the receipts of whoever waits for it. Each part keeps its own store. One function says whether a slot
+  and chips, and the receipts of whoever waits for it. One function says whether a slot
   has a draft (`isOccupied`), one takes all of it out (`takeDraft`), one puts all of it in (`putDraft`), and one compares
   what is stored with what should be (`isDraftStored`). A start and its refusal, the stash, a move, **Work on this PR**
-  and a share's words all go through them. A mode picked for a draft of files or chips is kept, too.
+  and a share all go through them. A mode picked for a draft of files or chips is kept, too.
+- **Its parts are stored apart and count as one.** Words, mode and pull request are one record with a revision; chips and
+  files have a key each, as before, so drafts from an older rein need no migration and an older rein still reads them.
+  Every whole-draft step reads all three from storage, never from what the tab remembers, and `takeDraft` compares all
+  three with what was read: on any difference nothing changes. A draft of files or chips alone gets a record as well
+  (`parts`), so it has a revision, too. What a start sent is the one thing taken out part by part (`takeSent`), since
+  what came after the press stays. An edit is written only over the draft it was typed in, and one that still waits
+  gives way to another tab's later draft. A file that is too large to store before its upload ends is known to its own
+  tab only: another tab cannot see it, and it stays in the tray of the tab that has it.
+- **The box shows the slot by subscription.** Each change of the slot that the box did not make (a refusal, a share, the
+  stash, another tab) reaches the view that is mounted then, not the one that asked for it. Start and `⌘S` look first: with another draft in the slot than the one on screen they show it and
+  do nothing else, and a start stops when another draft arrives while its files are checked. An answer for a view that is
+  gone goes to the slot when that is free, else to its stash.
 - **Two drafts never mix.** Where one is already, the one that arrives is kept apart, and a notice says where. A
   refused start in the background goes back to its slot when that is free, wherever the person is by then, and
   otherwise to that slot's stash. It is not refused there: not by a full list, whose 20 are the person's own
@@ -20827,8 +20846,12 @@ not in the app, which trusted only the system's authorities.
   after the upload). An app killed before that asks again at the next start, for what is left. A share
   nobody placed goes after seven days.
 - **The person picks where, and presses Start.** The ordinary "New thread in…" chooser opens, with the wait a
-  window capture uses. The words go under what the draft holds. Nothing is sent. Closing the chooser
-  offers it again for ten seconds, then drops the share.
+  window capture uses. Nothing of a share appears before all of it is read. Then the words go under what the draft
+  holds and the files into its tray, in one step, while the draft picked is the one on screen. When the person
+  went on by then (another project, **Work on this PR**), the share is a draft of its own and goes where a refused start
+  goes: to the slot when that is free, else to its stash. For that its files are uploaded first; if that fails, the share
+  stays in the inbox for the next start. Nothing is sent. Closing the chooser offers it again for ten seconds,
+  then drops the share.
 - **A replay is not a share.** A launch from Recents (ADR-221) and an activity Android made again both carry
   the intent that first opened the app, so a share is taken only from a fresh launch or `onNewIntent`.
 

@@ -853,6 +853,8 @@
     "waiting": "Lo que compartiste está guardado",
     "waitingBody": "Conéctate a un ordenador para elegirle un proyecto.",
     "notAdded": "No se añadió lo que compartiste",
+    "inDraft": "Lo que compartiste está en el borrador del proyecto que elegiste",
+    "inStash": "Lo que compartiste está guardado aparte en el proyecto que elegiste",
     "choose": "Elegir un proyecto",
     "leftOut_one": "{{count, number}} elemento compartido no se añadió",
     "leftOut_many": "{{count, number}} elementos compartidos no se añadieron",

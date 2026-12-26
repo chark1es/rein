@@ -190,7 +190,10 @@ const STORAGE_PREFIX = "rein.composer-refs.v1.";
 
 type Listener = () => void;
 const listeners = new Map<string, Set<Listener>>();
-const memory = new Map<string, ComposerReference[]>();
+/** The last parse of each stored list, so a render sees the same array until it changes. */
+const parsed = new Map<string, { raw: string; value: ComposerReference[] }>();
+/** Lists storage did not take: read from here, and tried again when the page is about to go. */
+const unstored = new Map<string, ComposerReference[]>();
 const EMPTY: ComposerReference[] = [];
 
 /** The storage key for one draft: a thread's, or a new-thread slot's. */
@@ -251,41 +254,45 @@ function readStored(key: string): string | null {
   }
 }
 
+/** A draft's chips. Read from storage every time, so another tab's are never missed. */
 export function readReferences(key: string): ComposerReference[] {
-  const cached = memory.get(key);
-  if (cached) return cached;
-  const stored = parseReferences(readStored(key));
-  const value = stored.length === 0 ? EMPTY : stored;
-  memory.set(key, value);
+  const held = unstored.get(key);
+  if (held) return held;
+  const raw = readStored(key);
+  if (raw === null) {
+    parsed.delete(key);
+    return EMPTY;
+  }
+  const cached = parsed.get(key);
+  if (cached?.raw === raw) return cached.value;
+  const value = parseReferences(raw);
+  parsed.set(key, { raw, value });
   return value;
 }
 
-/** Lists storage did not take, tried again when the page is about to go. */
-const unstored = new Set<string>();
-
-function store(key: string, value: readonly ComposerReference[]): void {
+function store(key: string, value: ComposerReference[]): void {
   unstored.delete(key);
   try {
     const place = storage();
-    if (value.length === 0) place?.removeItem(key);
-    else if (place) setFreeingSpares(place, key, JSON.stringify(value));
+    if (!place) unstored.set(key, value);
+    else if (value.length === 0) place.removeItem(key);
+    else setFreeingSpares(place, key, JSON.stringify(value));
   } catch {
     // Storage full or blocked: the chips still hold for this session.
-    unstored.add(key);
+    unstored.set(key, value);
   }
 }
 
 /** Keeps a draft's chips. */
 export function writeReferences(key: string, references: readonly ComposerReference[]): void {
-  const value = references.length === 0 ? EMPTY : [...references];
-  memory.set(key, value);
-  store(key, value);
+  store(key, [...references]);
   for (const listener of listeners.get(key) ?? []) listener();
 }
 
 /** Whether a reload would find exactly `expected`. Writes what waits first. */
 export function areReferencesStored(key: string, expected: readonly ComposerReference[]): boolean {
-  if (unstored.has(key)) store(key, readReferences(key));
+  const held = unstored.get(key);
+  if (held) store(key, held);
   const found = parseReferences(readStored(key));
   return !unstored.has(key) && JSON.stringify(found) === JSON.stringify(expected);
 }
@@ -295,7 +302,7 @@ if (typeof window !== "undefined") {
     window,
     () => typeof document !== "undefined" && document.visibilityState === "hidden",
     () => {
-      for (const key of [...unstored]) store(key, readReferences(key));
+      for (const [key, value] of [...unstored]) store(key, value);
     },
   );
 }
@@ -309,12 +316,8 @@ export function subscribeReferences(key: string, listener: Listener): () => void
   set.add(listener);
   return () => {
     set?.delete(listener);
-    // The last composer showing this draft left: forget its set, and an
-    // empty list too (storage has nothing for it, so a later read is free).
-    if (set && set.size === 0 && listeners.get(key) === set) {
-      listeners.delete(key);
-      if (memory.get(key) === EMPTY) memory.delete(key);
-    }
+    // The last composer showing this draft left: forget its set.
+    if (set && set.size === 0 && listeners.get(key) === set) listeners.delete(key);
   };
 }
 
@@ -323,24 +326,23 @@ if (typeof window !== "undefined") {
   window.addEventListener("storage", (event) => {
     if (event.key === null) {
       // Storage was cleared: every list is read again.
-      const keys = [...memory.keys()];
-      memory.clear();
-      for (const key of keys) for (const listener of listeners.get(key) ?? []) listener();
+      for (const set of [...listeners.values()]) for (const listener of set) listener();
       return;
     }
     if (!event.key.startsWith(STORAGE_PREFIX)) return;
-    memory.delete(event.key);
+    // The later list counts, as it does for the words.
+    unstored.delete(event.key);
     for (const listener of listeners.get(event.key) ?? []) listener();
   });
 }
 
 /** Drafts with listeners and drafts held in memory; for tests. */
 export function referenceMemorySizes(): { listeners: number; memory: number } {
-  return { listeners: listeners.size, memory: memory.size };
+  return { listeners: listeners.size, memory: parsed.size + unstored.size };
 }
 
 /** Test hook: forget what this module read. */
 export function resetReferenceMemory(): void {
-  memory.clear();
+  parsed.clear();
   unstored.clear();
 }
