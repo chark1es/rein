@@ -11,8 +11,7 @@
 import { useSyncExternalStore } from "react";
 import type { HomeWidget, HomeWidgetsView } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
-import { toProtoError } from "@/lib/client/errors";
-import { i18n } from "@/lib/i18n";
+import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { type AppState, clientFor, connectedMachines, getState, store } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
 
@@ -136,7 +135,7 @@ export function followHomeWidgets(): void {
 /** Removes a widget on the computer that keeps it. Throws its refusal. */
 export async function removeHomeWidget(machine: MachineKey, id: string): Promise<void> {
   const app = connections(getState()).find(([key]) => key === machine)?.[1];
-  if (!app) throw new Error(i18n.t("settings:homeWidgets.offline"));
+  if (!app) throw new ReinRequestError(clientProto("internal", "notConnected"));
   const answer = await app.request({ type: "home_widgets", request: { type: "remove", id } });
   take(app, answer.view);
 }

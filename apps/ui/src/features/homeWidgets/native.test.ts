@@ -202,6 +202,18 @@ describe("the phone's copy of the widgets", () => {
     expect(last()?.widgets).toEqual([]);
   });
 
+  it("reports an offline widget owner without removing from the computer in front", async () => {
+    const front = computer([widget("a")]);
+    inFront("machine:B", front);
+    await start();
+    front.request.mockClear();
+    const { removeHomeWidget } = await import("./store");
+    await expect(removeHomeWidget("machine:A", "a")).rejects.toMatchObject({
+      proto: { client: { kind: "notConnected" } },
+    });
+    expect(front.request).not.toHaveBeenCalled();
+  });
+
   it("removes on this device's own computer while none is in front", async () => {
     const own = computer([widget("a")]);
     fake.clients = { "": own };
