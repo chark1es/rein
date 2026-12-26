@@ -181,6 +181,39 @@ Paths are under `crates/rein-daemon/src`.
   - *Start in:* `worktrees/create/restore.rs` and `threads/checkout.rs`; for the last one, `worktrees/mod.rs`.
   - *Fix:* correct the words, prefer a thread that can act, and tell the app when a thread's choice changes.
 
+### Skills, memory and MCP servers
+
+An app that is up to date used to ignore live changes to these. It now applies them, so these older bugs
+show more often. Paths are under `apps/ui/src/features`.
+
+- **A skill's switch can jump back for a moment.** You switch two skills quickly. The list read after the
+  first change arrives after you pressed the second, and shows its old position until the next read.
+  - *Before:* no, the app ignored the change that starts the read.
+  - *Start in:* `applySkillEvent` in `skills/store.ts`.
+  - *Fix:* wait with the read while a switch is still being saved. (L3)
+- **A skill's open details reset.** Any skill changes elsewhere, and the comparison, the chosen versions
+  and an open question about removing the skill are gone.
+  - *Before:* yes, on every reload of the list.
+  - *Start in:* `SkillDetailsDialog` in `skills/SkillDialogs.tsx`.
+  - *Fix:* reset when another skill is opened, not when the same one is read again. (A10)
+- **One changed note reads every thread's memory again.** It asks once for each thread whose memory you
+  looked at since you connected to that computer, so a long session sends many requests.
+  - *Before:* yes, but the change that causes it was usually ignored.
+  - *Start in:* `applyMemoryEvent` in `memory/store.ts`.
+  - *Fix:* read only the thread on screen, once for several changes in a row, and the others when they
+    are opened. (L4, A7)
+- **More can stop working in the memory list.** The list is read again while the next page is on its way.
+  The page is dropped, and the button stays off until you reload the app.
+  - *Before:* yes, when you changed a filter at that moment.
+  - *Start in:* `loadMoreMemories` in `memory/store.ts`.
+  - *Fix:* clear `moreLoading` when a new first page is asked for. (A8)
+- **An answered MCP approval can come back.** Another device answers the call just before you do, so your
+  answer is refused. The app then shows the cards as they were before you pressed: the answered one is
+  back, and one that arrived meanwhile is missing. No call can run twice.
+  - *Before:* yes.
+  - *Start in:* `respondMcpApproval` in `mcp/store.ts`.
+  - *Fix:* read the waiting calls again after a refusal, instead of putting the old cards back. (A9)
+
 ## 3. Features not built yet
 
 - **Share into rein on iPhone.** Needs a share extension, an App Group, provisioning profiles only you

@@ -162,23 +162,24 @@ describe("events the daemon does not journal", () => {
     client.stop();
   });
 
-  it("applies a subagent's live state after the older ones a replay brings", async () => {
+  it("delivers a live change at once while a replay is still held", async () => {
     const { client, transport, events } = await connect(40);
-    // The daemon repeats its watermark, so the live state overtakes the replay.
     transport.emit(42, subagent("subagent_updated", "running"));
     transport.emit(41, subagent("subagent_spawned", "starting"));
     transport.emit(42, journaled("thinking"));
     transport.emit(43, subagent("subagent_finished", "completed"));
-    expect(events).toEqual([]);
+    // Held, it would be lost if the connection dropped now.
+    expect(states(events)).toEqual([[42, "running"]]);
     transport.subscribed(42);
     await settle();
 
-    expect(states(events)).toEqual([[41, "starting"], [42], [42, "running"], [43, "completed"]]);
+    // The older states follow it; the subagent store reads its lists again.
+    expect(states(events)).toEqual([[42, "running"], [41, "starting"], [42], [43, "completed"]]);
     // It is news, not history, and it took no journaled event's place.
     expect(events.map((envelope) => envelope.replayed === true)).toEqual([
-      true,
-      true,
       false,
+      true,
+      true,
       false,
     ]);
     expect(client.cursor()).toEqual({ journalId: "jrn_test", seq: 43 });

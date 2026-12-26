@@ -56,6 +56,14 @@ export function MemoryDetail({ id }: { id: string }) {
   const missing = useMemory((state) => Boolean(state.missing[id]));
   const [loadError, setLoadError] = useState<string | null>(null);
   const deliveries = useDeliveries(memory ? id : null, memory?.revision ?? 0);
+  // The editor and the note it opened on live here, so that neither a change
+  // nor a deletion elsewhere takes what the person is typing.
+  const [editing, setEditing] = useState(false);
+  const [edited, setEdited] = useState<Memory>();
+  const onEdit = (note: Memory) => {
+    setEdited(note);
+    setEditing(true);
+  };
 
   useEffect(() => {
     setLoadError(null);
@@ -71,7 +79,7 @@ export function MemoryDetail({ id }: { id: string }) {
   );
 
   let content: React.ReactNode;
-  if (memory) content = <Loaded memory={memory} deliveries={deliveries} />;
+  if (memory) content = <Loaded memory={memory} deliveries={deliveries} onEdit={onEdit} />;
   else if (missing) {
     content = (
       <div className="q-empty q-mem-empty">
@@ -101,7 +109,7 @@ export function MemoryDetail({ id }: { id: string }) {
         <header className="q-page-head q-mem-head q-mem-head-detail">
           {back}
           <span className="grow" />
-          {memory ? <Actions memory={memory} deliveries={deliveries} /> : null}
+          {memory ? <Actions memory={memory} deliveries={deliveries} onEdit={onEdit} /> : null}
         </header>
       )}
       <div className={isPhone ? "q-ph-body" : "q-page"}>
@@ -109,11 +117,21 @@ export function MemoryDetail({ id }: { id: string }) {
           {content}
           {isPhone && memory ? (
             <div className="q-mem-ph-actions">
-              <Actions memory={memory} deliveries={deliveries} />
+              <Actions memory={memory} deliveries={deliveries} onEdit={onEdit} />
             </div>
           ) : null}
         </div>
       </div>
+      <MemoryEditor
+        open={editing}
+        memory={edited}
+        review={edited?.status === "suggested"}
+        onClose={() => setEditing(false)}
+        onSaved={(saved) => {
+          // An accepted suggestion can become another memory.
+          if (saved && saved.id !== edited?.id) openMemory(saved.id);
+        }}
+      />
     </main>
   );
 }
@@ -122,6 +140,13 @@ export function MemoryDetail({ id }: { id: string }) {
 type Deliveries = {
   threads: MemoryDeliveryThread[];
   reload: () => void;
+};
+
+/** The note on screen, who holds it, and the way to edit it. */
+type NoteProps = {
+  memory: Memory;
+  deliveries: Deliveries;
+  onEdit: (memory: Memory) => void;
 };
 
 function useDeliveries(id: string | null, revision: number): Deliveries {
@@ -223,10 +248,9 @@ function DeliveryConfirm({
   );
 }
 
-function Actions({ memory, deliveries }: { memory: Memory; deliveries: Deliveries }) {
+function Actions({ memory, deliveries, onEdit }: NoteProps) {
   const { t } = useTranslation(["memory", "common"]);
   const pending = useMemory((state) => state.pending);
-  const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmUnpin, setConfirmUnpin] = useState(false);
   const canWrite = useMemoryCanWrite();
@@ -286,11 +310,10 @@ function Actions({ memory, deliveries }: { memory: Memory; deliveries: Deliverie
           <Trash2Icon strokeWidth={1.5} aria-hidden />
         </Button>
       </Tip>
-      <Button variant="secondary" onClick={() => setEditing(true)}>
+      <Button variant="secondary" onClick={() => onEdit(memory)}>
         <PencilIcon strokeWidth={1.5} aria-hidden />
         {t("common:edit")}
       </Button>
-      <MemoryEditor open={editing} memory={memory} onClose={() => setEditing(false)} />
       <DeliveryConfirm
         open={confirmDelete}
         title={t("delete.title")}
@@ -331,7 +354,7 @@ function Actions({ memory, deliveries }: { memory: Memory; deliveries: Deliverie
   );
 }
 
-function Loaded({ memory, deliveries }: { memory: Memory; deliveries: Deliveries }) {
+function Loaded({ memory, deliveries, onEdit }: NoteProps) {
   const { t } = useTranslation(["memory", "common"]);
   const conflict =
     memory.status === "active" && memory.conflicts_with ? memory.conflicts_with : null;
@@ -344,7 +367,7 @@ function Loaded({ memory, deliveries }: { memory: Memory; deliveries: Deliveries
         <span>{originLabel(t, memory)}</span>
         <span>{t("detail.updated", { age: formatAge(memory.updated_at) })}</span>
       </p>
-      {memory.status === "suggested" ? <Suggestion memory={memory} /> : null}
+      {memory.status === "suggested" ? <Suggestion memory={memory} onEdit={onEdit} /> : null}
       {conflict ? <ConflictPair memory={memory} otherId={conflict} /> : null}
       {!conflict && awaitsAcceptance(memory) ? <AcceptNote memory={memory} /> : null}
       {memory.files_missing_at ? (
@@ -373,7 +396,7 @@ function Loaded({ memory, deliveries }: { memory: Memory; deliveries: Deliveries
 }
 
 /** A suggestion is a decision the person makes: the one bordered block. */
-function Suggestion({ memory }: { memory: Memory }) {
+function Suggestion({ memory, onEdit }: Omit<NoteProps, "deliveries">) {
   const { t } = useTranslation(["memory", "common"]);
   const pending = useMemory((state) => Boolean(state.pending[`${memory.id}:review`]));
   const target = useMemory((state) =>
@@ -381,7 +404,6 @@ function Suggestion({ memory }: { memory: Memory }) {
       ? (state.items[memory.proposal.target] ?? null)
       : null,
   );
-  const [editing, setEditing] = useState(false);
   const canWrite = useMemoryCanWrite();
   const proposal = memory.proposal;
   useEffect(() => {
@@ -427,7 +449,7 @@ function Suggestion({ memory }: { memory: Memory }) {
         </Button>
         <span className="gap" />
         {proposal?.kind === "forget" ? null : (
-          <Button variant="ghost" disabled={pending} onClick={() => setEditing(true)}>
+          <Button variant="ghost" disabled={pending} onClick={() => onEdit(memory)}>
             {t("suggestion.edit")}
           </Button>
         )}
@@ -435,15 +457,6 @@ function Suggestion({ memory }: { memory: Memory }) {
           {proposal?.kind === "forget" ? t("suggestion.acceptForget") : t("suggestion.accept")}
         </Button>
       </div>
-      <MemoryEditor
-        open={editing}
-        memory={memory}
-        review
-        onClose={() => setEditing(false)}
-        onSaved={(result) => {
-          if (result && result.id !== memory.id) openMemory(result.id);
-        }}
-      />
     </section>
   );
 }

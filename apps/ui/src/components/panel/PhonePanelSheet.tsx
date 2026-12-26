@@ -339,9 +339,10 @@ export function PhonePanelSheet({
 
   const devicesOn = useDevicesEnabled(useFrontClient()) === true;
   useEffect(() => setTab(initialTab), [initialTab]);
+  const listRead = useSubagentStore((state) => state.byThread[thread.thread_id]?.loaded ?? false);
   useEffect(() => {
-    if (tab === "subagents") void loadSubagents(thread.thread_id);
-  }, [tab, thread.thread_id]);
+    if (tab === "subagents" && !listRead) void loadSubagents(thread.thread_id);
+  }, [tab, thread.thread_id, listRead]);
   // A subagent line in the timeline asked for its transcript.
   const focus = useSubagentStore((state) => state.focus);
   const focusTranscript = useSubagentStore((state) => state.focusTranscript);

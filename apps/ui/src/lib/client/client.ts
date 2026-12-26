@@ -1136,8 +1136,6 @@ export class ReinClient {
   /** Events between socket open and the subscribe reply, sorted on flush. */
   private replaying = false;
   private replayBuffer: EventEnvelope[] = [];
-  /** Transient events held with them, so an older replayed one never lands on top. */
-  private heldTransients: EventEnvelope[] = [];
   /** The first subscribe went live here, even if its replacement serves a later head. */
   private supersededReplayThrough: number | null = null;
   /** The id of the subscribe answer this socket is still owed, if any. */
@@ -2266,7 +2264,6 @@ export class ReinClient {
         this.replaying = true;
         this.supersededReplayThrough = null;
         this.replayBuffer = [];
-        this.heldTransients = [];
         this.heldWatermark = 0;
         void this.performHello();
       },
@@ -2985,11 +2982,10 @@ export class ReinClient {
     if (frame.kind === "event") {
       if (isTransientEvent(frame.event)) {
         // These reuse the current watermark; deliver them live without moving
-        // `lastSeq`. During a replay they wait for it: a subagent's older,
-        // journaled states would otherwise be applied over its newest one.
-        const envelope: EventEnvelope = { seq: frame.seq, event: frame.event };
-        if (this.replaying) this.heldTransients.push(envelope);
-        else emit(this.eventListeners, envelope);
+        // `lastSeq`, also during a replay: a drop would lose a held one for
+        // good. A replayed `subagent_spawned` can then land on a newer state,
+        // so the subagent store reads its lists again after every handshake.
+        emit(this.eventListeners, { seq: frame.seq, event: frame.event });
         return;
       }
       if (this.replaying) {
@@ -3031,15 +3027,8 @@ export class ReinClient {
     let deliveredThrough = this.snapshotRequired
       ? (this.supersededReplayThrough ?? this.lastSeq)
       : this.lastSeq;
-    // A transient event follows the journaled one whose sequence it repeats.
-    const pending = [...this.replayBuffer.splice(0), ...this.heldTransients.splice(0)].sort(
-      (left, right) => left.seq - right.seq,
-    );
+    const pending = this.replayBuffer.splice(0).sort((left, right) => left.seq - right.seq);
     for (const envelope of pending) {
-      if (isTransientEvent(envelope.event)) {
-        emit(this.eventListeners, envelope);
-        continue;
-      }
       if (envelope.seq <= deliveredThrough) continue;
       deliveredThrough = envelope.seq;
       if (envelope.seq <= this.lastSeq && !isNotificationEvent(envelope.event)) continue;
@@ -3173,7 +3162,6 @@ export class ReinClient {
     // the same range with a boundary instead of this client guessing at their
     // provenance.
     this.replayBuffer = [];
-    this.heldTransients = [];
     this.heldWatermark = 0;
     this.subscribeId = null;
     this.subscribeSince = null;
