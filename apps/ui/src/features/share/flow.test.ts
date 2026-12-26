@@ -29,7 +29,7 @@ const tray = vi.hoisted(() => ({
   /** Answers the wait for the uploads of a share whose draft is gone. */
   upload: (_done: boolean): void => undefined,
   prepareSubmission: vi.fn(
-    () =>
+    (_tray: string, _signal: AbortSignal, _client: unknown) =>
       new Promise((resolve) => {
         tray.upload = (done) =>
           resolve(done ? { keys: ["shot.png"], attachments: [{ id: "blob" }] } : null);
@@ -235,8 +235,13 @@ describe("a share from another app", () => {
       pick();
       await settled();
       slots.moves += 1;
+      const bound = world.client;
+      world.client = { name: "client-b" };
       read();
       await done;
+      world.client = bound;
+      // On the computer that was picked, whichever is in front by now.
+      expect(tray.prepareSubmission.mock.calls[0]?.[2]).toBe(bound);
       expect(addText).not.toHaveBeenCalled();
       expect(tray.addAttachmentFiles.mock.calls.map(([key]) => key)).not.toContain("tray-site");
       expect(slots.keepApart).not.toHaveBeenCalled();

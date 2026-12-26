@@ -286,6 +286,7 @@ export function reopenReferences(key: string): void {
   if (areReferencesAsLoaded(key)) return;
   memory.delete(key);
   readReferences(key);
+  for (const listener of listeners.get(key) ?? []) listener();
 }
 
 /** Keeps a draft's chips. */

@@ -28,6 +28,7 @@ import {
 } from "@/features/attachments/use-attachments";
 import {
   activeCaptureSlot,
+  type BoundCapture,
   bindCaptureTarget,
   type CaptureSlot,
   waitForChosenDraft,
@@ -132,7 +133,7 @@ async function place(share: Share, bridge: ShareInboxBridge): Promise<void> {
     void kept.then(part.done).catch(() => undefined);
   });
   if (!same) {
-    void stashShare(draft, tray, words, wordsDone).catch(() => undefined);
+    void stashShare(draft, { ...bound, trayKey: tray }, words, wordsDone).catch(() => undefined);
     return;
   }
   // Only once the draft is stored: in a full storage it is on the screen
@@ -144,13 +145,18 @@ async function place(share: Share, bridge: ShareInboxBridge): Promise<void> {
 }
 
 /** A stash takes uploaded files only. With one that fails, all of it stays with the shell. */
-async function stashShare(slot: DraftTarget, tray: string, text: string, words: () => void) {
-  const uploaded = await prepareSubmission(tray, new AbortController().signal);
+async function stashShare(
+  slot: DraftTarget,
+  { trayKey, client }: BoundCapture,
+  text: string,
+  words: () => void,
+) {
+  const uploaded = await prepareSubmission(trayKey, new AbortController().signal, client);
   if (!uploaded) {
     pushToast({ variant: "error", title: i18n.t("shell:shared.notAdded") });
     return;
   }
-  const { unpack, safe } = takeFiles(tray, uploaded.keys);
+  const { unpack, safe } = takeFiles(trayKey, uploaded.keys);
   const receipt = {
     words,
     unpack,

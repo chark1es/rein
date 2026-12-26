@@ -178,6 +178,7 @@ export function reopenTray(key: string): void {
   hydrated.delete(key);
   hydrate(key);
   putTray(key, [...(draftsByThread.get(key) ?? NO_TASKS), ...own]);
+  notifyTrays();
 }
 
 /** A tray's tasks, or no entry at all once it is empty. */
@@ -372,8 +373,9 @@ export function persistNow(key: string): void {
     const item = storedItem(task);
     if (item) items.push(item);
   }
-  store.write(key, items);
-  markHydrated(key);
+  // A refused write leaves what another window stored as unseen as it was.
+  const known = isTrayAsLoaded(key);
+  if (store.write(key, items) || known) loadedAs.note(key);
   settleKept();
 }
 
@@ -398,7 +400,10 @@ function schedulePersist(key: string | null): void {
 /** Writes every tray that waits, or that storage refused before. */
 function flushPersist(): void {
   for (const key of [...persistTimers.keys()]) persistNow(key);
-  for (const key of draftsByThread.keys()) if (isPersistentTrayKey(key)) isTrayStored(key);
+  // Not one that another window changed: this one may be idle.
+  for (const key of draftsByThread.keys()) {
+    if (isPersistentTrayKey(key) && isTrayAsLoaded(key)) isTrayStored(key);
+  }
 }
 
 /** Stores the task's tray again whenever its upload settles. */
@@ -670,9 +675,9 @@ function oneSettled(tasks: DraftTask[], signal: AbortSignal): Promise<void> {
 export async function prepareSubmission(
   trayKey: string,
   signal?: AbortSignal,
-): Promise<AttachmentSubmission | null> {
   // The tray's own computer: another may be in front once the uploads end.
-  const client = getClient();
+  client: ReinClient = getClient(),
+): Promise<AttachmentSubmission | null> {
   const ready = (task: DraftTask) => !task.invalid && committedId(task) !== null;
   const gone = (task: DraftTask) =>
     !task.invalid && !ready(task) && task.uploader.getSnapshot().phase === "cancelled";

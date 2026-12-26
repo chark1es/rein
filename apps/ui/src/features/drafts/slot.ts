@@ -152,6 +152,8 @@ function take(slot: DraftSlot, { draft, revision, keys }: SlotDraft, sent: boole
   const files = takeFiles(trayOf(slot), keys);
   if (draft.references.length > 0) {
     const gone = new Set(draft.references.map(referenceKey));
+    // From the list as it is now: another window may have added one.
+    reopenReferences(chipsOf(slot));
     writeReferences(
       chipsOf(slot),
       readReferences(chipsOf(slot)).filter((chip) => !gone.has(referenceKey(chip))),

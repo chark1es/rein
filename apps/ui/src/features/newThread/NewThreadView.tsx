@@ -1392,12 +1392,26 @@ export function NewThreadView() {
       return;
     }
     const slot = newThreadSlot(boundHost, workspace);
-    // What is on screen is what the person puts aside, also over another window's.
-    if (!isAsLoaded(slot)) {
-      session.setText(session.snapshot().text);
-      keepShown(slot);
-    }
     const { draft, keys } = readSlot(slot);
+    if (!isAsLoaded(slot)) {
+      // Another window changed the draft. An empty box shows it; one with
+      // something takes its place, once the stash has what is on screen.
+      const { host: _host, workspace: _workspace, ...words } = session.snapshot();
+      const { attachments, references } = draft;
+      const mine = { ...words, attachments, references, at: Date.now() };
+      const uploading = keys.length > attachments.length;
+      if (!isOccupied({ ...mine, attachments: keys })) {
+        openSlot(slot);
+        showDraft(session.reloadSlot());
+      } else if (uploading || !pushStash(draftStashKey, mine)) {
+        sayNotStashed(draftStashKey, uploading);
+      } else {
+        session.setText(words.text);
+        keepShown(slot);
+        takeDraft(slot, readSlot(slot))?.receipt.safe();
+      }
+      return;
+    }
     const action = stashAction({ ...draft, attachments: keys }, readStashes(draftStashKey).length);
     if (action === "none") return;
     if (action === "stash") {

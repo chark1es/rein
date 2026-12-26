@@ -295,6 +295,68 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     }
   });
 
+  it.each(["replaced", "removed"])(
+    "leaves files that another window %s alone when this idle one closes",
+    async (how) => {
+      seed(TRAY, [{ ...storedRef(), key: "mine" }]);
+      const hook = await load();
+      expect(hook.readTray(TRAY).keys).toEqual(["mine"]);
+      const theirs = { ...storedRef("ef".repeat(32)), key: "theirs" };
+      if (how === "replaced") seed(TRAY, [theirs]);
+      else localStorage.removeItem(attachmentStorageKey(TRAY));
+      const before = localStorage.getItem(attachmentStorageKey(TRAY));
+      window.dispatchEvent(new Event("pagehide"));
+      expect(localStorage.getItem(attachmentStorageKey(TRAY))).toBe(before);
+    },
+  );
+
+  it("does not try a refused write again over what another window stored before it", async () => {
+    const hook = await load();
+    daemon.commitAs = ID;
+    hook.readTray(TRAY);
+    seed(TRAY, [{ ...storedRef("ef".repeat(32)), key: "theirs" }]);
+    const before = localStorage.getItem(attachmentStorageKey(TRAY));
+    const refuse = () => {
+      throw new DOMException("full", "QuotaExceededError");
+    };
+    // Refused whole: not even what was there can be cut to what this one has.
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(refuse);
+    const removeItem = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(refuse);
+    try {
+      const file = new File([new Uint8Array(4)], "a.txt", { type: "text/plain" });
+      hook.addAttachmentFiles(TRAY, [file], clientNumbered(0) as never);
+      await waitFor(() => expect(hook.readTray(TRAY).attachments).toHaveLength(1), SLOW);
+      hook.persistNow(TRAY);
+    } finally {
+      setItem.mockRestore();
+      removeItem.mockRestore();
+    }
+    window.dispatchEvent(new Event("pagehide"));
+    expect(localStorage.getItem(attachmentStorageKey(TRAY))).toBe(before);
+    hook.discardAttachmentDrafts(TRAY, hook.readTray(TRAY).keys);
+  });
+
+  it("checks a file on the computer it is for, and uploads it again only there", async () => {
+    const hook = await load();
+    daemon.commitAs = ID;
+    const bound = clientNumbered(100) as never;
+    const file = new File([new Uint8Array(3)], "a.txt", { type: "text/plain" });
+    hook.addAttachmentFiles(TRAY, [file], bound);
+    await waitFor(() => expect(hook.readTray(TRAY).attachments).toHaveLength(1), SLOW);
+    // Another computer is in front by now, and the check is due.
+    daemon.swept.add(ID);
+    daemon.via = [];
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + hook.RECHECK_AFTER_MS + 1);
+    try {
+      const sent = await hook.prepareSubmission(TRAY, new AbortController().signal, bound);
+      expect(sent?.attachments.map((attachment) => attachment.id)).toEqual([ID]);
+    } finally {
+      now.mockRestore();
+    }
+    expect(daemon.via.map(({ type }) => type)).toContain("begin_upload");
+    expect(new Set(daemon.via.map(({ client }) => client))).toEqual(new Set([100]));
+  });
+
   it("uploads, names and stores what an image was readied into", async () => {
     vi.stubGlobal("createImageBitmap", async () => ({ width: 8, height: 8, close: () => {} }));
     const context = vi

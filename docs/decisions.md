@@ -20856,9 +20856,13 @@ not in the app, which trusted only the system's authorities.
     shows it. Nothing is taken over, merged or tried again. The words are cleared on condition of their revision, and
     when that fails the step has failed.
   - *What a person does to the draft they see counts as an edit*, as before: the later one wins. Typing writes the words
-    over the other window's. **Start** sends what is on screen and leaves words it did not send. `⌘S` stashes what is on
-    screen, or puts a stashed prompt there, and the other window's draft is gone. The one exception is a draft
+    over the other window's. **Start** sends what is on screen. Words and chips that it did not send stay: the chips it
+    sent are taken from the list as it is stored by then. `⌘S` puts what is on screen in the stash, and only once
+    that has it is the other window's draft gone. When the stash refuses, the slot stays as the other window left it.
+    With an empty box, `⌘S` shows the other window's draft and does nothing else. The one exception is a draft
     with a pull request: its words belong to its worktree, so Start stops with the same notice.
+  - A window that is hidden or closed writes only what still waits, or what storage refused before, and never
+    over a tray that another window changed.
   - A file that has not reached storage (too large to store before its upload ends, or added a moment ago) is known to
     its own window only.
 - **The box shows what this window does to its slot, by subscription** (`subscribeSlots`). A refused start, a share and

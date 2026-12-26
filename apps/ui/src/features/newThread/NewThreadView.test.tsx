@@ -2992,6 +2992,7 @@ describe("NewThreadView drafts", () => {
       it("swaps with a stashed prompt about another one", async () => {
         pushStash(key, { text: mine, pull, attachments: [], references: [], at: 1 });
         writeNewThreadDraft("host_a", folder, "", { pull: other });
+        flushDrafts();
         mock.state.ui.newThreadPreset = { host: "host_a", workspace: folder };
         await show();
         fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
@@ -4880,6 +4881,98 @@ describe("NewThreadView drafts", () => {
         await show();
         expect(draft()).toEqual(nothing);
       });
+
+      it.each(["nothing", "a prompt"])(
+        "the stash chord in an empty box shows the other tab's draft, with %s stashed",
+        async (what) => {
+          if (what === "a prompt") pushStash(key, { ...mine, at: 1 });
+          await show();
+          replace();
+          const before = { ...window.localStorage };
+          for (const part of ["other words", "thr_c", "c.png"]) {
+            expect(Object.values(before).join()).toContain(part);
+          }
+          await chord();
+          flushDrafts();
+          expect(shown()).toMatchObject({ text: "other words", chips: ["thr_c"] });
+          expect(shown().pull).toContain("Pull 8");
+          expect(screen.getAllByText("c.png").length).toBeGreaterThan(0);
+          expect({ ...window.localStorage }).toEqual(before);
+          // It is this window's from then on.
+          await chord();
+          expect(stashed().at(-1)).toEqual(OTHER);
+        },
+      );
+
+      it.each(["a file only", "a chip only"])(
+        "the stash chord in an empty box shows %s of the other tab",
+        async (what) => {
+          await show();
+          tab.putDraft(here, contents[what] as Draft);
+          await chord();
+          expect(screen.getAllByText(what === "a file only" ? "a.png" : "thr_a")).not.toEqual([]);
+        },
+      );
+
+      it.each(["a full stash", "a full storage", "an unfinished upload"])(
+        "the stash chord leaves the other tab's draft alone with %s",
+        async (why) => {
+          putDraft(here, { ...nothing, text: "words", references: [chip("thr_a")] });
+          await show();
+          const trayKey = newThreadTrayKey("host_a", folder);
+          if (why === "a full stash") {
+            for (let at = 0; at < MAX_STASHES; at += 1) {
+              pushStash(key, { ...nothing, text: `kept ${at}`, at });
+            }
+          }
+          if (why === "an unfinished upload") {
+            mock.request.mockImplementation(() => new Promise(() => undefined));
+            const large = new File([new Uint8Array(800 * 1024)], "large.bin");
+            act(() => {
+              addAttachmentFiles(trayKey, [large], {
+                ...mock.client,
+                getSnapshot: () => ({ status: "online" }),
+              } as never);
+            });
+          }
+          replace();
+          const before = { ...window.localStorage };
+          for (const part of ["other words", "thr_c", "c.png"]) {
+            expect(Object.values(before).join()).toContain(part);
+          }
+          state.full = why === "a full storage";
+          await chord();
+          flushDrafts();
+          state.full = false;
+          expect({ ...window.localStorage }).toEqual(before);
+          expect(textarea().value).toBe("words");
+          expect(toasts().at(-1)).toMatch(/stash/);
+          discardAttachmentDrafts(trayKey, readSlot(here).keys);
+        },
+      );
+
+      it.each([true, false])(
+        "a finished start takes out only the references it sent (event delivered: %s)",
+        async (delivered) => {
+          putDraft(here, { ...nothing, text: "words", references: [chip("thr_a")] });
+          await show();
+          fireEvent.click(await screen.findByRole("button", { name: "Start" }));
+          await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+          const refs = referencesKey("new-thread", "host_a", folder);
+          const newValue = JSON.stringify([chip("thr_a"), chip("thr_b")]);
+          window.localStorage.setItem(refs, newValue);
+          if (delivered) {
+            act(
+              () => void window.dispatchEvent(new StorageEvent("storage", { key: refs, newValue })),
+            );
+          }
+          await answer(true);
+          expect(mock.createThread.mock.calls[0]?.[0]?.prompt).not.toContain("thr_b");
+          expect(JSON.parse(window.localStorage.getItem(refs) ?? "[]")).toEqual([chip("thr_b")]);
+          resetReferenceMemory();
+          expect(readReferences(refs)).toEqual([chip("thr_b")]);
+        },
+      );
 
       it.each(["words", "a file only", "a chip only"])(
         "keeps a pull request apart when another tab put %s there under the open box",
