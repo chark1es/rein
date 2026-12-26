@@ -214,6 +214,17 @@ show more often. Paths are under `apps/ui/src/features`.
   - *Start in:* `respondMcpApproval` in `mcp/store.ts`.
   - *Fix:* read the waiting calls again after a refusal, instead of putting the old cards back. (A9)
 
+- **Turning memory off elsewhere closes an open note.** What you were typing in it is lost.
+  - *Start in:* `memory/MemoryPage.tsx`.
+  - *Fix:* keep the editor open while it holds unsaved text.
+- **A follow-up you are typing can disappear.** Another device restarts the same finished subagent first.
+  - *Start in:* `subagents/SubagentsPanel.tsx`.
+  - *Fix:* keep the text when the box goes away, and offer it again.
+- **A page can stay on an old connection.** After a new pairing key for the same computer, an open pull
+  request or MCP app stops updating until you open it again.
+  - *Start in:* `forge/PullRequestsPage.tsx`.
+  - *Fix:* follow the new connection, as the memory page does.
+
 ## 3. Features not built yet
 
 - **Share into rein on iPhone.** Needs a share extension, an App Group, provisioning profiles only you
@@ -248,6 +259,9 @@ show more often. Paths are under `apps/ui/src/features`.
 
 **Missing**
 
+- The last fixes to live updates (#388) were merged without running the tests, and have none of their own: a
+  subagent update before its list is read, switching computers on the Skills page, a note that changes or is
+  deleted while you edit it, the same repository path on two forges, and a reconnect that is cut off.
 - The daemon's worktree tests do not run on Windows in CI.
 - The iOS push tests (`apps/mobile/native/ios/Tests/ReinPushTests`) are not run by any workflow.
 - `scripts/test-forges.sh`, which tests against a real Gitea, does not run in CI. The report on the pull
