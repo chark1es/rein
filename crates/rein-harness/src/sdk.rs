@@ -73,7 +73,6 @@ pub fn identify(agent: &AcpAgentSpec) -> Option<&'static Sdk> {
     if !command.eq_ignore_ascii_case("node") || !path.is_absolute() {
         return None;
     }
-    SDKS.iter().find(|sdk| {
-        path.ends_with(Path::new("provider-sdk").join(sdk.id).join("rein-sdk.mjs"))
-    })
+    SDKS.iter()
+        .find(|sdk| path.ends_with(Path::new("provider-sdk").join(sdk.id).join("rein-sdk.mjs")))
 }

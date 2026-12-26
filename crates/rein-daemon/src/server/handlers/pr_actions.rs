@@ -58,13 +58,7 @@ pub(crate) async fn handle_deferred(
         } => {
             let result = state
                 .forge
-                .apply_pr_lifecycle(
-                    account_id.as_deref(),
-                    &repo,
-                    number,
-                    &expected_head,
-                    action,
-                )
+                .apply_pr_lifecycle(account_id.as_deref(), &repo, number, &expected_head, action)
                 .await;
             let outcome = action_outcome(&result);
             // One whose answer was lost may have gone through, and only this

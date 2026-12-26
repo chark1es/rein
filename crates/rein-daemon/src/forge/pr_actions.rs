@@ -230,13 +230,7 @@ mod tests {
         assert!(audit(&data).is_empty(), "a refused action is no write");
 
         service
-            .apply_pr_lifecycle(
-                Some("acct"),
-                &repo,
-                42,
-                HEAD,
-                ForgePrLifecycleAction::Close,
-            )
+            .apply_pr_lifecycle(Some("acct"), &repo, 42, HEAD, ForgePrLifecycleAction::Close)
             .await
             .expect("closed");
         let entries = audit(&data);

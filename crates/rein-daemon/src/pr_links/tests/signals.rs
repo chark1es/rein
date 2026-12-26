@@ -480,10 +480,14 @@ async fn an_unknown_status_holds_a_pass_back_and_a_held_run_is_named_in_it() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("The one check passed"), "{told:?}");
     assert!(
-        told[0].contains("Waiting for approval: “Deploy” https://github.com/rein/api/actions/runs/5."),
+        told[0]
+            .contains("Waiting for approval: “Deploy” https://github.com/rein/api/actions/runs/5."),
         "{told:?}"
     );
-    assert!(!told[0].contains("waiting for someone"), "said once: {told:?}");
+    assert!(
+        !told[0].contains("waiting for someone"),
+        "said once: {told:?}"
+    );
     service.poll_once().await;
     assert_eq!(messages(&sink).len(), 1);
 }

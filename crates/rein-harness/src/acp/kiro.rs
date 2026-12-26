@@ -426,7 +426,10 @@ mod tests {
                 "Keep Kiro's changes to /w/a.rs, /w/b.rs?".into()
             ))
         );
-        assert_eq!(approval(&json!({"toolCall": {"title": "Write File"}})), None);
+        assert_eq!(
+            approval(&json!({"toolCall": {"title": "Write File"}})),
+            None
+        );
     }
 
     #[test]
@@ -455,7 +458,10 @@ mod tests {
         assert_eq!(notes.filter("see [".into()), "see [");
         notes.arm();
         assert_eq!(notes.filter("see [".into()), "see ");
-        assert_eq!(notes.filter("STEERING] wheel [".into()), "[STEERING] wheel ");
+        assert_eq!(
+            notes.filter("STEERING] wheel [".into()),
+            "[STEERING] wheel "
+        );
         assert_eq!(notes.finish().as_deref(), Some("["));
         // The next turn read no steer.
         assert_eq!(notes.filter("[".into()), "[");

@@ -1811,7 +1811,12 @@ mod tests {
         worktree::verify(data.path(), repo.path(), &dest).expect("retry is still checked out");
         git(
             repo.path(),
-            &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")],
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
         );
         assert_eq!(std::fs::read_to_string(marker).unwrap(), "retry work");
         let records = manager.inner.records.lock().await;

@@ -23,8 +23,8 @@ use tokio::sync::{Notify, watch};
 
 use super::agent::{AgentEnd, AgentHost};
 use super::definition::AgentStep;
-use super::work::AgentWork;
 use super::store::TriggerRow;
+use super::work::AgentWork;
 use super::{RunFilter, SignalRequest, StartRequest, WebhookStart, WorkflowError, WorkflowService};
 use crate::threads::SystemClock;
 

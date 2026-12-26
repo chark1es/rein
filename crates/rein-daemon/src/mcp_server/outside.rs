@@ -904,7 +904,11 @@ impl OutsideAgents {
                             worktree: None,
                             start_from_origin: false,
                             chat: false,
-                            start_id: Some(format!("{}outside:{}", crate::threads::AGENT_LAUNCH_PREFIX, rein_protocol::ThreadId::new_uuid_v7())),
+                            start_id: Some(format!(
+                                "{}outside:{}",
+                                crate::threads::AGENT_LAUNCH_PREFIX,
+                                rein_protocol::ThreadId::new_uuid_v7()
+                            )),
                         },
                         ceiling,
                         Some(work_grant),

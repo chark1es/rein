@@ -21,8 +21,8 @@ use crate::HarnessEvent;
 use crate::acp::native_subagents::NativeSubagents;
 use crate::acp::vendor::{AcpVendor, SteerLedger};
 use crate::acp::{
-    AcpClient, AcpError, AcpMcpServer, AcpPermissionRequest, AcpPromptResult, AcpToolCall,
-    AcpSessionInfo, AcpUpdate, PromptContent, fx, kiro, vendor,
+    AcpClient, AcpError, AcpMcpServer, AcpPermissionRequest, AcpPromptResult, AcpSessionInfo,
+    AcpToolCall, AcpUpdate, PromptContent, fx, kiro, vendor,
 };
 
 /// How long closing and reopening an fx session after a Stop may take, each.
@@ -264,7 +264,10 @@ fn compact_command() -> HarnessCommand {
 }
 
 /// Leaves out the choices rein does not offer for this agent.
-pub(super) fn narrow(client: &AcpClient, mut request: AcpPermissionRequest) -> AcpPermissionRequest {
+pub(super) fn narrow(
+    client: &AcpClient,
+    mut request: AcpPermissionRequest,
+) -> AcpPermissionRequest {
     if client.vendor() == AcpVendor::Kiro {
         request.options = kiro::offered(request.options);
     }

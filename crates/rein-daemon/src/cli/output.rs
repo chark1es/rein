@@ -59,7 +59,9 @@ pub(super) fn word<T: Serialize>(value: &T) -> String {
 
 /// A time on this computer's clock.
 pub(super) fn when(at: DateTime<Utc>) -> String {
-    at.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string()
+    at.with_timezone(&Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
 }
 
 /// A length of time, to the second or better.
@@ -165,7 +167,10 @@ mod tests {
 
     #[test]
     fn agent_text_cannot_drive_the_terminal() {
-        assert_eq!(clean("a\u{1b}]0;x\u{7}\r\nb\u{9b}c\u{202e}\td"), "a]0;x\nbc\td");
+        assert_eq!(
+            clean("a\u{1b}]0;x\u{7}\r\nb\u{9b}c\u{202e}\td"),
+            "a]0;x\nbc\td"
+        );
         assert_eq!(line("  one\n two\tthree ", 9), "one two …");
         let printed = json(&serde_json::json!({"t": "\u{1b}\u{9b}\u{202e}é"})).unwrap();
         assert!(printed.contains(r"\u001b\u009b\u202eé"), "{printed}");

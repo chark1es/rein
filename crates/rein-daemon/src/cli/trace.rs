@@ -215,7 +215,11 @@ pub(super) fn thread_text(trace: &ThreadTrace) -> String {
         format!(
             "{} turns{}{} · {}",
             count(trace.turns),
-            if trace.older_turns { ", older ones left out" } else { "" },
+            if trace.older_turns {
+                ", older ones left out"
+            } else {
+                ""
+            },
             if outcomes.is_empty() {
                 String::new()
             } else {
@@ -510,7 +514,10 @@ mod tests {
         assert_eq!(trace.input_tokens, 200);
         assert_eq!(trace.outcomes["failed"], 1);
         let bash = &trace.tools[0];
-        assert_eq!((bash.name.as_str(), bash.calls, bash.failed), ("Bash", 2, 1));
+        assert_eq!(
+            (bash.name.as_str(), bash.calls, bash.failed),
+            ("Bash", 2, 1)
+        );
         assert_eq!((bash.total_ms, bash.longest_ms), (2_000, 1_500));
         assert_eq!(trace.tools[1].name, "other");
         assert_eq!(trace.slowest_turns[0].turn_id.as_str(), "t2");

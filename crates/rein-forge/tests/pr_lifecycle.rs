@@ -274,9 +274,15 @@ mod github {
         let now = client.pr_lifecycle(&repo, 42).await.expect("read");
         assert_eq!(
             now.merge_methods,
-            [ForgeLifecycleMergeMethod::Merge, ForgeLifecycleMergeMethod::Squash]
+            [
+                ForgeLifecycleMergeMethod::Merge,
+                ForgeLifecycleMergeMethod::Squash
+            ]
         );
-        assert_eq!(now.default_merge_method, Some(ForgeLifecycleMergeMethod::Squash));
+        assert_eq!(
+            now.default_merge_method,
+            Some(ForgeLifecycleMergeMethod::Squash)
+        );
 
         // A queue has its own method.
         let (_server, client, repo) = server(
@@ -424,7 +430,12 @@ mod github {
         };
         for (what, extra, expected, action) in [
             ("moved head", json!({}), OTHER, merge),
-            ("short head", json!({}), "9f2c1d0", ForgePrLifecycleAction::Close),
+            (
+                "short head",
+                json!({}),
+                "9f2c1d0",
+                ForgePrLifecycleAction::Close,
+            ),
             (
                 "blocked",
                 json!({"mergeStateStatus": "BLOCKED"}),
@@ -439,8 +450,18 @@ mod github {
                     method: ForgeLifecycleMergeMethod::Rebase,
                 },
             ),
-            ("not merged", json!({}), HEAD, ForgePrLifecycleAction::Revert),
-            ("still open", json!({}), HEAD, ForgePrLifecycleAction::DeleteBranch),
+            (
+                "not merged",
+                json!({}),
+                HEAD,
+                ForgePrLifecycleAction::Revert,
+            ),
+            (
+                "still open",
+                json!({}),
+                HEAD,
+                ForgePrLifecycleAction::DeleteBranch,
+            ),
             (
                 "not queued",
                 json!({}),
@@ -726,7 +747,10 @@ mod gitlab {
         for (project, methods) in [
             (
                 json!({}),
-                vec![ForgeLifecycleMergeMethod::Merge, ForgeLifecycleMergeMethod::Squash],
+                vec![
+                    ForgeLifecycleMergeMethod::Merge,
+                    ForgeLifecycleMergeMethod::Squash,
+                ],
             ),
             (
                 json!({"merge_method": "ff", "squash_option": "never"}),
@@ -1063,7 +1087,10 @@ mod gitea {
             let now = client.pr_lifecycle(&repo, 42).await.expect(what);
             assert_eq!(now.actions, actions, "{what}");
             assert_eq!(now.merge_blocked, block, "{what}");
-            assert_eq!(now.default_merge_method, Some(ForgeLifecycleMergeMethod::Squash));
+            assert_eq!(
+                now.default_merge_method,
+                Some(ForgeLifecycleMergeMethod::Squash)
+            );
         }
     }
 

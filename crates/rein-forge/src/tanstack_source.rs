@@ -147,7 +147,11 @@ impl TanStackSourceClient {
                 .map(|file| file.path.clone())
                 .collect::<HashSet<_>>();
             let listed = self.files(repo, number).await?.files;
-            files.extend(listed.into_iter().filter(|file| !shown.contains(&file.path)));
+            files.extend(
+                listed
+                    .into_iter()
+                    .filter(|file| !shown.contains(&file.path)),
+            );
         }
         Ok(files)
     }
@@ -291,12 +295,8 @@ impl Forge for TanStackSourceClient {
         let per_page = per_page.clamp(1, 100);
         let page = page.max(1);
         let pr = self.fetch_pr(repo, number).await?;
-        let key = crate::diff::diff_cache_key(
-            repo,
-            number,
-            &text(&pr, "baseSha"),
-            &text(&pr, "headSha"),
-        );
+        let key =
+            crate::diff::diff_cache_key(repo, number, &text(&pr, "baseSha"), &text(&pr, "headSha"));
         let files = match key.as_deref().and_then(|key| self.diffs.get(key)) {
             Some(CachedDiff::Parsed(files)) => files,
             // This client keeps the file list under `Parsed` as well.
@@ -422,9 +422,7 @@ impl Forge for TanStackSourceClient {
             .http
             .post_json(&url, &json!({"replyTo": thread, "body": body}))
             .await?;
-        let posted = self
-            .posted(&value, body, &repo.pr_web_url(number))
-            .await?;
+        let posted = self.posted(&value, body, &repo.pr_web_url(number)).await?;
         // The thread's place in the diff is not in the answer, and the client
         // that replied already shows it.
         Ok(ForgeReviewComment {
@@ -915,9 +913,7 @@ mod tests {
 
     #[test]
     fn a_reviewer_counts_once_with_the_standing_verdict() {
-        let entry = |id: u64, author: &str, review: &str, at: i64| {
-            json!({"id": id, "author": author, "review": review, "comment": "", "at": at})
-        };
+        let entry = |id: u64, author: &str, review: &str, at: i64| json!({"id": id, "author": author, "review": review, "comment": "", "at": at});
         let timeline = [
             entry(1, "ada", "changes_requested", 1_000),
             entry(2, "ada", "approved", 2_000),

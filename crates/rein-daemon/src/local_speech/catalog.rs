@@ -86,12 +86,12 @@ impl Runtime {
 /// Languages Whisper's multilingual models take.
 const WHISPER_LANGUAGES: &[&str] = &[
     "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs", "cy", "da",
-    "de", "el", "en", "es", "et", "eu", "fa", "fi", "fo", "fr", "gl", "gu", "ha", "haw", "he", "hi",
-    "hr", "ht", "hu", "hy", "id", "is", "it", "ja", "jw", "ka", "kk", "km", "kn", "ko", "la", "lb",
-    "ln", "lo", "lt", "lv", "mg", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my", "ne", "nl", "nn",
-    "no", "oc", "pa", "pl", "ps", "pt", "ro", "ru", "sa", "sd", "si", "sk", "sl", "sn", "so", "sq",
-    "sr", "su", "sv", "sw", "ta", "te", "tg", "th", "tk", "tl", "tr", "tt", "uk", "ur", "uz", "vi",
-    "yi", "yo", "zh",
+    "de", "el", "en", "es", "et", "eu", "fa", "fi", "fo", "fr", "gl", "gu", "ha", "haw", "he",
+    "hi", "hr", "ht", "hu", "hy", "id", "is", "it", "ja", "jw", "ka", "kk", "km", "kn", "ko", "la",
+    "lb", "ln", "lo", "lt", "lv", "mg", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my", "ne", "nl",
+    "nn", "no", "oc", "pa", "pl", "ps", "pt", "ro", "ru", "sa", "sd", "si", "sk", "sl", "sn", "so",
+    "sq", "sr", "su", "sv", "sw", "ta", "te", "tg", "th", "tk", "tl", "tr", "tt", "uk", "ur", "uz",
+    "vi", "yi", "yo", "zh",
 ];
 
 /// Languages Parakeet TDT 0.6B v3 understands. It always detects which.
@@ -116,9 +116,7 @@ fn whisper(
     decoder: (u64, &str),
 ) -> Model {
     let repository = format!("csukuangfj/sherpa-onnx-whisper-{size_name}");
-    let file = |suffix: &str| {
-        hugging_face(&repository, revision, &format!("{size_name}-{suffix}"))
-    };
+    let file = |suffix: &str| hugging_face(&repository, revision, &format!("{size_name}-{suffix}"));
     Model {
         id,
         name,
@@ -356,8 +354,9 @@ pub(super) fn runtime_for(os: &str, arch: &str) -> Option<Runtime> {
             package("programs.zip", programs),
         ],
         detector: RemoteFile {
-            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
-                .to_owned(),
+            url:
+                "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+                    .to_owned(),
             name: "silero_vad.onnx",
             size: 643_854,
             digest: FileDigest::Sha256(

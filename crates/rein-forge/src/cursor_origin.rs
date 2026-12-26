@@ -782,9 +782,7 @@ impl Forge for CursorOriginClient {
     ) -> Result<ForgePullRequest> {
         tokio::time::timeout(budget, self.open_pr(repo, request))
             .await
-            .map_err(|_| {
-                ForgeError::Unanswered("the Origin CLI did not answer in time".into())
-            })?
+            .map_err(|_| ForgeError::Unanswered("the Origin CLI did not answer in time".into()))?
     }
 }
 

@@ -2544,9 +2544,7 @@ impl ThreadWatch {
         // What the answer left out is all in the memory.
         self.held = self.seen.baseline.as_ref().is_some_and(|baseline| {
             let mut memory = baseline.memory.clone();
-            !memory
-                .advance(&snapshot, "", false, viewer, now)
-                .is_empty()
+            !memory.advance(&snapshot, "", false, viewer, now).is_empty()
         });
         self.held || self.delivering.is_some()
     }
@@ -2734,9 +2732,9 @@ impl WatchedPr {
             events.extend(memory.advance(&next, &pr_url(&next), new_head, viewer, now));
             next.memory = memory;
             // A pass names everything that waits for an approval, new or not.
-            let pass_names_them = events.iter().any(|event| {
-                matches!(event, WatchEvent::ChecksPassed { held, .. } if !held.is_empty())
-            });
+            let pass_names_them = events.iter().any(
+                |event| matches!(event, WatchEvent::ChecksPassed { held, .. } if !held.is_empty()),
+            );
             if pass_names_them {
                 events.retain(|event| !matches!(event, WatchEvent::AwaitingApproval { .. }));
             }

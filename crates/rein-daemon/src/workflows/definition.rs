@@ -2218,7 +2218,12 @@ reason = "{{steps.done.payload.url}} {{steps.done.payload.extra.id}} {{steps.chi
             "version = 1\n[[steps]]\nid = \"first\"\nkind = \"agent\"\nharness = \"codex\"\nproject = \"{PROJECT}\"\nprompt = \"go\"\n[[steps]]\nid = \"away\"\nkind = \"agent\"\nharness = \"codex\"\nmachine = \"Studio\"\nproject = \"app\"\nprompt = \"go\"\n[[steps]]\nid = \"a\"\nkind = \"agent\"\nprompt = \"go\"\n{body}\n"
         );
         let definition = parse("w", &source)?;
-        match definition.steps.into_iter().next_back().map(|step| step.action) {
+        match definition
+            .steps
+            .into_iter()
+            .next_back()
+            .map(|step| step.action)
+        {
             Some(Action::Agent(agent)) => Ok(agent),
             other => panic!("an agent step: {other:?}"),
         }
@@ -2227,18 +2232,14 @@ reason = "{{steps.done.payload.url}} {{steps.done.payload.extra.id}} {{steps.chi
     #[test]
     fn an_agent_step_can_name_a_linked_computer() {
         // The project is one of that computer's, so any name goes.
-        let agent = agent_step(
-            "harness = \"claude_code\"\nmachine = \" Studio \"\nproject = \"app\"",
-        )
-        .expect("parses");
+        let agent =
+            agent_step("harness = \"claude_code\"\nmachine = \" Studio \"\nproject = \"app\"")
+                .expect("parses");
         assert_eq!(agent.machine.as_deref(), Some("Studio"));
         assert_eq!(agent.project, "app");
         assert_eq!(agent.mode, RuntimeMode::ApprovalRequired);
         for (body, expected) in [
-            (
-                "harness = \"codex\"\nproject = \"app\"",
-                "absolute path",
-            ),
+            ("harness = \"codex\"\nproject = \"app\"", "absolute path"),
             (
                 "harness = \"codex\"\nproject = \"app\"\nmachine = \"{{run.id}}\"",
                 "`machine`",
@@ -2265,8 +2266,14 @@ reason = "{{steps.done.payload.url}} {{steps.done.payload.extra.id}} {{steps.chi
             ("thread = \"th_1\"\nharness = \"codex\"", "does not apply"),
             ("thread = \"\"", "must be a thread's id"),
             ("thread = \"{{run.id}}\"", "must be a thread's id"),
-            ("thread = \"{{steps.first.output}}\"", "must be a thread's id"),
-            ("thread = \"th_{{steps.first.thread}}\"", "must be a thread's id"),
+            (
+                "thread = \"{{steps.first.output}}\"",
+                "must be a thread's id",
+            ),
+            (
+                "thread = \"th_{{steps.first.thread}}\"",
+                "must be a thread's id",
+            ),
             ("thread = \"{{steps.later.thread}}\"", "not an earlier step"),
             ("thread = \"{{steps.away.thread}}\"", "on this computer"),
         ] {

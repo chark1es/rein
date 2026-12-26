@@ -344,7 +344,10 @@ mod tests {
         let profile = saved.get(&id).unwrap();
         assert_eq!(profile.name, "Renamed");
         assert!(!profile.agents);
-        assert_eq!(profile.prefs.home_page.as_deref(), Some("https://example.org/"));
+        assert_eq!(
+            profile.prefs.home_page.as_deref(),
+            Some("https://example.org/")
+        );
         assert_eq!(profile.prefs.language.as_deref(), Some("de-DE"));
     }
 

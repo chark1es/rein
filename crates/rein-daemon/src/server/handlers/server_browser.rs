@@ -152,7 +152,12 @@ async fn answer(
                 home_page: None,
             };
             service.import_profile_prefs(&id, prefs)?;
-            audit("server_browser.profile.import_prefs", profile, Some(&id), json!({}));
+            audit(
+                "server_browser.profile.import_prefs",
+                profile,
+                Some(&id),
+                json!({}),
+            );
         }
         ServerBrowserRequest::DeleteProfile { id } => {
             service.delete_profile(&id).await?;

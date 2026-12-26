@@ -279,7 +279,10 @@ mod tests {
             ),
         ] {
             assert_eq!(serde_json::to_string(&action).unwrap(), wire);
-            assert_eq!(serde_json::from_str::<ForgePrLifecycleAction>(wire).unwrap(), action);
+            assert_eq!(
+                serde_json::from_str::<ForgePrLifecycleAction>(wire).unwrap(),
+                action
+            );
         }
     }
 }

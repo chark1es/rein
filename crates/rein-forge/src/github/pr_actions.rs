@@ -7,8 +7,8 @@
 
 use rein_protocol::{
     ForgeAutoMerge, ForgeLifecycleMergeMethod, ForgeMergeBlock, ForgeMergeQueue, ForgeOpenedPr,
-    ForgePrActionKind, ForgePrActionOutcome, ForgePrLifecycle, ForgePrLifecycleAction, ForgeRepoRef,
-    ForgeUpdateMethod,
+    ForgePrActionKind, ForgePrActionOutcome, ForgePrLifecycle, ForgePrLifecycleAction,
+    ForgeRepoRef, ForgeUpdateMethod,
 };
 use reqwest::Method;
 use serde_json::{Value, json};

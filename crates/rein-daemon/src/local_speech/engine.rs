@@ -90,18 +90,19 @@ impl Run<'_> {
                 command.env(name, value);
             }
         }
-        let finished = run_bounded(&mut command, None, limit, |command| command.spawn()).map_err(
-            |error| match error {
-                RunError::TimedOut | RunError::Cancelled => LocalSpeechError::Timeout,
-                RunError::Spawn(error) => LocalSpeechError::Engine(format!(
-                    "the speech program could not start on this computer: {error}"
-                )),
-                RunError::Wait(error) => LocalSpeechError::Engine(error.to_string()),
-                RunError::OutputHeld(status) => {
-                    LocalSpeechError::Engine(format!("the speech program ended with {status}"))
+        let finished =
+            run_bounded(&mut command, None, limit, |command| command.spawn()).map_err(|error| {
+                match error {
+                    RunError::TimedOut | RunError::Cancelled => LocalSpeechError::Timeout,
+                    RunError::Spawn(error) => LocalSpeechError::Engine(format!(
+                        "the speech program could not start on this computer: {error}"
+                    )),
+                    RunError::Wait(error) => LocalSpeechError::Engine(error.to_string()),
+                    RunError::OutputHeld(status) => {
+                        LocalSpeechError::Engine(format!("the speech program ended with {status}"))
+                    }
                 }
-            },
-        )?;
+            })?;
         if !finished.status.success() {
             return Err(LocalSpeechError::Engine(failure(
                 &finished.status.to_string(),
@@ -135,9 +136,8 @@ fn failure(status: &str, stderr: &[u8]) -> String {
 fn spoken(line: &str) -> Option<&str> {
     let (times, text) = line.split_once(": ")?;
     let (start, end) = times.split_once(" -- ")?;
-    let is_time = |value: &str| {
-        !value.is_empty() && value.chars().all(|c| c.is_ascii_digit() || c == '.')
-    };
+    let is_time =
+        |value: &str| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit() || c == '.');
     (is_time(start) && is_time(end)).then(|| text.trim())
 }
 
@@ -201,7 +201,10 @@ mod tests {
         let whisper = run(ModelKind::Whisper, Some("ja")).arguments();
         assert!(whisper.contains(&"--whisper-encoder=models/m/encoder.onnx".to_owned()));
         assert!(whisper.contains(&"--whisper-language=ja".to_owned()));
-        assert_eq!(whisper.last().map(String::as_str), Some("tmp/r/recording.wav"));
+        assert_eq!(
+            whisper.last().map(String::as_str),
+            Some("tmp/r/recording.wav")
+        );
 
         let detected = run(ModelKind::Whisper, None).arguments();
         assert!(!detected.iter().any(|a| a.starts_with("--whisper-language")));
@@ -218,8 +221,14 @@ mod tests {
             transcript("0.100 -- 1.200:  Open the file.\r\n1.500 -- 3.000: At 12:30: go.\r\n"),
             "Open the file. At 12:30: go."
         );
-        assert_eq!(transcript("0.1 -- 1.2: 你好。\n1.5 -- 3.0: 世界\n"), "你好。世界");
-        assert_eq!(transcript("0.1 -- 1.2: 打开\n1.5 -- 3.0: README\n"), "打开 README");
+        assert_eq!(
+            transcript("0.1 -- 1.2: 你好。\n1.5 -- 3.0: 世界\n"),
+            "你好。世界"
+        );
+        assert_eq!(
+            transcript("0.1 -- 1.2: 打开\n1.5 -- 3.0: README\n"),
+            "打开 README"
+        );
         assert_eq!(transcript(""), "");
     }
 

@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
 use crate::common::{
-    aggregate_review, bitbucket_check_status, end_times, finish_checks, optional_text, split_message, text,
-    validate_repo,
+    aggregate_review, bitbucket_check_status, end_times, finish_checks, optional_text,
+    split_message, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, encode_path_segment};
@@ -49,7 +49,9 @@ const PAGES: PageStyle = PageStyle {
         if value["isLastPage"].as_bool() == Some(true) {
             return None;
         }
-        value["nextPageStart"].as_u64().map(|start| start.to_string())
+        value["nextPageStart"]
+            .as_u64()
+            .map(|start| start.to_string())
     },
 };
 
@@ -502,7 +504,11 @@ impl Forge for BitbucketDataCenterClient {
             ForgeError::InvalidRequest(format!("invalid comment id {comment_id:?}"))
         })?;
         let value = self
-            .post_comment(repo, number, json!({"text": body, "parent": {"id": parent}}))
+            .post_comment(
+                repo,
+                number,
+                json!({"text": body, "parent": {"id": parent}}),
+            )
             .await?;
         let comment = map_comment(&value, &repo.pr_web_url(number))
             .ok_or_else(|| ForgeError::Parse("Bitbucket returned no comment".into()))?;
@@ -810,7 +816,11 @@ fn review_comment(
 }
 
 /// A comment and everything below it, with the id each one answers.
-fn flatten<'a>(root: &'a Value, parent: Option<String>, out: &mut Vec<(&'a Value, Option<String>)>) {
+fn flatten<'a>(
+    root: &'a Value,
+    parent: Option<String>,
+    out: &mut Vec<(&'a Value, Option<String>)>,
+) {
     let id = root["id"].as_u64().map(|id| id.to_string());
     out.push((root, parent));
     for reply in root["comments"].as_array().into_iter().flatten() {
@@ -1126,6 +1136,9 @@ mod tests {
         // An open task is unresolved whatever its thread says, and a comment
         // on a whole file has no line.
         assert!(!threads[1].resolved);
-        assert_eq!((threads[1].line, threads[1].side), (None, ForgeDiffSide::Unknown));
+        assert_eq!(
+            (threads[1].line, threads[1].side),
+            (None, ForgeDiffSide::Unknown)
+        );
     }
 }

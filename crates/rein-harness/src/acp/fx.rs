@@ -48,16 +48,12 @@ pub(super) fn retryable(code: i64) -> bool {
 
 /// The request whose steer fx just read into the turn.
 pub(super) fn steer_read(fx: &Value) -> Option<&Value> {
-    fx.pointer("/steering/requestId")
-        .filter(|id| !id.is_null())
+    fx.pointer("/steering/requestId").filter(|id| !id.is_null())
 }
 
 /// Whether fx says a Stop ended the turn before it read this steer.
 pub(super) fn steer_dropped(reply: &Value) -> bool {
-    reply
-        .pointer("/_meta/fx/steering")
-        .and_then(Value::as_str)
-        == Some("dropped")
+    reply.pointer("/_meta/fx/steering").and_then(Value::as_str) == Some("dropped")
 }
 
 /// The message joined the original prompt instead of starting a new one.
@@ -216,7 +212,9 @@ pub(super) fn subagent(call: &AcpToolCall) -> SubagentReport {
     SubagentReport {
         task_id: call.tool_call_id.clone(),
         tool_call_id: call.tool_call_id.clone(),
-        title: field("agent").or_else(|| prompt.clone()).unwrap_or_default(),
+        title: field("agent")
+            .or_else(|| prompt.clone())
+            .unwrap_or_default(),
         prompt,
         agent_type: None,
         model: field("model"),
@@ -329,10 +327,7 @@ mod tests {
             pair("codex", "gpt:free")
         );
         assert_eq!(target(&json!([]), &[], "gpt"), None);
-        assert_eq!(
-            shown_model(&options("gateway"), "openai/gpt"),
-            "openai/gpt"
-        );
+        assert_eq!(shown_model(&options("gateway"), "openai/gpt"), "openai/gpt");
         assert_eq!(shown_model(&options("codex"), "gpt"), "codex:gpt");
     }
 
@@ -368,7 +363,10 @@ mod tests {
             r#"{"ok":true,"result":"Sent to reviewer. Its report rule is never."}"#,
         ));
         assert_eq!(quiet.status, NativeSubagentStatus::Completed);
-        let report = format!("{REPORT_HEADER}{}", r#"{"outcome":"completed","output":"Done"}"#);
+        let report = format!(
+            "{REPORT_HEADER}{}",
+            r#"{"outcome":"completed","output":"Done"}"#
+        );
         let reported = subagent(&call("completed", &report));
         assert_eq!(reported.status, NativeSubagentStatus::Completed);
         assert_eq!(reported.summary.as_deref(), Some("Done"));
@@ -406,7 +404,10 @@ mod tests {
             Some(HarnessEvent::ProviderRetry { attempt: Some(4), message, .. })
                 if message == "Gateway error"
         ));
-        assert_eq!(provider_retry(&json!({"modelResponseRecovery": null})), None);
+        assert_eq!(
+            provider_retry(&json!({"modelResponseRecovery": null})),
+            None
+        );
     }
 
     #[test]
@@ -418,7 +419,11 @@ mod tests {
             Some(&json!(4))
         );
         assert_eq!(steer_read(&json!({"steering": {"requestId": null}})), None);
-        assert!(steer_dropped(&json!({"_meta": {"fx": {"steering": "dropped"}}})));
-        assert!(!steer_dropped(&json!({"_meta": {"fx": {"steering": "absorbed"}}})));
+        assert!(steer_dropped(
+            &json!({"_meta": {"fx": {"steering": "dropped"}}})
+        ));
+        assert!(!steer_dropped(
+            &json!({"_meta": {"fx": {"steering": "absorbed"}}})
+        ));
     }
 }

@@ -209,7 +209,15 @@ mod tests {
         assert!(parse(&["triage", "--provider", "codex"]).is_err());
         assert!(parse(&["triage", "--yes"]).is_err());
         assert!(
-            parse(&["triage", "--send", "--provider", "codex", "--model", "gpt-5"]).is_ok()
+            parse(&[
+                "triage",
+                "--send",
+                "--provider",
+                "codex",
+                "--model",
+                "gpt-5"
+            ])
+            .is_ok()
         );
     }
 }

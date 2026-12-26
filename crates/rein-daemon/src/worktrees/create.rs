@@ -2228,8 +2228,15 @@ fn add_claimed(
             }
         }
         let made = made_branch.then_some(branch.as_str());
-        let (removed, branch_gone) =
-            clean_failed_add(&repo, &dest, &claim, made, head.as_deref(), &owner, by_command);
+        let (removed, branch_gone) = clean_failed_add(
+            &repo,
+            &dest,
+            &claim,
+            made,
+            head.as_deref(),
+            &owner,
+            by_command,
+        );
         if let Some(record) = &mut record {
             if removed && branch_gone {
                 let _ = std::fs::remove_file(&record.path);
@@ -2526,7 +2533,9 @@ fn clean_failed_add(
         common_dir: repo,
         token: owner,
         // What a project's create command installed is no work of anybody's.
-        content: Content::Unfinished { ignored: !by_command },
+        content: Content::Unfinished {
+            ignored: !by_command,
+        },
         running: &|| ownership::in_use(dest),
         before: &|_| {
             #[cfg(test)]

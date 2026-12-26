@@ -58,8 +58,8 @@ pub(super) async fn fetch(
     directory: &Path,
     program: &Path,
 ) -> Result<(), ProtoError> {
-    let kind = Kind::of(url)
-        .ok_or_else(|| failed("this download is in a format rein cannot unpack"))?;
+    let kind =
+        Kind::of(url).ok_or_else(|| failed("this download is in a format rein cannot unpack"))?;
     let file = directory.join(DOWNLOAD);
     let actual = download(http, url, &file).await?;
     if let Some(expected) = sha256
@@ -201,7 +201,8 @@ fn unpack_zip(file: &Path, directory: &Path) -> Result<(), String> {
         }
         let mode = entry.unix_mode();
         let mut output = File::create(&path).map_err(text)?;
-        let copied = std::io::copy(&mut entry.by_ref().take(size + 1), &mut output).map_err(text)?;
+        let copied =
+            std::io::copy(&mut entry.by_ref().take(size + 1), &mut output).map_err(text)?;
         if copied != size {
             return Err("a file is not the size it says".into());
         }
@@ -209,7 +210,8 @@ fn unpack_zip(file: &Path, directory: &Path) -> Result<(), String> {
         #[cfg(unix)]
         if mode.is_some_and(|mode| mode & 0o111 != 0) {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(text)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .map_err(text)?;
         }
         #[cfg(not(unix))]
         let _ = mode;

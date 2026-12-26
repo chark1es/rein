@@ -15,8 +15,8 @@ use super::otlp::{
     encode_spans, resource,
 };
 use super::{
-    ClientRequest, HarnessKind, ProtoError, ProtoErrorCode, RequestTimer, TurnStatus, claim, config,
-    exports_line, request_method, turn_finished,
+    ClientRequest, HarnessKind, ProtoError, ProtoErrorCode, RequestTimer, TurnStatus, claim,
+    config, exports_line, request_method, turn_finished,
 };
 
 fn settings(file: Json) -> Result<Option<config::Settings>, String> {
@@ -72,7 +72,10 @@ fn a_base_address_names_every_signal_and_an_own_address_wins() {
         all.metrics.unwrap().as_str(),
         "https://collector.test/otlp/v1/metrics"
     );
-    assert_eq!(all.logs.unwrap().as_str(), "https://logs.test/ingest?team=1");
+    assert_eq!(
+        all.logs.unwrap().as_str(),
+        "https://logs.test/ingest?team=1"
+    );
 
     let one = settings(json!({"metrics_endpoint": "http://10.0.0.4:4318/v1/metrics"}))
         .unwrap()

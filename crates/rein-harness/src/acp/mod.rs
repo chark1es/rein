@@ -29,9 +29,11 @@ mod protocol;
 mod session;
 mod vendor;
 
+pub(crate) use client::id_key as request_key;
 pub use client::{
     AcpClient, AcpClientConfig, AcpConfigSnapshot, AcpError, AcpEvent, PendingPrompt,
 };
+pub(crate) use permissions::AcpPermissions;
 pub use protocol::{
     ACP_PROTOCOL_VERSION, AcpAuthMethod, AcpCommand, AcpContentChunk, AcpDiff, AcpLocation,
     AcpMcpServer, AcpMode, AcpModel, AcpPermissionOption, AcpPermissionRequest, AcpPromptResult,
@@ -39,8 +41,6 @@ pub use protocol::{
     AgentCapabilities, ENV_MCP_STDIO_BRIDGE, JSONRPC_VERSION, PlanEntry, PromptContent,
     ToolCallContent, parse_session_update,
 };
-pub(crate) use client::id_key as request_key;
-pub(crate) use permissions::AcpPermissions;
 pub(crate) use session::{
     AcpSessionPolicy, HandshakeError, LoggedOutcome, StartedAcpSession, TurnOutcomeLog,
     default_mode, handshake, map_acp_error,

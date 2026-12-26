@@ -339,7 +339,11 @@ impl LocalSpeechService {
                         name: model.name.to_owned(),
                         license: model.license.to_owned(),
                         source: model.source.clone(),
-                        languages: model.languages.iter().map(|&code| code.to_owned()).collect(),
+                        languages: model
+                            .languages
+                            .iter()
+                            .map(|&code| code.to_owned())
+                            .collect(),
                         picks_language: model.kind == ModelKind::Whisper,
                         size_bytes: size,
                         download_bytes: model_bytes + runtime_size,
@@ -384,8 +388,8 @@ impl LocalSpeechService {
         if !with_model && runtime.is_none() {
             return Ok(self.view_of(&state));
         }
-        let total = runtime.as_ref().map_or(0, Runtime::size)
-            + if with_model { model.size() } else { 0 };
+        let total =
+            runtime.as_ref().map_or(0, Runtime::size) + if with_model { model.size() } else { 0 };
         let received = Arc::new(AtomicU64::new(0));
         let (stop, stopped) = oneshot::channel();
         let uuid = uuid::Uuid::now_v7();
@@ -476,8 +480,7 @@ impl LocalSpeechService {
         }
         if let Some(program) = &job.runtime {
             for file in &program.archives {
-                download::fetch(&self.http, file, &archives.join(file.name), &job.received)
-                    .await?;
+                download::fetch(&self.http, file, &archives.join(file.name), &job.received).await?;
             }
             let detector = &program.detector;
             download::fetch(
@@ -505,7 +508,11 @@ impl LocalSpeechService {
         ready: Result<OwnedRwLockWriteGuard<()>, LocalSpeechError>,
     ) {
         let mut state = self.lock();
-        if state.download.as_ref().is_none_or(|active| active.id != job.id) {
+        if state
+            .download
+            .as_ref()
+            .is_none_or(|active| active.id != job.id)
+        {
             return;
         }
         let result = ready.and_then(|_files| {

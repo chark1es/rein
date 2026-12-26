@@ -15,9 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::{
-    ANSWER_WITHIN, AgentToolsProvider, checked_prompt, explain, parse, structured,
-};
+use super::{ANSWER_WITHIN, AgentToolsProvider, checked_prompt, explain, parse, structured};
 use crate::import::ImportService;
 use crate::threads::AcceptedMessage;
 

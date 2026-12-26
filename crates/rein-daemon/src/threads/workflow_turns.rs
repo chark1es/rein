@@ -132,7 +132,8 @@ impl ThreadManager {
                 return Ok(WorkflowMessage::Started);
             }
         }
-        let failed = |error: crate::journal::JournalError| ManagerError::Internal(error.to_string());
+        let failed =
+            |error: crate::journal::JournalError| ManagerError::Internal(error.to_string());
         if self
             .inner
             .journal
@@ -227,7 +228,10 @@ impl ThreadManager {
 
     /// Ends what the thread waits on, as a Stop with no turn running does, so
     /// nothing a cancelled step was waiting for starts another turn.
-    pub(crate) async fn end_workflow_waits(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
+    pub(crate) async fn end_workflow_waits(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         match self.stop_waiting(&handle, thread_id).await {
             // Nothing was waited on.
@@ -332,7 +336,12 @@ mod tests {
 
     async fn send(manager: &ThreadManager, thread: &ThreadId) -> Result<(), ManagerError> {
         manager
-            .send_workflow_message(thread, "workflow-1-0", "go on".into(), RuntimeMode::FullAccess)
+            .send_workflow_message(
+                thread,
+                "workflow-1-0",
+                "go on".into(),
+                RuntimeMode::FullAccess,
+            )
             .await
     }
 
@@ -351,14 +360,20 @@ mod tests {
         let thread = thread.thread_id;
         idle(&manager, &thread).await;
         assert_eq!(
-            manager.workflow_message(&thread, "workflow-1-0").await.unwrap(),
+            manager
+                .workflow_message(&thread, "workflow-1-0")
+                .await
+                .unwrap(),
             WorkflowMessage::Unsent
         );
         send(&manager, &thread).await.expect("sent");
         send(&manager, &thread).await.expect("a resend is a no-op");
         idle(&manager, &thread).await;
         assert_eq!(
-            manager.workflow_message(&thread, "workflow-1-0").await.unwrap(),
+            manager
+                .workflow_message(&thread, "workflow-1-0")
+                .await
+                .unwrap(),
             WorkflowMessage::Started
         );
         let item = client_item_id("workflow-1-0");
@@ -385,7 +400,10 @@ mod tests {
         let thread = thread.thread_id;
         send(&manager, &thread).await.expect("queued");
         assert!(matches!(
-            manager.workflow_message(&thread, "workflow-1-0").await.unwrap(),
+            manager
+                .workflow_message(&thread, "workflow-1-0")
+                .await
+                .unwrap(),
             WorkflowMessage::Queued(_)
         ));
         manager
@@ -393,7 +411,10 @@ mod tests {
             .await
             .expect("taken back");
         assert_eq!(
-            manager.workflow_message(&thread, "workflow-1-0").await.unwrap(),
+            manager
+                .workflow_message(&thread, "workflow-1-0")
+                .await
+                .unwrap(),
             WorkflowMessage::Removed
         );
         send(&manager, &thread).await.expect("no-op");
@@ -442,7 +463,10 @@ mod tests {
         manager.release_from_workflow(&thread, "one");
         assert!(!manager.permits_agent_control(&thread, &host, caller).await);
         // It is still a thread a step may write to.
-        manager.check_workflow_target(&thread).await.expect("a target");
+        manager
+            .check_workflow_target(&thread)
+            .await
+            .expect("a target");
         manager.release_from_workflow(&thread, "two");
         assert!(manager.permits_agent_control(&thread, &host, caller).await);
         manager.shutdown().await;

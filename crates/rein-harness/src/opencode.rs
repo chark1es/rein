@@ -362,13 +362,16 @@ impl Harness for OpenCodeHarness {
         let shutting_down = Arc::new(AtomicBool::new(false));
         let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (subscribed_tx, subscribed_rx) = tokio::sync::oneshot::channel();
-        let rules = Arc::new(permissions::SessionRules::new(
-            http.clone(),
-            base_url.clone(),
-            password.clone(),
-            spec.workspace.to_string_lossy().into_owned(),
-            events_tx.downgrade(),
-        ).with_project_folders(crate::extra_dirs::writable(&spec.env_overrides)));
+        let rules = Arc::new(
+            permissions::SessionRules::new(
+                http.clone(),
+                base_url.clone(),
+                password.clone(),
+                spec.workspace.to_string_lossy().into_owned(),
+                events_tx.downgrade(),
+            )
+            .with_project_folders(crate::extra_dirs::writable(&spec.env_overrides)),
+        );
         let sse_task = stream::EventStream {
             ctx: stream::StreamContext {
                 http: http.clone(),

@@ -48,10 +48,9 @@ pub(super) fn catalog(settings: &Path, agents: &[AcpAgentSpec]) -> Vec<ProviderC
             }
             if sdk.id == "muse-sdk" {
                 if let Some(program) = resolve_acp_command("muse") {
-                    agent.env.insert(
-                        "REIN_MUSE_COMMAND".into(),
-                        program.display().to_string(),
-                    );
+                    agent
+                        .env
+                        .insert("REIN_MUSE_COMMAND".into(), program.display().to_string());
                 } else {
                     missing.push("muse >= 1.4.8".into());
                 }
@@ -136,7 +135,10 @@ pub(super) fn prepare(settings: &Path, spec: &AcpAgentSpec) -> std::io::Result<(
         "http": true,
     });
     let host = format!("{BRIDGE}\nrun({metadata});\n");
-    for (file, source) in [(root.join("driver.mjs"), sdk.driver), (entry, host.as_str())] {
+    for (file, source) in [
+        (root.join("driver.mjs"), sdk.driver),
+        (entry, host.as_str()),
+    ] {
         if std::fs::read_to_string(&file).as_deref().ok() != Some(source) {
             crate::text_generation::write_atomic(&file, source.as_bytes())?;
         }
@@ -162,7 +164,10 @@ mod tests {
             assert!(entry.missing.contains(&package));
             assert!(entry.install_command.as_deref().unwrap().contains(&package));
             prepare(&settings, &entry.agent).unwrap();
-            assert_eq!(std::fs::read_to_string(root.join("driver.mjs")).unwrap(), sdk.driver);
+            assert_eq!(
+                std::fs::read_to_string(root.join("driver.mjs")).unwrap(),
+                sdk.driver
+            );
             let script = std::fs::read_to_string(root.join("rein-sdk.mjs")).unwrap();
             assert!(script.contains(sdk.package));
             assert!(!root.join("node_modules").exists());

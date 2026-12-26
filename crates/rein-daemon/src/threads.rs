@@ -16500,11 +16500,7 @@ impl ThreadManager {
                 } else {
                     Some(
                         start_before_cancel(
-                            adapter.respond_approval(
-                                &target_provider,
-                                decision,
-                                harness_option,
-                            ),
+                            adapter.respond_approval(&target_provider, decision, harness_option),
                             fence,
                         )
                         .await,

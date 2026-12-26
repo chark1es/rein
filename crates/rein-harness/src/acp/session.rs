@@ -1042,13 +1042,14 @@ impl HarnessSession for AcpSession {
             // combined probe list and validate against the selected provider
             // in set_model, after switching to it.
             models: (!info.models.is_empty()
-                && !(vendor == AcpVendor::Fx && super::fx::providers(&info.config_options).len() > 1))
-            .then(|| {
-                info.models
-                    .iter()
-                    .map(|model| shown_model(&model.model_id))
-                    .collect()
-            }),
+                && !(vendor == AcpVendor::Fx
+                    && super::fx::providers(&info.config_options).len() > 1))
+                .then(|| {
+                    info.models
+                        .iter()
+                        .map(|model| shown_model(&model.model_id))
+                        .collect()
+                }),
             current_model: info.current_model_id.as_deref().map(shown_model),
             default_models: self
                 .policy
@@ -1164,8 +1165,7 @@ impl HarnessSession for AcpSession {
         if (self.client.vendor() == AcpVendor::Kiro
             && self.info.models.is_empty()
             && super::kiro::is_v3(&self.client.capabilities().raw))
-            || (self.client.vendor() == AcpVendor::Fx
-                && self.prompt_running.load(Ordering::SeqCst))
+            || (self.client.vendor() == AcpVendor::Fx && self.prompt_running.load(Ordering::SeqCst))
         {
             return Err(HarnessError::Deferred {
                 harness: self.policy.harness,
@@ -1251,7 +1251,10 @@ impl HarnessSession for AcpSession {
         if self.first_send {
             attachments.extend(self.first_attachments.iter().cloned());
         }
-        let compact = self.client.vendor().compacts_with_a_request(&self.capabilities, &input.text);
+        let compact = self
+            .client
+            .vendor()
+            .compacts_with_a_request(&self.capabilities, &input.text);
         let reply_expected = !input.text.trim_start().starts_with('/');
         let (text, capabilities) = (input.text, self.capabilities.clone());
         let content =
@@ -2699,7 +2702,12 @@ fn approval_prompt(request: &AcpPermissionRequest, policy: &AcpSessionPolicy) ->
     let Some(call) = &request.tool_call else {
         return policy.permission_prompt.into();
     };
-    if call.raw.pointer("/_meta/reinSdkApproval").and_then(Value::as_bool) == Some(true) {
+    if call
+        .raw
+        .pointer("/_meta/reinSdkApproval")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
         let title = call.title.as_deref().unwrap_or_else(|| call.kind.label());
         let mut prompt = format!("Allow {title}?");
         for item in &call.content {

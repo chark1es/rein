@@ -115,9 +115,7 @@ impl ForgeKind {
             | "bitbucket server" => Some(Self::BitbucketDataCenter),
             "gitcafe" | "git.cafe" => Some(Self::GitCafe),
             "cursor_origin" | "cursor-origin" | "cursor origin" => Some(Self::CursorOrigin),
-            "tanstack_source" | "tanstack-source" | "tanstack source" => {
-                Some(Self::TanStackSource)
-            }
+            "tanstack_source" | "tanstack-source" | "tanstack source" => Some(Self::TanStackSource),
             _ => None,
         }
     }

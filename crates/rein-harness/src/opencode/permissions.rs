@@ -111,10 +111,14 @@ impl State {
             Some(own) => {
                 let mut rules = rules_for(mode, own);
                 // Never grant an exception across an agent's own deny.
-                if mode != RuntimeMode::Plan && !own.iter().any(|rule| {
-                    rule["effect"] == "deny" && rule["action"].as_str()
-                        .is_some_and(|action| matches_action(action, "external_directory"))
-                }) {
+                if mode != RuntimeMode::Plan
+                    && !own.iter().any(|rule| {
+                        rule["effect"] == "deny"
+                            && rule["action"]
+                                .as_str()
+                                .is_some_and(|action| matches_action(action, "external_directory"))
+                    })
+                {
                     rules.extend(self.folders.iter().cloned());
                 }
                 (rules, true)

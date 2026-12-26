@@ -66,9 +66,8 @@ pub enum By {
 
 /// A point in time: a length of time ago, a local day or a full time.
 fn parse_when(value: &str) -> Result<DateTime<Utc>, String> {
-    let wrong = || {
-        format!("`{value}` is not a time; use 24h, 7d, 2w, 2026-12-01 or 2026-12-01T09:00:00Z")
-    };
+    let wrong =
+        || format!("`{value}` is not a time; use 24h, 7d, 2w, 2026-12-01 or 2026-12-01T09:00:00Z");
     let value = value.trim();
     if let Ok(at) = DateTime::parse_from_rfc3339(value) {
         return Ok(at.with_timezone(&Utc));

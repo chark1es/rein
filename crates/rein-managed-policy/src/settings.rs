@@ -113,6 +113,8 @@ pub(crate) fn check(name: &str, value: &Value) -> Result<(), PolicyError> {
     if ok {
         Ok(())
     } else {
-        Err(PolicyError::new(format!("settings: `{name}` must be {wanted}")))
+        Err(PolicyError::new(format!(
+            "settings: `{name}` must be {wanted}"
+        )))
     }
 }

@@ -134,9 +134,8 @@ impl Fixture {
     /// Nothing is left of a download: no partial file, model or program.
     async fn assert_clean(&self) {
         let left = || {
-            let count = |name: &str| {
-                std::fs::read_dir(self.root().join(name)).map_or(0, Iterator::count)
-            };
+            let count =
+                |name: &str| std::fs::read_dir(self.root().join(name)).map_or(0, Iterator::count);
             count(TMP) + count(MODELS) + count(RUNTIME)
         };
         for _ in 0..500 {
@@ -338,7 +337,10 @@ async fn a_download_is_installed_only_after_a_recording_is_transcribed() {
     // The state stays free meanwhile, and nothing is in place yet.
     let view = service.view();
     assert_eq!(view.download.expect("still going").model_id, "one");
-    assert_eq!(state_of(&service.view(), "one"), LocalSpeechModelState::Absent);
+    assert_eq!(
+        state_of(&service.view(), "one"),
+        LocalSpeechModelState::Absent
+    );
     assert!(!fixture.root().join(RUNTIME).exists());
     assert!(matches!(
         service.remove("two"),
@@ -369,7 +371,10 @@ async fn cancelling_does_not_wait_for_a_recording() {
     assert!(service.files.try_read().is_ok());
 
     drop(recording);
-    assert_eq!(state_of(&service.view(), "one"), LocalSpeechModelState::Absent);
+    assert_eq!(
+        state_of(&service.view(), "one"),
+        LocalSpeechModelState::Absent
+    );
 }
 
 #[tokio::test]

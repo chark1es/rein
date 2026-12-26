@@ -288,9 +288,7 @@ pub(crate) async fn set_option(
     value: &str,
 ) -> Result<(), AcpError> {
     let session_id = session.session_id.clone();
-    let reply = client
-        .set_config_option(&session_id, option, value)
-        .await?;
+    let reply = client.set_config_option(&session_id, option, value).await?;
     if let Some(reply) = reply {
         session.apply_config_at(reply.seq, reply.config);
     }
@@ -352,8 +350,7 @@ impl SteerLedger {
         if generation <= self.settled_through {
             return SteerState::TurnOver;
         }
-        self.pending
-            .push((native, steer_id.to_owned(), generation));
+        self.pending.push((native, steer_id.to_owned(), generation));
         SteerState::Pending
     }
 
@@ -420,10 +417,7 @@ mod tests {
         assert_eq!(steers.register("c".into(), "three", 1), SteerState::Pending);
         assert_eq!(steers.settle(1), vec![receipt("three", false)]);
         assert!(steers.settle(1).is_empty());
-        assert_eq!(
-            steers.register("d".into(), "four", 1),
-            SteerState::TurnOver
-        );
+        assert_eq!(steers.register("d".into(), "four", 1), SteerState::TurnOver);
         assert_eq!(steers.register("e".into(), "five", 2), SteerState::Pending);
     }
 

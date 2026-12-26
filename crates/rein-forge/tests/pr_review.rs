@@ -7,8 +7,8 @@
 use rein_forge::{BitbucketClient, Forge, ForgeError, GitHubClient, GitLabClient, GiteaClient};
 use rein_protocol::{
     ForgeDraftReviewVerdict, ForgeKind, ForgeLineComment, ForgePrChoiceKind, ForgePrSubject,
-    ForgePrWrite, ForgeReaction, ForgeReactionCount, ForgeRepoRef, ForgeReviewer, ForgeReviewerKind,
-    ForgeTextEdit,
+    ForgePrWrite, ForgeReaction, ForgeReactionCount, ForgeRepoRef, ForgeReviewer,
+    ForgeReviewerKind, ForgeTextEdit,
 };
 use serde_json::{Value, json};
 use wiremock::matchers::{body_json, body_partial_json, body_string_contains, method, path};

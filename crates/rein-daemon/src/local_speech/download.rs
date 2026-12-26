@@ -122,7 +122,10 @@ impl Partial<'_> {
             if self.held > 0 {
                 self.restart().await.map_err(Stop::Final)?;
             }
-            if response.content_length().is_some_and(|length| length != size) {
+            if response
+                .content_length()
+                .is_some_and(|length| length != size)
+            {
                 return Err(unexpected());
             }
         } else {
@@ -204,7 +207,11 @@ pub(super) async fn fetch(
             Ok(()) => break,
             Err(Stop::Final(error)) => return Err(error),
             Err(Stop::Brief(error)) => {
-                failures = if partial.held > before { 1 } else { failures + 1 };
+                failures = if partial.held > before {
+                    1
+                } else {
+                    failures + 1
+                };
                 if failures >= MAX_FAILURES {
                     return Err(error);
                 }

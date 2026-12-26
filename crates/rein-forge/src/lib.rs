@@ -954,10 +954,7 @@ mod tests {
                 entry.capabilities.pull_request_actions,
                 matches!(
                     entry.forge,
-                    ForgeKind::GitHub
-                        | ForgeKind::GitLab
-                        | ForgeKind::Gitea
-                        | ForgeKind::Forgejo
+                    ForgeKind::GitHub | ForgeKind::GitLab | ForgeKind::Gitea | ForgeKind::Forgejo
                 ),
                 "{:?}",
                 entry.forge

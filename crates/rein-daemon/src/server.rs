@@ -6569,9 +6569,7 @@ mod tests {
 
         let (_data, state, thread) = replay_fixture().await;
         wait_for_turn_end(&state, &thread).await;
-        let rename = |title: &str| {
-            json!({"type": "rename_thread", "thread_id": thread.as_str(), "title": title})
-        };
+        let rename = |title: &str| json!({"type": "rename_thread", "thread_id": thread.as_str(), "title": title});
         let (mut connection, _rx) = replay_connection(&state, 8);
 
         assert_eq!(

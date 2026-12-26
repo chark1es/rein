@@ -358,13 +358,11 @@ pub(super) fn pre_merge_failures(author: &str, body: &str) -> Option<String> {
 pub(super) fn is_progress_only(author: &str, body: &str) -> bool {
     match bare_login(author).as_str() {
         CODEX => codex_is_running(body),
-        CODERABBIT => {
-            coderabbit_acknowledges(body)
-                || body.contains(
-                    "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->",
-                )
-                || coderabbit_waits_for_its_limit(body)
-        }
+        CODERABBIT => coderabbit_acknowledges(body)
+            || body.contains(
+                "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->",
+            )
+            || coderabbit_waits_for_its_limit(body),
         _ => false,
     }
 }

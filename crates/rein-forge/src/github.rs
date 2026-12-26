@@ -1617,11 +1617,7 @@ impl Forge for GitHubClient {
             .await
     }
 
-    async fn pr_stack(
-        &self,
-        repo: &ForgeRepoRef,
-        number: u32,
-    ) -> Result<crate::stacks::StackRead> {
+    async fn pr_stack(&self, repo: &ForgeRepoRef, number: u32) -> Result<crate::stacks::StackRead> {
         self.stack_around(repo, number).await
     }
 

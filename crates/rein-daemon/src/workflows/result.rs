@@ -155,10 +155,7 @@ fn check(schema: &Value, path: &str, depth: usize) -> Result<(), String> {
     let Some(object) = schema.as_object() else {
         return Err(format!("`{path}` must be a table."));
     };
-    if let Some(unknown) = object
-        .keys()
-        .find(|key| !KEYWORDS.contains(&key.as_str()))
-    {
+    if let Some(unknown) = object.keys().find(|key| !KEYWORDS.contains(&key.as_str())) {
         return Err(format!(
             "`{path}.{unknown}` is not supported. Use {}.",
             KEYWORDS.join(", ")
@@ -473,9 +470,8 @@ type = ["string", "null"]
         let problem = |answer: &str| review().read(answer).unwrap_err();
         assert!(problem("no json here").contains("no JSON object"));
         assert!(problem(r#"["ship"]"#).contains("no JSON object"));
-        let several = problem(
-            r#"{"verdict":"maybe","score":11,"issues":[{"file":""},{}],"extra":1}"#,
-        );
+        let several =
+            problem(r#"{"verdict":"maybe","score":11,"issues":[{"file":""},{}],"extra":1}"#);
         for part in [
             "`verdict` must be one of \"ship\", \"hold\".",
             "`score` must be at most 10.",
@@ -505,7 +501,10 @@ type = ["string", "null"]
             ("type = \"object\"\nminProperties = 1", "not supported"),
             ("type = \"array\"", "must have `type = \"object\"`"),
             ("type = \"thing\"", "`result.type`"),
-            ("type = \"object\"\nrequired = [\"a\"]", "not in `properties`"),
+            (
+                "type = \"object\"\nrequired = [\"a\"]",
+                "not in `properties`",
+            ),
             (
                 "type = \"object\"\n[properties.a]\ndescription = \"x\"",
                 "needs a `type`",

@@ -740,8 +740,7 @@ mod tests {
             String::from_utf8(bytes).expect("text")
         };
         assert!(
-            body(Some("PostgreSQL, rein"))
-                .contains("name=\"prompt\"\r\n\r\nPostgreSQL, rein\r\n")
+            body(Some("PostgreSQL, rein")).contains("name=\"prompt\"\r\n\r\nPostgreSQL, rein\r\n")
         );
         assert!(!body(None).contains("prompt"));
     }

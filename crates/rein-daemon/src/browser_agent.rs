@@ -536,7 +536,7 @@ impl BrowserAgentService {
             // What this app would not answer, or would do wrong, is not sent.
             let Some(op) = op.for_host(host.version, host.page_actions) else {
                 return Err(CallError::OldApp);
-            }
+            };
             let (connection, tx) = (host.connection, host.tx.clone());
             state.pending.insert(
                 call_id,

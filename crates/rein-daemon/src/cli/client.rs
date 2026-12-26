@@ -219,7 +219,11 @@ impl Endpoint {
     pub(super) fn load(config: &Config) -> Result<Self> {
         // Follow the listener announced by this data directory, including
         // an ephemeral port. Still require proof on the very same connection.
-        let target = if config.data_dir.join(crate::serving::SERVING_FILE).try_exists()? {
+        let target = if config
+            .data_dir
+            .join(crate::serving::SERVING_FILE)
+            .try_exists()?
+        {
             crate::serving::own_address(&config.data_dir)?
         } else {
             local_target(config)?

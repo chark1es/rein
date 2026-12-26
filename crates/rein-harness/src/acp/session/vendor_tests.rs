@@ -342,18 +342,24 @@ async fn a_sub_agents_words_are_not_the_reply() {
         .await;
     // Kiro names the call only in its first frame.
     agent
-        .update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "cloud",
-                       "status": "completed"}))
+        .update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "cloud",
+                       "status": "completed"}),
+        )
         .await;
     agent.say("Delegating. ").await;
     agent
-        .update(json!({"sessionUpdate": "tool_call", "toolCallId": "launch", "kind": "other",
+        .update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "launch", "kind": "other",
             "title": "Sub-agent: reader", "status": "pending", "_meta": launch,
-            "rawInput": {"name": "reader", "prompt": "Read it"}}))
+            "rawInput": {"name": "reader", "prompt": "Read it"}}),
+        )
         .await;
     agent
-        .update(json!({"sessionUpdate": "agent_message_chunk", "_meta": child,
-                       "content": {"type": "text", "text": "child words"}}))
+        .update(
+            json!({"sessionUpdate": "agent_message_chunk", "_meta": child,
+                       "content": {"type": "text", "text": "child words"}}),
+        )
         .await;
     agent
         .update(
@@ -362,9 +368,11 @@ async fn a_sub_agents_words_are_not_the_reply() {
         )
         .await;
     agent
-        .update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "launch",
+        .update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "launch",
             "status": "completed", "rawOutput": "It is empty.", "_meta": launch,
-            "rawInput": {"name": "reader", "prompt": "Read it"}}))
+            "rawInput": {"name": "reader", "prompt": "Read it"}}),
+        )
         .await;
     agent.say("Done.").await;
     agent.end_turn(&prompt).await;
@@ -487,8 +495,10 @@ async fn a_kiro_steer_is_accepted_when_kiro_reads_it_and_returned_when_it_does_n
                 .reply(&steer, json!({"queued": true, "messageId": native}))
                 .await;
         };
-        let (written, ()) =
-            tokio::join!(session.steer_tagged(input("change course"), tag), agent_side);
+        let (written, ()) = tokio::join!(
+            session.steer_tagged(input("change course"), tag),
+            agent_side
+        );
         assert_eq!(written.expect("steer"), SteerWrite::Pending);
     }
     agent
@@ -504,12 +514,8 @@ async fn a_kiro_steer_is_accepted_when_kiro_reads_it_and_returned_when_it_does_n
 
 #[tokio::test]
 async fn compact_uses_kiros_own_request() {
-    let (_session, mut events, mut agent, request) = kiro_turn(
-        RuntimeMode::FullAccess,
-        "/compact",
-        "_kiro/session/compact",
-    )
-    .await;
+    let (_session, mut events, mut agent, request) =
+        kiro_turn(RuntimeMode::FullAccess, "/compact", "_kiro/session/compact").await;
     assert_eq!(request["params"], json!({"sessionId": "s-1"}));
     agent
         .kiro_info(json!({"kind": "summarization_completed",
@@ -705,17 +711,31 @@ async fn an_absorbed_steer_does_not_hide_the_fx_token_limit() {
     let mut events = session.events();
     session.send(input("go")).await.expect("send");
     let prompt = agent.expect("session/prompt").await;
-    session.steer_tagged(input("more"), "tag").await.expect("steer");
+    session
+        .steer_tagged(input("more"), "tag")
+        .await
+        .expect("steer");
     let steer = agent.expect("session/prompt").await;
-    agent.reply(&prompt, json!({"stopReason": "max_tokens"})).await;
-    agent.reply(&steer, json!({
-        "stopReason": "end_turn", "_meta": {"fx": {"steering": "absorbed"}}
-    })).await;
+    agent
+        .reply(&prompt, json!({"stopReason": "max_tokens"}))
+        .await;
+    agent
+        .reply(
+            &steer,
+            json!({
+                "stopReason": "end_turn", "_meta": {"fx": {"steering": "absorbed"}}
+            }),
+        )
+        .await;
     let seen = turn(&mut events).await;
     assert_eq!(receipts(&seen), [("tag", true)]);
-    assert!(matches!(seen.last(), Some(HarnessEvent::TurnCompleted {
-        status: TurnStatus::TokenLimit, ..
-    })));
+    assert!(matches!(
+        seen.last(),
+        Some(HarnessEvent::TurnCompleted {
+            status: TurnStatus::TokenLimit,
+            ..
+        })
+    ));
 }
 
 #[tokio::test]
@@ -726,9 +746,11 @@ async fn a_stop_closes_fx_to_end_its_subagents_and_opens_it_again() {
     session.send(input("go")).await.expect("send");
     let prompt = agent.expect("session/prompt").await;
     agent
-        .update(json!({"sessionUpdate": "tool_call", "toolCallId": "call", "name": "subagent",
+        .update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "call", "name": "subagent",
             "title": "Subagent", "kind": "other", "status": "pending",
-            "rawInput": {"action": "run", "task": "Read it"}}))
+            "rawInput": {"action": "run", "task": "Read it"}}),
+        )
         .await;
     assert!(matches!(
         session.set_model("codex:gpt").await,
@@ -779,17 +801,23 @@ async fn an_fx_resume_cannot_confirm_settings_from_before_close() {
     let mut events = session.events();
     session.send(input("go")).await.expect("send");
     let prompt = agent.expect("session/prompt").await;
-    agent.update(json!({
-        "sessionUpdate": "config_option_update",
-        "configOptions": fx_options("gateway", "openai/gpt")
-    })).await;
-    agent.update(json!({
-        "sessionUpdate": "tool_call", "toolCallId": "child",
-        "name": "subagent", "kind": "other", "status": "pending"
-    })).await;
+    agent
+        .update(json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": fx_options("gateway", "openai/gpt")
+        }))
+        .await;
+    agent
+        .update(json!({
+            "sessionUpdate": "tool_call", "toolCallId": "child",
+            "name": "subagent", "kind": "other", "status": "pending"
+        }))
+        .await;
     let agent_side = async {
         agent.expect("session/cancel").await;
-        agent.reply(&prompt, json!({"stopReason": "cancelled"})).await;
+        agent
+            .reply(&prompt, json!({"stopReason": "cancelled"}))
+            .await;
         let close = agent.expect("session/close").await;
         agent.reply(&close, json!({})).await;
         let resume = agent.expect("session/resume").await;
@@ -809,8 +837,10 @@ async fn a_call_the_person_refused_in_fx_is_denied() {
     session.send(input("go")).await.expect("send");
     let prompt = agent.expect("session/prompt").await;
     agent
-        .update(json!({"sessionUpdate": "tool_call", "toolCallId": "w", "name": "write_file",
-            "title": "Writing", "kind": "edit", "status": "pending"}))
+        .update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "w", "name": "write_file",
+            "title": "Writing", "kind": "edit", "status": "pending"}),
+        )
         .await;
     agent
         .update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "w",
