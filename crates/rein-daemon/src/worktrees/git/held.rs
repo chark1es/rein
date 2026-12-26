@@ -339,8 +339,11 @@ fn overrides(entries: &[Entry], place: &Place) -> Overrides {
                 let repository = r#"export GIT_DIR="$(git rev-parse --absolute-git-dir)""#;
                 set(key(), &format!("{repository}; {}", place.at_home(value)));
             }
-            // An empty one forgets those before it.
-            ("gc", "recentobjectshook") if !value.is_empty() => set(key(), ""),
+            // These add up, and none can be taken back. Git asks them before it
+            // deletes objects, which it then does not do by itself.
+            ("gc", "recentobjectshook") if !value.is_empty() => {
+                set("gc.pruneExpire".to_owned(), "never");
+            }
             // Git splits this one into words itself.
             ("gpg", "defaultkeycommand") if !value.is_empty() => {
                 let start = r#"cd "$1" || exit; shift; exec "$@""#;
@@ -734,7 +737,6 @@ mod tests {
             ("core.pager", "delta --dark", "cat"),
             ("pager.diff", "./tools/pager", "cat"),
             ("interactive.difffilter", "delta --color-only", "cat"),
-            ("gc.recentobjectshook", "./tool", ""),
         ] {
             assert_eq!(
                 overridden(&[(key, value)]),
@@ -1135,6 +1137,32 @@ mod tests {
             let ran = tried.held(&["commit", "--allow-empty"], "");
             assert_eq!(ran[..2], [home(), "--wait".to_owned()]);
             assert!(Path::new(&ran[2]).is_absolute(), "{ran:?}");
+        }
+
+        /// `git gc` keeps every object rather than ask a hook which are recent.
+        #[test]
+        fn a_gc_asks_no_hook_and_keeps_the_objects() {
+            for hook in ["./tool", "/bin/false"] {
+                let tried = Tried::new();
+                let at = tried.path("fork");
+                tried.run(&["commit", "-q", "--allow-empty", "-m", "first"]);
+                tried.run(&["config", "gc.recentObjectsHook", hook]);
+                std::fs::write(at.join("loose"), "nobody's").expect("file");
+                let id = git::run(&at, ["hash-object", "-w", "loose"]).expect("object");
+                let id = id.trim();
+                let object = at.join(".git/objects").join(&id[..2]).join(&id[2..]);
+                let long_ago = std::time::SystemTime::now()
+                    .checked_sub(std::time::Duration::from_secs(40 * 24 * 60 * 60))
+                    .expect("time");
+                let file = std::fs::File::open(&object).expect("loose object");
+                file.set_modified(long_ago).expect("age");
+                let mut gc = git::plain_command(&at);
+                gc.envs(environment(&at).expect("environment").variables);
+                let limit = std::time::Duration::from_secs(30);
+                git::run_command(gc.args(["gc", "-q"]), limit).expect(hook);
+                assert!(!tried.path("theirs").exists(), "gc ran the fork's");
+                git::run(&at, ["cat-file", "-e", id]).expect("the object is kept");
+            }
         }
 
         /// A trailer's command finds the repository from the home folder.

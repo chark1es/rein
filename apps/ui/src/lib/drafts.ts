@@ -1,4 +1,5 @@
 import type { HostId, RuntimeMode, ThreadId } from "@/gen";
+import { createAsLoaded } from "./asLoaded";
 import { type PullRequestStart, parsePullStart, samePullStart } from "./pullStart";
 import { isRuntimeMode } from "./runtimeMode";
 import { setFreeingSpares } from "./spareBytes";
@@ -38,11 +39,10 @@ export type DraftStoreOptions = {
   /** Identifies this tab inside a revision; generated once per store by default. */
   nonce?: string;
   /**
-   * Called when a slot's draft becomes another one without its composer: a
-   * queued write lost to newer text of another tab, or a whole draft was put
-   * there or taken out (`slots`). An open composer shows what is there now.
+   * Called when a queued write loses to newer text another tab saved. The
+   * open composer uses it to show that text instead of the edit it lost.
    */
-  onChange?: (change: DraftChange) => void;
+  onAdopt?: (change: DraftChange) => void;
 };
 
 /**
@@ -78,15 +78,7 @@ export type DraftChoices = {
 };
 
 /** A value as stored: the text, its revision and when it was last touched. */
-export type StoredDraft = DraftRevision &
-  DraftChoices & {
-    text: string;
-    /**
-     * A draft of files or chips alone was put here. Without this it would have
-     * no revision, and an edit that another tab has waiting would join it.
-     */
-    parts?: true;
-  };
+export type StoredDraft = DraftRevision & DraftChoices & { text: string };
 
 export type DraftTarget = {
   scope: DraftScope;
@@ -140,8 +132,7 @@ export function parseDraftValue(raw: string | null): StoredDraft | null {
     const pull = parsePullStart(record.pull);
     const pickedMode = isRuntimeMode(record.pickedMode) ? record.pickedMode : undefined;
     if (typeof record.text !== "string") return null;
-    const parts = record.parts === true;
-    if (record.text.length === 0 && !pull && !pickedMode && !parts) return null;
+    if (record.text.length === 0 && !pull && !pickedMode) return null;
     if (typeof record.updatedAt !== "number" || !Number.isFinite(record.updatedAt)) return null;
     // Values written before revisions carried a nonce are still drafts.
     const nonce = typeof record.nonce === "string" ? record.nonce : "";
@@ -151,7 +142,6 @@ export function parseDraftValue(raw: string | null): StoredDraft | null {
       nonce,
       ...(pickedMode ? { pickedMode } : {}),
       ...(pull ? { pull } : {}),
-      ...(parts ? { parts } : {}),
     };
   } catch {
     return null;
@@ -317,6 +307,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
   const memory = new Map<string, StoredDraft>();
   /** Keys changed by this tab and not yet written to storage. */
   const pendingWrites = new Map<string, StoredDraft>();
+  const loadedAs = createAsLoaded((key) => storage?.getItem(key));
   /**
    * Pending writes storage refused (a full quota, typically). They hold the
    * text in memory but do not reserve room under the cap: nothing was stored.
@@ -343,10 +334,10 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
 
   /** Tell the open composer that newer text replaced a queued edit. */
   function adopted(key: string, value: StoredDraft | null): void {
-    if (!options.onChange) return;
+    if (!options.onAdopt) return;
     const target = parseDraftStorageKey(key);
     if (!target) return;
-    options.onChange({ ...target, ...draftEntry(value) });
+    options.onAdopt({ ...target, ...draftEntry(value) });
   }
 
   function dropBehindCap(): void {
@@ -396,6 +387,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
         // Leave it; the next flush tries again.
       }
       memory.delete(entry.key);
+      loadedAs.forget(entry.key);
       pendingRemoves.delete(entry.key);
     }
   }
@@ -494,6 +486,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
       }
       try {
         setFreeingSpares(storage, key, JSON.stringify(value));
+        loadedAs.note(key);
         memory.set(key, value);
         pendingWrites.delete(key);
         failedWrites.delete(key);
@@ -522,6 +515,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
       }
       try {
         storage.removeItem(key);
+        loadedAs.note(key);
         memory.delete(key);
         pendingRemoves.delete(key);
         failedWrites.delete(key);
@@ -557,15 +551,12 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
       // Temporary ids are memory-only, so a missing storage key says nothing.
       return draftEntry(memory.get(key));
     }
-    const read: StoredRead = storage ? readStored(storage, key) : { state: "unreadable" };
     const pending = pendingWrites.get(key);
-    if (pending) {
-      if (read.state !== "ok" || !isStrictlyNewerRevision(read.value, pending)) {
-        return draftEntry(pending);
-      }
-      // Another tab's later draft is there: the edit that waits gives way to it.
-      flush();
+    if (pending) return draftEntry(pending);
+    if (!storage) {
+      return draftEntry(memory.get(key));
     }
+    const read = readStored(storage, key);
     if (read.state === "unreadable") {
       return draftEntry(memory.get(key));
     }
@@ -596,11 +587,10 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     target: string,
     text: string,
     { pickedMode, pull }: DraftChoices = {},
-    parts = false,
   ): DraftRevision | null {
     load();
     const key = draftStorageKey(scope, host, target);
-    if (text.length === 0 && !pull && !pickedMode && !parts) {
+    if (text.length === 0 && !pull && !pickedMode) {
       // Emptied: remove the slot. This persists any pending text first, so
       // the removal is guarded against the revision storage really holds.
       remove(scope, host, target);
@@ -634,7 +624,6 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
       text,
       ...(pickedMode ? { pickedMode } : {}),
       ...(pull ? { pull } : {}),
-      ...(parts ? { parts } : {}),
       updatedAt: Math.max(now(), (base?.updatedAt ?? 0) + 1, previous + 1),
       nonce,
     };
@@ -680,7 +669,6 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
           pendingWrites.delete(key);
           memory.set(key, read.value);
           dropWaits(key);
-          adopted(key, read.value);
         }
         return false;
       }
@@ -757,6 +745,14 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     return entry("new-thread", host, normalizeWorkspace(workspace));
   }
 
+  /** {@link readNewThreadEntry} for the box that shows it from now on. */
+  function loadNewThreadEntry(host: HostId, workspace: string): DraftEntry {
+    const key = draftStorageKey("new-thread", host, normalizeWorkspace(workspace));
+    // With an edit of this tab still waiting, that is what is shown.
+    if (!pendingWrites.has(key)) loadedAs.note(key);
+    return readNewThreadEntry(host, workspace);
+  }
+
   function readNewThread(host: HostId, workspace: string): string {
     return readNewThreadEntry(host, workspace).text;
   }
@@ -822,12 +818,12 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     if (!storage) return false;
     flush();
     const read = readStored(storage, draftStorageKey(scope, host, target));
-    if (read.state !== "ok" && read.state !== "missing") return false;
-    const there = draftEntry(read.state === "ok" ? read.value : null);
+    if (!expected.text && !expected.pull && !expected.pickedMode) return read.state === "missing";
     return (
-      there.text === expected.text &&
-      there.pickedMode === expected.pickedMode &&
-      samePullStart(there.pull, expected.pull)
+      read.state === "ok" &&
+      read.value.text === expected.text &&
+      read.value.pickedMode === expected.pickedMode &&
+      samePullStart(read.value.pull, expected.pull)
     );
   }
 
@@ -878,18 +874,15 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
   }
 
   /**
-   * A `storage` event means another tab changed a draft. With an edit of this
-   * tab waiting for the same key, the later of the two counts, as it does for
-   * every write: that edit is written now, or gives way (`onChange`).
+   * A `storage` event means another tab changed a draft. Adopt it only when
+   * this tab has no pending write for the same key; otherwise the local edit
+   * is the newer intent and is left alone.
    */
   function applyStorageEvent(key: string | null, newValue: string | null): DraftChange | null {
     if (key === null) return null;
     const target = parseDraftStorageKey(key);
     if (!target) return null;
-    if (pendingWrites.has(key) || pendingRemoves.has(key)) {
-      flush();
-      return null;
-    }
+    if (pendingWrites.has(key) || pendingRemoves.has(key)) return null;
     if (newValue === null) {
       memory.delete(key);
       return { ...target, text: "", revision: null };
@@ -917,16 +910,6 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     return { ...target, ...draftEntry(value) };
   }
 
-  /** Tells who shows the slot, once `change` put another draft there or took one out. */
-  function telling<T>({ scope, host, target }: DraftTarget, change: () => T): T {
-    const before = entry(scope, host, target).revision;
-    const result = change();
-    const after = entry(scope, host, target);
-    if (!sameRevision(before, after.revision))
-      options.onChange?.({ scope, host, target, ...after });
-    return result;
-  }
-
   return {
     readThreadDraft: readThread,
     readThreadDraftEntry: readThreadEntry,
@@ -936,21 +919,24 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     readThreadDraftRevision: threadRevision,
     clearThreadDraftIfRevision: clearThreadIfRevision,
     readNewThreadDraft: readNewThread,
-    readNewThreadDraftEntry: readNewThreadEntry,
+    readNewThreadDraftEntry: loadNewThreadEntry,
     writeNewThreadDraft: writeNewThread,
     /** The words of one slot; `features/drafts/slot.ts` has the whole draft. */
     slots: {
       read: ({ scope, host, target }: DraftTarget) => entry(scope, host, target),
       write: (
-        slot: DraftTarget,
+        { scope, host, target }: DraftTarget,
         { text, ...choices }: DraftChoices & { text: string },
-        parts = false,
-      ) => telling(slot, () => write(slot.scope, slot.host, slot.target, text, choices, parts)),
-      clearIfRevision: (slot: DraftTarget, expected: DraftRevision | null): boolean =>
-        telling(slot, () => removeIfRevision(slot.scope, slot.host, slot.target, expected)),
+      ) => write(scope, host, target, text, choices),
+      clearIfRevision: (
+        { scope, host, target }: DraftTarget,
+        expected: DraftRevision | null,
+      ): boolean => removeIfRevision(scope, host, target, expected),
       kept,
       takeWaits,
       isStored,
+      isAsLoaded: ({ scope, host, target }: DraftTarget) =>
+        loadedAs.isSame(draftStorageKey(scope, host, target)),
     },
     clearNewThreadDraft: clearNewThread,
     readNewThreadDraftRevision: newThreadRevision,
@@ -968,7 +954,7 @@ function emitDraftChange(change: DraftChange): void {
   for (const listener of draftChangeListeners) listener(change);
 }
 
-/** Notifies the open composer when one of its drafts becomes another (`onChange`), in any tab. */
+/** Notifies the open composer when another tab changes one of its drafts. */
 export function subscribeDraftChanges(listener: (change: DraftChange) => void): () => void {
   draftChangeListeners.add(listener);
   return () => {
@@ -976,7 +962,7 @@ export function subscribeDraftChanges(listener: (change: DraftChange) => void): 
   };
 }
 
-export const drafts = createDraftStore(readBrowserStorage(), { onChange: emitDraftChange });
+export const drafts = createDraftStore(readBrowserStorage(), { onAdopt: emitDraftChange });
 
 export const readThreadDraft = drafts.readThreadDraft;
 export const readThreadDraftEntry = drafts.readThreadDraftEntry;

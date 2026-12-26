@@ -458,7 +458,7 @@ describe("draft store", () => {
     const tabA = createDraftStore(storage, {
       now: () => 5,
       nonce: "tab-a",
-      onChange: (change) => changes.push(change),
+      onAdopt: (change) => changes.push(change),
     });
     const tabB = createDraftStore(storage, { now: () => 9, nonce: "tab-b" });
 
@@ -476,23 +476,30 @@ describe("draft store", () => {
     expect(changes[0]?.revision).toEqual({ updatedAt: 9, nonce: "tab-b" });
   });
 
-  it("shows another tab's later draft over an edit that waits, wherever it is read", () => {
+  it("knows whether a slot is as this tab last loaded or wrote it, and changes nothing", () => {
     const storage = memoryStorage();
-    const changes: DraftChange[] = [];
-    const onChange = (change: DraftChange) => void changes.push(change);
-    const tabA = createDraftStore(storage, { now: () => 5, nonce: "tab-a", onChange });
-    const tabB = createDraftStore(storage, { now: () => 9, nonce: "tab-b" });
-    tabA.writeThreadDraft("host_a", "thread_1", "waits");
-    tabB.writeThreadDraft("host_a", "thread_1", "newer");
+    const tabA = createDraftStore(storage, { now: () => 5, nonce: "tab-a" });
+    // The same millisecond: only what is stored tells the two apart.
+    const tabB = createDraftStore(storage, { now: () => 5, nonce: "tab-b" });
+    const slot = { scope: "new-thread", host: "host_a", target: "~/p" } as const;
+    const key = "rein.draft.v2.new-thread.host_a.~%2Fp";
+    tabA.readNewThreadDraftEntry("host_a", "~/p");
+    expect(tabA.slots.isAsLoaded(slot)).toBe(true);
+    tabA.writeNewThreadDraft("host_a", "~/p", "waits");
+    expect(tabA.slots.isAsLoaded(slot)).toBe(true);
+    tabB.writeNewThreadDraft("host_a", "~/p", "theirs");
     tabB.flush();
-    expect(tabA.readThreadDraft("host_a", "thread_1")).toBe("newer");
-    expect(changes.map((change) => change.text)).toEqual(["newer"]);
-
-    // The event says which of the two counts, and does not wait for a flush.
-    tabA.writeThreadDraft("host_a", "thread_1", "waits again");
-    const key = threadKey("host_a", "thread_1");
-    expect(tabA.applyStorageEvent(key, storage.getItem(key))).toBeNull();
-    expect(storedText(storage, key)).toBe("waits again");
+    const raw = storage.getItem(key);
+    expect(tabA.slots.isAsLoaded(slot)).toBe(false);
+    // Neither a plain read nor the event takes it over.
+    tabA.slots.read(slot);
+    tabA.applyStorageEvent(key, raw);
+    expect(tabA.slots.isAsLoaded(slot)).toBe(false);
+    expect(storage.getItem(key)).toBe(raw);
+    // Opened again, or written over by typing, it is this tab's draft.
+    tabA.flush();
+    tabA.readNewThreadDraftEntry("host_a", "~/p");
+    expect(tabA.slots.isAsLoaded(slot)).toBe(true);
   });
 
   it("takes the older words out with those that a full storage refused", () => {

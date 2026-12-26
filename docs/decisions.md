@@ -20463,20 +20463,22 @@ checkout of something else.
       set and a program that starts another one find nothing of the fork's. Git gives these to a shell and
       adds its arguments at the end, so the last command still gets them. Helpers are written again as a whole
       list, each kind (`!command`, a path, the end of a name) as the command git makes of it, and an empty one
-      still forgets those before it. A trailer's command often asks git about the commit, so it gets `GIT_DIR`. An editor
-      has that from git, and a git started in it takes the home folder for the work tree. Git tells by the first word how to talk to an ssh, so for `ssh`, `plink` and
-      `tortoiseplink` rein sets `ssh.variant`, unless the person did.
+      still forgets those before it. A trailer's command often asks git about the commit, so it gets `GIT_DIR`; git
+      prints that there is more than one such command, and takes the last. An editor
+      has `GIT_DIR` from git, and a git started in it takes the home folder for the work tree. Git tells by the first
+      word how to talk to an ssh, so for `ssh`, `plink` and `tortoiseplink` rein sets `ssh.variant`, unless the person did.
     - A filter other than Git LFS, `diff.external`, a diff driver's command or textconv, a merge driver, a hook, the
       file monitor, every pager and `interactive.diffFilter` work on the checkout's files or are not needed. They are
       off, wherever they point. In their place comes what git does without them. A binary file with a textconv shows
-      as one line. `merge.<name>.driver = true` stays. `gc.recentObjectsHook` is off, too, where git reads an empty value
-      as none (2.56 does).
+      as one line. `merge.<name>.driver = true` stays. No setting takes a `gc.recentObjectsHook` back, so with one
+      rein sets `gc.pruneExpire=never`: a plain `git gc` then deletes nothing and does not ask the hook.
     - `core.askPass`, `gpg.program` and its variants, `core.gitProxy` and a remote's `uploadpack` and `receivepack`
       name a program. An absolute path outside the checkout stays, and so does a bare name, which is found through
       the entries of `PATH` that are absolute and outside. Anything else is left out: no prompt, no signature (and so
       no commit), no proxy, git's own name. A row in the thread says once which settings those are and what to write.
     - Not covered, each only with a relative path of the person's own: a Git LFS extension
-      (`lfs.extension.<name>.clean`); `difftool.<tool>.cmd`, `mergetool.<tool>.cmd` and `!` aliases, when the agent
+      (`lfs.extension.<name>.clean`); `gc.recentObjectsHook`, when the agent types `git prune`, `git gc --prune=<date>`
+      or `git repack --cruft`; `difftool.<tool>.cmd`, `mergetool.<tool>.cmd` and `!` aliases, when the agent
       types that command; and the variables `GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_EDITOR`, `GIT_SSH` and `GIT_ASKPASS`,
       which win over the settings.
     - Git takes the last value of a setting that is there more than once, so that one is looked at. `gpg.program` and
@@ -20834,18 +20836,26 @@ not in the app, which trusted only the system's authorities.
   has a draft (`isOccupied`), one takes all of it out (`takeDraft`), one puts all of it in (`putDraft`), and one compares
   what is stored with what should be (`isDraftStored`). A start and its refusal, the stash, a move, **Work on this PR**
   and a share all go through them. A mode picked for a draft of files or chips is kept, too.
-- **Its parts are stored apart and count as one.** Words, mode and pull request are one record with a revision; chips and
-  files have a key each, as before, so drafts from an older rein need no migration and an older rein still reads them.
-  Every whole-draft step reads all three from storage, never from what the tab remembers, and `takeDraft` compares all
-  three with what was read: on any difference nothing changes. A draft of files or chips alone gets a record as well
-  (`parts`), so it has a revision, too. What a start sent is the one thing taken out part by part (`takeSent`), since
-  what came after the press stays. An edit is written only over the draft it was typed in, and one that still waits
-  gives way to another tab's later draft. A file that is too large to store before its upload ends is known to its own
-  tab only: another tab cannot see it, and it stays in the tray of the tab that has it.
-- **The box shows the slot by subscription.** Each change of the slot that the box did not make (a refusal, a share, the
-  stash, another tab) reaches the view that is mounted then, not the one that asked for it. Start and `⌘S` look first: with another draft in the slot than the one on screen they show it and
-  do nothing else, and a start stops when another draft arrives while its files are checked. An answer for a view that is
-  gone goes to the slot when that is free, else to its stash.
+- **Two windows with the same draft.** Its parts are stored apart, as before: words, mode and pull request in one record,
+  chips and files under a key each. So drafts of an older rein need no migration. A window shows a new-thread draft whole, as it was when its box opened, and takes nothing
+  over from another window while the box is open: no words, no chips, no files. In particular it never starts the upload
+  of a file that it did not load for a box on screen, since the computer in front may be another one. Opening the
+  box again shows what is stored.
+  - *Each window knows what it last loaded or wrote* (`lib/asLoaded.ts`). One rule holds for every step that takes or
+    replaces a whole draft without the person looking at it (**Work on this PR**, a move, a refused start that comes back,
+    a share): when storage has anything else, in words, chips or files, the slot stays as it is. The draft that
+    arrives goes to the stash. The notice says that the draft was changed in another window, and that opening it again
+    shows it. Nothing is taken over, merged or tried again. The words are cleared on condition of their revision, and
+    when that fails the step has failed.
+  - *What a person does to the draft they see counts as an edit*, as before: the later one wins. Typing writes the words
+    over the other window's. **Start** sends what is on screen and leaves words it did not send. `⌘S` stashes what is on
+    screen, or puts a stashed prompt there, and the other window's draft is gone. The one exception is a draft
+    with a pull request: its words belong to its worktree, so Start stops with the same notice.
+  - A file that has not reached storage (too large to store before its upload ends, or added a moment ago) is known to
+    its own window only.
+- **The box shows what this window does to its slot, by subscription** (`subscribeSlots`). A refused start, a share and
+  the stash reach the view that is on screen then, not the one that asked for it. A start stops when another draft
+  took the place of its own while its files were checked.
 - **Two drafts never mix.** Where one is already, the one that arrives is kept apart, and a notice says where. A
   refused start in the background goes back to its slot when that is free, wherever the person is by then, and
   otherwise to that slot's stash. It is not refused there: not by a full list, whose 20 are the person's own
@@ -20855,7 +20865,7 @@ not in the app, which trusted only the system's authorities.
   take their receipt along, so the next task's text does not settle it, and files stay the items they were
   (`takeFiles`), also through a second start and refusal. The receipt is settled when the daemon accepts, when the stash
   is stored, or by the draft they are in again. A draft copied to another computer stays where it was, and so do its
-  receipt and its files: an upload is one computer's. When another tab's newer text takes the place of the words,
+  receipt and its files: an upload is one computer's. When another window's newer text takes the place of the words,
   nothing is acknowledged.
 - **A stash that is only in memory is no stash.** For what the person puts aside, `pushStash` answers true when storage has
   it, and the box keeps the prompt otherwise (this changes ADR-119, which kept it for the window). A prompt brought back
@@ -20865,10 +20875,10 @@ not in the app, which trusted only the system's authorities.
   nobody placed goes after seven days.
 - **The person picks where, and presses Start.** The ordinary "New thread in…" chooser opens, with the wait a
   window capture uses. Nothing of a share appears before all of it is read. Then the words go under what the draft
-  holds and the files into its tray, in one step, while the draft picked is the one on screen. When the person
-  went on by then (another project, **Work on this PR**), the share is a draft of its own and goes where a refused start
-  goes: to the slot when that is free, else to its stash. For that its files are uploaded first; if that fails, the share
-  stays in the inbox for the next start. Nothing is sent. Closing the chooser offers it again for ten seconds,
+  holds and the files into its tray, in one step, if the draft there is still the one from when the project was picked,
+  with any edits of the person. When it was sent, stashed or replaced since, the share goes to the stash. For that its
+  files are uploaded first; if that fails, the share stays in the inbox for the next start. A long text travels as a
+  file, and only that file's receipt lets go of it. Nothing is sent. Closing the chooser offers it again for ten seconds,
   then drops the share.
 - **A replay is not a share.** A launch from Recents (ADR-221) and an activity Android made again both carry
   the intent that first opened the app, so a share is taken only from a fresh launch or `onNewIntent`.

@@ -304,11 +304,10 @@ export function createAttachmentStore(
     for (const entry of live.slice(0, live.length - maxTrays)) removeKey(entry.key);
   }
 
-  /** The stored tray, null for none, undefined when storage cannot say. */
-  function read(trayKey: string): StoredTray | null | undefined {
+  function read(trayKey: string): StoredTray | null {
     sweep();
     const tray = readKey(attachmentStorageKey(trayKey));
-    return tray === "unreadable" ? undefined : tray;
+    return tray === "unreadable" ? null : tray;
   }
 
   function write(trayKey: string, items: StoredAttachment[]): void {

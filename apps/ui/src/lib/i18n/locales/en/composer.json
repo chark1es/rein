@@ -273,7 +273,9 @@
     "full": "{{count, number}} prompts are already stashed here. Bring one back before stashing another.",
     "failed": "This prompt couldn't be stashed, so it stays in the box.",
     "held": "This device's storage is full or blocked, so it's there only until you close or reload rein.",
-    "files": "A file here isn't uploaded, so this prompt can't be stashed. Wait for it, or remove it."
+    "files": "A file here isn't uploaded, so this prompt can't be stashed. Wait for it, or remove it.",
+    "changed": "This draft was changed in another window. Reopen it to see it.",
+    "apart": "“{{title}}” is in its stash."
   },
   "dictation": {
     "start": "Dictate",

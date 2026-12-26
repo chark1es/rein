@@ -202,8 +202,8 @@ All notable changes to rein are recorded here. The format follows
 - **A prompt whose start was refused never changes the one you are writing.** With a full stash it was added
   below your newer text. Now it always waits in the stash, whole: text, files, chips, permission mode and
   pull request. A notice says when storage is too full to keep it past closing rein (ADR-270).
-- **Two tabs with the same new-thread draft no longer mix or lose it.** One tab could write over what the other had
-  saved, or add its files to another draft. Now each shows what the other changed (ADR-270).
+- **Work on this PR, a refused start and a share never write over what another window saved in the same draft.** They go
+  to its stash, and a notice asks you to reopen the draft (ADR-270).
 - **Files you drop as paths into a new-thread draft are sent with it.** The box showed them, but the start
   left them out.
 - **Removing an MCP secret that could not be saved says so, and trying again works.** On computers without a

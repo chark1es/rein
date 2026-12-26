@@ -5,22 +5,29 @@
  * a draft goes through here, so none of them is left behind.
  *
  * Two drafts never mix. Where one is already, the one that arrives is kept
- * apart, and the caller says where. Another tab has the same slots, so what is
- * there is read from storage each time, and an open composer shows the slot by
- * subscription (`subscribeDraftChanges` and the two like it).
+ * apart, and the caller says where.
+ *
+ * Another tab has the same slots. This one knows a draft as it last loaded or
+ * wrote it. **Work on this PR**, a move, a refused start and a share leave the
+ * slot alone when storage has anything else (`isAsLoaded`, `keepApart`).
  */
 import { newThreadTrayKey, threadTrayKey } from "@/features/attachments/persistence";
 import {
+  isTrayAsLoaded,
   isTrayStored,
+  persistNow,
   readTray,
+  reopenTray,
   restoreAttachments,
   takeFiles,
 } from "@/features/attachments/use-attachments";
 import {
+  areReferencesAsLoaded,
   areReferencesStored,
   readReferences,
   referenceKey,
   referencesKey,
+  reopenReferences,
   writeReferences,
 } from "@/lib/composerReferences";
 import {
@@ -29,8 +36,8 @@ import {
   type DraftTarget,
   drafts,
   normalizeWorkspace,
-  sameRevision,
 } from "@/lib/drafts";
+import { i18n } from "@/lib/i18n";
 import {
   type Draft,
   type DraftReceipt,
@@ -41,6 +48,7 @@ import {
   readStashes,
   stashKey,
 } from "@/lib/promptStash";
+import { pushToast } from "@/lib/toast";
 
 /** Where a draft is: a thread's composer, or a project's next thread. */
 export type DraftSlot = DraftTarget;
@@ -69,7 +77,47 @@ export type SlotDraft = {
 /** A draft that is under way, with who waits for it. */
 export type TakenDraft = Draft & { receipt: DraftReceipt };
 
-/** The slot's draft as every tab has it: each part is read from storage. */
+type SlotListener = (slot: DraftSlot, change: "put" | "take" | "add") => void;
+const listeners = new Set<SlotListener>();
+const moves = new Map<string, number>();
+
+/** Told when this tab put a whole draft into a slot, took one out, or added words. */
+export function subscribeSlots(listener: SlotListener): () => void {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+}
+
+/** Another number once the slot's draft is another one; editing it changes nothing. */
+export function slotMoves(slot: DraftSlot): number {
+  return moves.get(slotStashKey(slot)) ?? 0;
+}
+
+function tell(...[slot, change]: Parameters<SlotListener>): void {
+  if (change !== "add") moves.set(slotStashKey(slot), slotMoves(slot) + 1);
+  for (const listener of [...listeners]) listener(slot, change);
+}
+
+/** Whether storage has exactly what this tab last loaded or wrote. Reads only. */
+export function isAsLoaded(slot: DraftSlot): boolean {
+  return (
+    drafts.slots.isAsLoaded(slot) &&
+    areReferencesAsLoaded(chipsOf(slot)) &&
+    isTrayAsLoaded(trayOf(slot))
+  );
+}
+
+/** Loads the files and chips for a box that opens on the slot, as it does the words. */
+export function openSlot(slot: DraftSlot): void {
+  reopenTray(trayOf(slot));
+  reopenReferences(chipsOf(slot));
+}
+
+/** Makes the files and chips on screen the slot's, as typing does with the words. */
+export function keepShown(slot: DraftSlot): void {
+  persistNow(trayOf(slot));
+  writeReferences(chipsOf(slot), readReferences(chipsOf(slot)));
+}
+
 export function readSlot(slot: DraftSlot): SlotDraft {
   const { revision, ...words } = drafts.slots.read(slot);
   const { keys, attachments } = readTray(trayOf(slot));
@@ -83,26 +131,24 @@ export function isSlotOccupied(slot: DraftSlot, next?: Draft): boolean {
   return isOccupied({ ...draft, attachments: keys }, next);
 }
 
-/**
- * Takes the whole draft `held` out of its slot. Null, with nothing changed,
- * when the slot has another one by now, in this tab or another: its words,
- * mode and pull request (one revision), its files and its chips are compared.
- */
+/** Takes the draft `held` out of its slot. Null, with nothing changed, when its words are others by now. */
 export function takeDraft(slot: DraftSlot, held: SlotDraft): TakenDraft | null {
-  const now = readSlot(slot);
-  const parts = ({ keys, draft }: SlotDraft) => JSON.stringify([keys, draft.references]);
-  const same = sameRevision(now.revision ?? null, held.revision ?? null);
-  return same && parts(now) === parts(held) ? takeSent(slot, held) : null;
+  return take(slot, held, false);
+}
+
+/** Takes what a start sent out of its slot, part by part; what came since stays. */
+export function takeSent(slot: DraftSlot, sent: SlotDraft): TakenDraft {
+  return take(slot, sent, true) as TakenDraft;
 }
 
 /**
- * Takes what a start sent out of its slot, part by part; what came since
- * stays. Whoever waits for the words or the files waits on, until the draft's
- * receipt says they are safe or it is put somewhere.
+ * Whoever waits for the words or the files waits on, until the draft's receipt
+ * says they are safe or it is put somewhere.
  */
-export function takeSent(slot: DraftSlot, { draft, revision, keys }: SlotDraft): TakenDraft {
+function take(slot: DraftSlot, { draft, revision, keys }: SlotDraft, sent: boolean) {
   const words = revision === undefined ? () => undefined : drafts.slots.takeWaits(slot, revision);
-  if (revision !== undefined) drafts.slots.clearIfRevision(slot, revision);
+  const cleared = revision === undefined || drafts.slots.clearIfRevision(slot, revision);
+  if (!cleared && !sent) return null;
   const files = takeFiles(trayOf(slot), keys);
   if (draft.references.length > 0) {
     const gone = new Set(draft.references.map(referenceKey));
@@ -111,6 +157,7 @@ export function takeSent(slot: DraftSlot, { draft, revision, keys }: SlotDraft):
       readReferences(chipsOf(slot)).filter((chip) => !gone.has(referenceKey(chip))),
     );
   }
+  tell(slot, "take");
   const safe = () => {
     words();
     files.safe();
@@ -121,14 +168,14 @@ export function takeSent(slot: DraftSlot, { draft, revision, keys }: SlotDraft):
 /** Makes `draft` the slot's. The caller has seen that no other one is there. */
 export function putDraft(slot: DraftSlot, draft: Draft): void {
   const { receipt, attachments, references } = draft;
-  const parts = attachments.length + references.length > 0;
-  const revision = drafts.slots.write(slot, draft, parts);
+  const revision = drafts.slots.write(slot, draft);
   // At once, like the other parts: another tab finds all of it or none.
   drafts.flush();
   writeReferences(chipsOf(slot), references);
   if (receipt) receipt.unpack(trayOf(slot));
   // Files that were in a stored stash come back by reference.
   else restoreAttachments(trayOf(slot), attachments);
+  tell(slot, "put");
   if (!receipt) return;
   if (draft.text && revision) void drafts.slots.kept(slot, revision).then(receipt.words);
   else receipt.words();
@@ -143,17 +190,29 @@ export function isDraftStored(slot: DraftSlot, draft: Draft): boolean {
   );
 }
 
+/** Gives a draft that was under way back to its slot. False when it is kept apart, with `title`. */
+export function returnDraft(slot: DraftSlot, draft: Draft, title: string): boolean {
+  const free = isAsLoaded(slot) && !isSlotOccupied(slot, draft);
+  if (free) putDraft(slot, draft);
+  else keepApart(slot, draft, title);
+  return free;
+}
+
 /**
- * Gives a draft that was under way back to its slot. "back" when that was
- * free, "stashed" when another draft is there by now, and "held" when storage
- * does not take it: then it is in the stash for as long as the page is open.
+ * Puts a draft that cannot be in its slot in the stash, and says so: with
+ * `title`, or that another window changed the slot. When storage does not take
+ * it, it is there for as long as the page is open.
  */
-export function returnDraft(slot: DraftSlot, draft: Draft): "back" | "stashed" | "held" {
-  if (!isSlotOccupied(slot, draft)) {
-    putDraft(slot, draft);
-    return "back";
-  }
-  return keepStash(slotStashKey(slot), { ...draft, at: Date.now() }) ? "stashed" : "held";
+export function keepApart(slot: DraftSlot, draft: Draft, title?: string): void {
+  const stored = keepStash(slotStashKey(slot), { ...draft, at: Date.now() });
+  const own = isAsLoaded(slot) ? title : undefined;
+  const apart = own ? undefined : i18n.t("composer:stash.apart", { title: draftTitle(draft) });
+  const description = stored ? apart : i18n.t("composer:stash.held");
+  pushToast({
+    variant: "info",
+    title: own ?? i18n.t("composer:stash.changed"),
+    ...(description ? { description } : {}),
+  });
 }
 
 /**
@@ -195,6 +254,7 @@ export function bringBack(slot: DraftSlot): Draft | "stays" | null {
 export async function addWords(slot: DraftSlot, words: string): Promise<void> {
   const held = drafts.slots.read(slot);
   const revision = drafts.slots.write(slot, { ...held, text: belowDraft(held.text, words) });
+  tell(slot, "add");
   if (revision) await drafts.slots.kept(slot, revision);
 }
 

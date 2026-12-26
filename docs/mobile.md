@@ -498,8 +498,8 @@ Hosts) → Relay → `demo.example.com` → Use.
 
 On Android, choose **rein** in another app's share sheet to start a thread with a link, some text, a
 screenshot or up to 10 files. rein asks which project it is for and puts it in that draft, under anything
-already there. If you open another draft while rein still reads the files, the share goes to the draft of the project you
-picked, or to its stash when there is a draft already, and a notice says which. Nothing is sent until you press Start.
+already there. If you start, stash or
+replace that draft while rein still reads the files, the share goes to the draft's stash, and a notice says so. Nothing is sent until you press Start.
 
 - rein takes images, text files, PDFs, archives (`zip`, `gz`, `tar`), JSON, XML, YAML and files of no known
   type, up to 50 MiB each and 100 MiB waiting at once. It says how many items it left out.

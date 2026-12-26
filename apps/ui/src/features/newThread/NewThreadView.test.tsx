@@ -240,6 +240,11 @@ vi.mock("@/features/voice/DictationButton", () => ({
   ),
 }));
 
+vi.mock("@/lib/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/toast")>()),
+  pushToast: mock.pushToast,
+}));
+
 vi.mock("@/features/attachments/use-attachments", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/features/attachments/use-attachments")>();
   const tray = {
@@ -255,6 +260,9 @@ vi.mock("@/features/attachments/use-attachments", async (importOriginal) => {
     },
     restoreAttachments: () => undefined,
     isTrayStored: () => true,
+    isTrayAsLoaded: () => true,
+    reopenTray: () => undefined,
+    persistNow: () => undefined,
     useAttachShortcut: () => undefined,
     addAttachmentFiles: mock.addAttachmentFiles,
     discardAttachmentDrafts: () => undefined,
@@ -2912,6 +2920,7 @@ describe("NewThreadView drafts", () => {
       const mine = "My own instructions for 7.";
       /** Presses **Work on this PR** on #8, or moves a draft about it here. */
       const bring = async (patch: { aside?: true; pull?: PullRequestStart | undefined } = {}) => {
+        flushDrafts();
         const { aside, ...rest } = patch;
         mock.state.ui.newThreadPreset = {
           host: "host_a",
@@ -4768,24 +4777,11 @@ describe("NewThreadView drafts", () => {
       /** Another tab: its own stores over the same storage. */
       let tab: typeof import("@/features/drafts/slot");
       beforeAll(async () => {
+        // With trays of its own: a mock is one for all that import it.
+        vi.doUnmock("@/features/attachments/use-attachments");
         vi.resetModules();
         tab = await import("@/features/drafts/slot");
       });
-      /** The storage events this tab gets for what `change` wrote. */
-      const telling = (change: () => void) => {
-        const read = () =>
-          new Map(Object.entries({ ...window.localStorage }) as [string, string][]);
-        const before = read();
-        change();
-        const after = read();
-        act(() => {
-          for (const name of new Set([...before.keys(), ...after.keys()])) {
-            const newValue = after.get(name) ?? null;
-            if (newValue === (before.get(name) ?? null)) continue;
-            window.dispatchEvent(new StorageEvent("storage", { key: name, newValue }));
-          }
-        });
-      };
       const replace = () => {
         tab.takeDraft(here, tab.readSlot(here))?.receipt.safe();
         tab.putDraft(here, OTHER);
@@ -4798,12 +4794,17 @@ describe("NewThreadView drafts", () => {
           (chip) => chip.textContent,
         ),
       });
-      const showsOther = () => {
+      /** The other tab's draft is as it was; opened again, the box shows it whole. */
+      const otherIsWhole = async () => {
+        flushDrafts();
+        expect(tab.readSlot(here).draft).toEqual(OTHER);
+        mock.state.ui.newThreadPreset = { host: "host_a", workspace: folder };
+        await show();
         expect(shown()).toMatchObject({ text: "other words", chips: ["thr_c"] });
         expect(shown().pull).toContain("Pull 8");
         expect(draft()).toEqual(OTHER);
-        expect(tab.readSlot(here).draft).toEqual(OTHER);
       };
+      const inAnotherWindow = expect.stringContaining("changed in another window");
 
       it("shows a refused start in the view opened since, which can then not write over it", async () => {
         putDraft(here, mine);
@@ -4828,74 +4829,128 @@ describe("NewThreadView drafts", () => {
         expect(stashed()).toEqual([]);
       });
 
-      it("shows what another tab puts there, and what it takes out", async () => {
+      it("shows a draft whole, as it was when the box opened", async () => {
         putDraft(here, mine);
         await show();
-        telling(replace);
-        showsOther();
-        telling(() => tab.setAside(here));
-        expect(shown()).toMatchObject({ text: "", pull: null, chips: [] });
-        expect(stashed()).toEqual([OTHER]);
-      });
-
-      it.each([
-        ["typing", async () => void fireEvent.change(textarea(), { target: { value: "words!" } })],
-        ["the stash", async () => void (await chord())],
-        [
-          "Start",
-          async () => {
-            fireEvent.click(screen.getByRole("button", { name: "Start" }));
-            await act(async () => undefined);
-          },
-        ],
-      ])("does not touch another tab's draft that is not shown yet: %s", async (_what, act_) => {
-        putDraft(here, mine);
-        await show();
+        const before = shown();
+        const keys = Object.keys(window.localStorage);
         replace();
-        await act_();
-        flushDrafts();
-        showsOther();
-        expect(stashed()).toEqual([]);
-        expect(mock.createThread).not.toHaveBeenCalled();
+        act(() => {
+          for (const name of new Set([...keys, ...Object.keys(window.localStorage)])) {
+            const newValue = window.localStorage.getItem(name);
+            window.dispatchEvent(new StorageEvent("storage", { key: name, newValue }));
+          }
+        });
+        expect(shown()).toEqual(before);
+        await otherIsWhole();
       });
 
-      it("starts nothing when another draft comes while the files are checked", async () => {
+      it("starts no pull request that another tab changed, and says why", async () => {
         putDraft(here, mine);
         await show();
         fireEvent.click(screen.getByRole("button", { name: "Start" }));
+        // While the files are checked, or any time before.
         replace();
         await act(async () => new Promise((resolve) => setTimeout(resolve)));
         expect(mock.createThread).not.toHaveBeenCalled();
-        showsOther();
+        expect(toasts()).toEqual([inAnotherWindow]);
+        await otherIsWhole();
       });
 
-      it("puts another tab's words aside for a pull request, under an edit that waits here", async () => {
+      it("starts the words on screen without a pull request, and leaves the other tab's", async () => {
+        putDraft(here, contents["text only"] as Draft);
         await show();
-        fireEvent.change(textarea(), { target: { value: "typed here" } });
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        tab.putDraft(here, OTHER);
-        await bring({ text: "Look at 7.", pull: pr(7) }, true);
-        flushDrafts();
-        const now = { ...nothing, text: "Look at 7.", pull: pr(7) };
-        expect(tab.readSlot(here).draft).toEqual(now);
-        expect(stashed()).toEqual([OTHER]);
+        replace();
+        fireEvent.click(screen.getByRole("button", { name: "Start" }));
+        await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+        const sent = mock.createThread.mock.calls[0]?.[0];
+        expect(sent).toMatchObject({ prompt: "words", attachments: [], worktree: null });
+        expect(sent).not.toHaveProperty("pull");
+        await answer(true);
+        expect(tab.readSlot(here).draft).toEqual(OTHER);
       });
 
-      it.each(["a file only", "a chip only"])(
-        "sees %s of another tab before it brings a pull request, or a draft moves here",
+      it.each(all)("%s: the stash chord puts aside what is on screen", async (_what, onScreen) => {
+        putDraft(here, onScreen);
+        await show();
+        replace();
+        await chord();
+        expect(stashed()).toEqual([onScreen]);
+        expect(shown()).toMatchObject({ text: "", pull: null, chips: [] });
+        await show();
+        expect(draft()).toEqual(nothing);
+      });
+
+      it.each(["words", "a file only", "a chip only"])(
+        "keeps a pull request apart when another tab put %s there under the open box",
         async (what) => {
-          const theirs = contents[what] as Draft;
-          await show();
+          const theirs = contents[what] ?? { ...nothing, text: "their words" };
+          const view = render(<NewThreadView />);
+          await waitFor(() => expect(textarea().disabled).toBe(false));
+          // An edit waits here: what is there now is not to be read over it.
+          if (what === "words") fireEvent.change(textarea(), { target: { value: "typed" } });
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          tab.takeDraft(here, tab.readSlot(here));
           tab.putDraft(here, theirs);
-          await bring({ text: "Look at 7.", pull: pr(7) });
-          expect(draft()).toEqual(theirs);
-          await bring({ text: "Look at 7.", pull: pr(7) }, true);
-          expect(stashed()).toEqual([theirs]);
-          const now = { ...nothing, text: "Look at 7.", pull: pr(7) };
-          expect(draft()).toEqual(now);
-          expect(tab.readSlot(here).draft).toEqual(now);
+          const next = { text: "Look at 7.", pull: pr(7) };
+          for (const aside of [{ aside: true as const }, {}]) {
+            mock.pushToast.mockClear();
+            mock.state.ui.newThreadPreset = {
+              host: "host_a",
+              workspace: folder,
+              carry: next,
+              ...aside,
+            };
+            view.rerender(<NewThreadView />);
+            expect(toasts()).toEqual([inAnotherWindow]);
+          }
+          flushDrafts();
+          expect(tab.readSlot(here).draft).toEqual(theirs);
+          expect(stashed()).toEqual([
+            { ...nothing, ...next },
+            { ...nothing, ...next },
+          ]);
         },
       );
+
+      it("keeps a refused start apart from what another tab put there", async () => {
+        putDraft(here, contents["text only"] as Draft);
+        await show();
+        await background();
+        tab.putDraft(here, OTHER);
+        await answer(false);
+        expect(toasts().at(-1)).toEqual(inAnotherWindow);
+        expect(stashed()).toEqual([contents["text only"]]);
+        await otherIsWhole();
+      });
+
+      it("closes a recall for a refused draft without words", async () => {
+        const alone = contents["a file only"] as Draft;
+        putDraft(here, alone);
+        await show();
+        await background();
+        mock.state.threads = {
+          thr_1: {
+            thread_id: "thr_1",
+            host: "host_a",
+            workspace_path: folder,
+            last_activity: "2026-01-01T00:00:00.000Z",
+          },
+        };
+        mock.state.logs = {
+          thr_1: {
+            turns: [{ items: [{ kind: "message", role: "user", itemId: "i", text: "earlier" }] }],
+            pending: [],
+          },
+        };
+        fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+        expect(textarea().value).toBe("earlier");
+        await answer(false);
+        expect(textarea().value).toBe("");
+        expect(draft()).toEqual(alone);
+        mock.state.threads = {};
+        mock.state.logs = {};
+      });
 
       describe("a share whose files are still being read", () => {
         const picked = { host: "host_a", workspace: folder };
@@ -4981,19 +5036,44 @@ describe("NewThreadView drafts", () => {
         };
         const share = { ...nothing, text: "a note", attachments: [{ ...blob, local_path: "" }] };
 
-        it("lands whole after the draft that was there is stashed", async () => {
-          putDraft(here, mine);
+        const inStash = "What you shared is in the stash of the project you picked";
+
+        it("joins the draft that was there, with what was typed since", async () => {
+          putDraft(here, contents["text only"] as Draft);
           const { done } = await pickFor();
-          expect(textarea().value).toBe("words");
-          await chord();
-          expect(stashed()).toEqual([mine]);
-          expect(draft()).toEqual(nothing);
+          fireEvent.change(textarea(), { target: { value: "words, and more" } });
+          expect(draft().attachments).toEqual([]);
           await land(done);
-          expect(textarea().value).toBe("a note");
-          await waitFor(() => expect(draft()).toEqual(share));
+          expect(textarea().value).toBe("words, and more\n\na note");
+          await waitFor(() => expect(draft().attachments).toEqual(share.attachments));
           await waitFor(() => expect(bridge.fileDone).toHaveBeenCalled());
           expect(bridge.wordsDone).toHaveBeenCalled();
-          expect(stashed()).toEqual([mine]);
+          expect(stashed()).toEqual([]);
+        });
+
+        it.each([
+          ["stashed", async () => putDraft(here, mine), nothing],
+          ["replaced by a stashed one", async () => void pushStash(key, { ...mine, at: 1 }), mine],
+        ])("goes to the stash when the draft there was %s", async (_what, before, after) => {
+          await before();
+          const { done } = await pickFor();
+          await chord();
+          expect(draft()).toEqual(after);
+          await land(done);
+          await waitFor(() => expect(stashed().at(-1)).toEqual(share));
+          expect(draft()).toEqual(after);
+          expect(toasts().at(-1)).toBe(inStash);
+          await waitFor(() => expect(bridge.fileDone).toHaveBeenCalledOnce());
+          expect(bridge.wordsDone).toHaveBeenCalledOnce();
+        });
+
+        it("goes to the stash when another tab changed the draft", async () => {
+          const { done } = await pickFor();
+          tab.putDraft(here, OTHER);
+          await land(done);
+          await waitFor(() => expect(stashed()).toEqual([share]));
+          expect(toasts().at(-1)).toEqual(inAnotherWindow);
+          expect(tab.readSlot(here).draft).toEqual(OTHER);
         });
 
         it("stays out of a pull request that was opened in the project since", async () => {
@@ -5005,8 +5085,6 @@ describe("NewThreadView drafts", () => {
           await waitFor(() => expect(stashed()).toEqual([share]));
           expect(draft()).toEqual({ ...nothing, ...next });
           expect(textarea().value).toBe("Look at 8.");
-          await waitFor(() => expect(bridge.fileDone).toHaveBeenCalled());
-          expect(bridge.wordsDone).toHaveBeenCalled();
         });
 
         it("is in the draft of the project when the person went on elsewhere", async () => {

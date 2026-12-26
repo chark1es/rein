@@ -232,7 +232,7 @@ export function pushStash(key: string, stash: PromptStash, { below = false } = {
   // What waits for storage is older, and says that this one would not fit.
   if (!isOccupied(stash) || !storeHeld(key)) return false;
   const count = readStashes(key).length;
-  if (count >= MAX_STASHES + (below ? 1 : 0)) return false;
+  if (!below && count >= MAX_STASHES) return false;
   return insert(key, stash, below ? Math.max(0, count - 1) : count);
 }
 

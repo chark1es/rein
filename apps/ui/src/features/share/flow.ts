@@ -3,9 +3,9 @@
  *
  * The person picks the project in the ordinary chooser. Once all of the share
  * is read, the words go under whatever that draft already holds and the files
- * into its tray, together. When another draft is on screen by then, it waits
- * for its files' uploads and goes where a refused start does. Nothing is ever
- * sent from here: any app can start a share, so what arrives waits in
+ * into its tray, together. When another draft took its place by then, the share
+ * waits for its files' uploads and goes to the stash. Nothing is ever sent from
+ * here: any app can start a share, so what arrives waits in
  * the draft until the person reads it and presses Start.
  *
  * The shell keeps each piece until the draft holds it. An app killed before
@@ -22,7 +22,6 @@ import { threadTrayKey } from "@/features/attachments/persistence";
 import { formatBytes } from "@/features/attachments/upload";
 import {
   addAttachmentFiles,
-  clearAttachmentDrafts,
   prepareSubmission,
   takeFiles,
   whenAttachmentKept,
@@ -34,9 +33,8 @@ import {
   waitForChosenDraft,
 } from "@/features/capture/target";
 import { isDemoMode } from "@/features/demo/demoMode";
-import { addWords, returnDraft } from "@/features/drafts/slot";
+import { addWords, isAsLoaded, keepApart, slotMoves } from "@/features/drafts/slot";
 import { startableHosts } from "@/features/newThread/startableHosts";
-import type { ReinClient } from "@/lib/client/client";
 import { type DraftTarget, LOCAL_THREAD_PREFIX } from "@/lib/drafts";
 import { formatNumber, i18n } from "@/lib/i18n";
 import type { Share, ShareInboxBridge } from "@/lib/platform/shareInbox";
@@ -104,32 +102,28 @@ async function place(share: Share, bridge: ShareInboxBridge): Promise<void> {
   }
   // The draft's own computer: another may come to the front meanwhile.
   const bound = bindCaptureTarget(slot);
-  const { read: parts, failed } = await reading;
-  tellLeftOut(share.leftOut + failed);
   const draft = slot.draft;
   if (!bound || !draft) return;
-  const wordsDone = () => void bridge.wordsDone(share).catch(() => undefined);
+  const moves = slotMoves(draft);
+  const { read: parts, failed } = await reading;
+  tellLeftOut(share.leftOut + failed);
   let words = share.text ?? "";
   if (words.length > TEXT_ATTACHMENT_THRESHOLD) {
     // As a long paste does, first so that a full tray leaves out a file instead.
     const file = new File([words], pastedTextName(), { type: "text/plain" });
     parts.unshift({ file, done: () => bridge.wordsDone(share) });
     words = "";
-  } else if (!words) wordsDone();
+  } else if (!words) await bridge.wordsDone(share);
+  // Words that became a file are acknowledged as that file, and only so.
+  const wordsDone = () => void (words && bridge.wordsDone(share).catch(() => undefined));
+  if (!words && parts.length === 0) return;
+  // Not in another draft's place: apart then, and in memory only, since the
+  // shell has the copy that lasts.
+  const same = slotMoves(draft) === moves && isAsLoaded(draft);
+  const apart = threadTrayKey(draft.host, `${LOCAL_THREAD_PREFIX}share-${share.id}`);
+  const tray = same ? bound.trayKey : apart;
   const files = parts.map((part) => part.file);
-  const now = activeCaptureSlot();
-  if (now?.selection === slot.selection && now?.trayKey === slot.trayKey) {
-    // Only once the draft is stored: in a full storage it is on the screen
-    // alone, and the shell's copy is the one that outlives the app.
-    if (words) void addWords(draft, words).then(wordsDone);
-    letGo(parts, addAttachmentFiles(bound.trayKey, files, bound.client));
-    return;
-  }
-  void placeApart(share, draft, words, wordsDone, parts, bound.client).catch(() => undefined);
-}
-
-/** Tells the shell about each file once the tray item it became is kept. */
-function letGo(parts: Part[], keys: string[]): void {
+  const keys = addAttachmentFiles(tray, files, bound.client);
   parts.forEach((part, index) => {
     const key = keys[index];
     // Past the tray's limit, which its own toast says.
@@ -137,51 +131,37 @@ function letGo(parts: Part[], keys: string[]): void {
     // A failure leaves the copy with the shell, which offers it at the next start.
     void kept.then(part.done).catch(() => undefined);
   });
+  if (!same) {
+    void stashShare(draft, tray, words, wordsDone).catch(() => undefined);
+    return;
+  }
+  // Only once the draft is stored: in a full storage it is on the screen
+  // alone, and the shell's copy is the one that outlives the app.
+  if (words) void addWords(draft, words).then(wordsDone);
+  if (activeCaptureSlot()?.trayKey !== tray) {
+    pushToast({ variant: "info", title: i18n.t("shell:shared.inDraft") });
+  }
 }
 
-/**
- * The person went on to another draft while the share was read. The one they
- * chose gets it when it is free, else its stash, which takes uploaded files
- * only. What cannot be uploaded stays with the shell, for the next start.
- */
-async function placeApart(
-  share: Share,
-  draft: DraftTarget,
-  text: string,
-  wordsDone: () => void,
-  parts: Part[],
-  client: ReinClient,
-): Promise<void> {
-  // In memory only: the shell has the copy that lasts.
-  const tray = threadTrayKey(draft.host, `${LOCAL_THREAD_PREFIX}share-${share.id}`);
-  const keys = addAttachmentFiles(
-    tray,
-    parts.map((part) => part.file),
-    client,
-  );
+/** A stash takes uploaded files only. With one that fails, all of it stays with the shell. */
+async function stashShare(slot: DraftTarget, tray: string, text: string, words: () => void) {
   const uploaded = await prepareSubmission(tray, new AbortController().signal);
   if (!uploaded) {
-    clearAttachmentDrafts((key) => key === tray);
     pushToast({ variant: "error", title: i18n.t("shell:shared.notAdded") });
     return;
   }
   const { unpack, safe } = takeFiles(tray, uploaded.keys);
   const receipt = {
-    words: wordsDone,
+    words,
     unpack,
     safe: () => {
-      wordsDone();
+      words();
       safe();
     },
   };
   const { attachments } = uploaded;
-  const where = returnDraft(draft, { text, attachments, references: [], receipt });
-  letGo(parts, keys);
-  pushToast({
-    variant: "info",
-    title: i18n.t(where === "back" ? "shell:shared.inDraft" : "shell:shared.inStash"),
-    ...(where === "held" ? { description: i18n.t("composer:stash.held") } : {}),
-  });
+  const title = i18n.t("shell:shared.inStash");
+  keepApart(slot, { text, attachments, references: [], receipt }, title);
 }
 
 async function readFiles(

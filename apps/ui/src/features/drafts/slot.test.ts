@@ -58,6 +58,7 @@ type Slot = typeof import("./slot");
 type Stash = typeof import("@/lib/promptStash");
 let slot: Slot;
 let stash: Stash;
+let drafts: typeof import("@/lib/drafts");
 const storage = { full: false };
 let quota: { mockRestore: () => void };
 let count = 0;
@@ -69,6 +70,13 @@ async function restart(): Promise<void> {
   vi.resetModules();
   slot = await import("./slot");
   stash = await import("@/lib/promptStash");
+  drafts = await import("@/lib/drafts");
+}
+
+/** A box opens on the slot. */
+function open(): void {
+  slot.openSlot(here);
+  drafts.readNewThreadDraftEntry(here.host, here.target);
 }
 
 /** What is there now, as a draft. */
@@ -131,7 +139,7 @@ describe.each(CONTENTS)("a draft with %s", (what, draft) => {
     for (let start = 0; start < 2; start += 1) {
       const sent = take();
       expect(slot.isSlotOccupied(here)).toBe(false);
-      expect(slot.returnDraft(here, sent)).toBe("back");
+      expect(slot.returnDraft(here, sent, "apart")).toBe(true);
       expect(now()).toEqual(draft);
     }
     expect(stashes()).toEqual([]);
@@ -144,7 +152,7 @@ describe.each(CONTENTS)("a draft with %s", (what, draft) => {
     slot.putDraft(here, draft);
     const sent = take();
     slot.putDraft(here, OTHER);
-    expect(slot.returnDraft(here, sent)).toBe("stashed");
+    expect(slot.returnDraft(here, sent, "apart")).toBe(false);
     expect(now()).toEqual(OTHER);
     expect(stashes()).toEqual([draft]);
     expect(slot.isDraftStored(here, OTHER)).toBe(true);
@@ -160,7 +168,7 @@ describe.each(CONTENTS)("a draft with %s", (what, draft) => {
     expect(slot.isDraftStored(here, OTHER)).toBe(true);
     const safe = vi.spyOn(sent.receipt, "safe");
     storage.full = true;
-    expect(slot.returnDraft(here, sent)).toBe("held");
+    expect(slot.returnDraft(here, sent, "apart")).toBe(false);
     expect(now()).toEqual(OTHER);
     expect(stashes()).toEqual([draft]);
     expect(safe).not.toHaveBeenCalled();
@@ -180,7 +188,7 @@ describe.each(CONTENTS)("a draft with %s", (what, draft) => {
     const sent = take();
     slot.putDraft(here, { ...nothing, text: "newer" });
     storage.full = true;
-    slot.returnDraft(here, sent);
+    slot.returnDraft(here, sent, "apart");
     take().receipt.safe();
     expect(slot.bringBack(here)).toMatchObject({ text: draft.text });
     expect(now()).toEqual(draft);
@@ -197,7 +205,7 @@ describe.each(CONTENTS)("a draft with %s", (what, draft) => {
     expect(now()).toEqual(draft);
     const sent = take();
     slot.putDraft(here, OTHER);
-    expect(slot.returnDraft(here, sent)).toBe("stashed");
+    expect(slot.returnDraft(here, sent, "apart")).toBe(false);
     await restart();
     expect(stashes()).toHaveLength(stash.MAX_STASHES + 1);
     expect(stashes().at(-1)).toEqual(draft);
@@ -261,79 +269,84 @@ describe.each(CONTENTS)("a draft with %s", (what, draft) => {
   });
 });
 
-describe.each(CONTENTS)("two tabs, and a draft with %s", (_what, draft) => {
-  /** The tab that is not `slot`: a store of its own over the same storage. */
-  let other: Slot;
+describe("two tabs", () => {
+  type Tab = [Slot, Stash, typeof drafts];
+  let tabs: [Tab, Tab];
+  const use = (tab: 0 | 1) => {
+    [slot, stash, drafts] = tabs[tab];
+  };
+  /** What a restart of either finds. */
+  const stored = async () => {
+    await restart();
+    const found = { draft: now(), stashes: stashes() };
+    use(0);
+    return found;
+  };
   beforeEach(async () => {
-    // This one has looked at the slot before, and remembers that it was empty.
-    expect(now()).toEqual(nothing);
-    const mine = [slot, stash] as const;
+    const mine: Tab = [slot, stash, drafts];
     await restart();
-    other = slot;
-    [slot, stash] = mine;
-  });
-
-  it("finds what the other one put there, before any event", () => {
-    other.putDraft(here, draft);
-    expect(slot.isSlotOccupied(here)).toBe(true);
-    expect(now()).toEqual(draft);
-    expect(slot.isDraftStored(here, draft)).toBe(true);
-  });
-
-  it("takes nothing once the other one has put another draft there", async () => {
-    slot.putDraft(here, draft);
-    const held = slot.readSlot(here);
-    other.takeDraft(here, other.readSlot(here))?.receipt.safe();
-    expect(slot.takeDraft(here, held)).toBeNull();
+    tabs = [mine, [slot, stash, drafts]];
+    use(0);
+    open();
     expect(now()).toEqual(nothing);
-    other.putDraft(here, OTHER);
-    expect(slot.takeDraft(here, held)).toBeNull();
-    expect(now()).toEqual(OTHER);
-    await restart();
-    expect(now()).toEqual(OTHER);
+  });
+  /** The other tab puts `draft` there. */
+  const theirs = (draft: Draft) => {
+    use(1);
+    open();
+    slot.takeDraft(here, slot.readSlot(here));
+    slot.putDraft(here, draft);
+    use(0);
+  };
+
+  describe.each(CONTENTS)("and a draft with %s", (_what, draft) => {
+    it("leave the other one's alone, and keep what arrives apart", async () => {
+      theirs(draft);
+      expect(slot.isAsLoaded(here)).toBe(false);
+      expect(slot.returnDraft(here, OTHER, "apart")).toBe(false);
+      expect(await stored()).toEqual({ draft, stashes: [OTHER] });
+      // The box shows it once it is opened again, and it is this tab's then.
+      open();
+      expect(now()).toEqual(draft);
+      expect(slot.isAsLoaded(here)).toBe(true);
+      expect(slot.setAside(here)).toBe(true);
+      expect(await stored()).toEqual({ draft: nothing, stashes: [OTHER, draft] });
+    });
+
+    it("know when the other one replaced it, or took it out", () => {
+      slot.putDraft(here, draft);
+      expect(slot.isAsLoaded(here)).toBe(true);
+      theirs(OTHER);
+      expect(slot.isAsLoaded(here)).toBe(false);
+      open();
+      use(1);
+      slot.takeDraft(here, slot.readSlot(here));
+      use(0);
+      expect(slot.isAsLoaded(here)).toBe(false);
+    });
   });
 
-  it("stashes what is there, not what it remembers", async () => {
-    slot.putDraft(here, draft);
-    slot.readSlot(here);
-    other.setAside(here);
-    other.putDraft(here, OTHER);
-    expect(slot.setAside(here)).toBe(true);
-    expect(stashes()).toEqual([draft, OTHER]);
-    await restart();
-    expect(now()).toEqual(nothing);
-    expect(stashes()).toEqual([draft, OTHER]);
+  it("take no draft whose words were changed in the same millisecond", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
+    try {
+      drafts.writeNewThreadDraft(here.host, here.target, "mine");
+      theirs(OTHER);
+      expect(slot.setAside(here)).toBe(false);
+      expect((await stored()).draft).toEqual(OTHER);
+    } finally {
+      clock.mockRestore();
+    }
   });
+});
 
-  it("keeps a refused start apart from the other one's draft", () => {
-    slot.putDraft(here, draft);
-    const sent = take();
-    other.putDraft(here, OTHER);
-    expect(slot.returnDraft(here, sent)).toBe("stashed");
-    expect(now()).toEqual(OTHER);
-    expect(stashes()).toEqual([draft]);
-  });
-
-  it("brings a stashed draft back beside the other one's pull request", () => {
-    slot.putDraft(here, draft);
-    slot.setAside(here);
-    const alone = { ...nothing, pull: pr(8) };
-    other.putDraft(here, alone);
-    slot.bringBack(here);
-    expect(now()).toEqual(draft);
-    expect(stashes()).toEqual([alone]);
-  });
-
-  it("does not write an edit that waits into the other one's draft", async () => {
-    const { drafts } = await import("@/lib/drafts");
-    // `other` loaded last, so this store is its: the roles are the other way round.
-    drafts.writeNewThreadDraft("h", here.target, "typed a moment ago", { pull: pr(9) });
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    slot.putDraft(here, draft);
-    drafts.flush();
-    expect(now()).toEqual(draft);
-    expect(other.readSlot(here).draft).toEqual(draft);
-  });
+it("stashes the same picture twice when it is there twice", async () => {
+  const twice = { ...nothing, attachments: [file("a"), file("a")] };
+  slot.putDraft(here, twice);
+  expect(slot.setAside(here)).toBe(true);
+  slot.bringBack(here);
+  expect(now()).toEqual(twice);
+  await restart();
+  expect(now()).toEqual(twice);
 });
 
 it("reads a draft as the release before this one stored it, in all its parts", async () => {
@@ -377,10 +390,12 @@ it("changes places with a pull request also when the stash is full (ADR-270)", (
   for (let at = 0; at < stash.MAX_STASHES; at += 1) {
     stash.pushStash(key, { ...nothing, text: `kept ${at}`, at });
   }
+  // A refused start is one more than a person can put there.
+  stash.keepStash(key, { ...nothing, text: "refused", at: 99 });
   const alone = { ...nothing, pull: pr(8) };
   slot.putDraft(here, alone);
-  expect(slot.bringBack(here)).toMatchObject({ text: `kept ${stash.MAX_STASHES - 1}` });
-  expect(stashes()).toHaveLength(stash.MAX_STASHES);
+  expect(slot.bringBack(here)).toMatchObject({ text: "refused" });
+  expect(stashes()).toHaveLength(stash.MAX_STASHES + 1);
   expect(stashes().at(-1)).toEqual(alone);
 });
 
@@ -397,7 +412,7 @@ describe("who waits for a draft's words", () => {
     const done = shared();
     const sent = take();
     slot.putDraft(here, { ...nothing, text: "newer" });
-    slot.returnDraft(here, sent);
+    slot.returnDraft(here, sent, "apart");
     take().receipt.safe();
     slot.bringBack(here);
     expect(now().text).toBe("a note");
@@ -412,7 +427,7 @@ describe("who waits for a draft's words", () => {
 
   it("is told by the second start that the daemon takes", async () => {
     const done = shared();
-    slot.returnDraft(here, take());
+    slot.returnDraft(here, take(), "apart");
     const again = take();
     await settle();
     expect(done).not.toHaveBeenCalled();

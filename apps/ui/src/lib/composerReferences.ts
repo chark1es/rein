@@ -8,6 +8,7 @@
  * text; nothing else about them reaches the agent.
  */
 import type { ThreadSummary } from "@/gen";
+import { createAsLoaded } from "@/lib/asLoaded";
 import { installDraftFlushHandlers } from "@/lib/drafts";
 import { setFreeingSpares } from "@/lib/spareBytes";
 import type { ThreadLog } from "@/lib/store/projection";
@@ -190,10 +191,7 @@ const STORAGE_PREFIX = "rein.composer-refs.v1.";
 
 type Listener = () => void;
 const listeners = new Map<string, Set<Listener>>();
-/** The last parse of each stored list, so a render sees the same array until it changes. */
-const parsed = new Map<string, { raw: string; value: ComposerReference[] }>();
-/** Lists storage did not take: read from here, and tried again when the page is about to go. */
-const unstored = new Map<string, ComposerReference[]>();
+const memory = new Map<string, ComposerReference[]>();
 const EMPTY: ComposerReference[] = [];
 
 /** The storage key for one draft: a thread's, or a new-thread slot's. */
@@ -254,45 +252,53 @@ function readStored(key: string): string | null {
   }
 }
 
-/** A draft's chips. Read from storage every time, so another tab's are never missed. */
 export function readReferences(key: string): ComposerReference[] {
-  const held = unstored.get(key);
-  if (held) return held;
-  const raw = readStored(key);
-  if (raw === null) {
-    parsed.delete(key);
-    return EMPTY;
-  }
-  const cached = parsed.get(key);
-  if (cached?.raw === raw) return cached.value;
-  const value = parseReferences(raw);
-  parsed.set(key, { raw, value });
+  const cached = memory.get(key);
+  if (cached) return cached;
+  loadedAs.note(key);
+  const stored = parseReferences(readStored(key));
+  const value = stored.length === 0 ? EMPTY : stored;
+  memory.set(key, value);
   return value;
 }
 
-function store(key: string, value: ComposerReference[]): void {
+/** Lists storage did not take, tried again when the page is about to go. */
+const unstored = new Set<string>();
+
+function store(key: string, value: readonly ComposerReference[]): void {
   unstored.delete(key);
   try {
     const place = storage();
-    if (!place) unstored.set(key, value);
-    else if (value.length === 0) place.removeItem(key);
-    else setFreeingSpares(place, key, JSON.stringify(value));
+    if (value.length === 0) place?.removeItem(key);
+    else if (place) setFreeingSpares(place, key, JSON.stringify(value));
+    loadedAs.note(key);
   } catch {
     // Storage full or blocked: the chips still hold for this session.
-    unstored.set(key, value);
+    unstored.add(key);
   }
+}
+
+const loadedAs = createAsLoaded(readStored);
+export const areReferencesAsLoaded = loadedAs.isSame;
+
+/** Reads the list again for a box that opens, when another tab changed it. */
+export function reopenReferences(key: string): void {
+  if (areReferencesAsLoaded(key)) return;
+  memory.delete(key);
+  readReferences(key);
 }
 
 /** Keeps a draft's chips. */
 export function writeReferences(key: string, references: readonly ComposerReference[]): void {
-  store(key, [...references]);
+  const value = references.length === 0 ? EMPTY : [...references];
+  memory.set(key, value);
+  store(key, value);
   for (const listener of listeners.get(key) ?? []) listener();
 }
 
 /** Whether a reload would find exactly `expected`. Writes what waits first. */
 export function areReferencesStored(key: string, expected: readonly ComposerReference[]): boolean {
-  const held = unstored.get(key);
-  if (held) store(key, held);
+  if (unstored.has(key)) store(key, readReferences(key));
   const found = parseReferences(readStored(key));
   return !unstored.has(key) && JSON.stringify(found) === JSON.stringify(expected);
 }
@@ -302,7 +308,7 @@ if (typeof window !== "undefined") {
     window,
     () => typeof document !== "undefined" && document.visibilityState === "hidden",
     () => {
-      for (const [key, value] of [...unstored]) store(key, value);
+      for (const key of [...unstored]) store(key, readReferences(key));
     },
   );
 }
@@ -316,33 +322,39 @@ export function subscribeReferences(key: string, listener: Listener): () => void
   set.add(listener);
   return () => {
     set?.delete(listener);
-    // The last composer showing this draft left: forget its set.
-    if (set && set.size === 0 && listeners.get(key) === set) listeners.delete(key);
+    // The last composer showing this draft left: forget its set, and an
+    // empty list too (storage has nothing for it, so a later read is free).
+    if (set && set.size === 0 && listeners.get(key) === set) {
+      listeners.delete(key);
+      if (memory.get(key) === EMPTY) memory.delete(key);
+    }
   };
 }
 
-// Another tab's chips show here too: its write replaces what this page read.
+// Another tab's chips show in a thread's composer too, like its words. A
+// new-thread draft is shown as it was when its box opened (ADR-270).
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (event) => {
     if (event.key === null) {
       // Storage was cleared: every list is read again.
-      for (const set of [...listeners.values()]) for (const listener of set) listener();
+      const keys = [...memory.keys()];
+      memory.clear();
+      for (const key of keys) for (const listener of listeners.get(key) ?? []) listener();
       return;
     }
-    if (!event.key.startsWith(STORAGE_PREFIX)) return;
-    // The later list counts, as it does for the words.
-    unstored.delete(event.key);
+    if (!event.key.startsWith(`${STORAGE_PREFIX}thread.`)) return;
+    memory.delete(event.key);
     for (const listener of listeners.get(event.key) ?? []) listener();
   });
 }
 
 /** Drafts with listeners and drafts held in memory; for tests. */
 export function referenceMemorySizes(): { listeners: number; memory: number } {
-  return { listeners: listeners.size, memory: parsed.size + unstored.size };
+  return { listeners: listeners.size, memory: memory.size };
 }
 
 /** Test hook: forget what this module read. */
 export function resetReferenceMemory(): void {
-  parsed.clear();
+  memory.clear();
   unstored.clear();
 }

@@ -38,7 +38,15 @@ const tray = vi.hoisted(() => ({
   takeFiles: vi.fn(() => ({ unpack: vi.fn(), safe: vi.fn() })),
   clearAttachmentDrafts: vi.fn(),
 }));
-const slots = vi.hoisted(() => ({ addWords: vi.fn(), returnDraft: vi.fn(() => "stashed") }));
+const slots = vi.hoisted(() => ({
+  addWords: vi.fn(),
+  keepApart: vi.fn(),
+  /** Another draft is in the slot by now. */
+  moves: 0,
+  slotMoves: () => slots.moves,
+  asLoaded: true,
+  isAsLoaded: () => slots.asLoaded,
+}));
 
 vi.mock("@/lib/store/appStore", () => ({
   frontMachine: () => "mac-a",
@@ -119,6 +127,7 @@ const titles = () => world.pushToast.mock.calls.map(([toast]) => toast.title);
 beforeEach(() => {
   vi.useFakeTimers();
   Object.assign(world, { online: true, demo: false, room: 10 });
+  slots.asLoaded = true;
   Object.assign(world.ui, { newThreadOpen: false, newThreadPreset: null });
   world.listeners.clear();
   world.keep.clear();
@@ -219,26 +228,25 @@ describe("a share from another app", () => {
       expect(tray.addAttachmentFiles).toHaveBeenCalledOnce();
     });
 
-    it("goes whole to the draft's stash once another draft is on screen", async () => {
+    it("goes whole to the stash once another draft took the place of the one there", async () => {
       const bridge = slow();
       const done = receiveShares(bridge);
       await settled();
       pick();
       await settled();
-      // The same project, for a pull request now.
-      pick();
+      slots.moves += 1;
       read();
       await done;
       expect(addText).not.toHaveBeenCalled();
       expect(tray.addAttachmentFiles.mock.calls.map(([key]) => key)).not.toContain("tray-site");
-      expect(slots.returnDraft).not.toHaveBeenCalled();
+      expect(slots.keepApart).not.toHaveBeenCalled();
       tray.upload(true);
       await settled();
-      expect(slots.returnDraft).toHaveBeenCalledExactlyOnceWith(
+      expect(slots.keepApart).toHaveBeenCalledExactlyOnceWith(
         SITE,
         expect.objectContaining({ text: "a note", attachments: [{ id: "blob" }] }),
+        "What you shared is in the stash of the project you picked",
       );
-      expect(titles()).toContain("What you shared is in the stash of the project you picked");
       // The shell lets go once the stash is stored, as with a refused start.
       expect(bridge.wordsDone).not.toHaveBeenCalled();
       expect(bridge.fileDone).not.toHaveBeenCalled();
@@ -250,17 +258,63 @@ describe("a share from another app", () => {
       await settled();
       pick();
       await settled();
-      resetCaptureSlots();
+      slots.moves += 1;
       read();
       await done;
       tray.upload(false);
       await settled();
-      expect(slots.returnDraft).not.toHaveBeenCalled();
+      expect(slots.keepApart).not.toHaveBeenCalled();
       expect(titles()).toContain("What you shared was not added");
       expect(bridge.wordsDone).not.toHaveBeenCalled();
       expect(bridge.fileDone).not.toHaveBeenCalled();
       expect(bridge.discard).not.toHaveBeenCalled();
     });
+
+    it("says where it is when the person has left that draft", async () => {
+      const done = receiveShares(slow());
+      await settled();
+      pick();
+      await settled();
+      resetCaptureSlots();
+      read();
+      await done;
+      expect(slots.addWords).toHaveBeenCalledExactlyOnceWith(SITE, "a note");
+      expect(titles()).toContain("What you shared is in the draft of the project you picked");
+    });
+  });
+
+  it("acknowledges a long note by its file alone, wherever it goes", async () => {
+    const bridge = inbox([share({ text: "x".repeat(5000) })]);
+    const done = receiveShares(bridge);
+    await settled();
+    pick();
+    slots.asLoaded = false;
+    await done;
+    tray.upload(true);
+    await settled();
+    const { receipt } = slots.keepApart.mock.calls[0]?.[1] ?? {};
+    receipt.words();
+    receipt.safe();
+    await settled();
+    expect(bridge.wordsDone).not.toHaveBeenCalled();
+    const [name] = tray.addAttachmentFiles.mock.calls[0]?.[1].map((file) => file.name) ?? [];
+    world.keep.get(name ?? "")?.();
+    await settled();
+    expect(bridge.wordsDone).toHaveBeenCalledOnce();
+  });
+
+  it("places nothing when no file of it could be read", async () => {
+    const bridge = inbox([share({ files: [SHOT] })]);
+    bridge.read.mockRejectedValue(new Error("gone"));
+    const done = receiveShares(bridge);
+    await settled();
+    pick();
+    slots.asLoaded = false;
+    await done;
+    await settled();
+    expect(titles()).toContain("1 shared item was not added");
+    expect(tray.addAttachmentFiles).not.toHaveBeenCalled();
+    expect(slots.keepApart).not.toHaveBeenCalled();
   });
 
   it("is asked about once, though the shell lists it until its files are stored", async () => {

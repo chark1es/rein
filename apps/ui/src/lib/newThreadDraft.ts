@@ -64,8 +64,6 @@ export class NewThreadDraftSession {
   private revision: DraftRevision | null = null;
   private workspaceChosen: boolean;
   private bound = false;
-  /** How often another draft came on screen; typing leaves it as it is. */
-  loads = 0;
 
   constructor(store: DraftStore, options: NewThreadDraftOptions = {}) {
     this.store = store;
@@ -153,35 +151,28 @@ export class NewThreadDraftSession {
     return this.snapshot();
   }
 
-  /**
-   * The user typed in the prompt box. False, with nothing changed, when the
-   * slot has another draft than the one on screen (see {@link sync}), as for
-   * the two below.
-   */
-  setText(text: string): boolean {
-    return this.edit(text, this.choices());
+  /** The user typed in the prompt box. */
+  setText(text: string): void {
+    this.text = text;
+    if (!this.host) return;
+    this.revision = this.store.writeNewThreadDraft(this.host, this.workspace, text, this.choices());
   }
 
-  pickMode(pickedMode: RuntimeMode): boolean {
-    return this.edit(this.text, { ...this.choices(), pickedMode });
+  /** Keep a pick with the draft, never overwriting a newer edit in another tab. */
+  pickMode(mode: RuntimeMode): void {
+    this.pickedMode = mode;
+    if (this.host) this.saveChoices();
   }
 
   /** The pull request the thread starts on, or none any more: saved without text, too. */
-  setPull(pull: PullRequestStart | undefined): boolean {
-    const { pull: _before, ...rest } = this.choices();
-    return this.edit(this.text, { ...rest, ...(pull ? { pull } : {}) });
+  setPull(pull: PullRequestStart | undefined): void {
+    this.pull = pull;
+    if (this.host) this.saveChoices();
   }
 
-  private edit(text: string, choices: DraftChoices): boolean {
-    if (this.host) {
-      const there = this.store.readNewThreadDraftRevision(this.host, this.workspace);
-      if (there !== null && !sameRevision(there, this.revision)) return false;
-      this.revision = this.store.writeNewThreadDraft(this.host, this.workspace, text, choices);
-    }
-    this.text = text;
-    this.pickedMode = choices.pickedMode;
-    this.pull = choices.pull;
-    return true;
+  private saveChoices(): void {
+    const current = this.store.readNewThreadDraftRevision(this.host, this.workspace);
+    if (sameRevision(current, this.revision)) this.setText(this.text);
   }
 
   /**
@@ -201,16 +192,13 @@ export class NewThreadDraftSession {
   }
 
   /**
-   * Takes over what the bound slot has when that is no longer what is on
-   * screen: a refused start, a share, a stash or another tab changed it. True
-   * when it did.
+   * Read the bound slot again. The New thread dialog can edit the same slot
+   * while it sits on top of the inbox, and another tab can change it too; the
+   * box shows what the slot holds now.
    */
-  sync(): boolean {
-    if (!this.host) return false;
-    const there = this.store.readNewThreadDraftRevision(this.host, this.workspace);
-    if (sameRevision(there, this.revision)) return false;
+  reloadSlot(): NewThreadDraftSnapshot {
     this.loadSlot();
-    return true;
+    return this.snapshot();
   }
 
   private bind(host: HostId, rememberWorkspace: boolean): NewThreadDraftSnapshot {
@@ -228,7 +216,6 @@ export class NewThreadDraftSession {
 
   private loadSlot(): void {
     if (!this.host) return;
-    this.loads += 1;
     const entry = this.store.readNewThreadDraftEntry(this.host, this.workspace);
     this.text = entry.text;
     this.pickedMode = entry.pickedMode;

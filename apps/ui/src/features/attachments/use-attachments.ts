@@ -1,6 +1,7 @@
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 
 import type { Attachment } from "@/gen";
+import { createAsLoaded } from "@/lib/asLoaded";
 import type { ReinClient } from "@/lib/client/client";
 import {
   installDraftFlushHandlers,
@@ -22,7 +23,6 @@ import {
   createAttachmentStore,
   isPersistentTrayKey,
   MAX_STORED_FILE_BYTES,
-  parseAttachmentStorageKey,
   readBrowserStorage,
   type StoredAttachment,
   threadTrayKey,
@@ -132,12 +132,8 @@ export type AttachmentDrafts = {
  * uploads still running; storage carries them across a reload (ADR-075).
  */
 const draftsByThread = new Map<string, DraftTask[]>();
-/**
- * Keys this session has read, with the items (and their files) it last saw in
- * storage. Another tab can change a stored tray: what differs from this is its
- * doing (`readAgain`).
- */
-const hydrated = new Map<string, ReadonlyMap<string, string | undefined>>();
+/** Keys this session already read from storage; memory is the truth after that. */
+const hydrated = new Set<string>();
 
 /**
  * Keys remembered as read. Past this, the oldest key with nothing in memory
@@ -149,15 +145,39 @@ export const HYDRATED_KEYS_MAX = 500;
 /** No tray: one shared empty list, so an empty tray keeps its identity. */
 const NO_TASKS: DraftTask[] = [];
 
-function markHydrated(key: string, items: readonly StoredAttachment[] = []): void {
+function markHydrated(key: string): void {
   hydrated.delete(key);
-  hydrated.set(key, new Map(items.map((item) => [item.key ?? "", item.blob?.id])));
+  hydrated.add(key);
+  loadedAs.note(key);
   if (hydrated.size <= HYDRATED_KEYS_MAX) return;
-  for (const old of hydrated.keys()) {
+  for (const old of hydrated) {
     if (hydrated.size <= HYDRATED_KEYS_MAX) break;
     if (old === key || draftsByThread.has(old) || persistTimers.has(old)) continue;
     hydrated.delete(old);
+    loadedAs.forget(old);
   }
+}
+
+/** Told by the stored items' ids, each with its upload or the bytes still to go up. */
+const loadedAs = createAsLoaded((key) => {
+  const items = store.read(key)?.items ?? [];
+  return JSON.stringify(items.map((item) => [item.key, item.blob?.id ?? item.data]));
+});
+export const isTrayAsLoaded = loadedAs.isSame;
+
+/**
+ * Loads a tray again for a box that opens on it, when another tab changed it.
+ * Only here: uploads go on from what is loaded, to the computer in front, and
+ * that is the box's own now. A file that storage does not have yet stays.
+ */
+export function reopenTray(key: string): void {
+  if (isTrayAsLoaded(key)) return;
+  const had = loadedAs.last(key);
+  const own = (draftsByThread.get(key) ?? NO_TASKS).filter((task) => !had.includes(task.key));
+  draftsByThread.delete(key);
+  hydrated.delete(key);
+  hydrate(key);
+  putTray(key, [...(draftsByThread.get(key) ?? NO_TASKS), ...own]);
 }
 
 /** A tray's tasks, or no entry at all once it is empty. */
@@ -214,7 +234,7 @@ export type MovingFiles = {
  * be kept waits until one of the two answers.
  */
 export function takeFiles(trayKey: string, keys: readonly string[]): MovingFiles {
-  if (keys.length > 0) readAgain(trayKey);
+  if (keys.length > 0) hydrate(trayKey);
   const wanted = new Set(keys);
   const tasks = draftsByThread.get(trayKey) ?? NO_TASKS;
   const taken = tasks.filter((task) => wanted.has(task.key));
@@ -234,7 +254,7 @@ export function takeFiles(trayKey: string, keys: readonly string[]): MovingFiles
     unpack: (to) => {
       const landed = land();
       if (landed.length === 0) return;
-      readAgain(to);
+      hydrate(to);
       putTray(to, [...(draftsByThread.get(to) ?? NO_TASKS), ...landed]);
       persistNow(to);
       notifyTrays();
@@ -278,7 +298,7 @@ export function isTrayStored(trayKey: string, expected: readonly Attachment[] = 
 
 /** What a tray holds: the item ids of all its files, and the files that are uploaded. */
 export function readTray(trayKey: string): AttachmentSubmission {
-  readAgain(trayKey);
+  hydrate(trayKey);
   const tasks = draftsByThread.get(trayKey) ?? NO_TASKS;
   return {
     keys: tasks.map((task) => task.key),
@@ -342,20 +362,18 @@ function storedItem(task: DraftTask): StoredAttachment | null {
   return task.data ? { ...base, data: task.data } : null;
 }
 
-function persistNow(key: string): void {
+export function persistNow(key: string): void {
   const timer = persistTimers.get(key);
   if (timer !== undefined) clearTimeout(timer);
   persistTimers.delete(key);
   if (!isPersistentTrayKey(key)) return;
-  readAgain(key);
   const items: StoredAttachment[] = [];
   for (const task of draftsByThread.get(key) ?? []) {
     const item = storedItem(task);
     if (item) items.push(item);
   }
   store.write(key, items);
-  const written = storedItems(key);
-  if (written) markHydrated(key, written);
+  markHydrated(key);
   settleKept();
 }
 
@@ -743,7 +761,7 @@ export function addAttachmentFiles(
   client: ReinClient,
 ): string[] {
   if (files.length === 0) return [];
-  readAgain(trayKey);
+  hydrate(trayKey);
   const current = draftsByThread.get(trayKey) ?? NO_TASKS;
   const room = Math.max(0, MAX_ATTACHMENTS - current.length);
   const accepted = files
@@ -798,13 +816,12 @@ export function discardAttachmentDrafts(trayKey: string, keys: readonly string[]
 
 /** Puts committed files back in a tray, mounted or not, without uploading them again. */
 export function restoreAttachments(trayKey: string, attachments: readonly Attachment[]): void {
-  readAgain(trayKey);
+  hydrate(trayKey);
   const current = draftsByThread.get(trayKey) ?? NO_TASKS;
   const known = new Set(current.map(committedId));
   const additions: DraftTask[] = [];
   for (const attachment of attachments) {
     if (known.has(attachment.id)) continue;
-    known.add(attachment.id);
     // The rewound thread holds these files, so the daemon keeps them.
     additions.push(restoredTask(attachment, Date.now()));
   }
@@ -824,65 +841,29 @@ export function restoreAttachments(trayKey: string, attachments: readonly Attach
  * daemon addresses blobs by content, so that upload never makes a duplicate.
  */
 function hydrate(key: string): void {
-  if (!hydrated.has(key)) readAgain(key);
-}
-
-/**
- * Brings a tray up to what storage has, before it is read or changed for
- * another draft and when another tab says that it wrote: what that tab took
- * out goes, what it added or drew on comes. A file that only this page has
- * (its upload is on the way) stays.
- */
-function readAgain(key: string): void {
-  const seen = hydrated.get(key);
-  const items = isPersistentTrayKey(key) ? storedItems(key) : [];
-  if (!items) return;
-  markHydrated(key, items);
-  const now = hydrated.get(key);
-  const known = seen ?? new Map<string, string | undefined>();
-  if (seen && seen.size === now?.size && items.every((it) => isSeen(it, seen))) return;
-  const current = draftsByThread.get(key) ?? NO_TASKS;
-  const kept = current.filter((task) => {
-    const item = items.find((it) => it.key === task.key);
-    const theirs = item ? item.blob && !isSeen(item, known) : known.has(task.key);
-    if (!theirs || (item?.blob && item.blob.id === committedId(task))) return true;
-    task.uploader.cancel();
-    if (task.previewUrl) URL.revokeObjectURL(task.previewUrl);
-    return false;
-  });
-  const have = new Set(kept.map((task) => task.key));
-  const added = items.filter((it) => !have.has(it.key ?? "") && !isSeen(it, known));
-  putTray(key, [...kept, ...added.flatMap((item) => storedTask(item) ?? [])]);
-  // The first read is a render's own.
-  if (seen) notifyTrays();
-}
-
-/** What storage has for a tray, each with an id; null when it cannot say. */
-function storedItems(trayKey: string): StoredAttachment[] | null {
-  const stored = store.read(trayKey);
-  if (stored === undefined) return null;
-  return (stored?.items ?? []).map((item, index) =>
-    item.key ? item : { ...item, key: `stored-${index}-${item.blob?.id ?? item.name}` },
-  );
-}
-
-function isSeen(item: StoredAttachment, seen: ReadonlyMap<string, string | undefined>): boolean {
-  return seen.has(item.key ?? "") && seen.get(item.key ?? "") === item.blob?.id;
-}
-
-function storedTask(item: StoredAttachment): DraftTask | null {
-  if (item.blob) {
-    const { thumbnail, ...blob } = item.blob;
-    const task = restoredTask({ ...blob, local_path: "" }, null, thumbnail, item.key);
-    // Kept to upload again if the daemon swept the file meanwhile.
-    if (item.data) task.data = item.data;
-    return task;
+  if (hydrated.has(key)) return;
+  markHydrated(key);
+  if (draftsByThread.has(key) || !isPersistentTrayKey(key)) return;
+  const stored = store.read(key);
+  if (!stored) return;
+  const tasks: DraftTask[] = [];
+  for (const item of stored.items) {
+    if (item.blob) {
+      const { thumbnail, ...blob } = item.blob;
+      const task = restoredTask({ ...blob, local_path: "" }, null, thumbnail, item.key);
+      // Kept to upload again if the daemon swept the file meanwhile.
+      if (item.data) task.data = item.data;
+      tasks.push(task);
+      continue;
+    }
+    if (!item.data) continue;
+    const bytes = base64ToBytes(item.data);
+    if (!bytes || bytes.byteLength !== item.size) continue;
+    const buffer = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(buffer).set(bytes);
+    tasks.push(uploadTask(new File([buffer], item.name, { type: item.mime }), item.data, item.key));
   }
-  const bytes = item.data ? base64ToBytes(item.data) : null;
-  if (!bytes || bytes.byteLength !== item.size) return null;
-  const buffer = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(buffer).set(bytes);
-  return uploadTask(new File([buffer], item.name, { type: item.mime }), item.data, item.key);
+  if (tasks.length > 0) draftsByThread.set(key, tasks);
 }
 
 onThreadDraftMoved((host, fromThreadId, toThreadId) => {
@@ -903,11 +884,6 @@ if (typeof window !== "undefined") {
     () => typeof document !== "undefined" && document.visibilityState === "hidden",
     flushPersist,
   );
-  // Another tab's files show here too, like its words and chips.
-  window.addEventListener("storage", (event) => {
-    const key = event.key === null ? null : parseAttachmentStorageKey(event.key);
-    if (key !== null && hydrated.has(key)) readAgain(key);
-  });
 }
 
 // A thread that will never exist (a start that failed) takes its tray with
@@ -987,7 +963,6 @@ export function useAttachmentDrafts(
 
   const setTasks = useCallback(
     (next: DraftTask[] | ((current: DraftTask[]) => DraftTask[])) => {
-      readAgain(threadId);
       const current = draftsByThread.get(threadId) ?? NO_TASKS;
       putTray(threadId, typeof next === "function" ? next(current) : next);
       schedulePersist(threadId);
