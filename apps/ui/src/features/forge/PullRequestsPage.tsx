@@ -1495,8 +1495,7 @@ function PrDetail({
     return getClient().onEvent(({ event }) => {
       if (
         event.type === "forge_checks_updated" &&
-        event.repo.owner === repo.owner &&
-        event.repo.repo === repo.repo &&
+        sameRepo(event.repo, repo) &&
         event.number === number
       ) {
         checksGeneration.current += 1;

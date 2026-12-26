@@ -12,7 +12,13 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { Event, HarnessKind, HostId, SubagentId, SubagentView, ThreadId } from "@/gen";
 import { harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
-import { getClient, onAppEvent, useApp } from "@/lib/store/appStore";
+import {
+  getClient,
+  onAppEvent,
+  onClientChange,
+  onConnectionReady,
+  useApp,
+} from "@/lib/store/appStore";
 
 import {
   groupSubagents,
@@ -100,7 +106,20 @@ export function entryFor(state: SubagentStoreState, threadId: ThreadId): Subagen
   return state.byThread[threadId] ?? emptyEntry();
 }
 
-/** @internal */
+/** `views` with one row changed. */
+function withView(views: SubagentEntry["views"], view: SubagentView): SubagentEntry["views"] {
+  // An update that carries only the child's own change keeps the nested
+  // rows it had (ADR-157); one that carries them replaces them.
+  const nested = view.nested ?? views[view.subagent_id]?.nested;
+  return { ...views, [view.subagent_id]: nested ? { ...view, nested } : view };
+}
+
+/**
+ * Changes one row. It says nothing about the thread's other rows, so the list
+ * stays as read, unread or failed as it was.
+ *
+ * @internal
+ */
 export function upsert(
   threadId: ThreadId,
   view: SubagentView,
@@ -108,16 +127,10 @@ export function upsert(
 ): void {
   const state = subagentStore.getState();
   const entry = entryFor(state, threadId);
-  // An update that carries only the child's own change keeps the nested
-  // rows it had (ADR-157); one that carries them replaces them.
-  const previous = entry.views[view.subagent_id];
-  const next =
-    view.nested === undefined && previous?.nested ? { ...view, nested: previous.nested } : view;
-  const views = { ...entry.views, [view.subagent_id]: next };
   patch({
     byThread: {
       ...state.byThread,
-      [threadId]: { ...entry, views, loaded: true, error: null },
+      [threadId]: { ...entry, views: withView(entry.views, view) },
     },
     ...(options.selected ? { selected: view.subagent_id } : {}),
   });
@@ -135,19 +148,45 @@ export function remove(threadId: ThreadId, id: SubagentId): void {
   });
 }
 
+/** List reads on their way, each with the live updates that came meanwhile. */
+const reads = new Set<{ threadId: ThreadId; updates: SubagentView[] }>();
+
+/**
+ * Updates may have been missed or applied out of order: every list is read
+ * again, at once by a view that shows it and otherwise when one opens.
+ */
+function markListsStale(): void {
+  const byThread = Object.fromEntries(
+    Object.entries(subagentStore.getState().byThread).map(([threadId, entry]) => [
+      threadId,
+      { ...entry, loaded: false },
+    ]),
+  );
+  patch({ byThread });
+}
+
 let started = false;
 
 /** Starts the raw-event feed. Safe to call twice. */
 export function initializeSubagents(): void {
   if (started) return;
   started = true;
-  onAppEvent(({ event }: { event: Event }) => {
+  onConnectionReady(markListsStale);
+  // Only the computer in front is heard, so one coming back missed some.
+  onClientChange(markListsStale);
+  onAppEvent(({ event, replayed }: { event: Event; replayed?: boolean }) => {
     if (
       event.type !== "subagent_spawned" &&
       event.type !== "subagent_updated" &&
       event.type !== "subagent_finished"
     ) {
       return;
+    }
+    // Replayed history is never newer than a list's answer.
+    if (!replayed) {
+      for (const read of reads) {
+        if (read.threadId === event.parent_thread_id) read.updates.push(event.subagent);
+      }
     }
     upsert(event.parent_thread_id, event.subagent);
   });
@@ -273,6 +312,8 @@ export async function loadSubagents(threadId: ThreadId, force = false): Promise<
       [threadId]: { ...entry, loading: true, error: null },
     },
   });
+  const read = { threadId, updates: [] as SubagentView[] };
+  reads.add(read);
   try {
     const response = await getClient().request({
       type: "subagent",
@@ -284,9 +325,12 @@ export async function loadSubagents(threadId: ThreadId, force = false): Promise<
     });
     if (response.type !== "subagents") return;
     const current = subagentStore.getState();
-    const views = Object.fromEntries(
+    const listed = Object.fromEntries(
       response.subagents.map((view) => [view.subagent_id, view]),
     ) as Record<SubagentId, SubagentView>;
+    // An update that overtook the answer may be newer than it. If it is older,
+    // the daemon sends the change the answer already has as an update too.
+    const views = read.updates.reduce(withView, listed);
     patch({
       byThread: {
         ...current.byThread,
@@ -302,6 +346,8 @@ export async function loadSubagents(threadId: ThreadId, force = false): Promise<
         [threadId]: { ...entryFor(current, threadId), loading: false, error: message },
       },
     });
+  } finally {
+    reads.delete(read);
   }
 }
 

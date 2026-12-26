@@ -154,7 +154,10 @@
     "create": "Guardar memoria",
     "acceptEdited": "Aceptar",
     "localOnly": "Solo este ordenador",
-    "localOnlyHint": "Nunca se sincroniza con tus otros ordenadores"
+    "localOnlyHint": "Nunca se sincroniza con tus otros ordenadores",
+    "changed": "Esta nota se cambió en otro lugar después de que la abrieras. Lo que escribiste sigue aquí. Consérvalo para guardarlo sobre esa versión.",
+    "keepMine": "Conservar mi texto",
+    "gone": "Esta nota ya no existe. Se eliminó o se respondió en otro lugar, así que no se puede guardar. Lo que escribiste sigue aquí para copiarlo."
   },
   "detail": {
     "gone": "Esta memoria ya no existe",

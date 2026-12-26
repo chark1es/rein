@@ -178,7 +178,7 @@ vi.mock("@/features/subagents/subagentStore", () => ({
   stopNativeSubagent: vi.fn(),
   stopNestedSubagent: vi.fn(),
   useSubagentStore: (selector: (state: unknown) => unknown) =>
-    selector({ focus: null, focusTranscript: false, cancelling: null }),
+    selector({ byThread: {}, focus: null, focusTranscript: false, cancelling: null }),
   useApprovalAsker: () => undefined,
   approvalPromptText: (approval: { prompt: string }) => approval.prompt,
 }));
