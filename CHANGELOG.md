@@ -191,6 +191,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Subagents, skills, memory, MCP servers and pull request checks update by themselves again.** An app that
+  was up to date ignored these changes, and a shared MCP call waiting for your approval, until something
+  reloaded the list.
+- **A memory you are editing keeps your text when it changes somewhere else.** The editor says that the note
+  was changed or deleted, and asks before it saves over the other version.
 - **An app that connects while rein starts no longer misses which agents are installed.** The list could
   arrive just before the answer it corrects, or be dropped while the app caught up on a long history, and
   the app then showed no agents until it reconnected.

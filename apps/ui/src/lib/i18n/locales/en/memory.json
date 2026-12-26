@@ -150,7 +150,10 @@
     "create": "Save memory",
     "acceptEdited": "Accept",
     "localOnly": "This computer only",
-    "localOnlyHint": "Never synced to your other computers"
+    "localOnlyHint": "Never synced to your other computers",
+    "changed": "This note was changed somewhere else after you opened it. What you typed is still here. Keep it to save it over that version.",
+    "keepMine": "Keep my text",
+    "gone": "This note no longer exists. It was deleted or answered somewhere else, so it can't be saved. What you typed is still here to copy."
   },
   "detail": {
     "gone": "This memory is gone",

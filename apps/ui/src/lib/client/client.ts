@@ -671,21 +671,38 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                                                     : ResponseOfRest<T>;
 
 /**
- * Events that carry no durable position: `seq` is the daemon's current
- * watermark, not a new record, so they must not advance the client cursor or
- * be dropped by sequence deduplication.
+ * Every event the daemon sends without journaling it. Its `seq` is where the
+ * connection already stands, not a new record, so it must not advance a cursor
+ * or be dropped by sequence deduplication: an app that is up to date would
+ * ignore the change.
+ *
+ * `transientEvents.test.ts` compares this list with the daemon's source. An
+ * `error` is left out on purpose: the daemon journals a thread's errors.
  */
+export const TRANSIENT_EVENTS: ReadonlySet<Event["type"]> = new Set<Event["type"]>([
+  "forge_checks_updated",
+  "fs_changed",
+  "fs_changed_batch",
+  "fs_search_batch",
+  "hosts_changed",
+  "mcp_apps_changed",
+  "mcp_server_status",
+  "mcp_share_approval_requested",
+  "mcp_share_approval_resolved",
+  "mcp_sync_changed",
+  "mcp_tool_called",
+  "memory_changed",
+  "skill_folder_kept",
+  "skills_changed",
+  // Only this one: `subagent_spawned` and `subagent_finished` are journaled.
+  "subagent_updated",
+  "sync_status",
+  "workflow_changed",
+]);
+
+/** Whether an event carries no position of its own ({@link TRANSIENT_EVENTS}). */
 export function isTransientEvent(event: Event): boolean {
-  return (
-    event.type === "fs_changed" ||
-    event.type === "fs_changed_batch" ||
-    event.type === "fs_search_batch" ||
-    // A host switched on or off: the whole list, sent live (ADR-057).
-    event.type === "hosts_changed" ||
-    // A workflow, run or question changed (ADR-152): a hint to re-read, sent
-    // with the watermark. Dropping it would hide a new question.
-    event.type === "workflow_changed"
-  );
+  return TRANSIENT_EVENTS.has(event.type);
 }
 
 /** Live inputs to the notifier and rewind toast that a snapshot cannot reproduce. */
@@ -2964,8 +2981,10 @@ export class ReinClient {
 
     if (frame.kind === "event") {
       if (isTransientEvent(frame.event)) {
-        // File-watch hints and streamed search batches reuse the current
-        // watermark; deliver them live without moving `lastSeq`.
+        // These reuse the current watermark; deliver them live without moving
+        // `lastSeq`, also during a replay: a drop would lose a held one for
+        // good. A replayed `subagent_spawned` can then land on a newer state,
+        // so the subagent store reads its lists again after every handshake.
         emit(this.eventListeners, { seq: frame.seq, event: frame.event });
         return;
       }

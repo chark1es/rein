@@ -34,7 +34,7 @@ import { clientProto, toProtoError } from "@/lib/client/errors";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { getClient, getState, pushToast } from "@/lib/store/appStore";
+import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
 
 export type SkillsState = {
   host: HostId | null;
@@ -962,15 +962,42 @@ export function clearSkillDiff(): void {
 // ---------------------------------------------------------------------------
 
 let unsubscribe: (() => void) | null = null;
+let unsubscribeReady: (() => void) | null = null;
+let unsubscribeClient: (() => void) | null = null;
 
+function attach(client: ReturnType<typeof getClient>): void {
+  unsubscribe?.();
+  unsubscribeReady?.();
+  unsubscribe = client.onEvent(({ event }) => applySkillEvent(event));
+  // Changes sent while the connection was down are gone. Before the first
+  // handshake names the host, the page reads the list once it does.
+  unsubscribeReady = client.onReady(() => {
+    if (skillsHost()) void loadSkills({ force: true });
+  });
+}
+
+/**
+ * Follows the skills of the computer in front (ADR-115). `sync_status` names
+ * no host, so only that computer's own client may be heard.
+ */
 export function ensureSkillEvents(): void {
   if (unsubscribe) return;
-  unsubscribe = getClient().onEvent(({ event }) => applySkillEvent(event));
+  attach(getClient());
+  unsubscribeClient = onClientChange((client) => {
+    // An answer still on its way is the other computer's.
+    loadRevision += 1;
+    set({ ...initialState, bulkReports: state.bulkReports });
+    attach(client);
+  });
 }
 
 export function stopSkillEvents(): void {
   unsubscribe?.();
   unsubscribe = null;
+  unsubscribeReady?.();
+  unsubscribeReady = null;
+  unsubscribeClient?.();
+  unsubscribeClient = null;
 }
 
 /** Applies one event; exported for tests. */

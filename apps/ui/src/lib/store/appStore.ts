@@ -54,7 +54,12 @@ import type {
 } from "@/gen";
 import { isTurnRunning } from "@/lib/agent";
 import type { ReinClient, ResponseOf } from "@/lib/client/client";
-import { neverDispatched, outcomeUnknown, withAvailableVersion } from "@/lib/client/client";
+import {
+  isTransientEvent,
+  neverDispatched,
+  outcomeUnknown,
+  withAvailableVersion,
+} from "@/lib/client/client";
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
 import { clientProto, clientSource, toProtoError } from "@/lib/client/errors";
 import { setFrameFront, setFrameMachine } from "@/lib/client/frames";
@@ -5044,6 +5049,10 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
   if (event.type === "hosts_changed") {
     return { ...state, ...hostsFrom(state, event.hosts, state.daemonMachineId) };
   }
+  // Not in the journal, so it is no part of a log and must not move a log's
+  // cursor, even when it names a thread (`memory_changed`). Feature stores
+  // listen for these themselves.
+  if (isTransientEvent(event)) return state;
 
   if (event.type === "thread_upserted") {
     const { type: _type, ...summary } = event;

@@ -612,9 +612,10 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
   const [reading, setReading] = useState<string | null>(null);
   const now = useNow(active.length > 0);
 
+  const listRead = useSubagentStore((state) => state.byThread[thread.thread_id]?.loaded ?? false);
   useEffect(() => {
-    void loadSubagents(thread.thread_id);
-  }, [thread.thread_id]);
+    if (!listRead) void loadSubagents(thread.thread_id);
+  }, [thread.thread_id, listRead]);
 
   // A subagent the person just delegated is the one they want to see.
   useEffect(() => {
