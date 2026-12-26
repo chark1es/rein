@@ -222,8 +222,9 @@ then registers the worktree without checking it out, writes that token into the
 registration's admin dir, and only then populates the working tree. A crash in
 the checkout hook therefore leaves both the token and the record. Your
 `post-checkout` hook still sees a new worktree, as after `git worktree add`: the
-null ref (all zeros) as its first argument, the commit, and `1`. The same goes for
-a subagent's worktree and one that is checked out again.
+null ref (all zeros) as its first argument, the commit, and `1`. Each hook runs once, from
+your hooks folder and from git's config alike. The same goes for a subagent's worktree and one
+that is checked out again.
 
 If the daemon shuts down, it closes create admission, waits for every running
 create to adopt its checkout or start its rollback, and then waits for those
@@ -276,8 +277,8 @@ unregistered, not checked out, and still at the commit the create started from.
 Recovery deletes only what rein's create wrote. A checkout goes when every file git
 knows of is as git checked it out, no other repository or cloned submodule is in it,
 nothing works in it and git holds no lock on it. A file git ignores, such as one your
-checkout hook wrote, does not keep a new worktree, which nobody was told of yet. It does
-keep one that rein was checking out again for a thread.
+checkout hook wrote, does not keep a new worktree whose create fails, which nobody was told of
+yet. It does keep one that a killed daemon left, or that rein was checking out again for a thread.
 Otherwise the checkout stays, with its branch and its record, and is listed in
 **Settings → Worktrees**, where you can remove it. Or move your files out, and the next
 start finishes; a submodule that was cloned keeps it until you remove it. The same goes
@@ -376,7 +377,9 @@ and says what it found.
 your build tool made or another worktree inside. Only four things still stop it: a
 program that works there, a lock (on it or on a worktree inside), the repository
 itself inside it, and a worktree of another repository inside it, which that repository
-would go on listing. rein names that one, with the command that removes it there. The
+would go on listing. rein names that one, with the command that removes it there. It looks
+for 30 seconds at most. If it could not look through all of the folder by then, it says so and
+asks you once more, since such a worktree would be lost with it. The
 branch a subagent worked on goes only while it is at the commit you were shown. If another one is at that
 path by the time you confirm, it stays, and rein asks you to look again. An app
 from before this version can't say which one it showed, so its **Remove anyway**
@@ -502,25 +505,25 @@ side chats, which share its folder. A thread you opened in a worktree of your
 own is left as it was, and a subagent's checkout is its supervisor's
 ([subagents.md](subagents.md)).
 
-A restore uses the claim, the recovery record and the rollback of a new
-worktree. If the daemon is killed before the files are whole, the next message
-clears the half-made checkout and starts over, on the same branch. If you saved a
-file there meanwhile, or locked the worktree, it stays, and the message says what
-to move out or unlock first. If the daemon is killed later, the checkout stays with
-what you did in it since, and the next message does what was still missing: the
-checkout hook and the setup actions. Once an agent has worked there, nothing is run
-again.
-[Code from a fork](#code-from-a-fork) was made without the hook and submodules, so none is missed there.
+rein checks a worktree out in one go: its files, your checkout hook and its submodules. If that
+is cut short, because the daemon was killed or a step failed, rein never continues it. When
+nothing is in the folder but what git wrote, the next message removes it and starts over. When
+there is anything else, such as a file your hook or you made, a submodule or a lock, rein leaves
+all of it alone and starts no agent there. The strip says what it found, and you choose:
 
-Submodules are the exception. If the daemon is killed before they were all checked out,
-rein changes nothing in the folder and starts no agent in it, since a half-made
-submodule can't be told from your own work. The message and the strip name the
-submodules and the command that finishes them, such as
-`git -C <worktree> submodule update --init --recursive -- vendor/lib`. Git skips a submodule
-that it began, so if the message names a folder or a lock file, move out what you need
-and delete that first. Then send your message again. Or go on with **Move to project…**, or choose
-**Remove anyway** in **Settings → Worktrees**: the next message then checks everything out
-from the start.
+- **Use it as it is.** The thread goes on there, and rein runs nothing more in it. Submodules,
+  what your checkout hook makes and the project's setup actions may be missing. Run
+  `git submodule update --init` and the setup there yourself if you need them.
+- **Remove anyway.** Everything in the folder is deleted, and the next message checks the branch
+  out afresh. Unlock the worktree first if git has it locked.
+- **Move to project…** The thread goes on in a project's own folder.
+
+[Code from a fork](#code-from-a-fork) stays held whichever you choose: what starts over runs nothing either, and
+only **Run setup…** releases it.
+
+An app from before this version shows the reason without the first choice. Remove the worktree in
+**Settings → Worktrees** there, or update the app. The setup actions run once, after the checkout
+is done; if a restart cuts them short, run what is left yourself.
 
 ## Remote hosts
 

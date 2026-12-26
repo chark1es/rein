@@ -6446,6 +6446,10 @@ dl.q-tool-io-in {
 .q-move-bar .q-resume-text {
   overflow-wrap: anywhere;
 }
+.q-move-bar .q-resume-acts {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
 @media (pointer: coarse) {
   .q-move-bar .q-resume-act {
     min-height: 44px;

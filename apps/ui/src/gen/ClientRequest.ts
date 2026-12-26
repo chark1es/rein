@@ -2092,7 +2092,13 @@ thread_id: ThreadId,
  * Make the deleted branch again at this commit, the one
  * `BranchGone` names.
  */
-commit?: string, } | { "type": "set_up_worktree", 
+commit?: string, 
+/**
+ * Use what a checkout that was cut short left as it is, and run nothing
+ * more in it: the `InterruptedWorktree::identity` the person was shown.
+ * Sent only to a daemon that named one.
+ */
+use_as_it_is?: string, } | { "type": "set_up_worktree", 
 /**
  * Thread whose worktree is set up.
  */

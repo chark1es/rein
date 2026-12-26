@@ -400,7 +400,11 @@ async fn only_the_threads_own_whole_worktree_goes() {
 
     run(&repo, &["worktree", "remove", "--force", &at]);
     super::super::create::test_hooks::kill_at(finished.path.clone(), "whole");
-    let restore = || finished.threads.restore_worktree(&finished.thread, None);
+    let restore = || {
+        finished
+            .threads
+            .restore_worktree(&finished.thread, Default::default())
+    };
     restore().await.expect_err("killed");
     assert_eq!(finished.kept(10).await, WorktreeKept::NotRestorable);
     restore().await.expect("finished");

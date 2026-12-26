@@ -129,16 +129,34 @@ impl Fixture {
         git(self.repo.path(), &["worktree", "repair", path]);
     }
 
-    /// Waits until nothing of a restore is left to do.
-    async fn finished(&self) {
-        for _ in 0..500 {
-            let checkout = self.meta(&self.thread_id).await.checkout;
-            if checkout.expect("record").restoring.is_none() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("the restore was never finished");
+    /// What a restore that was cut short left, for the person to decide about.
+    async fn interrupted(&self) -> Option<rein_protocol::InterruptedWorktree> {
+        let missing = self.manager.missing_worktree(&self.thread_id).await;
+        missing.expect("missing").interrupted
+    }
+
+    /// Uses what is there as it is, as the one that was shown as `identity`.
+    async fn use_as_it_is(&self, identity: &str) -> Result<(), ManagerError> {
+        let choice = RestoreChoice {
+            commit: None,
+            as_it_is: Some(identity.to_owned()),
+        };
+        self.manager.restore_worktree(&self.thread_id, choice).await
+    }
+
+    /// Starts to bring the removed worktree back, and kills that at `step`.
+    async fn cut_short_at(&mut self, step: &'static str) {
+        crate::worktrees::create::test_hooks::kill_at(self.path.clone(), step);
+        assert_eq!(self.send().await, TurnStatus::Failed, "killed at `{step}`");
+    }
+
+    /// Adds the repository at `library` as a submodule to the thread's branch.
+    fn add_submodule(&self, library: &Path) {
+        let url = library.to_str().expect("path");
+        let allow = "protocol.file.allow=always";
+        let add = ["-c", allow, "submodule", "--quiet", "add", url, "library"];
+        git(&self.path, &add);
+        git(&self.path, &["commit", "-q", "-m", "library"]);
     }
 
     /// The reason the thread's worktree cannot come back.
@@ -229,7 +247,13 @@ async fn a_deleted_branch_fails_the_turn_until_the_person_makes_it_again() {
     };
     fixture
         .manager
-        .restore_worktree(&fixture.thread_id, Some(commit))
+        .restore_worktree(
+            &fixture.thread_id,
+            RestoreChoice {
+                commit: Some(commit),
+                as_it_is: None,
+            },
+        )
         .await
         .expect("restore");
     assert!(fixture.path.join("work.txt").is_file());
@@ -286,7 +310,7 @@ async fn a_folder_in_the_worktrees_place_is_never_worked_in() {
         );
         let error = fixture
             .manager
-            .restore_worktree(&fixture.thread_id, None)
+            .restore_worktree(&fixture.thread_id, RestoreChoice::default())
             .await
             .expect_err(what);
         assert!(
@@ -353,7 +377,7 @@ async fn a_link_to_another_checkout_is_never_worked_in() {
         );
         fixture
             .manager
-            .restore_worktree(&fixture.thread_id, None)
+            .restore_worktree(&fixture.thread_id, RestoreChoice::default())
             .await
             .expect_err("nothing is restored through it");
         fixture.manager.note_checkout(&fixture.thread_id).await;
@@ -430,7 +454,7 @@ async fn a_redirected_parent_never_leads_to_a_siblings_worktree() {
         assert!(reason.contains(expected), "{case}: {reason}");
         fixture
             .manager
-            .restore_worktree(&fixture.thread_id, None)
+            .restore_worktree(&fixture.thread_id, RestoreChoice::default())
             .await
             .expect_err(&case);
         fixture.manager.note_checkout(&fixture.thread_id).await;
@@ -634,7 +658,10 @@ async fn a_thread_from_an_older_version_goes_on_in_its_worktree() {
         let missing = fixture.manager.missing_worktree(&id).await;
         assert_eq!(missing, None, "{case}");
         // What a session start does; the update ended the one from before.
-        let start = fixture.manager.restore_worktree(&id, None).await;
+        let start = fixture
+            .manager
+            .restore_worktree(&id, RestoreChoice::default())
+            .await;
         start.expect(&case);
         let meta = fixture.meta(&id).await;
         let checkout = meta.checkout.expect("record");
@@ -785,7 +812,7 @@ async fn a_worktree_on_another_branch_is_still_the_threads() {
         assert_eq!(missing, None, "{switch:?}");
         fixture
             .manager
-            .restore_worktree(&fixture.thread_id, None)
+            .restore_worktree(&fixture.thread_id, RestoreChoice::default())
             .await
             .expect("nothing to do");
         assert_eq!(fixture.send().await, TurnStatus::Completed, "{switch:?}");
@@ -802,7 +829,7 @@ async fn a_branch_in_use_elsewhere_fails_the_turn_and_stays_there() {
     assert!(!fixture.path.exists());
     let error = fixture
         .manager
-        .restore_worktree(&fixture.thread_id, None)
+        .restore_worktree(&fixture.thread_id, RestoreChoice::default())
         .await
         .expect_err("the branch is in use");
     assert!(error.to_string().contains("checked out at"), "{error}");
@@ -1096,7 +1123,7 @@ async fn a_requested_worktree_without_a_record_is_no_ordinary_folder() {
 /// setup nor an agent runs in it.
 #[tokio::test]
 async fn what_takes_the_place_during_a_restore_is_never_the_threads() {
-    for step in ["checked out", "whole", "hook repeated"] {
+    for step in ["checked out", "whole"] {
         for plain in [false, true] {
             let case = format!("at `{step}`, plain {plain}");
             let mut fixture = Fixture::new().await;
@@ -1120,11 +1147,6 @@ async fn what_takes_the_place_during_a_restore_is_never_the_threads() {
             };
             fixture.events = fixture.manager.subscribe();
             let path = fixture.path.clone();
-            if step == "hook repeated" {
-                // The daemon was killed before, so the next message finishes it.
-                crate::worktrees::create::test_hooks::kill_at(path.clone(), "whole");
-                assert_eq!(send(&mut fixture).await, TurnStatus::Failed, "{case}");
-            }
             let away = fixture.root.join("away");
             let swap = {
                 let repo = fixture.repo.path().to_owned();
@@ -1198,14 +1220,12 @@ impl WorktreeHook for Setups {
     }
 }
 
-/// A daemon killed at any step of a restore loses nothing: the next message
-/// has the branch git's dropped registration named, whole files with their
-/// submodules, and the setup, whether or not the startup sweep came first. Killed
-/// before the submodules, it waits for the person to finish them.
+/// A daemon killed at any step of a restore loses nothing: what it left goes, since
+/// nobody put anything into it, and the next message starts over on the branch
+/// git's dropped registration named. All of it is done once in the new checkout,
+/// the setup included, whether or not the startup sweep came first.
 #[tokio::test]
-async fn a_restore_killed_at_any_step_is_finished_by_the_next_message() {
-    let library = worktree_repo();
-    let url = library.path().to_str().expect("path").to_owned();
+async fn a_restore_killed_at_any_step_starts_over() {
     for step in [
         "registration dropped",
         "folder made",
@@ -1225,63 +1245,191 @@ async fn a_restore_killed_at_any_step_is_finished_by_the_next_message() {
             let path = fixture.path.clone();
             // In a terminal, after the last turn: the thread's row says feat/x.
             git(&path, &["checkout", "-q", "-b", "feat/y"]);
-            let allow = "protocol.file.allow=always";
-            git(
-                &path,
-                &["-c", allow, "submodule", "--quiet", "add", &url, "library"],
-            );
-            git(&path, &["commit", "-q", "-m", "library"]);
-            // As in a worktree the submodule was never checked out in: with its
-            // repository there, nothing would drop the registration.
-            let admin = crate::worktrees::git::checkout_at(&path).expect("checkout");
-            std::fs::remove_dir_all(admin.admin.join("modules")).expect("remove");
             std::fs::remove_dir_all(&path).expect("rm -rf");
 
-            crate::worktrees::create::test_hooks::kill_at(path.clone(), step);
-            assert_eq!(fixture.send().await, TurnStatus::Failed, "{case}");
+            fixture.cut_short_at(step).await;
             assert_eq!(setups.count(), 0, "{case}");
             if swept {
-                crate::worktrees::create::sweep_pending(
-                    &fixture.root,
-                    &[path.display().to_string()],
-                );
+                let in_use = [path.display().to_string()];
+                let gone = crate::worktrees::create::sweep_pending(&fixture.root, &in_use);
+                assert!(gone.is_empty(), "{case}");
             }
+            let left = crate::worktrees::git::checkout_at(&path).map(|found| {
+                // One made again has another token.
+                crate::worktrees::ownership::token_of(&found.admin)
+            });
+            let missing = fixture.manager.missing_worktree(&fixture.thread_id).await;
+            assert_eq!(
+                missing.expect(&case).restore,
+                WorktreeRestore::Ready,
+                "{case}"
+            );
 
-            if step == "checked out" {
-                let reason = fixture.blocked().await;
-                let sessions = fixture.starts.get().len();
-                assert_eq!(fixture.send().await, TurnStatus::Failed, "{case}");
-                assert_eq!(fixture.starts.get().len(), sessions, "{case}");
-                assert_eq!(setups.count(), 0, "{case}");
-                assert!(!path.join("library/README.md").exists(), "{case}");
-                let command = format!(
-                    "`git -C {} -c {allow} submodule update --init --recursive -- library`",
-                    path.display()
-                );
-                assert!(reason.contains(&command), "{case}: {reason}");
-                let update = ["-c", allow, "submodule", "--quiet", "update", "--init"];
-                git(&path, &update);
-                let missing = fixture.manager.missing_worktree(&fixture.thread_id).await;
-                assert_eq!(missing, None, "{case}");
-            }
             assert_eq!(fixture.send().await, TurnStatus::Completed, "{case}");
             let head = crate::worktrees::git::run(&path, ["symbolic-ref", "HEAD"]);
             assert_eq!(head.expect("HEAD"), "refs/heads/feat/y", "{case}");
             let status = crate::worktrees::git::run(&path, ["status", "--porcelain"]);
             assert_eq!(status.expect("status"), "", "{case}");
             assert!(path.join("work.txt").is_file(), "{case}");
-            assert!(path.join("library/README.md").is_file(), "{case}");
-            fixture.finished().await;
+            let checkout = fixture.meta(&fixture.thread_id).await.checkout;
+            let checkout = checkout.expect("record");
+            assert_eq!(checkout.restoring, None, "{case}");
+            assert_ne!(Some(checkout.owner), left, "{case}");
             setups.reach(1).await;
+            let again = fixture
+                .manager
+                .restore_worktree(&fixture.thread_id, RestoreChoice::default());
+            again.await.expect("nothing to do");
+            assert_eq!(fixture.send().await, TurnStatus::Completed, "{case}");
+            assert_eq!(setups.count(), 1, "{case}");
             fixture.manager.shutdown().await;
         }
     }
 }
 
+/// Nothing is ever run a second time in a checkout that was cut short: its hook
+/// may have ended, and a person may have worked there since. No agent gets in
+/// either, until the person used it as it is, with nothing more run in it, or gave
+/// it up, and the next message made it afresh.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_a_cut_short_restore_left_is_the_persons_to_decide_about() {
+    use std::os::unix::fs::PermissionsExt;
+    for use_it in [true, false] {
+        for step in ["checked out", "whole"] {
+            let case = format!("cut short at `{step}`, used {use_it}");
+            let mut fixture = Fixture::new().await;
+            let setups = Arc::new(Setups::default());
+            fixture
+                .manager
+                .set_worktree_hook(Arc::clone(&setups) as Arc<dyn WorktreeHook>);
+            let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::clone(&told);
+            fixture.manager.set_worktree_restored(Arc::new(move |_, _| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+            let forked = fixture
+                .manager
+                .fork_thread_as(&fixture.thread_id, &fixture.turn_id, None)
+                .await;
+            let fork = forked.expect("fork").summary.thread_id;
+            let path = fixture.path.clone();
+            let env = path.join(".env");
+            // Copies a template into a new worktree only, over what is there.
+            let ran = fixture.root.join("hook-ran");
+            let hook = fixture.repo.path().join(".git/hooks/post-checkout");
+            let script = format!(
+                "#!/bin/sh\ncase $1 in *[!0]*) exit 0;; esac\necho template > .env\necho >> '{}'\n",
+                ran.display()
+            );
+            std::fs::create_dir_all(hook.parent().expect("hooks")).expect("hooks");
+            std::fs::write(&hook, script).expect("hook");
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&hook, mode).expect("chmod");
+            let exclude = fixture.repo.path().join(".git/info/exclude");
+            std::fs::create_dir_all(exclude.parent().expect("info")).expect("info");
+            std::fs::write(exclude, ".env\n").expect("exclude");
+            let hooks_run = || {
+                std::fs::read_to_string(&ran)
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+            };
+
+            fixture.clear();
+            fixture.cut_short_at(step).await;
+            std::fs::write(&env, "mine\n").expect("edit");
+            let started = fixture.starts.get().len();
+            assert_eq!(fixture.send().await, TurnStatus::Failed, "{case}");
+            let left = fixture.interrupted().await.expect("to decide about");
+            assert!(left.reason.contains(".env"), "{case}: {left:?}");
+            let old_app = fixture.blocked().await;
+            assert!(
+                old_app.contains("Settings → Worktrees"),
+                "{case}: {old_app}"
+            );
+            let events = &fixture.manager.inner.journal;
+            let said = events.read_wire_since(&fixture.thread_id, 0).await;
+            let said = format!("{:?}", said.expect("events"));
+            for choice in ["Use it as it is", "Remove anyway", "Move to project"] {
+                assert!(said.contains(choice), "{case}");
+            }
+
+            // A choice about another checkout decides nothing.
+            fixture
+                .use_as_it_is("another")
+                .await
+                .expect_err("not shown");
+            assert!(fixture.interrupted().await.is_some(), "{case}");
+            assert_eq!(fixture.starts.get().len(), started, "{case}");
+            assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 0, "{case}");
+
+            if use_it {
+                fixture.use_as_it_is(&left.identity).await.expect(&case);
+                assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1, "{case}");
+            } else {
+                fixture.clear();
+            }
+            for thread_id in [&fixture.thread_id, &fork] {
+                let missing = fixture.manager.missing_worktree(thread_id).await;
+                assert_eq!(missing.is_none(), use_it, "{case}: {missing:?}");
+            }
+            assert_eq!(fixture.send().await, TurnStatus::Completed, "{case}");
+            let expected = if use_it { "mine\n" } else { "template\n" };
+            assert_eq!(
+                std::fs::read_to_string(&env).expect("read"),
+                expected,
+                "{case}"
+            );
+            assert_eq!(hooks_run(), if use_it { 1 } else { 2 }, "{case}");
+            if use_it {
+                assert_eq!(setups.count(), 0, "{case}");
+            } else {
+                setups.reach(1).await;
+            }
+            let checkout = fixture.meta(&fixture.thread_id).await.checkout;
+            assert_eq!(checkout.expect("record").restoring, None, "{case}");
+            fixture.manager.shutdown().await;
+        }
+    }
+}
+
+/// A submodule's repository may hold commits that are nowhere else, so a checkout
+/// that was cut short after it had one is the person's to decide about, and one
+/// that was cut short before is made afresh.
+#[tokio::test]
+async fn a_cut_short_restore_goes_only_while_it_has_no_submodule() {
+    let library = worktree_repo();
+    for step in ["checked out", "whole"] {
+        let mut fixture = Fixture::new().await;
+        fixture.add_submodule(library.path());
+        fixture.manager.note_checkout(&fixture.thread_id).await;
+        fixture.clear();
+        fixture.cut_short_at(step).await;
+        let readme = fixture.path.join("library/README.md");
+        let left = fixture.interrupted().await;
+        assert_eq!(left.is_some(), step == "whole", "{step}: {left:?}");
+        if let Some(left) = left {
+            assert_eq!(left.reason, "contains submodules");
+            assert_eq!(fixture.send().await, TurnStatus::Failed);
+            git(&fixture.path, &["checkout", "-q", "-b", "mine"]);
+            std::fs::remove_file(&readme).expect("edit");
+            fixture.use_as_it_is(&left.identity).await.expect("used");
+            let checkout = fixture.meta(&fixture.thread_id).await.checkout;
+            let checkout = checkout.expect("record");
+            assert_eq!(checkout.branch.as_deref(), Some("mine"));
+        }
+        assert_eq!(fixture.send().await, TurnStatus::Completed, "{step}");
+        assert_eq!(readme.is_file(), step == "checked out", "{step}");
+        fixture.manager.shutdown().await;
+    }
+}
+
 /// What somebody put into a checkout after the restore was killed is not the
 /// restore's to delete, nor is one git has locked: the turn fails and says what
-/// is there. Moved out or unlocked, the next message goes on. With a file git
-/// itself wrote, only its content tells.
+/// is there. Moved out or unlocked, the next message starts over. With a file git
+/// itself wrote, only its content tells. Used as it is, it is the thread's, also
+/// when the restore was killed before it could write its mark.
 #[tokio::test]
 async fn a_half_made_checkout_somebody_wrote_to_stays() {
     type Change<'a> = &'a dyn Fn(&Fixture);
@@ -1303,7 +1451,7 @@ async fn a_half_made_checkout_somebody_wrote_to_stays() {
         ),
         (
             "a lock",
-            "git worktree unlock",
+            "git has it locked",
             &|fixture| {
                 let at = fixture.path.to_str().expect("path");
                 git(fixture.repo.path(), &["worktree", "lock", at]);
@@ -1343,7 +1491,7 @@ async fn a_half_made_checkout_somebody_wrote_to_stays() {
                 }
                 let error = fixture
                     .manager
-                    .restore_worktree(&fixture.thread_id, None)
+                    .restore_worktree(&fixture.thread_id, RestoreChoice::default())
                     .await
                     .expect_err(&case)
                     .to_string();
@@ -1354,6 +1502,14 @@ async fn a_half_made_checkout_somebody_wrote_to_stays() {
                 assert_eq!(fixture.send().await, TurnStatus::Failed, "{case}");
                 assert_eq!(files(), before, "{case}");
 
+                if swept {
+                    let left = fixture.interrupted().await.expect(&case);
+                    fixture.use_as_it_is(&left.identity).await.expect(&case);
+                    assert_eq!(fixture.send().await, TurnStatus::Completed, "{case}");
+                    assert_eq!(files(), before, "{case}");
+                    fixture.manager.shutdown().await;
+                    continue;
+                }
                 undo(&fixture);
                 if step == "registered" {
                     // Git had written nothing yet, so this was somebody's too.
@@ -1366,95 +1522,6 @@ async fn a_half_made_checkout_somebody_wrote_to_stays() {
             }
         }
     }
-}
-
-/// A daemon killed before the project's setup ended runs it again only while no
-/// agent was let into the checkout. After that nothing is repeated in it: not
-/// the setup, and no submodule goes back to the commit it was pinned to.
-#[tokio::test]
-async fn nothing_is_repeated_in_a_checkout_an_agent_was_let_into() {
-    let library = worktree_repo();
-    let url = library.path().to_str().expect("path").to_owned();
-    let mut fixture = Fixture::new().await;
-    let allow = "protocol.file.allow=always";
-    git(
-        &fixture.path,
-        &["-c", allow, "submodule", "--quiet", "add", &url, "library"],
-    );
-    git(&fixture.path, &["commit", "-q", "-m", "library"]);
-    fixture.manager.note_checkout(&fixture.thread_id).await;
-    let setups = Arc::new(Setups::default());
-    fixture
-        .manager
-        .set_worktree_hook(Arc::clone(&setups) as Arc<dyn WorktreeHook>);
-    fixture.clear();
-    let restore = async |fixture: &Fixture| {
-        fixture
-            .manager
-            .restore_worktree(&fixture.thread_id, None)
-            .await
-            .expect("restore");
-    };
-    restore(&fixture).await;
-    fixture.finished().await;
-    assert_eq!(setups.count(), 1);
-
-    // As the row was while the setup ran, with a daemon that knows of none.
-    let interrupted = async |fixture: &Fixture, whole: bool| {
-        let handle = fixture.manager.inner.handle(&fixture.thread_id).await;
-        let handle = handle.expect("thread");
-        let mut record = handle.lock().await;
-        let checkout = record.meta.checkout.as_mut().expect("record");
-        checkout.restoring = checkout.owner.clone();
-        checkout.whole = whole;
-        drop(record);
-        fixture.creator.forget_setups();
-    };
-    let inside = fixture.path.join("library");
-    git(&inside, &["config", "user.email", "agent@rein.invalid"]);
-    git(&inside, &["config", "user.name", "agent"]);
-    let commit = |message: &str| {
-        git(&inside, &["commit", "-q", "--allow-empty", "-m", message]);
-        crate::worktrees::git::run(&inside, ["rev-parse", "HEAD"]).expect("HEAD")
-    };
-
-    // A person who asked for it and worked there: only the setup is run again,
-    // or what was never checked out if it did not get that far.
-    git(&fixture.path, &["checkout", "-q", "-b", "mine"]);
-    std::fs::write(fixture.path.join("work.txt"), "mine\n").expect("edit");
-    let mut expected = 1;
-    for whole in [true, false] {
-        let made = commit("a person's");
-        interrupted(&fixture, whole).await;
-        restore(&fixture).await;
-        fixture.finished().await;
-        expected += 1;
-        assert_eq!(setups.count(), expected, "whole {whole}");
-        let head = crate::worktrees::git::run(&inside, ["rev-parse", "HEAD"]);
-        assert_eq!(head.expect("HEAD"), made, "whole {whole}");
-    }
-    let text = std::fs::read_to_string(fixture.path.join("work.txt")).expect("read");
-    assert_eq!(text, "mine\n");
-    let checkout = fixture.meta(&fixture.thread_id).await.checkout;
-    assert_eq!(checkout.expect("record").branch.as_deref(), Some("mine"));
-    restore(&fixture).await;
-    assert_eq!(setups.count(), expected, "nothing is left to do");
-
-    // An agent let in while the setup ran: nothing is left to repeat.
-    interrupted(&fixture, true).await;
-    assert_eq!(fixture.send().await, TurnStatus::Completed);
-    // It was owed until then.
-    setups.reach(expected + 1).await;
-    let made = commit("the agent's");
-    fixture.creator.forget_setups();
-    let checkout = fixture.meta(&fixture.thread_id).await.checkout;
-    assert_eq!(checkout.expect("record").restoring, None);
-    assert_eq!(fixture.send().await, TurnStatus::Completed);
-    restore(&fixture).await;
-    assert_eq!(setups.count(), expected + 1);
-    let head = crate::worktrees::git::run(&inside, ["rev-parse", "HEAD"]);
-    assert_eq!(head.expect("HEAD"), made);
-    fixture.manager.shutdown().await;
 }
 
 /// A record that cannot be written stops a restore with nothing changed: only
@@ -1480,7 +1547,7 @@ async fn a_restore_begins_only_once_its_record_is_on_disk() {
     fixture.manager.fail_append_after(0, "the disk is full");
     let error = fixture
         .manager
-        .restore_worktree(&fixture.thread_id, None)
+        .restore_worktree(&fixture.thread_id, RestoreChoice::default())
         .await
         .expect_err("not recorded");
     assert!(error.to_string().contains("the disk is full"), "{error}");
@@ -1496,7 +1563,7 @@ async fn a_restore_begins_only_once_its_record_is_on_disk() {
     fixture.manager.fail_append_after(1, "killed");
     fixture
         .manager
-        .restore_worktree(&fixture.thread_id, None)
+        .restore_worktree(&fixture.thread_id, RestoreChoice::default())
         .await
         .expect_err("killed");
     assert!(
@@ -1517,7 +1584,10 @@ async fn a_restore_begins_only_once_its_record_is_on_disk() {
     )
     .await;
     second.set_worktree_creator(creator);
-    second.restore_worktree(&id, None).await.expect("restore");
+    second
+        .restore_worktree(&id, RestoreChoice::default())
+        .await
+        .expect("restore");
     let head = crate::worktrees::git::run(&path, ["symbolic-ref", "HEAD"]);
     assert_eq!(head.expect("HEAD"), "refs/heads/feat/y");
     second.shutdown().await;
@@ -1543,8 +1613,12 @@ async fn threads_that_share_a_folder_restore_it_once() {
     }));
     fixture.clear();
     let (source, copy) = tokio::join!(
-        fixture.manager.restore_worktree(&fixture.thread_id, None),
-        fixture.manager.restore_worktree(&fork, None),
+        fixture
+            .manager
+            .restore_worktree(&fixture.thread_id, RestoreChoice::default()),
+        fixture
+            .manager
+            .restore_worktree(&fork, RestoreChoice::default()),
     );
     source.expect("the source goes on");
     copy.expect("the fork goes on");
@@ -1583,7 +1657,12 @@ async fn a_thread_in_a_plain_folder_has_nothing_to_restore() {
     next_turn_status(&mut events).await;
     std::fs::remove_dir(&folder).expect("remove");
     assert!(manager.missing_worktree(&id).await.is_none());
-    assert!(manager.restore_worktree(&id, None).await.is_err());
+    assert!(
+        manager
+            .restore_worktree(&id, RestoreChoice::default())
+            .await
+            .is_err()
+    );
     assert!(!folder.exists());
     manager.shutdown().await;
 }
@@ -1897,7 +1976,7 @@ mod pull_request {
 
         pull.clear();
         pull.manager
-            .restore_worktree(&id, None)
+            .restore_worktree(&id, RestoreChoice::default())
             .await
             .expect("restore");
         assert_eq!(pull.ran().await, NOTHING, "Restore now");
@@ -1911,7 +1990,13 @@ mod pull_request {
         };
         assert!(commit.is_some());
         pull.manager
-            .restore_worktree(&id, commit)
+            .restore_worktree(
+                &id,
+                RestoreChoice {
+                    commit,
+                    ..RestoreChoice::default()
+                },
+            )
             .await
             .expect("recreate");
         assert_eq!(pull.ran().await, NOTHING, "Recreate branch");
@@ -1922,10 +2007,10 @@ mod pull_request {
         pull.manager.shutdown().await;
     }
 
-    /// A restore that was killed is finished by the next message, and what it
-    /// finishes for a fork's code is not its hook, submodules or setup.
+    /// A restore that was killed starts over with the next message, and a fork's
+    /// code is held again, with nothing of it run.
     #[tokio::test]
-    async fn a_killed_restore_of_a_forks_worktree_is_finished_without_running_anything() {
+    async fn a_killed_restore_of_a_forks_worktree_starts_over_held() {
         for step in ["registered", "marked", "checked out", "whole"] {
             let mut pull = Pull::start(true, true).await;
             let id = pull.thread_id.clone();
@@ -1944,6 +2029,45 @@ mod pull_request {
             assert!(pull.manager.setup_held(&id).await, "{step}");
             pull.manager.set_up_worktree(&id).await.expect("set up");
             assert_eq!(pull.ran().await, EVERYTHING, "{step}");
+            pull.manager.shutdown().await;
+        }
+    }
+
+    /// What a killed restore left and a person then uses as it is stays a
+    /// fork's, also when it was killed before it was marked as one. Only Run
+    /// setup lets the code go.
+    #[tokio::test]
+    async fn a_forks_checkout_that_is_used_as_it_is_stays_held() {
+        for step in ["marked", "checked out"] {
+            let mut pull = Pull::start(true, false).await;
+            let id = pull.thread_id.clone();
+            pull.clear();
+            crate::worktrees::create::test_hooks::kill_at(pull.path.clone(), step);
+            assert_eq!(pull.send(&id).await, TurnStatus::Failed, "{step}");
+            std::fs::write(pull.path.join("mine.txt"), "mine").expect("save");
+            assert_eq!(pull.send(&id).await, TurnStatus::Failed, "{step}");
+            let missing = pull.manager.missing_worktree(&id).await.expect("missing");
+            let choice = RestoreChoice {
+                as_it_is: Some(missing.interrupted.expect("the choice").identity),
+                ..RestoreChoice::default()
+            };
+            pull.manager
+                .restore_worktree(&id, choice)
+                .await
+                .expect("used as it is");
+            assert!(crate::worktrees::git::is_held(&pull.path), "{step}");
+            assert!(pull.foreign(&id).await, "{step}");
+            assert!(pull.manager.setup_held(&id).await, "{step}");
+            assert!(!pull.path.join("hook-ran").exists(), "{step}");
+            assert_eq!(pull.send(&id).await, TurnStatus::Completed, "{step}");
+            assert!(pull.sessions.last_is_held(), "{step}");
+            assert!(pull.setups.0.lock().unwrap().is_empty(), "{step}");
+
+            pull.manager.set_up_worktree(&id).await.expect("set up");
+            assert!(pull.path.join("hook-ran").exists(), "{step}");
+            assert!(!crate::worktrees::git::is_held(&pull.path), "{step}");
+            let mine = std::fs::read_to_string(pull.path.join("mine.txt")).expect("kept");
+            assert_eq!(mine, "mine", "{step}");
             pull.manager.shutdown().await;
         }
     }
@@ -2033,7 +2157,7 @@ mod pull_request {
             assert!(meta.has_foreign_code() && meta.on_pull_request, "{title:?}");
             pull.clear();
             pull.manager
-                .restore_worktree(&id, None)
+                .restore_worktree(&id, RestoreChoice::default())
                 .await
                 .expect("restore");
             assert_eq!(pull.ran().await, NOTHING, "{title:?}");
@@ -2485,7 +2609,10 @@ if [ -e kept ]; then mv kept "$index"; else mv "$index" kept; echo junk > "$inde
             &target,
             &["worktree", "remove", "--force", &meta.workspace_path],
         );
-        there.restore_worktree(&id, None).await.expect("restore");
+        there
+            .restore_worktree(&id, RestoreChoice::default())
+            .await
+            .expect("restore");
         tokio::time::sleep(Duration::from_millis(50)).await;
         let path = Path::new(&meta.workspace_path);
         assert!(path.join("hooks/post-checkout").exists());
@@ -2524,7 +2651,7 @@ if [ -e kept ]; then mv kept "$index"; else mv "$index" kept; echo junk > "$inde
         assert_eq!(pull.use_git(), (vec![], vec![]));
         pull.clear();
         pull.manager
-            .restore_worktree(&pull.thread_id, None)
+            .restore_worktree(&pull.thread_id, RestoreChoice::default())
             .await
             .expect("restore");
         assert_eq!(pull.git_ran(), [""; 0], "the restore");

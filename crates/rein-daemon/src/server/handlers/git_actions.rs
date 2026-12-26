@@ -195,11 +195,22 @@ async fn run(
             );
             Ok(ResponseBody::GitStatus { status })
         }
-        ClientRequest::RestoreWorktree { thread_id, commit } => {
+        ClientRequest::RestoreWorktree {
+            thread_id,
+            commit,
+            use_as_it_is,
+        } => {
             let made_branch = commit.is_some();
+            let as_it_is = use_as_it_is.is_some();
             state
                 .manager
-                .restore_worktree(&thread_id, commit)
+                .restore_worktree(
+                    &thread_id,
+                    crate::threads::RestoreChoice {
+                        commit,
+                        as_it_is: use_as_it_is,
+                    },
+                )
                 .await
                 .map_err(crate::threads::ManagerError::into_proto)?;
             crate::server::record_audit(
@@ -208,7 +219,7 @@ async fn run(
                 "worktree.restored",
                 Some("thread"),
                 Some(thread_id.as_str()),
-                serde_json::json!({ "made_branch": made_branch }),
+                serde_json::json!({ "made_branch": made_branch, "as_it_is": as_it_is }),
             );
             let status =
                 git_actions::status_with_repo(&state.manager, &thread_id, naming(state)).await?;

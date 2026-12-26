@@ -21,7 +21,7 @@ mod repack;
 
 pub(crate) use add::{
     CheckoutAt, add_worktree, add_worktree_of, checkout_at, common_of, names, populate_worktree,
-    run_new_worktree_hook,
+    run_new_worktree_hooks,
 };
 pub(crate) use held::{
     HeldEnvironment, environment as held_environment, hold, is_held, is_marked, registration_of,
@@ -1562,6 +1562,20 @@ pub(super) fn config_value(
         return Ok(None);
     }
     Err(failure_message(status, &stderr))
+}
+
+/// `path` as one word of a command that a person copies into a terminal: a POSIX
+/// shell's, or PowerShell on Windows, where nothing in single quotes counts but
+/// the quote itself.
+pub(crate) fn shell_word(path: &Path) -> String {
+    let text = path.display().to_string();
+    let plain =
+        |c: char| c.is_alphanumeric() || "/._-+=:@".contains(c) || (cfg!(windows) && c == '\\');
+    if !text.is_empty() && !text.starts_with(['-', '@']) && text.chars().all(plain) {
+        return text;
+    }
+    let quote = if cfg!(windows) { "''" } else { r"'\''" };
+    format!("'{}'", text.replace('\'', quote))
 }
 
 /// The repository facts one containment decision may trust.
@@ -5665,5 +5679,25 @@ mod read_command_tests {
                 "git {args:?} ran the repository's core.fsmonitor command"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod shell_word_tests {
+    use super::*;
+
+    /// A path is one word of a command, and nothing in it counts for the shell.
+    #[test]
+    fn a_path_in_a_command_is_one_word_for_the_shell() {
+        let word = |path: &str| shell_word(Path::new(path));
+        assert_eq!(word("/a/b-c_1.d"), "/a/b-c_1.d");
+        assert_eq!(word("/My Files/$HOME"), "'/My Files/$HOME'");
+        assert_eq!(word("a;b`c`"), "'a;b`c`'");
+        let quoted = if cfg!(windows) {
+            "'it''s'"
+        } else {
+            r"'it'\''s'"
+        };
+        assert_eq!(word("it's"), quoted);
     }
 }

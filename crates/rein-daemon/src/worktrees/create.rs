@@ -491,8 +491,13 @@ pub struct CreatedWorktree {
     /// call made before deleting it.
     head: Option<String>,
     /// The durable record that survives a crash before the thread adopts this
-    /// checkout, so the next startup can finish the rollback.
+    /// checkout, so the next startup can finish the rollback. A checkout that is
+    /// made again for its thread has none: the thread's own record knows it.
     record: Option<PendingRecordFile>,
+    /// Whether a file that git ignores keeps the checkout as well: it is a thread's
+    /// own folder, or was there while no daemon ran, so somebody may have worked in
+    /// it.
+    keeps_ignored: bool,
     /// The creates still waiting for their thread. A shutdown rolls them back
     /// and waits, instead of losing the rollback with the process.
     pending: Option<Arc<PendingWorktrees>>,
@@ -534,11 +539,6 @@ struct PendingRecord {
     /// Whether the branch this create made is gone (or was never rein's).
     #[serde(default)]
     branch_removed: bool,
-    /// Whether this checks a thread's removed worktree out again (ADR-264).
-    /// The thread owns the path already, so its use proves nothing about the
-    /// checkout being whole.
-    #[serde(default)]
-    restoring: bool,
     /// Whether the cleanup left the checkout where it is, for Settings to list:
     /// nothing else knows of it ([`left_behind`]).
     #[serde(default)]
@@ -546,22 +546,6 @@ struct PendingRecord {
     /// Whether it is a subagent's that never started (ADR-250), not a thread's.
     #[serde(default)]
     child: bool,
-}
-
-impl PendingRecord {
-    /// Whether a restore was killed before its checkout was written.
-    ///
-    /// `git worktree add --no-checkout` leaves no index and the checkout
-    /// writes it last. That says nothing about who else wrote there since.
-    fn restore_unfinished(&self) -> bool {
-        self.restoring
-            && match self.admin.clone().or_else(|| worktree_gitdir(&self.path)) {
-                Some(admin) => !ownership::has_index(&admin),
-                None => {
-                    std::fs::read_dir(&self.path).is_ok_and(|mut entries| entries.next().is_none())
-                }
-            }
-    }
 }
 
 /// One record on disk, and the data last read or written for it.
@@ -849,8 +833,9 @@ impl CreatedWorktree {
     fn rollback_and_say(&self) -> String {
         match self.rollback_with(true).left {
             Some(why) => format!(
-                ". What is at {at} was left there: {why}. To give it up, remove it in Settings → Worktrees, or run `git worktree remove --force {at}` in the repository",
-                at = self.path.display()
+                ". What is at {at} was left there: {why}. To give it up, remove it in Settings → Worktrees, or run `git worktree remove --force {word}` in the repository",
+                at = self.path.display(),
+                word = git::shell_word(&self.path),
             ),
             None => String::new(),
         }
@@ -911,10 +896,7 @@ impl CreatedWorktree {
             content: match &self.written {
                 Some(written) => Content::Moved(written),
                 None => Content::Unfinished {
-                    ignored: self
-                        .record
-                        .as_ref()
-                        .is_some_and(|record| record.data.restoring),
+                    ignored: self.keeps_ignored,
                 },
             },
             running: &|| ownership::in_use(&self.path),
@@ -1210,7 +1192,6 @@ fn new_pending_record(
     created_branch: bool,
     head: Option<&str>,
     owner: &str,
-    restoring: bool,
 ) -> Result<PendingRecordFile, String> {
     let dir = pending_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|error| {
@@ -1230,7 +1211,6 @@ fn new_pending_record(
         removing: false,
         checkout_removed: false,
         branch_removed: !created_branch,
-        restoring,
         left: false,
         child: false,
     };
@@ -1255,7 +1235,7 @@ pub(crate) fn note_left_child(
     owner: &str,
 ) {
     let made = head.is_some();
-    match new_pending_record(data_dir, repo, path, branch, made, head, owner, false) {
+    match new_pending_record(data_dir, repo, path, branch, made, head, owner) {
         Ok(mut record) => {
             record.data.child = true;
             record.save_left();
@@ -1284,8 +1264,7 @@ pub(crate) fn left_behind(data_dir: &Path) -> Vec<super::store::StoredWorktree> 
         let Some(record) = std::fs::read(&file)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<PendingRecord>(&bytes).ok())
-            // A restored one is its thread's.
-            .filter(|record| record.left && !record.restoring)
+            .filter(|record| record.left)
         else {
             continue;
         };
@@ -1353,10 +1332,9 @@ fn write_pending_record(path: &Path, record: &PendingRecord) -> std::io::Result<
 /// shutdown during that rollback would otherwise leave an rein-owned
 /// registration nothing uses. The records are written before a create returns,
 /// so whatever is left here belongs to an attempt no thread adopted. A record
-/// that names a checkout a thread now uses is dropped without touching it, and
-/// so is one of a restore whose files are whole: a person may have worked in it
-/// since. The rollback itself refuses whatever is not this attempt's own, and
-/// whatever holds a file it did not write.
+/// that names a checkout a thread now uses is dropped without touching it. The
+/// rollback itself refuses whatever is not this attempt's own, and whatever holds
+/// a file it did not write, one that git ignores included.
 ///
 /// Returns the checkout paths that are gone afterwards. Best effort: every
 /// failure is logged, and a record that cannot be handled now is retried at the
@@ -1419,16 +1397,8 @@ pub fn sweep_pending(data_dir: &Path, in_use: &[String]) -> Vec<PathBuf> {
             continue;
         }
         // A thread may have been created just before the crash; it owns the
-        // checkout now, so the record is finished, not swept. A half-written
-        // restore is swept: the thread's next message starts it over, and an
-        // agent must not find the files that were still missing.
-        if !record.restore_unfinished() && (record.restoring || used()) {
-            let _ = std::fs::remove_file(&record_file);
-            continue;
-        }
-        // Killed right after it made the folder: `remove_dir` takes only an
-        // empty one.
-        if record.restoring && std::fs::remove_dir(&record.path).is_ok() {
+        // checkout now, so the record is finished, not swept.
+        if used() {
             let _ = std::fs::remove_file(&record_file);
             continue;
         }
@@ -1447,6 +1417,7 @@ pub fn sweep_pending(data_dir: &Path, in_use: &[String]) -> Vec<PathBuf> {
                 path: record_file.clone(),
                 data: record.clone(),
             }),
+            keeps_ignored: true,
             pending: None,
             written: None,
             foreign: git::is_held(&record.path),
@@ -1484,51 +1455,18 @@ pub(crate) fn branch_exists(repo: &Path, branch: &str) -> bool {
     .is_ok()
 }
 
-/// Whether `branch` exists in `repo` and still points at `head`.
-///
-/// The full ref is asked for: `git rev-parse` prefers a tag over a branch of
-/// the same name, so a tag would otherwise hide a branch rein created.
-fn branch_points_at(repo: &Path, branch: &str, head: Option<&str>) -> bool {
-    let Some(head) = head else {
-        return false;
-    };
-    let reference = format!("refs/heads/{branch}");
-    super::git::run_with_timeout(
-        repo,
-        ["rev-parse", "--verify", reference.as_str()],
-        step_limit(),
-    )
-    .is_ok_and(|commit| commit == head)
+/// Whether `git worktree add -b` failed because the branch is there already, so
+/// that it is not one this add made.
+pub(crate) fn branch_was_there(error: &str) -> bool {
+    error.contains("a branch named ")
 }
 
-/// Whether a registration of `repo` has `branch` checked out right now.
+/// Deletes a branch this call created after a failed add or a rollback, while it
+/// is still at `head`, the commit it was made at.
 ///
-/// Read fresh rather than from a snapshot taken earlier: a retry of the same
-/// branch can register its checkout while a cleanup is running. A snapshot
-/// that is not complete (or cannot be read) reads as "in use", so a branch is
-/// never deleted on the strength of a partial answer.
-fn branch_checked_out(repo: &Path, branch: &str) -> bool {
-    super::git::registrations(repo)
-        .map(|snapshot| {
-            !snapshot.complete
-                || snapshot
-                    .iter()
-                    .any(|registration| match &registration.head {
-                        super::git::Head::Branch(held) => held == branch,
-                        // An unreadable HEAD may name the branch; leave it.
-                        super::git::Head::Unknown => true,
-                        super::git::Head::Detached(_) => false,
-                    })
-        })
-        .unwrap_or(true)
-}
-
-/// Deletes a branch this call created after a failed add or a rollback.
-///
-/// Runs while the destination's claim is held. It re-reads the registrations
-/// at the last moment, so a checkout a retry registered for this branch in the
-/// meantime keeps it. Returns `true` when the branch step is finished: either
-/// the branch is gone, or it is no longer the ref this create made.
+/// Runs while the destination's claim is held. [`super::delete_branch_at`] keeps
+/// one that anything uses by now. Returns `true` when the branch step is finished:
+/// either the branch is gone, or it is no longer the ref this create made.
 pub(crate) fn delete_created_branch(
     repo: &Path,
     dest: &Path,
@@ -1537,13 +1475,19 @@ pub(crate) fn delete_created_branch(
 ) -> bool {
     #[cfg(test)]
     test_hooks::before_branch_delete(dest);
-    if registered(repo, dest) || branch_checked_out(repo, branch) {
+    if registered(repo, dest) {
         return false;
     }
-    if !branch_points_at(repo, branch, head) {
+    let Some(head) = head else {
         return true;
+    };
+    match super::delete_branch_at(repo, branch, head) {
+        Ok(()) => true,
+        Err(why) => {
+            tracing::info!(%branch, "left a branch that was made for a worktree: {why}");
+            false
+        }
     }
-    git::run_with_timeout(repo, ["branch", "-D", branch], step_limit()).is_ok()
 }
 
 /// Creates thread worktrees with this machine's saved settings.
@@ -1554,8 +1498,6 @@ pub struct WorktreeCreator {
     pending: Arc<PendingWorktrees>,
     /// The folders being checked out again (ADR-264).
     restoring: Arc<restore::Folders>,
-    /// The restores whose setup this daemon runs, by their token.
-    setting_up: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// The folders whose held back setup a person asked for and that is not
     /// done yet ([`setup::AskedSetup`]).
     asked: Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
@@ -1571,7 +1513,6 @@ impl WorktreeCreator {
             settings,
             pending: Arc::default(),
             restoring: Arc::default(),
-            setting_up: Arc::default(),
             asked: Arc::default(),
             project_config: None,
         }
@@ -2081,7 +2022,14 @@ fn create_at(
                 holder.path.display()
             ));
         }
-        created_branch = !branch_exists(&repo, named);
+        // One that is there is never taken for one this makes, and then deleted.
+        created_branch = match super::branch_tip(&repo, named) {
+            Ok(tip) => tip.is_none(),
+            Err(error) => {
+                claim.remove_folder();
+                return Err(format!("could not read the branch `{named}`: {error}"));
+            }
+        };
     }
 
     if moving && !created_branch {
@@ -2124,7 +2072,7 @@ struct Adding<'a> {
     moving: bool,
     /// The commit is a fork's: the checkout is held ([`git::hold`]).
     foreign: bool,
-    /// See [`PendingRecord::restoring`].
+    /// Whether this checks a thread's removed worktree out again (ADR-264).
     restoring: bool,
 }
 
@@ -2157,22 +2105,41 @@ fn add_claimed(
     };
     // The intent is durable before git changes anything. A kill during the
     // registration, the checkout hook or the submodule update therefore leaves
-    // a record that names exactly the attempt and its owner token.
-    let record = match new_pending_record(
-        data_dir,
-        &repo,
-        &dest,
-        &branch,
-        created_branch,
-        head.as_deref(),
-        &owner,
-        restoring,
-    ) {
-        Ok(record) => record,
-        Err(error) => {
-            claim.remove_folder();
-            drop(claim);
-            return Err(error);
+    // a record that names exactly the attempt and its owner token. A thread that
+    // gets its checkout back has it in its own record.
+    let record = if restoring {
+        None
+    } else {
+        match new_pending_record(
+            data_dir,
+            &repo,
+            &dest,
+            &branch,
+            created_branch,
+            head.as_deref(),
+            &owner,
+        ) {
+            Ok(record) => Some(record),
+            Err(error) => {
+                claim.remove_folder();
+                drop(claim);
+                return Err(error);
+            }
+        }
+    };
+    // What a failed registration leaves: only what this call made goes, a
+    // registration, the folder it claimed, and a branch it created at the commit
+    // it started from. The claim is held throughout, so no other create can claim
+    // the folder until this cleanup is done.
+    let give_up = |claim: Claim, made_branch: bool| {
+        let made = made_branch.then_some(branch.as_str());
+        let cleaned = clean_failed_add(&repo, &dest, &claim, made, head.as_deref(), &owner);
+        if let Some(record) = &record {
+            if cleaned {
+                let _ = std::fs::remove_file(&record.path);
+            } else {
+                record.save_left();
+            }
         }
     };
     #[cfg(test)]
@@ -2198,24 +2165,7 @@ fn add_claimed(
         args.extend([dest_text.as_str(), &branch]);
     }
     if let Err(error) = git::add_worktree(&repo, &dest, args, step_limit()) {
-        // Remove only what this call made: a registration git left behind, the
-        // folder it claimed, and a branch it created at the commit it started
-        // from. The claim is held throughout,
-        // so no other create can claim the folder until this cleanup is done.
-        let cleaned = clean_failed_add(
-            &repo,
-            &dest,
-            &claim,
-            created_branch.then_some(branch.as_str()),
-            head.as_deref(),
-            &owner,
-        );
-        if cleaned {
-            let _ = std::fs::remove_file(&record.path);
-        } else {
-            record.save_left();
-        }
-        drop(claim);
+        give_up(claim, created_branch && !branch_was_there(&error));
         return Err(format!(
             "could not create the worktree at {}: {error}{}",
             dest.display(),
@@ -2231,20 +2181,7 @@ fn add_claimed(
         .as_deref()
         .is_some_and(|admin| !ownership::has_index(admin) && ownership::mark(admin, &owner));
     if !marked {
-        let cleaned = clean_failed_add(
-            &repo,
-            &dest,
-            &claim,
-            created_branch.then_some(branch.as_str()),
-            head.as_deref(),
-            &owner,
-        );
-        if cleaned {
-            let _ = std::fs::remove_file(&record.path);
-        } else {
-            record.save_left();
-        }
-        drop(claim);
+        give_up(claim, created_branch);
         return Err(format!(
             "could not prove ownership of the worktree at {}{}",
             dest.display(),
@@ -2252,13 +2189,15 @@ fn add_claimed(
         ));
     }
     let mut record = record;
-    record.data.admin = registration.clone();
-    if let Err(error) = write_pending_record(&record.path, &record.data) {
-        tracing::warn!(
-            %error,
-            path = %record.path.display(),
-            "could not update the worktree recovery record with its registration"
-        );
+    if let Some(record) = &mut record {
+        record.data.admin = registration.clone();
+        if let Err(error) = write_pending_record(&record.path, &record.data) {
+            tracing::warn!(
+                %error,
+                path = %record.path.display(),
+                "could not update the worktree recovery record with its registration"
+            );
+        }
     }
     #[cfg(test)]
     test_hooks::killed(&dest, "marked")?;
@@ -2266,12 +2205,13 @@ fn add_claimed(
         registration,
         owner: Some(owner.clone()),
         head,
-        record: Some(record),
+        record,
+        keeps_ignored: restoring,
         pending: None,
         written: None,
         path: dest.clone(),
         repo,
-        branch: branch.clone(),
+        branch,
         created_branch,
         foreign,
     };
@@ -2303,15 +2243,8 @@ fn add_claimed(
             path = %dest.display(),
             "checking out the new worktree (with the project's checkout hook)"
         );
-        git::populate_worktree(
-            &created.repo,
-            &dest,
-            &branch,
-            &still_there,
-            cancel,
-            LONG_WRITE,
-        )
-        .map_err(|error| long_step_error(CHECKOUT_STEP, error))
+        git::populate_worktree(&created.repo, &dest, &still_there, cancel, LONG_WRITE)
+            .map_err(|error| long_step_error(CHECKOUT_STEP, error))
     });
     if let Err(error) = populated {
         // The claim cannot be held while `rollback` takes it again.
@@ -6526,7 +6459,6 @@ exec git "$@"
             removing: false,
             checkout_removed: false,
             branch_removed: false,
-            restoring: false,
             left: false,
             child: false,
         };
@@ -6880,7 +6812,6 @@ exec git "$@"
             removing: false,
             checkout_removed: true,
             branch_removed: true,
-            restoring: false,
             left: false,
             child: false,
         };
@@ -6936,7 +6867,6 @@ exec git "$@"
             removing: false,
             checkout_removed: false,
             branch_removed: true,
-            restoring: false,
             left: false,
             child: false,
         };
@@ -7364,7 +7294,6 @@ exec git "$@"
             true,
             Some(&head),
             "owner-after-marker",
-            false,
         )
         .expect("intent");
         run(

@@ -634,7 +634,8 @@ impl Inner {
             let (_, registrations) = snapshot(Path::new(&checked.repo), &commons)?;
             checked.identity = row_identity(&registrations, Path::new(&checked.path));
             let plan = preflight(&checked, false, &commons)?;
-            let prepared = prepare(&checked, false, &commons)?;
+            // Nobody is asked here, so nobody gave up what a scan did not see.
+            let prepared = prepare(&checked, false, false, &commons)?;
             Ok::<_, String>((plan, prepared, commons))
         })
         .await

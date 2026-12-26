@@ -146,6 +146,22 @@ pub struct MissingWorktree {
     pub branch: Option<String>,
     /// Whether it can be checked out again.
     pub restore: WorktreeRestore,
+    /// Checking it out again was cut short, and what is there may hold somebody's
+    /// files, so rein neither goes on in it nor deletes it: the person chooses.
+    /// `restore` is `Blocked` then, for a client that does not know this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub interrupted: Option<InterruptedWorktree>,
+}
+
+/// What a checkout that was cut short left.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct InterruptedWorktree {
+    /// Which checkout this is about, for `RestoreWorktree` to use it as it is and
+    /// for `ClearWorktrees` to remove it. Opaque.
+    pub identity: String,
+    /// Why rein does not delete it, as the end of a sentence without its full stop.
+    pub reason: String,
 }
 
 /// Whether a removed worktree can be checked out again, as git says now.

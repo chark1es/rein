@@ -158,8 +158,8 @@ pub use fs::{
 };
 pub use git_actions::{
     GitChangeSet, GitCommitResult, GitOperation, GitPrCandidate, GitPushResult, GitPushTarget,
-    GitRename, GitSettings, GitTarget, GitThreadStatus, MAX_GIT_PATHS, MissingWorktree,
-    WorktreeRestore,
+    GitRename, GitSettings, GitTarget, GitThreadStatus, InterruptedWorktree, MAX_GIT_PATHS,
+    MissingWorktree, WorktreeRestore,
 };
 pub use goals::{
     GOAL_OBJECTIVE_MAX, GOAL_TURN_CAP, GoalCommand, GoalDriver, GoalHalt, GoalStatus, GoalSupport,

@@ -328,6 +328,9 @@ struct Record {
     /// that run, never the new one's. Never stored: a restart opens a new
     /// link, which asks for the state afresh.
     replaced_run: Option<chrono::DateTime<Utc>>,
+    /// When that follow-up was sent. What was asked before it is about the
+    /// earlier run, however late the answer comes. Never stored.
+    followed_up: Option<Instant>,
     /// The child thread's last journal sequence before the current run,
     /// when a follow-up began it: the run's answer and usage come after it.
     run_from: Option<u64>,
@@ -996,6 +999,7 @@ impl Inner {
                 run_grant: None,
                 sent_family: None,
                 replaced_run: None,
+                followed_up: None,
                 run_from: stored.run_from_seq,
                 wake_owed: stored.wake_owed,
                 continuing_until: None,
@@ -1353,6 +1357,7 @@ impl Inner {
                     run_grant: None,
                     sent_family: None,
                     replaced_run: None,
+                    followed_up: None,
                     run_from: None,
                     wake_owed: false,
                     continuing_until: None,
@@ -3709,6 +3714,7 @@ mod tests {
             run_grant: None,
             sent_family: None,
             replaced_run: None,
+            followed_up: None,
             run_from: None,
             wake_owed: false,
             continuing_until: None,

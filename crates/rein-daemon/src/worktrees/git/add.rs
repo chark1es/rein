@@ -134,45 +134,46 @@ where
     Ok(())
 }
 
-/// Checks `branch` out in the worktree at `dest` that `git worktree add
-/// --no-checkout` just registered, and runs the project's checkout hook, as a
-/// plain `git worktree add` does. The caller has marked the worktree meanwhile.
+/// Writes the files of the worktree at `dest` that `git worktree add
+/// --no-checkout` just registered, and runs the project's checkout hooks, as a
+/// plain `git worktree add` in `repo` does. The caller has marked the worktree
+/// meanwhile.
 ///
 /// `still_there` is asked in between: a checkout can take minutes (LFS), and what
 /// is at `dest` by then may be somebody's.
 ///
-/// Never into submodules: with `submodule.recurse=true` git would enter ones
-/// this worktree does not have yet and fail (t3code #45839).
+/// `git read-tree` runs no checkout hook, neither from a folder nor from the
+/// config, and refuses to replace a file that somebody saved there. Never into
+/// submodules: with `submodule.recurse=true` git would enter ones this worktree
+/// does not have yet and fail (t3code #45839).
 pub(crate) fn populate_worktree(
     repo: &Path,
     dest: &Path,
-    branch: &str,
     still_there: &dyn Fn() -> Result<(), String>,
     cancel: &Cancel,
     limit: Duration,
 ) -> Result<(), String> {
     let mut command = super::command(dest);
-    // The hook would see an ordinary checkout.
-    command.args(["-c", super::NO_HOOKS, "-c", "submodule.recurse=false"]);
-    command.args(["checkout", "--quiet", branch]);
+    command.args(["-c", "submodule.recurse=false"]);
+    command.args(["read-tree", "-m", "-u", "HEAD"]);
     super::run_long_write(&mut command, cancel, limit).and_then(super::into_text)?;
     still_there()?;
-    run_new_worktree_hook(repo, dest, cancel, limit)
+    run_new_worktree_hooks(repo, dest, cancel, limit)
 }
 
-/// Runs the project's `post-checkout` hook in the new worktree at `dest` of
-/// `repo` the way `git worktree add` does (githooks(5)): with the null ref, the
-/// commit and `1`, in the worktree, and without the `GIT_DIR` that a `git
-/// checkout` there would hand it. Fails when the hook does.
+/// Runs the project's `post-checkout` hooks in the new worktree at `dest` the way
+/// `git worktree add` in `repo` does (githooks(5)): with the null ref, the commit
+/// and `1`, in the worktree. Fails when one does.
 ///
-/// Git itself starts it, by an alias: that works in every version, finds the
-/// shell on Windows, and gives the hook git's own environment. `git hook run`
-/// came with git 2.36, and sets `GIT_DIR` in a linked worktree. It is used only
-/// for hooks that are named in the config, which nothing else can run.
+/// The one in the hooks folder is started by git itself, by an alias: that works
+/// in every version, finds the shell on Windows, and gives the hook git's own
+/// environment without the `GIT_DIR` that `git hook run` sets in a linked
+/// worktree. Only that command runs the ones named in the config (git 2.54); it is
+/// given no folder, so each hook runs once.
 ///
 /// In a checkout that is held ([`super::held`]) it runs none, unless a person
 /// asked for the setup: no setting keeps an alias from starting one.
-pub(crate) fn run_new_worktree_hook(
+pub(crate) fn run_new_worktree_hooks(
     repo: &Path,
     dest: &Path,
     cancel: &Cancel,
@@ -181,14 +182,16 @@ pub(crate) fn run_new_worktree_hook(
     if super::held::holds_back(dest) {
         return Ok(());
     }
-    const HOOK: &str = "post-checkout";
     const RUN: &str = "alias.rein-hook=!f() { unset GIT_DIR GIT_WORK_TREE; hook=$1; shift; \
         [ ! -x \"$hook\" ] || exec \"$hook\" \"$@\" </dev/null >&2; }; f";
     let read = super::OBSERVATION_GIT_TIMEOUT;
     let commit = super::run_with_timeout(dest, ["rev-parse", "--verify", "HEAD"], read)?;
     let null = "0".repeat(commit.len());
     let run = |command: &mut Command| {
-        super::run_long_write(command, cancel, limit).and_then(super::into_text)
+        command.args([&null, &commit, "1"]);
+        super::run_long_write(command, cancel, limit)
+            .and_then(super::into_text)
+            .map(drop)
     };
     let named = [
         "config",
@@ -198,19 +201,22 @@ pub(crate) fn run_new_worktree_hook(
     ];
     if super::run_with_timeout(dest, named, read).is_ok() {
         let mut command = super::command(dest);
-        command.args(["hook", "run", "--ignore-missing", HOOK, "--"]);
-        match run(command.args([&null, &commit, "1"])) {
+        command.args(["-c", super::NO_HOOKS, "hook", "run", "--ignore-missing"]);
+        match run(command.args(["post-checkout", "--"])) {
+            // An older git, which runs none of these.
             Err(error) if error.contains("is not a git command") => {}
-            ran => return ran.map(drop),
+            ran => ran?,
         }
     }
-    // A relative `core.hooksPath` counts from where `git worktree add` runs.
-    let from = super::repo_of(repo).unwrap_or_else(|| repo.to_path_buf());
-    let path = format!("hooks/{HOOK}");
-    let hook = super::run_path_with_timeout(&from, ["rev-parse", "--git-path", &path], read)?;
+    // Git looks from the top of the checkout it adds from, where a relative
+    // `core.hooksPath` leads. From a repository's own folder, that is its main one.
+    let from = super::toplevel(repo)
+        .or_else(|| super::repo_of(repo))
+        .unwrap_or_else(|| repo.to_path_buf());
+    let find = ["rev-parse", "--git-path", "hooks/post-checkout"];
+    let hook = super::run_path_with_timeout(&from, find, read)?;
     let mut command = super::command(dest);
-    command.args(["-c", RUN, "rein-hook"]).arg(from.join(hook));
-    run(command.args([&null, &commit, "1"])).map(drop)
+    run(command.args(["-c", RUN, "rein-hook"]).arg(from.join(hook)))
 }
 
 /// A checkout found at a path.
@@ -353,56 +359,113 @@ mod tests {
         assert!(!turns().contains_key(&one));
     }
 
-    /// The hook is found where `git worktree add` finds it, also by a relative
-    /// `core.hooksPath` and without a `#!` line; one that is not executable is none;
-    /// a failing one fails; and the ones named in the config run as well.
+    /// The project's checkout hooks, from its folder and from its config, run once
+    /// each for a new worktree, and just as a plain `git worktree add` from the same
+    /// checkout runs them: from the main one or a linked one, with a hooks folder of
+    /// its own, also by a relative `core.hooksPath` and without a `#!` line. One
+    /// that is not executable is none, and a failing one fails the add.
     #[cfg(unix)]
     #[test]
-    fn a_new_worktrees_hook_runs_as_git_runs_it() {
+    fn a_new_worktrees_hooks_run_as_git_runs_them() {
         use std::os::unix::fs::PermissionsExt;
         let repo = repo();
-        let other = tempfile::tempdir().expect("elsewhere");
-        let dest = other.path().join("new");
-        let at = dest.to_str().expect("path");
-        git(repo.path(), &["worktree", "add", "-q", "-b", "new", at]);
-        let run = |from: &Path| {
-            run_new_worktree_hook(from, &dest, &Cancel::new(), Duration::from_secs(30))
-        };
-        run(repo.path()).expect("no hook");
-        let hooks = repo.path().join(".husky");
-        std::fs::create_dir(&hooks).expect("folder");
-        let hook = hooks.join("post-checkout");
-        let write = |body: &str, mode: u32| {
+        let dir = tempfile::tempdir().expect("elsewhere");
+        let log = dir.path().join("log");
+        let write = |checkout: &Path, body: &str, mode: u32| {
+            let hook = checkout.join(".husky/post-checkout");
+            std::fs::create_dir_all(checkout.join(".husky")).expect("folder");
             std::fs::write(&hook, body).expect("hook");
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(mode)).expect("chmod");
         };
+        let says = |who: &str| format!("echo \"{who} $* $PWD $GIT_DIR\" >> {}\n", log.display());
         git(repo.path(), &["config", "core.hooksPath", ".husky"]);
-        write("echo \"$1 $3\" > ran", 0o644);
-        run(repo.path()).expect("not executable");
-        assert!(!dest.join("ran").exists());
-        write("echo \"$1 $3\" > ran", 0o755);
-        let expected = format!("{} 1\n", "0".repeat(40));
-        // From the worktree's own repository folder, or its git dir.
-        for from in [repo.path().to_path_buf(), repo.path().join(".git")] {
-            run(&from).expect("ran");
-            let ran = std::fs::read_to_string(dest.join("ran")).expect("ran there");
-            assert_eq!(ran, expected);
-            std::fs::remove_file(dest.join("ran")).expect("remove");
-        }
-        write("echo no >&2; exit 3", 0o755);
-        assert!(run(repo.path()).expect_err("it failed").contains("no"));
-
-        // Since git 2.54. An older one knows no such hooks, and goes on.
-        write("exit 0", 0o755);
+        let linked = dir.path().join("linked");
+        let at = linked.to_str().expect("path");
+        git(repo.path(), &["worktree", "add", "-q", "-b", "linked", at]);
+        write(repo.path(), &says("main's"), 0o755);
+        write(&linked, &says("the linked one's"), 0o755);
+        // An older git knows no such hooks, and runs none.
         git(repo.path(), &["config", "hook.mine.event", "post-checkout"]);
-        git(
-            repo.path(),
-            &["config", "hook.mine.command", "echo > named"],
-        );
-        run(repo.path()).expect("ran");
-        let known = super::super::run(repo.path(), ["hook", "list", "post-checkout"]);
-        let known = known.is_ok_and(|hooks| hooks.lines().any(|hook| hook == "mine"));
-        assert_eq!(dest.join("named").exists(), known);
+        // Git puts the arguments behind the command, so it is one line.
+        let named = says("named").replace(" $GIT_DIR", "");
+        let named = ["config", "hook.mine.command", named.trim_end()];
+        git(repo.path(), &named);
+        let known = super::super::run(repo.path(), ["hook", "list", "post-checkout"])
+            .is_ok_and(|hooks| hooks.lines().any(|hook| hook == "mine"));
+
+        let ran = || -> Vec<String> {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let _ = std::fs::remove_file(&log);
+            text.lines()
+                .map(|line| line.trim_end().to_owned())
+                .collect()
+        };
+        let limit = Duration::from_secs(30);
+        // As rein adds one, at the same path that a plain add used before.
+        let dest = dir.path().join("new");
+        let at = dest.to_str().expect("path").to_owned();
+        let add = |from: &Path| {
+            add_worktree(from, &dest, ["--no-checkout", "-b", "new", &at], limit).expect("add");
+            assert_eq!(ran(), Vec::<String>::new(), "nothing is checked out yet");
+            populate_worktree(from, &dest, &|| Ok(()), &Cancel::new(), limit)
+        };
+        let remove = || {
+            git(repo.path(), &["worktree", "remove", "--force", &at]);
+            git(repo.path(), &["branch", "-q", "-D", "new"]);
+        };
+        for (from, whose) in [(repo.path(), "main's"), (&linked, "the linked one's")] {
+            git(from, &["worktree", "add", "-q", "-b", "new", &at]);
+            let expected = ran();
+            assert_eq!(expected.len(), 1 + usize::from(known), "{expected:?}");
+            assert!(expected.iter().any(|line| line.starts_with(whose)));
+            assert!(expected.iter().all(|line| line.contains(&"0".repeat(40))));
+            remove();
+            add(from).expect("checked out");
+            assert_eq!(ran(), expected);
+            remove();
+        }
+        // The repository's own folder, as a restore has it, has no checkout.
+        add(&repo.path().join(".git")).expect("checked out");
+        assert!(ran().iter().any(|line| line.starts_with("main's")));
+        remove();
+
+        git(repo.path(), &["config", "--remove-section", "hook.mine"]);
+        write(repo.path(), &says("main's"), 0o644);
+        add(repo.path()).expect("not executable");
+        assert_eq!(ran(), Vec::<String>::new());
+        remove();
+        write(repo.path(), "echo no >&2; exit 3", 0o755);
+        assert!(add(repo.path()).expect_err("it failed").contains("no"));
+        remove();
+        std::fs::remove_dir_all(repo.path().join(".husky")).expect("remove");
+        add(repo.path()).expect("no hook");
+    }
+
+    /// The files are git's; one that somebody saved there meanwhile is theirs.
+    #[test]
+    fn checking_out_never_replaces_a_file_that_is_there() {
+        let repo = repo();
+        std::fs::write(repo.path().join("a.txt"), "a\n").expect("file");
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-q", "-m", "file"]);
+        let dir = tempfile::tempdir().expect("elsewhere");
+        let limit = Duration::from_secs(30);
+        for saved in [false, true] {
+            let name = if saved { "saved" } else { "clean" };
+            let dest = dir.path().join(name);
+            let at = dest.to_str().expect("path");
+            add_worktree(repo.path(), &dest, ["--no-checkout", "-b", name, at], limit)
+                .expect("add");
+            if saved {
+                std::fs::write(dest.join("a.txt"), "mine").expect("save");
+            }
+            let done = populate_worktree(repo.path(), &dest, &|| Ok(()), &Cancel::new(), limit);
+            assert_eq!(done.is_err(), saved, "{done:?}");
+            let text = std::fs::read_to_string(dest.join("a.txt")).expect("read");
+            assert_eq!(text, if saved { "mine" } else { "a\n" });
+            let status = super::super::run(&dest, ["status", "--porcelain"]).expect("status");
+            assert_eq!(status.is_empty(), !saved, "{status}");
+        }
     }
 
     /// Another git's add, seen between two of its writes, does not fail a

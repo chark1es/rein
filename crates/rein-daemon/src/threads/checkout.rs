@@ -9,6 +9,7 @@
 use rein_protocol::MissingWorktree;
 
 use super::*;
+pub use crate::worktrees::create::restore::RestoreChoice;
 use crate::worktrees::create::restore::{Look, RestoreError, Restored, Target, proven};
 use crate::worktrees::create::{WorktreeCreator, was_made_by_rein};
 use crate::worktrees::git;
@@ -50,10 +51,7 @@ impl ThreadManager {
         };
         let mut record = handle.lock().await;
         let mut checkout = checkout.of_same_code(record.meta.checkout.as_ref());
-        // Still to be finished, whatever is checked out there meanwhile. A
-        // setup alone is not owed any more: an agent was at work there, in a
-        // session that was kept for what it runs.
-        if let Some(recorded) = record.meta.checkout.as_ref().filter(|it| !it.whole) {
+        if let Some(recorded) = &record.meta.checkout {
             checkout.restoring = recorded.restoring.clone();
         }
         let identity = record.meta.worktree_identity.as_ref().map(|_| identity);
@@ -161,12 +159,12 @@ impl ThreadManager {
         creator.missing(target).await
     }
 
-    /// Checks the thread's removed worktree out again, for a person who asked.
-    /// With `commit`, its deleted branch is made again there first.
+    /// Checks the thread's removed worktree out again, for a person who asked, or
+    /// does what they chose about it.
     pub async fn restore_worktree(
         &self,
         thread_id: &ThreadId,
-        commit: Option<String>,
+        choice: RestoreChoice,
     ) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let (target, person_started) = {
@@ -183,14 +181,7 @@ impl ThreadManager {
             ));
         };
         self.inner
-            .bring_worktree_back(
-                creator,
-                &handle,
-                &target.path,
-                commit,
-                person_started,
-                false,
-            )
+            .bring_worktree_back(creator, &handle, &target.path, choice, person_started)
             .await
             .map_err(|error| {
                 let (message, hint) = error.explain();
@@ -435,7 +426,7 @@ impl Inner {
     }
 
     /// Makes sure a session starts in the thread's worktree, not in a folder
-    /// that is gone or half checked out. `false` when it cannot: the turn has
+    /// that is gone or was cut short. `false` when it cannot: the turn has
     /// then failed with the reason.
     ///
     /// Called with the startup slot claimed and nothing locked: a checkout may
@@ -514,7 +505,13 @@ impl Inner {
             return false;
         }
         let Err(error) = self
-            .bring_worktree_back(creator, handle, &path, None, person_started, true)
+            .bring_worktree_back(
+                creator,
+                handle,
+                &path,
+                RestoreChoice::default(),
+                person_started,
+            )
             .await
         else {
             return true;
@@ -609,22 +606,18 @@ impl Inner {
         }
     }
 
-    /// Restores the thread's worktree at `path` unless it is there, finishes a
-    /// restore that was cut short, and tells whoever has to know.
-    /// `person_started` threads run the project's worktree setup again: what it
-    /// installed went with the folder (ADR-147). A stranger's code comes back
-    /// as it was made, without it (ADR-266).
-    ///
-    /// With `for_agent`, an agent is let into the checkout next. From then on
-    /// nothing is repeated in it, so that is recorded first.
+    /// Restores the thread's worktree at `path` unless it is there, and tells
+    /// whoever has to know. `person_started` threads run the project's worktree
+    /// setup again: what it installed went with the folder (ADR-147). As for a new
+    /// thread, the checkout is the thread's before that, and one that was cut short
+    /// is not run again. A stranger's code comes back without either (ADR-266).
     async fn bring_worktree_back(
         self: &Arc<Self>,
         creator: &WorktreeCreator,
         handle: &ThreadHandle,
         path: &Path,
-        commit: Option<String>,
+        choice: RestoreChoice,
         person_started: bool,
-        for_agent: bool,
     ) -> Result<(), RestoreError> {
         let folder = creator.hold_folder(path).await;
         // Read under the hold: a thread that shares the folder may just have
@@ -636,25 +629,16 @@ impl Inner {
         let Some(target) = target.filter(|target| target.path == path) else {
             return Ok(());
         };
-        let begun = match creator.look(target.clone(), commit.clone()).await? {
-            Look::There => {
-                if for_agent && target.whole {
-                    self.update_checkouts(&thread_id, &target, |record| {
-                        if let Some(checkout) = record.meta.checkout.as_mut() {
-                            checkout.restoring = None;
-                            checkout.whole = false;
-                        }
-                    })
-                    .await?;
-                }
-                return Ok(());
-            }
+        let commit = choice.commit.clone();
+        let as_it_is = choice.as_it_is.is_some();
+        let begun = match creator.look(target.clone(), choice).await? {
+            Look::There => return Ok(()),
             Look::Found(found) => {
                 // Otherwise the files there are not the ones the thread left.
                 let identity = found.own.then(|| found.identity());
                 self.update_checkouts(&thread_id, &target, |record| {
                     record.linked_worktree = true;
-                    if !found.own {
+                    if !found.own || as_it_is {
                         record.branch = found.checkout.branch.clone();
                     }
                     if record.meta.worktree_identity.is_some() {
@@ -664,13 +648,16 @@ impl Inner {
                 })
                 .await?;
                 found.mark().await;
+                if as_it_is && let Some(told) = self.worktree_restored.get() {
+                    told(thread_id, path.to_path_buf());
+                }
                 return Ok(());
             }
             Look::Begin(checkout) => checkout,
         };
         // Before anything changes: a daemon killed from here on still knows
-        // the branch, which git's registration alone may have named, and whose
-        // the half-made checkout is. So a record that cannot be written stops
+        // the branch, which git's registration alone may have named, and that
+        // what is there was cut short. So a record that cannot be written stops
         // it here, with nothing changed.
         self.update_checkouts(&thread_id, &target, |record| {
             record.meta.checkout = Some(begun.clone());
@@ -712,18 +699,9 @@ impl Inner {
         tracing::info!(%thread_id, path = %path.display(), "checked a thread's removed worktree out again");
         let Restored {
             path,
-            mut checkout,
+            checkout,
             identity,
         } = restored;
-        let hook = self
-            .worktree_hook
-            .get()
-            .filter(|_| person_started && !target.foreign)
-            .cloned();
-        if hook.is_none() || for_agent {
-            checkout.restoring = None;
-            checkout.whole = false;
-        }
         self.update_checkouts(&thread_id, &target, |record| {
             record.linked_worktree = true;
             record.branch = checkout.branch.clone();
@@ -737,29 +715,15 @@ impl Inner {
         if let Some(told) = self.worktree_restored.get() {
             told(thread_id.clone(), path.clone());
         }
-        if let Some(hook) = hook {
-            let token = checkout.restoring.clone();
-            if let Some(token) = &token {
-                creator.runs_setup(token.clone());
-            }
-            let inner = Arc::clone(self);
+        if let Some(hook) = self
+            .worktree_hook
+            .get()
+            .filter(|_| person_started && !target.foreign)
+        {
+            let (inner, hook) = (Arc::clone(self), Arc::clone(hook));
             let target = target.recorded(&checkout);
             tokio::spawn(async move {
-                if !inner.run_worktree_setup(hook, &target, &thread_id).await || token.is_none() {
-                    return;
-                }
-                // A daemon killed before this runs the setup again, unless an
-                // agent was let in meanwhile.
-                let _ = inner
-                    .update_checkouts(&thread_id, &target, |record| {
-                        if let Some(checkout) = record.meta.checkout.as_mut()
-                            && checkout.restoring == token
-                        {
-                            checkout.restoring = None;
-                            checkout.whole = false;
-                        }
-                    })
-                    .await;
+                inner.run_worktree_setup(hook, &target, &thread_id).await;
             });
         }
         Ok(())
@@ -780,7 +744,8 @@ impl Inner {
             || ManagerError::Conflict("this thread's worktree changed meanwhile; try again".into());
         let person_started = handle.read().await.meta.parent_thread_id.is_none();
         // A folder that is gone comes back first, still without its setup.
-        self.bring_worktree_back(creator, handle, path, None, person_started, false)
+        let choice = RestoreChoice::default();
+        self.bring_worktree_back(creator, handle, path, choice, person_started)
             .await
             .map_err(|error| refused(error.explain()))?;
         // From the look at the record to the change of it: whoever comes next
@@ -850,23 +815,22 @@ impl Inner {
     }
 
     /// Runs the project's setup in the thread's worktree, unless something else
-    /// is there by now: then it answers `false`, and the setup stays owed.
+    /// is there by now.
     pub(super) async fn run_worktree_setup(
         &self,
         hook: Arc<dyn WorktreeHook>,
         target: &Target,
         thread_id: &ThreadId,
-    ) -> bool {
+    ) {
         let own = target.clone();
         if !tokio::task::spawn_blocking(move || own.is_own())
             .await
             .unwrap_or(false)
         {
             tracing::warn!(%thread_id, path = %target.path.display(), "no setup ran: something else is in the worktree's place");
-            return false;
+            return;
         }
         hook.worktree_created(thread_id, &target.path).await;
-        true
     }
 
     /// Changes and records every thread whose worktree is `target`: forks and

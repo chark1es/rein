@@ -99,13 +99,62 @@ fn run_setup(
     still_there: &dyn Fn() -> Result<(), String>,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<(), String> {
-    git::run_new_worktree_hook(project, path, cancel, LONG_WRITE)
+    git::run_new_worktree_hooks(project, path, cancel, LONG_WRITE)
         .map_err(|error| long_step_error("the project's checkout hook", error))?;
     still_there()?;
-    restore::init_left_out_submodules(path, submodules, still_there, cancel)?;
+    init_left_out_submodules(path, submodules, still_there, cancel)?;
     still_there()?;
     fetch_lfs_files(path, cancel)?;
     still_there()
+}
+
+/// Checks the submodules out that a held checkout was made without.
+/// `still_there` is asked before each clone, whether `dest` is that checkout.
+///
+/// One that was made by now stays on whatever commit it is on. One that is there
+/// in part was cut short, and is not continued (ADR-264).
+fn init_left_out_submodules(
+    dest: &Path,
+    mode: rein_protocol::WorktreeSubmodules,
+    still_there: &dyn Fn() -> Result<(), String>,
+    cancel: &crate::process_tree::Cancel,
+) -> Result<(), String> {
+    use rein_protocol::WorktreeSubmodules::{None as Never, Recursive};
+    if mode == Never || !dest.join(".gitmodules").is_file() {
+        return Ok(());
+    }
+    let listed = git::run_bytes_with_timeout(dest, ["ls-files", "-s", "-z"], step_limit())?;
+    let mut unmade = Vec::new();
+    for (name, _) in git::pinned_submodules(&listed) {
+        let folder = dest.join(&name);
+        let empty = match std::fs::read_dir(&folder) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(format!("could not read {}: {error}", folder.display())),
+        };
+        if empty {
+            unmade.push(name);
+            continue;
+        }
+        let link = folder.join(".git");
+        let repository = Some(link.clone())
+            .filter(|link| link.is_dir())
+            .or_else(|| git::gitfile_target(&link));
+        if !repository.is_some_and(|repository| ownership::has_index(&repository)) {
+            return Err(format!(
+                "the submodule at {} was cut short, and rein leaves it as it is. Move out what you need and delete that folder first",
+                folder.display()
+            ));
+        }
+        if mode == Recursive {
+            init_left_out_submodules(&folder, mode, still_there, cancel)?;
+        }
+    }
+    if unmade.is_empty() {
+        return Ok(());
+    }
+    still_there()?;
+    init_submodules(dest, mode, unmade.iter().map(PathBuf::as_path), cancel).map(drop)
 }
 
 /// Fetches the Git LFS files, which are pointers so far, when the person's git
@@ -256,10 +305,10 @@ mod tests {
         let _ = std::fs::remove_file(linked.join("hook-ran"));
         let cancel = crate::process_tree::Cancel::new();
         let there = || Ok(());
-        git::populate_worktree(repo.path(), &linked, "side", &there, &cancel, LONG_WRITE)
+        git::populate_worktree(repo.path(), &linked, &there, &cancel, LONG_WRITE)
             .expect("checkout");
         assert!(linked.join("a.txt").is_file());
-        git::run_new_worktree_hook(repo.path(), &linked, &cancel, LONG_WRITE).expect("nothing");
+        git::run_new_worktree_hooks(repo.path(), &linked, &cancel, LONG_WRITE).expect("nothing");
         assert_eq!(ran(), None);
 
         let mode = rein_protocol::WorktreeSubmodules::Recursive;

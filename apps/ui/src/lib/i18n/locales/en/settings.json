@@ -1184,6 +1184,7 @@
       "title_one": "Remove {{count}} worktree anyway?",
       "title_other": "Remove {{count}} worktrees anyway?",
       "description": "Uncommitted changes and unmerged commits in these worktrees are lost. Any rebase, merge, cherry-pick or bisect in progress — including its autostash — and staged changes are lost. Everything in these folders is deleted, including other repositories and worktrees inside them. This can't be undone.",
+      "unseen": "rein could not look through all of it; a worktree of another repository inside would be lost with it.",
       "threadNote_one": "One of these is a thread workspace another tool or you created.",
       "threadNote_other": "{{count}} of these are thread workspaces another tool or you created."
     },

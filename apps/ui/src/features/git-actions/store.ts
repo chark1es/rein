@@ -7,6 +7,7 @@ import type {
   GitTarget,
   GitThreadStatus,
   ResponseBody,
+  SkippedWorktree,
   ThreadSummary,
 } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
@@ -123,10 +124,22 @@ export class GitActionsApi {
   /**
    * Checks a removed worktree out again; `commit` makes its deleted branch
    * again there. Only for a daemon whose status names a `missing_worktree`.
+   *
+   * With `asItIs`, the identity of what a checkout that was cut short left, that
+   * is used as it is instead, and nothing more is run in it.
    */
-  async restoreWorktree(threadId: string, commit: string | null): Promise<GitThreadStatus> {
+  async restoreWorktree(
+    threadId: string,
+    commit: string | null,
+    asItIs: string | null = null,
+  ): Promise<GitThreadStatus> {
     const response = await this.call(
-      { type: "restore_worktree", thread_id: threadId, ...(commit ? { commit } : {}) },
+      {
+        type: "restore_worktree",
+        thread_id: threadId,
+        ...(commit ? { commit } : {}),
+        ...(asItIs ? { use_as_it_is: asItIs } : {}),
+      },
       "git_status",
       { timeoutMs: COMMIT_TIMEOUT_MS },
     );
@@ -144,6 +157,25 @@ export class GitActionsApi {
       { timeoutMs: COMMIT_TIMEOUT_MS },
     );
     return response.status;
+  }
+
+  /**
+   * Removes the checkout at `path` with everything in it, while it is still the one
+   * shown as `identity`. Answers why it stayed, or null when it is gone.
+   */
+  async removeWorktreeAnyway(path: string, identity: string): Promise<SkippedWorktree | null> {
+    const response = await this.call(
+      {
+        type: "clear_worktrees",
+        paths: [path],
+        force: true,
+        bulk: false,
+        seen: { [path]: identity },
+      },
+      "worktrees_cleared",
+      { timeoutMs: COMMIT_TIMEOUT_MS },
+    );
+    return response.skipped[0] ?? null;
   }
 
   async commit(

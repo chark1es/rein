@@ -1170,6 +1170,7 @@
       "button": "それでも削除",
       "title_other": "{{count}} 件の worktree をそれでも削除しますか？",
       "description": "これらの worktree にあるコミットされていない変更とマージされていないコミットは失われます。進行中の rebase、merge、cherry-pick、bisect（その autostash を含む）とステージされた変更も失われます。これらのフォルダー内のものは、中にある他のリポジトリや worktree も含めてすべて削除されます。この操作は元に戻せません。",
+      "unseen": "rein はすべてを確認できませんでした。中に別のリポジトリの worktree があれば、一緒に失われます。",
       "threadNote_other": "このうち {{count}} 件は、他のツールまたはあなたが作成したスレッドのワークスペースです。"
     },
     "clearAll": {

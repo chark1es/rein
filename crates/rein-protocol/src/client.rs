@@ -2299,6 +2299,12 @@ pub enum ClientRequest {
         #[serde(default)]
         #[ts(optional)]
         commit: Option<String>,
+        /// Use what a checkout that was cut short left as it is, and run nothing
+        /// more in it: the `InterruptedWorktree::identity` the person was shown.
+        /// Sent only to a daemon that named one.
+        #[serde(default)]
+        #[ts(optional)]
+        use_as_it_is: Option<String>,
     },
     /// Run the setup a fork's checkout was made without: its checkout hook,
     /// its submodules and its `rein.json` setup (ADR-266).

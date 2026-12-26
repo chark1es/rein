@@ -117,6 +117,14 @@ export function clearableWorktrees(rows: TrackedWorktree[]): TrackedWorktree[] {
 }
 
 /**
+ * The daemon could not look for another repository's worktree everywhere in the
+ * folder. Its identity says that a person read this, so it is confirmed in its own
+ * words.
+ */
+export const UNSEEN_REASON =
+  "rein could not look through all of it; a worktree of another repository inside would be lost with it";
+
+/**
  * The daemon's skip reasons, grouped by whether "Remove anyway" can act on
  * them. Keep this in step with `crates/rein-daemon/src/worktrees/mod.rs`.
  */
@@ -136,6 +144,7 @@ export const WORKTREE_SKIP_REASONS = {
     "could not check for nested checkouts",
     "could not read every worktree registration",
     "could not read the refs it has of its own",
+    UNSEEN_REASON,
   ],
   /**
    * `checkout is no longer on <branch>`: force removes it on the branch it is on
@@ -241,10 +250,15 @@ export function removeDescription(row: TrackedWorktree): string {
 
 /**
  * What "Remove anyway" discards, for its confirmation. `threadNote` is added
- * when thread workspaces are among the rows.
+ * when thread workspaces are among the rows, and `unseen` says that rein could not
+ * look through all of one ({@link UNSEEN_REASON}).
  */
-export function forceRemoveDescription(threadNote: string): string {
-  return joinSentences([i18n.t("settings:worktrees.force.description"), threadNote]);
+export function forceRemoveDescription(threadNote: string, unseen = false): string {
+  return joinSentences([
+    unseen ? i18n.t("settings:worktrees.force.unseen") : "",
+    i18n.t("settings:worktrees.force.description"),
+    threadNote,
+  ]);
 }
 
 /**

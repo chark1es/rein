@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rein_protocol::{
@@ -48,6 +48,9 @@ const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a stop or an answer waits.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the answer to a `watch` may take. A link that drops ends it sooner,
+/// and the next one asks again.
+const WATCH_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How long a link rides out a dropped path before it gives the session up
 /// and dials again. The transport's own default (two minutes) suits a phone;
 /// a computer that restarted comes back on a new session anyway.
@@ -253,6 +256,7 @@ impl Record {
     /// that computer may still report the earlier finish.
     fn replace_remote_run(&mut self, grant: Option<&rein_protocol::WorkGrant>) {
         self.replaced_run = self.view.started_at;
+        self.followed_up = Some(Instant::now());
         self.view.state = SubagentState::Starting;
         self.view.agent_state = AgentState::Queued;
         self.view.finished_at = None;
@@ -266,13 +270,16 @@ impl Record {
         self.grant_recorded = true;
     }
 
-    /// Nobody knows whether the follow-up arrived, so a report of the earlier run
-    /// counts again. Unless the new run was reported meanwhile: then it did, and
-    /// that one stays replaced.
-    fn follow_up_unanswered(&mut self) {
-        if self.view.started_at == self.replaced_run {
-            self.replaced_run = None;
+    /// Whether an answer to what was `asked` then can say how the child is doing:
+    /// not one that was asked before the follow-up, which is about the run it
+    /// replaced. The answer to a later question is that computer's word, also when
+    /// it names the earlier run: the follow-up never arrived there.
+    fn hears(&mut self, asked: Instant) -> bool {
+        if self.followed_up.is_some_and(|sent| asked < sent) {
+            return false;
         }
+        self.replaced_run = None;
+        true
     }
 
     /// Whether `reported` is late news of the run a follow-up replaced. After
@@ -576,6 +583,7 @@ impl Inner {
                     run_grant: None,
                     sent_family: admission.grant.as_ref().map(|grant| grant.family.clone()),
                     replaced_run: None,
+                    followed_up: None,
                     run_from: None,
                     wake_owed: false,
                     continuing_until: None,
@@ -894,11 +902,9 @@ impl Inner {
                 )))
             }
             Err(CallError::Lost(reason)) => {
-                // It may have reached that computer; the next `watch` says, and
-                // when it did not, the earlier run is that computer's word.
-                if let Some(record) = self.records.lock().await.get_mut(id.as_str()) {
-                    record.follow_up_unanswered();
-                }
+                // It may have reached that computer, which only an answer to a new
+                // question says.
+                self.ask_again(host, id.clone());
                 self.persist_id(id.as_str()).await;
                 Err(SubagentError::Conflict(format!(
                     "lost the link to {name} while it took the follow-up ({reason}); \
@@ -906,6 +912,46 @@ impl Inner {
                 )))
             }
         }
+    }
+
+    /// Asks `host` how `id` is doing, beside whatever was asked before.
+    fn ask_again(self: &Arc<Self>, host: HostId, id: SubagentId) {
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let asked = Instant::now();
+            let params = json!(RemoteWatch {
+                subagent_ids: vec![id],
+            });
+            // A link that dropped asks for everything again once it is back.
+            if let Ok(answer) = inner.call(&host, "watch", params, WATCH_TIMEOUT).await {
+                inner.apply_watched(answer, asked).await;
+            }
+        });
+    }
+
+    /// Takes the answer to a `watch` that was `asked` then.
+    async fn apply_watched(&self, answer: Value, asked: Instant) {
+        let Ok(watched) = serde_json::from_value::<RemoteWatched>(answer) else {
+            return;
+        };
+        for state in watched.subagents {
+            if self.hears(&state.view.subagent_id, asked).await {
+                self.apply_remote_state(state).await;
+            }
+        }
+        for id in watched.missing {
+            if self.hears(&id, asked).await {
+                self.missing_there(&id).await;
+            }
+        }
+    }
+
+    /// [`Record::hears`] of the record `id`.
+    async fn hears(&self, id: &SubagentId, asked: Instant) -> bool {
+        let mut records = self.records.lock().await;
+        records
+            .get_mut(id.as_str())
+            .is_some_and(|record| record.hears(asked))
     }
 
     /// Stops a subagent nested in a child on another computer, there.
@@ -1384,7 +1430,8 @@ async fn connect(peer: &Peer, dial: &RemoteDial) -> Result<Client, String> {
 /// What an answer on the link is for.
 enum Waiter {
     Call(oneshot::Sender<Result<Value, CallError>>),
-    Watch,
+    /// When it was asked.
+    Watch(Instant),
     OwedStop(SubagentId),
 }
 
@@ -1401,6 +1448,8 @@ async fn resync(
         return Err("the daemon is stopping".into());
     };
     this.set_reachable(host, true).await;
+    // Before the records are read: a follow-up can come in between.
+    let asked = Instant::now();
     let (watch, owed) = this.follow_ids(host).await;
     drop(this);
     let mut first: Vec<(&'static str, Value, Waiter)> = Vec::new();
@@ -1409,7 +1458,7 @@ async fn resync(
             subagent_ids: watch,
         })
         .unwrap_or(Value::Null);
-        first.push(("watch", params, Waiter::Watch));
+        first.push(("watch", params, Waiter::Watch(asked)));
     }
     for id in owed {
         first.push(("cancel", json!({ "subagent_id": id }), Waiter::OwedStop(id)));
@@ -1562,16 +1611,9 @@ async fn handle(
             Some(Waiter::Call(reply)) => {
                 let _ = reply.send(outcome.map_err(CallError::Refused));
             }
-            Some(Waiter::Watch) => {
-                let Ok(value) = outcome else { return None };
-                let Ok(watched) = serde_json::from_value::<RemoteWatched>(value) else {
-                    return None;
-                };
-                for state in watched.subagents {
-                    this.apply_remote_state(state).await;
-                }
-                for id in watched.missing {
-                    this.missing_there(&id).await;
+            Some(Waiter::Watch(asked)) => {
+                if let Ok(answer) = outcome {
+                    this.apply_watched(answer, asked).await;
                 }
             }
             Some(Waiter::OwedStop(subagent)) => match outcome {
@@ -1799,6 +1841,7 @@ mod tests {
                 run_grant: None,
                 sent_family: Some(family.to_owned()),
                 replaced_run: None,
+                followed_up: None,
                 run_from: None,
                 wake_owed: false,
                 continuing_until: None,
@@ -1981,12 +2024,13 @@ mod tests {
         assert!(view.result.is_none(), "{view:?}");
     }
 
-    /// Once Studio reported the follow-up's own run, an answer that never came does
-    /// not bring the earlier run's end back. Without such a report it does: the
-    /// follow-up may not have arrived.
+    /// The answer to a question from before the follow-up is about the run it
+    /// replaced, however late it comes: it ends nothing, also once nobody knows
+    /// whether the follow-up arrived. The answer to a later question is Studio's
+    /// word: without the new run, the follow-up never got there.
     #[tokio::test]
-    async fn a_lost_answer_does_not_undo_what_was_reported_of_the_new_run() {
-        for reported in [true, false] {
+    async fn an_answer_asked_for_before_the_follow_up_never_ends_it() {
+        for arrived in [true, false] {
             let grants = Arc::new(Grants::default());
             grants.allow("family-a");
             let manager = parent_computer(&grants).await;
@@ -2003,24 +2047,38 @@ mod tests {
                 approvals: Vec::new(),
                 nested: None,
             };
-            let ended = || report(first, SubagentState::Failed);
-            inner.apply_remote_state(ended()).await;
-            edit(&manager, &id, |record| record.replace_remote_run(None)).await;
-            if reported {
-                let second = first + chrono::Duration::seconds(1);
-                inner
-                    .apply_remote_state(report(second, SubagentState::Running))
-                    .await;
-            }
-            edit(&manager, &id, |record| record.follow_up_unanswered()).await;
-            // The answer to a `watch` from before the follow-up.
-            inner.apply_remote_state(ended()).await;
-            let expected = if reported {
-                SubagentState::Running
-            } else {
-                SubagentState::Failed
+            let answer = |state| {
+                json!(RemoteWatched {
+                    subagents: vec![state],
+                    missing: Vec::new()
+                })
             };
-            assert_eq!(manager.get(&id).await.unwrap().state, expected);
+            let ended = || report(first, SubagentState::Failed);
+            let state = async || manager.get(&id).await.expect("view").state;
+            inner.apply_remote_state(ended()).await;
+            let before = Instant::now();
+            edit(&manager, &id, |record| record.replace_remote_run(None)).await;
+
+            // The call timed out, and only then do the late answers come.
+            inner.apply_watched(answer(ended()), before).await;
+            let gone = json!(RemoteWatched {
+                subagents: Vec::new(),
+                missing: vec![id.clone()]
+            });
+            inner.apply_watched(gone, before).await;
+            inner.apply_remote_state(ended()).await;
+            assert_eq!(state().await, SubagentState::Starting);
+            let second = first + chrono::Duration::seconds(1);
+            if arrived {
+                let news = || report(second, SubagentState::Running);
+                inner.apply_remote_state(news()).await;
+                inner.apply_watched(answer(ended()), before).await;
+                inner.apply_watched(answer(news()), Instant::now()).await;
+                assert_eq!(state().await, SubagentState::Running);
+            } else {
+                inner.apply_watched(answer(ended()), Instant::now()).await;
+                assert_eq!(state().await, SubagentState::Failed);
+            }
         }
     }
 

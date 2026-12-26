@@ -253,6 +253,7 @@ export type * from "./InstructionRevision";
 export type * from "./InstructionSecretKind";
 export type * from "./InstructionSource";
 export type * from "./InstructionsRequest";
+export type * from "./InterruptedWorktree";
 export type * from "./IntervalUnit";
 export type * from "./IssueScope";
 export type * from "./Item";

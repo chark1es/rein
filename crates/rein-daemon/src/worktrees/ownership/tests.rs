@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use super::*;
 
 fn run(dir: &Path, args: &[&str]) {
@@ -593,7 +595,6 @@ fn a_row_without_the_token_knows_the_one_of_its_own_create() {
         common_dir: &common,
         branch: None,
         token: None,
-        restoring: None,
         minted: Some(Minted { from, by }),
     };
     let standing = |row: Claimant<'_>| row.present().map(|(standing, _)| standing);

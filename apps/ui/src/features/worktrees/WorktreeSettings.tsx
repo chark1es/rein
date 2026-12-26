@@ -32,6 +32,7 @@ import {
   inUseWorktrees,
   removeDescription,
   settledWorktrees,
+  UNSEEN_REASON,
   worktreePage,
   worktreeSettingsResource,
   worktreeSubline,
@@ -465,7 +466,10 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
       <ConfirmDialog
         open={forcing !== null}
         title={t("worktrees.force.title", { count: forceCount })}
-        description={forceRemoveDescription(threadNote)}
+        description={forceRemoveDescription(
+          threadNote,
+          forceable.some((item) => item.reason === UNSEEN_REASON),
+        )}
         confirmLabel={t("worktrees.force.button")}
         onOpenChange={(open) => {
           if (!open) setForcing(null);
