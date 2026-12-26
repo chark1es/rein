@@ -12,6 +12,7 @@ import type {
   AgentToolSettings,
   ApprovalDecision,
   ClientRequest,
+  CouncilSettings,
   HarnessKind,
   McpEnabledMatrix,
   OutsideAgentLevel,
@@ -483,6 +484,52 @@ export const agentToolsResource: ScopedResource<ToolSwitches> = {
           request: { type: "set_agent_tools_enabled", harness: key, enabled: next[key] },
         })) as ResponseBody,
       );
+    }
+    return stored;
+  },
+};
+
+/** One computer's council review; `council` is absent on a daemon that predates it. */
+export type CouncilValue = { council?: CouncilSettings; optIn?: boolean };
+
+function councilValue(response: ResponseBody): CouncilValue {
+  // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+  if (response.type !== "agent_tools") throw new Error(response.type);
+  const council = response.settings.council;
+  return council ? { council } : {};
+}
+
+/**
+ * The council review of one computer. Its seats name that computer's own
+ * generators and agents, so it is never edited together with another's. It is
+ * saved whole, on top of a fresh read: turning it off keeps the seats stored.
+ */
+export const councilResource: ScopedResource<CouncilValue> = {
+  id: "council",
+  supported: () => true,
+  read: async (client) =>
+    councilValue(
+      (await client.request({
+        type: "mcp",
+        request: { type: "agent_tools" },
+      })) as ResponseBody,
+    ),
+  write: async (client, next) => {
+    // i18n-ignore-next-line: only a computer that sent a council is written
+    if (!next.council) throw new Error("This computer has no council review.");
+    const stored = councilValue(
+      (await client.request({
+        type: "mcp",
+        request: {
+          type: "set_council_settings",
+          settings: next.council,
+          opt_in: next.optIn === true,
+        },
+      })) as ResponseBody,
+    );
+    if (stored.council?.enabled !== next.council.enabled) {
+      // i18n-ignore-next-line: a daemon that answers ok without storing it is a bug
+      throw new Error("The daemon did not store the council review settings.");
     }
     return stored;
   },

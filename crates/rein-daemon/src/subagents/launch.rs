@@ -190,7 +190,7 @@ impl SubagentManager {
                     match inner.requested(&parent, &request_id).await {
                         Some(id) => Ok(id),
                         None => inner
-                            .spawn(request, admission)
+                            .spawn(request, admission, super::SpawnPurpose::Delegation)
                             .await
                             .map(|view| view.subagent_id),
                     }

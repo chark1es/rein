@@ -19,6 +19,7 @@
 
 mod agents;
 mod capabilities;
+mod council;
 mod follow;
 mod followup;
 mod launch;
@@ -242,6 +243,13 @@ impl From<ManagerError> for SubagentError {
 #[derive(Clone)]
 pub struct SubagentManager {
     inner: Arc<Inner>,
+}
+
+/// Only the daemon can start a council reviewer. Ordinary delegation keeps
+/// the parent's model options and shows its context in progress updates.
+enum SpawnPurpose {
+    Delegation,
+    Council,
 }
 
 struct Inner {
@@ -666,7 +674,10 @@ impl SubagentManager {
         let manager = self.clone();
         let (tell, told) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let spawned = manager.inner.spawn(request, admission).await;
+            let spawned = manager
+                .inner
+                .spawn(request, admission, SpawnPurpose::Delegation)
+                .await;
             if let Err(Ok(view)) = tell.send(spawned) {
                 let view: SubagentView = view;
                 if let Err(error) = manager.cancel(&view.subagent_id).await {
@@ -1225,6 +1236,7 @@ impl Inner {
         self: &Arc<Self>,
         request: rein_protocol::SpawnSubagentRequest,
         admission: rein_mcp::provider::ToolAdmission,
+        purpose: SpawnPurpose,
     ) -> Result<SubagentView, SubagentError> {
         let task = request.task.trim().to_owned();
         if task.is_empty() {
@@ -1354,12 +1366,16 @@ impl Inner {
         )
         .await?;
         let model = child_model(request.model, &parent.model, same_harness);
-        let (reasoning_effort, fast) = child_options(
-            request.reasoning_effort,
-            request.fast,
-            (&parent.reasoning_effort, parent.fast),
-            same_harness,
-        );
+        let (reasoning_effort, fast) = match purpose {
+            SpawnPurpose::Delegation => child_options(
+                request.reasoning_effort,
+                request.fast,
+                (&parent.reasoning_effort, parent.fast),
+                same_harness,
+            ),
+            // A saved panel runs the same way regardless of who asks.
+            SpawnPurpose::Council => (None, false),
+        };
         // What the parent chose must be something this computer runs.
         self.check_target(&target, &model, chosen, reasoning_effort.as_deref(), fast)
             .await?;
@@ -1455,7 +1471,12 @@ impl Inner {
             agent_state: AgentState::Queued,
             progress: SubagentProgress::default(),
             budget,
-            context: request.context,
+            // The review work is already in the child's prompt. Keep it
+            // out of the record sent with each progress update.
+            context: match purpose {
+                SpawnPurpose::Delegation => request.context,
+                SpawnPurpose::Council => SubagentContext::None,
+            },
             credential,
             created_at: now,
             started_at: None,

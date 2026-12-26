@@ -566,7 +566,8 @@ switches. An older daemon sends no switch, and the page hides it.
 `ListServers`, `Upsert`, `Create`, `Update`, `Remove`, `SetEnabled`, `Import`, `ApplyImport`,
 `ResolveConflict`,
 `Share`, `Unshare`, `PendingApprovals`, `RespondApproval`, `ListTools`, `TestCall`,
-`ListOutsideAgents`, `RevokeOutsideAgent`, `AgentTools`, `SetAgentToolsEnabled`, `SetAgentCapability`, `SignIn`,
+`ListOutsideAgents`, `RevokeOutsideAgent`, `AgentTools`, `SetAgentToolsEnabled`, `SetAgentCapability`,
+`SetCouncilSettings`, `SignIn`,
 `FinishSignIn`, `SignOut`, and for MCP Apps
 `SetAppsEnabled`, `ReadAppDocument`, `GetAppTool`, `CallAppTool` and `ReadAppResource` (the last
 four name a thread and a tool call; its harness's scope applies. `ReadAppDocument` and `GetAppTool`
@@ -729,6 +730,76 @@ for your approval, and an approved change hands the widget over to it. A compute
 A widget is single lines of text: 40 characters for the title and the value, 120 for the detail, a
 percentage, and five rows of 32 characters a side. There is no field for a URL, script, image or
 action. Text that looks like a credential or hides characters is refused.
+
+### Council review
+
+**Council review** starts off on every computer. While it is off, agents see neither
+`rein__council_review` nor any instructions to run it.
+
+**When enabled**, run the council after each major piece of work, such as a complete feature
+or migration. Skip individual edits. **Always review the final changes before merging a PR.**
+If a review fails, address the findings and run a fresh round on the revised work. This is
+guidance for the agent. The tool does not merge the PR or enforce a branch protection rule.
+
+1. On the computer that will run the review, sign in to the coding agents you want to use.
+   For API models, add and test each model under **Settings → Providers → Text generators**.
+   Rein supports [Anthropic and OpenAI-compatible APIs](text-generation.md), including gateways
+   and local servers. Keep API keys in the generator settings.
+2. In **Settings → Sharing & access**, allow rein tools for the calling harness. Under
+   **Council review** on that computer, switch on **Let agents ask the council**. Use
+   **Add reviewer** to choose each generator or coding agent and its model. Set the passing
+   score from 1 to 10 (default 9) and click **Save**. Only then can a
+   [local full-access turn](#optional-tools-for-full-access-turns) use the tool.
+3. Ask the agent to call `rein__council_review` with the goal, the actual work (for example,
+   a diff) and relevant evidence in `work`. A PR number alone gives a text generator too
+   little to review. The tool rejects work over 96 KiB. Omit secrets and only submit material
+   you can share with every provider.
+
+For example, choose a Codex model, a Claude Code model and a saved local generator.
+The corresponding `AgentTools` response includes a setting like this, with the model
+names and generator ID from your computer.
+
+```json
+{
+  "council": {
+    "enabled": true,
+    "threshold": 9,
+    "reviewers": [
+      { "kind": "harness", "harness": "codex", "model": "gpt-5-codex" },
+      { "kind": "harness", "harness": "claude_code", "model": "opus" },
+      { "kind": "generator", "generator_id": "tg_019b6670d60070008a41aa407ce785d7" }
+    ]
+  }
+}
+```
+
+An example tool argument for a small change is
+
+```json
+{
+  "work": "Goal: accept exactly 10 MiB. Diff: - if size >= LIMIT { reject() }\n+ if size > LIMIT { reject() }\nTests cover LIMIT and LIMIT + 1."
+}
+```
+
+Each call starts one parallel round with the saved panel of 1–8 reviewers. Text generators
+get the submitted text and review instructions. Coding agents run as supervised
+[child threads](subagents.md) in the shared checkout with instructions to avoid edits and
+tool calls. They use the harness's default effort, with fast mode off. Each reviewer can
+incur provider charges. Allow room for all coding-agent reviewers under the active subagent
+limit in **Settings → Threads**. If reviews time out, send a smaller, self-contained diff
+or choose a faster model.
+
+Following [Theo's council skill](https://github.com/t3dotgg/tstack/blob/main/skills/council/SKILL.md),
+**every reviewer must meet or exceed the threshold**. Scores are never averaged. At 9/10,
+scores of 9, 10 and 8 fail. Read each reviewer's feedback in the result to see what to fix.
+A missing score, unusable feedback, provider error or 45-second timeout also fails the round, even
+if every other reviewer gives a 10. The result identifies the affected reviewer. Check
+the generator's API key and model, sign back in to the harness, or replace an unavailable
+reviewer in **Council review** before trying again.
+
+The structured result includes `verdict`, `passed`, `threshold` and `reviews` in the order you chose.
+Each reviewer has a `name`, `status` and either a whole-number `score` from 0 to 10 with
+`feedback`, or an `error` explaining why it couldn't give a score.
 
 ### Workflow tools (Labs)
 

@@ -45,9 +45,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 pub(crate) use crate::atomic_file::write_atomic;
 use crate::config::create_private_dir;
 
+mod council;
 mod dictation;
 mod enhance;
 mod voice_words;
+pub(crate) use council::{
+    COUNCIL_REVIEW_TIMEOUT, MAX_COUNCIL_WORK_BYTES, council_timeout, council_work,
+};
 pub use dictation::{DictationError, MAX_RECORDING_BYTES, TRANSCRIBE_TIMEOUT, audio_extension};
 pub use voice_words::CLEANUP_TIMEOUT;
 

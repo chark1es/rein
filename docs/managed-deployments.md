@@ -86,7 +86,7 @@ Each entry has a `value` and `locked`.
 | `agentTools.threadCoordination`, `agentTools.threadMoves` | `true` or `false` |
 | `agentTools.projectManagement`, `agentTools.environmentManagement` | `true` or `false` |
 | `agentTools.appAppearance`, `agentTools.homeWidgets` | `true` or `false` |
-| `agentTools.workflowActions` | `true` or `false` |
+| `agentTools.workflowActions`, `agentTools.councilReview` | `true` or `false` |
 
 Locking `network.access` to false disables the LAN and Tailscale listeners.
 The daemon refuses a non-loopback `--bind` at startup and ignores a non-loopback

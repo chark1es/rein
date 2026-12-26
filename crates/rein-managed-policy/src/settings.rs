@@ -76,6 +76,7 @@ const SPECS: &[Spec] = &[
     spec_of("agentTools.homeWidgets", Section::AgentTools, "home_widgets", Kind::Switch),
     spec_of("agentTools.issueActions", Section::AgentTools, "issue_actions", Kind::Switch),
     spec_of("agentTools.workflowActions", Section::AgentTools, "workflow_actions", Kind::Switch),
+    spec_of("agentTools.councilReview", Section::AgentTools, "council_review", Kind::Switch),
 ];
 
 /// The setting with this policy name.

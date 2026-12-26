@@ -7,6 +7,9 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Council review.** Choose a panel of coding agents and text generators under Settings →
+  Sharing & access. The optional [council tool](docs/mcp.md#council-review) returns each
+  reviewer's score and feedback and passes only when every reviewer meets your threshold.
 - **Connect more forges.** Settings → Forges takes Bitbucket Data Center servers, GitCafe and Cursor
   Origin, for pull requests, checks and comments. TanStack Source is there too as a private beta, off
   unless the daemon starts with `REIN_TANSTACK_SOURCE=1`. See

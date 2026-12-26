@@ -2741,6 +2741,7 @@ class MockDaemon {
     home_widgets: false,
     issue_actions: false,
     workflow_actions: false,
+    council: { enabled: false, threshold: 9, reviewers: [] },
   };
   private appearance: MachineAppearance = { color: null };
   private accountLimitsInterval: AccountLimitsInterval = "five_minutes";
@@ -6566,6 +6567,39 @@ class MockDaemon {
       }
       case "set_agent_capability": {
         this.agentTools = { ...this.agentTools, [request.capability]: request.enabled };
+        this.ok(id, { type: "agent_tools", settings: this.agentTools });
+        return;
+      }
+      case "set_council_settings": {
+        const { enabled, threshold, reviewers } = request.settings;
+        if (enabled && !request.opt_in && !this.agentTools.council?.enabled) {
+          this.err(
+            id,
+            "invalid_request",
+            "Council review was turned off elsewhere.",
+            "Cancel this edit and turn it on again to enable it.",
+          );
+          return;
+        }
+        const seats = new Set(reviewers.map((reviewer) => JSON.stringify(reviewer)));
+        if (
+          enabled &&
+          (!Number.isInteger(threshold) ||
+            threshold < 1 ||
+            threshold > 10 ||
+            reviewers.length < 1 ||
+            reviewers.length > 8 ||
+            seats.size !== reviewers.length)
+        ) {
+          this.err(
+            id,
+            "invalid_request",
+            "The council needs 1 to 8 different reviewers and a passing score from 1 to 10.",
+            "Change the panel and save again.",
+          );
+          return;
+        }
+        this.agentTools = { ...this.agentTools, council: request.settings };
         this.ok(id, { type: "agent_tools", settings: this.agentTools });
         return;
       }

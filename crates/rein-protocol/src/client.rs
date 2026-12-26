@@ -4832,6 +4832,15 @@ mod tests {
                 },
                 Admin,
             ),
+            (
+                ClientRequest::Mcp {
+                    request: crate::mcp::McpRequest::SetCouncilSettings {
+                        opt_in: false,
+                        settings: crate::mcp::CouncilSettings::default(),
+                    },
+                },
+                Admin,
+            ),
             // Both persist per-thread state, so a view-only device must not
             // be able to send them.
             (

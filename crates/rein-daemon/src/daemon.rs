@@ -1384,6 +1384,7 @@ impl DaemonBuilder {
                 Arc::clone(&fs),
                 Arc::clone(&worktrees),
             )
+            .with_council(Arc::clone(&text_generation))
             .with_schedules(Arc::clone(&schedules))
             .with_secret_requests(Arc::clone(&secret_requests)),
         ));
