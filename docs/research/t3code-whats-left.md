@@ -259,6 +259,8 @@ show more often. Paths are under `apps/ui/src/features`.
 
 **Missing**
 
+- The limit on subagents per thread (ADR-273) has no test for a new subagent on another computer at the limit,
+  for a start whose caller goes away, or for the words the agent reads.
 - The last fixes to live updates (#388) were merged without running the tests, and have none of their own: a
   subagent update before its list is read, switching computers on the Skills page, a note that changes or is
   deleted while you edit it, the same repository path on two forges, and a reconnect that is cut off.
