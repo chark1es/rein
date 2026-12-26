@@ -1,7 +1,7 @@
 //! Daemon assembly: builder, bound listeners and graceful shutdown.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rein_harness::Harness;
@@ -1210,20 +1210,24 @@ impl DaemonBuilder {
         manager.set_worktree_restored({
             let fs = Arc::clone(&fs);
             let worktrees = Arc::downgrade(&worktrees);
-            Arc::new(move |thread_id: rein_protocol::ThreadId, path: PathBuf| {
-                if let Err(error) = fs.allow_root(&path) {
-                    tracing::warn!(path = %path.display(), %error, "IDE root not authorised");
-                }
-                let Some(worktrees) = worktrees.upgrade() else {
-                    return;
-                };
-                tokio::spawn(async move {
-                    if let Some(path) = path.to_str() {
-                        worktrees.register_thread_worktree(&thread_id, path).await;
+            Arc::new(
+                move |thread_id: rein_protocol::ThreadId,
+                      checkout: crate::journal::ThreadCheckout| {
+                    let path = Path::new(&checkout.path);
+                    if path.is_dir()
+                        && let Err(error) = fs.allow_root(path)
+                    {
+                        tracing::warn!(path = %path.display(), %error, "IDE root not authorised");
                     }
-                    worktrees.invalidate_listing();
-                });
-            })
+                    let Some(worktrees) = worktrees.upgrade() else {
+                        return;
+                    };
+                    tokio::spawn(async move {
+                        worktrees.record_checkout(&thread_id, &checkout).await;
+                        worktrees.invalidate_listing();
+                    });
+                },
+            )
         });
         schedules.start();
 

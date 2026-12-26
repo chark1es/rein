@@ -60,7 +60,6 @@ impl Fixture {
             path,
             common_dir: &self.repo,
             token: TOKEN,
-            claimed: false,
             content,
             running: &|| in_use(path),
             before: &|_| Ok(()),
@@ -255,7 +254,6 @@ fn one_that_takes_the_place_during_the_look_stays() {
         path: &path,
         common_dir: &fixture.repo,
         token: TOKEN,
-        claimed: true,
         content: Content::GivenUp,
         running: &|| false,
         before: &swap,
@@ -266,36 +264,32 @@ fn one_that_takes_the_place_during_the_look_stays() {
     assert!(away.join("a.txt").is_file());
 }
 
-/// The claim of the folder stands in for the token only until there is a file:
-/// a person's own checkout on the same branch looks the same from then on.
+/// Without the token nothing says that a checkout is rein's, whatever it holds: not
+/// one that was killed before it got one, nor its registration alone.
 #[test]
-fn a_claim_proves_only_a_checkout_without_files() {
+fn a_checkout_without_the_token_is_never_removed() {
     let fixture = Fixture::new();
-    let claimed = |path: &Path| {
-        remove(&Removal {
-            path,
-            common_dir: &fixture.repo,
-            token: TOKEN,
-            claimed: true,
-            content: UNFINISHED,
-            running: &|| false,
-            before: &|_| Ok(()),
-        })
-    };
-    let unmarked = |path: &Path| std::fs::remove_file(admin(path).join(OWNER_MARKER));
-    let path = fixture.registered("killed");
-    unmarked(&path).expect("marker");
-    assert!(
-        fixture.remove(&path, UNFINISHED).is_err(),
-        "no proof at all"
-    );
-    claimed(&path).expect("killed before the token");
-    fixture.assert_gone(&path);
-
-    let path = fixture.whole("by-hand");
-    unmarked(&path).expect("marker");
-    assert!(matches!(claimed(&path), Err(Refusal::NotTheirs(_))));
-    assert!(path.join("a.txt").is_file());
+    for whole in [false, true] {
+        let name = if whole { "by-hand" } else { "killed" };
+        let path = if whole {
+            fixture.whole(name)
+        } else {
+            fixture.registered(name)
+        };
+        std::fs::remove_file(admin(&path).join(OWNER_MARKER)).expect("marker");
+        let refused = || {
+            for content in [UNFINISHED, Content::GivenUp] {
+                let refused = fixture.remove(&path, content).expect_err(name);
+                assert!(matches!(refused, Refusal::NotTheirs(_)), "{refused:?}");
+            }
+            assert!(fixture.registered_at(&path), "{name}");
+        };
+        refused();
+        assert!(path.join(".git").is_file());
+        assert_eq!(path.join("a.txt").is_file(), whole);
+        std::fs::remove_dir_all(&path).expect("rm -rf");
+        refused();
+    }
 }
 
 /// A sign that a checkout holds what git's own look does not find keeps it and

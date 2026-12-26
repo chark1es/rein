@@ -18,7 +18,9 @@ mod add;
 mod index_refresh;
 mod repack;
 
-pub(crate) use add::{CheckoutAt, add_worktree, checkout_at, common_of, names, populate_worktree};
+pub(crate) use add::{
+    CheckoutAt, add_worktree, checkout_at, common_of, is_unreadable, names, populate_worktree,
+};
 #[cfg(test)]
 pub(crate) use index_refresh::hold_swaps;
 pub(crate) use index_refresh::{

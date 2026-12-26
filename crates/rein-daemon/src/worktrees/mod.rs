@@ -591,7 +591,27 @@ impl WorktreeTracker {
             tracing::warn!(%path, "could not resolve a thread worktree for tracking");
             return;
         };
-        let (Some(repo), Some(path)) = (repo.to_str(), worktree.to_str()) else {
+        self.record(thread_id, &worktree, &repo, branch.as_deref())
+            .await;
+    }
+
+    /// Records the worktree that `thread_id` has as `checkout`, also while there is
+    /// nothing of it yet (ADR-264).
+    pub(crate) async fn record_checkout(
+        &self,
+        thread_id: &ThreadId,
+        checkout: &crate::journal::ThreadCheckout,
+    ) {
+        let common = PathBuf::from(&checkout.common_dir);
+        let repo = tokio::task::spawn_blocking(move || git::repo_of(&common)).await;
+        if let Ok(Some(repo)) = repo {
+            let (path, branch) = (Path::new(&checkout.path), checkout.branch.as_deref());
+            self.record(thread_id, path, &repo, branch).await;
+        }
+    }
+
+    async fn record(&self, thread_id: &ThreadId, path: &Path, repo: &Path, branch: Option<&str>) {
+        let (Some(repo), Some(path)) = (repo.to_str(), path.to_str()) else {
             return;
         };
         if let Err(error) = self
@@ -600,7 +620,7 @@ impl WorktreeTracker {
             .record(
                 path,
                 repo,
-                branch.as_deref(),
+                branch,
                 WorktreeOrigin::Thread,
                 thread_id.as_str(),
                 None,
@@ -2807,6 +2827,7 @@ fn verify_no_foreign_worktree(root: &Path, common: &Path, limit: Duration) -> Re
                 continue;
             }
             let Some(found) = git::checkout_at(&dir) else {
+                all &= !git::is_unreadable(&dir);
                 continue;
             };
             if found.common == git::norm(common) {

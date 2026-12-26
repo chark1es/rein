@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -119,7 +120,8 @@ where
 /// is at `dest` by then may be somebody's.
 ///
 /// `git read-tree` runs no checkout hook, neither from a folder nor from the
-/// config, and refuses to replace a file that somebody saved there. Never into
+/// config, and refuses to replace a file that somebody saved there, unless git
+/// ignores that one, as `git checkout` does. Never into
 /// submodules: with `submodule.recurse=true` git would enter ones this worktree
 /// does not have yet and fail (t3code #45839).
 pub(crate) fn populate_worktree(
@@ -137,6 +139,9 @@ pub(crate) fn populate_worktree(
     run_new_worktree_hooks(repo, dest, cancel, limit)
 }
 
+/// The first git that runs hooks named in its config (`hook.<name>.event`).
+const CONFIG_HOOKS_GIT: (u32, u32) = (2, 54);
+
 /// Runs the project's `post-checkout` hooks in the new worktree at `dest` the way
 /// `git worktree add` in `repo` does (githooks(5)): with the null ref, the commit
 /// and `1`, in the worktree. Fails when one does.
@@ -144,8 +149,8 @@ pub(crate) fn populate_worktree(
 /// The one in the hooks folder is started by git itself, by an alias: that works
 /// in every version, finds the shell on Windows, and gives the hook git's own
 /// environment without the `GIT_DIR` that `git hook run` sets in a linked
-/// worktree. Only that command runs the ones named in the config (git 2.54); it is
-/// given no folder, so each hook runs once.
+/// worktree. Only that command runs the ones named in the config, which git has
+/// since [`CONFIG_HOOKS_GIT`]; it is given no folder, so each hook runs once.
 fn run_new_worktree_hooks(
     repo: &Path,
     dest: &Path,
@@ -163,20 +168,11 @@ fn run_new_worktree_hooks(
             .and_then(super::into_text)
             .map(drop)
     };
-    let named = [
-        "config",
-        "--get-regexp",
-        r"^hook\..*\.event$",
-        "^post-checkout$",
-    ];
-    if super::run_with_timeout(dest, named, read).is_ok() {
+    let version = super::repack::git_version(dest).ok_or("could not read git's version")?;
+    if version >= CONFIG_HOOKS_GIT {
         let mut command = super::command(dest);
         command.args(["-c", super::NO_HOOKS, "hook", "run", "--ignore-missing"]);
-        match run(command.args(["post-checkout", "--"])) {
-            // An older git, which runs none of these.
-            Err(error) if error.contains("is not a git command") => {}
-            ran => ran?,
-        }
+        run(command.args(["post-checkout", "--"]))?;
     }
     // Git looks from the top of the checkout it adds from, where a relative
     // `core.hooksPath` leads. From a repository's own folder, that is its main one.
@@ -224,6 +220,21 @@ pub(crate) fn checkout_at(path: &Path) -> Option<CheckoutAt> {
         common,
         in_place,
     })
+}
+
+/// Whether [`checkout_at`] can have missed a checkout at `path`, since a file that
+/// would tell is there and cannot be read. A plain repository or submodule has no
+/// such file, and what a gitfile names may be gone.
+pub(crate) fn is_unreadable(path: &Path) -> bool {
+    let unreadable = |file: &Path| {
+        super::read_bounded_following(file).is_none()
+            && !matches!(file.symlink_metadata(), Err(error) if error.kind() == ErrorKind::NotFound)
+    };
+    let gitfile = path.join(".git");
+    unreadable(&gitfile)
+        || super::gitfile_target(&gitfile).is_some_and(|admin| {
+            unreadable(&admin.join("commondir")) || unreadable(&admin.join("gitdir"))
+        })
 }
 
 /// The common dir of the repository that the record `admin` is in.
@@ -399,6 +410,13 @@ mod tests {
         assert!(ran().iter().any(|line| line.starts_with("main's")));
         remove();
 
+        // Its own failure is one, whatever it says.
+        let fails = r#"sh -c 'echo "git: x is not a git command" >&2; exit 1'"#;
+        git(repo.path(), &["config", "hook.mine.command", fails]);
+        let failed = add(repo.path());
+        assert_eq!(failed.is_err(), known, "{failed:?}");
+        let _ = ran();
+        remove();
         git(repo.path(), &["config", "--remove-section", "hook.mine"]);
         write(repo.path(), &says("main's"), 0o644);
         add(repo.path()).expect("not executable");

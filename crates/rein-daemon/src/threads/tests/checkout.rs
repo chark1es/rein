@@ -190,11 +190,13 @@ async fn a_message_brings_a_removed_worktree_back() {
     let mut fixture = Fixture::new().await;
     let told = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = Arc::clone(&told);
-    fixture.manager.set_worktree_restored(Arc::new(
-        move |thread_id: ThreadId, path: std::path::PathBuf| {
-            seen.lock().unwrap().push((thread_id, path));
-        },
-    ));
+    fixture
+        .manager
+        .set_worktree_restored(Arc::new(move |thread_id, checkout| {
+            let path = std::path::PathBuf::from(checkout.path);
+            let begun = checkout.restoring.is_some();
+            seen.lock().unwrap().push((thread_id, path, begun));
+        }));
     fixture.clear();
     let missing = fixture
         .manager
@@ -221,7 +223,8 @@ async fn a_message_brings_a_removed_worktree_back() {
     assert_eq!(summary.branch.as_deref(), Some("feat/x"));
     assert_eq!(
         *told.lock().unwrap(),
-        [(fixture.thread_id.clone(), fixture.path.clone())]
+        [true, false].map(|begun| (fixture.thread_id.clone(), fixture.path.clone(), begun)),
+        "listed from the start of it"
     );
     fixture.manager.shutdown().await;
 }
@@ -1220,12 +1223,13 @@ impl WorktreeHook for Setups {
     }
 }
 
-/// A daemon killed at any step of a restore loses nothing: what it left goes, since
-/// nobody put anything into it, and the next message starts over on the branch
-/// git's dropped registration named. All of it is done once in the new checkout,
-/// the setup included, whether or not the startup sweep came first.
+/// A daemon killed at any step of a restore loses nothing, whether or not the startup
+/// sweep came first. Once git registered the worktree, no message and no sweep
+/// touches it, not even without anybody's file in it: a person decides. Before that,
+/// or once they removed it, the next message starts over on the branch git's dropped
+/// registration named, and all of it is done once, the setup included.
 #[tokio::test]
-async fn a_restore_killed_at_any_step_starts_over() {
+async fn a_restore_killed_at_any_step_removes_nothing() {
     for step in [
         "registration dropped",
         "folder made",
@@ -1258,6 +1262,15 @@ async fn a_restore_killed_at_any_step_starts_over() {
                 // One made again has another token.
                 crate::worktrees::ownership::token_of(&found.admin)
             });
+            if left.is_some() {
+                let registered = fixture.registered();
+                let shown = fixture.interrupted().await.expect(&case);
+                assert!(shown.reason.contains("nothing is in it but"), "{shown:?}");
+                assert_eq!(fixture.send().await, TurnStatus::Failed, "{case}");
+                assert_eq!(fixture.interrupted().await, Some(shown), "{case}");
+                assert_eq!(fixture.registered(), registered, "{case}");
+                fixture.clear();
+            }
             let missing = fixture.manager.missing_worktree(&fixture.thread_id).await;
             assert_eq!(
                 missing.expect(&case).restore,
@@ -1362,11 +1375,13 @@ async fn what_a_cut_short_restore_left_is_the_persons_to_decide_about() {
                 .expect_err("not shown");
             assert!(fixture.interrupted().await.is_some(), "{case}");
             assert_eq!(fixture.starts.get().len(), started, "{case}");
-            assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 0, "{case}");
+            assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1, "{case}");
 
             if use_it {
                 fixture.use_as_it_is(&left.identity).await.expect(&case);
-                assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1, "{case}");
+                assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 2, "{case}");
+                // From a second window: the same decision about the same checkout.
+                fixture.use_as_it_is(&left.identity).await.expect(&case);
             } else {
                 fixture.clear();
             }
@@ -1394,11 +1409,11 @@ async fn what_a_cut_short_restore_left_is_the_persons_to_decide_about() {
     }
 }
 
-/// A submodule's repository may hold commits that are nowhere else, so a checkout
-/// that was cut short after it had one is the person's to decide about, and one
-/// that was cut short before is made afresh.
+/// The person hears that a checkout has submodules, whose commits may be nowhere
+/// else. Used as it is, it is the thread's on the branch it is on by then, with
+/// nothing more done in it.
 #[tokio::test]
-async fn a_cut_short_restore_goes_only_while_it_has_no_submodule() {
+async fn a_cut_short_restore_says_that_it_has_submodules() {
     let library = worktree_repo();
     for step in ["checked out", "whole"] {
         let mut fixture = Fixture::new().await;
@@ -1407,29 +1422,29 @@ async fn a_cut_short_restore_goes_only_while_it_has_no_submodule() {
         fixture.clear();
         fixture.cut_short_at(step).await;
         let readme = fixture.path.join("library/README.md");
-        let left = fixture.interrupted().await;
-        assert_eq!(left.is_some(), step == "whole", "{step}: {left:?}");
-        if let Some(left) = left {
-            assert_eq!(left.reason, "contains submodules");
-            assert_eq!(fixture.send().await, TurnStatus::Failed);
-            git(&fixture.path, &["checkout", "-q", "-b", "mine"]);
-            std::fs::remove_file(&readme).expect("edit");
-            fixture.use_as_it_is(&left.identity).await.expect("used");
-            let checkout = fixture.meta(&fixture.thread_id).await.checkout;
-            let checkout = checkout.expect("record");
-            assert_eq!(checkout.branch.as_deref(), Some("mine"));
-        }
+        let left = fixture.interrupted().await.expect(step);
+        let cloned = left.reason == "contains submodules";
+        assert_eq!(cloned, step == "whole", "{step}: {left:?}");
+        assert_eq!(readme.is_file(), cloned, "{step}");
+        assert_eq!(fixture.send().await, TurnStatus::Failed);
+        git(&fixture.path, &["checkout", "-q", "-b", "mine"]);
+        let _ = std::fs::remove_file(&readme);
+        fixture.use_as_it_is(&left.identity).await.expect("used");
+        let checkout = fixture.meta(&fixture.thread_id).await.checkout;
+        let checkout = checkout.expect("record");
+        assert_eq!(checkout.branch.as_deref(), Some("mine"));
         assert_eq!(fixture.send().await, TurnStatus::Completed, "{step}");
-        assert_eq!(readme.is_file(), step == "checked out", "{step}");
+        assert!(!readme.exists(), "{step}");
         fixture.manager.shutdown().await;
     }
 }
 
 /// What somebody put into a checkout after the restore was killed is not the
 /// restore's to delete, nor is one git has locked: the turn fails and says what
-/// is there. Moved out or unlocked, the next message starts over. With a file git
-/// itself wrote, only its content tells. Used as it is, it is the thread's, also
-/// when the restore was killed before it could write its mark.
+/// is there. Moved out or unlocked, it is still theirs to remove, and the next
+/// message then starts over. With a file git itself wrote, only its content tells.
+/// Used as it is, it is the thread's, also when the restore was killed before it
+/// could write its mark.
 #[tokio::test]
 async fn a_half_made_checkout_somebody_wrote_to_stays() {
     type Change<'a> = &'a dyn Fn(&Fixture);
@@ -1511,10 +1526,8 @@ async fn a_half_made_checkout_somebody_wrote_to_stays() {
                     continue;
                 }
                 undo(&fixture);
-                if step == "registered" {
-                    // Git had written nothing yet, so this was somebody's too.
-                    let _ = std::fs::remove_file(fixture.path.join("README.md"));
-                }
+                assert_eq!(fixture.send().await, TurnStatus::Failed, "{case}");
+                fixture.clear();
                 assert_eq!(fixture.send().await, TurnStatus::Completed, "{case}");
                 let text = std::fs::read_to_string(fixture.path.join("work.txt"));
                 assert_eq!(text.expect("whole"), "work\n", "{case}");
@@ -1622,7 +1635,8 @@ async fn threads_that_share_a_folder_restore_it_once() {
     );
     source.expect("the source goes on");
     copy.expect("the fork goes on");
-    assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let told = told.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(told, 2, "begun and done, once");
     let source = fixture.meta(&fixture.thread_id).await;
     let fork = fixture.meta(&fork).await;
     assert_eq!(source.checkout, fork.checkout);
@@ -1633,6 +1647,115 @@ async fn threads_that_share_a_folder_restore_it_once() {
     for id in [&source.thread_id, &fork.thread_id] {
         assert_eq!(fixture.manager.missing_worktree(id).await, None);
     }
+    fixture.manager.shutdown().await;
+}
+
+/// What one of the threads that share a worktree recorded as done is done for all of
+/// them: a daemon killed between their records leaves no unfinished restore, of a
+/// checkout or of the choice to use one as it is.
+#[tokio::test]
+async fn a_restore_one_thread_recorded_as_done_is_done_for_its_forks() {
+    for chosen in [false, true] {
+        let mut fixture = Fixture::new().await;
+        let forked = fixture
+            .manager
+            .fork_thread_as(&fixture.thread_id, &fixture.turn_id, None)
+            .await;
+        let fork = forked.expect("fork").summary.thread_id;
+        fixture.clear();
+        // The source's record of the end is written, and the fork's is not.
+        if chosen {
+            fixture.cut_short_at("checked out").await;
+            let left = fixture.interrupted().await.expect("cut short");
+            fixture.manager.fail_append_after(1, "killed");
+            let used = fixture.use_as_it_is(&left.identity).await;
+            used.expect_err("killed between the two");
+        } else {
+            fixture.manager.fail_append_after(3, "killed");
+            let restored = fixture
+                .manager
+                .restore_worktree(&fixture.thread_id, RestoreChoice::default());
+            restored.await.expect_err("killed between the two");
+        }
+        let of = async |id: &ThreadId| fixture.meta(id).await.checkout.expect("record");
+        assert_eq!(of(&fixture.thread_id).await.restoring, None, "{chosen}");
+        assert!(of(&fork).await.restoring.is_some(), "{chosen}");
+        let admin = || {
+            let found = crate::worktrees::git::checkout_at(&fixture.path);
+            crate::worktrees::ownership::identity(&found.expect("checkout").admin)
+        };
+        let before = admin();
+
+        assert_eq!(fixture.manager.missing_worktree(&fork).await, None);
+        let again = fixture
+            .manager
+            .restore_worktree(&fork, RestoreChoice::default());
+        again.await.expect("it is done");
+        assert_eq!(admin(), before, "{chosen}: the same one");
+        assert_eq!(of(&fork).await, of(&fixture.thread_id).await, "{chosen}");
+        fixture.manager.shutdown().await;
+    }
+}
+
+/// The claim of a folder says which restore used it last, not what is in it now.
+/// Another repository's worktree there is not the interrupted one, however alike it
+/// looks: nothing removes or marks it, with a file in it or without.
+#[tokio::test]
+async fn another_repositorys_worktree_in_a_cut_short_restores_place_stays() {
+    for saved in [false, true] {
+        let mut fixture = Fixture::new().await;
+        fixture.clear();
+        fixture.cut_short_at("registered").await;
+        let shown = fixture.interrupted().await.expect("cut short");
+        fixture.clear();
+        let other = worktree_repo();
+        let at = fixture.path.to_str().expect("path");
+        let add = ["worktree", "add", "-q", "--no-checkout", "-b", "feat/x", at];
+        git(other.path(), &add);
+        if saved {
+            std::fs::write(fixture.path.join("notes.md"), "mine").expect("save");
+        }
+        let found = crate::worktrees::git::checkout_at(&fixture.path).expect("theirs");
+        let theirs = crate::worktrees::ownership::identity(&found.admin).expect("identity");
+
+        assert_eq!(fixture.send().await, TurnStatus::Failed, "{saved}");
+        assert!(fixture.blocked().await.contains("something else is at"));
+        assert_eq!(fixture.interrupted().await, None, "{saved}");
+        for identity in [&shown.identity, &theirs] {
+            let used = fixture.use_as_it_is(identity).await;
+            used.expect_err("not the thread's");
+        }
+        assert_eq!(crate::worktrees::ownership::token_of(&found.admin), None);
+        let now = crate::worktrees::git::checkout_at(&fixture.path);
+        assert_eq!(now.as_ref(), Some(&found), "{saved}");
+        assert_eq!(fixture.path.join("notes.md").is_file(), saved);
+        fixture.manager.shutdown().await;
+    }
+}
+
+/// A choice is about the checkout that was shown. One somebody made by hand in its
+/// place, on the same branch, is not that one: the choice changes nothing, and the
+/// next message goes on there as in any such checkout.
+#[tokio::test]
+async fn a_choice_about_a_replaced_checkout_decides_nothing() {
+    let mut fixture = Fixture::new().await;
+    fixture.clear();
+    fixture.cut_short_at("checked out").await;
+    let shown = fixture.interrupted().await.expect("cut short");
+    fixture.clear();
+    let at = fixture.path.to_str().expect("path");
+    git(
+        fixture.repo.path(),
+        &["worktree", "add", "-q", at, "feat/x"],
+    );
+    let before = fixture.meta(&fixture.thread_id).await.checkout;
+    let used = fixture.use_as_it_is(&shown.identity).await;
+    let error = used.expect_err("another one").to_string();
+    assert!(error.contains("may not be the checkout"), "{error}");
+    let found = crate::worktrees::git::checkout_at(&fixture.path).expect("by hand");
+    assert_eq!(crate::worktrees::ownership::token_of(&found.admin), None);
+    assert_eq!(fixture.meta(&fixture.thread_id).await.checkout, before);
+    assert_eq!(fixture.send().await, TurnStatus::Completed);
     fixture.manager.shutdown().await;
 }
 

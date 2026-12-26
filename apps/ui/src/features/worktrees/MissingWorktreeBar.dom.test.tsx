@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { GitActionsApi } from "@/features/git-actions/store";
 import type { GitThreadStatus, MissingWorktree, ThreadSummary, WorktreeRestore } from "@/gen";
-import "@/lib/i18n";
+import { i18n } from "@/lib/i18n";
 
 const moved = vi.hoisted(() => ({ ids: [] as string[] }));
 vi.mock("@/features/threads/extras", () => ({
@@ -15,7 +15,7 @@ vi.mock("@/features/threads/extras", () => ({
 
 import { MissingWorktreeBar } from "./MissingWorktreeBar";
 import { noteMissingWorktree } from "./missingWorktree";
-import { UNSEEN_REASON } from "./worktreeStore";
+import { UNSEEN_REASON } from "./unseenReason";
 
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 
@@ -163,8 +163,9 @@ describe("MissingWorktreeBar", () => {
       const { container } = show(api());
       expect(screen.getByText(/isn’t finished/)).toBeTruthy();
       expect(container.textContent).toContain("has uncommitted changes (.env)");
-      expect(container.textContent).toContain("git submodule update --init");
+      expect(container.textContent).toContain("project’s own files, submodules");
       expect(container.textContent).toContain("setup");
+      expect(container.textContent).toContain("git status");
       expect(container.textContent).not.toMatch(/was removed|older app/);
       const names = screen.getAllByRole("button").map((button) => button.textContent);
       expect(names).toEqual(["Move to project…", "Remove anyway", "Use it as it is"]);
@@ -188,7 +189,9 @@ describe("MissingWorktreeBar", () => {
       show(git);
       click("Remove anyway");
       expect(git.removeWorktreeAnyway).not.toHaveBeenCalled();
-      expect(await confirm()).toContain("Everything in /w/feat-x is deleted");
+      const words = await confirm();
+      expect(words).toContain("Everything in /w/feat-x is deleted");
+      expect(words).toContain("checks feat/x out afresh");
       expect(await screen.findByRole("button", { name: "Restore now" })).toBeTruthy();
       expect(git.removeWorktreeAnyway).toHaveBeenCalledExactlyOnceWith("/w/feat-x", "one");
       expect(git.restoreWorktree).not.toHaveBeenCalled();
@@ -207,10 +210,12 @@ describe("MissingWorktreeBar", () => {
       click("Remove anyway");
       expect(await confirm()).not.toContain("could not look");
       await waitFor(() => expect(git.status).toHaveBeenCalledTimes(1));
-      await waitFor(async () =>
-        expect((await screen.findByRole("alertdialog")).textContent).toContain(UNSEEN_REASON),
+      await waitFor(() =>
+        expect(screen.getByRole("alertdialog").textContent).toContain(UNSEEN_REASON),
       );
-      await confirm();
+      // The thread pane does not load the texts of Settings: a key would show.
+      expect(i18n.hasResourceBundle("en", "settings")).toBe(false);
+      expect(await confirm()).not.toMatch(/worktrees?\.\w+/i);
       expect((await screen.findByRole("alert")).textContent).toBe("is locked; unlock it first");
       expect(git.removeWorktreeAnyway.mock.calls).toEqual([
         ["/w/feat-x", "one"],

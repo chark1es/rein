@@ -16,7 +16,7 @@ import {
   useMissingWorktree,
   useRestoreAttempt,
 } from "./missingWorktree";
-import { UNSEEN_REASON } from "./worktreeStore";
+import { UNSEEN_REASON } from "./unseenReason";
 
 /**
  * The strip above the composer of a thread whose worktree was removed
@@ -38,7 +38,6 @@ export function MissingWorktreeBar({
   git?: GitActionsApi;
 }) {
   const { t } = useTranslation("thread");
-  const { t: settings } = useTranslation("settings");
   const machine = useApp((state) => state.focus);
   const git = useMemo(() => gitOverride ?? gitActionsApi(machine), [gitOverride, machine]);
   const threadId = summary.thread_id;
@@ -165,7 +164,7 @@ export function MissingWorktreeBar({
             </button>
             <button
               type="button"
-              className="q-resume-act primary"
+              className="q-resume-act"
               disabled={restoring}
               onClick={() =>
                 void attemptTo(() => git.restoreWorktree(threadId, null, interrupted.identity))
@@ -180,8 +179,11 @@ export function MissingWorktreeBar({
         open={removing?.threadId === threadId}
         title={t("missingWorktree.removeTitle")}
         description={joinSentences([
-          removing?.unseen ? settings("worktrees.force.unseen") : "",
-          t("missingWorktree.removeDescription", { path: removing?.path ?? missing.path }),
+          removing?.unseen ? t("missingWorktree.unseen") : "",
+          t("missingWorktree.removeDescription", {
+            path: removing?.path ?? missing.path,
+            branch: missing.branch ?? "",
+          }),
         ])}
         confirmLabel={t("missingWorktree.removeAnyway")}
         onOpenChange={(open) => {

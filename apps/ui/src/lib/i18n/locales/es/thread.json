@@ -662,11 +662,12 @@
     "restoring": "Restaurando…",
     "move": "Mover a proyecto…",
     "interruptedTitle": "El worktree de este hilo está sin terminar.",
-    "interrupted": "La extracción se interrumpió y rein no ha tocado lo que hay allí: {{reason}}. Si lo usas tal como está, rein no ejecuta nada más en él. Pueden faltar los submódulos, lo que crea el hook de checkout y la configuración del proyecto: ejecuta allí tú mismo git submodule update --init y la configuración.",
+    "interrupted": "La extracción se interrumpió y rein no ha tocado lo que hay allí: {{reason}}. Si lo usas tal como está, rein no ejecuta nada más en él. Pueden faltar algunos archivos del propio proyecto, los submódulos, lo que crea el hook de checkout y la configuración del proyecto: compruébalo allí con git status antes de enviar.",
     "useAsItIs": "Usar tal como está",
     "removeAnyway": "Quitar de todos modos",
     "removeTitle": "¿Quitar este worktree de todos modos?",
-    "removeDescription": "Se elimina todo lo que hay en {{path}}, incluidos los archivos ignorados, los submódulos y los commits que no están en ninguna rama. Su rama se conserva y tu próximo mensaje la vuelve a extraer desde cero. No se puede deshacer."
+    "removeDescription": "Se elimina todo lo que hay en {{path}}, incluidos los archivos ignorados, los submódulos y los commits que no están en ninguna rama. Sus ramas se conservan y tu próximo mensaje vuelve a extraer {{branch}} desde cero. No se puede deshacer.",
+    "unseen": "rein no pudo revisarlo todo; si dentro hay un worktree de otro repositorio, se perdería también."
   },
   "message": {
     "copy": "Copiar mensaje",

@@ -74,8 +74,8 @@ All notable changes to rein are recorded here. The format follows
   same folder, with its submodules and the project's setup actions. A strip above the composer says the
   worktree is gone and offers **Restore now**. When the branch was deleted but its last commit is still in
   the repository, it offers **Recreate branch**. rein never takes another worktree for the thread's. If a
-  crash cuts a restore short, the next message starts over. When the folder holds files git did not write, rein
-  touches nothing in it, and you choose: **Use it as it is**, **Remove anyway** or **Move to project**. Threads from
+  crash cuts a restore short, rein touches nothing in the folder, and you choose: **Use it as it is**,
+  **Remove anyway** or **Move to project**. Threads from
   older versions go on in their worktrees, also after you moved the repository and ran `git worktree repair`,
   and so do their forks and side chats.
 

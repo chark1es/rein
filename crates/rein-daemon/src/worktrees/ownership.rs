@@ -242,11 +242,9 @@ impl std::fmt::Display for Refusal {
 /// How the checkout that is to go is told from another one.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Whose<'a> {
-    /// By the token rein wrote for it. With `claimed`, the claim of its folder
-    /// names the token as well: a create or restore that was killed between
-    /// git's registration and the token left one without, which is known by
-    /// that while there is no file in it yet.
-    Token { token: &'a str, claimed: bool },
+    /// By the token rein wrote for it. One without a token is not known to be
+    /// anybody's.
+    Token(&'a str),
     /// A person picked it in Settings, when its registration had this
     /// [`identity`]. `None` when that could not be read then.
     Picked(Option<&'a str>),
@@ -489,31 +487,10 @@ impl Delete<'_> {
     pub(crate) fn still_theirs(&self) -> Result<(), Refusal> {
         let token = token_of(self.admin);
         let theirs = match self.whose {
-            Whose::Token {
-                token: wanted,
-                claimed,
-            } => match &token {
-                Some(token) => token == wanted,
-                None => claimed && !has_index(self.admin) && only_gitfile(self.folder),
-            },
+            Whose::Token(wanted) => token.as_deref() == Some(wanted),
             Whose::Picked(picked) => picked.is_some() && identity(self.admin).as_deref() == picked,
         };
         if !theirs {
-            if let Whose::Token { claimed: true, .. } = self.whose
-                && token.is_none()
-                && !has_index(self.admin)
-            {
-                // Rein's, as far as the claim goes, and files that are not.
-                let entries = std::fs::read_dir(self.folder).into_iter().flatten();
-                let files = entries
-                    .flatten()
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .filter(|name| name != ".git");
-                return Err(Refusal::Holds {
-                    reason: "it holds files that rein did not write".to_owned(),
-                    files: files.collect(),
-                });
-            }
             return Err(Refusal::NotTheirs(
                 match token {
                     Some(_) => "git's record of it is another worktree's",
@@ -558,8 +535,6 @@ pub(crate) struct Removal<'a> {
     /// The repository, for a registration whose folder is gone.
     pub(crate) common_dir: &'a Path,
     pub(crate) token: &'a str,
-    /// See [`Whose::Token`].
-    pub(crate) claimed: bool,
     pub(crate) content: Content<'a>,
     pub(crate) running: &'a dyn Fn() -> bool,
     /// Runs once every check passed, before anything is deleted, with the
@@ -573,10 +548,7 @@ pub(crate) struct Removal<'a> {
 pub(crate) fn remove(ask: &Removal<'_>) -> Result<(), Refusal> {
     let path = ask.path;
     let left_behind = || {
-        let theirs = |admin: &Path, _: bool| match token_of(admin) {
-            Some(token) => token == ask.token,
-            None => ask.claimed && !has_index(admin),
-        };
+        let theirs = |admin: &Path, _: bool| token_of(admin).as_deref() == Some(ask.token);
         forget(ask.common_dir, path, &theirs, ask.content, ask.before)
     };
     match path.symlink_metadata() {
@@ -585,10 +557,6 @@ pub(crate) fn remove(ask: &Removal<'_>) -> Result<(), Refusal> {
         Ok(_) => {}
     }
     let Some(found) = git::checkout_at(path) else {
-        // The folder a create or restore made before git ran, or emptied last.
-        if ask.claimed && std::fs::remove_dir(path).is_ok() {
-            return left_behind();
-        }
         return Err(Refusal::NotTheirs(
             "what is there is not a checkout of its repository".to_owned(),
         ));
@@ -597,10 +565,7 @@ pub(crate) fn remove(ask: &Removal<'_>) -> Result<(), Refusal> {
         admin: &found.admin,
         path,
         folder: path,
-        whose: Whose::Token {
-            token: ask.token,
-            claimed: ask.claimed,
-        },
+        whose: Whose::Token(ask.token),
         content: ask.content,
         running: ask.running,
         own_lock: false,
