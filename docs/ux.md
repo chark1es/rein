@@ -367,6 +367,14 @@ terminal.
   it. Next means the rows after it as the sidebar shows them, then the rows above it, skipping
   settled and snoozed threads; with nothing left it opens a new draft. A failed settle stays put.
   On a phone the settled thread stays on screen; it does not move on.
+- **Return to a thread.** `⌘⌥R` (`Ctrl+Alt+R` on Windows and Linux) switches to the last
+  thread you visited across connected computers. Press it again to switch back. The command
+  palette puts your recent visits first, ahead of background activity.
+- **Model defaults.** In **Settings → Threads → New threads**, choose a default model for the
+  current computer. In a new thread's model picker, save a different model for a project.
+  Rein tries the project choice first, then the computer choice, then an optional fallback.
+  **Automatic** follows the harness. A manual selection wins for that draft. Defaults and the
+  order of favorite models are saved on this device.
 - **Find in thread.** `⌘F` in the conversation opens a find bar that searches every loaded
   message, plan and tool call, including rows scrolled out of view and folded tool output (the
   matching call opens while find is on it, even with tool calls hidden). `↵` and `⇧↵` step through

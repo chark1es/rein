@@ -3,7 +3,7 @@ import { useSyncExternalStore } from "react";
 import { isModelPlaceholder } from "@/lib/models";
 
 /**
- * Starred models, on this device only: the model picker's Favorites tab, in
+ * Starred models, on this device only: the model picker's Favorites tab, initially in
  * the order they were starred. The first nine get Ctrl/Cmd+1…9 while the
  * picker is open.
  *
@@ -64,6 +64,18 @@ export function toggleFavorite(provider: string, model: string): void {
       ? list.filter((entry) => !(entry.provider === provider && entry.model === model))
       : [...list, { provider, model }],
   );
+}
+
+/** Keep the same order in the picker and its numbered shortcuts. */
+export function moveFavorite(entry: ModelFavorite, step: -1 | 1) {
+  const list = read().slice();
+  const index = list.findIndex(
+    (row) => row.model === entry.model && row.provider === entry.provider,
+  );
+  if (index < 0 || !list[index + step]) return;
+  list.splice(index, 1);
+  list.splice(index + step, 0, entry);
+  write(list);
 }
 
 export function useModelFavorites(): readonly ModelFavorite[] {

@@ -82,6 +82,7 @@ import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
 import type { PullRequestStart } from "@/lib/pullStart";
+import { forgetVisits, rememberVisit, renameVisit } from "@/lib/recentThreads";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
 import { composerShown } from "@/lib/shownComposers";
 import { tellComputerNamed } from "@/lib/store/computerNamed";
@@ -837,6 +838,7 @@ export function navigate(
     },
   });
   if (route.kind === "thread") {
+    rememberVisit(route.threadId, state.focus);
     markOpened(route.threadId);
     void ensureThread(route.threadId);
     trimOpened();
@@ -1045,6 +1047,7 @@ function markOpened(threadId: ThreadId): void {
  * when it comes to the front again.
  */
 function renameOpened(tempId: ThreadId, threadId: ThreadId, key: MachineKey | null = null): void {
+  renameVisit(tempId, threadId, key ?? getState().focus);
   const entry = key === null ? undefined : background.get(key);
   const opened = entry ? entry.opened : openedOrder;
   const warm = entry ? entry.warm : warmOnly;
@@ -2513,7 +2516,10 @@ export function startConnection(): void {
           layout: { ...state.ui.layout, view },
         },
       });
-      if (route.kind === "thread") void ensureThread(route.threadId);
+      if (route.kind === "thread") {
+        rememberVisit(route.threadId, state.focus);
+        void ensureThread(route.threadId);
+      }
     });
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     media.addEventListener("change", () => {
@@ -3985,6 +3991,7 @@ function forgetParked(): void {
 
 /** Test hook: every background computer goes, and the bookkeeping starts over. */
 export function resetMachinesForTests(): void {
+  forgetVisits();
   for (const key of [...background.keys()]) dropBackground(key);
   frontReady = null;
   frontSettled = false;
