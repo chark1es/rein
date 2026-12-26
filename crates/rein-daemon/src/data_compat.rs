@@ -246,13 +246,15 @@ mod tests {
         assert!(said.contains("-wal"), "{said}");
 
         // A journal whose first page lost everything after its header.
-        let garbled = dir.path().join("events.db");
-        let store = rein_core::SqliteEventStore::connect(&garbled)
-            .await
-            .unwrap();
+        // Written beside the original: a `-wal` still there would hold the
+        // page, and SQLite would rightly recover it.
+        let whole = dir.path().join("whole.db");
+        let store = rein_core::SqliteEventStore::connect(&whole).await.unwrap();
         store.reader().close().await;
         store.pool().close().await;
-        let mut bytes = std::fs::read(&garbled).unwrap();
+        let garbled = dir.path().join("events.db");
+        let mut bytes = std::fs::read(&whole).unwrap();
+        bytes.resize(bytes.len().max(4096), 0xff);
         bytes[100..4096].fill(0xff);
         std::fs::write(&garbled, bytes).unwrap();
         let said = refusal(&garbled).await;
