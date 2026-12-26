@@ -345,9 +345,7 @@ function ShellLayout() {
           <>
             <DemoBanner />
             {surface ? <OfflineBanner needsPersonOnly /> : null}
-            {noComputer ? null : (
-              <PhoneReconnectToast threadsOnScreen={!surface && !drafting} />
-            )}
+            {noComputer ? null : <PhoneReconnectToast threadsOnScreen={!surface && !drafting} />}
           </>,
         )}
         {guard("app-update", updating, <AppUpdateRestartDialog />, () =>

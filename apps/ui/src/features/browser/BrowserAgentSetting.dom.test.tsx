@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrowserAgentSettings, ClientRequest } from "@/gen";
 
@@ -109,16 +109,17 @@ describe("Labs → Agent browser access", () => {
     client.start();
     daemon.device = client;
     render(<BrowserAgentSetting />);
-    await vi.waitFor(() => expect(theSwitch().getAttribute("aria-checked")).toBe("false"));
+    // Off is also how it looks while loading: wait until it was read.
+    await waitFor(() => expect(theSwitch().hasAttribute("data-disabled")).toBe(false));
+    expect(theSwitch().getAttribute("aria-checked")).toBe("false");
     const before = computer.live();
     // The socket drops; the phone turns access on before this desktop is back.
     await act(async () => {
       before?.drop();
       computer.setAccess(true);
     });
-    await act(async () => {
-      await vi.waitFor(() => expect(theSwitch().getAttribute("aria-checked")).toBe("true"));
-    });
+    // Not inside `act`, which holds back every render until it ends.
+    await waitFor(() => expect(theSwitch().getAttribute("aria-checked")).toBe("true"));
     // The new connection hears the next change, too.
     await act(async () => {
       computer.setAccess(false);

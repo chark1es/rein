@@ -12,7 +12,7 @@ const LOOPBACK_WS = /^ws:\/\/127\.0\.0\.1:\d+\/ws$/;
  * next to nothing, so a daemon that restarts is found again within seconds
  * rather than after the 15 s a network client may wait.
  */
-const LOCAL_RECONNECT: ClientOptions["reconnect"] = { baseMs: 100, maxMs: 3_000 };
+const LOCAL_RECONNECT = { baseMs: 100, maxMs: 3_000 } satisfies ClientOptions["reconnect"];
 
 /**
  * One connection to the desktop's own daemon, at the address the shell
