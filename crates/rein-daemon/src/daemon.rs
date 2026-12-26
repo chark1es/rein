@@ -3256,7 +3256,9 @@ mod tests {
     /// The first start after an update from a version that recorded no worktree
     /// token (ADR-264): a file rewind the old daemon died in is rolled back, and
     /// a watch with news starts a turn in the thread's worktree at once. Both
-    /// know it for the thread's own by then.
+    /// know it for the thread's own by then. A rewind that was interrupted in a
+    /// worktree which was then removed is never put back in the one that comes in its
+    /// place.
     #[tokio::test]
     async fn an_older_threads_worktree_is_known_before_anything_at_startup_asks() {
         use crate::pr_links::{StoredPrWatch, tests as pull_requests};
@@ -3364,15 +3366,17 @@ mod tests {
 
         // The old daemon died before the rewind was committed.
         std::fs::write(path.join("README.md"), "after\n").expect("edit");
-        let prepared = crate::rewind::prepare_restore(
-            &daemon.fs.snapshots(),
-            &path,
-            &thread_id,
-            std::slice::from_ref(&created.turn_id),
-        )
-        .expect("prepare");
-        crate::rewind::apply_restore(&prepared).expect("apply");
-        drop(prepared);
+        let interrupted_rewind = |daemon: &Daemon| {
+            let prepared = crate::rewind::prepare_restore(
+                &daemon.fs.snapshots(),
+                &path,
+                &thread_id,
+                std::slice::from_ref(&created.turn_id),
+            )
+            .expect("prepare");
+            crate::rewind::apply_restore(&prepared).expect("apply");
+        };
+        interrupted_rewind(&daemon);
         let readme = || std::fs::read_to_string(path.join("README.md")).expect("readme");
         assert_eq!(readme(), "hello\n");
         stop(daemon).await;
@@ -3404,11 +3408,47 @@ mod tests {
         let daemon = start().await;
         assert_eq!(readme(), "after\n", "the rewind is rolled back");
         assert!(crate::rewind::pending_restore_ids(&daemon.fs.snapshots()).is_empty());
-        let ended = ended(&daemon, &thread_id, 2).await;
-        assert_eq!(ended[1], rein_protocol::TurnStatus::Completed);
+        let turns = ended(&daemon, &thread_id, 2).await;
+        assert_eq!(turns[1], rein_protocol::TurnStatus::Completed);
         let after = daemon.manager.thread_meta(&thread_id).await.expect("meta");
         assert!(before.worktree_identity.is_some());
         assert_eq!(after.worktree_identity, before.worktree_identity);
+
+        // It dies in another rewind, and the worktree is removed before the next start.
+        daemon.manager.note_checkout(&thread_id).await;
+        interrupted_rewind(&daemon);
+        assert_eq!(readme(), "hello\n");
+        stop(daemon).await;
+        git(&["worktree", "remove", path.to_str().expect("path")]);
+        let daemon = start().await;
+        let pending =
+            |daemon: &Daemon| crate::rewind::pending_restore_ids(&daemon.fs.snapshots()).len();
+        assert_eq!(pending(&daemon), 1, "kept while the worktree is away");
+        let sent = daemon
+            .manager
+            .send_message(&thread_id, "go on".into(), Vec::new());
+        sent.await.expect("send");
+        let turns = ended(&daemon, &thread_id, 3).await;
+        assert_eq!(turns[2], rein_protocol::TurnStatus::Completed);
+        assert_eq!(pending(&daemon), 0, "not for the new checkout");
+        let restores = std::fs::read_dir(daemon.fs.snapshots().restores_dir()).expect("restores");
+        let kept: Vec<_> = restores.map(|entry| entry.expect("entry").path()).collect();
+        let [kept] = &kept[..] else {
+            panic!("{kept:?}");
+        };
+        let events = daemon.manager.replay_global_since(0).await.expect("events");
+        assert!(events.iter().any(|wire| matches!(
+            &wire.event,
+            rein_protocol::Event::Error { message, .. }
+                if message.contains(&kept.display().to_string())
+        )));
+
+        // What is written there since is nobody's to put back.
+        std::fs::write(path.join("README.md"), "newer\n").expect("edit");
+        stop(daemon).await;
+        let daemon = start().await;
+        assert_eq!(readme(), "newer\n", "the old rewind is not applied");
+        assert!(kept.is_file());
         stop(daemon).await;
     }
 

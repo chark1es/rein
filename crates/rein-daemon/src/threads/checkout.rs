@@ -319,9 +319,13 @@ impl Inner {
             let Some(checkout) = other.and_then(|other| other.taking_over(&leaving)) else {
                 continue;
             };
-            let before = record.meta.checkout.replace(checkout);
+            let meta = &mut record.meta;
+            let before = (
+                meta.checkout.replace(checkout),
+                meta.worktree_identity.take(),
+            );
             if let Err(error) = self.journal.upsert_thread(&record.meta).await {
-                record.meta.checkout = before;
+                (record.meta.checkout, record.meta.worktree_identity) = before;
                 return Err(ManagerError::Internal(error.to_string()));
             }
         }
@@ -486,6 +490,7 @@ impl Inner {
             }
             Look::Begin(checkout) => checkout,
         };
+        self.set_rewinds_aside(path, &thread_id).await?;
         // Before anything changes: a daemon killed from here on still knows
         // the branch, which git's registration alone may have named, and that
         // what is there was cut short. So a record that cannot be written stops
@@ -552,6 +557,48 @@ impl Inner {
             tokio::spawn(async move {
                 inner.run_worktree_setup(hook, &target, &thread_id).await;
             });
+        }
+        Ok(())
+    }
+
+    /// Before the removed worktree at `path` is checked out again: a file rewind that
+    /// was interrupted in the old one is never put back in the new one. The thread it
+    /// was for says where its journal is.
+    async fn set_rewinds_aside(
+        &self,
+        path: &Path,
+        thread_id: &ThreadId,
+    ) -> Result<(), RestoreError> {
+        let Some(store) = self.snapshots.get().cloned() else {
+            return Ok(());
+        };
+        let (at, first) = (path.to_owned(), thread_id.clone());
+        let aside =
+            tokio::task::spawn_blocking(move || crate::rewind::set_aside(&store, &at, &first))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+                .map_err(|error| {
+                    RestoreError::early(format!(
+                        "the journal of an interrupted file rewind could not be set aside: {error}"
+                    ))
+                })?;
+        for (thread_id, kept) in aside {
+            let Ok(handle) = self.handle(&thread_id).await else {
+                continue;
+            };
+            let said = Event::Error {
+                thread_id: Some(thread_id.clone()),
+                message: format!(
+                    "a file rewind was interrupted in this thread's worktree before that was removed, and is not applied to the new checkout; its journal is kept at {}",
+                    kept.display()
+                ),
+                hint: None,
+                retryable: false,
+            };
+            let mut record = handle.lock().await;
+            if let Err(error) = self.emit(&mut record, Vec::new(), vec![said]).await {
+                tracing::warn!(%thread_id, %error, "could not say where an interrupted rewind's journal is");
+            }
         }
         Ok(())
     }

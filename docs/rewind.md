@@ -335,7 +335,12 @@ same git dir and common dir. A moved worktree whose old path now holds another
 checkout is refused. Startup recovery checks the same identity, and that the
 journal's saved root is still the workspace's own repository root, before it
 touches anything a journal recorded; it leaves the files and the journal alone
-when they do not match. A journal that cannot be read is not treated as an
+when they do not match. When rein checks a thread's removed worktree out again, a
+journal still pending for that folder is about the old checkout and is never
+applied to the new one: rein renames it to end in `.json.aside` before the
+checkout, and the thread and the log say where it is. Snapshots are not pruned
+while it is there, so delete it once you do not need it. If it cannot be renamed,
+the worktree is not checked out. A journal that cannot be read is not treated as an
 uncommitted restore: recovery refuses to roll anything back, keeps the journal,
 shows the error on its thread (the journal's name carries the thread id, so it
 is still known) and carries on booting, so one bad journal never keeps the whole

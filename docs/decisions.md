@@ -20158,7 +20158,9 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   anything, a restore records the branch and commit it will check out, and the token it will write
   (`ThreadCheckout::restoring`), on every thread that shares the folder. Until then only git's registration, which
   it then drops, may have named a branch that was switched in a terminal. So a record that cannot be written ends
-  the restore there, with nothing changed on disk or in memory. The token is cleared once the files, the hook and
+  the restore there, with nothing changed on disk or in memory. A file rewind that was interrupted in the
+  old checkout is set aside before that, so that no later start puts its files into the new one ([rewind.md](rewind.md)). If
+  that fails, the restore ends as well. The token is cleared once the files, the hook and
   the submodules are all done. A thread that shares the folder and has the token for its own recorded that end, so a
   daemon killed between the records of two threads leaves no open one. A checkout that still has it was cut short,
   whatever it looks like, and **is the person's to decide about, always**. No agent starts there, and rein changes
@@ -20178,7 +20180,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   known by the claim of its folder, and only in the thread's repository, at its path and on its branch. The worktree
   is in Settings from the moment the restore begins, so what is left stays listed when its thread moves on. A
   thread that moves to a project passes the unfinished restore on, before it leaves and under the folder's hold, to
-  every other thread with that path and branch, which then has the same three choices. The index alone would not do:
+  every other thread with that path and branch, which then has the same three choices and, since its files are not
+  the ones it left, can no longer rewind files there. The index alone would not do:
   it is there when git was done and the hook failed. A move is refused while the restore runs. A thread that gets
   such a path and branch only later has nothing to go by but the index.
 

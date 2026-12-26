@@ -1807,6 +1807,7 @@ async fn a_cut_short_restore_outlives_the_move_of_its_thread() {
         let refused = moved.expect_err("a restore runs").to_string();
         assert!(refused.contains("is being checked out"), "{refused}");
         drop(running);
+        assert!(fixture.meta(&first).await.worktree_identity.is_some());
         fixture
             .manager
             .move_thread_to_project(&other.thread_id, &project)
@@ -1831,8 +1832,35 @@ async fn a_cut_short_restore_outlives_the_move_of_its_thread() {
         assert_eq!(fixture.interrupted().await, Some(left.clone()));
         fixture.use_as_it_is(&left.identity).await.expect("used");
         assert_eq!(fixture.send().await, TurnStatus::Completed, "{hook_failed}");
+        // Its earlier turns were in another checkout.
+        let identity = fixture.meta(&fixture.thread_id).await.worktree_identity;
+        assert_eq!(identity, None, "nothing is rewound in it");
         fixture.manager.shutdown().await;
     }
+}
+
+/// A fork that moves away leaves its source what that had: the restore was of its own
+/// checkout, in which it can still rewind files.
+#[tokio::test]
+async fn a_fork_that_moves_away_leaves_its_source_the_rewinds() {
+    let mut fixture = Fixture::new().await;
+    let forked = fixture
+        .manager
+        .fork_thread_as(&fixture.thread_id, &fixture.turn_id, None)
+        .await;
+    let fork = forked.expect("fork").summary.thread_id;
+    fixture.clear();
+    fixture.cut_short_at("marked").await;
+    let left = fixture.interrupted().await.expect("cut short");
+    let project = fixture.repo.path().display().to_string();
+    let moved = fixture.manager.move_thread_to_project(&fork, &project);
+    moved.await.expect("move");
+    fixture.use_as_it_is(&left.identity).await.expect("used");
+    let meta = fixture.meta(&fixture.thread_id).await;
+    let now = crate::worktrees::git::linked_identity(&fixture.path);
+    assert!(now.is_some());
+    assert_eq!(meta.worktree_identity, now);
+    fixture.manager.shutdown().await;
 }
 
 /// A checkout at the thread's path that no thread knows anything of is not gone on in

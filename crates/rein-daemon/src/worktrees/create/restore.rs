@@ -161,7 +161,7 @@ impl Target {
 
     /// The record of a thread that takes over what a restore of `leaving` left that
     /// was cut short, when it could otherwise take that for its own: it has the same
-    /// path and branch.
+    /// path and branch. The files there are not the ones it left.
     pub(crate) fn taking_over(&self, leaving: &Self) -> Option<ThreadCheckout> {
         let same = self.path == leaving.path
             && self.common_dir == leaving.common_dir
@@ -174,6 +174,7 @@ impl Target {
 
     /// What a restore that was cut short left at the path.
     pub(crate) fn interrupted(&self) -> Option<git::CheckoutAt> {
+        self.restoring.as_ref()?;
         git::checkout_at(&self.path).filter(|found| self.began(&found.admin, found.in_place))
     }
 
@@ -599,7 +600,7 @@ pub(crate) enum RestoreError {
 
 impl RestoreError {
     /// A failure before anything changed.
-    fn early(error: String) -> Self {
+    pub(crate) fn early(error: String) -> Self {
         Self::Failed {
             error,
             branch: None,

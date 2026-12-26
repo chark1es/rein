@@ -410,7 +410,13 @@ mod tests {
         let limit = Duration::from_secs(30);
         assert_eq!(asked(repo.path(), limit), Ok(known));
         // No answer is not a no.
-        let slow = asked(repo.path(), Duration::ZERO).expect_err("no time");
+        let held = dir.path().join("held-git");
+        std::fs::write(&held, "#!/bin/sh\nexec sleep 60\n").expect("fake git");
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let slow = super::super::network_unix_tests::with_git(held, || {
+            asked(repo.path(), Duration::from_secs(1))
+        });
+        let slow = slow.expect_err("it never answers");
         assert!(super::super::timed_out(&slow), "{slow}");
         asked(&repo.path().join("gone"), limit).expect_err("git could not run there");
 
