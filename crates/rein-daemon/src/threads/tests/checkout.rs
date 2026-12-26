@@ -1697,6 +1697,95 @@ async fn a_restore_one_thread_recorded_as_done_is_done_for_its_forks() {
     }
 }
 
+/// What a restore left that was cut short is its own thread's to decide about. Another
+/// thread that had the same branch at the same path does not take it for a checkout
+/// somebody made there, before or after git's record of it has the token: it is told
+/// which thread to go to, and what it would have recorded ends no choice.
+#[tokio::test]
+async fn another_threads_cut_short_restore_is_never_accepted() {
+    for step in ["registered", "marked", "checked out"] {
+        let mut fixture = Fixture::new().await;
+        let first = fixture.thread_id.clone();
+        fixture.clear();
+        let mut request = new_thread(HostId::new("host_test"), fixture.repo.path(), "theirs");
+        request.worktree = Some(rein_protocol::WorktreeRequest::Named("feat/x".into()));
+        let other = fixture.manager.create_thread(request).await.expect("other");
+        let done = next_turn_status(&mut fixture.events).await;
+        assert_eq!(done, TurnStatus::Completed);
+        assert_eq!(Path::new(&other.summary.workspace_path), fixture.path);
+        fixture.clear();
+        fixture.thread_id = other.thread_id.clone();
+        fixture.cut_short_at(step).await;
+        let left = fixture.interrupted().await.expect("cut short");
+        let started = fixture.starts.get().len();
+        let before = (
+            fixture.meta(&first).await.checkout,
+            fixture.meta(&other.thread_id).await.checkout,
+        );
+
+        // The first one has no restore of its own under way.
+        assert_eq!(before.0.as_ref().expect("record").restoring, None);
+        fixture.thread_id = first.clone();
+        let reason = fixture.blocked().await;
+        assert!(reason.contains("in another thread, \"theirs\""), "{reason}");
+        assert_eq!(fixture.interrupted().await, None, "{step}");
+        let used = fixture.use_as_it_is(&left.identity).await;
+        used.expect_err("not its own");
+        assert_eq!(fixture.send().await, TurnStatus::Failed, "{step}");
+        assert_eq!(fixture.starts.get().len(), started, "{step}");
+        let now = (
+            fixture.meta(&first).await.checkout,
+            fixture.meta(&other.thread_id).await.checkout,
+        );
+        assert_eq!(now, before, "{step}");
+
+        // The choice is still there, and once it is made both can go on.
+        fixture.thread_id = other.thread_id.clone();
+        assert_eq!(fixture.interrupted().await, Some(left.clone()), "{step}");
+        fixture.use_as_it_is(&left.identity).await.expect("used");
+        fixture.thread_id = first;
+        assert_eq!(fixture.send().await, TurnStatus::Completed, "{step}");
+        fixture.manager.shutdown().await;
+    }
+}
+
+/// A fork that missed the end of one restore knows that it is done, and still does not
+/// accept what the next one left, which began without it.
+#[tokio::test]
+async fn a_fork_that_missed_a_restores_end_does_not_accept_the_next_ones_rest() {
+    let mut fixture = Fixture::new().await;
+    let source = fixture.thread_id.clone();
+    let forked = fixture
+        .manager
+        .fork_thread_as(&source, &fixture.turn_id, None)
+        .await;
+    let fork = forked.expect("fork").summary.thread_id;
+    fixture.clear();
+    fixture.manager.fail_append_after(3, "killed");
+    let restored = fixture
+        .manager
+        .restore_worktree(&source, RestoreChoice::default());
+    restored.await.expect_err("killed between the two");
+    fixture.clear();
+    fixture.cut_short_at("marked").await;
+    let left = fixture.interrupted().await.expect("cut short");
+    let before = fixture.meta(&fork).await.checkout;
+    let of_source = fixture.meta(&source).await;
+    let started = fixture.starts.get().len();
+
+    fixture.thread_id = fork.clone();
+    let reason = fixture.blocked().await;
+    let named = format!("in another thread, \"{}\"", of_source.title);
+    assert!(reason.contains(&named), "{reason}");
+    assert_eq!(fixture.send().await, TurnStatus::Failed);
+    assert_eq!(fixture.starts.get().len(), started);
+    assert_eq!(fixture.meta(&fork).await.checkout, before);
+    assert_eq!(fixture.meta(&source).await.checkout, of_source.checkout);
+    fixture.thread_id = source;
+    assert_eq!(fixture.interrupted().await, Some(left));
+    fixture.manager.shutdown().await;
+}
+
 /// The claim of a folder says which restore used it last, not what is in it now.
 /// Another repository's worktree there is not the interrupted one, however alike it
 /// looks: nothing removes or marks it, with a file in it or without.

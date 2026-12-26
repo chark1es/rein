@@ -20,8 +20,8 @@ mod index_refresh;
 mod repack;
 
 pub(crate) use add::{
-    CheckoutAt, add_worktree, add_worktree_of, checkout_at, common_of, is_unreadable, names,
-    populate_worktree, run_new_worktree_hooks,
+    CheckoutAt, add_worktree, add_worktree_of, checkout_at, common_of, is_unreadable, led_to,
+    names, populate_worktree, run_new_worktree_hooks,
 };
 pub(crate) use held::{
     HeldEnvironment, environment as held_environment, hold, is_held, is_marked, registration_of,
@@ -4139,7 +4139,11 @@ pub fn parse_registrations(out: &[u8]) -> Vec<Registration> {
 /// is not a gitfile, or is larger than [`MAX_METADATA_BYTES`] (a real gitfile
 /// is one short line; reading a huge one is never needed to refuse it).
 pub fn gitfile_target(file: &Path) -> Option<PathBuf> {
-    let bytes = read_bounded(file)?;
+    target_in(file, &read_bounded(file)?)
+}
+
+/// Where the gitfile `file` that holds `bytes` points.
+fn target_in(file: &Path, bytes: &[u8]) -> Option<PathBuf> {
     let mut target = bytes.strip_prefix(b"gitdir: ")?;
     while let Some(rest) = target
         .strip_suffix(b"\n")

@@ -20001,7 +20001,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   - **another worktree at the thread's path as it is written**, in the recorded repository and on the
     recorded branch: checked out again by hand, or by another thread. The thread can go on there. Its files
     are not the ones the thread left, so earlier turns cannot be rewound in it. It gets a token if it has
-    none, after that is recorded;
+    none, after that is recorded. While it is what another thread's restore left that was cut short (below),
+    it is not accepted: the turn fails and names that thread, where the choice is;
   - **a row that asked for a worktree but kept no repository**, since git did not answer in time (2.9.1), is
     no ordinary folder. The claim and the time prove its checkout while that is there. Otherwise its turn
     fails and names **Move to project…**, and so does its fork's. A new create needs no answer from git
@@ -20029,7 +20030,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   linked one with hooks of its own. A restore has only the repository, and looks from its main checkout. It goes
   through a git alias, which every version has and which finds the shell on Windows. `git hook run` sets
   `GIT_DIR`, so it only runs the hooks from the config, which nothing else can. Git's version says whether it knows
-  those, never the output of a hook, whose failure always fails the add. Threads, restores and subagents
+  those, or, when that cannot be read, whether it can list them; never the output of a hook, whose failure always
+  fails the add. Threads, restores and subagents
   share it. Leaving the hooks to `git worktree add` itself would need none of this, but the token could then be
   written only once a hook may have run, so a folder swapped by then could get it, and a daemon killed
   before that would leave a whole checkout that nothing says is rein's.
@@ -20112,7 +20114,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   that everything in the folder goes, other repositories and worktrees too. Only a worktree of a repository that
   is not in the folder stops it: that one would keep a record without a folder, and a lock there counts as much as
   one here. The look for those takes 30 seconds at most. When it could not read everything by then, a nested
-  `.git` file or the record it names included, the removal
+  `.git` file or the record it names included, or when that record names another place (a worktree moved in by
+  hand, or a copy of one), the removal
   stops with that as its own reason, forced or not: "rein could not look through all of it; a worktree of another
   repository inside would be lost with it". The confirmation says exactly this, and the identity that comes with
   the reason carries that it was read, so only that answer goes ahead: there is no other way to remove such a
@@ -20174,7 +20177,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   The first two name the checkout they were shown for (`InterruptedWorktree.identity`), and another one there by
   then is left alone, also one that the thread could go on in. One killed before git's registration got the token is
   known by the claim of its folder, and only in the thread's repository, at its path and on its branch. The worktree
-  is in Settings from the moment the restore begins, so what is left stays listed when its thread moves on.
+  is in Settings from the moment the restore begins, so what is left stays listed when its thread moves on. From
+  then on it is a checkout like any other there: no thread records that it was cut short.
 
   A fork's code stays a fork's on each of these ways. What starts over is held before its first file is there, and
   **Use it as it is** marks a checkout that was cut short before that. Only **Run setup** lets it go (ADR-266).
@@ -20227,7 +20231,7 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   | --- | --- |
   | A row from an older version whose claim or `worktrees.db` is gone (deleted, or restored from a backup), and whose worktree is on another branch than the recorded one or behind a link | Check out the thread's branch there; the refusal names it. Behind a link, or when the branch was never recorded, move the thread |
   | A thread whose folder another worktree has by now | Remove that one, or go on in the thread it belongs to |
-  | A restore was killed after git registered the worktree | Choose above the message box: **Use it as it is**, **Remove anyway** (a lock is to be unlocked first), or move the thread |
+  | A restore was killed after git registered the worktree | Choose above the message box: **Use it as it is**, **Remove anyway** (a lock is to be unlocked first), or move the thread. Another thread with the same path and branch names the one to do that in |
   | A worktree with submodules or refs of its own, whose folder was deleted by hand | Their commits may be only in git's record of it. If nothing is needed, remove it in **Settings → Worktrees**, or with the command the refusal names, and send again |
   | A fork or side chat from an older version whose source has left the worktree, with something else in the folder since | Move the fork to its project |
   | A thread from 2.9.1 whose worktree git did not name in time, with something else in the folder since | Move it to its project |

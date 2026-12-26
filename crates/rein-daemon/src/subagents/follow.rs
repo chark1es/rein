@@ -264,6 +264,9 @@ impl Record {
         self.view.state = SubagentState::Starting;
         self.view.agent_state = AgentState::Queued;
         self.view.finished_at = None;
+        // Its result and counters are not this run's.
+        self.view.result = None;
+        self.view.progress = SubagentProgress::default();
         self.wake_owed = false;
         // A stop asked for the earlier run (perhaps while that computer was
         // offline) belongs to that run: the new one starts unstopped, or its
@@ -867,17 +870,6 @@ impl Inner {
                         "{name} answered the follow-up with something unreadable: {error}"
                     ))
                 })?;
-                {
-                    let mut records = self.records.lock().await;
-                    // A new run: its counters and result start over (unless
-                    // a push already reported it finished).
-                    if let Some(record) = records.get_mut(id.as_str())
-                        && !record.view.is_terminal()
-                    {
-                        record.view.result = None;
-                        record.view.progress = SubagentProgress::default();
-                    }
-                }
                 self.apply_remote_state(state).await;
                 let view = {
                     let records = self.records.lock().await;
@@ -2111,6 +2103,10 @@ mod tests {
                         text: output.into(),
                         ..Default::default()
                     }),
+                    progress: SubagentProgress {
+                        turns_started: 3,
+                        ..Default::default()
+                    },
                     ..running.clone()
                 },
                 approvals: Vec::new(),
@@ -2147,6 +2143,8 @@ mod tests {
             inner.apply_remote_state(earlier()).await;
             let view = manager.get(&id).await.expect("view");
             assert_eq!(view.state, SubagentState::Starting, "{answer}");
+            assert_eq!(view.result, None, "not the earlier run's");
+            assert_eq!(view.progress.turns_started, 0);
             let stored = inner.store.load().await.expect("stored");
             let stored = stored.iter().find(|row| row.view.subagent_id == id);
             let stored = stored.expect("row").view.state;
@@ -2191,8 +2189,10 @@ mod tests {
                 }
                 "refused it" => {
                     assert_eq!(view.state, SubagentState::Failed);
-                    let error = view.result.and_then(|result| result.error);
-                    assert!(error.expect("why").contains("the hook failed"));
+                    let result = view.result.expect("why");
+                    assert!(result.error.expect("why").contains("the hook failed"));
+                    assert_eq!(result.text, "", "not the earlier run's");
+                    assert_eq!(view.progress.turns_started, 0);
                 }
                 _ => {
                     assert_eq!(view.state, SubagentState::Starting);

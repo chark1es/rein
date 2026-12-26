@@ -458,8 +458,8 @@ new run:
   route), by that computer's daemon and policy; while the computer is out of
   reach the follow-up is refused and the record reads as before. Checking the
   child's worktree out again may take minutes there. The caller waits 30 seconds;
-  the record then reads as starting until that computer answers, and a refusal ends
-  it with the reason. Only when the link drops first does rein ask how the child is
+  the record then reads as starting, without the earlier result, until that computer
+  answers, and a refusal ends it with the reason. Only when the link drops first does rein ask how the child is
   doing on the next one;
 - a subagent that is still working is refused: wait for it, or cancel it.
 

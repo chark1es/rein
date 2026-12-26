@@ -7800,25 +7800,28 @@ fn a_nested_gitfile_that_cannot_be_read_is_not_looked_through() {
     run(&other, &["worktree", "lock", at]);
     let admin = git::checkout_at(&inner).expect("checkout").admin;
     let target = entry(&outer, &fixture.repo, Some("outer"), false);
-    for file in [
+    let files = [
         inner.join(".git"),
         admin.join("commondir"),
         admin.join("gitdir"),
         admin.clone(),
-    ] {
+    ];
+    // A lock that can be seen is said, whatever else cannot.
+    for (at, file) in files.iter().enumerate() {
         let mode = |mode| {
             let to = std::fs::Permissions::from_mode(mode);
-            std::fs::set_permissions(&file, to).expect("chmod");
+            std::fs::set_permissions(file, to).expect("chmod");
         };
         let before = file.metadata().expect("there").permissions().mode();
         mode(0o000);
         // Root reads it all the same.
-        let read = std::fs::read(&file).is_ok() || std::fs::read_dir(&file).is_ok();
+        let read = std::fs::read(file).is_ok() || std::fs::read_dir(file).is_ok();
         let outcomes = [false, true].map(|force| clear_one(&target, force, &fixture.data_dir()));
         mode(before);
         for outcome in outcomes {
             let refused = outcome.expect_err("kept");
-            assert_eq!(refused == UNSEEN, !read, "{}: {refused}", file.display());
+            let unseen = !read && [0, 3].contains(&at);
+            assert_eq!(refused == UNSEEN, unseen, "{}: {refused}", file.display());
         }
         assert!(inner.join(".git").is_file());
     }
@@ -7834,6 +7837,55 @@ fn a_nested_gitfile_that_cannot_be_read_is_not_looked_through() {
         let gitfile = format!("gitdir: {}\n", names.display());
         std::fs::write(inner.join(".git"), gitfile).expect("gitfile");
         assert_eq!(look(), Ok(true), "{}", names.display());
+    }
+}
+
+/// A worktree of another repository that was moved in here by hand, or whose `.git`
+/// is a link, is not found as one. It leads to a record there all the same: a lock on
+/// that refuses, and without one the look did not see all of it, forced or not.
+#[cfg(unix)]
+#[test]
+fn a_nested_checkout_whose_record_names_another_place_is_not_looked_through() {
+    use std::os::unix::fs::symlink;
+    for how in ["moved", "a link to the file", "a link to the record"] {
+        let fixture = Fixture::new();
+        ignore(&fixture, "build/");
+        let outer = fixture.add_worktree("wt-outer", "outer");
+        let root = git::norm(fixture.root.path());
+        let (other, away) = (root.join("other"), root.join("away"));
+        init_repo(&other);
+        let at = away.to_str().expect("path");
+        run(&other, &["worktree", "add", "-q", "-b", "inner", at]);
+        run(&other, &["worktree", "lock", at]);
+        std::fs::create_dir_all(outer.join("build")).expect("folder");
+        let inner = outer.join("build/inner");
+        let gitfile = inner.join(".git");
+        if how == "moved" {
+            std::fs::rename(&away, &inner).expect("move");
+        } else {
+            std::fs::create_dir(&inner).expect("folder");
+            let record = git::checkout_at(&away).expect("checkout").admin;
+            let to = [away.join(".git"), record];
+            symlink(&to[usize::from(how.ends_with("record"))], &gitfile).expect("link");
+        }
+        std::fs::write(inner.join("mine.txt"), "mine").expect("edit");
+        assert_eq!(git::checkout_at(&inner), None, "{how}");
+
+        let target = entry(&outer, &fixture.repo, Some("outer"), false);
+        let clear = |force| {
+            let refused = clear_one(&target, force, &fixture.data_dir());
+            refused.expect_err("kept")
+        };
+        for force in [false, true] {
+            let refused = clear(force);
+            let named = format!("contains a locked worktree at {}", inner.display());
+            assert!(refused.starts_with(&named), "{how}, {force}: {refused}");
+        }
+        run(&other, &["worktree", "unlock", at]);
+        for force in [false, true] {
+            assert_eq!(clear(force), UNSEEN, "{how}, {force}");
+        }
+        assert!(inner.join("mine.txt").is_file() && gitfile.exists());
     }
 }
 

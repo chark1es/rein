@@ -63,6 +63,7 @@ impl Fixture {
                 restoring: None,
                 foreign: false,
                 minted: None,
+                unfinished: Vec::new(),
             },
             repo,
             data,

@@ -2840,6 +2840,15 @@ fn verify_no_foreign_worktree(root: &Path, common: &Path, limit: Duration) -> Re
                 continue;
             }
             let Some(found) = git::checkout_at(&dir) else {
+                if let Some(admin) = git::led_to(&dir)
+                    && admin.join("locked").symlink_metadata().is_ok()
+                {
+                    return Err(format!(
+                        "contains a locked worktree at {}; git's record of it is {}. Unlock it in its repository first",
+                        dir.display(),
+                        admin.display()
+                    ));
+                }
                 all &= !git::is_unreadable(&dir);
                 continue;
             };
