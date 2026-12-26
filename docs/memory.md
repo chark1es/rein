@@ -658,12 +658,13 @@ memory at all.
   text was read never archived; JSON export → import into an empty store reproducing the notes,
   Markdown keeping title, body, kind and pin; Claude's four types, its folder naming, suggestions,
   per-note secret refusal and duplicates; a deleted note not imported again.
-- `cargo test -p rein-daemon --test memory text`: Edit as Markdown over the protocol (confirm,
-  apply, applied twice, stale), Try a prompt matching the real first message of a thread with the
-  same prompt and writing no injection row, the Claude auto-memory answer setting
-  `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on new Claude sessions only (unanswered and Keep both leave
-  it unset, memory off removes it), the Claude import from a fixture folder, and an export zip
-  imported into a second daemon.
+- `cargo test -p rein-daemon --test integration -- memory::edit_as_markdown memory::try_a_prompt
+  memory::the_claude_auto_memory memory::claude_auto_memory memory::an_export_zip`: Edit as
+  Markdown over the protocol (confirm, apply, applied twice, stale), Try a prompt matching the
+  real first message of a thread with the same prompt and writing no injection row, the Claude
+  auto-memory answer setting `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on new Claude sessions only
+  (unanswered and Keep both leave it unset, memory off removes it), the Claude import from a
+  fixture folder, and an export zip imported into a second daemon.
 - `cargo test -p rein-daemon --lib memory::`: the external-context reader (a WebFetch journaled
   after the request still counts, a reader that never catches up fails closed, tool
   classification), citations counting only searched handles, the five tools and their byte budget,
@@ -671,14 +672,14 @@ memory at all.
   turn inside 150 ms behind a slow git, a merged project's scope set, an excluded project staying
   off after a merge or a link). `mcp_server::redact`
   checks the redactor's live values.
-- `cargo test -p rein-daemon --test memory`: Labs off reaches nothing; the protocol end to end;
+- `cargo test -p rein-daemon --test integration memory::`: Labs off reaches nothing; the protocol end to end;
   a note a Claude thread saves through MCP is injected into a Codex thread in the same project
   with its handle; tokens reach only their own project and no thread or machine scope; agents only
   propose changes to your memory and cannot recreate a deleted one; a subagent fixes its parent's
   note in place while an unrelated thread makes a conflict pair you resolve with Keep this one;
   credentials in a note or a reason are refused by kind; core once per session and again after a
   compaction or a restart; the injection safety checks of phase 1.
-- `cargo test -p rein-daemon --test mcp_server outside_agents_read_personal_memory`: outside agents.
+- `cargo test -p rein-daemon --test integration mcp_server::outside_agents_read_personal_memory`: outside agents.
 - `apps/ui/src/features/memory/Memory.dom.test.tsx`: the page, detail, kinds and acceptance
   labels, Accept, conflict pairs under Needs review with Keep this one, the out-of-date filter, the
   editor's patch, the thread's *Saved to memory* row with Undo, review, popover and settings.
@@ -690,7 +691,7 @@ memory at all.
   after a delete and settled once its line is recorded; an edited note is replaced once; an
   unpinned agent note leaves core; rows before the conversation started do not count; the title
   index lists project notes newest first without core; who holds a note; "Not relevant".
-- `cargo test -p rein-daemon --test memory`: a Claude fresh session's append file holds no note and
+- `cargo test -p rein-daemon --test integration memory::`: a Claude fresh session's append file holds no note and
   the core tier is in its first prompt; a Claude resume after a restart gets the bundle again;
   the three freshness-guard tests (memory off after the read, off during the check, a checkout
   replaced) plus a note deleted between preparation and the write send no memory slot; a deleted

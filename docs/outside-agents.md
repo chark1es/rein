@@ -298,7 +298,7 @@ and cannot be reached by an agent on the internet yet.
 
 ## Tests
 
-- `crates/rein-daemon/tests/mcp_server.rs` boots a real daemon: a FakeHarness session receives the
+- `crates/rein-daemon/tests/integration/mcp_server.rs` boots a real daemon: a FakeHarness session receives the
   thread-bound token; the hub lists and calls the tools; OAuth registration, PKCE (including a
   rejected `plain` challenge), the sign-in answered over the protocol, the page's redirect shape,
   level enforcement, aggregate and per-client rate limits, revocation, hashed storage and the

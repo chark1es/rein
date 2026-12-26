@@ -3,7 +3,9 @@
 //! Direct, half-open, daemon-restart, slow-link, invalid-token, upgrade-header
 //! fallback, and concurrent-client tests run by default with no external
 //! services. Relay restart and computer-offline tests are `#[ignore]`d and run
-//! against Postgres (`REIN_TEST_DATABASE_URL`) with `--ignored --test-threads=1`.
+//! against Postgres (`REIN_TEST_DATABASE_URL`) with `connect_reliability:: --
+//! --ignored --test-threads=1`. Keep the filter: other ignored tests in this
+//! program spend tokens.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;

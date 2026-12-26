@@ -216,8 +216,7 @@ fn fixture_binary() -> std::path::PathBuf {
         "mcp-fixture"
     });
     if !path.exists() {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let status = std::process::Command::new(cargo)
+        let status = crate::support::cargo()
             .args(["build", "-p", "rein-mcp", "--bin", "mcp-fixture"])
             .status()
             .expect("run cargo build for the MCP fixture");

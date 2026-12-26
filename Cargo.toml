@@ -3,11 +3,19 @@ members = ["crates/*"]
 exclude = ["apps/desktop/src-tauri", "apps/mobile/src-tauri"]
 resolver = "3"
 
+# Debug builds keep only what a backtrace needs: file and line for rein's own
+# code, function names for third-party code. Full debug info made `reind` 1.1 GB
+# on Linux (now about 330 MB) and every rebuild slower. To inspect rein's own
+# variables in a debugger, build with CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
 # Third-party code runs optimised in debug and test builds: unoptimised RSA and
 # SQLite took a third of the integration tests' time. It compiles once and is
 # cached; rein's own crates stay unoptimised, so rebuilding them is as fast.
 [profile.dev.package."*"]
 opt-level = 1
+debug = false
 
 [workspace.package]
 version = "2.9.1"

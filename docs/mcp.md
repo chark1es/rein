@@ -688,16 +688,16 @@ its own process, so ending the process ends them. rein keeps that in mind:
 - `crates/rein-mcp/tests/mcp_apps.rs` runs the fixture with `--apps` and covers `_meta`
   forwarding, app-only tools, remembering a call per thread, the document in parts, which tools an
   app may call, and the per-server switch.
-- `crates/rein-daemon/tests/mcp.rs` covers the protocol operations, secret non-leakage in the
+- `crates/rein-daemon/tests/integration/mcp.rs` covers the protocol operations, secret non-leakage in the
   SQLite registry and views, and two daemons proxying a shared server over the encrypted tunnel.
-- `crates/rein-daemon/tests/mcp_peering.rs` boots two daemons with no hand-built tunnel, shares a
+- `crates/rein-daemon/tests/integration/mcp_peering.rs` boots two daemons with no hand-built tunnel, shares a
   real stdio server, and asserts it appears on B, is callable, follows a policy change and
   disappears on unshare and on peer removal.
-- `crates/rein-daemon/tests/e2e_mcp.rs` (ignored by default) injects the real endpoint into Claude
+- `crates/rein-daemon/tests/integration/e2e_mcp.rs` (ignored by default) injects the real endpoint into Claude
   Code and Codex and asserts the model calls `rein__echo`:
 
   ```text
-  cargo test -p rein-daemon --test e2e_mcp -- --ignored --nocapture
+  cargo test -p rein-daemon --test integration e2e_mcp:: -- --ignored --nocapture
   ```
 
 ## Claude Code's MCP config file

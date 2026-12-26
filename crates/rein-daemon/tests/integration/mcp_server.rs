@@ -118,7 +118,8 @@ async fn boot_on(
         bind,
         extra_bind,
         log_level: "off".to_owned(),
-        tailscale: rein_daemon::remote::TailscaleMode::Auto,
+        // A computer on a tailnet would get one more listener than these tests expect.
+        tailscale: rein_daemon::remote::TailscaleMode::Off,
         network_access: None,
         network_port: 0,
     };

@@ -1514,6 +1514,13 @@ struct Connection {
     /// forwarder waits on it, so live events follow the replay on the wire
     /// without the replay holding the manager's append lock (ADR-094).
     replay_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Held for writing from before a hello or a host list is put together
+    /// until its answer is queued. The forwarders of what these say wait on
+    /// it: a change queued first would be undone by the older answer after
+    /// it, and nothing would say it again.
+    answer_gate: Arc<tokio::sync::RwLock<()>>,
+    /// The hold on [`Self::answer_gate`] while such an answer is on its way.
+    answering: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     /// Threads whose transcript detail this connection receives (ADR-114).
     thread_watch: Arc<thread_watch::ThreadWatch>,
     /// This connection as harness setup tells clients apart: a sign-in's
@@ -2100,6 +2107,8 @@ async fn handle_socket<S, E>(
         overflowed: Arc::clone(&overflowed),
         notify: Arc::clone(&notify),
         replay_gate: Arc::new(tokio::sync::RwLock::new(())),
+        answer_gate: Arc::default(),
+        answering: None,
         thread_watch: Arc::default(),
         setup_client,
         local_servers: Arc::new(crate::local_servers::ConnectionServers::with_tunnel_queue(
@@ -2258,6 +2267,7 @@ async fn ordered_lane(
         {
             break;
         }
+        connection.answering = None;
     }
     connection
 }
@@ -2404,6 +2414,10 @@ impl Connection {
             body,
             ClientRequest::GetThread { .. } | ClientRequest::ListThreads { .. }
         );
+        self.answering = None;
+        if matches!(body, ClientRequest::Hello { .. } | ClientRequest::ListHosts) {
+            self.answering = Some(Arc::clone(&self.answer_gate).write_owned().await);
+        }
 
         if !self.hello_done && !matches!(&body, ClientRequest::Hello { .. }) {
             return Some(error_frame(
@@ -6042,6 +6056,76 @@ mod tests {
         }
     }
 
+    /// The harnesses found after a hello or a host list was put together
+    /// reach the client behind that answer, also when its queue is full: a
+    /// client that connects right after a start is told once they are known.
+    #[tokio::test]
+    async fn a_host_change_follows_the_answer_it_corrects() {
+        use rein_protocol::HarnessKind;
+
+        let (_data, state, _thread) = replay_fixture().await;
+        within("the first detection", async {
+            while state.hosts.installed_harnesses().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let hello = ClientRequest::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            device: DeviceInfo {
+                device_id: rein_protocol::DeviceId::new("dev_hosts"),
+                name: "hosts test".into(),
+                platform: "linux".into(),
+                app_version: "0.0.0".into(),
+            },
+        };
+        for body in [hello, ClientRequest::ListHosts] {
+            state.hosts.set_installed([]);
+            let greeted = matches!(body, ClientRequest::ListHosts);
+            let (mut connection, mut rx) = replay_connection(&state, 1);
+            connection.hello_done = greeted;
+            connection.ready.store(greeted, Ordering::Relaxed);
+            let forwarders = handlers::spawn_forwarders(&connection);
+
+            let text = serde_json::to_string(&ClientFrame { id: 1, body }).expect("frame");
+            let answer = connection.handle_text(&text).await.expect("an answer");
+            state.hosts.set_installed([HarnessKind::ClaudeCode]);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(rx.try_recv().is_err(), "the change overtook the answer");
+
+            // As the lane does.
+            let queued = connection.send(Outbound::Text(answer)).await;
+            assert!(queued.is_ok(), "the answer is queued");
+            connection.answering = None;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut told = Vec::new();
+            while told.len() < 2 {
+                let next = within("the answer and the change", rx.recv()).await;
+                let Some(Outbound::Text(text)) = next else {
+                    panic!("not a text frame");
+                };
+                let hosts = match serde_json::from_str(&text).expect("a frame") {
+                    ServerFrame::Response {
+                        result:
+                            Ok(ResponseBody::Hello { hosts, .. } | ResponseBody::Hosts { hosts }),
+                        ..
+                    } => hosts,
+                    ServerFrame::Event {
+                        event: Event::HostsChanged { hosts, .. },
+                        ..
+                    } => hosts,
+                    // Another service's news, such as the computer's load.
+                    _ => continue,
+                };
+                told.push(hosts[0].harnesses.clone());
+            }
+            assert_eq!(told, [Vec::new(), vec![HarnessKind::ClaudeCode]]);
+            for forwarder in forwarders {
+                forwarder.abort();
+            }
+        }
+    }
+
     /// While the history is rebuilt a message waits, and the health check, the
     /// thread list and a new window's subscription do not (ADR-263).
     #[tokio::test]
@@ -6371,6 +6455,8 @@ mod tests {
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
+            answer_gate: Arc::default(),
+            answering: None,
             thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
             local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),

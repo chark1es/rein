@@ -150,37 +150,6 @@ fn thread_request_kind(
     request
 }
 
-/// Writes an executable stand-in CLI.
-///
-/// The write happens in a short-lived child process, so this test process never
-/// holds the script open while another test thread forks: `ETXTBSY` needs the
-/// descriptor in the process that forks.
-#[cfg(unix)]
-fn write_cli_script(path: &Path, body: &str) {
-    use std::io::Write as _;
-
-    let staged = path.with_extension("staged");
-    let mut writer = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg("cat > \"$1\" && chmod +x \"$1\"")
-        .arg("rein-test-script")
-        .arg(&staged)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .expect("start the script writer");
-    writer
-        .stdin
-        .take()
-        .expect("the writer's stdin")
-        .write_all(body.as_bytes())
-        .expect("write the test script body");
-    assert!(
-        writer.wait().expect("the writer exiting").success(),
-        "the test script writer failed"
-    );
-    std::fs::rename(&staged, path).expect("install the test script");
-}
-
 /// Waits for one turn to finish and returns its completion status.
 async fn wait_turn(
     events: &mut broadcast::Receiver<rein_daemon::journal::WireEvent>,
@@ -1512,7 +1481,7 @@ done
 "#,
         written_b = written_b.display()
     );
-    write_cli_script(&path, &script);
+    crate::support::write_executable(&path, &script);
     let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
     let data = tempfile::tempdir().expect("data");
     let adapter = Arc::new(rein_harness::ClaudeCodeHarness::with_install(

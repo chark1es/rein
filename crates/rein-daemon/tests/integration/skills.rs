@@ -276,7 +276,7 @@ async fn the_switch_and_a_duplicate_work_over_the_socket() {
 #[cfg(unix)]
 fn fake_npx(dir: &Path) -> PathBuf {
     let script = dir.join("npx");
-    std::fs::write(
+    crate::support::write_executable(
         &script,
         r#"#!/bin/sh
 case " $* " in
@@ -290,10 +290,7 @@ printf -- '---\nname: %s\ndescription: Review UI code\n---\n\nBody\n' "$name" > 
 printf '{"version":3,"skills":{"%s":{"source":"vercel-labs/agent-skills","skillPath":"skills/%s/SKILL.md"}}}' "$name" "$name" > "$HOME/.agents/.skill-lock.json"
 printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$HOME/.agents/skills/$name"
 "#,
-    )
-    .expect("script");
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
     script
 }
 

@@ -55,7 +55,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "host update broadcast",
             topic: Some(Topic::Hosts),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |event: rein_protocol::HostUpdateEvent, _last| {
@@ -71,7 +71,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "host update availability",
             topic: Some(Topic::Hosts),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |available_version: Option<String>, _last| {
