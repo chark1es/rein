@@ -13,6 +13,7 @@ import {
   LinkPullRequestDialog,
   McpApprovalCard,
   NewThreadDialog,
+  PromptLinkReview,
   preloadDialogs,
   ShortcutsDialog,
   ThreadArrangementSheet,
@@ -22,6 +23,7 @@ import {
   AddComputerPage,
   AddSshPage,
   ApproveComputerPage,
+  ConversationWindowAway,
   IdePane,
   IssuesPage,
   LibraryPage,
@@ -64,6 +66,7 @@ import { ensureWorkflowEvents } from "@/features/workflows/store";
 import { WslFallbackNotice } from "@/features/wsl/WslFallbackNotice";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
+import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
 import {
   closeAddProject,
@@ -203,6 +206,7 @@ export function AppShell() {
     <>
       <ShellLayout />
       <AddProjectRegion />
+      <PromptLinkReview />
       <Toaster />
     </>
   );
@@ -224,7 +228,11 @@ function ShellLayout() {
   const updating = useAppUpdate((view) => view.confirming);
   const linkPrOpen = useApp((state) => state.ui.linkPrOpen);
   /** The new-thread draft takes the main view, like T3 Code's draft chat. */
-  const drafting = useApp((state) => state.ui.newThreadOpen);
+  const draftOpen = useApp((state) => state.ui.newThreadOpen);
+  // A window for one conversation: no sidebar, no draft, and no page but the
+  // thread.
+  const dedicated = isConversationWindow();
+  const drafting = draftOpen && !dedicated;
   const isPhone = useIsPhone();
   const noComputer = useApp((state) => state.noComputer);
   // A device waiting for approval sees only its code (ADR-121).
@@ -269,6 +277,9 @@ function ShellLayout() {
     return () => window.clearTimeout(timer);
   }, [isPhone]);
   const isThread = route.kind === "thread";
+  /** The conversation is not on screen in its own window: only the way back is. */
+  const away = dedicated && !isThread;
+  const sidebarOpen = layout.sidebarOpen && !dedicated;
   // Pushed screens with their own back button: no tab bar under them.
   const pairing =
     route.kind === "placeholder" &&
@@ -279,7 +290,7 @@ function ShellLayout() {
     ) : route.kind === "placeholder" ? (
       <Surface surface={route.surface} path={route.path} />
     ) : null;
-  const ide = layout.view === "ide" && !isPhone && (isThread || route.kind === "ide");
+  const ide = layout.view === "ide" && !isPhone && !away && (isThread || route.kind === "ide");
   const thread = activeThread(threads, selectedThreadId);
   const preview = useApp((state) => state.ui.preview);
   const previewExpanded = useApp((state) => state.ui.previewExpanded);
@@ -294,7 +305,7 @@ function ShellLayout() {
     phone: isPhone,
     viewportWidth,
   });
-  const showPanel = panelAt === "beside";
+  const showPanel = panelAt === "beside" && !away;
   // Each dialog and sheet in its own boundary, shared by both layouts.
   const dialogs = (
     <>
@@ -346,6 +357,8 @@ function ShellLayout() {
               <WaitingForApproval wait={ownWait} />
             ) : drafting ? (
               <NewThreadView />
+            ) : away ? (
+              <ConversationWindowAway />
             ) : ide ? (
               <PhoneIdeNotice />
             ) : isThread ? (
@@ -357,7 +370,9 @@ function ShellLayout() {
             )}
           </RegionBoundary>
         </div>
-        {isThread || ide || pairing || drafting ? null : guard("phone-nav", routeKey, <PhoneNav />)}
+        {isThread || ide || pairing || drafting || dedicated
+          ? null
+          : guard("phone-nav", routeKey, <PhoneNav />)}
 
         {dialogs}
       </div>
@@ -373,12 +388,14 @@ function ShellLayout() {
     (isThread || ide);
 
   // Cmd+Alt+E: the right panel fills the window in place of the conversation.
-  const maximizedPanel = panelAt === "maximized" ? thread : null;
+  const maximizedPanel = panelAt === "maximized" && !away ? thread : null;
 
   const main = ownWait ? (
     <WaitingForApproval wait={ownWait} />
   ) : drafting ? (
     <NewThreadView />
+  ) : away ? (
+    <ConversationWindowAway />
   ) : maximizedPanel ? (
     <main className="q-main q-rp-max">
       <RightPanel thread={maximizedPanel} ide={ide} maximized />
@@ -419,13 +436,13 @@ function ShellLayout() {
     // insertion in the thread restyle much of the app (WP32).
     <div
       className="q-app"
-      data-sidebar={layout.sidebarOpen ? "open" : undefined}
+      data-sidebar={sidebarOpen ? "open" : undefined}
       data-panel={panelBeside ? "beside" : panelMaxDrawn ? "maximized" : undefined}
     >
       <ShellSplit
         side="start"
         pane={
-          layout.sidebarOpen ? (
+          sidebarOpen ? (
             <RegionBoundary region="sidebar">
               <Sidebar />
             </RegionBoundary>
@@ -465,7 +482,7 @@ function ShellLayout() {
           onWidth={setPanelWidth}
         >
           <div className="flex min-h-0 min-w-0 flex-1">
-            {guard("sidebar-rail", "", <SidebarRail />)}
+            {dedicated ? null : guard("sidebar-rail", "", <SidebarRail />)}
             <div className="q-pane-host">
               {guard("notices", routeKey, <NoticeFloat />)}
               <RegionBoundary region="main" resetKey={routeKey} className="q-main">

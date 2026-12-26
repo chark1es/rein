@@ -149,6 +149,7 @@ jobs:
               - 'crates/rein-port-forward/**'
               - 'crates/rein-shell-env/**'
               - 'crates/rein-log-file/**'
+              - 'crates/rein-managed-policy/**'
               # Interface updates: the publish script is checked with the
               # phone crate's verifier (ADR-120).
               - 'scripts/ota-fingerprint.mjs'

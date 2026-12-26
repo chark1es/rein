@@ -21,6 +21,7 @@ import {
   groupForName,
   listedGroups,
   type MergedGroup,
+  unarchivedMembers,
 } from "@/lib/threadGroups";
 import { closeGroupDialog, useGroupDialog } from "./groupDialogs";
 import {
@@ -148,7 +149,7 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
                     <Layers2Icon className="q-icon s14 q-tg-ic" strokeWidth={1.5} aria-hidden />
                     <span className="q-tg-pick-nm">{group.name}</span>
                     <span className="q-tg-ct q-num">
-                      {t("groups.count", { count: group.members.length })}
+                      {t("groups.count", { count: unarchivedMembers(group).length })}
                     </span>
                   </button>
                 ))}

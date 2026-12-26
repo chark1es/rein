@@ -60,6 +60,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::attachments::{self, AttachmentClass, AttachmentDelivery};
 use crate::claude_code::process::{GroupSignal, signal_group};
+use crate::managed_program::{HarnessProgram, ManagedProgram};
 use crate::{
     AttachmentRef, Harness, HarnessError, HarnessEvent, HarnessInstall, HarnessSession,
     InstructionsVia, SessionSpec, TransportCloseKind, TransportHealth, TurnReport, UserInput,
@@ -108,7 +109,7 @@ const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Environment variables a nested Codex must not inherit.
-const SCRUBBED_ENV: &[&str] = &["CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_CI"];
+pub(crate) const SCRUBBED_ENV: &[&str] = &["CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_CI"];
 
 const REIN_ONLY_ENV: &[&str] = &[
     ENV_MCP_AUTH_TOKEN,
@@ -117,12 +118,15 @@ const REIN_ONLY_ENV: &[&str] = &[
     ENV_BASE_URL,
     ENV_API_KEY_ENV,
     ENV_WIRE_API,
+    crate::extra_dirs::ENV_EXTRA_DIRS,
 ];
 
 /// The Codex adapter.
 #[derive(Clone, Debug, Default)]
 pub struct CodexHarness {
     install: Option<HarnessInstall>,
+    /// The program an administrator pinned; nothing else is started then.
+    managed: Option<Arc<ManagedProgram>>,
     capacity: capacity::CapacityPolicy,
 }
 
@@ -138,6 +142,24 @@ impl CodexHarness {
             install: Some(install),
             ..Self::default()
         }
+    }
+
+    /// Creates an adapter that starts only the program an administrator
+    /// pinned (docs/managed-deployments.md).
+    pub fn with_managed_program(program: HarnessProgram) -> Self {
+        Self {
+            managed: Some(ManagedProgram::new(
+                HarnessKind::Codex,
+                program,
+                version_from,
+            )),
+            ..Self::default()
+        }
+    }
+
+    /// What starts `install`.
+    fn program(&self, install: &HarnessInstall) -> HarnessProgram {
+        crate::managed_program::program_for(self.managed.as_ref(), install)
     }
 
     /// The same adapter with another capacity retry policy, for the
@@ -156,14 +178,19 @@ impl Harness for CodexHarness {
     }
 
     fn detect(&self) -> Option<HarnessInstall> {
-        self.install.clone().or_else(detect_codex)
+        self.detect_install().install()
     }
 
     fn detect_install(&self) -> crate::Detection {
-        match &self.install {
-            Some(install) => crate::Detection::Installed(install.clone()),
-            None => detect_codex_install(),
+        match (&self.managed, &self.install) {
+            (Some(managed), _) => managed.detect(),
+            (None, Some(install)) => crate::Detection::Installed(install.clone()),
+            (None, None) => detect_codex_install(),
         }
+    }
+
+    fn managed_program(&self) -> Option<&HarnessProgram> {
+        self.managed.as_deref().map(ManagedProgram::program)
     }
 
     fn native_fork_scope(&self) -> Option<crate::NativeFork> {
@@ -180,7 +207,7 @@ impl Harness for CodexHarness {
         &self,
         install: &HarnessInstall,
     ) -> Result<Vec<rein_protocol::HarnessModel>, HarnessError> {
-        crate::models::probe_codex(&install.path, SCRUBBED_ENV).await
+        crate::models::probe_codex(self.program(install), SCRUBBED_ENV).await
     }
 
     async fn list_commands(
@@ -209,7 +236,7 @@ impl Harness for CodexHarness {
         &self,
         install: &HarnessInstall,
     ) -> Result<rein_protocol::AccountLimit, HarnessError> {
-        crate::account_limits::probe_codex_limits(&install.path, SCRUBBED_ENV).await
+        crate::account_limits::probe_codex_limits(self.program(install), SCRUBBED_ENV).await
     }
 
     async fn start_session(
@@ -222,12 +249,18 @@ impl Harness for CodexHarness {
                 feature: "that rewind boundary; Codex reverts to a provider turn".into(),
             });
         }
-        let install = crate::versions::detect_for_start(
-            self.kind(),
-            self.install.clone(),
-            probe_codex_install,
-        )
-        .await?;
+        let install = match &self.managed {
+            Some(managed) => managed.detect_for_start().await?,
+            None => {
+                crate::versions::detect_for_start(
+                    self.kind(),
+                    self.install.clone(),
+                    probe_codex_install,
+                )
+                .await?
+            }
+        };
+        let program = self.program(&install);
         if !spec.workspace.is_dir() {
             return Err(HarnessError::Spawn {
                 harness: self.kind(),
@@ -238,7 +271,7 @@ impl Harness for CodexHarness {
             });
         }
 
-        let mut command = std::process::Command::new(&install.path);
+        let mut command = program.command();
         command
             .arg("app-server")
             .current_dir(&spec.workspace)
@@ -260,6 +293,8 @@ impl Harness for CodexHarness {
                 command.env(key, value);
             }
         }
+        // Last: the administrator's value wins over the session's own.
+        program.apply_env(&mut command);
 
         let mut child =
             crate::agent_process::spawn(command).map_err(|error| HarnessError::Spawn {
@@ -285,7 +320,7 @@ impl Harness for CodexHarness {
         let (stdin_tx, stdin_rx) = mpsc::channel(STDIN_CHANNEL_CAPACITY);
         let shared = Arc::new(Mutex::new(SharedState::new()));
         let delivery = events_tx.downgrade();
-        let transport = Transport::default();
+        let transport = Transport::hiding(program.hidden_values());
         let approvals = Arc::new(Mutex::new(HashMap::new()));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let interrupt_requested = Arc::new(AtomicBool::new(false));
@@ -366,6 +401,7 @@ impl Harness for CodexHarness {
                 runtime_mode: spec.runtime_mode,
                 effort: spec.reasoning_effort.clone(),
                 fast: spec.fast,
+                writable_roots: crate::extra_dirs::writable(&spec.env_overrides),
             },
             catalog: None,
             configured_effort: None,
@@ -461,6 +497,8 @@ struct CodexSettings {
     runtime_mode: RuntimeMode,
     effort: Option<String>,
     fast: bool,
+    /// The project's other folders the thread may change (ADR-261).
+    writable_roots: Vec<PathBuf>,
 }
 
 /// What stderr can still tell the daemon if Codex exits without completing
@@ -2585,7 +2623,7 @@ fn turn_params(
         "threadId": thread_id,
         "input": input,
         "approvalPolicy": approval_policy(settings.runtime_mode),
-        "sandboxPolicy": sandbox_policy(settings.runtime_mode),
+        "sandboxPolicy": sandbox_policy(settings.runtime_mode, &settings.writable_roots),
         "serviceTierForTurn": if settings.fast {
             FAST_SERVICE_TIER
         } else {
@@ -2609,16 +2647,24 @@ fn turn_params(
     params
 }
 
-/// The `turn/start` sandbox policy object for a permission mode.
-fn sandbox_policy(runtime_mode: RuntimeMode) -> Value {
+/// The `turn/start` sandbox policy object for a permission mode. The
+/// workspace sandbox also writes in `writable_roots`; every mode reads
+/// outside the workspace already.
+fn sandbox_policy(runtime_mode: RuntimeMode, writable_roots: &[PathBuf]) -> Value {
     match runtime_mode {
         RuntimeMode::ApprovalRequired | RuntimeMode::Plan => {
             json!({ "type": "readOnly", "networkAccess": false })
         }
-        RuntimeMode::AutoAcceptEdits => json!({
-            "type": "workspaceWrite",
-            "networkAccess": false,
-        }),
+        RuntimeMode::AutoAcceptEdits => {
+            let mut policy = json!({
+                "type": "workspaceWrite",
+                "networkAccess": false,
+            });
+            if !writable_roots.is_empty() {
+                policy["writableRoots"] = json!(writable_roots);
+            }
+            policy
+        }
         RuntimeMode::FullAccess => json!({ "type": "dangerFullAccess" }),
     }
 }
@@ -2828,11 +2874,16 @@ fn probe_version(
     path: &Path,
     timeout: std::time::Duration,
 ) -> Result<Option<String>, crate::versions::VersionError> {
-    let output = {
-        let mut command = cli_command(path);
-        command.arg("--version");
-        crate::versions::run_version(command, timeout)?
-    };
+    version_from(cli_command(path), timeout)
+}
+
+/// The version `command` reports when asked with `--version`.
+fn version_from(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, crate::versions::VersionError> {
+    command.arg("--version");
+    let output = crate::versions::run_version(command, timeout)?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -2982,6 +3033,7 @@ mod tests {
                 runtime_mode: RuntimeMode::ApprovalRequired,
                 effort: None,
                 fast: false,
+                writable_roots: Vec::new(),
             },
             catalog: None,
             configured_effort: None,
@@ -3582,6 +3634,7 @@ done
             runtime_mode: RuntimeMode::FullAccess,
             effort: Some("xhigh".into()),
             fast: true,
+            writable_roots: Vec::new(),
         };
         let params = turn_params(&settings, None, "thread-1".into(), vec![]);
         assert_eq!(params["model"], "gpt-6.2-sol");
@@ -3592,12 +3645,24 @@ done
     }
 
     #[test]
+    fn a_projects_other_folders_are_writable_only_in_the_workspace_sandbox() {
+        let roots = [PathBuf::from("/work/web")];
+        let edits = sandbox_policy(RuntimeMode::AutoAcceptEdits, &roots);
+        assert_eq!(edits["writableRoots"], json!(["/work/web"]));
+        let alone = sandbox_policy(RuntimeMode::AutoAcceptEdits, &[]);
+        assert!(alone.get("writableRoots").is_none());
+        let asks = sandbox_policy(RuntimeMode::ApprovalRequired, &roots);
+        assert_eq!(asks, json!({ "type": "readOnly", "networkAccess": false }));
+    }
+
+    #[test]
     fn a_turn_without_effort_or_fast_omits_them() {
         let settings = CodexSettings {
             model: "default".into(),
             runtime_mode: RuntimeMode::ApprovalRequired,
             effort: None,
             fast: false,
+            writable_roots: Vec::new(),
         };
         let params = turn_params(&settings, None, "thread-1".into(), vec![]);
         assert!(params.get("model").is_none());

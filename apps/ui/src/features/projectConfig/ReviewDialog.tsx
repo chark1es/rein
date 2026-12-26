@@ -3,6 +3,7 @@ import "./projectConfig.css";
 import {
   BugIcon,
   FlaskConicalIcon,
+  GitBranchIcon,
   HammerIcon,
   ListChecksIcon,
   type LucideIcon,
@@ -39,6 +40,7 @@ import {
   revokeProjectConfig,
   useProjectConfig,
   useProjectConfigState,
+  worktreeCommandsPending,
 } from "./store";
 
 /**
@@ -56,6 +58,10 @@ export async function approveProjectConfig(
       host: view.host,
       path: view.path,
       hash: view.hash,
+      // The review listed them, so the approval covers them (ADR-262).
+      ...(view.config?.worktree_create || view.config?.worktree_remove
+        ? { worktree_commands: true }
+        : {}),
     });
     putView(reply.view, client);
     return true;
@@ -92,8 +98,53 @@ function Ignored({ warnings }: { warnings: ProjectConfigWarning[] }) {
   );
 }
 
+/** The file's own commands for making and removing worktrees (ADR-262). */
+function WorktreeCommands({ view }: { view: ProjectConfigView }) {
+  const { t } = useTranslation("thread");
+  const commands = [
+    {
+      key: "create",
+      command: view.config?.worktree_create,
+      name: t("projectActions.worktree.create"),
+      when: t("projectActions.worktree.createWhen"),
+    },
+    {
+      key: "remove",
+      command: view.config?.worktree_remove,
+      name: t("projectActions.worktree.remove"),
+      when: t("projectActions.worktree.removeWhen"),
+    },
+  ].filter((entry) => entry.command);
+  if (commands.length === 0) return null;
+  return (
+    <ul className="q-pc-actions" aria-label={t("projectActions.worktree.commands")}>
+      {commands.map((entry) => (
+        <li key={entry.key} className="q-pc-action">
+          <GitBranchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          <div className="q-pc-action-body">
+            <span className="q-pc-action-name">{entry.name}</span>
+            <pre className="q-pc-command">{entry.command}</pre>
+            <ul className="q-pc-flags">
+              <li>{entry.when}</li>
+            </ul>
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /** Every command the file can run, exactly as it will run. */
 export function ProjectConfigCommands({ view }: { view: ProjectConfigView }) {
+  return (
+    <>
+      <WorktreeCommands view={view} />
+      <ActionCommands view={view} />
+    </>
+  );
+}
+
+function ActionCommands({ view }: { view: ProjectConfigView }) {
   const { t } = useTranslation("thread");
   const actions = view.config?.actions ?? [];
   if (actions.length === 0) return <p className="q-pc-note">{t("projectActions.none")}</p>;
@@ -103,10 +154,18 @@ export function ProjectConfigCommands({ view }: { view: ProjectConfigView }) {
         const Icon = ICONS[action.icon];
         const flags = [
           action.run_on_worktree_create ? t("projectActions.flags.worktreeCreate") : null,
+          action.run_on_worktree_create && action.blocks_first_turn
+            ? t("projectActions.flags.blocksFirstTurn")
+            : null,
           action.run_on_settle ? t("projectActions.flags.settle") : null,
           action.stop_on_settle ? t("projectActions.flags.stopOnSettle") : null,
           action.preview_url
-            ? t("projectActions.flags.preview", { url: action.preview_url })
+            ? t(
+                action.auto_open_preview
+                  ? "projectActions.flags.opensPreview"
+                  : "projectActions.flags.preview",
+                { url: action.preview_url },
+              )
             : null,
         ].filter((flag): flag is string => flag !== null);
         return (
@@ -227,6 +286,12 @@ export function ProjectConfigReviewDialog() {
                 <p className="q-pc-note">{t("projectActions.reviewDialog.gone")}</p>
               ) : (
                 <>
+                  {view.trust === "trusted" && worktreeCommandsPending(view) ? (
+                    <div className="q-pc-warning" role="note">
+                      <TriangleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                      <span>{t("projectActions.worktree.pending")}</span>
+                    </div>
+                  ) : null}
                   <ProjectConfigCommands view={view} />
                   <Ignored warnings={view.warnings} />
                   <p className="q-pc-note">{t("projectActions.reviewDialog.scope")}</p>
@@ -239,7 +304,7 @@ export function ProjectConfigReviewDialog() {
           <Button variant="ghost" onClick={closeReview}>
             {t("common:cancel")}
           </Button>
-          {view?.trust === "trusted" ? (
+          {view?.trust === "trusted" && !worktreeCommandsPending(view) ? (
             <Button
               variant="secondary"
               disabled={busy}

@@ -13,15 +13,20 @@ import {
   CircleXIcon,
   ClockIcon,
   CopyIcon,
+  CornerLeftUpIcon,
   ExternalLinkIcon,
   PlayIcon,
+  RadioIcon,
   RotateCwIcon,
+  SearchIcon,
+  XIcon,
 } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { PhoneLargeTitle, PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import { Markdown } from "@/components/thread/Markdown";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { describeSchedule } from "@/features/schedules/scheduleForm";
 import type {
@@ -30,20 +35,27 @@ import type {
   WorkflowDefinition,
   WorkflowRunStatus,
   WorkflowRunSummary,
+  WorkflowSignalField,
+  WorkflowSignalWait,
   WorkflowStepRun,
   WorkflowStepStatus,
 } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { formatDuration, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatDateTime, formatDuration, formatRelativeTime, i18n } from "@/lib/i18n";
 import { navigate, openThread, useApp } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import {
   cancelRun,
   loadRun,
+  parseRunFilter,
+  type RunFilter,
   retryRun,
+  runFilterText,
+  sendSignal,
+  setRunFilter,
   startRun,
   useWorkflowsPage,
   useWorkflowsPageFeed,
@@ -70,9 +82,10 @@ export function runIdFromPath(path: string | undefined): string | null {
  * Settings → Tools → Workflows (ADR-152).
  *
  * The overview lists questions waiting for the person, the definition files
- * (with their errors) and recent runs; a run opens in place with its steps.
- * The definitions are files on the computer: the page starts, answers,
- * cancels and retries runs, and never edits a step.
+ * (with their errors) and recent runs, which a tag or a subject narrows; a
+ * run opens in place with its steps. The definitions are files on the
+ * computer: the page starts, answers, signals, cancels and retries runs, and
+ * never edits a step.
  */
 export function WorkflowsPage({ path }: { path?: string }) {
   const { t } = useTranslation("workflows");
@@ -180,6 +193,8 @@ function Overview({ dir, canRun, editable }: { dir: string; canRun: boolean; edi
   const definitionsError = useWorkflowsPage((state) => state.definitionsError);
   const runs = useWorkflowsPage((state) => state.runs);
   const runsError = useWorkflowsPage((state) => state.runsError);
+  const runFilter = useWorkflowsPage((state) => state.runFilter);
+  const filtered = runFilter.tags.length > 0 || runFilter.subject !== null;
 
   return (
     <>
@@ -247,6 +262,9 @@ function Overview({ dir, canRun, editable }: { dir: string; canRun: boolean; edi
         <div className="q-group-head">
           <h2 id="wf-runs">{t("runs.title")}</h2>
         </div>
+        {filtered || (runs && runs.length > 0) ? (
+          <RunFilterField key={runFilterText(runFilter)} filter={runFilter} />
+        ) : null}
         {runsError ? (
           <p className="q-wf-error" role="alert">
             {errorWords(runsError).message}
@@ -256,7 +274,7 @@ function Overview({ dir, canRun, editable }: { dir: string; canRun: boolean; edi
             <SkeletonFields rows={3} />
           </LoadingState>
         ) : runs.length === 0 ? (
-          <p className="q-muted q-wf-none">{t("runs.empty")}</p>
+          <p className="q-muted q-wf-none">{filtered ? t("runs.noMatch") : t("runs.empty")}</p>
         ) : (
           <ul className="q-wf-list">
             {runs.map((run) => (
@@ -266,6 +284,44 @@ function Overview({ dir, canRun, editable }: { dir: string; canRun: boolean; edi
         )}
       </section>
     </>
+  );
+}
+
+/** Narrows the runs to a subject and `#tags`, on Enter. */
+function RunFilterField({ filter }: { filter: RunFilter }) {
+  const { t } = useTranslation("workflows");
+  const [text, setText] = useState(() => runFilterText(filter));
+  return (
+    <form
+      className="q-wf-filter"
+      onSubmit={(event) => {
+        event.preventDefault();
+        setRunFilter(parseRunFilter(text));
+      }}
+    >
+      <SearchIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
+      <input
+        className="q-input"
+        value={text}
+        aria-label={t("filter.label")}
+        placeholder={t("filter.placeholder")}
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
+        enterKeyHint="search"
+        onChange={(event) => setText(event.target.value)}
+      />
+      {filter.tags.length > 0 || filter.subject ? (
+        <button
+          type="button"
+          className="q-btn ghost"
+          onClick={() => setRunFilter(parseRunFilter(""))}
+        >
+          <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          {t("filter.clear")}
+        </button>
+      ) : null}
+    </form>
   );
 }
 
@@ -543,8 +599,18 @@ const RUN_GLYPH: Record<WorkflowRunStatus, typeof CircleIcon> = {
 };
 
 /** The status as a glyph and a word, never colour alone. */
-function RunState({ status }: { status: WorkflowRunStatus }) {
+function RunState({ run }: { run: WorkflowRunSummary }) {
   const { t } = useTranslation("workflows");
+  const { status } = run;
+  // A signal comes from elsewhere, so the run needs nothing from the person.
+  if (status === "waiting" && run.signal) {
+    return (
+      <span className="q-wf-state busy">
+        <RadioIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        {t("signal.state")}
+      </span>
+    );
+  }
   const Glyph = RUN_GLYPH[status];
   return (
     <span
@@ -575,18 +641,24 @@ function RunRow({ run }: { run: WorkflowRunSummary }) {
   const line =
     run.status === "waiting" && run.ask
       ? run.ask.title
-      : run.status === "running" && run.current_step
-        ? t("runs.atStep", { step: run.current_step })
-        : run.detail;
+      : run.status === "waiting" && run.signal
+        ? t("signal.waits", { name: run.signal.name })
+        : run.status === "running" && run.current_step
+          ? t("runs.atStep", { step: run.current_step })
+          : run.detail;
   return (
     <li>
       <button type="button" className="q-wf-run" onClick={() => go(runPath(run.run_id))}>
         <span className="q-wf-run-text">
           <span className="q-wf-run-title">
             <span className="nm">{run.title}</span>
-            <RunState status={run.status} />
+            <RunState run={run} />
           </span>
           <span className="q-wf-meta">
+            {run.subject ? <span className="q-wf-subject">{run.subject}</span> : null}
+            {run.tags?.map((tag) => (
+              <span key={`#${tag}`}>#{tag}</span>
+            ))}
             {meta.map((item) => (
               <span key={item}>{item}</span>
             ))}
@@ -675,6 +747,172 @@ function AskCard({
   );
 }
 
+/** One signal field's text as the value its type takes; undefined when it does not fit. */
+function signalValue(field: WorkflowSignalField, text: string): unknown {
+  const trimmed = text.trim();
+  switch (field.kind) {
+    case "string":
+      return text;
+    case "boolean":
+      return trimmed === "true" ? true : trimmed === "false" ? false : undefined;
+    case "number":
+    case "integer": {
+      const value = trimmed === "" ? Number.NaN : Number(trimmed);
+      const fits = field.kind === "integer" ? Number.isSafeInteger(value) : Number.isFinite(value);
+      return fits ? value : undefined;
+    }
+    case "json":
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        return undefined;
+      }
+  }
+}
+
+/**
+ * The signal a run waits for. It usually comes from a script or an agent, so
+ * the card names what to send and keeps sending it by hand one step away.
+ */
+function SignalCard({
+  runId,
+  signal,
+  canRun,
+}: {
+  runId: string;
+  signal: WorkflowSignalWait;
+  canRun: boolean;
+}) {
+  const { t } = useTranslation("workflows");
+  const now = useNow();
+  const online = useApp((state) => state.connection.status === "online");
+  const [open, setOpen] = useState(false);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<ProtoError | null>(null);
+
+  const payload: Record<string, unknown> = {};
+  let ready = true;
+  for (const field of signal.fields) {
+    const text = values[field.name] ?? "";
+    if (text.trim() === "") {
+      if (field.required) ready = false;
+      continue;
+    }
+    const value = signalValue(field, text);
+    if (value === undefined) ready = false;
+    else payload[field.name] = value;
+  }
+  const change = (name: string, text: string) => setValues({ ...values, [name]: text });
+  const send = (event: FormEvent) => {
+    event.preventDefault();
+    if (!ready || busy || !online) return;
+    setBusy(true);
+    setError(null);
+    void sendSignal(runId, signal.name, payload).then((failure) => {
+      setBusy(false);
+      setError(failure);
+    });
+  };
+
+  return (
+    <section className="q-wf-signal" aria-label={t("signal.label", { name: signal.name })}>
+      <div className="q-wf-signal-head">
+        <RadioIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
+        <span className="t">{t("signal.waits", { name: signal.name })}</span>
+        {signal.expires_at ? (
+          <span className="when">
+            {t("signal.expires", { when: formatRelativeTime(signal.expires_at, now) })}
+          </span>
+        ) : null}
+        {canRun ? (
+          <button
+            type="button"
+            className="q-btn ghost"
+            aria-expanded={open}
+            onClick={() => setOpen((value) => !value)}
+          >
+            {t("signal.byHand")}
+          </button>
+        ) : null}
+      </div>
+      {open && canRun ? (
+        <form className="q-wf-start" onSubmit={send} aria-label={t("signal.send")}>
+          {signal.fields.map((field) => {
+            const id = `wf-signal-${runId}-${field.name}`;
+            const text = values[field.name] ?? "";
+            const name = (
+              <span className="t" id={`${id}-name`}>
+                {field.name}
+                {field.required ? null : <span className="q-muted"> {t("start.optional")}</span>}
+              </span>
+            );
+            if (field.kind === "boolean") {
+              return (
+                <div key={field.name} className="q-wf-field">
+                  {name}
+                  <SegmentedControl
+                    aria-labelledby={`${id}-name`}
+                    value={text}
+                    onValueChange={(value) => change(field.name, String(value))}
+                  >
+                    <SegmentedControlItem value="true">{t("signal.yes")}</SegmentedControlItem>
+                    <SegmentedControlItem value="false">{t("signal.no")}</SegmentedControlItem>
+                  </SegmentedControl>
+                </div>
+              );
+            }
+            const invalid = text.trim() !== "" && signalValue(field, text) === undefined;
+            return (
+              <label key={field.name} className="q-wf-field" htmlFor={id}>
+                {name}
+                {field.kind === "json" ? (
+                  <textarea
+                    id={id}
+                    className="q-input q-mono"
+                    rows={3}
+                    value={text}
+                    aria-invalid={invalid}
+                    onChange={(event) => change(field.name, event.target.value)}
+                  />
+                ) : (
+                  <input
+                    id={id}
+                    className="q-input"
+                    inputMode={field.kind === "string" ? "text" : "decimal"}
+                    value={text}
+                    aria-invalid={invalid}
+                    onChange={(event) => change(field.name, event.target.value)}
+                  />
+                )}
+                {invalid ? (
+                  <span className="q-wf-error">
+                    {field.kind === "json"
+                      ? t("signal.badJson")
+                      : field.kind === "integer"
+                        ? t("signal.badInteger")
+                        : t("signal.badNumber")}
+                  </span>
+                ) : null}
+              </label>
+            );
+          })}
+          <div className="q-wf-start-actions">
+            <button type="submit" className="q-btn secondary" disabled={!ready || busy || !online}>
+              {t("signal.send")}
+            </button>
+          </div>
+        </form>
+      ) : null}
+      {error ? (
+        <p className="q-wf-error" role="alert">
+          {errorWords(error).message}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
 const STEP_GLYPH: Record<WorkflowStepStatus, typeof CircleIcon> = {
   pending: CircleIcon,
   running: CircleDotIcon,
@@ -728,6 +966,11 @@ function RunDetail({ runId, canRun }: { runId: string; canRun: boolean }) {
   const ask =
     asks.find((entry) => entry.run_id === summary.run_id) ??
     (summary.status === "waiting" ? summary.ask : null);
+  const parent = summary.parent ?? null;
+  const show = (filter: RunFilter) => {
+    setRunFilter(filter);
+    go(WORKFLOWS_PATH);
+  };
   const act = (action: (id: string) => Promise<ProtoError | null>) => {
     setActionError(null);
     void action(summary.run_id).then(setActionError);
@@ -741,12 +984,47 @@ function RunDetail({ runId, canRun }: { runId: string; canRun: boolean }) {
           {/* On a phone the nav bar's title already names the run. */}
           {isPhone ? null : <h1>{summary.title}</h1>}
           <div className="q-wf-meta">
-            <RunState status={summary.status} />
+            <RunState run={summary} />
             <span>{t(`trigger.${summary.trigger}`)}</span>
             <span>{t("definitions.version", { version: summary.version })}</span>
             <span>{t("run.started", { when: formatRelativeTime(summary.created_at, now) })}</span>
             <code className="q-mono q-wf-file">{summary.run_id}</code>
           </div>
+          {summary.subject || summary.tags?.length || parent ? (
+            <div className="q-wf-meta">
+              {parent ? (
+                <button
+                  type="button"
+                  className="q-wf-link"
+                  onClick={() => go(runPath(parent.run_id))}
+                >
+                  <CornerLeftUpIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                  {t("run.openParent")}
+                </button>
+              ) : null}
+              {summary.subject ? (
+                <button
+                  type="button"
+                  className="q-wf-link"
+                  title={t("filter.showSame")}
+                  onClick={() => show({ tags: [], subject: summary.subject ?? null })}
+                >
+                  {summary.subject}
+                </button>
+              ) : null}
+              {summary.tags?.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className="q-wf-link"
+                  title={t("filter.showSame")}
+                  onClick={() => show({ tags: [tag], subject: null })}
+                >
+                  #{tag}
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
         {canRun ? (
           <div className="q-wf-run-actions">
@@ -794,6 +1072,14 @@ function RunDetail({ runId, canRun }: { runId: string; canRun: boolean }) {
           <AskCard ask={ask} canRun={canRun} />
         </div>
       ) : null}
+      {summary.status === "waiting" && summary.signal ? (
+        <SignalCard
+          key={summary.signal.step_id}
+          runId={summary.run_id}
+          signal={summary.signal}
+          canRun={canRun}
+        />
+      ) : null}
 
       <section className="q-group" aria-labelledby="wf-steps">
         <div className="q-group-head">
@@ -814,9 +1100,36 @@ function RunDetail({ runId, canRun }: { runId: string; canRun: boolean }) {
   );
 }
 
+/** The words for a step's state; a wait says what it waits for. */
+function useStepState(step: WorkflowStepRun): string {
+  const { t } = useTranslation("workflows");
+  if (step.status !== "waiting" || step.kind === "ask") return t(`stepStatus.${step.status}`);
+  if (step.kind === "signal") return t("wait.signal");
+  if (step.kind === "sleep") return t("wait.sleep");
+  return t("wait.retry");
+}
+
+/** When a step moves on by itself, or null when nothing is set to happen. */
+function useStepWake(step: WorkflowStepRun): string | null {
+  const { t } = useTranslation("workflows");
+  const now = useNow();
+  if (!step.wake_at || (step.status !== "waiting" && step.status !== "running")) return null;
+  const when = formatRelativeTime(step.wake_at, now);
+  if (step.kind === "sleep") return t("wait.wakes", { when });
+  if (step.status === "waiting" && step.kind !== "ask" && step.kind !== "signal") {
+    return t("wait.nextAttempt", { when });
+  }
+  return t("wait.timesOut", { when });
+}
+
 function StepRow({ step }: { step: WorkflowStepRun }) {
   const { t } = useTranslation("workflows");
-  const Glyph = STEP_GLYPH[step.status];
+  const stepState = useStepState(step);
+  const wake = useStepWake(step);
+  // Only a question needs the person; every other wait passes without them.
+  const needsYou = step.status === "waiting" && step.kind === "ask";
+  const Glyph = step.status === "waiting" ? ClockIcon : STEP_GLYPH[step.status];
+  const childRun = step.child_run_id ?? null;
   const failed = step.status === "failed" || step.status === "interrupted";
   const [open, setOpen] = useState(failed);
   const took =
@@ -826,10 +1139,8 @@ function StepRow({ step }: { step: WorkflowStepRun }) {
   const hasOutput = Boolean(step.output?.trim()) && step.kind !== "ask" && step.kind !== "stop";
   return (
     <li className={cn("q-wf-step", step.status === "pending" && "pending")}>
-      <span
-        className={cn("q-wf-step-glyph", failed && "danger", step.status === "waiting" && "you")}
-      >
-        {step.status === "waiting" ? (
+      <span className={cn("q-wf-step-glyph", failed && "danger", needsYou && "you")}>
+        {needsYou ? (
           <span className="q-dot you" aria-hidden />
         ) : (
           <Glyph className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -840,9 +1151,7 @@ function StepRow({ step }: { step: WorkflowStepRun }) {
           <span className="nm">{step.id}</span>
           <span className="kind">{t(`kind.${step.kind}`)}</span>
           <span className="grow" />
-          <span className={cn("q-wf-step-status", failed && "danger")}>
-            {t(`stepStatus.${step.status}`)}
-          </span>
+          <span className={cn("q-wf-step-status", failed && "danger")}>{stepState}</span>
           {took ? <span className="q-wf-step-took">{took}</span> : null}
         </div>
         <div className={cn("q-wf-step-summary", step.kind === "shell" && "q-mono")}>
@@ -854,7 +1163,23 @@ function StepRow({ step }: { step: WorkflowStepRun }) {
         {step.exit_code !== null && step.exit_code !== 0 ? (
           <div className="q-wf-step-answer">{t("run.exitCode", { code: step.exit_code })}</div>
         ) : null}
-        {step.error ? <p className="q-wf-step-error">{step.error}</p> : null}
+        {step.attempts && step.attempt ? (
+          <div className="q-wf-step-answer">
+            {t("run.attempt", { attempt: step.attempt, attempts: step.attempts })}
+          </div>
+        ) : null}
+        {wake && step.wake_at ? (
+          <div className="q-wf-step-answer">
+            <time dateTime={step.wake_at} title={formatDateTime(step.wake_at)}>
+              {wake}
+            </time>
+          </div>
+        ) : null}
+        {step.error ? (
+          <p className={cn("q-wf-step-error", step.status === "skipped" && "quiet")}>
+            {step.error}
+          </p>
+        ) : null}
         <div className="q-wf-step-links">
           {step.thread_id ? (
             <button
@@ -864,6 +1189,12 @@ function StepRow({ step }: { step: WorkflowStepRun }) {
             >
               <ExternalLinkIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               {t("run.openThread")}
+            </button>
+          ) : null}
+          {childRun ? (
+            <button type="button" className="q-wf-link" onClick={() => go(runPath(childRun))}>
+              <ChevronRightIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              {t("asks.openRun")}
             </button>
           ) : null}
           {hasOutput ? (

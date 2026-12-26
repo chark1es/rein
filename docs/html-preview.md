@@ -102,4 +102,49 @@ without leaving rein. This page describes what it shows and how it keeps the pag
 - A thread's own dev servers are listed in the same tab under **Servers** and open there, on any
   device, through the preview tunnel; see [dev-servers.md](dev-servers.md). An HTML file is still
   read from the workspace and never served by them.
-- Not supported yet: a headless browser.
+- The tab has no headless browser. An agent checks its own page in one with `html_preview`; see
+  below.
+
+## Pages an agent shows in the thread
+
+An agent has two tools for a page of its own
+([ADR-270](decisions.md#adr-270-agents-check-a-page-in-a-headless-browser-and-show-it-in-the-thread)):
+
+- **`rein__html_preview`** draws the page in a headless browser on the thread's computer and gives
+  the agent a picture, the content's width and height, and the console with line numbers. `width`
+  (240 to 1600, 720 by default) and `appearance` (`light` or `dark`) choose the frame. You see
+  nothing of it.
+- **`rein__html_render`** puts the finished page in the conversation, under the call, interactive.
+  It is named by its `title`. The frame follows the content's height up to 2000 px; a longer page
+  scrolls inside it.
+
+Both take the page as `html`, or as a `path` to an `.html` file inside the thread's folder (a link
+that leads out of it is refused), at most 512 KiB. They come with rein's tools: turning those off
+for an agent in **Settings → Sharing & access** turns these off too. Neither changes the workspace, so an
+agent that is only planning has them.
+
+**What holds the page.** It runs in the frame [MCP Apps](mcp.md#mcp-apps) have, with less behind it:
+
+- a sandbox with an opaque origin, so it cannot read rein, its storage or its cookies, and gets
+  none of the desktop app's commands;
+- a policy that allows only what the page carries itself (inline styles and scripts, `data:` and
+  `blob:` media) and no network. A CDN script or a web image does not load;
+- no tools and no device features. The computer refuses any it asks for, because the page belongs to
+  no server;
+- a link to a web address, and a message to the thread, each wait for your yes under the page.
+
+One gap is the browser's own: no policy stops a script from sending its own frame to another
+address. The desktop and phone apps let their frames load only rein's previews and local servers;
+the web app has no such rule. rein stops the page as soon as it leaves.
+
+**The headless browser** is one already on the computer: Chrome, Chromium, Edge, Brave, or the
+Chromium that Playwright keeps. Set `REIN_HTML_BROWSER` to a path in the daemon's environment to
+choose one. Without any, `html_preview` says so and `html_render` still works. Each check starts its
+own browser with an empty profile that is deleted afterwards, keeps the browser's own sandbox, and
+stops every request but the one for the page. Two run at once, and a check ends after 40 seconds. A
+container or Linux system that does not allow that sandbox cannot run a check.
+
+**Where pages are kept.** In `html-pages` in the daemon's data folder: the newest 1000, or 256 MiB.
+An older one, or one in a thread moved to another computer, says that it is no longer there. A
+secret from a secret card is taken out of a page before it is drawn or kept. Guests of a shared
+thread do not see pages, as with apps.

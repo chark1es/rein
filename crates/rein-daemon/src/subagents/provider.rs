@@ -20,11 +20,12 @@ use rein_mcp::provider::{ToolCallContext, ToolError, ToolProvider};
 use rein_mcp::session::McpScope;
 use rein_mcp::types::{CallToolResult, Content, ToolAnnotations, ToolDefinition};
 use rein_protocol::{
-    HarnessKind, HostId, SpawnSubagentRequest, SubagentBudget, SubagentContext, SubagentId,
-    SubagentIsolation, SubagentView, ThreadId,
+    HarnessKind, HostId, RuntimeMode, SpawnSubagentRequest, SubagentBudget, SubagentContext,
+    SubagentId, SubagentIsolation, SubagentLaunch, SubagentView, ThreadId,
 };
 use serde_json::{Value, json};
 
+use super::launch::{display_name, mode_name};
 use super::{SubagentError, SubagentManager};
 
 /// Default bounded wait for [`SubagentProvider`]'s result tool.
@@ -94,10 +95,10 @@ impl ToolProvider for SubagentProvider {
             read_only_tool(
                 "subagent_capabilities",
                 "List what spawn_subagent can run: this computer and each of the account's other \
-                 computers (reachable or not), their installed harnesses, and each harness's \
-                 models with the effort levels and fast tier they take, from the harnesses' own \
-                 lists. Call it before choosing a harness, model, effort or computer other than \
-                 your own. Every child runs in this thread's permission mode.",
+                 computers (reachable or not), their installed harnesses and configured ACP \
+                 agents, the permission modes each can run in, and its models with the effort \
+                 levels and fast tier they take, from the harnesses' own lists. Call it before \
+                 choosing a harness, agent, model, effort or computer other than your own.",
                 json!({
                     "type": "object",
                     "properties": {},
@@ -110,8 +111,9 @@ impl ToolProvider for SubagentProvider {
                  Choose its harness, model, effort, fast tier, computer and isolation, or leave \
                  them out for the defaults; call subagent_capabilities first for anything other \
                  than your own harness and model. Separate checkout per child: \
-                 isolation 'worktree'. It runs in this thread's permission mode, and its \
-                 approvals appear on this thread. Returns at once with the subagent id; \
+                 isolation 'worktree'. It runs in this thread's permission mode unless you give \
+                 it a stricter `mode` or `plan`, and its approvals appear on this thread. Pass \
+                 a request_id to make a retry safe. Returns at once with the subagent id; \
                  get_subagent_result waits for its result.",
                 json!({
                     "type": "object",
@@ -122,8 +124,36 @@ impl ToolProvider for SubagentProvider {
                         },
                         "harness": {
                             "type": "string",
-                            "enum": ["claude-code", "codex", "opencode", "antigravity"],
-                            "description": "Harness to run the child on; defaults to this thread's harness."
+                            "enum": ["claude-code", "codex", "opencode", "antigravity", "acp"],
+                            "description": "Harness to run the child on; defaults to this thread's harness, or to acp when you name an agent."
+                        },
+                        "agent": {
+                            "type": "string",
+                            "description": "Which configured ACP agent runs the child: an agent id from subagent_capabilities for that computer. Only with harness acp. Its models, modes and effort levels are its own."
+                        },
+                        "title": {
+                            "type": "string",
+                            "maxLength": 200,
+                            "description": "A short title for the child's thread, one line; omit it to use the task's first line."
+                        },
+                        "role": {
+                            "type": "string",
+                            "maxLength": 200,
+                            "description": "What the child is for, one line (\"security reviewer\"). It is told this with its task."
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["approval_required", "auto_accept_edits", "full_access"],
+                            "description": "The most the child may do without asking, on follow-ups too. Never more than this turn may do: a wider mode is refused. Omit it for this turn's own."
+                        },
+                        "plan": {
+                            "type": "boolean",
+                            "description": "Run the child in plan mode: it reads and plans, and changes nothing. Only where subagent_capabilities lists the plan mode."
+                        },
+                        "request_id": {
+                            "type": "string",
+                            "maxLength": 128,
+                            "description": "Your own unique id for this request, such as a UUID. Send the same id and arguments again after an unclear failure, and you get the child it already started instead of a second one."
                         },
                         "model": {
                             "type": "string",
@@ -280,6 +310,7 @@ impl ToolProvider for SubagentProvider {
                     json!({
                         "thread_id": parent,
                         "harness": meta.harness.slug(),
+                        "agent": meta.agent_id,
                         "model": meta.model,
                         "effort": meta.reasoning_effort,
                         "fast": meta.fast,
@@ -293,11 +324,10 @@ impl ToolProvider for SubagentProvider {
                     "computers": computers,
                 });
                 let mut lines = vec![format!(
-                    "Children run in this thread's permission mode ({}).",
+                    "Children run in this thread's permission mode ({}) or a stricter one.",
                     parent_meta
                         .as_ref()
-                        .map(|meta| format!("{:?}", meta.runtime_mode))
-                        .unwrap_or_else(|| "unknown".into())
+                        .map_or("unknown", |meta| mode_name(meta.runtime_mode))
                 )];
                 for computer in &computers {
                     let place = if computer.here {
@@ -330,8 +360,18 @@ impl ToolProvider for SubagentProvider {
                                 text
                             })
                             .collect();
+                        let agent = harness
+                            .agent
+                            .as_ref()
+                            .map(|agent| format!(" agent {agent}"))
+                            .unwrap_or_default();
+                        let plan = if harness.modes.contains(&RuntimeMode::Plan) {
+                            " (plan mode)"
+                        } else {
+                            ""
+                        };
                         lines.push(format!(
-                            "{place} · {}: {}",
+                            "{place} · {}{agent}{plan}: {}",
                             harness.harness,
                             if models.is_empty() {
                                 format!("models {}", harness.models_status)
@@ -508,6 +548,25 @@ fn spawn_request(parent: &ThreadId, arguments: &Value) -> Result<SpawnSubagentRe
         Some(Value::Bool(fast)) => Some(*fast),
         Some(_) => return Err(ToolError::invalid("fast must be true or false")),
     };
+    let plan = match arguments.get("plan") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(plan)) => *plan,
+        Some(_) => return Err(ToolError::invalid("plan must be true or false")),
+    };
+    // Never dropped when it is not a string: a caller that asked for less
+    // must not get more.
+    let mode = match arguments.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_mode(value)?),
+    };
+    for key in ["agent", "title", "role", "request_id"] {
+        if arguments
+            .get(key)
+            .is_some_and(|value| !value.is_null() && !value.is_string())
+        {
+            return Err(ToolError::invalid(format!("{key} must be a string")));
+        }
+    }
     Ok(SpawnSubagentRequest {
         parent_thread: parent.clone(),
         task,
@@ -520,7 +579,29 @@ fn spawn_request(parent: &ThreadId, arguments: &Value) -> Result<SpawnSubagentRe
         isolation,
         context: parse_context(arguments.get("context"))?,
         budget: parse_budget(arguments.get("budget"))?,
+        launch: SubagentLaunch {
+            title: text("title"),
+            role: text("role"),
+            mode,
+            plan,
+            agent_id: text("agent"),
+            request_id: text("request_id"),
+        },
     })
+}
+
+fn parse_mode(value: &Value) -> Result<RuntimeMode, ToolError> {
+    match value.as_str() {
+        Some("approval_required") => Ok(RuntimeMode::ApprovalRequired),
+        Some("auto_accept_edits") => Ok(RuntimeMode::AutoAcceptEdits),
+        Some("full_access") => Ok(RuntimeMode::FullAccess),
+        Some("plan") => Err(ToolError::invalid(
+            "plan is not a mode; pass plan: true instead",
+        )),
+        _ => Err(ToolError::invalid(format!(
+            "unknown mode {value}; use approval_required, auto_accept_edits or full_access"
+        ))),
+    }
 }
 
 fn parse_harness(value: &str) -> Result<HarnessKind, ToolError> {
@@ -529,8 +610,9 @@ fn parse_harness(value: &str) -> Result<HarnessKind, ToolError> {
         "codex" => Ok(HarnessKind::Codex),
         "opencode" => Ok(HarnessKind::Opencode),
         "antigravity" => Ok(HarnessKind::Antigravity),
+        "acp" => Ok(HarnessKind::Acp),
         other => Err(ToolError::invalid(format!(
-            "unknown harness \"{other}\"; use claude-code, codex, opencode or antigravity"
+            "unknown harness \"{other}\"; use claude-code, codex, opencode, antigravity or acp"
         ))),
     }
 }
@@ -661,7 +743,7 @@ fn view_result(view: &SubagentView, action: &str) -> CallToolResult {
         "{} {} — {} on {:?} (state: {:?}, {} turns, {} tokens, {}ms)",
         action,
         view.subagent_id,
-        view.task.replace('\n', " "),
+        display_name(view),
         view.harness,
         view.state,
         view.progress.turns_started,
@@ -684,7 +766,7 @@ fn views_result(views: &[SubagentView]) -> CallToolResult {
             view.state,
             view.harness,
             view.host,
-            view.task.replace('\n', " "),
+            display_name(view),
         ));
     }
     result_with(structured, lines.join("\n"), false)
@@ -819,6 +901,53 @@ mod tests {
     }
 
     #[test]
+    fn launch_arguments_become_the_childs_limits() {
+        let parent = ThreadId::new("th_1");
+        let request = spawn_request(
+            &parent,
+            &json!({
+                "task": "read the diff",
+                "title": " Diff review ",
+                "role": "reviewer",
+                "mode": "approval_required",
+                "plan": true,
+                "agent": "deepseek",
+                "request_id": "req-1"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            request.launch,
+            SubagentLaunch {
+                title: Some("Diff review".into()),
+                role: Some("reviewer".into()),
+                mode: Some(RuntimeMode::ApprovalRequired),
+                plan: true,
+                agent_id: Some("deepseek".into()),
+                request_id: Some("req-1".into()),
+            }
+        );
+        assert!(
+            spawn_request(&parent, &json!({"task": "x"}))
+                .unwrap()
+                .launch
+                .is_empty()
+        );
+
+        // A limit that cannot be read is refused, never ignored.
+        for (arguments, named) in [
+            (json!({"task": "x", "mode": "strict"}), "unknown mode"),
+            (json!({"task": "x", "mode": 1}), "unknown mode"),
+            (json!({"task": "x", "mode": "plan"}), "plan: true"),
+            (json!({"task": "x", "plan": "yes"}), "plan must be"),
+            (json!({"task": "x", "request_id": 7}), "request_id must be"),
+        ] {
+            let error = spawn_request(&parent, &arguments).unwrap_err();
+            assert!(error.message.contains(named), "{}", error.message);
+        }
+    }
+
+    #[test]
     fn bad_harness_and_budget_are_rejected_with_a_hint() {
         let error = spawn_request(
             &ThreadId::new("th_1"),
@@ -878,6 +1007,7 @@ mod tests {
             result: None,
             remote: None,
             nested: None,
+            launch: Default::default(),
         };
         view.result = Some(rein_protocol::SubagentResult {
             text,

@@ -1,0 +1,52 @@
+{
+  "window": {
+    "open": "Open in new window",
+    "openFailed": "Could not open the window",
+    "openFailedBody": "The conversation stays open here. Try again in a moment.",
+    "noDraft": "New threads start in the main window",
+    "awayLabel": "Conversation window",
+    "awayTitle": "No conversation open",
+    "awayBody": "This window is for one conversation.",
+    "awayAction": "Show the conversation",
+    "waitingTitle": "Waiting for the computer",
+    "waitingBody": "The conversation opens once its computer is connected."
+  },
+  "timeline": {
+    "label": "Turns in this thread",
+    "previous": "Previous turn",
+    "next": "Next turn",
+    "earlier": "Load earlier turns",
+    "turn": "Turn {{number}}",
+    "turns": "Turns {{first}} to {{last}}",
+    "about": "{{where}}: {{prompt}}"
+  },
+  "promptLink": {
+    "title": "Use this prompt?",
+    "description": "A link asks to fill in a new thread. Read the prompt first. Nothing is sent until you press Start.",
+    "prompt": "Prompt",
+    "cleaned": "Characters that cannot be seen were removed from this prompt.",
+    "repo": "Repository",
+    "model": "Model",
+    "modelOn": "{{model}} on {{harness}}",
+    "openIn": "Open in",
+    "pickProject": "Choose a project",
+    "noProject": "No project",
+    "looking": "Looking through your projects…",
+    "noMatch": "None of your projects is clearly {{repo}}. Choose where to open the prompt. rein does not clone or add anything.",
+    "open": "Open draft",
+    "noDraft": "Could not open a draft. Check that the computer is connected.",
+    "noHarness": "{{harness}} is not available on this computer. The draft keeps its own choice.",
+    "noModel": "Couldn’t select {{model}}. The draft keeps its current model.",
+    "badTitle": "This prompt link cannot be used",
+    "bad": {
+      "damaged": "Part of the link is missing or damaged. Ask for a new one.",
+      "empty": "The link has no prompt in it.",
+      "tooLong": "The link is too long. A prompt link holds up to {{max}} characters."
+    },
+    "copy": "Copy prompt link",
+    "copied": "Prompt link copied",
+    "copiedBody": "It holds the prompt, repository, harness and chosen model. Files and references are not included.",
+    "copyTooLong": "This prompt is too long for a link",
+    "copyFailed": "Could not copy the link"
+  }
+}

@@ -372,5 +372,101 @@
     "checkDestination": "Check {{name}} to merge into it.",
     "nothingToChange": "Nothing to change: these models are already in that row.",
     "pricesFor": "Prices for the models in {{row}}"
+  },
+  "recap": {
+    "title": "Year in review",
+    "entry": "Your year of turns, across the computers you have connected.",
+    "open": "Open year in review",
+    "loadFailed": "The year in review couldn't be loaded.",
+    "yearLabel": "Year",
+    "computersLabel": "Computers",
+    "allComputers": "All computers",
+    "chapter": "Chapter",
+    "place": "{{step}} of {{total}}",
+    "back": "Back",
+    "next": "Next",
+    "rank": "{{tokens}} ({{percent}})",
+    "facts": {
+      "tokens": "Tokens",
+      "activeDays": "Days with a turn",
+      "activeTime": "Time agents worked",
+      "cost": "Estimated cost"
+    },
+    "year": {
+      "title_one": "You ran {{count, number}} turn in {{year}}",
+      "title_other": "You ran {{count, number}} turns in {{year}}",
+      "titleSoFar_one": "{{count, number}} turn so far in {{year}}",
+      "titleSoFar_other": "{{count, number}} turns so far in {{year}}",
+      "body": "The line is your year: one row a month, January at the top, winding back and forth. It is thicker on days that used more tokens.",
+      "utc": "Days and years are counted in UTC."
+    },
+    "busiest": {
+      "title": "{{month}} was your biggest month",
+      "month": "It used {{tokens}} tokens, {{percent}} of the year.",
+      "day_one": "Your biggest day was {{date}}: {{tokens}} tokens in {{count, number}} turn.",
+      "day_other": "Your biggest day was {{date}}: {{tokens}} tokens in {{count, number}} turns."
+    },
+    "streak": {
+      "title_one": "{{count, number}} day in a row",
+      "title_other": "{{count, number}} days in a row",
+      "span": "From {{from}} to {{to}}, you ran at least one turn every day.",
+      "active_one": "Over the year, you ran turns on {{count, number}} day.",
+      "active_other": "Over the year, you ran turns on {{count, number}} days."
+    },
+    "tools": {
+      "title": "{{name}} did the most work",
+      "body": "It used {{percent}} of your tokens."
+    },
+    "computers": {
+      "title_one": "Your work ran on {{count, number}} computer",
+      "title_other": "Your work ran on {{count, number}} computers",
+      "body": "Each computer keeps its own record. Computer names stay out of anything you share."
+    },
+    "figure": {
+      "label": "Tokens used each day of {{year}}, one row a month. The table has the numbers.",
+      "month": "Month",
+      "turns": "Turns"
+    },
+    "coverage": {
+      "reading": "Still reading {{names}}.",
+      "offline_one": "{{names}} is offline, so its turns aren't counted.",
+      "offline_other": "{{names}} are offline, so their turns aren't counted.",
+      "unconnected_one": "{{names}} isn't connected on this device, so its turns aren't counted.",
+      "unconnected_other": "{{names}} aren't connected on this device, so their turns aren't counted.",
+      "failed_one": "{{names}} couldn't be read, so its turns aren't counted.",
+      "failed_other": "{{names}} couldn't be read, so their turns aren't counted."
+    },
+    "none": {
+      "title": "No computer could be read",
+      "body": "Connect a computer, then try again."
+    },
+    "empty": {
+      "title": "No turns in {{year}}",
+      "body": "Choose another year or computer."
+    },
+    "share": {
+      "title": "Share your {{year}}",
+      "body": "The picture is made on this device and stays here until you save, copy or share it. It never includes threads, folders, prompts, accounts or computer names.",
+      "model": "Include the model used most",
+      "cost": "Include the estimated cost",
+      "save": "Save image",
+      "copyImage": "Copy image",
+      "copyText": "Copy as text",
+      "shareText": "Share as text",
+      "shareImage": "Share image",
+      "failed": "The picture couldn't be made on this device. You can still use the text.",
+      "copyFailed": "Couldn't copy",
+      "shareFailed": "Couldn't share"
+    },
+    "card": {
+      "harness": "Harness used most",
+      "model": "Model used most",
+      "streak_one": "Longest streak: {{count, number}} day",
+      "streak_other": "Longest streak: {{count, number}} days",
+      "partial": "From {{read}} of {{total}} computers",
+      "computers_one": "From {{count, number}} computer",
+      "computers_other": "From {{count, number}} computers",
+      "row": "{{label}}: {{value}}"
+    }
   }
 }

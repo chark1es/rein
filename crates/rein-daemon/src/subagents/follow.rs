@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use rein_protocol::{
-    AgentState, Event, HarnessKind, HostId, Item, SpawnSubagentRequest, SubagentCredential,
-    SubagentId, SubagentProgress, SubagentRemote, SubagentState, SubagentView, TurnId,
+    AgentState, Event, HostId, Item, SpawnSubagentRequest, SubagentCredential, SubagentId,
+    SubagentProgress, SubagentRemote, SubagentState, SubagentView, TurnId,
 };
 use rein_transport::AppFrame;
 use rein_transport::client::{Client, ClientEvent};
@@ -76,6 +76,9 @@ pub(super) struct Followers {
     /// Spawns waiting for their answer. A `watch` must not ask for them: the
     /// other computer has no record yet and would report them missing.
     starting: std::sync::Mutex<std::collections::HashSet<SubagentId>>,
+    /// Workflow steps running on each computer. They have no record here, but
+    /// need the link as one does (ADR-152).
+    workflow_steps: std::sync::Mutex<HashMap<HostId, usize>>,
 }
 
 struct Link {
@@ -84,6 +87,28 @@ struct Link {
 }
 
 impl Followers {
+    /// Keeps the link to `host` up for a workflow step there.
+    pub(super) fn hold_for_workflow(&self, host: &HostId) {
+        *self.workflow_steps().entry(host.clone()).or_default() += 1;
+    }
+
+    /// Ends one [`Self::hold_for_workflow`].
+    pub(super) fn release_from_workflow(&self, host: &HostId) {
+        let mut steps = self.workflow_steps();
+        if let Some(count) = steps.get_mut(host) {
+            *count -= 1;
+            if *count == 0 {
+                steps.remove(host);
+            }
+        }
+    }
+
+    fn workflow_steps(&self) -> std::sync::MutexGuard<'_, HashMap<HostId, usize>> {
+        self.workflow_steps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Stops every link (daemon shutdown). The children keep running there.
     pub(super) fn stop(&self) {
         let links: Vec<Link> = self
@@ -248,7 +273,7 @@ fn descendants_active(view: &SubagentView) -> bool {
 
 impl Inner {
     /// The computer `host` names: by host id, machine id or name.
-    fn resolve_peer(&self, wanted: &HostId) -> Result<Peer, SubagentError> {
+    pub(super) fn resolve_peer(&self, wanted: &HostId) -> Result<Peer, SubagentError> {
         let Some(dial) = self.followers.dial.get() else {
             return Err(SubagentError::Unsupported(
                 "this daemon is not linked to other computers; sign in to rein-connect on both \
@@ -365,6 +390,9 @@ impl Inner {
     /// Whether anything on `host` needs the link: a child to follow, a stop
     /// it owes, or a spawn waiting for its answer.
     async fn needs_link(&self, host: &HostId) -> bool {
+        if self.followers.workflow_steps().contains_key(host) {
+            return true;
+        }
         let records = self.records.lock().await;
         records
             .values()
@@ -429,7 +457,7 @@ impl Inner {
         request: SpawnSubagentRequest,
         parent: ThreadMeta,
         depth: u32,
-        harness: HarnessKind,
+        settled: super::agents::Settled,
         admission: rein_mcp::provider::ToolAdmission,
     ) -> Result<SubagentView, SubagentError> {
         let wanted = request.host.clone().expect("a remote spawn names its host");
@@ -440,8 +468,14 @@ impl Inner {
                 peer.name
             )));
         }
+        let super::agents::Settled {
+            target,
+            runtime_mode,
+            request_hash,
+        } = settled;
+        let harness = target.harness;
         let task = request.task.trim().to_owned();
-        let same_harness = harness == parent.harness;
+        let same_harness = target.same_as_parent;
         let chosen = super::capabilities::Chosen::of(&request);
         // No model named means that computer's own default (`default`), never
         // the parent's: the same harness there may offer other models, and
@@ -463,8 +497,12 @@ impl Inner {
         // The files a files context names are read here, from the parent's
         // workspace, and travel as text: the other computer never opens a
         // path from this one.
-        let prompt = compose_prompt(&task, &request.context, &parent.workspace_path)?;
-        // The child inherits this turn's mode. The other computer cannot
+        let prompt = super::launch::with_role(
+            compose_prompt(&task, &request.context, &parent.workspace_path)?,
+            &request.launch,
+        );
+        // The child inherits this turn's mode, or the stricter one its
+        // caller chose. The other computer cannot
         // check this computer's sign-ins: a grant is checked here before it
         // is sent, only its client and an opaque reference travel, and that
         // computer asks this one to confirm it before admitting work under it
@@ -472,7 +510,6 @@ impl Inner {
         if !self.threads.grant_allows(admission.grant.as_ref()) {
             return Err(SubagentError::Conflict(super::REVOKED_GRANT.into()));
         }
-        let runtime_mode = super::inherited_mode(parent.runtime_mode, admission.grant.as_ref());
         let grant = remote_grant(admission.grant.as_ref());
         let workspace = self
             .workspace_hints(&parent.workspace_path, request.workspace.clone())
@@ -513,6 +550,7 @@ impl Inner {
                 subagents: Vec::new(),
             }),
             nested: None,
+            launch: request.launch.clone(),
         };
         {
             let mut records = self.records.lock().await;
@@ -542,6 +580,7 @@ impl Inner {
                     continuing_until: None,
                     wake_grant: admission.grant.clone(),
                     grant_recorded: true,
+                    request_hash,
                 },
             );
         }
@@ -569,6 +608,7 @@ impl Inner {
             reasoning_effort,
             fast,
             chosen,
+            launch: request.launch,
             parent_depth: depth.saturating_sub(1),
             workspace,
         };
@@ -1701,7 +1741,7 @@ mod tests {
             parent_thread_id: rein_protocol::ThreadId::new("th_parent"),
             child_thread_id: None,
             task: "reply".into(),
-            harness: HarnessKind::ClaudeCode,
+            harness: rein_protocol::HarnessKind::ClaudeCode,
             host: studio(),
             model: "default".into(),
             isolation: rein_protocol::SubagentIsolation::Shared,
@@ -1730,6 +1770,7 @@ mod tests {
                 subagents: Vec::new(),
             }),
             nested: None,
+            launch: Default::default(),
         };
         manager.inner.records.lock().await.insert(
             id.as_str().to_owned(),
@@ -1757,6 +1798,7 @@ mod tests {
                 continuing_until: None,
                 wake_grant: None,
                 grant_recorded: true,
+                request_hash: None,
             },
         );
         id

@@ -7330,7 +7330,8 @@ copying, pasting and typing `>` by hand.
   `seq` where the event is a completed message), matches in Rust with the same rules (case and
   accents on Latin letters ignored, as the client's `fold` does), keeps each thread's newest
   match, and stops at `limit` threads (default 20, at most 50) or 5,000 messages, answering with
-  `next_before_seq` to continue. System messages and child threads are left out. Linked pull
+  `next_before_seq` to continue. System messages and child threads are left out, and so is every
+  turn a rewind removed (ADR-050), whatever cursor the search continues from. Linked pull
   requests match by `#123`, `123`, `owner/repo#123` or the repository name. The palette follows
   the cursor on its own for up to four answers (20,000 messages), listing each thread once, and
   then offers **Search older messages** for the rest. Hits belong to the query they answer and
@@ -11386,7 +11387,8 @@ be swept at all.
   project. Reordering by drag stays as it was.
 
 **Deviations from T3, on purpose.** No Archive, Delete, Mark unread or Regenerate titles in the
-bulk menu (rein has no archive, and the rest stay single-thread for now), and no Add to group for
+bulk menu (Archive came later, for one thread at a time, ADR-250; the rest stay single-thread for
+now), and no Add to group for
 several threads yet (ADR-145). The phone has no "select all".
 
 **Consequences.**
@@ -12323,11 +12325,64 @@ together. A question is the page's one raised object and its only blue, and rais
 browser notification under the Approvals choice. `reind workflow list|run|runs|cancel` talks to the
 running daemon over its local socket, so the daemon stays the only writer.
 
+**Added 2026-12-26: child runs, durable waits, signals, step retries, tags.**
+
+- *A `workflow` step's child is an ordinary run* in its own workflow's queue, inserted in the same
+  transaction as the parent's step checkpoint. A cancel walks the active runs below in one
+  transaction, and a parent keeps its slot until their commands and turns have ended. Loops are
+  refused twice: in the files (a call graph over the folder), and when a child starts (its name must
+  not be among the runs above it), because an older definition may still be running. Without that, a
+  parent holding its workflow's only slot could wait for ever on a child queued behind it.
+- *A wait is a stored moment, not a timer.* `wake_at` is written with the step; the driver compares
+  it with the wall clock at least once a minute, so downtime, sleep and clock changes count.
+- *A step's end is conditional on the run still being at that step.* A timeout that loses the race
+  to an answer or a signal is dropped.
+- *Signals are stored before they are read*, checked against the run's own definition, one per step
+  that can still take it, with the sender's id for repeats. A signal or child result marked as from
+  outside makes the run untrusted, so later agent prompts wrap it.
+- *Retries never cover an interrupted command.* The rule that rein does not run it twice by itself
+  stands, even with `retry`.
+- *No new run or step status.* An older app would not know how to draw one. A sleep, a pause before a
+  retry and a child run are Running; a signal is Waiting with `summary.signal` set.
+- `WorkflowService` also keeps small values per workflow (`workflow_values`) for agent tools. Steps
+  cannot read them yet.
+
+**Added 2026-12-26: linked computers, existing threads, checked results, later turns.**
+
+- *A step owns a named turn.* `workflow_steps.work` (and `workflow_stops.work`) holds an `AgentWork`:
+  the thread, the attempt's own message names, the computer, and the correction asked for. The name
+  is saved before the message is sent, so a restart finds the message in the thread's log or sends it
+  once. A row without the column still means the thread's first turn.
+- *An existing thread is chosen by the file, never by data.* `thread` takes a literal id or an
+  earlier step's thread; the parser refuses every other placeholder. The target must pass the check
+  agents' coordination tools use, and the message yields to the person's Stop.
+- *An automated turn controls no other threads.* A thread a step creates keeps the
+  `agent-launch:` start id. A thread it continues has none, so the thread manager holds it for the
+  step's work and refuses those tools meanwhile. Marking the thread itself would have taken them
+  from the person's later turns too.
+- *A remote step is a subagent without a parent.* It uses the peer requests of ADR-157 unchanged
+  (`spawn` is repeatable by id, then `get`, `follow_up`, `cancel`), so the other computer needs no
+  update. It carries no grant and has no subagent record here. Its slot is held until that computer
+  confirms the end; only one that left the account more than ten minutes ago is not waited for.
+- *A correction is sent to another computer only while its record still shows the refused answer's
+  finish time.* `follow_up` has no message id, and this makes a repeat after a lost reply harmless.
+- *The schema is a closed subset of JSON Schema*, checked by rein. An unknown keyword is a file
+  error rather than an unchecked rule, and no validator dependency is added.
+- *Wake turns are told from messages by their item id* (`item_wake_pr_`, `item_wake_bg_`), which pull
+  request watches, subagent finishes and one-time schedules now use. A turn no message opened is the
+  harness's own background work.
+- *A new issue or pull request starts a run by polling* (`[trigger] on`), with the forge account the
+  daemon already has, so it needs no public address. The first look only notes what is there; an item
+  counts as new by its number and the time it was opened, never by its last change. The run's
+  idempotency key names the item, so a stop between saving the run and marking the item starts it
+  once. The item's text is an untrusted payload like a webhook's. The issue is linked to agent
+  threads from the run's own trigger, not from payload anyone else can send.
+
 ### Not done
 
 - Phone push notifications for questions: the Connect alert payload is per thread and carries no
   workflow fields. The phone shows open questions in the app.
-- T3's issue and pull request triggers, signals, channel waits, the shared store, step pools
+- T3's signals, channel waits, the shared store, step pools
   (`within`), automatic retries of failed code steps, and editing definitions in the app.
 - A run cannot call another workflow.
 
@@ -12339,7 +12394,7 @@ running daemon over its local socket, so the daemon stays the only writer.
 
 ## ADR-153: Simulators, emulators and Android phones stream beside a thread as JPEG stills, driven through adb, behind a Labs switch
 
-**Status:** Accepted (2026-12-14). Amends ADR-007 (binary frames) and ADR-046 (rein's own agent tools).
+**Status:** Accepted (2026-12-14), extended 2026-12-26 (see *Extension*). Amends ADR-007 (binary frames) and ADR-046 (rein's own agent tools).
 
 **Problem.** An agent building a mobile app can run it, but nobody can see it: the emulator or
 Simulator runs on the computer, and from the desk's other screen, the phone or the hosted web app
@@ -12467,9 +12522,9 @@ the devices beside its own thread and never another computer's.
 
 ### Not done
 
-- SSH device hosts, Simlock pools, Expo cloud simulators, the 3D view and the tools drawer (dark
-  mode, text size, location, permissions, push notifications).
-- iOS input, video streaming, and pairing an Android phone over Wi-Fi from the UI (`adb pair`
+- The 3D view and the tools drawer (dark mode, text size, location, permissions,
+  push notifications).
+- Video streaming, and pairing an Android phone over Wi-Fi from the UI (`adb pair`
   still works from a terminal).
 
 ### Consequences
@@ -12480,6 +12535,73 @@ the devices beside its own thread and never another computer's.
   device, and the link at most about 1.6 MB/s while the screen changes, less on a slow link.
 - Real-device checks (an Android emulator and phone, a Mac with Simulators, Windows' `adb.exe`)
   are listed in the pull request; this box has no Android SDK.
+
+### Extension (2026-12-26): iOS input, device hosts, and devices agents open
+
+This replaces "Input is Android only", "never another computer's" and the five-tool list above.
+
+**iOS input goes through `serve-sim`'s command line**, not an XCTest runner. It takes the 0 to 1
+positions rein already uses, sends a whole drag as one gesture, and needs no build step. rein starts
+its per-Simulator loopback server only when an input finds none, and stops only the ones it started.
+`serve-sim` cannot report how a Simulator is turned, so Rotate alternates from what rein last sent.
+Missing `serve-sim` leaves a Simulator view-only, as before. rein installs neither it nor
+`agent-device`: a download is the person's choice.
+
+**A device host is a saved SSH address, and its devices have `<host>/<id>` as their id.** One string
+still names a device in every request, stream, queue and tool, so nothing else had to learn about
+hosts and an older client can use them. The daemon runs the same argument vectors through the system
+`ssh`, each word quoted for the login shell, in BatchMode with strict host keys and nothing
+forwarded. Adding one needs `admin`, as it makes the daemon sign in to another computer; only `admin`
+sees the address. Each host is listed in its own task, and a listing waits three seconds for it at
+most. A host that failed rests for 30 seconds and its emulators have to confirm their AVD before they
+are reached again. rein keeps one shared connection of its own to a host that answered, as a child
+process with its socket in a private folder, so it never becomes a master the person's own sessions
+depend on. Copying T3's approach of installing a helper on the host was rejected: rein installs
+nothing on a computer nobody asked it to change.
+
+**An agent opens a device for its thread.** `device_open` boots it, follows an AVD to its serial and
+pushes `device_panel` on the `hosts` topic; a client brings its Device tab up only when that thread is
+in front. `DevicesView.open` carries the same for a client that connects later. `device_close` acts
+only on the thread's own, and `shutdown` is refused for a phone and for a device another thread has
+open. What is open lives in memory: it ends with the daemon and with agent access.
+
+**The device command is a launcher for `reind device-cli`**, which runs `agent-device` with the
+device and a per-thread session added. The launcher holds no authority: each call reads the Labs
+switches and its own target file, and a running call checks both twice a second, so revoking access
+reaches a process rein did not start. Commands come from a list of ones that act on the bound device,
+since a list of forbidden ones would miss what a later `agent-device` adds. A call on a host whose
+connection is cut may finish there; `ssh` without a terminal cannot end it.
+
+### Extension (2026-12-26): Expo Simulators and Simlock pools
+
+**A device provider is not a device host.** `devices/providers` holds both kinds behind one `Provider`;
+its id has a dot, which no host's has, so `<provider>/<device>` goes through the same requests, streams,
+queues and tools. A device's id is a slot (`ios-1`), not a session's or lease's id: it stays the same from
+off to running, so neither the picker nor an agent has to follow it.
+
+**rein speaks the documented HTTP APIs with a token of its own.** Driving the `eas` CLI would have kept
+the token out of rein, but it needs a linked project folder, writes `.env.eas-simulator` into it, and
+reports a session's id only once it is ready, when it has been billed for minutes. Expo's GraphQL API,
+which T3 Code uses, is not documented; its REST API is. Redirects are not followed, plain HTTP is only for
+loopback, and errors have the token taken out.
+
+**A billed start is another request.** `start_billed` carries the time limit the person was shown and is
+refused if the limit is longer by then; `start` is refused for such a device, so an older client or an
+agent cannot spend money by accident. Agents may start one only behind the provider's own switch, and not
+again within two minutes of a failure. Each session is recorded before it is asked for and counts against
+the limit until Expo confirms its end. After a restart recorded sessions are taken up again: stopping them,
+as T3 Code does, would end a person's work on every update.
+
+**Screens stay stills.** Both services stream H.264, which rein does not decode. An Expo Simulator's still
+is a part of the preview's MJPEG stream. An Expo emulator has only the screenshot route, which stores every
+image at Expo, so its capture loop is slowed to one in ten seconds when nobody touches it. A Simlock still
+is `adb exec-out screencap -p` or `simctl io screenshot` through the lease's `exec`; `simctl` does not write
+to standard output, so that one goes through a file in the lease's folder. Input to both kinds of iOS
+Simulator is the `serve-sim` socket format Simlock documents.
+
+**An agent never gets a Simlock token**, since it is shell access to the worker. Its command uses a
+handover, which Simlock limits to one lease. Threads that open the same leased device share that one
+`agent-device` session, because Simlock allows one per handover.
 
 ## ADR-154: Window capture: the shell captures, the view binds the capture to the draft and computer in front when it starts
 
@@ -14399,6 +14521,18 @@ into a WSL computer were not translated.
    bridge when learning this computer's machine ID. This also covers legacy
    daemons, port reuse and distinct Windows and Linux listeners on the same port. An endpoint
    change invalidates existing clients and pending dials.
+
+   **Added 2026-12-26: a proof for one connection, for the command line.** `/loopback-proof` also
+   answers `connection_proof`, an HMAC over the nonce, the first proof and both TCP addresses of the
+   connection it is given on. The `reind` commands that ask the running daemon with the owner token
+   (`thread`, `project`, `usage`, `theme`, `triage`, `trace thread` and `workflow`) share one client,
+   `cli/client.rs`. It dials loopback only, checks both proofs, and sends the token on that same TCP
+   connection, as a WebSocket upgrade or one POST. It follows no redirect, uses no proxy and never
+   replaces a connection that ended; a new one is challenged again. A program that took the port and
+   passes the challenge on to the real daemon fails, because its two addresses differ. So does a port
+   forward. There is no legacy fallback here: a daemon that answers 404, or leaves out
+   `connection_proof`, is refused before the token is sent, with a message to update or restart it.
+   The desktop's checks above are unchanged and do not use `connection_proof`.
 3. **One-click headless install reusing `install.sh`, with startup separated from upgrades.**
    Nothing is installed automatically. From Settings → Hosts → WSL or the Welcome page,
    **Install rein in WSL** installs `reind` matching the desktop's version into every user
@@ -19008,3 +19142,490 @@ slot (ADR-165).
   stops a turn the person was about to steer.
 - A two-in-one with a touch screen and a keyboard reports a fine or coarse primary pointer
   depending on its mode; in tablet mode with the keyboard detached the on-screen rule applies.
+
+## ADR-250: The archive is a stored fact on top of Settled, and unread can be set by hand
+
+**Status:** Accepted (2026-12-26). Extends ADR-056.
+
+**Problem.** T3 Code lets a person or an agent archive a thread and mark one unread. rein had
+neither: Settled was the only place to put a thread away, it always stays in the sidebar, and only
+a finished turn could make a thread unread.
+
+### Decision
+
+- **Three new thread events:** `archived`, `unarchived` and `marked_unread`, replayed like every
+  other lifecycle event, so a restart changes nothing. `ThreadSummary.archived_at` is set only by
+  `archived`. No settle, by hand or by the sweep, sets it, and nothing archives by itself.
+- **An archived thread is always settled too.** `archived` settles a thread that was not, in the
+  same event, and remembers which it was. Every rule that leaves a settled thread alone (guest
+  links, watches, goals, limit auto-resume, idle sessions, continuing after a restart) then covers
+  the archive with no second check to forget. Archiving runs the settle path with its refusals.
+- **Restoring** returns the thread to Settled with its old `settled_at` if it was settled before,
+  and to Active with an explicit override otherwise, so the sweep does not settle it again at once.
+  The pin, order keys and snooze that settling clears stay cleared.
+- **Work brings it back.** A message, a turn, a pin or an un-settle ends the archive, as it ends
+  Settled. So does an approval or question, which a subagent can still raise through its parent:
+  nobody would see the card on a thread no list shows.
+- **Marking unread** moves the last visit to 1 ms before the last finished turn. It is not
+  activity and not a placement. The next visit clears it.
+- **The daemon still lists archived threads**, so worktree clean-up knows who owns a folder. The
+  section stays `settled`, which is where an older client shows them; newer ones leave them out.
+- **A subagent or side chat cannot be archived by itself.** It has no row to restore.
+- `hello.thread_lifecycle` is 6. The requests are `ArchiveThread`, `UnarchiveThread` and
+  `MarkThreadUnread`, with the `approve` scope like the other placements.
+
+### Consequences
+
+- An older daemon cannot read a journal with these events, as with every event since ADR-056.
+- A scheduled task that sends into an archived thread restores it.
+- The app has no Mark unread yet; agents do (`thread_organize`).
+
+## ADR-251: What an agent can do in its browser tab: dialogs, input, uploads, waits and scripts
+
+Date: 2026-12-26. Extends ADR-148.
+
+### Context
+
+ADR-148 gave agents seven browser tools: open, navigate, snapshot, screenshot, click, type and
+close. An agent could not see that a page was still loading or who had the tab, was stuck when a
+page asked "Are you sure?", and took snapshots in a loop to wait. It could not hover, drag, choose
+from a dropdown, press a key, scroll, upload, resize, or run a script.
+
+### Decision
+
+**The boundaries of ADR-148 hold for every new tool.** The daemon sends a call only for a tab the
+calling thread's agents opened, and only to the connection that holds it; the app checks the same
+again, and refuses everything but looking (`snapshot`, `screenshot`, `status`, `wait`) and closing
+while the person has control. `browser_status` lists the thread's own tabs and never mentions the
+person's or another thread's.
+
+**An app says what it knows.** `browser` `host` carries a `version`. An older app would not answer
+a new operation at all, and would turn a right click into a left one, so the daemon refuses such a
+call before it is sent. A plain click keeps its old shape.
+
+**Dialogs are held by the shell.** The shell keeps the platform's own answer handler
+(`browser_dialog.rs`): a deferral of WebView2's `ScriptDialogOpening`, or the completion block of
+WebKit's UI delegate, for which a small delegate stands in front of wry's and passes everything else
+on. The page's script stands still meanwhile, so a call that opens a dialog answers at once with the
+dialog, and other calls are refused with `dialog_open` until it is answered. Each has an id, so a
+late answer never reaches the next one. Only agents' tabs are hooked.
+
+**Input stays script input.** Hover, drag, keys and the other clicks are dispatched in the page like
+ADR-148's click. Native input would arrive as trusted, which is what the lock over an agent's page
+holds back, and a Mac has no way to send it to a hidden view. The page runtime does the browser's
+default action for common keys, and copies `:hover` rules onto an attribute.
+
+**An upload names an attachment, never a path.** The daemon resolves each name or id against the
+calling thread's own attachments (`BlobStore::thread_blobs`) and sends their ids. The app fetches
+the bytes from that computer and puts them in the page in parts. The agent cannot make either side
+read a file. Clicks keep the desktop's file window shut.
+
+**Scripts need a permission of their own.** `browser-agent.json` gets `scripts`, off by default,
+changed with `admin`, and off whenever agent access is. The daemon lists `browser_evaluate` and
+sends it only while it is on; turning it off fails the scripts that wait. The app checks the setting
+it was told as well. A script never runs in a tab the person has ever taken control of.
+
+- While a script runs, the runtime makes the page's doors to cookies and storage throw, and runs
+  nothing if it cannot. A script must return at once, since the guard ends with it.
+- That guard keeps a script from reading a session by accident or habit. It is not a sandbox: code in
+  the page's world can leave work behind that runs later. The wall is the tab, which is private,
+  starts empty, and is closed to scripts once the person may have signed in.
+
+### Consequences
+
+- `BrowserAgentSettings` gains `scripts`, `BrowserCallResult` gains `note`, `dialog` and `status`,
+  and `BrowserCallError` gains `dialog_open`, `timed_out` and `not_allowed`. An app receives these
+  operations only after it said it knows them, so no older peer meets them.
+- Appearance is set on the web view on a Mac and on the tab's own WebView2 profile on Windows. A
+  person's tabs share a profile, so the command refuses them.
+- The dialog and appearance code needs a device test on macOS and Windows.
+
+### Left for later
+
+- A browser on the computer itself when no desktop app is there; recordings; named profiles; HTML
+  previews through a tool.
+- Native input for pages that insist on it, once the lock can tell an agent's from the person's.
+
+## ADR-260: Agents keep plain-text widgets for the phone's home screen
+
+**Status:** Accepted (2026-12-26). Extends ADR-118.
+
+**Problem.** The iPhone widget (ADR-118) shows which agents run, and Android has no widget. An agent
+could not leave something on the home screen that a person wants to see at a glance, as T3 Code's
+can.
+
+### Decision
+
+- **A widget is data of a fixed shape, not a layout.** Title, value, detail, progress and rows, all
+  single lines with limits (`rein_protocol::home_widgets`). There is no field for a URL, script,
+  image or action, so there is nothing to sandbox. The phone draws it. The tap link is built by the
+  app from the thread that keeps the widget, and both phones open only `rein://thread/…`.
+- **The daemon owns the list** (`home-widgets.json`, at most 12). `ClientRequest::HomeWidgets` reads
+  it (`view`) or removes one (`admin`); `ServerFrame::HomeWidgetsChanged` carries the whole list on
+  the `hosts` topic, with a revision so a late answer never replaces a newer push. A client writes
+  no content.
+- **Three consents.** A capability per computer, off by default. The approval card for each new
+  widget, with its whole content. The person placing it on a home screen. Changing the text later
+  does not ask, or a progress widget would be useless; the card says so. Another thread's widget
+  does ask, and an approved change hands it over, so a deleted thread's widget can be adopted.
+- **The card is ADR-037's**, shared with the environment tools. It checks the switch of whichever
+  group the tool belongs to after the answer.
+- **Never on a locked phone.** iOS: no accessory family, `privacySensitive`, and only the wordmark
+  under privacy redaction, in StandBy and on the iPad's Lock Screen. Android: `home_screen`, with
+  `not_keyguard` from Android 16, and only the wordmark for a keyguard host.
+- **The app syncs, not Connect.** The shell stores a copy (App Group; no-backup files on Android)
+  when the app connects or hears a change. Pushing it while the app is closed would send widget text
+  through the alert path, whose promise is titles and states only (ADR-051).
+- iOS needs 17 to choose a widget through an app intent. Older iPhones keep the agents widget.
+
+### Consequences
+
+- A widget is as fresh as the last time rein ran. It shows when its content changed.
+- A sleeping computer's widgets stay for 30 days without contact, so a removal made on another
+  device while the app was closed can take that long to show.
+- The widgets need a device test on both platforms, locked and unlocked.
+
+## ADR-270: Agents check a page in a headless browser and show it in the thread
+
+**Status:** Accepted (2026-12-26). Extends ADR-149.
+
+**Problem.** An agent could write an HTML file for the Preview tab, but not see whether it worked, nor
+put it in the conversation, as T3 Code's can.
+
+### Decision
+
+- **Two tools.** `html_preview` returns a picture, the content's size and the console.
+  `html_render` shows the page. Both compose the same document (`html_tools/document.rs`), so a
+  page that checks out also shows.
+- **The thread's side is MCP Apps, unchanged.** A page becomes `ToolCall.mcp_app`, so the journal,
+  the transport in parts, the shells' preview origin, the bound bridge and the approval bar all
+  apply, and an older app shows it too. A built-in tool names its page in its result; the hub takes
+  that from providers only. Its `server_id` is `rein`, which no server can have, so every request
+  but the document is refused.
+- **No network, with no way to ask for one.** T3 Code lets a page load remote URLs. Here a page
+  carries what it needs. An agent can be told by a web page or a file what to write, and a chart
+  that can reach the internet can take the thread's data with it.
+- **The preflight uses the computer's own Chromium over DevTools.** The desktop's web views would
+  need the app open, do not exist on Linux, and are shared with the person. Bundling a browser would
+  add over 100 MB. The browser's requests are intercepted and answered from memory; its proxy, DNS
+  and WebRTC lead nowhere; its environment is an allowlist; and `--no-sandbox` is never used, even
+  where that means no preview.
+- **Pages are files, not transcript.** The journal keeps a random name, and the folder a bound.
+  Secrets are taken out by value. By shape, four letters of an image's base64 can look like the
+  start of a token.
+- **A call is matched to its page by a digest of its whole input.** Input too large to keep used to
+  match any call of the tool, so two finishing together could have swapped.
+
+### Consequences
+
+- A computer without a Chromium browser cannot check a page. It can still show one.
+- No policy stops a frame from navigating itself. The shells' `frame-src` narrows that to local
+  addresses; in the web app a page's script could put data in an address it goes to. The bridge
+  stops then. MCP Apps have the same gap.
+- A page does not move with its thread to another computer, and is not in a guest's view.
+
+### Left for later
+
+- Workspace images and styles inlined into a page given by `path`, as the Preview tab does.
+
+## ADR-261: A project can span several folders, and a thread owns a checkout of each
+
+**Status:** Accepted (2026-12-26). Extends ADR-022 and ADR-147.
+
+**Problem.** A project was one folder, so a change across an API and its client took two threads that
+could not see each other's work. T3 Code groups repositories and extra folders under one project and
+lets a person choose them for a worktree thread.
+
+### Decision
+
+- **The project stays one folder with a list beside it.** `Project`, `NewThread`, `ThreadMeta` and the
+  journal are unchanged. `project-folders.json` holds each project's list and what each thread got, so
+  an older rein opens the same data and only misses the feature.
+- **A person's choice is one more form of `worktree`.** `CreateThread.worktree` was a boolean or a
+  branch; it may now be `{branch?, folders}`. The daemon settles it into an old form before it stores
+  the thread. A client sends the object only when `hello.project_folders` is set and a folder was
+  chosen.
+- **Each checkout is an ordinary create.** The same creator, claim, recovery record and rollback
+  (ADR-022) make it. One guard holds them until the thread's row is written, so a start is all or
+  nothing. The thread's record is written, and synced, before its row: a crash leaves a record that
+  names no thread, never a thread whose checkout the next start would sweep.
+- **What a thread uses is protected as its workspace is.** The sweep, the shutdown, the worktree
+  listing and a bulk clear all ask for a thread's extra checkouts.
+- **Access is decided at each session start** from the list as it is then, except for a checkout,
+  which is the thread's own. Paths are canonical and must still resolve to themselves, so a link put
+  in a folder's place is not followed.
+- **Each harness enforces it in its own terms** (`rein_harness::extra_dirs`). The list travels as a
+  rein-only entry of `SessionSpec::env_overrides`, as adapter settings already do. Where a harness has
+  no read-only form, a read-only folder is not handed over.
+- **The agent is told in the instruction block** (ADR-242), after rein core, so a changed list reaches
+  a running conversation as an instruction update.
+
+### Consequences
+
+- Changes, checkpoints, rewind, git actions and computer moves still cover the main workspace only.
+- Read only binds edit tools and sandboxes, not a shell with full access.
+- Records of threads are not pruned; each is a few hundred bytes.
+
+## ADR-265: A moved thread brings its finished subagents as read-only records
+
+**Status:** Accepted (2026-12-26). Extends ADR-176.
+
+**Problem.** A computer move sent the conversation and the main checkout. What the thread's
+subagents were asked, how they ended and what they reported stayed behind, and nothing said that a
+child's branch had not come along.
+
+### Decision
+
+- **Records, not subagents.** The manifest gains an optional `subagents` value: the children at any
+  depth, listed under the thread's direct child, and the harness's own (ADR-155). A record cannot
+  run. Its id (`sa_moved_…`) names its thread, never a worktree folder, and a follow-up is refused.
+  Its mode, credential, folder, request id and harness session are not sent.
+- **`SubagentResult.landing` says where the branch is**: in the thread's branch, on a remote branch,
+  only on that computer, gone, or not known. The source reads it with Git before it sends, within 30
+  seconds, without fetching or changing a ref. A later move checks it again.
+- **The thread's journal is the store.** The receiver writes the records as `Delegated`,
+  `SubagentFinished` and `NativeSubagentUpdated` events in the transaction that commits the thread.
+  They are lost or kept together, and no supervisor record exists that a restart could act on.
+- **Both computers clean and bound.** Each redacts before it cuts and applies the same limits (64 of
+  each kind, 256 KiB). The records use only the room the 32 MiB transfer has left, so they never
+  make a move fail.
+- **A note goes in the conversation**, so the next agent knows, and so does an older rein that
+  ignores the new field. A record this rein cannot read is left out.
+- A move waits for nothing new, but it is refused as busy while a nested subagent still works: its
+  result would reach only the thread left behind.
+
+### Consequences
+
+- Branches are listed, not transferred. Squashed and rebased work reads as not in the thread.
+- The harness's transcripts stay on the first computer, so a moved harness subagent has no transcript.
+- A background task that a child left running is recorded as stopped.
+
+## ADR-262: A project can bring its own worktree commands, blocking setup and branch naming
+
+**Status:** Accepted (2026-12-26). Extends ADR-147, ADR-022 and ADR-077.
+
+**Problem.** `rein.json` could run setup beside the agent, name a page nobody opened, and say nothing
+about how a worktree is made. T3 Code lets a project set its worktree commands, hold the first turn
+for setup, open a preview when an action launches, and name branches by kind of work or by rule.
+
+### Decision
+
+- **Two commands, one step each.** `worktree.create` stands in for `git worktree add` and its
+  checkout; `worktree.remove` for taking the checkout away. rein keeps everything around them: folder
+  and branch, the claim and the recovery record, every check before a removal, and a check after that
+  the worktree is registered at that folder on that branch, or that the folder is gone.
+- **A separate approval.** ADR-147's approval is a content hash, and an app that does not know the new
+  fields shows them as nothing at all. So `SetProjectConfigTrust` gains `worktree_commands`, sent only
+  by a review that listed them, and the store keeps those hashes apart. Files approved before this
+  release ran with these keys ignored; they do not become live.
+- **Fail closed.** An unapproved create command stops the start; an unapproved remove command stops
+  a plain removal. Falling back to git would hand over a checkout the project says is not enough.
+  **Remove anyway** uses rein's own removal, so a broken command never strands a worktree.
+- **Values travel in variables**, never in the command text, so a branch name cannot become shell.
+  The file is the project folder's, not the worktree's copy, and the approval is read again right
+  before the spawn, since fetching the base can take minutes.
+- **The first turn waits in its startup slot.** `"async": false` holds the session start after the
+  thread exists, so Stop, settle, shutdown and restart work as for any slow start. The hold is an
+  object that releases when dropped, and the wait ends after 10 minutes: setup can delay a thread,
+  never strand it. Async stays the default, as before.
+- **The page opens where the person is.** The device that launched the action waits for the port in
+  the thread's own server list (ADR-158) and opens it as a clicked `localhost` link. An automatic run
+  opens it only where that thread is on screen, and never an address outside the computer.
+- **Semantic names need no model.** The kind of work comes from the prompt's words, on the computer.
+  A model names the branch only when the person wrote naming rules, and it is the one they already
+  chose for commit messages. Its answer is reduced to branch characters before git sees it.
+
+### Consequences
+
+- `WorktreeSettings.naming` is optional: a save without it keeps the stored value, so an older app
+  cannot clear it, and an answer without it names an older daemon.
+- A custom create command cannot place the worktree elsewhere or use another version control system:
+  rein's status, diffs and clearing all read git's registration.
+- A folder a remove command deletes skips the trash and its five minutes (ADR-208).
+- The word list is English. Other languages get `feat/` unless naming instructions are set.
+
+## ADR-272: A pull request stack is restacked with one leased push, and merged without rewriting anything
+
+**Status:** Accepted (2026-12-26). An exception to the rule that rein never forces a push.
+
+**Problem.** Pull requests that build on each other had to be found, rebased and merged by hand, one
+at a time, and in the right order. A rebase of a published branch needs a forced push, which rein
+had ruled out because it can throw away someone else's commits.
+
+### Decision
+
+- **A write acts only on what was seen.** The page sends every layer's number, full head commit and
+  base branch. The daemon reads the stack again and refuses the whole change when one differs.
+- **A restack is one push.** `--atomic` moves all branches or none, and `--force-with-lease` names
+  the commit each must still have, so the forge itself does the compare and swap. A plain `--force`
+  is never used, and no other feature forces a push.
+- **No checkout is touched.** Commits are replayed with `git merge-tree` in the object store. No
+  worktree, index or local branch changes, so agents keep working. It needs git 2.40.
+- **A merge rewrites nothing.** Each layer is the existing guarded merge of the commit that was
+  confirmed. The next layer is first pointed at the base branch and checked again. Rebasing it
+  automatically would merge commits nobody had seen and no check had run on.
+- **It stops at the first problem and says where.** Merges cannot be undone together, so the answer
+  lists every layer as done, not changed, not confirmed or not started.
+- **A branch that work is collected on is not a layer**: the default branch, one whose rules refuse
+  force pushes, or one with two or more recent merges into it. Otherwise a `develop` with an open
+  release pull request would look like the bottom of a stack, and a restack would rewrite it.
+
+### Consequences
+
+- Only GitHub has stacks so far. The rules are in `rein_forge::stacks`; another forge needs the read
+  and the change of base.
+- Layers with merge commits, stacks with conflicts and shallow checkouts are refused with the reason.
+- After a restack, checks and approvals that belong to the old commits start again, and rewritten
+  commits lose their signatures.
+- After a squash, a layer that changes the same lines as the one below it conflicts. The merge stops
+  there, and a restack resolves it.
+
+## ADR-276: Dictated words are finished the same way for either engine, and a model only on request
+
+**Status:** Accepted (2026-12-26). Extends ADR-111.
+
+**Problem.** Dictation put the engine's words into the draft as they came: "um" stayed, project names
+were misspelled every time, and nothing could tidy a long transcript. Replies could not be heard.
+
+### Decision
+
+- **One pipeline after the engine.** `voice/polish.ts` wraps a session, so words from the browser and
+  from the host take the same steps: filler sounds, spellings, then cleanup. A failed step is
+  skipped and the words go on, because repeating five minutes of speech costs more than a typo.
+- **Fillers go by a list per language, on the device.** "Um" is a word in German and Portuguese. An
+  unknown language only loses sounds that are no word anywhere, never a guess from the browser's
+  own language.
+- **Spellings belong to the project, on its computer.** They are kept under the main checkout, the
+  same key as `rein.json` approvals, so every device and worktree shares them. A text generator that
+  transcribes gets them as `prompt`; the exact replacement still runs afterwards, since a speech
+  model may ignore the prompt.
+- **Cleanup is its own, explicit choice.** It has its own generator and model, and is off until a
+  person picks one. Nothing falls back to the title, enhancement or transcription model: that would
+  send speech to a provider nobody chose for it. The transcript goes in the delimited untrusted
+  block, and a reply that is empty or far longer than the transcript is refused.
+- **Reading aloud uses the device's voices.** No key, download or host is involved. Automatic only
+  picks installed voices; an online voice has to be picked and is labelled.
+
+### Consequences
+
+- With cleanup on, words the browser heard are sent to the host and its generator. Settings says so.
+- An older daemon omits `hello.voice_words`; it is asked nothing and dictation works as before.
+- Spelling matches ignore capitals, so an everyday word in the list changes everywhere it is said.
+- The Android webview has no speech synthesis, so its button is hidden.
+
+## ADR-280: A computer can host its own browser, with recordings and profiles the person signs in to
+
+Date: 2026-12-26. Extends ADR-148 and ADR-251.
+
+### Context
+
+Agents' tabs live in a desktop app on macOS or Windows. A thread on a server, followed from the web app
+or a phone, had no browser at all. Agents could not show what they did in a page as a video. Every tab
+was private, so nothing behind a sign-in could be looked at.
+
+### Decision
+
+**The daemon runs an installed Chromium, as one more host.** `server_browser` joins
+`BrowserAgentService` as a host like a desktop app's connection, so whose tab is whose, the limit of
+four, cancelled calls and the two permissions are the code that was there. A desktop app gets new tabs
+first, because the person is at it. The operations are ADR-251's; `browser` `host` version 3 adds
+recording.
+
+**A private pipe, a new process, folders of rein's own.** The browser is driven over a socket pair both
+ends of which the daemon made (`--remote-debugging-pipe`). There is no debugging port, so no page and no
+other program can take the browser over, and rein cannot attach to one the person runs. The process gets
+an empty home folder and a short list of environment variables. The sandbox is never turned off.
+
+**It is off until the person turns it on** (`server-browser.json`, `admin`). Watching and using it needs
+`terminal`. The push that says something changed carries no address or title; a client with the
+permission reads them.
+
+**Every page waits for its rules.** New pages and frames start paused. Request interception is in force
+before they run, and each request is checked (`policy.rs`): an agent's tab reaches `localhost` only on its
+thread's listed ports and no private address, and no tab reaches a link-local one.
+
+**Input is the browser's own.** A person's click on a still and an agent's click both become
+`Input.dispatchMouseEvent`. An agent's snapshot is the browser's accessibility tree, and what else it needs
+from a page runs in an isolated world the page cannot change.
+
+**Stills, not video, to watch.** The browser makes one only when the page changed. A viewer gets the
+newest once it drew the ones before, as with devices (ADR-153), in frames of their own kind.
+
+**A recording leaves the person out.** On the computer the stills go to `ffmpeg`; in the desktop app the web
+view records a canvas. Both stand still while the person has control. The host puts the video in the
+file store and names it by id; the daemon checks that it is a video, then attaches it to the calling
+thread.
+
+**A profile is signed in to by hand.** T3 Code imports cookies from the person's browser. rein does not, and
+has no request, field or tool that could carry one: a copied session cannot be told from a stolen one,
+it outlives the reason it was copied for, and reading another browser's store is what malware does. So a
+profile is an empty folder and a few preferences that cannot sign anyone in (`deny_unknown_fields`). The
+daemon never sends the browser a storage or cookie command.
+
+**Agents get a profile only when the person says so, one profile at a time.** Then an agent acts as the
+person on the sites they signed in to there, which is the point, and the setting says it in those words.
+Scripts are refused in profiles. While the person has control of a tab in one, an agent sees nothing of
+it, since that is when they sign in.
+
+### Consequences
+
+- New: `ClientRequest::ServerBrowser`, `hello.server_browser`, three response bodies, two pushes and binary
+  kind 11. An older app is sent none of them unless it asks.
+- `BrowserOp` gains `open_profile`, `record_start` and `record_stop`; `BrowserCallResult` gains `file` and
+  `BrowserTabStatus` gains `recording`.
+- Hosting needs Chromium, Chrome or Edge, and recording there needs `ffmpeg`. rein installs neither.
+- Cookies in a profile are protected by the account's file permissions, not a keychain
+  (`--password-store=basic`): a server has none to unlock.
+- Names that resolve to private addresses, WebSockets and service workers are not covered by the address
+  rules. A proxy of the daemon's own would cover them.
+- `html_tools` (ADR-270) runs its own short-lived browser with its own search for the program. The two should share
+  one finder.
+
+### Left for later
+
+- Windows hosting, sound, find on page, and the element picker on stills.
+
+## ADR-283: A conversation window has its own connection and a limited set of shell commands
+
+Date: 2026-12-26. Extends ADR-148.
+
+### Decision
+
+The desktop shell opens one window per computer and thread. It supplies the window label and
+restricts navigation to the app's origin. The page uses that label to select the conversation
+view. A URL parameter alone cannot grant desktop privileges.
+
+The conversation view opens its own connection and listens only for events addressed to its
+window. Its command list and Tauri capability file limit access to the services the view needs.
+The main window retains sign-in callbacks, notifications, updates, capture and browser control.
+
+### Consequences
+
+Closing a conversation window leaves the thread running. A remote thread waits for its computer
+to reconnect. An additional window costs an additional connection. Adding a shell command to that
+window requires reviewing its allowlist alongside the main-window restrictions in ADR-148.
+
+See [Desktop navigation](desktop-navigation.md) for the commands, platform limits and recovery steps.
+
+## ADR-284: The app chooses a computer once when opening a draft
+
+Date: 2026-12-26. Extends ADR-134.
+
+### Decision
+
+For a project available on several computers, the app can choose where to open a new draft
+using recent CPU and memory readings. This is an optional setting on each device. The choice
+uses the same load sampler as the warnings. The app discards readings older than a minute
+and keeps the project's usual computer when the available capacity is similar.
+
+The person can choose a computer in the draft. Later changes in load never redirect that draft.
+This keeps the destination stable while the person adds files and writes a prompt.
+
+### Consequences
+
+The app reads whole-machine figures. Agents can request them from another computer only when
+both computers allow environment management. Neither response includes process names, thread
+content or paths. An older daemon can still host a thread without supplying a reading.
+
+See [Choosing a computer](computers.md#choosing-the-computer-by-free-memory-and-cpu) and
+[How capacity is measured](load-warnings.md#free-memory-and-cpu-for-choosing-a-computer).

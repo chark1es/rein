@@ -42,6 +42,10 @@ pub const DOWNLOAD_CHUNK_SIZE: usize = 256 * 1024;
 /// and the id prefix is added on materialisation.
 const MAX_NAME_LEN: usize = 120;
 
+/// Starts the holder of one ordinary send or queue edit; see
+/// [`new_send_holder`]. A guest's holder is its own transcript item id.
+const SEND_HOLD_PREFIX: &str = "send:";
+
 /// Attachment storage failures, mapped to protocol errors at the boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum BlobError {
@@ -194,13 +198,13 @@ pub trait AttachmentResolver: Send + Sync {
     /// Releasing an id this thread never retained is a no-op, which lets a
     /// rollback name the whole batch.
     async fn release(&self, thread_id: &ThreadId, ids: &[AttachmentId]) -> Result<(), BlobError>;
-    /// Resolves the ids for a guest Send on behalf of `holder`.
+    /// Resolves the ids for a send or a queue edit on behalf of `holder`.
     ///
     /// The references are recorded under `holder` in the same transaction that
-    /// takes them, so an interrupted Send can either confirm exactly the
-    /// references it took or release exactly those, never a reference another
-    /// message of the same thread already held. A resolver that cannot track
-    /// holds keeps the plain behaviour.
+    /// takes them, so the caller can either confirm exactly the references it
+    /// took or release exactly those, never a reference another message of the
+    /// same thread already held. A failure takes nothing and leaves no file. A
+    /// resolver that cannot track holds keeps the plain behaviour.
     async fn resolve_for(
         &self,
         thread_id: &ThreadId,
@@ -210,6 +214,28 @@ pub trait AttachmentResolver: Send + Sync {
         let _ = holder;
         self.resolve(thread_id, ids).await
     }
+
+    /// Hands `holder`'s references to the message they were taken for: it was
+    /// accepted, or may have been.
+    async fn confirm_hold(&self, holder: &str) -> Result<(), BlobError> {
+        let _ = holder;
+        Ok(())
+    }
+
+    /// Gives `holder`'s references back after a definite refusal, with every
+    /// per-thread copy no other message of that thread uses.
+    async fn release_hold(&self, holder: &str) -> Result<(), BlobError> {
+        let _ = holder;
+        Ok(())
+    }
+}
+
+/// A holder for one attempt of a send or a queue edit.
+///
+/// Each attempt has its own, so a refused attempt can never give back the
+/// references of a retry that was accepted.
+pub(crate) fn new_send_holder() -> String {
+    format!("{SEND_HOLD_PREFIX}{}", ThreadId::new_uuid_v7().as_str())
 }
 
 /// The daemon's content-addressed blob store.
@@ -228,9 +254,14 @@ pub struct BlobStore {
     /// had just found intact, leaving a fresh row with no bytes. Striped by
     /// blob id, so memory stays fixed.
     blob_locks: Box<[tokio::sync::Mutex<()>]>,
+    /// Serialises "write a thread's copy and take its reference" with "give
+    /// the reference back and remove the copy". Without it a refused send
+    /// could remove the copy another send of the same file had just found in
+    /// place. Striped by thread id. No blob lock is taken while one is held.
+    thread_locks: Box<[tokio::sync::Mutex<()>]>,
 }
 
-/// Stripes in [`BlobStore::blob_locks`].
+/// Stripes in [`BlobStore::blob_locks`] and [`BlobStore::thread_locks`].
 const BLOB_LOCK_STRIPES: usize = 64;
 
 #[derive(Default)]
@@ -290,9 +321,11 @@ impl BlobStore {
             pool,
             uploads: Mutex::new(UploadBook::default()),
             next_stream: AtomicU32::new(1),
-            blob_locks: new_blob_locks(),
+            blob_locks: new_lock_stripes(),
+            thread_locks: new_lock_stripes(),
         };
         store.ensure_schema().await?;
+        store.forget_interrupted_sends().await?;
         rein_core::optimize_sqlite_on_open(&store.pool).await;
         Ok(store)
     }
@@ -326,10 +359,11 @@ impl BlobStore {
         )
         .execute(&self.pool)
         .await?;
-        // References a guest Send has taken for its thread but not yet
-        // confirmed by an append. The holder names the request, so recovery can
-        // release exactly what that Send took even when the same file is also
-        // attached to an earlier message in the thread. A hold is one reference
+        // References a send or a queue edit has taken for its thread but not
+        // yet settled. The holder names the attempt (for a guest Send, its
+        // request, which recovery settles), so a refusal releases exactly what
+        // that attempt took even when the same file is also attached to an
+        // earlier message in the thread. A hold is one reference
         // per blob: taking it again for a retry is a no-op, so release always
         // gives back exactly what was taken.
         sqlx::query(
@@ -364,6 +398,22 @@ impl BlobStore {
         )
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Drops the hold rows of sends a stopped daemon never settled, keeping
+    /// their references.
+    ///
+    /// Whether such a message was accepted is not known here, so its files
+    /// stay with the thread. Only the rows go: left behind, they would keep
+    /// the blobs from ever being swept. Guest holds stay for their own
+    /// recovery, which reads the answer from the journal.
+    async fn forget_interrupted_sends(&self) -> Result<(), BlobError> {
+        sqlx::query("DELETE FROM blob_holds WHERE substr(holder, 1, ?) = ?")
+            .bind(SEND_HOLD_PREFIX.len() as i64)
+            .bind(SEND_HOLD_PREFIX)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -726,6 +776,20 @@ impl BlobStore {
         row_to_info(&row)
     }
 
+    /// Every blob `thread_id` uses (files attached to its messages and images
+    /// shown in it), newest first.
+    pub async fn thread_blobs(&self, thread_id: &ThreadId) -> Result<Vec<BlobInfo>, BlobError> {
+        let rows = sqlx::query(
+            "SELECT b.id, b.name, b.mime, b.size, b.created_at, b.has_thumbnail FROM blobs b \
+             JOIN blob_thread_refs r ON r.blob_id = b.id \
+             WHERE r.thread_id = ? AND r.refs > 0 ORDER BY b.created_at DESC, b.id",
+        )
+        .bind(thread_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_info).collect()
+    }
+
     /// Metadata and the whole content of one committed blob, for the daemon's
     /// own use (a dictation recording it transcribes).
     ///
@@ -1006,11 +1070,12 @@ impl BlobStore {
 
     /// The lock for one blob's file and row; see [`Self::blob_locks`].
     async fn blob_lock(&self, id: &AttachmentId) -> tokio::sync::MutexGuard<'_, ()> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        id.as_str().hash(&mut hasher);
-        let stripe = (hasher.finish() % self.blob_locks.len() as u64) as usize;
-        self.blob_locks[stripe].lock().await
+        lock_stripe(&self.blob_locks, id.as_str()).await
+    }
+
+    /// The lock for one thread's copies; see [`Self::thread_locks`].
+    async fn thread_lock(&self, thread_id: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        lock_stripe(&self.thread_locks, thread_id).await
     }
 
     fn book(&self) -> std::sync::MutexGuard<'_, UploadBook> {
@@ -1029,11 +1094,39 @@ impl BlobStore {
     }
 
     /// Looks up the blobs and writes the per-thread copy for each, without
-    /// taking a reference yet.
+    /// taking a reference yet. The caller holds the thread's lock.
+    ///
+    /// Also returns the copies this call created, for a caller that then
+    /// cannot take the references. A failure here removes them itself.
     async fn materialise(
         &self,
         thread_id: &ThreadId,
         ids: &[AttachmentId],
+    ) -> Result<(Vec<Attachment>, Vec<PathBuf>), BlobError> {
+        let mut created = Vec::new();
+        match self.place_copies(thread_id, ids, &mut created).await {
+            Ok(resolved) => Ok((resolved, created)),
+            Err(error) => {
+                self.discard_copies(thread_id, &created);
+                Err(error)
+            }
+        }
+    }
+
+    /// Removes copies [`Self::materialise`] created, and the thread's folder
+    /// when nothing else is in it.
+    fn discard_copies(&self, thread_id: &ThreadId, created: &[PathBuf]) {
+        for path in created {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir(self.attachments_root.join(thread_id.as_str()));
+    }
+
+    async fn place_copies(
+        &self,
+        thread_id: &ThreadId,
+        ids: &[AttachmentId],
+        created: &mut Vec<PathBuf>,
     ) -> Result<Vec<Attachment>, BlobError> {
         let directory = self.attachments_root.join(thread_id.as_str());
         create_private_dir(&directory)?;
@@ -1048,6 +1141,7 @@ impl BlobStore {
             let file_name = format!("{}-{}", &id.as_str()[..8], info.name);
             let destination = directory.join(file_name);
             if !destination.exists() {
+                created.push(destination.clone());
                 // A hard link keeps the per-thread copy free; filesystems that
                 // do not allow links (or cross-device roots) fall back to copy.
                 if std::fs::hard_link(&source, &destination).is_err() {
@@ -1093,6 +1187,9 @@ impl BlobStore {
                 .await?;
         let mut released = 0;
         for (blob_id, thread_id) in holds {
+            // Until the copy is gone too, so a send of the same file never
+            // finds a copy this is about to remove.
+            let _copies = self.thread_lock(&thread_id).await;
             let mut transaction = self.pool.begin().await?;
             // The delete is the claim: a concurrent release or confirm that
             // already took this hold must not decrement its reference twice.
@@ -1140,10 +1237,62 @@ impl BlobStore {
             transaction.commit().await?;
             if refs <= 0 {
                 self.remove_thread_copy(&thread_id, &AttachmentId::new(blob_id));
+                // Only goes when it is empty.
+                let _ = std::fs::remove_dir(self.attachments_root.join(&thread_id));
             }
             released += 1;
         }
         Ok(released)
+    }
+
+    /// Takes one reference per id and records it under `holder`.
+    ///
+    /// One transaction takes every reference and records it, so a crash or a
+    /// failure leaves either the whole hold or none of it, and a release gives
+    /// back exactly what was taken. It starts with a write: a read first could
+    /// not become a write once another connection had committed in between.
+    async fn take_holds(
+        &self,
+        thread_id: &ThreadId,
+        ids: &[AttachmentId],
+        holder: &str,
+    ) -> Result<(), BlobError> {
+        let mut transaction = self.pool.begin().await?;
+        for id in ids {
+            let recorded = sqlx::query(
+                "INSERT INTO blob_holds (holder, blob_id, thread_id) VALUES (?, ?, ?)
+                 ON CONFLICT(holder, blob_id) DO NOTHING",
+            )
+            .bind(holder)
+            .bind(id.as_str())
+            .bind(thread_id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+            if recorded.rows_affected() == 0 {
+                // The same file twice in one message, or a guest's retry whose
+                // earlier release failed: the reference is already this
+                // holder's.
+                continue;
+            }
+            let updated = sqlx::query("UPDATE blobs SET refcount = refcount + 1 WHERE id = ?")
+                .bind(id.as_str())
+                .execute(&mut *transaction)
+                .await?;
+            if updated.rows_affected() == 0 {
+                transaction.rollback().await?;
+                return Err(BlobError::NotFound(id.to_string()));
+            }
+            sqlx::query(
+                "INSERT INTO blob_thread_refs (blob_id, thread_id, refs) VALUES (?, ?, 1)
+                 ON CONFLICT(blob_id, thread_id) DO UPDATE SET refs = refs + 1",
+            )
+            .bind(id.as_str())
+            .bind(thread_id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Forgets `holder`'s holds without releasing them: the append committed,
@@ -1167,7 +1316,8 @@ impl AttachmentResolver for BlobStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let resolved = self.materialise(thread_id, ids).await?;
+        let _copies = self.thread_lock(thread_id.as_str()).await;
+        let (resolved, _) = self.materialise(thread_id, ids).await?;
         for id in ids {
             self.retain(thread_id, id).await?;
         }
@@ -1183,50 +1333,25 @@ impl AttachmentResolver for BlobStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let resolved = self.materialise(thread_id, ids).await?;
-        // One transaction takes every reference and records it, so a crash
-        // leaves either the whole hold or none of it and recovery releases
-        // exactly what was taken.
-        let mut transaction = self.pool.begin().await?;
-        for id in ids {
-            let already: Option<i64> =
-                sqlx::query_scalar("SELECT 1 FROM blob_holds WHERE holder = ? AND blob_id = ?")
-                    .bind(holder)
-                    .bind(id.as_str())
-                    .fetch_optional(&mut *transaction)
-                    .await?;
-            if already.is_some() {
-                // A retry after a failed append may have kept the hold when its
-                // release failed: the reference is already this request's.
-                continue;
-            }
-            let updated = sqlx::query("UPDATE blobs SET refcount = refcount + 1 WHERE id = ?")
-                .bind(id.as_str())
-                .execute(&mut *transaction)
-                .await?;
-            if updated.rows_affected() == 0 {
-                return Err(BlobError::NotFound(id.to_string()));
-            }
-            sqlx::query(
-                "INSERT INTO blob_thread_refs (blob_id, thread_id, refs) VALUES (?, ?, 1)
-                 ON CONFLICT(blob_id, thread_id) DO UPDATE SET refs = refs + 1",
-            )
-            .bind(id.as_str())
-            .bind(thread_id.as_str())
-            .execute(&mut *transaction)
-            .await?;
-            sqlx::query("INSERT INTO blob_holds (holder, blob_id, thread_id) VALUES (?, ?, ?)")
-                .bind(holder)
-                .bind(id.as_str())
-                .bind(thread_id.as_str())
-                .execute(&mut *transaction)
-                .await?;
+        let _copies = self.thread_lock(thread_id.as_str()).await;
+        let (resolved, created) = self.materialise(thread_id, ids).await?;
+        if let Err(error) = self.take_holds(thread_id, ids, holder).await {
+            self.discard_copies(thread_id, &created);
+            return Err(error);
         }
-        transaction.commit().await?;
         Ok(resolved)
     }
 
+    async fn confirm_hold(&self, holder: &str) -> Result<(), BlobError> {
+        self.confirm_holds(holder).await
+    }
+
+    async fn release_hold(&self, holder: &str) -> Result<(), BlobError> {
+        self.release_holds(holder).await.map(|_| ())
+    }
+
     async fn release(&self, thread_id: &ThreadId, ids: &[AttachmentId]) -> Result<(), BlobError> {
+        let _copies = self.thread_lock(thread_id.as_str()).await;
         let directory = self.attachments_root.join(thread_id.as_str());
         for id in ids {
             // The per-thread copy is named after the id's own prefix and the
@@ -1256,6 +1381,18 @@ impl AttachmentResolver for BlobStore {
         let _ = std::fs::remove_dir(&directory);
         Ok(())
     }
+}
+
+/// Locks the stripe `key` falls in.
+async fn lock_stripe<'a>(
+    locks: &'a [tokio::sync::Mutex<()>],
+    key: &str,
+) -> tokio::sync::MutexGuard<'a, ()> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    let stripe = (hasher.finish() % locks.len() as u64) as usize;
+    locks[stripe].lock().await
 }
 
 async fn take_thread_ref(
@@ -1526,7 +1663,7 @@ fn place_upload(
     Ok(())
 }
 
-fn new_blob_locks() -> Box<[tokio::sync::Mutex<()>]> {
+fn new_lock_stripes() -> Box<[tokio::sync::Mutex<()>]> {
     (0..BLOB_LOCK_STRIPES)
         .map(|_| tokio::sync::Mutex::new(()))
         .collect()
@@ -2262,6 +2399,94 @@ mod tests {
         assert!(path.exists());
     }
 
+    /// The files in a thread's attachment folder; none when it has no folder.
+    fn copies(dir: &Path, thread: &ThreadId) -> usize {
+        std::fs::read_dir(dir.join("attachments").join(thread.as_str()))
+            .map_or(0, |entries| entries.count())
+    }
+
+    async fn hold_rows(store: &BlobStore) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM blob_holds")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_released_hold_leaves_the_same_file_to_the_other_messages_using_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::from_secs(60)).await;
+        let thread = ThreadId::new("th_holds");
+        let id = upload(&store, "notes.txt", b"shared notes").await.id;
+        // The same file twice in one message is one reference.
+        let ids = [id.clone(), id.clone()];
+
+        // Alone in the thread, a refused send takes everything with it.
+        let refused = new_send_holder();
+        store.resolve_for(&thread, &ids, &refused).await.unwrap();
+        assert_eq!(store.refcount(&id).await.unwrap(), 1);
+        assert_eq!(copies(dir.path(), &thread), 1);
+        store.release_holds(&refused).await.unwrap();
+        assert_eq!(store.refcount(&id).await.unwrap(), 0);
+        assert!(!dir.path().join("attachments/th_holds").exists());
+
+        // Next to an accepted message, it takes only its own reference, and
+        // a second release takes nothing.
+        let accepted = new_send_holder();
+        let refused = new_send_holder();
+        let kept = store.resolve_for(&thread, &ids, &accepted).await.unwrap();
+        store.resolve_for(&thread, &ids, &refused).await.unwrap();
+        store.confirm_holds(&accepted).await.unwrap();
+        store.release_holds(&refused).await.unwrap();
+        store.release_holds(&refused).await.unwrap();
+        store.release_holds(&accepted).await.unwrap();
+        assert_eq!(store.refcount(&id).await.unwrap(), 1);
+        assert!(Path::new(&kept[0].local_path).is_file());
+        assert_eq!(hold_rows(&store).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_resolve_takes_no_reference_and_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::from_secs(60)).await;
+        let thread = ThreadId::new("th_partial");
+        let good = upload(&store, "notes.txt", b"here").await.id;
+        let missing = AttachmentId::new("ab".to_owned() + &"5".repeat(62));
+
+        let failed = store
+            .resolve_for(&thread, &[good.clone(), missing], &new_send_holder())
+            .await;
+        assert!(matches!(failed, Err(BlobError::NotFound(_))));
+        assert_eq!(store.refcount(&good).await.unwrap(), 0);
+        assert_eq!(copies(dir.path(), &thread), 0);
+        assert_eq!(hold_rows(&store).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_the_files_of_a_send_it_cannot_judge() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::from_secs(60)).await;
+        let thread = ThreadId::new("th_restart");
+        let id = upload(&store, "notes.txt", b"maybe sent").await.id;
+        let ids = [id.clone()];
+        store
+            .resolve_for(&thread, &ids, &new_send_holder())
+            .await
+            .unwrap();
+        store
+            .resolve_for(&thread, &ids, "item_guest_1")
+            .await
+            .unwrap();
+        drop(store);
+
+        let store = store_with_grace(dir.path(), Duration::from_secs(60)).await;
+        assert_eq!(hold_rows(&store).await, 1, "the guest's hold is its own");
+        assert_eq!(store.refcount(&id).await.unwrap(), 2);
+        store.release_holds("item_guest_1").await.unwrap();
+        assert_eq!(store.refcount(&id).await.unwrap(), 1);
+        assert_eq!(copies(dir.path(), &thread), 1);
+    }
+
     /// Uploads `bytes` as `name` and commits it.
     async fn upload(store: &BlobStore, name: &str, bytes: &[u8]) -> BlobInfo {
         let upload = store
@@ -2641,7 +2866,8 @@ mod tests {
                 .unwrap(),
             uploads: Mutex::new(UploadBook::default()),
             next_stream: AtomicU32::new(1),
-            blob_locks: new_blob_locks(),
+            blob_locks: new_lock_stripes(),
+            thread_locks: new_lock_stripes(),
         };
         let id = AttachmentId::new("ab".to_owned() + &"c".repeat(62));
         assert_eq!(

@@ -14,6 +14,29 @@
     "created": "我创建的",
     "mentioning": "提及我"
   },
+  "saved": {
+    "label": "已保存的筛选",
+    "save": "保存此筛选…",
+    "delete": "删除“{{name}}”",
+    "title": "保存筛选",
+    "name": "名称",
+    "keeps": "保存“{{filter}}”，可在任何项目中使用。",
+    "keepsSearch": "保存“{{filter}}”和搜索“{{query}}”，可在任何项目中使用。",
+    "replace": "替换",
+    "deleteFailed": "未能删除该筛选"
+  },
+  "create": {
+    "title": "新建议题",
+    "description": "议题会创建在跟踪器上，所有有权访问的人都能看到。",
+    "target": "创建到",
+    "titleField": "标题",
+    "bodyField": "描述",
+    "assignee": "负责人",
+    "assigneePlaceholder": "姓名或邮箱",
+    "submit": "创建议题",
+    "submitting": "正在创建…",
+    "leftOut": "议题已创建，但跟踪器未采用部分标签或负责人"
+  },
   "projects": {
     "label": "项目",
     "none": "还没有项目。",
@@ -24,7 +47,7 @@
   "noAccount": "<strong>{{name}}</strong>：没有与此仓库匹配的 {{forge}} 账户。",
   "empty": {
     "title": "没有可显示的议题",
-    "body": "添加一个带有平台远程仓库的项目，或在 设置 → 源代码管理与议题 中选择 Linear 团队。"
+    "body": "添加一个带有平台远程仓库的项目，或在 设置 → 源代码管理与议题 中选择 Linear 团队或 Jira 项目。"
   },
   "loadMore": "加载更多",
   "select": {
@@ -75,5 +98,24 @@
     "sending": "正在发送…",
     "comment": "评论",
     "rejected": "跟踪器未接受此操作。"
+  },
+  "jira": {
+    "readOnly": "此 Jira 项目未关联到这里的项目，因此其议题为只读。请在 设置 → 源代码管理与议题 中为项目选择它。",
+    "issueType": "议题类型",
+    "status": "状态",
+    "moveTo": "移动到…",
+    "descriptionLocked": "此描述包含只能在 Jira 中编辑的内容，例如图片、表格或提及。",
+    "audience": {
+      "label": "谁可以阅读此评论",
+      "internal": "内部",
+      "public": "公开"
+    },
+    "audienceHint": {
+      "none": "请选择谁可以阅读此评论。",
+      "internal": "只有你的团队可以阅读，客户看不到。",
+      "public": "客户可以阅读，并可能收到通知。"
+    },
+    "sendInternal": "添加内部备注",
+    "sendPublic": "回复客户"
   }
 }

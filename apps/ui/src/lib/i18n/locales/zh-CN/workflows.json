@@ -56,7 +56,8 @@
   "runs": {
     "title": "最近的运行",
     "empty": "还没有运行。",
-    "atStep": "正在执行 {{step}}"
+    "atStep": "正在执行 {{step}}",
+    "noMatch": "没有匹配的运行。"
   },
   "run": {
     "title": "运行",
@@ -70,7 +71,9 @@
     "exitCode": "退出码 {{code}}",
     "openThread": "打开线程",
     "showOutput": "显示输出",
-    "hideOutput": "隐藏输出"
+    "hideOutput": "隐藏输出",
+    "openParent": "打开启动它的运行",
+    "attempt": "第 {{attempt, number}} 次尝试，共 {{attempts, number}} 次"
   },
   "status": {
     "queued": "排队中",
@@ -94,12 +97,46 @@
   "trigger": {
     "manual": "手动启动",
     "schedule": "按计划",
-    "webhook": "来自 Webhook"
+    "webhook": "来自 Webhook",
+    "workflow": "来自其他工作流",
+    "agent": "由代理启动",
+    "issue": "来自新议题",
+    "pull_request": "来自新拉取请求"
   },
   "kind": {
     "agent": "代理",
     "shell": "Shell",
     "ask": "问题",
-    "stop": "停止"
+    "stop": "停止",
+    "workflow": "工作流",
+    "sleep": "休眠",
+    "signal": "信号"
+  },
+  "filter": {
+    "label": "按标签或主题筛选运行",
+    "placeholder": "#标签 或主题",
+    "clear": "清除",
+    "showSame": "显示同类运行"
+  },
+  "signal": {
+    "state": "等待信号",
+    "waits": "正在等待信号 {{name}}",
+    "label": "信号 {{name}}",
+    "expires": "{{when}}超时",
+    "byHand": "手动发送",
+    "send": "发送信号",
+    "yes": "是",
+    "no": "否",
+    "badNumber": "请输入数字。",
+    "badInteger": "请输入整数。",
+    "badJson": "请输入有效的 JSON。"
+  },
+  "wait": {
+    "signal": "等待信号",
+    "sleep": "休眠中",
+    "retry": "等待重试",
+    "wakes": "{{when}}继续",
+    "nextAttempt": "下次尝试：{{when}}",
+    "timesOut": "{{when}}超时"
   }
 }

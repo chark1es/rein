@@ -21,7 +21,7 @@
 //! provider reply, a path) is ever copied into them; stderr is only read to
 //! spot a rejected flag.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{
@@ -31,6 +31,7 @@ use rein_protocol::{
 use serde_json::{Value, json};
 
 use crate::HarnessError;
+use crate::managed_program::HarnessProgram;
 use crate::models::{
     CLAUDE_PROBE_ARGS, CLAUDE_SAFE_MODE, PROBE_TIMEOUT, ProbeChild, codex_result,
     drop_rejected_flag, protocol, transport,
@@ -108,12 +109,13 @@ where
 
 /// Reads the signed-in Codex account's limits through `app-server`.
 pub(crate) async fn probe_codex_limits(
-    program: &Path,
+    program: impl Into<HarnessProgram>,
     scrubbed: &[&str],
 ) -> Result<AccountLimit, HarnessError> {
     let harness = HarnessKind::Codex;
+    let program: HarnessProgram = program.into();
     with_deadline(harness, async {
-        let mut child = ProbeChild::spawn(program, &["app-server"], scrubbed, &[])
+        let mut child = ProbeChild::spawn(&program, &["app-server"], scrubbed, &[])
             .map_err(|_| not_started(harness))?;
         codex_exchange(&mut child).await
     })
@@ -325,16 +327,17 @@ const CLAUDE_USAGE_ID: &str = "rein-limits-usage";
 /// Like the model probe, a CLI too old for an optional flag is retried
 /// without it; any other early exit is reported.
 pub(crate) async fn probe_claude_limits(
-    program: &Path,
+    program: impl Into<HarnessProgram>,
     scrubbed: &[&str],
 ) -> Result<AccountLimit, HarnessError> {
     let harness = HarnessKind::ClaudeCode;
+    let program: HarnessProgram = program.into();
     with_deadline(harness, async {
         let mut args: Vec<&str> = CLAUDE_PROBE_ARGS.to_vec();
         args.push(CLAUDE_SAFE_MODE);
         loop {
             let mut child = ProbeChild::spawn(
-                program,
+                &program,
                 &args,
                 scrubbed,
                 &[("CLAUDE_CODE_ENTRYPOINT", "rein")],
@@ -713,6 +716,9 @@ fn number(value: &Value, key: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::path::Path;
+
     use super::*;
     use chrono::TimeZone;
 

@@ -263,6 +263,8 @@
     "unpin": "取消置顶",
     "settle": "了结对话",
     "unsettle": "取消了结",
+    "archive": "归档对话",
+    "unarchive": "从归档中恢复",
     "snooze": "稍后提醒",
     "wake": "取消稍后提醒",
     "autoSettle": "自动了结",
@@ -527,6 +529,7 @@
     "not_root": "此文件夹不是 Git 工作区的根目录。请在仓库根目录中开始对话。",
     "git_timeout": "Git 操作超时。请减少更改后重试。",
     "harness_missing": "{{computer}} 上未安装 {{harness}}。请在该电脑上安装后重试。",
+    "secondary_checkout": "请检查此对话的其他工作树，完成正在进行的 Git 操作，提交并推送本地更改后再移动。只有主工作区会移至另一台电脑。",
     "harness_timeout": "未能及时验证 {{computer}} 上的 {{harness}}。请重试。",
     "unknown": "{{computer}} 拒绝了移动请求。你可以在这里继续。"
   }

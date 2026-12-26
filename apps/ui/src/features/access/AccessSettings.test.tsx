@@ -2,12 +2,19 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { OutsideAgentSignIn, OutsideAgentView, ResponseBody } from "@/gen";
+import type {
+  AgentToolSettings,
+  ClientRequest,
+  McpRequest,
+  OutsideAgentSignIn,
+  OutsideAgentView,
+  ResponseBody,
+} from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import { renderOpen } from "@/test/computers";
 
 const client = vi.hoisted(() => ({
-  request: () => Promise.reject(new Error("unexpected request")),
+  request: (_body: unknown): Promise<unknown> => Promise.reject(new Error("unexpected request")),
   onReady: () => () => undefined,
   onStatus: () => () => undefined,
 }));
@@ -52,6 +59,7 @@ vi.mock("@/lib/store/appStore", () => {
 
 import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
 import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
+import { pushToast } from "@/lib/store/appStore";
 import { AccessSettings } from "./AccessSettings";
 import { resetAccessStore, setAccessRequesterForTests } from "./store";
 
@@ -335,5 +343,175 @@ describe("rein's tools when no computer answers", () => {
     await waitFor(() => expect(group.textContent).toContain("unexpected request"));
     expect(group.querySelector("[aria-busy='true'], [data-slot='skeleton']")).toBeNull();
     expect(screen.getAllByRole("button", { name: "Try again" }).length).toBeGreaterThan(0);
+  });
+});
+
+describe("what agents may also do", () => {
+  const FORGE = "Act on pull requests and CI";
+  const THREADS = "Work with other threads";
+  const refuseAll = client.request;
+
+  /** A daemon that keeps the tool settings; `answer` may replace its reply to a write. */
+  function daemon(
+    initial: Partial<AgentToolSettings>,
+    answer?: (request: McpRequest, store: () => ResponseBody) => Promise<ResponseBody>,
+  ) {
+    let settings: AgentToolSettings = { enabled: { by_harness: [], by_machine: [] }, ...initial };
+    const writes: McpRequest[] = [];
+    const reply = (): ResponseBody => ({ type: "agent_tools", settings });
+    return {
+      writes,
+      settings: () => settings,
+      request: (raw: unknown): Promise<unknown> => {
+        const body = raw as ClientRequest;
+        if (body.type !== "mcp") return Promise.reject(new Error("unexpected request"));
+        const request = body.request;
+        if (request.type === "agent_tools") return ok(reply());
+        const store = () => {
+          if (request.type === "set_agent_capability") {
+            settings = { ...settings, [request.capability]: request.enabled };
+          } else if (request.type === "set_agent_tools_enabled") {
+            const { harness, enabled } = request;
+            settings = {
+              ...settings,
+              enabled: { by_harness: [{ harness, enabled }], by_machine: [] },
+            };
+          }
+          return reply();
+        };
+        writes.push(request);
+        return answer ? answer(request, store) : ok(store());
+      },
+    };
+  }
+
+  const toggle = (name: string) => screen.findByRole("switch", { name });
+  const isOn = (element: HTMLElement) => element.getAttribute("aria-checked") === "true";
+
+  beforeEach(() => vi.mocked(pushToast).mockClear());
+  afterEach(() => {
+    client.request = refuseAll;
+  });
+
+  it("starts off and says what each one allows and where", async () => {
+    client.request = daemon({ forge_actions: false, thread_coordination: false }).request;
+    render(<AccessSettings />);
+    expect(isOn(await toggle(FORGE))).toBe(false);
+    expect(isOn(await toggle(THREADS))).toBe(false);
+    expect(document.body.textContent).toContain("reviewing and merging without asking you");
+    expect(document.body.textContent).toContain("read, start, message and change");
+    expect(document.body.textContent).toContain("Only full-access turns");
+    expect(document.body.textContent).toContain("outside agents");
+  });
+
+  it("turns on one alone and leaves the other and the harness switches as they are", async () => {
+    const own = daemon({
+      enabled: { by_harness: [{ harness: "codex", enabled: false }], by_machine: [] },
+      forge_actions: false,
+      thread_coordination: false,
+    });
+    client.request = own.request;
+    render(<AccessSettings />);
+    fireEvent.click(await toggle(FORGE));
+    await waitFor(async () => expect(isOn(await toggle(FORGE))).toBe(true));
+    await waitFor(() => expect(own.settings().forge_actions).toBe(true));
+    expect(own.writes).toEqual([
+      { type: "set_agent_capability", capability: "forge_actions", enabled: true },
+    ]);
+    expect(isOn(await toggle(THREADS))).toBe(false);
+    expect(isOn(await toggle("rein tools in Codex"))).toBe(false);
+
+    const threads = await toggle(THREADS);
+    await waitFor(() => expect(threads.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(threads);
+    await waitFor(() =>
+      expect(own.writes.at(-1)).toEqual({
+        type: "set_agent_capability",
+        capability: "thread_coordination",
+        enabled: true,
+      }),
+    );
+  });
+
+  it("keeps both when a harness switch changes", async () => {
+    const own = daemon({ forge_actions: true, thread_coordination: false });
+    client.request = own.request;
+    render(<AccessSettings />);
+    fireEvent.click(await toggle("rein tools in Codex"));
+    await waitFor(() =>
+      expect(own.writes).toEqual([
+        { type: "set_agent_tools_enabled", harness: "codex", enabled: false },
+      ]),
+    );
+    expect(isOn(await toggle(FORGE))).toBe(true);
+    expect(isOn(await toggle(THREADS))).toBe(false);
+  });
+
+  it("goes back and says so when the computer refuses", async () => {
+    client.request = daemon({ forge_actions: false, thread_coordination: false }, () =>
+      Promise.reject(new Error("could not save the rein tool switch")),
+    ).request;
+    render(<AccessSettings />);
+    fireEvent.click(await toggle(FORGE));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ variant: "error" })),
+    );
+    expect(isOn(await toggle(FORGE))).toBe(false);
+  });
+
+  it("does not show a change the reply says was not stored", async () => {
+    // Answers with its settings as they are, without storing anything.
+    const own = daemon({ forge_actions: true, thread_coordination: false }, () =>
+      ok({ type: "agent_tools", settings: own.settings() }),
+    );
+    client.request = own.request;
+    render(<AccessSettings />);
+    fireEvent.click(await toggle(FORGE));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ variant: "error" })),
+    );
+    expect(isOn(await toggle(FORGE))).toBe(true);
+  });
+
+  it("shows what the computer stores when the answer to a change was lost", async () => {
+    client.request = daemon(
+      { forge_actions: false, thread_coordination: false },
+      (_request, store) => {
+        store();
+        return Promise.reject(new Error("the connection dropped"));
+      },
+    ).request;
+    render(<AccessSettings />);
+    fireEvent.click(await toggle(FORGE));
+    await waitFor(() => expect(pushToast).toHaveBeenCalled());
+    // The grant did land: showing it as off would hide what agents may do.
+    await waitFor(async () => expect(isOn(await toggle(FORGE))).toBe(true));
+  });
+
+  it("offers no switch on a computer that predates them", async () => {
+    const old = daemon({});
+    client.request = old.request;
+    app.machines = { local: { name: "Desk" } };
+    render(<AccessSettings />);
+    expect(isOn(await toggle("rein tools in Codex"))).toBe(true);
+    expect(screen.getByText(FORGE)).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: FORGE })).toBeNull();
+    expect(screen.queryByRole("switch", { name: THREADS })).toBeNull();
+    expect(document.body.textContent).toContain("Desk needs an update");
+    expect(old.writes).toEqual([]);
+  });
+
+  it("writes to the computers that have it and names the one that does not", async () => {
+    const own = daemon({ forge_actions: false, thread_coordination: false });
+    const old = daemon({});
+    client.request = own.request;
+    app.keys = ["local", "machine:host_1"];
+    app.machines = { local: { name: "Desk" }, "machine:host_1": { name: "Studio" } };
+    app.others.set("machine:host_1", { ...client, request: old.request });
+    render(<AccessSettings />);
+    await waitFor(() => expect(document.body.textContent).toContain("Studio needs an update"));
+    fireEvent.click(await toggle(THREADS));
+    await waitFor(() => expect(own.settings().thread_coordination).toBe(true));
+    expect(old.writes).toEqual([]);
   });
 });

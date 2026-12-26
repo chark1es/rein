@@ -1,0 +1,245 @@
+//! Jira Cloud requests.
+//!
+//! The service checks ownership and the comment's audience; this module
+//! translates requests and writes the audit log.
+
+use rein_forge::jira::JiraMove;
+use rein_protocol::{ClientRequest, ProtoError, ProtoErrorCode, ResponseBody};
+use serde_json::json;
+use tokio::task::JoinHandle;
+
+use crate::jira::into_proto;
+use crate::server::Connection;
+
+/// Requests owned by this service.
+pub(super) fn matches(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::JiraListAccounts
+            | ClientRequest::JiraConnect { .. }
+            | ClientRequest::JiraRemoveAccount { .. }
+            | ClientRequest::JiraListProjects { .. }
+            | ClientRequest::JiraProjectBindings
+            | ClientRequest::JiraSetProjectBinding { .. }
+            | ClientRequest::JiraListIssueTypes { .. }
+            | ClientRequest::JiraListIssues { .. }
+            | ClientRequest::JiraGetIssue { .. }
+            | ClientRequest::JiraCreateIssue { .. }
+            | ClientRequest::JiraUpdateIssue { .. }
+            | ClientRequest::JiraTransitionIssue { .. }
+            | ClientRequest::JiraCommentIssue { .. }
+    )
+}
+
+/// Handles one Jira request.
+pub(super) async fn handle(
+    conn: &Connection,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    let jira = &conn.state.jira;
+    match request {
+        ClientRequest::JiraListAccounts => Ok(accounts(conn)),
+        ClientRequest::JiraConnect {
+            site,
+            email,
+            api_token,
+        } => {
+            let account = jira
+                .connect(&site, &email, &api_token)
+                .await
+                .map_err(into_proto)?;
+            conn.audit(
+                "jira.connected",
+                Some("jira"),
+                Some(&account.site),
+                json!({"account": account.account_id}),
+            );
+            Ok(accounts(conn))
+        }
+        ClientRequest::JiraRemoveAccount { account_id } => {
+            jira.remove(&account_id).map_err(into_proto)?;
+            conn.audit("jira.removed", Some("jira"), Some(&account_id), json!({}));
+            Ok(ResponseBody::Ack)
+        }
+        ClientRequest::JiraListProjects { account_id } => jira
+            .projects(&account_id)
+            .await
+            .map(|(projects, has_more)| ResponseBody::JiraProjects { projects, has_more })
+            .map_err(into_proto),
+        ClientRequest::JiraProjectBindings => Ok(ResponseBody::JiraProjectBindings {
+            bindings: jira.bindings(),
+        }),
+        ClientRequest::JiraSetProjectBinding { project_id, choice } => {
+            if choice.is_some() {
+                check_project(conn, &project_id).await?;
+            }
+            let binding = jira
+                .set_binding(&project_id, choice.as_ref())
+                .await
+                .map_err(into_proto)?;
+            conn.audit(
+                "jira.project_set",
+                Some("project"),
+                Some(&project_id),
+                json!({"jira_project": binding.map(|binding| binding.project.key)}),
+            );
+            Ok(ResponseBody::JiraProjectBindings {
+                bindings: jira.bindings(),
+            })
+        }
+        ClientRequest::JiraListIssueTypes { project_id } => jira
+            .issue_types(&project_id)
+            .await
+            .map(|types| ResponseBody::JiraIssueTypes { types })
+            .map_err(into_proto),
+        ClientRequest::JiraListIssues {
+            project_id,
+            filter,
+            cursor,
+            query,
+        } => {
+            let read_only = check_project(conn, &project_id).await.is_err();
+            jira.list_issues(&project_id, filter, cursor.as_deref(), query.as_deref())
+                .await
+                .map(|page| ResponseBody::JiraIssues {
+                    issues: page.issues,
+                    next_cursor: page.next_cursor,
+                    read_only,
+                })
+                .map_err(into_proto)
+        }
+        ClientRequest::JiraGetIssue {
+            account_id,
+            issue_id,
+            comments_after,
+        } => {
+            let issue = jira
+                .get_issue(&account_id, &issue_id, comments_after.as_deref())
+                .await
+                .map_err(into_proto)?;
+            let projects = conn.state.projects.list().await;
+            let read_only = !jira.owned(&projects, &account_id, &issue.summary.jira_project_id);
+            Ok(ResponseBody::JiraIssue { issue, read_only })
+        }
+        ClientRequest::JiraCreateIssue {
+            project_id,
+            issue,
+            issue_type,
+        } => {
+            check_project(conn, &project_id).await?;
+            let projects = conn.state.projects.list().await;
+            let created = jira
+                .create_issue(&projects, &project_id, &issue, issue_type.as_deref())
+                .await
+                .map_err(into_proto)?;
+            conn.audit(
+                "jira.issue_created",
+                Some("jira_issue"),
+                Some(&created.summary.key),
+                json!({"project": project_id, "chars": issue.body.len()}),
+            );
+            Ok(ResponseBody::JiraIssue {
+                issue: created,
+                read_only: false,
+            })
+        }
+        ClientRequest::JiraUpdateIssue {
+            account_id,
+            issue_id,
+            update,
+        } => {
+            let projects = conn.state.projects.list().await;
+            let issue = jira
+                .update_issue(&projects, &account_id, &issue_id, &update)
+                .await
+                .map_err(into_proto)?;
+            conn.audit(
+                "jira.issue_updated",
+                Some("jira_issue"),
+                Some(&issue.summary.key),
+                json!({
+                    "title": update.title.is_some(),
+                    "description": update.body.is_some(),
+                    "labels": update.labels.is_some(),
+                    "assignee": update.assignees.is_some(),
+                    "state": update.state,
+                }),
+            );
+            Ok(ResponseBody::JiraIssue {
+                issue,
+                read_only: false,
+            })
+        }
+        ClientRequest::JiraTransitionIssue {
+            account_id,
+            issue_id,
+            transition_id,
+        } => {
+            let projects = conn.state.projects.list().await;
+            let (issue, _) = jira
+                .move_issue(
+                    &projects,
+                    &account_id,
+                    &issue_id,
+                    &JiraMove::Transition(transition_id),
+                )
+                .await
+                .map_err(into_proto)?;
+            conn.audit(
+                "jira.issue_moved",
+                Some("jira_issue"),
+                Some(&issue.summary.key),
+                json!({"status": issue.summary.status_name}),
+            );
+            Ok(ResponseBody::JiraIssue {
+                issue,
+                read_only: false,
+            })
+        }
+        ClientRequest::JiraCommentIssue {
+            account_id,
+            issue_id,
+            body,
+            visibility,
+        } => {
+            let projects = conn.state.projects.list().await;
+            let (issue, comment) = jira
+                .comment(&projects, &account_id, &issue_id, &body, visibility)
+                .await
+                .map_err(into_proto)?;
+            conn.audit(
+                "jira.issue_comment",
+                Some("jira_issue"),
+                Some(&issue.key),
+                json!({"chars": body.len(), "visibility": comment.visibility}),
+            );
+            Ok(ResponseBody::JiraIssueCommentPosted { comment })
+        }
+        other => Err(crate::server::not_implemented(&other)),
+    }
+}
+
+fn accounts(conn: &Connection) -> ResponseBody {
+    ResponseBody::JiraAccounts {
+        accounts: conn.state.jira.list_accounts(),
+        capabilities: rein_forge::jira::capabilities(),
+    }
+}
+
+/// Refuses a project that is no longer on this computer.
+async fn check_project(conn: &Connection, project_id: &str) -> Result<(), ProtoError> {
+    let projects = conn.state.projects.list().await;
+    if projects.iter().any(|project| project.id == project_id) {
+        return Ok(());
+    }
+    Err(ProtoError::new(
+        ProtoErrorCode::NotFound,
+        "that project is no longer on this computer",
+        "Refresh the project list and choose another project",
+    ))
+}
+
+/// Jira has no transient events: its issues are read on demand.
+pub(super) fn spawn(_conn: &Connection) -> JoinHandle<()> {
+    tokio::spawn(async {})
+}

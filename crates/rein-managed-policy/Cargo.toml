@@ -1,0 +1,21 @@
+[package]
+name = "rein-managed-policy"
+# Spelled out rather than inherited: the desktop shell is not in this
+# workspace and uses this crate by path (like rein-shell-env).
+version = "2.9.1"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/chark1es/rein"
+description = "The administrator's machine-wide policy file, read by reind and the desktop shell"
+publish = false
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_SystemInformation"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

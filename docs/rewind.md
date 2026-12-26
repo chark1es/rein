@@ -45,6 +45,7 @@ for files.
   from the fork's transcript and from its handoff history, and a fork at a
   removed turn is refused with a clear message. Removed text — which may be a
   pasted secret — never comes back through a new thread.
+- Thread search, in the app and for agents, never finds a removed message.
 - If a rewind's cut cannot be recorded, nothing changes: the files are put
   back and the thread row still describes the conversation that is in the
   journal.

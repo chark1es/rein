@@ -19,10 +19,12 @@ import {
   MachineColorsSection,
   ThemePicker,
 } from "@/features/appearance/AppearanceSettings";
+import { AutoMachineSettings } from "@/features/autoMachine/AutoMachineSettings";
 import { CaptureSettings } from "@/features/capture/CaptureSettings";
 import { ForgeSettings } from "@/features/forge/ForgeSettings";
 import { GuestSettingsForm } from "@/features/guest/GuestSettings";
 import { HarnessSettings } from "@/features/harnesses/HarnessSettings";
+import { HomeWidgetsSettings } from "@/features/homeWidgets/HomeWidgetsSettings";
 import { FleetVersions } from "@/features/hostUpdates/FleetVersions";
 import { InstructionsSettings } from "@/features/instructions/InstructionsSettings";
 import { MemorySettingsForm } from "@/features/memory/MemorySettings";
@@ -79,6 +81,7 @@ import { SourceControlSettings } from "@/features/source-control/SourceControlSe
 import { SyncSettings } from "@/features/sync/SyncSettings";
 import { PromptModelSettings } from "@/features/text-generation/PromptModelSettings";
 import { ThreadSettings } from "@/features/text-generation/TextGenerationSettings";
+import { ArchivedThreads } from "@/features/threads/ArchivedThreads";
 import { SnoozeOptionsSettings } from "@/features/threads/SnoozeOptionsSettings";
 import { ThreadRowSettings } from "@/features/threads/ThreadRowSettings";
 import {
@@ -939,6 +942,7 @@ function NotificationsForm() {
           </>
         ) : null}
       </div>
+      <HomeWidgetsSettings />
     </div>
   );
 }
@@ -1141,12 +1145,14 @@ const FORMS: Record<string, () => React.ReactNode> = {
   threads: () => (
     <ThreadSettings>
       <NewThreadDefaults />
+      <AutoMachineSettings />
       <AutoSettleSettings />
       <RestartSettings />
       <SuggestionSettings />
       <SnoozeOptionsSettings />
       <SidebarThreadSettings />
       <ThreadRowSettings />
+      <ArchivedThreads />
     </ThreadSettings>
   ),
   // One page title (the proxy form owns it) and one column: text generators

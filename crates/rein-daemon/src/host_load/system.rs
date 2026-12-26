@@ -39,20 +39,23 @@ impl SystemReader {
     pub(crate) fn sample(&mut self, paths: &[PathBuf]) -> Sample {
         let (memory_available, memory_total, memory_verdict) = memory();
         #[cfg(target_os = "linux")]
-        let (load_per_core, cpu_idle) = match rein_harness::resources::CpuCapacity::read() {
+        let (cores, load_per_core, cpu_idle) = match rein_harness::resources::CpuCapacity::read() {
             Some(cpu) => {
                 let cpus = cpu.millicores as f64 / 1000.0;
-                (load_per_core(cpus), self.cpu_idle(cpu.quota, cpus))
+                (
+                    Some(cpus),
+                    load_per_core(cpus),
+                    self.cpu_idle(cpu.quota, cpus),
+                )
             }
-            None => (None, None),
+            None => (None, None, None),
         };
+        #[cfg(not(target_os = "linux"))]
+        let cores = std::thread::available_parallelism()
+            .ok()
+            .map(|n| n.get() as f64);
         #[cfg(all(unix, not(target_os = "linux")))]
-        let (load_per_core, cpu_idle) = (
-            std::thread::available_parallelism()
-                .ok()
-                .and_then(|n| load_per_core(n.get() as f64)),
-            None,
-        );
+        let (load_per_core, cpu_idle) = (cores.and_then(load_per_core), None);
         #[cfg(not(unix))]
         let (load_per_core, cpu_idle) = (None, None);
         Sample {
@@ -60,6 +63,7 @@ impl SystemReader {
             memory_total,
             memory_verdict,
             volumes: volumes(paths),
+            cores,
             load_per_core,
             cpu_idle,
         }

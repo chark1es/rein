@@ -60,6 +60,15 @@ click still commits and opens the request. Nothing extra leaves the machine for 
 fallback is written locally. A model that was asked and failed is reported, not replaced. See
 [git-actions.md](git-actions.md).
 
+## Branch names
+
+With **Naming instructions** in **Settings → Worktrees**, the same model, agent or generator that
+writes commit messages also names the branch of each new worktree thread you start. The request holds
+the thread's first prompt (4,000-character cap) between the `<untrusted_request>` tags and your naming
+rules as trusted instructions; the commit message instructions are not sent. It has a 15-second
+deadline. Without naming instructions no request is made. See
+[worktrees.md](worktrees.md#branch-names).
+
 ## What a title request sends
 
 Only two things:

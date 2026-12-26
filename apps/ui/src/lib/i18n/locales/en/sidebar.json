@@ -270,6 +270,8 @@
     "unpin": "Unpin thread",
     "settle": "Settle thread",
     "unsettle": "Un-settle thread",
+    "archive": "Archive thread",
+    "unarchive": "Restore from archive",
     "snooze": "Snooze",
     "wake": "Wake thread",
     "autoSettle": "Auto-settle behavior",
@@ -544,6 +546,7 @@
     "not_root": "This folder isn’t at the root of a Git checkout. Start a thread at the repository root.",
     "git_timeout": "Git took too long. Reduce the changes and try again.",
     "harness_missing": "{{harness}} isn’t installed on {{computer}}. Install it there and try again.",
+    "secondary_checkout": "Check the other worktrees for this thread. Finish any Git operations, then commit and push local changes before moving. Only the main checkout moves.",
     "harness_timeout": "Couldn’t verify {{harness}} on {{computer}} in time. Try again.",
     "unknown": "{{computer}} declined the move. You can continue here."
   }

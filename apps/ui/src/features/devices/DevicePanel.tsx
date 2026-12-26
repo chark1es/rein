@@ -2,9 +2,16 @@
  * The right panel's Device tab (ADR-153): a simulator, emulator or Android
  * phone of the thread's computer, live, with a picker, Start and Stop, and
  * Home, Back, Recents and Rotate. Click to tap, drag to swipe, and type
- * while the screen has focus. iOS Simulators are view-only. On a phone the
- * same tab is in the panel sheet: view and tap. Watching needs the same
- * access as driving (a screen can show a person's own phone).
+ * while the screen has focus. An iOS Simulator takes input where serve-sim is
+ * installed, and has Home and Rotate only. On a phone the same tab is in the
+ * panel sheet: view and tap. Watching needs the same access as driving (a
+ * screen can show a person's own phone). The devices of the computer's device
+ * hosts are listed with its own, and so are those of the Expo accounts and
+ * Simlock pools it uses. One that is billed starts only after the person
+ * agreed to its cost, and either can be stopped while it is still starting.
+ *
+ * An agent can open a device for its thread: the tab then shows that one, and
+ * says so when the agent closes it.
  *
  * The device shown is the one picked, or else the first running one, and
  * then it stays: a later listing never moves the view to another device. An
@@ -71,15 +78,19 @@ import type {
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords } from "@/lib/client/errors";
+import { formatList } from "@/lib/i18n";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { type BilledQuestion, BilledStart } from "./BilledStart";
 import { useDeviceStream } from "./deviceStream";
 import {
   emulatorConfirmed,
   refreshDevices,
   sendDeviceInput,
+  startBilledDevice,
   startDevice,
   stopDevice,
+  useDevicePanelChange,
   useDevices,
   useDevicesEnabled,
   useFrontClient,
@@ -145,6 +156,8 @@ export function pickDevice(
 
 /** Whether the computer has no way to reach any device at all. */
 export function nothingInstalled(view: DevicesView): boolean {
+  // A device host may have the tools.
+  if ((view.hosts ?? []).length > 0) return false;
   const state = (tool: DeviceToolStatus["tool"]) =>
     view.tools.find((status) => status.tool === tool)?.state ?? "missing";
   return state("adb") !== "found" && state("simctl") !== "found";
@@ -164,17 +177,25 @@ function useDeviceLabels() {
   };
 }
 
+/** The name of device host `id`. */
+function hostLabel(view: DevicesView, id: string): string {
+  return (view.hosts ?? []).find((host) => host.id === id)?.label ?? id;
+}
+
 function Picker({
-  devices,
+  view,
   current,
   onPick,
 }: {
-  devices: DeviceSummary[];
+  view: DevicesView;
   current: DeviceSummary | null;
   onPick: (id: string) => void;
 }) {
   const { t } = useTranslation("devices");
   const labels = useDeviceLabels();
+  const { devices } = view;
+  const hostName = (device: DeviceSummary) =>
+    device.host ? ` · ${hostLabel(view, device.host)}` : "";
   const android = devices.filter((device) => device.platform === "android");
   const ios = devices.filter((device) => device.platform === "ios");
   const group = (label: string, list: DeviceSummary[]) =>
@@ -192,6 +213,7 @@ function Picker({
               <span className="q-dev-opt-t">{device.name}</span>
               <span className="q-dev-opt-s">
                 {labels.kind(device)} · {labels.state(device)}
+                {hostName(device)}
               </span>
             </span>
           </MenuRadioItem>
@@ -528,9 +550,42 @@ export function DevicePanel({
   const labels = useDeviceLabels();
   const [picked, setPicked] = useState<Picked | null>(null);
   const [inputError, setInputError] = useState<ProtoError | null>(null);
+  // The billed device the person is asked about.
+  const [asking, setAsking] = useState<BilledQuestion | null>(null);
   const view = state.view;
   const devices = view?.devices ?? [];
-  const { device, lost } = useMemo(() => pickDevice(devices, picked), [devices, picked]);
+  // The name of the device the agent just closed, until another is picked.
+  const [closed, setClosed] = useState<string | null>(null);
+  const change = useDevicePanelChange(client, thread.thread_id);
+  const applied = useRef<typeof change>(null);
+  // An agent opened one before this app connected.
+  const opened = (view?.open ?? []).filter((open) => open.thread_id === thread.thread_id).at(-1);
+  const { device, lost } = useMemo(() => {
+    if (closed !== null) return { device: null, lost: false };
+    const agents =
+      picked === null ? devices.find((candidate) => candidate.id === opened?.device_id) : undefined;
+    return agents ? { device: agents, lost: false } : pickDevice(devices, picked);
+  }, [devices, picked, closed, opened?.device_id]);
+  // Follow the agent once for each request: what the person picks after it stays.
+  useEffect(() => {
+    if (!change || applied.current === change) return;
+    if (!change.open) {
+      applied.current = change;
+      if (picked?.id === change.deviceId) {
+        setClosed(picked.name);
+        setPicked(null);
+      }
+      return;
+    }
+    const next = devices.find((candidate) => candidate.id === change.deviceId);
+    // Not listed yet: the listing under way brings it.
+    if (!next) return;
+    applied.current = change;
+    setClosed(null);
+    setPicked(pickedOf(next));
+  }, [change, devices, picked]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: clears for another thread only.
+  useEffect(() => setClosed(null), [thread.thread_id]);
   // Pin what is shown, so a later listing never moves the view, and follow
   // an AVD to the id it has now.
   useEffect(() => {
@@ -543,7 +598,9 @@ export function DevicePanel({
   useEffect(() => setInputError(null), [device?.id]);
   const pick = (id: string) => {
     const next = devices.find((candidate) => candidate.id === id);
-    if (next) setPicked(pickedOf(next));
+    if (!next) return;
+    setClosed(null);
+    setPicked(pickedOf(next));
   };
 
   const refresh = () => void refreshDevices(client);
@@ -603,15 +660,20 @@ export function DevicePanel({
     );
   }
 
-  if (!device && lost && picked) {
+  const note = closed
+    ? t("picker.closed", { name: closed })
+    : lost && picked
+      ? t("picker.lost", { name: picked.name })
+      : null;
+  if (!device && note) {
     return (
       <div className={cn("q-dev", variant === "phone" && "phone")}>
         <div className="q-dev-bar">
-          <Picker devices={devices} current={null} onPick={pick} />
+          <Picker view={view} current={null} onPick={pick} />
         </div>
         <div className="q-dev-stage">
           <div className="q-dev-note" role="status">
-            <p>{t("picker.lost", { name: picked.name })}</p>
+            <p>{note}</p>
           </div>
         </div>
         <Problems view={view} />
@@ -645,13 +707,23 @@ export function DevicePanel({
     void sendDeviceInput(client, device.id, input).then(setInputError);
   };
   const press = (key: DeviceKey) => target({ type: "key", key });
-  const stoppable = device.kind !== "physical" && device.state === "running";
+  // A cloud or pool device can wait in a queue: stopping it then cancels it.
+  const stoppable =
+    device.kind !== "physical" &&
+    (device.state === "running" || (device.state === "booting" && device.lease !== undefined));
   const startable = device.state === "off";
+  const start = () => {
+    const { id, name, lease } = device;
+    if (lease?.billed) setAsking({ id, name, lease });
+    else void startDevice(client, id);
+  };
+  // A Simulator has no Back or Recents, and rein can't press them for it.
+  const android = device.platform === "android";
 
   return (
     <div className={cn("q-dev", variant === "phone" && "phone")}>
       <div className="q-dev-bar">
-        <Picker devices={devices} current={device} onPick={pick} />
+        <Picker view={view} current={device} onPick={pick} />
         {canDrive && (startable || stoppable) ? (
           <button
             type="button"
@@ -662,7 +734,7 @@ export function DevicePanel({
               variant === "phone" ? (startable ? t("actions.start") : t("actions.stop")) : undefined
             }
             onClick={() => {
-              if (startable) void startDevice(client, device.id);
+              if (startable) start();
               else if (emulatorConfirmed(client, device)) void stopDevice(client, device.id);
             }}
           >
@@ -677,25 +749,29 @@ export function DevicePanel({
         <span className="grow" />
         {canDrive && device.state === "running" && device.accepts_input ? (
           <span className="q-dev-keys">
-            <KeyButton
-              label={t("keys.back")}
-              icon={<ArrowLeftIcon className="q-icon" strokeWidth={1.5} aria-hidden />}
-              disabled={!drivable}
-              onPress={() => press("back")}
-            />
+            {android ? (
+              <KeyButton
+                label={t("keys.back")}
+                icon={<ArrowLeftIcon className="q-icon" strokeWidth={1.5} aria-hidden />}
+                disabled={!drivable}
+                onPress={() => press("back")}
+              />
+            ) : null}
             <KeyButton
               label={t("keys.home")}
               icon={<CircleIcon className="q-icon" strokeWidth={1.5} aria-hidden />}
               disabled={!drivable}
               onPress={() => press("home")}
             />
-            <KeyButton
-              label={t("keys.recents")}
-              icon={<SquareIcon className="q-icon" strokeWidth={1.5} aria-hidden />}
-              disabled={!drivable}
-              onPress={() => press("recents")}
-            />
-            {/* Rotating turns auto-rotate off, so rein only rotates emulators. */}
+            {android ? (
+              <KeyButton
+                label={t("keys.recents")}
+                icon={<SquareIcon className="q-icon" strokeWidth={1.5} aria-hidden />}
+                disabled={!drivable}
+                onPress={() => press("recents")}
+              />
+            ) : null}
+            {/* Rotating turns a phone's auto-rotate off, so rein leaves phones alone. */}
             {device.kind === "physical" ? null : (
               <KeyButton
                 label={t("keys.rotate")}
@@ -731,18 +807,13 @@ export function DevicePanel({
               {device.state === "off"
                 ? t("off.device", { name: device.name })
                 : device.state === "booting"
-                  ? t("booting", { name: device.name })
+                  ? t(device.lease ? "bootingLease" : "booting", { name: device.name })
                   : device.state === "unauthorized"
                     ? t("unauthorized")
                     : t("offline")}
             </p>
             {startable && canDrive ? (
-              <button
-                type="button"
-                className="q-btn primary sm"
-                disabled={busy}
-                onClick={() => void startDevice(client, device.id)}
-              >
+              <button type="button" className="q-btn primary sm" disabled={busy} onClick={start}>
                 {t("actions.start")}
               </button>
             ) : null}
@@ -753,7 +824,9 @@ export function DevicePanel({
       <div className="q-dev-meta">
         <span className="q-dev-meta-t">
           {labels.platform(device)} · {labels.kind(device)}
+          {device.host ? ` · ${hostLabel(view, device.host)}` : ""}
           {device.state !== "running" ? ` · ${labels.state(device)}` : ""}
+          {device.lease ? ` · ${t("lease", { count: device.lease.max_minutes })}` : ""}
         </span>
       </div>
       {inputError || state.error ? (
@@ -762,18 +835,39 @@ export function DevicePanel({
         </p>
       ) : null}
       <Problems view={view} />
+      <BilledStart
+        question={asking}
+        onAnswer={(agreed) => {
+          setAsking(null);
+          if (agreed) void startBilledDevice(client, agreed.id, agreed.lease.max_minutes);
+        }}
+      />
     </div>
   );
 }
 
 function Problems({ view }: { view: DevicesView }) {
   const { t } = useTranslation("devices");
-  if (view.problems.length === 0) return null;
+  const hosts = view.hosts ?? [];
+  const connecting = hosts.filter((host) => host.state === "connecting");
+  const problems = [
+    ...hosts
+      .filter((host) => host.state === "unreachable")
+      .map((host) => t("hosts.unreachable", { name: host.label, message: host.message ?? "" })),
+    ...view.problems,
+  ];
+  if (problems.length === 0) {
+    return connecting.length === 0 ? null : (
+      <p className="q-dev-hint" role="status">
+        {t("hosts.connecting", { names: formatList(connecting.map((host) => host.label)) })}
+      </p>
+    );
+  }
   return (
     <details className="q-dev-problems">
-      <summary>{t("problems", { count: view.problems.length })}</summary>
+      <summary>{t("problems", { count: problems.length })}</summary>
       <ul>
-        {view.problems.map((problem) => (
+        {problems.map((problem) => (
           <li key={problem} className="q-mono">
             {problem}
           </li>

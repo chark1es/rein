@@ -44,6 +44,7 @@ use tokio::task::JoinHandle;
 use crate::HarnessError;
 #[cfg(unix)]
 use crate::claude_code::process::{GroupSignal, signal_group};
+use crate::managed_program::{HarnessProgram, HiddenValues};
 
 /// How long a fast probe (Claude Code, Codex, OpenCode) may take.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -148,12 +149,14 @@ pub(crate) struct ProbeChild {
     tree: TreeGuard,
     stderr: Arc<Mutex<String>>,
     stderr_reader: Option<JoinHandle<()>>,
+    /// Pinned environment values the CLI may quote.
+    hidden: HiddenValues,
 }
 
 impl ProbeChild {
     /// Spawns `program args` in its own process group with piped stdio.
     pub(crate) fn spawn(
-        program: &Path,
+        program: &HarnessProgram,
         args: &[&str],
         scrubbed: &[&str],
         env: &[(&str, &str)],
@@ -163,13 +166,13 @@ impl ProbeChild {
 
     /// [`Self::spawn`] with stdout sent to `stdout` instead of a pipe.
     pub(crate) fn spawn_with_stdout(
-        program: &Path,
+        program: &HarnessProgram,
         args: &[&str],
         scrubbed: &[&str],
         env: &[(&str, &str)],
         stdout: Stdio,
     ) -> std::io::Result<Self> {
-        let mut command = command_for(program);
+        let mut command = program.command();
         command
             .args(args)
             .current_dir(probe_dir())
@@ -193,20 +196,23 @@ impl ProbeChild {
             tree,
             stderr,
             stderr_reader,
+            hidden: program.hidden_values(),
         })
     }
 
-    /// The stderr read so far, after a short wait for the rest of it.
+    /// The stderr read so far, after a short wait for the rest of it, without
+    /// the pinned environment's values.
     pub(crate) async fn stderr(&mut self) -> String {
         if let Some(reader) = self.stderr_reader.as_mut() {
             if tokio::time::timeout(STDERR_GRACE, reader).await.is_ok() {
                 self.stderr_reader = None;
             }
         }
-        self.stderr
+        let stderr = self
+            .stderr
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.hidden.redact(&stderr)
     }
 
     /// `error`, with a short redacted tail of the CLI's stderr appended.
@@ -459,12 +465,12 @@ where
 
 pub(crate) fn spawn_error(
     harness: HarnessKind,
-    program: &Path,
+    program: &HarnessProgram,
     error: std::io::Error,
 ) -> HarnessError {
     HarnessError::Spawn {
         harness,
-        message: format!("failed to run {}: {error}", program.display()),
+        message: format!("failed to run {}: {error}", program.path().display()),
     }
 }
 
@@ -544,22 +550,25 @@ const CLAUDE_OPTIONAL_FLAGS: &[&str] = &[CLAUDE_SAFE_MODE, "--no-session-persist
 /// that flag. Any other early exit is reported with the CLI's stderr, never
 /// retried: a retry without `--safe-mode` would run the person's hooks.
 pub(crate) async fn probe_claude(
-    program: &Path,
+    program: impl Into<HarnessProgram>,
     scrubbed: &[&str],
 ) -> Result<Vec<HarnessModel>, HarnessError> {
+    let program: HarnessProgram = program.into();
     // Read once, before the CLI runs: what the person configured outranks the
     // alias's own pick (see `parse_claude_initialize_with`).
-    probe_claude_with(program, scrubbed, claude_configured_model()).await
+    let configured = claude_configured_model(&program);
+    probe_claude_with(program, scrubbed, configured).await
 }
 
 /// [`probe_claude`] with the configured model supplied, so tests never read
 /// this machine's environment or settings.
 async fn probe_claude_with(
-    program: &Path,
+    program: impl Into<HarnessProgram>,
     scrubbed: &[&str],
     configured: Option<String>,
 ) -> Result<Vec<HarnessModel>, HarnessError> {
     let harness = HarnessKind::ClaudeCode;
+    let program: HarnessProgram = program.into();
     with_deadline(harness, PROBE_TIMEOUT, async {
         let mut args: Vec<&str> = CLAUDE_PROBE_ARGS.to_vec();
         args.push(CLAUDE_SAFE_MODE);
@@ -567,7 +576,7 @@ async fn probe_claude_with(
             let parse = |value: &Value| {
                 parse_claude_initialize_with(value, CLAUDE_REQUEST_ID, configured.as_deref())
             };
-            match claude_initialize(program, scrubbed, &args, parse).await {
+            match claude_initialize(&program, scrubbed, &args, parse).await {
                 Err(ProbeFailure::ExitedEarly { stderr }) => {
                     if !drop_rejected_flag(&mut args, &stderr) {
                         return Err(with_stderr(
@@ -631,16 +640,17 @@ enum ProbeFailure {
 /// server starts; the person's own skills and command files are read from
 /// disk instead (see [`crate::commands`]).
 pub(crate) async fn probe_claude_commands(
-    program: &Path,
+    program: impl Into<HarnessProgram>,
     scrubbed: &[&str],
 ) -> Result<Vec<rein_protocol::HarnessCommand>, HarnessError> {
     let harness = HarnessKind::ClaudeCode;
+    let program: HarnessProgram = program.into();
     with_deadline(harness, PROBE_TIMEOUT, async {
         let mut args: Vec<&str> = CLAUDE_PROBE_ARGS.to_vec();
         args.push(CLAUDE_SAFE_MODE);
         let parse = |value: &Value| parse_claude_initialize_commands(value, CLAUDE_REQUEST_ID);
         loop {
-            match claude_initialize(program, scrubbed, &args, parse).await {
+            match claude_initialize(&program, scrubbed, &args, parse).await {
                 Err(ProbeFailure::ExitedEarly { stderr }) => {
                     if !drop_rejected_flag(&mut args, &stderr) {
                         return Err(with_stderr(
@@ -658,7 +668,7 @@ pub(crate) async fn probe_claude_commands(
 }
 
 async fn claude_initialize<T>(
-    program: &Path,
+    program: &HarnessProgram,
     scrubbed: &[&str],
     args: &[&str],
     parse: impl Fn(&Value) -> Option<Result<T, String>>,
@@ -837,7 +847,7 @@ pub fn parse_claude_initialize_with(
 /// `ANTHROPIC_MODEL`, else the `model` in their user settings
 /// (`<CLAUDE_CONFIG_DIR or ~/.claude>/settings.json`), as Claude Code ranks
 /// them (`--model` > `ANTHROPIC_MODEL` > settings).
-fn claude_configured_model() -> Option<String> {
+fn claude_configured_model(program: &HarnessProgram) -> Option<String> {
     let settings = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .and_then(|home| {
@@ -848,7 +858,7 @@ fn claude_configured_model() -> Option<String> {
         .and_then(|dir| std::fs::read(dir.join("settings.json")).ok())
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     claude_model_setting(
-        std::env::var("ANTHROPIC_MODEL").ok().as_deref(),
+        program.lookup("ANTHROPIC_MODEL").as_deref(),
         settings.as_ref(),
     )
 }
@@ -892,13 +902,14 @@ fn claude_effort_unsupported(entry: &Value) -> bool {
 /// short ([`CODEX_CONFIG_TIMEOUT`]): if it fails or is slow, the list keeps
 /// `model/list`'s own `isDefault` mark.
 pub(crate) async fn probe_codex(
-    program: &Path,
+    program: impl Into<HarnessProgram>,
     scrubbed: &[&str],
 ) -> Result<Vec<HarnessModel>, HarnessError> {
     let harness = HarnessKind::Codex;
+    let program: HarnessProgram = program.into();
     with_deadline(harness, PROBE_TIMEOUT, async {
-        let mut child = ProbeChild::spawn(program, &["app-server"], scrubbed, &[])
-            .map_err(|error| spawn_error(harness, program, error))?;
+        let mut child = ProbeChild::spawn(&program, &["app-server"], scrubbed, &[])
+            .map_err(|error| spawn_error(harness, &program, error))?;
         match codex_exchange(&mut child).await {
             Ok(models) => Ok(models),
             Err(error) => Err(child.describe(error).await),
@@ -1119,16 +1130,17 @@ pub fn codex_resolved_model(models: &[HarnessModel], config: &Value) -> Option<S
 /// alongside it and the configured `model` is marked. The config read is best
 /// effort: if it fails, is slow or sets no model, nothing is marked.
 pub(crate) async fn probe_opencode(
-    program: &Path,
+    program: impl Into<HarnessProgram>,
     scrubbed: &[&str],
 ) -> Result<Vec<HarnessModel>, HarnessError> {
     let harness = HarnessKind::Opencode;
+    let program: HarnessProgram = program.into();
     with_deadline(harness, PROBE_TIMEOUT, async {
         let (listed, configured) = tokio::join!(
-            opencode_output(harness, program, &["models"], scrubbed),
+            opencode_output(harness, &program, &["models"], scrubbed),
             tokio::time::timeout(
                 OPENCODE_CONFIG_TIMEOUT,
-                opencode_output(harness, program, &["debug", "config"], scrubbed),
+                opencode_output(harness, &program, &["debug", "config"], scrubbed),
             ),
         );
         let (output, status, stderr) = listed?;
@@ -1164,7 +1176,7 @@ const OPENCODE_OUTPUT_CAP: u64 = 32 * 1024 * 1024;
 /// fewer models with no error.
 async fn opencode_output(
     harness: HarnessKind,
-    program: &Path,
+    program: &HarnessProgram,
     args: &[&str],
     scrubbed: &[&str],
 ) -> Result<(String, std::process::ExitStatus, String), HarnessError> {
@@ -2134,7 +2146,8 @@ read config
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn dropping_a_probe_kills_its_child() {
-        let child = ProbeChild::spawn(Path::new("sleep"), &["30"], &[], &[]).expect("spawn");
+        let sleep = HarnessProgram::new("sleep");
+        let child = ProbeChild::spawn(&sleep, &["30"], &[], &[]).expect("spawn");
         let pid = child.child.id().expect("pid");
         drop(child);
         // A killed child is gone or a zombie awaiting tokio's orphan reaper.

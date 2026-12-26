@@ -3,8 +3,7 @@
 //! The daemon owns one [`Forge`] per configured account. Every provider
 //! implements the same normalised operations — list PRs, read detail and diff,
 //! read comments and threads, read checks, write a reply or comment, open a PR
-//! — so the protocol and the UI never branch on GitHub versus GitLab versus
-//! Gitea/Forgejo versus Bitbucket Cloud versus Azure DevOps (ADR-001,
+//! — so the protocol and the UI never branch on the provider (ADR-001,
 //! ADR-002).
 //!
 //! Credentials stay on the host that holds them (ADR-016). A [`Forge`] client
@@ -13,21 +12,33 @@
 
 #![deny(missing_docs)]
 
+mod artifacts;
 pub mod auth;
 mod azure;
 mod bitbucket;
+mod bitbucket_data_center;
 mod common;
 pub mod context;
+mod cursor_origin;
 mod diff;
 #[cfg(test)]
 mod end_times_tests;
 mod error;
+mod gitcafe;
 mod gitea;
 mod github;
 mod gitlab;
 mod http;
 pub mod issues;
+pub mod jira;
+mod paging;
+mod pr_actions;
+mod pr_review;
+pub mod pulls;
 pub mod remote;
+mod signals;
+pub mod stacks;
+mod tanstack_source;
 
 use std::sync::Arc;
 
@@ -36,15 +47,18 @@ use rein_protocol::{
     ForgeAccount, ForgeCapabilities, ForgeChecks, ForgeComment, ForgeCommentPage, ForgeCommits,
     ForgeCredentialSource, ForgeDiffPage, ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage,
     ForgeIssueFilter, ForgeIssuePage, ForgeIssueUpdate, ForgeKind, ForgeNewPr, ForgePrFilter,
-    ForgePrSummary, ForgePullRequest, ForgeRepoInfo, ForgeRepoRef, ForgeReviewComment,
+    ForgePrSummary, ForgePullRequest, ForgeRepoInfo, ForgeRepoRef, ForgeReviewComment, NewIssue,
 };
 
 pub use azure::AzureDevOpsClient;
 pub use bitbucket::BitbucketClient;
+pub use bitbucket_data_center::BitbucketDataCenterClient;
 pub use common::{finish_checks, validate_repo};
 pub use context::pr_context_for_agent;
+pub use cursor_origin::{CURSOR_ORIGIN_BASE_URL, CursorOriginClient};
 pub use diff::{paginate, parse_unified_diff, unified_diff};
 pub use error::{ForgeError, Result};
+pub use gitcafe::GitCafeClient;
 pub use gitea::GiteaClient;
 pub use github::GitHubClient;
 pub use gitlab::GitLabClient;
@@ -56,6 +70,8 @@ pub use remote::{
     ForgeHost, ForgeHosts, api_base_url, base_urls_match, detect_remote, detect_repos,
     parse_remote, validate_base_url_for, validate_cloud_base_url,
 };
+pub use signals::{MergeQueueHistory, MergeQueueRemoval, PendingApproval, PrWatchSignals};
+pub use tanstack_source::TanStackSourceClient;
 
 /// The authenticated identity behind one account.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +124,12 @@ pub trait Forge: Send + Sync {
         self.viewer().await
     }
 
+    /// The host this forge serves Git over SSH from, when that is not known
+    /// from its web address. Only a self-hosted Bitbucket Data Center answers.
+    async fn ssh_host(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Lists PRs with the requested filter.
     async fn list_prs(
         &self,
@@ -134,6 +156,17 @@ pub trait Forge: Send + Sync {
     /// Fetches the head commit's checks.
     async fn list_checks(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeChecks>;
 
+    /// Reads what only a pull-request watch reports: held approvals, a branch
+    /// that is behind, and removal from a merge queue.
+    ///
+    /// A part the forge or the token cannot answer is `None`. Only a rate
+    /// limit or a failed read of the pull request itself is an error. The
+    /// default knows nothing.
+    async fn watch_signals(&self, repo: &ForgeRepoRef, number: u32) -> Result<PrWatchSignals> {
+        let _ = (repo, number);
+        Ok(PrWatchSignals::default())
+    }
+
     /// Lists the PR's commits, oldest first.
     async fn list_commits(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeCommits>;
 
@@ -148,6 +181,23 @@ pub trait Forge: Send + Sync {
             rerun_support(self.kind())
                 .reason
                 .unwrap_or_else(|| "this forge cannot re-run checks".into()),
+        ))
+    }
+
+    /// [`Self::rerun_failed_checks`] for one commit: only CI of
+    /// `expected_head` is re-run, and nothing when the PR's head is another
+    /// commit.
+    async fn rerun_failed_checks_at(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        expected_head: &str,
+    ) -> Result<u32> {
+        let _ = (repo, number, expected_head);
+        Err(ForgeError::Unsupported(
+            rerun_support(self.kind())
+                .reason
+                .unwrap_or_else(|| "this forge cannot re-run checks at a commit".into()),
         ))
     }
 
@@ -198,19 +248,13 @@ pub trait Forge: Send + Sync {
         query: Option<&str>,
     ) -> Result<ForgeIssuePage> {
         let _ = (repo, filter, page, query);
-        Err(ForgeError::Unsupported(format!(
-            "{} does not expose issues",
-            self.kind().display_name()
-        )))
+        Err(issues::unread(self.kind()))
     }
 
     /// Reads one issue.
     async fn get_issue(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeIssue> {
         let _ = (repo, number);
-        Err(ForgeError::Unsupported(format!(
-            "{} does not expose issues",
-            self.kind().display_name()
-        )))
+        Err(issues::unread(self.kind()))
     }
 
     /// Reads one issue's comments.
@@ -221,10 +265,7 @@ pub trait Forge: Send + Sync {
         cursor: Option<&str>,
     ) -> Result<ForgeIssueCommentPage> {
         let _ = (repo, number, cursor);
-        Err(ForgeError::Unsupported(format!(
-            "{} does not expose issues",
-            self.kind().display_name()
-        )))
+        Err(issues::unread(self.kind()))
     }
 
     /// Posts a comment on an issue.
@@ -235,10 +276,16 @@ pub trait Forge: Send + Sync {
         body: &str,
     ) -> Result<ForgeIssueComment> {
         let _ = (repo, number, body);
-        Err(ForgeError::Unsupported(format!(
-            "{} does not expose issues",
-            self.kind().display_name()
-        )))
+        Err(issues::unread(self.kind()))
+    }
+
+    /// Files a new issue.
+    ///
+    /// The answer is what the tracker stored: GitHub drops labels and
+    /// assignees the account may not set, without refusing the issue.
+    async fn create_issue(&self, repo: &ForgeRepoRef, issue: &NewIssue) -> Result<ForgeIssue> {
+        let _ = (repo, issue);
+        Err(issues::unread(self.kind()))
     }
 
     /// Changes an issue's title, body, state, labels or assignees.
@@ -249,10 +296,7 @@ pub trait Forge: Send + Sync {
         update: &ForgeIssueUpdate,
     ) -> Result<ForgeIssue> {
         let _ = (repo, number, update);
-        Err(ForgeError::Unsupported(format!(
-            "{} does not expose issues",
-            self.kind().display_name()
-        )))
+        Err(issues::unread(self.kind()))
     }
 
     /// Opens a pull request that must be answered inside `budget`.
@@ -270,6 +314,199 @@ pub trait Forge: Send + Sync {
         let _ = budget;
         self.open_pr(repo, request).await
     }
+
+    /// Changes a pull request's title or description.
+    async fn update_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        edit: &pulls::PrEdit,
+    ) -> Result<ForgePullRequest> {
+        let _ = (repo, number, edit);
+        Err(pulls::unsupported(self.kind(), "edit a pull request"))
+    }
+
+    /// Resolves or reopens a review thread of this pull request. `false`
+    /// when it already was in that state.
+    async fn set_thread_resolved(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        thread_id: &str,
+        resolved: bool,
+    ) -> Result<bool> {
+        let _ = (repo, number, thread_id, resolved);
+        Err(pulls::unsupported(
+            self.kind(),
+            "resolve or reopen a review thread",
+        ))
+    }
+
+    /// Submits a review of the head commit.
+    ///
+    /// An approval must name the commit it reviewed, and any review that
+    /// names one is refused when the head has moved.
+    async fn submit_review(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        review: &pulls::NewReview,
+    ) -> Result<pulls::SubmittedReview> {
+        let _ = (repo, number, review);
+        Err(pulls::unsupported(self.kind(), "submit a review"))
+    }
+
+    /// Merges the pull request while its head is still the expected commit
+    /// and the forge reports nothing in the way.
+    async fn merge_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        merge: &pulls::MergeRequest,
+    ) -> Result<pulls::MergeOutcome> {
+        let _ = (repo, number, merge);
+        Err(pulls::unsupported(self.kind(), "merge a pull request"))
+    }
+
+    /// Reads what this account can do to a pull request now.
+    async fn pr_lifecycle(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<rein_protocol::ForgePrLifecycle> {
+        let _ = (repo, number);
+        Err(no_pr_actions(self.kind()))
+    }
+
+    /// Performs one lifecycle action.
+    ///
+    /// The pull request is read again first: an action it no longer offers
+    /// changes nothing, and neither does one decided from the code once the
+    /// head is no longer `expected_head`.
+    async fn act_on_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        expected_head: &str,
+        action: rein_protocol::ForgePrAction,
+    ) -> Result<rein_protocol::ForgePrActionOutcome> {
+        let _ = (repo, number, expected_head, action);
+        Err(no_pr_actions(self.kind()))
+    }
+
+    /// Reads the stack of dependent pull requests around one of them.
+    async fn pr_stack(&self, repo: &ForgeRepoRef, number: u32) -> Result<stacks::StackRead> {
+        let _ = (repo, number);
+        Err(pulls::unsupported(self.kind(), "read a pull request stack"))
+    }
+
+    /// Moves an open pull request from the base branch `from` onto `to`. One
+    /// that merges into neither is refused, and `false` says it already was
+    /// on `to`.
+    async fn retarget_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        from: &str,
+        to: &str,
+    ) -> Result<bool> {
+        let _ = (repo, number, from, to);
+        Err(pulls::unsupported(
+            self.kind(),
+            "change a pull request's base branch",
+        ))
+    }
+
+    /// Reads what this account can do to a pull request's discussion now.
+    async fn pr_review_tools(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<rein_protocol::ForgePrReviewTools> {
+        let _ = (repo, number);
+        Err(no_pr_actions(self.kind()))
+    }
+
+    /// Lists the reviewers or labels a pull request can get. An empty `query`
+    /// lists all of them; a forge without a search ignores it.
+    async fn pr_choices(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        kind: rein_protocol::ForgePrChoiceKind,
+        query: &str,
+    ) -> Result<rein_protocol::ForgePrChoices> {
+        let _ = (repo, number, kind, query);
+        Err(no_pr_actions(self.kind()))
+    }
+
+    /// Performs one change to a pull request's discussion.
+    ///
+    /// The part it replaces or judges is read again first: a text that is not
+    /// `before` any more, or a head that is not `expected_head`, stops it with
+    /// nothing sent.
+    async fn write_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        write: &rein_protocol::ForgePrWrite,
+    ) -> Result<rein_protocol::ForgePrWritten> {
+        let _ = (repo, number, write);
+        Err(no_pr_actions(self.kind()))
+    }
+
+    /// Lists the CI jobs of the head commit, as sources of logs.
+    async fn ci_jobs(&self, repo: &ForgeRepoRef, number: u32) -> Result<pulls::CiJobs> {
+        let _ = (repo, number);
+        Err(pulls::unsupported(self.kind(), "read CI logs"))
+    }
+
+    /// Reads the last `max_bytes` of a job's log. The job id comes from
+    /// [`Forge::ci_jobs`].
+    async fn ci_job_log(
+        &self,
+        repo: &ForgeRepoRef,
+        job_id: &str,
+        max_bytes: usize,
+    ) -> Result<pulls::CiLog> {
+        let _ = (repo, job_id, max_bytes);
+        Err(pulls::unsupported(self.kind(), "read CI logs"))
+    }
+
+    /// Lists the CI artifacts of one of the pull request's commits, its head
+    /// without `revision`.
+    async fn list_artifacts(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        revision: Option<&str>,
+    ) -> Result<rein_protocol::ForgeArtifacts> {
+        let _ = (repo, number, revision);
+        Err(artifacts::unsupported(self.kind()))
+    }
+
+    /// Downloads an artifact's archive, up to 64 MiB. The id comes from
+    /// [`Forge::list_artifacts`] for the same commit; one of another commit is
+    /// refused. The account's credential goes only to the forge, never to the
+    /// file storage it redirects to.
+    async fn download_artifact(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        revision: &str,
+        artifact_id: &str,
+    ) -> Result<Vec<u8>> {
+        let _ = (repo, number, revision, artifact_id);
+        Err(artifacts::unsupported(self.kind()))
+    }
+}
+
+/// The error for a forge without pull request actions.
+fn no_pr_actions(kind: ForgeKind) -> ForgeError {
+    ForgeError::Unsupported(format!(
+        "rein cannot merge, close or change a pull request on {} yet; do it on the forge's website",
+        kind.display_name()
+    ))
 }
 
 /// Opens a pull request, or returns the one an earlier attempt already
@@ -435,6 +672,23 @@ pub fn client_for_with_budget(
             token,
             requests_per_minute,
         )?),
+        ForgeKind::BitbucketDataCenter => Arc::new(BitbucketDataCenterClient::new(
+            &account.base_url,
+            token,
+            requests_per_minute,
+        )?),
+        ForgeKind::GitCafe => Arc::new(GitCafeClient::new(
+            &account.base_url,
+            token,
+            requests_per_minute,
+        )?),
+        // The CLI holds the login; there is no token to pass on.
+        ForgeKind::CursorOrigin => Arc::new(CursorOriginClient::new(account.username.as_deref())),
+        ForgeKind::TanStackSource => Arc::new(TanStackSourceClient::new(
+            &account.base_url,
+            token,
+            requests_per_minute,
+        )?),
     };
     Ok(client)
 }
@@ -454,6 +708,9 @@ pub fn capabilities(kind: ForgeKind) -> ForgeCapabilities {
             graphql: true,
             rerun_checks: true,
             conditional_poll: true,
+            pull_request_actions: true,
+            pull_request_review: true,
+            pull_request_artifacts: true,
             issues: issues::capabilities(ForgeKind::GitHub),
         },
         ForgeKind::GitLab => ForgeCapabilities {
@@ -468,6 +725,9 @@ pub fn capabilities(kind: ForgeKind) -> ForgeCapabilities {
             graphql: false,
             rerun_checks: true,
             conditional_poll: false,
+            pull_request_actions: true,
+            pull_request_review: true,
+            pull_request_artifacts: true,
             issues: issues::capabilities(ForgeKind::GitLab),
         },
         ForgeKind::Gitea => ForgeCapabilities {
@@ -482,6 +742,9 @@ pub fn capabilities(kind: ForgeKind) -> ForgeCapabilities {
             graphql: false,
             rerun_checks: false,
             conditional_poll: false,
+            pull_request_actions: true,
+            pull_request_review: true,
+            pull_request_artifacts: false,
             issues: issues::capabilities(ForgeKind::Gitea),
         },
         ForgeKind::Forgejo => ForgeCapabilities {
@@ -496,6 +759,9 @@ pub fn capabilities(kind: ForgeKind) -> ForgeCapabilities {
             graphql: false,
             rerun_checks: false,
             conditional_poll: false,
+            pull_request_actions: true,
+            pull_request_review: true,
+            pull_request_artifacts: false,
             issues: issues::capabilities(ForgeKind::Forgejo),
         },
         ForgeKind::Bitbucket => ForgeCapabilities {
@@ -513,6 +779,9 @@ pub fn capabilities(kind: ForgeKind) -> ForgeCapabilities {
             graphql: false,
             rerun_checks: false,
             conditional_poll: false,
+            pull_request_actions: false,
+            pull_request_review: false,
+            pull_request_artifacts: false,
             issues: issues::capabilities(ForgeKind::Bitbucket),
         },
         ForgeKind::AzureDevOps => ForgeCapabilities {
@@ -528,7 +797,32 @@ pub fn capabilities(kind: ForgeKind) -> ForgeCapabilities {
             // Re-queuing a pipeline needs the Builds API and a broader token.
             rerun_checks: false,
             conditional_poll: false,
+            pull_request_actions: false,
+            pull_request_review: false,
+            pull_request_artifacts: false,
             issues: issues::capabilities(ForgeKind::AzureDevOps),
+        },
+        // Read, comment, reply and open. These forges can do more; a flag says
+        // what this crate's client does, so nothing is offered that would fail.
+        ForgeKind::BitbucketDataCenter
+        | ForgeKind::GitCafe
+        | ForgeKind::CursorOrigin
+        | ForgeKind::TanStackSource => ForgeCapabilities {
+            device_flow: false,
+            review_threads: true,
+            resolve_threads: false,
+            nested_replies: true,
+            inline_review_comments: true,
+            checks: true,
+            pipelines: false,
+            diff_pagination: matches!(kind, ForgeKind::GitCafe | ForgeKind::CursorOrigin),
+            graphql: false,
+            rerun_checks: false,
+            conditional_poll: false,
+            pull_request_actions: false,
+            pull_request_review: false,
+            pull_request_artifacts: false,
+            issues: issues::capabilities(kind),
         },
     }
 }
@@ -548,22 +842,36 @@ pub fn rerun_support(kind: ForgeKind) -> rein_protocol::ForgeRerunSupport {
                 .to_owned(),
             ForgeKind::AzureDevOps => "Azure DevOps can only re-queue a pipeline through the Builds API with extra scopes; re-run it in Azure Pipelines"
                 .to_owned(),
+            ForgeKind::BitbucketDataCenter => "Bitbucket Data Center only records the results a build server sends it; re-run the build there"
+                .to_owned(),
+            ForgeKind::GitCafe | ForgeKind::CursorOrigin | ForgeKind::TanStackSource => format!(
+                "rein cannot re-run checks on {} yet; re-run them on its website",
+                kind.display_name()
+            ),
             _ => format!("{} has no API to re-run checks", kind.display_name()),
         }),
     }
 }
 
-/// One capabilities row per supported forge.
-pub fn capability_entries() -> Vec<rein_protocol::ForgeCapabilityEntry> {
+/// One capabilities row per forge a daemon offers.
+///
+/// TanStack Source is a private beta, so it has a row only with
+/// `tanstack_source`. A client offers the forges it finds here.
+pub fn capability_entries(tanstack_source: bool) -> Vec<rein_protocol::ForgeCapabilityEntry> {
     [
         ForgeKind::GitHub,
         ForgeKind::GitLab,
         ForgeKind::Gitea,
         ForgeKind::Forgejo,
         ForgeKind::Bitbucket,
+        ForgeKind::BitbucketDataCenter,
         ForgeKind::AzureDevOps,
+        ForgeKind::GitCafe,
+        ForgeKind::CursorOrigin,
+        ForgeKind::TanStackSource,
     ]
     .into_iter()
+    .filter(|forge| tanstack_source || *forge != ForgeKind::TanStackSource)
     .map(|forge| rein_protocol::ForgeCapabilityEntry {
         forge,
         capabilities: capabilities(forge),
@@ -580,8 +888,15 @@ mod tests {
 
     #[test]
     fn capability_matrix_is_complete() {
-        let entries = capability_entries();
-        assert_eq!(entries.len(), 6);
+        assert_eq!(capability_entries(true).len(), 10);
+        // The private beta has no row until someone turns it on.
+        let entries = capability_entries(false);
+        assert_eq!(entries.len(), 9);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.forge != ForgeKind::TanStackSource)
+        );
         assert!(capabilities(ForgeKind::GitHub).device_flow);
         assert!(!capabilities(ForgeKind::GitLab).device_flow);
         assert!(capabilities(ForgeKind::GitLab).pipelines);
@@ -606,6 +921,36 @@ mod tests {
     }
 
     #[test]
+    fn pull_request_actions_are_announced_where_a_client_has_them() {
+        for entry in capability_entries(true) {
+            assert_eq!(
+                entry.capabilities.pull_request_actions,
+                matches!(
+                    entry.forge,
+                    ForgeKind::GitHub
+                        | ForgeKind::GitLab
+                        | ForgeKind::Gitea
+                        | ForgeKind::Forgejo
+                ),
+                "{:?}",
+                entry.forge
+            );
+        }
+    }
+
+    #[test]
+    fn artifacts_are_announced_where_a_client_reads_them() {
+        for entry in capability_entries(true) {
+            assert_eq!(
+                entry.capabilities.pull_request_artifacts,
+                matches!(entry.forge, ForgeKind::GitHub | ForgeKind::GitLab),
+                "{:?}",
+                entry.forge
+            );
+        }
+    }
+
+    #[test]
     fn rerun_is_offered_only_where_the_forge_has_an_api() {
         assert!(rerun_support(ForgeKind::GitHub).supported);
         assert!(rerun_support(ForgeKind::GitLab).supported);
@@ -614,6 +959,10 @@ mod tests {
             ForgeKind::Forgejo,
             ForgeKind::Bitbucket,
             ForgeKind::AzureDevOps,
+            ForgeKind::BitbucketDataCenter,
+            ForgeKind::GitCafe,
+            ForgeKind::CursorOrigin,
+            ForgeKind::TanStackSource,
         ] {
             let support = rerun_support(kind);
             assert!(!support.supported);

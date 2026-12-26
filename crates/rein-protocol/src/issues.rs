@@ -209,6 +209,42 @@ impl ForgeIssueUpdate {
     }
 }
 
+/// A new issue, for whichever tracker it is filed in.
+///
+/// Labels and assignees are the tracker's own names: forge logins, a Linear
+/// display name, full name or email, or a Jira display name or email.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NewIssue {
+    /// Title.
+    pub title: String,
+    /// Markdown body.
+    #[serde(default)]
+    pub body: String,
+    /// Label names.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Assignees.
+    #[serde(default)]
+    pub assignees: Vec<String>,
+}
+
+/// A named issue filter, kept on the computer and usable with any project.
+///
+/// It holds no project or account, so one filter means the same thing
+/// wherever it is applied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SavedIssueFilter {
+    /// Daemon-chosen id.
+    pub id: String,
+    /// The person's name for it, unique without regard to case.
+    pub name: String,
+    /// Which issues it lists.
+    pub filter: ForgeIssueFilter,
+    /// The tracker's own search text.
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
 /// What one forge's issue tracker can do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ForgeIssueCapabilities {
@@ -234,6 +270,10 @@ pub struct ForgeIssueCapabilities {
     pub mentioning_filter: bool,
     /// Detail reports linked pull requests.
     pub linked_pull_requests: bool,
+    /// New issues can be filed. A daemon older than the field cannot file
+    /// one, which is what its absence reads as.
+    #[serde(default)]
+    pub create: bool,
 }
 
 /// A connected Linear account. The API key never crosses this contract.
@@ -390,6 +430,14 @@ pub enum IssueScope {
         /// Team id.
         team_id: String,
     },
+    /// A Jira Cloud project. Ids repeat between sites, so the site is part of
+    /// the identity.
+    Jira {
+        /// The site's address, without a path.
+        site: String,
+        /// Jira's own project id.
+        jira_project_id: String,
+    },
 }
 
 /// The latest state of a linked issue, from whichever tracker owns it.
@@ -405,6 +453,11 @@ pub enum LinkedIssueState {
     Linear {
         /// Latest detail.
         issue: LinearIssueSummary,
+    },
+    /// A Jira issue.
+    Jira {
+        /// Latest detail.
+        issue: crate::jira::JiraIssueSummary,
     },
 }
 
@@ -424,7 +477,8 @@ pub struct ThreadIssue {
     pub state: Option<LinkedIssueState>,
     /// Why the latest read failed, when it did.
     pub error: Option<String>,
-    /// Human identifier stored when the link was made (`ENG-123` for Linear).
+    /// Human identifier stored when the link was made (`ENG-123` for Linear
+    /// and Jira).
     /// Absent on links made before it was stored, and for trackers whose issue
     /// id is already human (a forge issue number).
     #[serde(default)]
@@ -467,6 +521,33 @@ mod tests {
         let issue: ThreadIssue = serde_json::from_value(value).unwrap();
         assert_eq!(issue.identifier, None);
         assert_eq!(issue.title, None);
+    }
+
+    #[test]
+    fn a_capability_row_from_an_older_daemon_cannot_file_issues() {
+        let mut value = serde_json::to_value(ForgeIssueCapabilities {
+            write: true,
+            create: true,
+            ..ForgeIssueCapabilities::default()
+        })
+        .unwrap();
+        assert_eq!(value["create"], true);
+        value.as_object_mut().unwrap().remove("create");
+        let row: ForgeIssueCapabilities = serde_json::from_value(value).unwrap();
+        assert!(row.write);
+        assert!(!row.create);
+    }
+
+    #[test]
+    fn a_new_issue_needs_only_a_title() {
+        let issue: NewIssue = serde_json::from_value(serde_json::json!({"title": "Fix"})).unwrap();
+        assert_eq!(
+            issue,
+            NewIssue {
+                title: "Fix".into(),
+                ..NewIssue::default()
+            }
+        );
     }
 
     #[test]

@@ -48,7 +48,9 @@ changes its index or working tree.
 
 A project can change two things about a new worktree: the branch it starts from and how
 submodules are checked out (`rein.json`'s `worktree` settings, or Settings → Projects), and it can
-run a setup action in the new checkout. See [project-config.md](project-config.md).
+run a setup action in the new checkout, before the agent's first turn if it asks for that. It can
+also replace how its worktrees are made and removed with commands you approve. See
+[project-config.md](project-config.md).
 
 ### Network git
 
@@ -174,6 +176,24 @@ so two creates for the same folder take turns instead of racing; each file also
 names the create that last used the folder, so recovery can prove ownership
 after a crash. The files are tiny and safe to leave alone.
 
+## Several repositories in one thread
+
+A project can list other repositories and folders beside its own (Settings →
+Projects → a project → **Other repositories and folders**). See
+[project-folders.md](project-folders.md).
+
+A draft that starts in a new worktree then shows **Folders**, where you choose
+the ones the thread gets. Each repository the agents may change gets its own
+checkout, made the same way as the thread's: from origin or from the local
+branch, with that repository's base branch, submodules and setup action. If
+one can't be made, the start fails, names the repository, and removes the
+checkouts already made. A crash in the middle is finished at the next start,
+since each checkout has a recovery record of its own.
+
+These checkouts belong to the thread like its workspace does: Settings →
+Worktrees lists each one, **Clear all** leaves them, and work in the thread
+protects them.
+
 ## Branch names
 
 A generated name is the configured prefix plus a short slug from the first
@@ -183,6 +203,26 @@ prompt, for example `rein/fix-the-login-loop`. The prefix defaults to `rein/`.
 - The trailing slash is optional; `feat` and `feat/` both produce `feat/...`.
 - An empty prefix adds nothing.
 - If the name is taken, a short numeric suffix is added (`...-2`, `...-3`).
+
+**Settings → Worktrees → New worktrees** goes further (ADR-262). Both settings are kept by each
+computer:
+
+- **Prefix style → By kind of work** replaces the fixed prefix with what the first message asks for:
+  `feat/`, `fix/`, `docs/`, `refactor/`, `perf/`, `test/`, `build/` or `chore/`. "Fix the login loop"
+  becomes `fix/the-login-loop`. A message that opens like a commit (`docs: …`) is taken at its word.
+  rein works this out from English words on the computer itself, with no model; a message it cannot
+  read becomes `feat/`.
+- **Naming instructions** are your own rules, up to 1,000 characters, such as "start with the ticket
+  number". With any set, the model you picked for
+  [commit messages](text-generation.md#commit-and-pull-request-messages) names the branch from your
+  first message before the worktree is made. The fixed prefix still goes in front; with **By kind of
+  work** the model picks the kind, and your rules may name kinds of their own (`bugfix/…`).
+
+The model gets 15 seconds, so a start can take that much longer. Its answer is only ever a name: rein
+keeps letters, digits, `-`, `_`, `.` and `/`, at most 60 characters, and adds a suffix when the name is taken.
+With no usable answer (commit messages are **Off**, or the thread's agent cannot write text) the name
+comes from your first message as usual. A thread in several repositories gets one name for all of
+them. A thread another agent starts never asks a model for its branch name.
 
 A branch you name is used as written. An existing branch is attached rather
 than recreated, so its history is the one you asked for. Only a branch rein
@@ -314,6 +354,10 @@ A checkout outside rein's folders (one you made yourself) is removed in place
 with `git worktree remove`, as is one whose trash would be on another drive.
 That can take a long time for a big checkout; Settings then keeps the clear
 running until the daemon has finished, and shows what is left.
+
+When the project's `rein.json` names a `worktree.remove` command you approved, that command removes
+the thread worktrees rein made, after the same checks. See
+[project-config.md](project-config.md#worktree-commands).
 
 Deleting or archiving a thread leaves its checkout alone, and the row stays in
 Settings so you can clear it there afterwards. Clear it when its work is done.

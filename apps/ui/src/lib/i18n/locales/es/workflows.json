@@ -62,7 +62,8 @@
   "runs": {
     "title": "Ejecuciones recientes",
     "empty": "Todavía no hay ejecuciones.",
-    "atStep": "En {{step}}"
+    "atStep": "En {{step}}",
+    "noMatch": "Ninguna ejecución coincide."
   },
   "run": {
     "title": "Ejecución",
@@ -76,7 +77,9 @@
     "exitCode": "Código de salida {{code}}",
     "openThread": "Abrir hilo",
     "showOutput": "Mostrar salida",
-    "hideOutput": "Ocultar salida"
+    "hideOutput": "Ocultar salida",
+    "openParent": "Abrir la ejecución que la inició",
+    "attempt": "Intento {{attempt, number}} de {{attempts, number}}"
   },
   "status": {
     "queued": "En cola",
@@ -100,12 +103,46 @@
   "trigger": {
     "manual": "Iniciada a mano",
     "schedule": "Programada",
-    "webhook": "Desde webhook"
+    "webhook": "Desde webhook",
+    "workflow": "Desde otro flujo de trabajo",
+    "agent": "Iniciada por un agente",
+    "issue": "Desde un issue nuevo",
+    "pull_request": "Desde un pull request nuevo"
   },
   "kind": {
     "agent": "Agente",
     "shell": "Shell",
     "ask": "Pregunta",
-    "stop": "Parada"
+    "stop": "Parada",
+    "workflow": "Flujo de trabajo",
+    "sleep": "Pausa",
+    "signal": "Señal"
+  },
+  "filter": {
+    "label": "Filtrar ejecuciones por etiqueta o asunto",
+    "placeholder": "#etiqueta o asunto",
+    "clear": "Borrar",
+    "showSame": "Mostrar ejecuciones como esta"
+  },
+  "signal": {
+    "state": "Esperando una señal",
+    "waits": "Espera la señal {{name}}",
+    "label": "Señal {{name}}",
+    "expires": "caduca {{when}}",
+    "byHand": "Enviar a mano",
+    "send": "Enviar señal",
+    "yes": "Sí",
+    "no": "No",
+    "badNumber": "Escribe un número.",
+    "badInteger": "Escribe un número entero.",
+    "badJson": "Escribe un JSON válido."
+  },
+  "wait": {
+    "signal": "Esperando su señal",
+    "sleep": "En pausa",
+    "retry": "Reintentando",
+    "wakes": "Continúa {{when}}",
+    "nextAttempt": "Próximo intento {{when}}",
+    "timesOut": "Caduca {{when}}"
   }
 }

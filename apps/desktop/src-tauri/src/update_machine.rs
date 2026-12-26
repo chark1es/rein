@@ -70,6 +70,12 @@ pub struct UpdateStatus {
     /// An install of this version was started, but the app relaunched on the
     /// old version.
     pub not_applied_version: Option<String>,
+    /// The administrator who decides how this app updates, if one does.
+    pub managed_by: Option<String>,
+    /// That administrator also decides `auto_check`.
+    pub auto_check_locked: bool,
+    /// The administrator's policy file could not be read, so updates are off.
+    pub policy_unreadable: bool,
     /// Goes up by one with every change. Events and command replies can
     /// reach the view out of order; it keeps the highest revision it saw.
     pub revision: u64,
@@ -256,6 +262,9 @@ pub fn initial(current_version: String, enabled: bool, auto_check: bool) -> Upda
         can_retry: false,
         auto_check,
         not_applied_version: None,
+        managed_by: None,
+        auto_check_locked: false,
+        policy_unreadable: false,
         revision: 0,
     }
 }

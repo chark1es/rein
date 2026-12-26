@@ -420,6 +420,14 @@ export function setCustomTheme(custom: CustomTheme): void {
   setAppearance({ ...state, custom, palette: "custom" });
 }
 
+/**
+ * Puts back a theme choice and the person's own theme together, for Undo of
+ * a change an agent made: `custom` may be none, as it was before.
+ */
+export function restoreTheme(palette: PaletteId, custom: CustomTheme | null): void {
+  setAppearance({ ...state, custom, palette: palette === "custom" && !custom ? "quiet" : palette });
+}
+
 /** Saves custom CSS, or says why not. Saving turns it on. */
 export function setCustomCss(css: string): CustomCssProblem | null {
   const problem = customCssProblem(css);

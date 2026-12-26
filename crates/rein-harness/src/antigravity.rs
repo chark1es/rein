@@ -49,6 +49,7 @@
 //! parsing. Session/protocol mapping lives in [`crate::acp`].
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use rein_protocol::{HarnessKind, RuntimeMode};
@@ -56,6 +57,7 @@ use rein_protocol::{HarnessKind, RuntimeMode};
 use crate::acp::{
     AcpClient, AcpClientConfig, AcpSessionPolicy, HandshakeError, StartedAcpSession, map_acp_error,
 };
+use crate::managed_program::{HarnessProgram, ManagedProgram};
 use crate::{Harness, HarnessError, HarnessInstall, HarnessSession, SessionSpec, detect_limit};
 
 mod outcome;
@@ -83,7 +85,7 @@ pub const ENV_GOOGLE_GEMINI_BASE_URL: &str = "GOOGLE_GEMINI_BASE_URL";
 pub const ENV_GEMINI_MODEL: &str = "GEMINI_MODEL";
 
 /// Environment variables a nested Antigravity must not inherit.
-const SCRUBBED_ENV: &[&str] = &[
+pub(crate) const SCRUBBED_ENV: &[&str] = &[
     "AGY_SESSION_ID",
     "ANTIGRAVITY_SESSION_ID",
     "GEMINI_CLI_SESSION_ID",
@@ -96,6 +98,8 @@ const DEFAULT_MODELS: &[&str] = &["default", "antigravity-default", "auto"];
 #[derive(Clone, Debug, Default)]
 pub struct AntigravityHarness {
     install: Option<HarnessInstall>,
+    /// The program an administrator pinned; nothing else is started then.
+    managed: Option<Arc<ManagedProgram>>,
 }
 
 impl AntigravityHarness {
@@ -111,7 +115,26 @@ impl AntigravityHarness {
     pub fn with_install(install: HarnessInstall) -> Self {
         Self {
             install: Some(install),
+            ..Self::default()
         }
+    }
+
+    /// Creates an adapter that starts only the program an administrator
+    /// pinned (docs/managed-deployments.md).
+    pub fn with_managed_program(program: HarnessProgram) -> Self {
+        Self {
+            managed: Some(ManagedProgram::new(
+                HarnessKind::Antigravity,
+                program,
+                managed_version,
+            )),
+            ..Self::default()
+        }
+    }
+
+    /// What starts `install`.
+    fn program(&self, install: &HarnessInstall) -> HarnessProgram {
+        crate::managed_program::program_for(self.managed.as_ref(), install)
     }
 }
 
@@ -231,11 +254,11 @@ impl Drop for ProbeClient {
 /// the session it opened with `session/close` when the agent advertises it.
 /// The process is killed as soon as the probe ends.
 async fn probe_models(
-    install: HarnessInstall,
+    program: HarnessProgram,
 ) -> Result<Vec<rein_protocol::HarnessModel>, HarnessError> {
     let dir = crate::models::probe_dir();
     let client = ProbeClient(
-        AcpClient::spawn(acp_config(&install, &dir, &Default::default()))
+        AcpClient::spawn(acp_config(&program, &dir, &Default::default()))
             .map_err(|error| map_acp_error(error, HarnessKind::Antigravity))?,
     );
     let session = async {
@@ -266,7 +289,22 @@ impl Harness for AntigravityHarness {
     }
 
     fn detect(&self) -> Option<HarnessInstall> {
-        self.install.clone().or_else(detect_agy)
+        self.detect_install().install()
+    }
+
+    fn detect_install(&self) -> crate::Detection {
+        match &self.managed {
+            Some(managed) => managed.detect(),
+            None => self
+                .install
+                .clone()
+                .or_else(detect_agy)
+                .map_or(crate::Detection::Missing, crate::Detection::Installed),
+        }
+    }
+
+    fn managed_program(&self) -> Option<&HarnessProgram> {
+        self.managed.as_deref().map(ManagedProgram::program)
     }
 
     async fn list_models(
@@ -276,7 +314,7 @@ impl Harness for AntigravityHarness {
         crate::models::with_deadline(
             HarnessKind::Antigravity,
             crate::models::SLOW_PROBE_TIMEOUT,
-            probe_models(install.clone()),
+            probe_models(self.program(install)),
         )
         .await
     }
@@ -285,7 +323,7 @@ impl Harness for AntigravityHarness {
     /// with the sign-in `agy` saved in the profile the adapter uses.
     async fn read_account_limits(
         &self,
-        _install: &HarnessInstall,
+        install: &HarnessInstall,
     ) -> Result<rein_protocol::AccountLimit, HarnessError> {
         use crate::account_limits::antigravity as limits;
         let lookup = |name: &str| std::env::var(name).ok();
@@ -296,7 +334,11 @@ impl Harness for AntigravityHarness {
                 feature: "Antigravity limits without a home folder".into(),
             });
         };
-        let api_key = std::env::var(ENV_GEMINI_API_KEY).is_ok_and(|key| !key.trim().is_empty());
+        // A pinned key is the one agy uses.
+        let api_key = self
+            .program(install)
+            .lookup(ENV_GEMINI_API_KEY)
+            .is_some_and(|key| !key.trim().is_empty());
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -320,13 +362,18 @@ impl Harness for AntigravityHarness {
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
         // Agy's detection does not tell a slow `--version` apart, so it has
         // no timed-out candidate to fall back to.
-        let install =
-            crate::versions::detect_for_start(self.kind(), self.install.clone(), |_timeout| {
-                crate::versions::Probed::plain(
-                    detect_agy().map_or(crate::Detection::Missing, crate::Detection::Installed),
-                )
-            })
-            .await?;
+        let install = match &self.managed {
+            Some(managed) => managed.detect_for_start().await?,
+            None => {
+                crate::versions::detect_for_start(self.kind(), self.install.clone(), |_timeout| {
+                    crate::versions::Probed::plain(
+                        detect_agy().map_or(crate::Detection::Missing, crate::Detection::Installed),
+                    )
+                })
+                .await?
+            }
+        };
+        let program = self.program(&install);
         if !spec.workspace.is_dir() {
             return Err(HarnessError::Spawn {
                 harness: self.kind(),
@@ -342,7 +389,7 @@ impl Harness for AntigravityHarness {
         if transport != TransportPreference::StreamJson {
             // A spawn failure is returned: stream-json runs the same binary.
             let client =
-                AcpClient::spawn(acp_config(&install, &spec.workspace, &spec.env_overrides))
+                AcpClient::spawn(acp_config(&program, &spec.workspace, &spec.env_overrides))
                     .map_err(|error| map_acp_error(error, HarnessKind::Antigravity))?;
             match self.acp_session(client, &install, &spec).await? {
                 AcpStart::Started(session) => return Ok(session.into_session()),
@@ -361,7 +408,7 @@ impl Harness for AntigravityHarness {
         }
 
         let mode = stream_mode(&spec);
-        let mut session = stream::spawn(&install, &spec, &mode)?;
+        let mut session = stream::spawn(&program, &spec, &mode)?;
         if let Some(notice) = notice {
             session.announce_fallback(notice);
         }
@@ -380,6 +427,7 @@ fn antigravity_policy() -> AcpSessionPolicy {
         detect_limit,
         mode_for: wanted_mode,
         missing_mode_is_error: |spec| spec.env_overrides.contains_key(ENV_AGY_MODE),
+        permissions: crate::acp::AcpPermissions::Advertised,
         default_models: DEFAULT_MODELS,
         // The catalogue is the account's, not the CLI's own list.
         model_list_label: "the account offers",
@@ -434,21 +482,48 @@ fn find_executable(name: &str) -> Option<PathBuf> {
 }
 
 fn version_of(path: &Path) -> Option<String> {
-    let output = {
-        let mut command = crate::models::command_for(path);
-        command.arg("--version");
-        crate::versions::run_version(command, crate::versions::VERSION_TIMEOUT).ok()?
-    };
+    version_from(
+        crate::models::command_for(path),
+        crate::versions::VERSION_TIMEOUT,
+    )
+    .ok()
+    .flatten()
+}
+
+/// A pinned agy's version. Like [`detect_agy`], one that ran but could not say
+/// is still installed; one that could not be started is not.
+fn managed_version(
+    command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, crate::versions::VersionError> {
+    match version_from(command, timeout) {
+        Err(crate::versions::VersionError::NotStarted) => {
+            Err(crate::versions::VersionError::NotStarted)
+        }
+        said => Ok(Some(
+            said.ok().flatten().unwrap_or_else(|| "unknown".to_owned()),
+        )),
+    }
+}
+
+/// The first line `command` prints when asked with `--version`.
+fn version_from(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, crate::versions::VersionError> {
+    command.arg("--version");
+    let output = crate::versions::run_version(command, timeout)?;
     let bytes = if output.stdout.is_empty() {
         output.stderr
     } else {
         output.stdout
     };
     let text = String::from_utf8_lossy(&bytes);
-    text.lines()
+    Ok(text
+        .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .map(|line| line.trim_start_matches('v').to_string())
+        .map(|line| line.trim_start_matches('v').to_string()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,15 +584,14 @@ fn is_rein_only_env(key: &str) -> bool {
 }
 
 fn acp_config(
-    install: &HarnessInstall,
+    program: &HarnessProgram,
     cwd: &Path,
     env_overrides: &std::collections::BTreeMap<String, String>,
 ) -> AcpClientConfig {
-    let mut config = AcpClientConfig::new(&install.path, cwd).args([
-        "acp",
-        "--process-per-session",
-        "--sandbox",
-    ]);
+    let mut config = AcpClientConfig::new(program.path(), cwd)
+        .args(program.args())
+        .args(["acp", "--process-per-session", "--sandbox"]);
+    config.hidden = program.hidden_values();
     for key in SCRUBBED_ENV {
         config = config.scrub(*key);
     }
@@ -544,6 +618,11 @@ fn acp_config(
             config = config.env(key, value);
         }
     }
+    // Last: the administrator's value wins over the session's own.
+    for (key, value) in program.env() {
+        config = config.env(key, value);
+    }
+    config.extra_dirs = crate::extra_dirs::read(env_overrides);
     config
 }
 

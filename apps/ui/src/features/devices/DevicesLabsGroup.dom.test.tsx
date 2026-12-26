@@ -3,7 +3,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DevicesSettingsView } from "@/gen";
+import type { DeviceProviderConfig, DevicesSettingsView } from "@/gen";
 import type { DevicesSwitches, ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -23,6 +23,8 @@ const fake = vi.hoisted(() => {
       revision: 1,
       control: true,
       editable: true,
+      hosts: [],
+      providers: [],
     } as DevicesSettingsView,
     requests: [] as Body[],
     listeners: new Set<() => void>(),
@@ -71,6 +73,25 @@ const fake = vi.hoisted(() => {
           };
           return Promise.resolve({ type: "devices_settings", settings: state.settings });
         }
+        case "save_host": {
+          const { label, target } = body.request as { label: string; target: string };
+          state.settings = { ...state.settings, hosts: [{ id: "mini", label, target }] };
+          return Promise.resolve({ type: "devices_settings", settings: state.settings });
+        }
+        case "save_provider": {
+          const { label, setup } = body.request as unknown as DeviceProviderConfig;
+          state.settings = {
+            ...state.settings,
+            providers: [{ provider: { id: "eas.1", label, setup }, has_token: true }],
+          };
+          return Promise.resolve({ type: "devices_settings", settings: state.settings });
+        }
+        case "remove_provider":
+          state.settings = { ...state.settings, providers: [] };
+          return Promise.resolve({ type: "devices_settings", settings: state.settings });
+        case "remove_host":
+          state.settings = { ...state.settings, hosts: [] };
+          return Promise.resolve({ type: "devices_settings", settings: state.settings });
         default:
           return Promise.resolve({ type: "ack" });
       }
@@ -97,7 +118,14 @@ async function flush() {
 beforeEach(() => {
   fake.switches = null;
   fake.requests = [];
-  fake.settings = { ...fake.settings, enabled: true, agent_tools: false, revision: 1 };
+  fake.settings = {
+    ...fake.settings,
+    enabled: true,
+    agent_tools: false,
+    revision: 1,
+    hosts: [],
+    providers: [],
+  };
   resetDevicesStore(client);
   container = document.createElement("div");
   document.body.append(container);
@@ -132,6 +160,116 @@ describe("DevicesLabsGroup", () => {
     // What was saved is what shows.
     expect(fake.switches).toMatchObject({ agent_tools: true, revision: 2 });
     expect(agents().hasAttribute("data-checked")).toBe(true);
+  });
+
+  it("adds and removes a device host", async () => {
+    await act(async () => {
+      root.render(<DevicesLabsGroup />);
+    });
+    await flush();
+    const address = container.querySelector(
+      'input[aria-label="user@host or SSH alias"]',
+    ) as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        address,
+        " me@mini ",
+      );
+      address.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      container
+        .querySelector("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(fake.requests.at(-1)?.request).toEqual({
+      type: "save_host",
+      label: "me@mini",
+      target: "me@mini",
+    });
+    expect(address.value).toBe("");
+
+    const remove = container.querySelector('[aria-label="Remove me@mini"]') as HTMLButtonElement;
+    await act(async () => remove.click());
+    await flush();
+    expect(fake.requests.at(-1)?.request).toEqual({ type: "remove_host", id: "mini" });
+    expect(container.querySelector('[aria-label="Remove me@mini"]')).toBeNull();
+  });
+
+  it("adds an Expo provider with its limits and never shows its token again", async () => {
+    const button = (text: string) =>
+      [...container.querySelectorAll("button")].find((one) => one.textContent === text);
+    const type = async (label: string, value: string) => {
+      const input = container.querySelector(`input[aria-label="${label}"]`) as HTMLInputElement;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+          input,
+          value,
+        );
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    await act(async () => {
+      root.render(<DevicesLabsGroup />);
+    });
+    await flush();
+    await act(async () => button("Add")?.click());
+    // A token is needed before anything can be saved.
+    await type("Expo project ID", "a415eac6-231a-4b38-b481-3255a59f13b8");
+    expect(button("Save")?.disabled).toBe(true);
+    await type("Expo access token", " expo-secret ");
+    expect(button("Save")?.disabled).toBe(false);
+    const form = button("Save")?.closest("form");
+    await act(async () => {
+      form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(fake.requests.at(-1)?.request).toEqual({
+      type: "save_provider",
+      label: "Expo Simulators",
+      setup: {
+        kind: "eas",
+        app_id: "a415eac6-231a-4b38-b481-3255a59f13b8",
+        max_minutes: 30,
+        idle_minutes: 10,
+        max_sessions: 1,
+        agents_may_start: false,
+      },
+      token: "expo-secret",
+    });
+
+    // Changing it sends no token unless a new one is typed.
+    const edit = container.querySelector('[aria-label="Edit Expo Simulators"]') as HTMLElement;
+    await act(async () => edit.click());
+    expect(
+      (container.querySelector('input[aria-label="Expo access token"]') as HTMLInputElement).value,
+    ).toBe("");
+    await act(async () => {
+      button("Save")
+        ?.closest("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    const changed = fake.requests.at(-1)?.request;
+    expect(changed).toMatchObject({ type: "save_provider", id: "eas.1" });
+    expect(changed).not.toHaveProperty("token");
+
+    const remove = container.querySelector('[aria-label="Remove Expo Simulators"]') as HTMLElement;
+    await act(async () => remove.click());
+    await flush();
+    expect(fake.requests.at(-1)?.request).toEqual({ type: "remove_provider", id: "eas.1" });
+  });
+
+  it("keeps device hosts from a connection that may not change them", async () => {
+    const { hosts: _hosts, providers: _providers, ...rest } = fake.settings;
+    fake.settings = { ...rest, editable: false };
+    await act(async () => {
+      root.render(<DevicesLabsGroup />);
+    });
+    await flush();
+    expect(container.querySelector("form")).toBeNull();
+    fake.settings = { ...fake.settings, editable: true };
   });
 
   it("reads whether it may change the switches when a push already brought them", async () => {

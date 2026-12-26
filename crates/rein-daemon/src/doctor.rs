@@ -7,6 +7,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rein_harness::HarnessProgram;
 use rein_protocol::{HarnessKind, HostSummary};
 
 use crate::auth::TokenStore;
@@ -163,9 +164,15 @@ pub async fn report(config: &Config) -> DoctorReport {
         std::sync::Arc::new(StaticHarnessCatalog::new());
     let hosts = HostInventory::detect(catalog).summaries();
 
+    // `reind` already logged why a policy cannot be enforced.
+    let policy = crate::managed_policy::current();
+    let managed = crate::managed_policy::providers::programs(&policy).unwrap_or_default();
     let mut harnesses = Vec::new();
     for kind in all_harness_kinds() {
-        harnesses.push(detect_harness(kind).await);
+        harnesses.push(match managed.get(&kind) {
+            Some(program) => managed_harness(kind, program).await,
+            None => detect_harness(kind).await,
+        });
     }
 
     DoctorReport {
@@ -181,6 +188,22 @@ pub async fn report(config: &Config) -> DoctorReport {
         inside_wsl: is_wsl(),
         wsl_distro: wsl_distro_name(),
         wsl_distros: wsl_distros(),
+    }
+}
+
+/// The program an administrator pinned for one harness, and no other copy.
+async fn managed_harness(kind: HarnessKind, program: &HarnessProgram) -> HarnessStatus {
+    if !program.path().is_file() {
+        return HarnessStatus {
+            kind,
+            path: None,
+            version: None,
+        };
+    }
+    HarnessStatus {
+        kind,
+        path: Some(program.path().to_path_buf()),
+        version: probe_version(program.command().into()).await,
     }
 }
 
@@ -209,7 +232,7 @@ pub async fn detect_harness(kind: HarnessKind) -> HarnessStatus {
         };
     };
 
-    let version = probe_version(&path).await;
+    let version = probe_version(tokio::process::Command::new(&path)).await;
     HarnessStatus {
         kind,
         path: Some(path),
@@ -217,13 +240,10 @@ pub async fn detect_harness(kind: HarnessKind) -> HarnessStatus {
     }
 }
 
-async fn probe_version(path: &Path) -> Option<String> {
+async fn probe_version(mut command: tokio::process::Command) -> Option<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(3),
-        tokio::process::Command::new(path)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output(),
+        command.arg("--version").kill_on_drop(true).output(),
     )
     .await
     .ok()?

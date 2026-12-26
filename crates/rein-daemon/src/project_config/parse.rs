@@ -93,10 +93,22 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, String> {
     }
 
     let mut setup: Option<String> = None;
+    let mut setup_blocks = false;
     if let Some(worktree) = root.get("worktree") {
         match worktree {
             Value::Object(worktree) => {
-                warnings.unknown(worktree, &["baseBranch", "submodules", "setup"], "worktree");
+                warnings.unknown(
+                    worktree,
+                    &[
+                        "baseBranch",
+                        "submodules",
+                        "setup",
+                        "setupAsync",
+                        "create",
+                        "remove",
+                    ],
+                    "worktree",
+                );
                 if let Some(branch) = worktree.get("baseBranch") {
                     match branch.as_str().map(str::trim) {
                         Some("") => {}
@@ -126,6 +138,20 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, String> {
                         }
                     }
                 }
+                setup_blocks = blocks(worktree, "setupAsync", "worktree", &mut warnings);
+                let mut command = |key: &str| {
+                    let value = worktree.get(key)?;
+                    let command = value.as_str().and_then(valid_command);
+                    if command.is_none() {
+                        warnings.push(
+                            ProjectConfigWarningKind::InvalidValue,
+                            join_path("worktree", key),
+                        );
+                    }
+                    command
+                };
+                config.worktree_create = command("create");
+                config.worktree_remove = command("remove");
             }
             _ => warnings.push(ProjectConfigWarningKind::InvalidValue, "worktree"),
         }
@@ -142,6 +168,8 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, String> {
             run_on_settle: false,
             stop_on_settle: false,
             preview_url: None,
+            blocks_first_turn: setup_blocks,
+            auto_open_preview: false,
         });
     }
     if let Some(scripts) = root.get("scripts") {
@@ -190,6 +218,8 @@ fn action(value: &Value, path: &str, warnings: &mut Warnings) -> Option<ProjectA
             "runOnSettle",
             "stopOnSettle",
             "previewUrl",
+            "async",
+            "autoOpenPreview",
         ],
         path,
     );
@@ -234,6 +264,8 @@ fn action(value: &Value, path: &str, warnings: &mut Warnings) -> Option<ProjectA
     let run_on_worktree_create = flag("runOnWorktreeCreate");
     let run_on_settle = flag("runOnSettle");
     let stop_on_settle = flag("stopOnSettle");
+    let auto_open = flag("autoOpenPreview");
+    let blocks_first_turn = blocks(object, "async", path, warnings);
     let preview_url = match object.get("previewUrl") {
         None => None,
         Some(url) => {
@@ -247,6 +279,13 @@ fn action(value: &Value, path: &str, warnings: &mut Warnings) -> Option<ProjectA
             valid.map(str::to_owned)
         }
     };
+    // Nothing to open without a page.
+    if auto_open && preview_url.is_none() {
+        warnings.push(
+            ProjectConfigWarningKind::InvalidValue,
+            join_path(path, "autoOpenPreview"),
+        );
+    }
     Some(ProjectAction {
         name: name.to_owned(),
         command,
@@ -254,8 +293,23 @@ fn action(value: &Value, path: &str, warnings: &mut Warnings) -> Option<ProjectA
         run_on_worktree_create,
         run_on_settle,
         stop_on_settle,
+        auto_open_preview: auto_open && preview_url.is_some(),
         preview_url,
+        blocks_first_turn,
     })
+}
+
+/// Whether `object[key]` (an `async` flag, on by default) is `false`: the
+/// first turn then waits for the setup step.
+fn blocks(object: &Map<String, Value>, key: &str, path: &str, warnings: &mut Warnings) -> bool {
+    match object.get(key) {
+        None => false,
+        Some(Value::Bool(run_async)) => !run_async,
+        Some(_) => {
+            warnings.push(ProjectConfigWarningKind::InvalidValue, join_path(path, key));
+            false
+        }
+    }
 }
 
 /// A command rein can hand to a shell: not blank, not huge, and with no
@@ -393,7 +447,7 @@ mod tests {
         let parsed = parsed(serde_json::json!({
             "defaultThreadEnvMode": "worktree",
             "worktree": {"layout": {}},
-            "scripts": [{"name": "Test", "command": "bun test", "async": false}]
+            "scripts": [{"name": "Test", "command": "bun test", "keybinding": "mod+t"}]
         }));
         assert_eq!(parsed.config.actions.len(), 1, "the action still applies");
         assert_eq!(
@@ -404,7 +458,10 @@ mod tests {
                     "defaultThreadEnvMode"
                 ),
                 (ProjectConfigWarningKind::UnknownField, "worktree.layout"),
-                (ProjectConfigWarningKind::UnknownField, "scripts[0].async"),
+                (
+                    ProjectConfigWarningKind::UnknownField,
+                    "scripts[0].keybinding"
+                ),
             ]
         );
     }
@@ -436,6 +493,96 @@ mod tests {
                     "scripts[3].runOnSettle"
                 ),
                 (ProjectConfigWarningKind::DuplicateAction, "scripts[4]"),
+            ]
+        );
+    }
+
+    #[test]
+    fn setup_runs_beside_the_first_turn_unless_the_file_says_otherwise() {
+        let parsed = parsed(serde_json::json!({
+            "worktree": {"setup": "bun install", "setupAsync": false},
+            "scripts": [
+                {"name": "Codegen", "command": "bun gen", "runOnWorktreeCreate": true, "async": false},
+                {"name": "Warm", "command": "bun warm", "runOnWorktreeCreate": true, "async": true},
+                {"name": "Dev", "command": "bun dev", "runOnWorktreeCreate": true},
+                {"name": "Odd", "command": "true", "async": "no"}
+            ]
+        }));
+        let blocking: Vec<_> = parsed
+            .config
+            .actions
+            .iter()
+            .filter(|action| action.blocks_first_turn)
+            .map(|action| action.name.as_str())
+            .collect();
+        assert_eq!(blocking, ["Setup", "Codegen"]);
+        assert_eq!(
+            kinds(&parsed),
+            [(ProjectConfigWarningKind::InvalidValue, "scripts[3].async")]
+        );
+    }
+
+    #[test]
+    fn a_page_opens_on_launch_only_when_there_is_one() {
+        let parsed = parsed(serde_json::json!({
+            "scripts": [
+                {"name": "Dev", "command": "bun dev", "previewUrl": "http://localhost:3000", "autoOpenPreview": true},
+                {"name": "None", "command": "true", "autoOpenPreview": true},
+                {"name": "Bad", "command": "true", "previewUrl": "file:///etc/passwd", "autoOpenPreview": true}
+            ]
+        }));
+        let opens: Vec<_> = parsed
+            .config
+            .actions
+            .iter()
+            .map(|action| action.auto_open_preview)
+            .collect();
+        assert_eq!(opens, [true, false, false]);
+        assert_eq!(
+            kinds(&parsed),
+            [
+                (
+                    ProjectConfigWarningKind::InvalidValue,
+                    "scripts[1].autoOpenPreview"
+                ),
+                (
+                    ProjectConfigWarningKind::InvalidValue,
+                    "scripts[2].previewUrl"
+                ),
+                (
+                    ProjectConfigWarningKind::InvalidValue,
+                    "scripts[2].autoOpenPreview"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn worktree_commands_are_read_and_a_disguised_one_is_refused() {
+        let read = parsed(serde_json::json!({
+            "worktree": {"create": " ./new-tree.sh ", "remove": "./drop-tree.sh"}
+        }));
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+        assert_eq!(
+            read.config.worktree_create.as_deref(),
+            Some("./new-tree.sh")
+        );
+        assert_eq!(
+            read.config.worktree_remove.as_deref(),
+            Some("./drop-tree.sh")
+        );
+        assert!(read.config.has_worktree_commands());
+        assert!(read.config.actions.is_empty(), "they are not menu actions");
+
+        let hidden = parsed(serde_json::json!({
+            "worktree": {"create": "echo ok \u{202e}; rm -rf x", "remove": ["rm"]}
+        }));
+        assert!(!hidden.config.has_worktree_commands());
+        assert_eq!(
+            kinds(&hidden),
+            [
+                (ProjectConfigWarningKind::InvalidValue, "worktree.create"),
+                (ProjectConfigWarningKind::InvalidValue, "worktree.remove"),
             ]
         );
     }

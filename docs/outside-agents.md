@@ -27,7 +27,7 @@ not revive anything; each agent signs in again.
 
 Every harness session is already given the hub endpoint and a bearer token minted for that one
 session (ADR-006). The same token is bound to the session's thread, so the tools below act on
-the calling thread and accept no thread id:
+the calling thread. The optional grants described below extend what an agent can do.
 
 | Tool | What it does |
 |---|---|
@@ -51,6 +51,45 @@ Tools are listed only to sessions that have a thread and whose harness switch is
 **Sharing & access** shows one switch per harness. Turning a switch off hides the tools from new
 sessions and refuses direct calls from live ones. The switch is stored in
 `mcp-agent-tools.json` in the data directory; a missing entry means enabled.
+
+### Optional tools for agents in your own threads
+
+Open **Settings → Sharing & access → What agents may also do** on the computer where the
+thread runs. Each switch starts off. Enable the harness as well. These grants are powerful.
+For example, an agent with access to pull request actions can merge code using the connected
+account without another prompt.
+
+Only a full-access turn in a local top-level thread you started can call these tools. Outside
+agents, subagents, agent-launched threads, side chats and turns held by workflows cannot use
+the switches. The daemon checks the caller and the switch again on each call. Turning off a
+switch prevents further calls. It cannot undo an action already sent to a forge or another
+computer.
+
+| Switch | What it allows |
+| --- | --- |
+| Act on pull requests and CI | Read, create, edit, link, review and merge [pull requests](forges.md#pull-request-actions) in the workspace repository. Inspect logs and rerun checks. |
+| Work with other threads | Find, read and launch top-level threads. Send a message, wait or interrupt. Manage queues, groups and settings, answer questions, fork, merge back and send attachments. Stop a Claude workflow. |
+| Manage projects | Register a folder, initialize or clone a repository, edit project defaults and unregister a project. Removing a project keeps the files. |
+| Manage this computer and MCP servers | Read machine identity and load, change preferences and list linked machines. Pairing, unlinking and MCP server changes also require your approval. |
+| Move and import threads | Inspect checkouts, move to a worktree, [hand off a thread](thread-move.md) or [import a session](import.md). Moving a different thread also needs **Work with other threads**. |
+| Change the app’s appearance | Read and change the theme and sidebar on a connected app. |
+| Manage home screen widgets | Publish, change and remove phone widgets. Anyone looking at your home screen may see them. |
+| Work with issues | Read, file, comment on, link and change the state of [issues](forges.md#issue-tools-for-agents). |
+| Manage workflows | Start, inspect, signal, resume, withdraw and cancel [workflows](workflows.md). Read and edit workflow storage. Turn on Workflows in Labs first. |
+
+**Coordinating work.** Start with `threads_list` or `threads_search`. For another computer to
+share summaries, it must enable the same switch. An agent can answer a local question using
+`thread_question_answer`. This does not approve a tool, grant a permission or answer a question
+on a different computer.
+
+**Following a particular turn.** Keep the turn ID from a send and pass it to `threads_wait`.
+A later prompt can start before the wait returns. To wait for the whole thread and its
+delegated work, request `include_background`. A timeout returns without stopping the work.
+
+**Sending files.** Start with `attachment_upload_begin`, send chunks with
+`attachment_upload_chunk`, then use `attachment_send` or `attachment_discard`. If delivery is
+uncertain, retry with the same target thread, text and upload IDs. The daemon uses those
+values to identify a repeat delivery.
 
 ## Outside agents
 

@@ -33,6 +33,7 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
     let mut cwd: Option<PathBuf> = None;
     let mut session_id: Option<String> = None;
     let mut has_visible = false;
+    let mut first_prompt: Option<String> = None;
     loop {
         let outcome = records.next::<TranscriptRecord>();
         count += 1;
@@ -65,6 +66,9 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
         if !has_visible && record.is_visible_message() {
             has_visible = true;
         }
+        if first_prompt.is_none() {
+            first_prompt = record.prompt_title();
+        }
     }
     let cwd = cwd?;
     let named_session = session_id.is_some();
@@ -73,6 +77,7 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
         session_id: session_id.or_else(|| file_session(path)),
         named_session,
         has_visible,
+        first_prompt,
     })
 }
 
@@ -111,6 +116,15 @@ impl TranscriptRecord {
         self.is_sidechain == Some(true)
             || self.is_meta == Some(true)
             || self.is_compact_summary == Some(true)
+    }
+
+    /// The first line of what the person asked in this record.
+    fn prompt_title(&self) -> Option<String> {
+        if self.is_hidden() || self.kind.as_deref() != Some("user") {
+            return None;
+        }
+        let turn = claude_user_text(self.message.as_ref()?.content.as_ref()?)?;
+        Some(derive_title(&turn.text)).filter(|title| turn.is_prompt && !title.is_empty())
     }
 
     /// Whether this record carries a visible message, used to tell a real

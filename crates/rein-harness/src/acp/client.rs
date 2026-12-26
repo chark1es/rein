@@ -68,6 +68,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// stall a Stop.
 const PROMPT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long an agent may take to say that it queued a steer.
+const STEER_TIMEOUT: Duration = Duration::from_secs(8);
 /// The one deadline a Stop's or a shutdown's `cancelled` permission answers
 /// share: to be queued, and for a shutdown also to be written. Well inside the
 /// desktop's quit budget.
@@ -107,8 +109,15 @@ pub struct AcpClientConfig {
     pub fs_read: bool,
     /// Advertise `fs/write_text_file` support.
     pub fs_write: bool,
+    /// The project's other folders (ADR-261): `fs/*` requests may read all of
+    /// them and write the ones that are not read only.
+    pub extra_dirs: Vec<crate::extra_dirs::ExtraDir>,
     /// Capacity of the event channel.
     pub event_capacity: usize,
+    /// Values left out of the agent's stderr that rein quotes.
+    pub hidden: crate::HiddenValues,
+    /// The agent this is, when rein supports it by name.
+    pub(crate) vendor: super::AcpVendor,
 }
 
 impl AcpClientConfig {
@@ -127,7 +136,10 @@ impl AcpClientConfig {
             client_version: env!("CARGO_PKG_VERSION").into(),
             fs_read: true,
             fs_write: true,
+            extra_dirs: Vec::new(),
             event_capacity: DEFAULT_EVENT_CAPACITY,
+            hidden: crate::HiddenValues::default(),
+            vendor: super::AcpVendor::default(),
         }
     }
 
@@ -239,6 +251,9 @@ pub enum AcpEvent {
         session_id: String,
         /// Parsed update.
         update: AcpUpdate,
+        /// The update's `_meta`, where an agent puts what ACP has no field
+        /// for.
+        meta: Value,
     },
     /// The agent is asking the client to approve a tool call.
     PermissionRequest {
@@ -372,13 +387,34 @@ struct StartedCall {
 /// that starts a cancel afterwards can never beat the prompt it cancels.
 pub struct PendingPrompt {
     started: StartedCall,
+    /// Whether this is Kiro's compaction request, which has no stop reason.
+    compaction: bool,
 }
 
 impl PendingPrompt {
     /// Waits for the turn result.
     pub async fn wait(self) -> Result<AcpPromptResult, AcpError> {
         let (_, value) = self.started.wait(None).await?;
-        Ok(AcpPromptResult::from_value(&value))
+        if !self.compaction {
+            return Ok(AcpPromptResult::from_value(&value));
+        }
+        if value.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err(AcpError::Rpc {
+                code: -32_603,
+                message: "The conversation could not be compacted.".into(),
+                data: None,
+            });
+        }
+        Ok(AcpPromptResult {
+            stop_reason: "end_turn".into(),
+            raw: value,
+            ..AcpPromptResult::default()
+        })
+    }
+
+    /// The request's id, as [`id_key`] writes it.
+    pub(crate) fn request_key(&self) -> &str {
+        &self.started.key
     }
 }
 
@@ -467,6 +503,9 @@ struct Shared {
     ///
     /// Advanced before a prompt frame is written; `0` while no prompt runs.
     prompt_generation: AtomicU64,
+    /// fx can keep working after a turn. Record launches before the reader
+    /// resolves the prompt, even when its updates are still queued.
+    fx_subagents: AtomicBool,
     /// The sequence number of the last frame the reader parsed, in the order
     /// the agent wrote them. Replies and notifications share it.
     frame_seq: AtomicU64,
@@ -559,7 +598,7 @@ impl AcpClient {
             });
         };
 
-        let stderr_ring = StderrRing::new();
+        let stderr_ring = StderrRing::hiding(config.hidden.clone());
         let stderr_task = spawn_stderr_reader(stderr, stderr_ring.clone());
 
         let client = Self::start(config, workspace, stdout, stdin, Some(&child), stderr_ring);
@@ -824,6 +863,7 @@ impl AcpClient {
             forwarded,
             events_rx: Mutex::new(Some(events_rx)),
             prompt_generation: AtomicU64::new(0),
+            fx_subagents: AtomicBool::new(false),
             frame_seq: AtomicU64::new(0),
             config_update: Mutex::new(None),
             server: Mutex::new(None),
@@ -883,7 +923,7 @@ impl AcpClient {
 
     /// Performs the `initialize` handshake and returns the agent's reply.
     pub async fn initialize(&self) -> Result<AcpServerInfo, AcpError> {
-        let params = json!({
+        let mut params = json!({
             "protocolVersion": ACP_PROTOCOL_VERSION,
             "clientCapabilities": {
                 "fs": {
@@ -897,12 +937,25 @@ impl AcpClient {
                 "version": self.shared.config.client_version,
             },
         });
+        if let Some(meta) = self.vendor().client_meta() {
+            params["clientCapabilities"]["_meta"] = meta;
+        }
         let result = self
             .call("initialize", params, Some(INITIALIZE_TIMEOUT))
             .await?;
         let info = AcpServerInfo::from_value(&result);
         *lock(&self.shared.server) = Some(info.clone());
         Ok(info)
+    }
+
+    /// The agent this client talks to, when rein supports it by name.
+    pub(crate) fn vendor(&self) -> super::AcpVendor {
+        self.shared.config.vendor
+    }
+
+    /// A Stop owns cleanup for every launch since the last session close.
+    pub(crate) fn take_fx_subagents(&self) -> bool {
+        self.shared.fx_subagents.swap(false, Ordering::SeqCst)
     }
 
     /// The handshake reply, once [`initialize`](Self::initialize) succeeded.
@@ -998,11 +1051,27 @@ impl AcpClient {
         cwd: &Path,
         mcp_servers: &[super::protocol::AcpMcpServer],
     ) -> Result<AcpSessionInfo, AcpError> {
-        let params = json!({
-            "sessionId": session_id,
-            "cwd": cwd.display().to_string(),
-            "mcpServers": mcp_servers.iter().map(|server| server.to_json()).collect::<Vec<_>>(),
-        });
+        self.load_session_with(session_id, cwd, mcp_servers, &Map::new())
+            .await
+    }
+
+    /// [`Self::load_session`] with extra parameters, as
+    /// [`Self::new_session_with`].
+    pub async fn load_session_with(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        mcp_servers: &[super::protocol::AcpMcpServer],
+        extra: &Map<String, Value>,
+    ) -> Result<AcpSessionInfo, AcpError> {
+        let params = with_extra(
+            json!({
+                "sessionId": session_id,
+                "cwd": cwd.display().to_string(),
+                "mcpServers": mcp_servers.iter().map(|server| server.to_json()).collect::<Vec<_>>(),
+            }),
+            extra,
+        );
         let (seq, result) = self.call_consuming_replay("session/load", params).await?;
         let mut info = AcpSessionInfo::from_value(&result, session_id);
         info.config_seq = opening_config_seq(&result, seq);
@@ -1141,12 +1210,63 @@ impl AcpClient {
         session_id: &str,
         content: &[PromptContent],
     ) -> Result<PendingPrompt, AcpError> {
-        let params = json!({
+        self.start_prompt_with(session_id, content, None).await
+    }
+
+    /// [`Self::start_prompt`] with the prompt's `_meta`.
+    pub(crate) async fn start_prompt_with(
+        &self,
+        session_id: &str,
+        content: &[PromptContent],
+        meta: Option<Value>,
+    ) -> Result<PendingPrompt, AcpError> {
+        let mut params = json!({
             "sessionId": session_id,
             "prompt": content.iter().map(PromptContent::to_json).collect::<Vec<_>>(),
         });
+        if let Some(meta) = meta {
+            params["_meta"] = meta;
+        }
         let started = self.begin_call("session/prompt", params, true).await?;
-        Ok(PendingPrompt { started })
+        Ok(PendingPrompt {
+            started,
+            compaction: false,
+        })
+    }
+
+    /// Starts Kiro's own compaction, which stands in for a `/compact` prompt.
+    pub(crate) async fn start_kiro_compaction(
+        &self,
+        session_id: &str,
+    ) -> Result<PendingPrompt, AcpError> {
+        let started = self
+            .begin_call(
+                super::kiro::COMPACT_METHOD,
+                json!({"sessionId": session_id}),
+                true,
+            )
+            .await?;
+        Ok(PendingPrompt {
+            started,
+            compaction: true,
+        })
+    }
+
+    /// Queues `message` for the running Kiro turn and returns Kiro's id for
+    /// it, or `None` when Kiro did not queue it.
+    pub(crate) async fn steer_kiro(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<Option<String>, AcpError> {
+        let reply = self
+            .call(
+                super::kiro::STEER_METHOD,
+                json!({"sessionId": session_id, "message": message}),
+                Some(STEER_TIMEOUT),
+            )
+            .await?;
+        Ok(super::kiro::queued_steer(&reply).map(str::to_owned))
     }
 
     /// Asks the agent to cancel the running turn (`session/cancel`).
@@ -1220,8 +1340,13 @@ impl AcpClient {
             json!({"sessionId": session_id}),
             Some(Duration::from_secs(5)),
         )
-        .await
-        .map(|_| ())
+        .await?;
+        if self.vendor() == super::AcpVendor::Fx {
+            // A later resume may omit configOptions and announce them in a
+            // notification instead. Only the reopened session can confirm them.
+            *lock(&self.shared.config_update) = None;
+        }
+        Ok(())
     }
 
     /// Answers a `session/request_permission` request.
@@ -2150,12 +2275,20 @@ async fn handle_notification(shared: &Arc<Shared>, seq: u64, method: &str, param
             // generation when it reads the frame, so an update read while no
             // prompt runs is tagged 0 and dropped by the bridge.
             let generation = shared.prompt_generation.load(Ordering::SeqCst);
+            if shared.config.vendor == super::AcpVendor::Fx
+                && let (AcpUpdate::ToolCall { tool_call } | AcpUpdate::ToolCallUpdate { tool_call }) = &update
+                && super::fx::launches_subagent(tool_call)
+            {
+                shared.fx_subagents.store(true, Ordering::SeqCst);
+            }
+            let meta = params.pointer("/update/_meta").cloned();
             publish(
                 shared,
                 AcpEvent::SessionUpdate {
                     generation,
                     session_id,
                     update,
+                    meta: meta.unwrap_or_default(),
                 },
             );
             return;
@@ -2425,7 +2558,8 @@ fn clone_error(error: &AcpError) -> AcpError {
     }
 }
 
-fn id_key(id: &Value) -> String {
+/// A JSON-RPC id as a map key.
+pub(crate) fn id_key(id: &Value) -> String {
     match id {
         Value::String(text) => format!("s:{text}"),
         other => format!("n:{other}"),
@@ -2445,7 +2579,12 @@ fn read_text_file(shared: &Arc<Shared>, params: &Value) -> Result<String, AcpErr
             .ok_or_else(|| AcpError::Protocol {
                 message: "fs/read_text_file requires a path".into(),
             })?;
-    let path = scoped_path(&shared.workspace, requested)?;
+    let path = allowed_path(
+        &shared.workspace,
+        &shared.config.extra_dirs,
+        requested,
+        false,
+    )?;
     let metadata = std::fs::metadata(&path).map_err(|error| AcpError::Protocol {
         message: format!("failed to stat {}: {error}", path.display()),
     })?;
@@ -2501,7 +2640,12 @@ fn write_text_file(shared: &Arc<Shared>, params: &Value) -> Result<(), AcpError>
         .ok_or_else(|| AcpError::Protocol {
             message: "fs/write_text_file requires content".into(),
         })?;
-    let path = scoped_path(&shared.workspace, requested)?;
+    let path = allowed_path(
+        &shared.workspace,
+        &shared.config.extra_dirs,
+        requested,
+        true,
+    )?;
     if let Some(parent) = path.parent()
         && !parent.exists()
     {
@@ -2512,6 +2656,31 @@ fn write_text_file(shared: &Arc<Shared>, params: &Value) -> Result<(), AcpError>
     std::fs::write(&path, content).map_err(|error| AcpError::Protocol {
         message: format!("failed to write {}: {error}", path.display()),
     })
+}
+
+/// Confines an agent-requested path to the session workspace or to one of the
+/// project's other folders the thread was given.
+fn allowed_path(
+    workspace: &Path,
+    extra_dirs: &[crate::extra_dirs::ExtraDir],
+    requested: &str,
+    write: bool,
+) -> Result<PathBuf, AcpError> {
+    let refused = match scoped_path(workspace, requested) {
+        Err(refused @ AcpError::OutsideWorkspace { .. }) => refused,
+        answer => return answer,
+    };
+    // A relative path always means the workspace.
+    if Path::new(requested).is_absolute() {
+        for dir in extra_dirs {
+            if !(write && dir.read_only)
+                && let Ok(path) = scoped_path(&dir.path, requested)
+            {
+                return Ok(path);
+            }
+        }
+    }
+    Err(refused)
 }
 
 /// Confines an agent-requested path to the session workspace.
@@ -4334,6 +4503,32 @@ mod tests {
              {body} exit 0"
         );
         AcpClientConfig::new("/bin/sh", workspace).args(["-c", script.as_str()])
+    }
+
+    #[test]
+    fn a_projects_other_folders_are_reachable_and_a_read_only_one_is_never_written() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(root.path()).expect("canonical");
+        let folder = |name: &str, read_only| crate::extra_dirs::ExtraDir {
+            path: root.join(name),
+            read_only,
+        };
+        let dirs = [folder("web", false), folder("designs", true)];
+        for name in ["api", "web", "designs", "private"] {
+            std::fs::create_dir_all(root.join(name)).expect("mkdir");
+        }
+        let allowed = |path: &str, write| {
+            let path = root.join(path).display().to_string();
+            allowed_path(&root.join("api"), &dirs, &path, write).is_ok()
+        };
+        assert!(allowed("api/a.rs", true));
+        assert!(allowed("web/a.ts", true));
+        assert!(allowed("designs/a.svg", false));
+        assert!(!allowed("designs/a.svg", true));
+        assert!(!allowed("private/key", false));
+        assert!(!allowed("web/../private/key", false));
+        // A relative path is the workspace's, never a way into another folder.
+        assert!(allowed_path(&root.join("api"), &dirs, "../web/a.ts", false).is_err());
     }
 
     #[test]

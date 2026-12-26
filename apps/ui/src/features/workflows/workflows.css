@@ -220,6 +220,25 @@
   background: var(--bg-sunk);
 }
 
+/* Narrows the runs by tag and subject. */
+.q-wf-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 480px;
+  margin: 0 0 12px;
+}
+.q-wf-filter > svg {
+  flex: none;
+}
+.q-wf-filter .q-input {
+  flex: 1;
+  min-width: 0;
+}
+.q-wf-filter .q-btn {
+  flex: none;
+}
+
 /* A run row. */
 .q-wf-run {
   display: flex;
@@ -265,6 +284,14 @@
   white-space: nowrap;
   font-weight: 500;
   line-height: 20px;
+}
+.q-wf-subject {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
 }
 .q-wf-run-line {
   min-width: 0;
@@ -346,6 +373,33 @@
 }
 .q-wf-ask-open {
   margin-inline-start: -8px;
+}
+
+/* A signal a run waits for: quiet, since it comes from elsewhere. */
+.q-wf-signal {
+  max-width: 640px;
+  margin: 0 0 32px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.q-wf-signal-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  line-height: 20px;
+}
+.q-wf-signal-head .t {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.q-wf-signal-head .when {
+  flex: none;
+  color: var(--fg-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Run detail. */
@@ -484,6 +538,9 @@
   font-size: 12px;
   line-height: 18px;
   overflow-wrap: anywhere;
+}
+.q-wf-step-error.quiet {
+  color: var(--fg-3);
 }
 .q-wf-step-links {
   display: flex;

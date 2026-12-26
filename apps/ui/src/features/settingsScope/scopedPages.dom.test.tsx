@@ -1,7 +1,12 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AutoResumePolicy, ThreadLifecycleSettings } from "@/gen";
+import type {
+  AutoResumePolicy,
+  ManagedPolicySummary,
+  ThreadLifecycleSettings,
+  WorktreeSettings as WorktreeValue,
+} from "@/gen";
 import { renderOpen } from "@/test/computers";
 
 type Sent = { type: string; [key: string]: unknown };
@@ -29,8 +34,10 @@ const fake = vi.hoisted(() => {
   const noThreads = {};
   /** Each computer's thread-settings version; 4 settles on a merged pull request. */
   const lifecycle: Record<string, number> = {};
+  /** Each managed computer's policy; the object is stable, as the store's own is. */
+  const policies: Record<string, ManagedPolicySummary> = {};
   const openThread = vi.fn();
-  return { state, listeners, clients, getClient, noThreads, lifecycle, openThread };
+  return { state, listeners, clients, getClient, noThreads, lifecycle, policies, openThread };
 });
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
@@ -42,6 +49,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
           connection: { status: fake.state.online[key] ? "online" : "offline" },
           threadLifecycle: fake.lifecycle[key] ?? 4,
           continueAfterRestart: true,
+          managedPolicy: fake.policies[key] ?? null,
           daemonMachineId: null,
           localHostId: `host-${key}`,
           // The slice is stable, as the store's own is.
@@ -125,7 +133,7 @@ const own = {
   readOnly: new Set<string>(),
   textGeneration: {} as Record<string, unknown>,
   generators: {} as Record<string, { id: string; name: string; model: string }[]>,
-  worktrees: {} as Record<string, { location: string | null; branch_prefix: string }>,
+  worktrees: {} as Record<string, WorktreeValue>,
   accounts: {} as Record<string, string[]>,
 };
 
@@ -336,6 +344,7 @@ beforeEach(() => {
   own.acpAgents = {};
   own.memory = {};
   for (const key of Object.keys(fake.lifecycle)) delete fake.lifecycle[key];
+  for (const key of Object.keys(fake.policies)) delete fake.policies[key];
   const title = { mode: "coding_agent", harness: null, generator_id: null, model: null };
   own.textGeneration = {
     atlas: {
@@ -811,6 +820,33 @@ describe("a form of several fields under All computers", () => {
     expect(sets(atlas, "set_auto_resume_policy")[0]?.policy).toMatchObject({
       jitter_ms: 45_000,
       prompt: POLICY.prompt,
+    });
+  });
+
+  it("saves naming rules on each computer, keeping its own prefix style", async () => {
+    own.worktrees.atlas = {
+      location: null,
+      branch_prefix: "rein/",
+      naming: { style: "fixed" },
+    };
+    own.worktrees.orion = {
+      location: null,
+      branch_prefix: "rein/",
+      naming: { style: "semantic" },
+    };
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    renderOpen(<WorktreeSettings />);
+    const rules = (await screen.findByLabelText(/^Naming instructions/)) as HTMLTextAreaElement;
+    await waitFor(() => expect(rules.disabled).toBe(false));
+    fireEvent.change(rules, { target: { value: " Ticket number first " } });
+    fireEvent.click(await screen.findByRole("button", { name: "Save naming instructions" }));
+    await waitFor(() => expect(sets(orion, "set_worktree_settings")).toHaveLength(1));
+    expect(sets(atlas, "set_worktree_settings")[0]?.settings).toMatchObject({
+      naming: { style: "fixed", instructions: "Ticket number first" },
+    });
+    expect(sets(orion, "set_worktree_settings")[0]?.settings).toMatchObject({
+      naming: { style: "semantic", instructions: "Ticket number first" },
     });
   });
 
@@ -1591,6 +1627,125 @@ describe("who writes titles and messages: one section per computer", () => {
     expect(await screen.findByText(/No text generator on orion yet/)).toBeTruthy();
     expect(screen.getAllByRole("heading", { name: "Commit & PR messages" })).toHaveLength(1);
     expect(screen.queryByText(/atlas/)).toBeNull();
+  });
+});
+
+describe("settings an administrator locks", () => {
+  /** Locks settings, by their policy names, on one computer. */
+  function lock(key: string, ...locked_settings: string[]) {
+    fake.policies[key] = {
+      organization: "Acme",
+      locked_settings,
+      user_agents: true,
+      managed_agents: [],
+    } as unknown as ManagedPolicySummary;
+  }
+
+  it("changes the day count only where it is unlocked, and other rules everywhere", async () => {
+    lock("atlas", "threads.autoSettleAfterDays");
+    const atlas = daemon("atlas", lifecycle({ auto_settle_after_days: 30 }));
+    const orion = daemon("orion", lifecycle({ auto_settle_after_days: 7 }));
+    renderOpen(<AutoSettleSettings />);
+    const days = (await screen.findByLabelText("Days before settling")) as HTMLInputElement;
+    await waitFor(() => expect(days.value).toBe("7"));
+    expect(days.disabled).toBe(false);
+    await screen.findByText(/^atlas doesn’t let this device change this/);
+
+    fireEvent.change(days, { target: { value: "14" } });
+    fireEvent.blur(days);
+    await waitFor(() => expect(sets(orion, "set_thread_lifecycle_settings")).toHaveLength(1));
+    expect(sets(atlas, "set_thread_lifecycle_settings")).toHaveLength(0);
+
+    const keep = await screen.findByRole("switch", { name: "Keep threads with a pull request" });
+    await waitFor(() => expect((keep as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(keep);
+    await waitFor(() => expect(sets(atlas, "set_thread_lifecycle_settings")).toHaveLength(1));
+    // The locked day count goes back as the daemon said it, so it is not refused.
+    expect(sets(atlas, "set_thread_lifecycle_settings")[0]?.settings).toMatchObject({
+      auto_settle_after_days: 30,
+      keep_pull_requests: true,
+    });
+  });
+
+  it("shows the value in force, disabled, when every computer locks it", async () => {
+    lock("atlas", "threads.suggestNextPrompt");
+    lock("orion", "threads.suggestNextPrompt");
+    const atlas = daemon("atlas", lifecycle({ suggest_next_prompt: true }));
+    const orion = daemon("orion", lifecycle({ suggest_next_prompt: true }));
+    renderOpen(<SuggestionSettings />);
+    const toggle = (await screen.findByRole("switch", {
+      name: "Suggest next prompt",
+    })) as HTMLButtonElement;
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(toggle.disabled).toBe(true);
+    fireEvent.click(toggle);
+    expect(sets(atlas, "set_thread_lifecycle_settings")).toHaveLength(0);
+    expect(sets(orion, "set_thread_lifecycle_settings")).toHaveLength(0);
+  });
+
+  it("changes the naming style only where the prefix is unlocked", async () => {
+    installPopupStubs();
+    lock("atlas", "worktrees.branchPrefix");
+    own.worktrees.atlas = { location: null, branch_prefix: "acme/", naming: { style: "fixed" } };
+    own.worktrees.orion = { location: null, branch_prefix: "own/", naming: { style: "fixed" } };
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    renderOpen(<WorktreeSettings />);
+    const style = await screen.findByRole("combobox", { name: "Prefix style: Fixed prefix" });
+    await waitFor(() => expect(style.hasAttribute("disabled")).toBe(false));
+    openChip(style);
+    fireEvent.click(await screen.findByRole("option", { name: "By kind of work" }));
+    await waitFor(() => expect(sets(orion, "set_worktree_settings")).toHaveLength(1));
+    expect(sets(orion, "set_worktree_settings")[0]?.settings).toMatchObject({
+      naming: { style: "semantic" },
+    });
+    expect(sets(atlas, "set_worktree_settings")).toHaveLength(0);
+  });
+
+  it("locks the style but still saves naming instructions with a managed prefix", async () => {
+    for (const key of ["atlas", "orion"]) {
+      lock(key, "worktrees.branchPrefix");
+      own.worktrees[key] = { location: null, branch_prefix: "acme/", naming: { style: "fixed" } };
+    }
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    renderOpen(<WorktreeSettings />);
+    const style = await screen.findByRole("combobox", { name: "Prefix style: Fixed prefix" });
+    expect(style.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(await screen.findByLabelText(/^Naming instructions/), {
+      target: { value: "Ticket first" },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Save naming instructions" }));
+    for (const client of [atlas, orion]) {
+      await waitFor(() => expect(sets(client, "set_worktree_settings")).toHaveLength(1));
+      expect(sets(client, "set_worktree_settings")[0]?.settings).toMatchObject({
+        branch_prefix: "acme/",
+        naming: { style: "fixed", instructions: "Ticket first" },
+      });
+    }
+  });
+
+  it("saves the branch prefix where it is unlocked, and locks one computer's location", async () => {
+    lock("atlas", "worktrees.branchPrefix");
+    lock("orion", "worktrees.location");
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    renderOpen(<WorktreeSettings />);
+    const prefix = (await screen.findByLabelText("Branch prefix")) as HTMLInputElement;
+    await waitFor(() => expect(prefix.value).toBe("orion/"));
+
+    const locationOn = (name: string) =>
+      within(screen.getByRole("region", { name })).getByLabelText("Location") as HTMLInputElement;
+    await waitFor(() => expect(locationOn("orion").value).toBe("/srv/worktrees"));
+    expect(locationOn("orion").disabled).toBe(true);
+    within(screen.getByRole("region", { name: "orion" })).getByText("Managed by Acme");
+    await waitFor(() => expect(locationOn("atlas").disabled).toBe(false));
+
+    fireEvent.change(prefix, { target: { value: "team/" } });
+    const group = prefix.closest(".q-group") as HTMLElement;
+    fireEvent.click(within(group).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(sets(orion, "set_worktree_settings")).toHaveLength(1));
+    expect(sets(atlas, "set_worktree_settings")).toHaveLength(0);
   });
 });
 

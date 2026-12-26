@@ -2,7 +2,8 @@
   "loading": "正在查找设备…",
   "picker": {
     "label": "选择设备",
-    "lost": "{{name}} 已不在这台电脑上。请选择要查看的设备。"
+    "lost": "{{name}} 已不在这台电脑上。请选择要查看的设备。",
+    "closed": "智能体已关闭 {{name}}。请选择要查看的设备。"
   },
   "kind": {
     "emulator": "模拟器",
@@ -43,7 +44,7 @@
     "label": "{{name}} 的屏幕。{{hint}}",
     "hint": "点击即轻触，拖动即滑动；屏幕获得焦点时可直接输入。",
     "hintPhone": "在屏幕上轻触或拖动即可操作设备。",
-    "viewOnly": "仅可查看。请在那台 Mac 上用 Simulator 应用轻触和输入。",
+    "viewOnly": "仅可查看。要轻触和输入，请在那台 Mac 上运行 npm install -g serve-sim。",
     "viewOnlyAndroid": "仅可查看。此设备不接受来自 rein 的输入。"
   },
   "tools": {
@@ -67,7 +68,21 @@
       "name": "Xcode Simulator (simctl)",
       "install": "安装 Xcode 即可使用 iOS 模拟器。",
       "unsupported": "iOS 模拟器需要 Mac。"
+    },
+    "serve_sim": {
+      "name": "serve-sim",
+      "install": "运行 npm install -g serve-sim，即可在 iOS 模拟器中轻触和输入。",
+      "unsupported": "iOS 模拟器需要 Mac。"
+    },
+    "agent_device": {
+      "name": "agent-device",
+      "install": "运行 npm install -g agent-device，让智能体可以打开应用和链接并读取屏幕。",
+      "unsupported": "这台电脑上不可用。"
     }
+  },
+  "hosts": {
+    "unreachable": "无法连接 {{name}}：{{message}}",
+    "connecting": "正在连接 {{names}}…"
   },
   "setup": {
     "title": "设置设备",
@@ -88,6 +103,15 @@
     "open": "打开实验功能",
     "device": "{{name}} 已关闭。"
   },
+  "billed": {
+    "title": "启动 {{name}}？",
+    "body_other": "这台云端设备会向你的 Expo 账户计费，直到停止，最长 {{count, number}} 分钟。",
+    "idle_other": "闲置 {{count, number}} 分钟后也会停止。",
+    "price": "rein 不知道你的方案价格。关闭此标签页不会停止它。",
+    "confirm": "启动并付费"
+  },
+  "bootingLease": "{{name}} 正在启动，可能需要先排队。点“停止”即可取消。",
+  "lease_other": "{{count, number}} 分钟后结束",
   "booting": "{{name}} 正在启动，可能需要一分钟。",
   "unauthorized": "请在手机上允许 USB 调试，之后它会显示在这里。",
   "offline": "adb 能看到这台设备，但无法与它通信。重新连接后再检查。",

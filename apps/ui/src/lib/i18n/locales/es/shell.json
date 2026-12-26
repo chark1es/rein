@@ -52,6 +52,8 @@
     "switchHarness": "No se pudo cambiar de harness en {{host}}.",
     "rewind": "No se pudo rebobinar el hilo en {{host}}.",
     "unsettle": "No se pudo reabrir el hilo en {{host}}.",
+    "archive": "No se pudo archivar el hilo en {{host}}.",
+    "unarchive": "No se pudo restaurar el hilo del archivo en {{host}}.",
     "autoSettle": "No se pudo cambiar la resolución automática del hilo en {{host}}.",
     "reorder": "No se pudo restaurar la posición del hilo en {{host}}.",
     "continue": "No se pudo continuar el hilo en {{host}}.",
@@ -196,6 +198,9 @@
     "readyBody": "Se usará la próxima vez que abras rein.",
     "restart": "Reiniciar",
     "applyFailed": "No se pudo reiniciar con la actualización."
+  },
+  "projectFolders": {
+    "failed": "No se pudieron leer o guardar las carpetas del proyecto"
   },
   "errors": {
     "notConnected": {
@@ -426,6 +431,14 @@
       "message": "Este daemon todavía no puede hacer eso con los hilos.",
       "hint": "Actualiza rein en esa máquina para regenerar títulos, mover hilos y abrir chats laterales."
     },
+    "projectFoldersUnsupported": {
+      "message": "El rein de esta computadora aún no puede usar varias carpetas en un proyecto.",
+      "hint": "Actualiza rein en esa computadora e inténtalo de nuevo."
+    },
+    "subagentLaunchUnsupported": {
+      "message": "El rein de esta computadora aún no puede limitar ni nombrar un subagente, así que no se inició nada.",
+      "hint": "Actualiza rein en esa computadora e inténtalo de nuevo."
+    },
     "projectConfigUnsupported": {
       "message": "El rein de esta computadora aún no lee rein.json.",
       "hint": "Actualiza rein en esa computadora para usar las acciones del proyecto."
@@ -434,9 +447,25 @@
       "message": "Este ordenador todavía no puede mostrar servidores de desarrollo.",
       "hint": "Actualiza rein en ese ordenador para abrir los servidores que inician sus hilos."
     },
+    "serverBrowserUnsupported": {
+      "message": "Este ordenador todavía no puede alojar un navegador.",
+      "hint": "Actualiza rein en ese ordenador para usar su propio navegador."
+    },
     "browserAgentUnsupported": {
       "message": "Este ordenador todavía no puede dejar que sus agentes usen este navegador.",
       "hint": "Actualiza rein en ese ordenador para que sus agentes puedan usar el navegador."
+    },
+    "localSpeechUnsupported": {
+      "message": "Este ordenador todavía no puede ejecutar modelos de voz.",
+      "hint": "Actualiza rein en ese ordenador y vuelve a abrir los ajustes de Voz."
+    },
+    "homeWidgetsUnsupported": {
+      "message": "Este ordenador todavía no puede guardar widgets para el teléfono.",
+      "hint": "Actualiza rein en ese ordenador y vuelve a pedírselo a un agente."
+    },
+    "appAppearanceUnsupported": {
+      "message": "Los agentes de este ordenador todavía no pueden cambiar el aspecto de la aplicación.",
+      "hint": "Actualiza rein en ese ordenador y vuelve a pedírselo a un agente."
     },
     "machineAppearanceUnsupported": {
       "message": "Este ordenador todavía no puede guardar un color.",
@@ -491,6 +520,15 @@
     "readFailed": "El almacenamiento seguro de este dispositivo no respondió. Inténtalo de nuevo en un momento."
   },
   "undo": {
+    "archived_one": "{{count, number}} hilo archivado",
+    "archived_many": "{{count, number}} hilos archivados",
+    "archived_other": "{{count, number}} hilos archivados",
+    "archivedWhere_one": "Encuéntralo en Ajustes → Hilos.",
+    "archivedWhere_many": "Encuéntralos en Ajustes → Hilos.",
+    "archivedWhere_other": "Encuéntralos en Ajustes → Hilos.",
+    "undone_archived_one": "Se restauró {{count, number}} hilo del archivo",
+    "undone_archived_many": "Se restauraron {{count, number}} hilos del archivo",
+    "undone_archived_other": "Se restauraron {{count, number}} hilos del archivo",
     "settled_one": "{{count, number}} hilo resuelto",
     "settled_many": "{{count, number}} hilos resueltos",
     "settled_other": "{{count, number}} hilos resueltos",
@@ -689,6 +727,16 @@
     "title": "Apariencia restablecida",
     "body": "Vuelve Quiet y el CSS personalizado está desactivado. Tu tema y tu CSS se conservan."
   },
+  "agentAppearance": {
+    "unknownScheme": "Esquema de color desconocido.",
+    "unknownTheme": "Tema desconocido.",
+    "invalidColor": "Usa #rrggbb para cada color del tema.",
+    "missingTheme": "Aún no hay un tema personalizado. Incluye custom_theme para crear uno.",
+    "unsupportedChange": "Actualiza rein para usar esta opción de apariencia.",
+    "colorError": "La aplicación no pudo calcular los colores del tema.",
+    "title": "Un agente cambió la apariencia de rein",
+    "undo": "Deshacer"
+  },
   "machineColors": {
     "offline": "Este equipo no está conectado."
   },
@@ -724,6 +772,10 @@
       "send": "No se pudo enviar el mensaje en cola.",
       "steer": "No se pudo dirigir el mensaje en cola."
     }
+  },
+  "homeWidget": {
+    "choose": "Mantén pulsado y edita para elegir un widget",
+    "gone": "Este widget se eliminó"
   },
   "glance": {
     "title": "Agentes",

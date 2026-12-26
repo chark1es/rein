@@ -28,6 +28,7 @@ import { type ForgeContext, pullRequestBase } from "@/features/git-actions/logic
 import { gitActionsApi, type PullRequestText } from "@/features/git-actions/store";
 import { loadForgeContext } from "@/features/git-actions/useGitRepoState";
 import type { ForgeRepoRef, GitThreadStatus, ThreadSummary } from "@/gen";
+import { openExternalUrl } from "@/lib/platform/openExternal";
 import { getClient, pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -38,6 +39,9 @@ import { cn } from "@/lib/utils";
 function shownError(error: string, t: (key: "git.failed") => string): string {
   return error === NO_MESSAGE ? t("git.failed") : error;
 }
+
+/** Long enough to read what a half-finished open left behind. */
+const PARTIAL_TOAST_MS = 15_000;
 
 const forgeApi = () => new ForgeApi((request, options) => getClient().request(request, options));
 
@@ -638,12 +642,24 @@ export function CreatePullRequestDialog({
             }
           : null,
       );
-      pushToast({
-        title: t("pullRequest.opened", {
-          ref: `${pr.summary.repo.owner}/${pr.summary.repo.repo}#${pr.summary.number}`,
-        }),
-        variant: "success",
-      });
+      const ref = `${pr.summary.repo.owner}/${pr.summary.repo.repo}#${pr.summary.number}`;
+      if (draft && !pr.summary.draft) {
+        // The request exists, only not as a draft. The dialog still closes,
+        // so nobody opens it a second time from here.
+        const forge = forgeLabel(pr.summary.repo.forge);
+        pushToast({
+          title: t("pullRequest.openedNotDraft", { ref }),
+          description: t("pullRequest.notDraftHint", { forge }),
+          variant: "info",
+          ttlMs: PARTIAL_TOAST_MS,
+          action: {
+            label: t("gitButton.viewPr"),
+            onClick: () => void openExternalUrl(pr.summary.web_url),
+          },
+        });
+      } else {
+        pushToast({ title: t("pullRequest.opened", { ref }), variant: "success" });
+      }
       onPushed?.();
       onOpenChange(false);
     } catch (cause) {

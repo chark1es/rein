@@ -662,7 +662,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     // Each computer keeps its own ACP agents, in its own section.
     for (const name of ["atlas", "orion"]) {
       const section = screen.getByRole("region", { name });
-      expect(within(section).getByRole("heading", { name: "Local ACP agents" })).toBeTruthy();
+      expect(within(section).getByRole("heading", { name: "Local coding agents" })).toBeTruthy();
     }
   });
 

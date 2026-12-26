@@ -56,7 +56,8 @@
   "runs": {
     "title": "最近の実行",
     "empty": "実行はまだありません。",
-    "atStep": "{{step}} を実行中"
+    "atStep": "{{step}} を実行中",
+    "noMatch": "一致する実行はありません。"
   },
   "run": {
     "title": "実行",
@@ -70,7 +71,9 @@
     "exitCode": "終了コード {{code}}",
     "openThread": "スレッドを開く",
     "showOutput": "出力を表示",
-    "hideOutput": "出力を隠す"
+    "hideOutput": "出力を隠す",
+    "openParent": "開始元の実行を開く",
+    "attempt": "{{attempts, number}} 回中 {{attempt, number}} 回目"
   },
   "status": {
     "queued": "待機中",
@@ -94,12 +97,46 @@
   "trigger": {
     "manual": "手動で開始",
     "schedule": "スケジュール",
-    "webhook": "Webhook から"
+    "webhook": "Webhook から",
+    "workflow": "別のワークフローから",
+    "agent": "エージェントが開始",
+    "issue": "新しい Issue から",
+    "pull_request": "新しいプルリクエストから"
   },
   "kind": {
     "agent": "エージェント",
     "shell": "シェル",
     "ask": "質問",
-    "stop": "停止"
+    "stop": "停止",
+    "workflow": "ワークフロー",
+    "sleep": "スリープ",
+    "signal": "シグナル"
+  },
+  "filter": {
+    "label": "タグまたは件名で実行を絞り込む",
+    "placeholder": "#タグ または件名",
+    "clear": "クリア",
+    "showSame": "同じ条件の実行を表示"
+  },
+  "signal": {
+    "state": "シグナル待ち",
+    "waits": "シグナル {{name}} を待っています",
+    "label": "シグナル {{name}}",
+    "expires": "{{when}}に期限切れ",
+    "byHand": "手動で送信",
+    "send": "シグナルを送信",
+    "yes": "はい",
+    "no": "いいえ",
+    "badNumber": "数値を入力してください。",
+    "badInteger": "整数を入力してください。",
+    "badJson": "正しい JSON を入力してください。"
+  },
+  "wait": {
+    "signal": "シグナル待ち",
+    "sleep": "スリープ中",
+    "retry": "再試行待ち",
+    "wakes": "{{when}}に再開",
+    "nextAttempt": "次の試行は{{when}}",
+    "timesOut": "{{when}}に期限切れ"
   }
 }

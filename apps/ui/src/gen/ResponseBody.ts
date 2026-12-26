@@ -4,6 +4,8 @@ import type { AccountLimitsSettings } from "./AccountLimitsSettings";
 import type { AcpAgent } from "./AcpAgent";
 import type { AcpAgentProbe } from "./AcpAgentProbe";
 import type { AcpAgentSpec } from "./AcpAgentSpec";
+import type { AcpRegistryAgent } from "./AcpRegistryAgent";
+import type { AcpRegistryPlan } from "./AcpRegistryPlan";
 import type { AgentAlertSettings } from "./AgentAlertSettings";
 import type { AgentToolSettings } from "./AgentToolSettings";
 import type { BlobDownload } from "./BlobDownload";
@@ -119,6 +121,7 @@ import type { ProjectClone } from "./ProjectClone";
 import type { ProjectConfigDefaults } from "./ProjectConfigDefaults";
 import type { ProjectConfigView } from "./ProjectConfigView";
 import type { ProjectSettings } from "./ProjectSettings";
+import type { ProviderCatalogEntry } from "./ProviderCatalogEntry";
 import type { ProxyFailoverChoice } from "./ProxyFailoverChoice";
 import type { ProxyLimits } from "./ProxyLimits";
 import type { ProxyModelCatalog } from "./ProxyModelCatalog";
@@ -1466,7 +1469,19 @@ agent: AcpAgentSpec, } | { "type": "acp_agent_probe",
 /**
  * The probe result.
  */
-probe: AcpAgentProbe, } | { "type": "worktrees", 
+probe: AcpAgentProbe, } | { "type": "provider_catalog", 
+/**
+ * In the order Settings shows them.
+ */
+providers: Array<ProviderCatalogEntry>, } | { "type": "acp_registry", 
+/**
+ * Listed agents, by name.
+ */
+agents: Array<AcpRegistryAgent>, } | { "type": "acp_registry_plan", 
+/**
+ * The plan to confirm.
+ */
+plan: AcpRegistryPlan, } | { "type": "worktrees", 
 /**
  * Active first, then orphaned, then settled; newest first within each.
  */

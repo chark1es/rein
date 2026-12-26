@@ -5,10 +5,167 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Connect more forges.** Settings → Forges takes Bitbucket Data Center servers, GitCafe and Cursor
+  Origin, for pull requests, checks and comments. TanStack Source is there too as a private beta, off
+  unless the daemon starts with `REIN_TANSTACK_SOURCE=1`. See
+  [Additional forges](docs/additional-forges.md).
+- **More coding agents.** Settings → Harnesses can add GitHub Copilot, Cursor, Kiro, Pi, Muse Code and
+  fx. Copilot, Cursor and Muse Code have [native SDK options](docs/provider-catalog.md#vendor-sdks)
+  alongside their CLI integrations. The ACP registry shows the source and commands before installation.
+- **Manage rein across a company's computers.** An administrator's file sets defaults and locks
+  settings, chooses which agents run, adds shared ACP agents and decides how rein updates. Settings →
+  General → About says who manages the computer. See `docs/managed-deployments.md`.
+- **Control rein from the terminal.** Use `reind` to read and start conversations, send follow-ups,
+  manage projects, inspect usage and generate a local diagnostic summary. These commands and
+  `reind workflow` work on the computer the daemon runs on, and check that it is your daemon before
+  they send the access token. A daemon from before this check is refused: update it, or restart it
+  after an update. See [CLI commands](docs/cli-control.md).
+- **Transcribe on your computer.** Download and choose a local model in Settings → Voice.
+  The host can then transcribe without sending recordings to a speech service.
+- **Open a conversation in its own window.** In the desktop app, choose **Open in new window** from a
+  thread's menu. The window keeps working while the main one shows something else.
+- **Move through a long thread.** A minimap beside the conversation marks each turn, with buttons for
+  the previous and next one. A phone shows the buttons.
+- **Share a prompt as a link.** **Copy prompt link** in a new thread makes a link with the prompt,
+  repository and model. Whoever opens it reads it first and chooses where the draft opens. Nothing is
+  sent, cloned or added until they press Start.
+- **Send telemetry to your own collector.** A `telemetry.json` file in the daemon's data folder exports
+  traces, metrics and logs to an OpenTelemetry address you name. It is off by default and never
+  includes prompts, paths or keys.
+- **Have replies read aloud.** The speaker button under a reply reads it with a voice from your
+  device. Pick the voice and speed in Settings → Voice.
+- **Dictation writes names your way.** Settings → Voice keeps preferred spellings for each project,
+  including what dictation tends to write instead. Filler sounds such as "um" are taken out on your
+  device, with a switch to keep them.
+- **Clean up transcripts with a model you choose.** It fixes punctuation and misheard words before the
+  text reaches your draft. It is off until you pick a text generator for it in Settings → Voice.
+- **Work with stacked pull requests on GitHub.** A pull request that builds on another shows its
+  stack: open any layer, rebase the whole stack at once, or merge it from the bottom up to the layer
+  you choose. Nothing changes if someone pushed since you looked, and you see what happened to each
+  layer.
+- **Work with several repositories as one project.** Settings → Projects lists other repositories and
+  folders for each project, and says whether agents may change them. A new worktree thread gets its own
+  copy of each repository you choose under **Folders**.
+- **A moved thread keeps its subagents' reports.** After a move to another computer, the Subagents tab
+  still shows what each finished subagent was asked and reported, and whether its branch came along.
+- **Agents can show interactive pages in the conversation.** Charts, diagrams and small tools appear
+  under the agent's call and follow your theme. A page has no network and no access to rein. The
+  agent can check its page first, with a picture, its size and the console, when the computer has
+  Chrome, Chromium, Edge or Brave.
+- **A browser on a server.** Settings → Labs → **Browser on this computer** runs a browser on a Linux or
+  Mac computer, and the Browser tab shows it live in the web app and on Linux. Agents use it when no
+  desktop app has a browser open. It needs Chromium, Chrome or Edge there.
+- **Browser profiles you sign in to.** That browser can keep profiles. Each starts empty, you sign in by
+  hand, and agents can use one only after you allow it for that profile. You can preview and import
+  appearance, language and time zone from a preferences file. Sign-ins stay in their original profile.
+- **Agents can record a browser tab** and attach the video to the thread. The time you have control is
+  left out.
+- **Tap and type in iOS Simulators.** With `serve-sim` on the Mac, the Device tab and agents can tap,
+  swipe, type, press Home and rotate.
+- **Use devices on another computer.** Settings → Labs → **Device hosts** adds a Mac or Linux
+  computer reached over SSH, and its simulators, emulators and phones join the Device tab.
+- **Use Expo cloud simulators and Simlock pools.** Settings → Labs → **Cloud devices and pools** adds
+  either with an access token and limits you set. Their devices join the Device tab. rein asks before it
+  starts one that Expo bills, and agents can't start one unless you allow it.
+- **Agents can open and close devices.** An agent can start a device, show it in its thread's Device
+  tab, and use `agent-device` on it to launch apps, open deep links and read the screen.
+- Full-access agents can review and merge pull requests, inspect CI logs, coordinate
+  threads, send attachments and stop Claude background workflows. Repository actions
+  and thread coordination each need permission in Settings. Both start turned off.
+- Agents can give a subagent a title, a role, plan mode or a stricter permission mode, and run it
+  on one of your configured ACP agents. A retried request no longer starts a second subagent.
+  The Delegate dialog offers the same choices.
+- Agents can change rein's theme, your own theme's colours and what the sidebar shows, when you ask
+  them to and allow it in Settings → Access. The app offers Undo after each change.
+- **Create an issue from the Issues page.** Choose **New issue** to file one in a project's repository
+  or its Linear team, with labels and assignees.
+- **Work with Jira Cloud issues.** Connect a site in Settings → Source control & issues and choose a
+  Jira project for each project. Its issues join the Issues page and agents' issue tools: list, search,
+  read, file, edit, move, comment and link. In Jira Service Management you choose for every comment
+  whether it is an internal note or a reply to the customer, and a refused internal note is never
+  posted publicly instead.
+- **Save issue filters by name.** Saved filters keep the filter and search text, work in every
+  project and appear on every device that uses the computer.
+- Agents can list, read, create, comment on, close and link issues when you allow it in Settings.
+- **Agents can run your workflows.** They can start and follow runs, send signals, retry a failed
+  step, withdraw a question, cancel a run and keep small values for a workflow. They cannot answer a
+  question for you. Turn on **Manage workflows** in Settings → Sharing & access; Workflows must also
+  be on in Labs.
+- Pull request watches report checks waiting for approval, missing checks, branches
+  behind their base, queue removals and meaningful edits to discussion. Routine
+  progress messages from review bots stay quiet.
+- **Look back on your year.** The end of the Usage page opens a year in review across your connected
+  computers: turns, tokens, your biggest month, your longest streak and what did the work. It says
+  which computers it could not count. You can save or share a picture, made on your device, without
+  computer names, threads or prompts.
+- **Agents can keep widgets on your phone's home screen**, on Android and iOS 17 or newer. You
+  approve each new one, place it yourself, and can remove it in Settings → Notifications. They show
+  nothing while the phone is locked. Turn on **Manage home screen widgets** in Settings → Sharing & access.
+- **Set up a worktree before the agent starts.** `"async": false` on a `rein.json` setup action makes a
+  thread's first message wait for it.
+- **Open a page when an action launches.** `"autoOpenPreview": true` opens the action's `previewUrl` once
+  its server is up.
+- **Make and remove worktrees your way.** `worktree.create` and `worktree.remove` in `rein.json` replace
+  rein's own steps after you approve them. See `docs/project-config.md`.
+- **Name branches by kind of work or by your own rules**, in Settings → Worktrees: `fix/…`, `feat/…`, or
+  names a model writes from your instructions.
+
+- **Workflows can run other workflows, sleep, wait for signals and retry a step.** A step can start
+  another workflow and use its result, wait for hours or days, or wait for a named signal with typed
+  fields. `retry` runs a failed step again after a pause, and questions can time out. All of it
+  carries on after a restart. Tag runs and give them a subject to find them later. See
+  `docs/workflows.md`.
+- **Workflow agent steps can do more.** A step can run on one of your linked computers, go on in a
+  thread that already exists, return a result that rein checks against a schema and has corrected
+  when it does not fit, and stay open until a pull request or background work has come back and gone
+  quiet.
+- **Workflows can start on a new issue or pull request, without a webhook.** Add
+  `on = ["issue_opened"]` and a `project` under `[trigger]`; rein checks that repository with the
+  account you already added. The issue is linked to the threads the run starts.
+- **Pick up a pull request review where you left it.** Mark files as viewed and they stay folded when
+  you come back, until their diff changes. **Write guide** asks a model you choose to put the files in
+  reading order and say what to check, and tells you when the pull request has moved on.
+- **Filter the pull request list and save views.** Search and filter by checks, review or draft, then
+  save the view by name on this device.
+- **Close several pull requests at once.** Drag from a row's Close button over the others. rein lists
+  them and asks first, and shows any refusal on its own row.
+- **Review pull requests in rein.** On GitHub, GitLab, Gitea and Forgejo, choose a line number in Files
+  to draft a comment, then approve, request changes or comment. Drafts stay on your device until you
+  submit. You can also edit titles, descriptions and comments, react, and change reviewers and labels.
+  GitHub and GitLab can resolve and reopen discussions.
+- **Merge and manage pull requests without leaving rein.** On GitHub, GitLab, Gitea and Forgejo, the
+  pull request page now merges with a method the repository allows, turns auto-merge on or off,
+  switches a draft, closes and reopens, updates the branch and deletes it after the merge. GitHub
+  and GitLab can also revert a merged pull request and leave the merge queue. GitHub can approve
+  workflow runs from forks. Only actions your account can take right now are shown.
+- **Use another computer's account for pull requests.** When the computer in use has no access to a
+  repository, pick a connected one that does under **Computer** on the Pull requests page. Reads,
+  comments and merges go through it, and its token stays there.
+- **Open CI artifacts from a pull request.** On GitHub and GitLab, the pull request page's new
+  **Artifacts** tab lists the files CI made for each commit and shows HTML reports in a sandbox
+  without network access. A fine-grained GitHub token needs **Actions: read**.
+- **Archive a thread to take it out of the sidebar and keep its history.** Choose **Archive thread**
+  in its menu. Settings → Threads → Archived threads lists them, with **Restore**. Agents can
+  archive and restore threads too, and mark one unread.
+
+- **Agents can do more in the built-in browser.** They can answer dialogs, hover, drag, press keys,
+  choose from dropdowns, scroll, wait for a change, resize the page, switch it to light or dark, and
+  upload files attached to their thread. Running JavaScript has its own switch under Settings →
+  Labs → Agent browser access, off by default.
+
+- **New threads can start on your freest computer.** Turn on **Choose the computer automatically** in
+  Settings → Threads for projects that are on several computers. Each computer can be preferred or
+  left for you to choose, and the draft's **Computer** menu still overrides it. Agents can read how
+  much memory and CPU your other computers have free, when you allow it on both.
+
 ### Fixed
 
 - **Computer faces sit in the middle of their ring.** In Settings, lopsided faces were drawn off to
   one side. All faces are also slightly smaller, so none crowds the ring.
+- **Search no longer finds messages you edited away.** After **Edit from here**, the removed messages
+  could still show up in thread search and in the results agents get.
 
 ## 2.9.1 — 2026-12-25
 

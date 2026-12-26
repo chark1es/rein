@@ -272,11 +272,14 @@
     "serviceDown": "此浏览器的语音服务没有响应。请在 设置 → 语音 中选择“主机”。",
     "unavailable": "此设备尚未设置语音输入",
     "openSettings": "语音设置",
+    "unreadable": "此设备无法把录音转换成主机语音模型可读的格式。请重新录音，或在“设置 → 语音”中停用该模型。",
     "tryAgain": "重试",
     "tooLarge": "这段录音超出了主机可转写的大小（25 MB）。请录一段更短的。",
     "connectionLost": "主机转写之前连接断开了。录音已保留；按麦克风按钮即可重新发送。",
     "kept": "录音会保留 10 分钟；按麦克风按钮即可重新发送。",
-    "sendAgain": "重新发送录音"
+    "sendAgain": "重新发送录音",
+    "notCleaned": "已添加，未经整理",
+    "notCleanedOffline": "整理模型回应之前连接断开了。"
   },
   "suggestion": {
     "use": "使用建议",

@@ -14,6 +14,8 @@
 //! - `share_text`: the system share sheet for a reply (ADR-118);
 //! - `glance_status` / `glance_sync`: the iPhone's widget and Live Activity
 //!   (ADR-118);
+//! - `home_widgets_status` / `home_widgets_sync`: the widgets agents keep for
+//!   the home screen, on both phones (ADR-260);
 //! - the Android back button, mapped onto WebView history in MainActivity;
 //! - over-the-air interface updates (`ota`, ADR-120): a signed newer build of
 //!   the web interface is downloaded and served from the next start, with the
@@ -149,12 +151,15 @@ fn validate_share(text: &str, title: Option<&str>) -> Result<Option<String>, Str
     Ok(title.map(str::to_string))
 }
 
-/// The iPhone's widget and Live Activity (ADR-118).
-#[cfg(target_os = "ios")]
+/// The widgets agents keep (ADR-260) on both phones, and the iPhone's widget
+/// and Live Activity (ADR-118).
+#[cfg(any(target_os = "android", target_os = "ios"))]
 struct GlanceBridge(PluginHandle<tauri::Wry>);
 
 /// Upper bound for a glance snapshot: four rows and their words.
 const MAX_GLANCE_SNAPSHOT: usize = 16 * 1024;
+/// Upper bound for the agents' widgets: a dozen from each of many computers.
+const MAX_HOME_WIDGETS: usize = 256 * 1024;
 
 /// What the iOS build can show; every field is false on other targets.
 #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
@@ -177,23 +182,44 @@ struct GlanceSyncArgs<'a> {
     live_activity: bool,
 }
 
+/// Whether this phone can show the widgets agents keep (ADR-260).
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
+struct HomeWidgetsStatusValue {
+    #[serde(default)]
+    available: bool,
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[derive(serde::Serialize)]
+struct HomeWidgetsSyncArgs<'a> {
+    /// The widgets as JSON text; the native side decodes it itself.
+    snapshot: &'a str,
+}
+
 /// Checks the UI's snapshot and returns it as JSON text for the extension.
 ///
 /// Only the shape is checked here (an object of the version the extension
 /// reads, within the size bound); the extension decodes the fields itself and
 /// treats a snapshot it cannot read as no snapshot.
 fn encode_glance(snapshot: &serde_json::Value) -> Result<String, String> {
+    encode_snapshot(snapshot, "the glance snapshot", MAX_GLANCE_SNAPSHOT)
+}
+
+/// Checks one of the UI's snapshots, called `what` in an error.
+fn encode_snapshot(
+    snapshot: &serde_json::Value,
+    what: &str,
+    most: usize,
+) -> Result<String, String> {
     let object = snapshot
         .as_object()
-        .ok_or_else(|| "the glance snapshot is not an object".to_string())?;
+        .ok_or_else(|| format!("{what} is not an object"))?;
     if object.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
-        return Err("the glance snapshot is not version 1".into());
+        return Err(format!("{what} is not version 1"));
     }
     let text = serde_json::to_string(snapshot).map_err(|error| error.to_string())?;
-    if text.len() > MAX_GLANCE_SNAPSHOT {
-        return Err(format!(
-            "the glance snapshot is larger than {MAX_GLANCE_SNAPSHOT} bytes"
-        ));
+    if text.len() > most {
+        return Err(format!("{what} is larger than {most} bytes"));
     }
     Ok(text)
 }
@@ -630,6 +656,49 @@ fn glance_sync(
     }
 }
 
+/// Reports whether this phone can show the widgets agents keep: any Android
+/// with home-screen widgets, and an iPhone build with the extension on iOS 17
+/// or later (ADR-260).
+#[tauri::command]
+fn home_widgets_status(app: tauri::AppHandle) -> Result<HomeWidgetsStatusValue, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let bridge = app.state::<GlanceBridge>();
+        bridge
+            .0
+            .run_mobile_plugin::<HomeWidgetsStatusValue>("homeWidgetsStatus", ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        Ok(HomeWidgetsStatusValue::default())
+    }
+}
+
+/// Hands the phone the widgets agents keep and redraws the placed ones. A
+/// no-op off the phone.
+#[tauri::command]
+fn home_widgets_sync(app: tauri::AppHandle, snapshot: serde_json::Value) -> Result<(), String> {
+    let text = encode_snapshot(&snapshot, "the widget list", MAX_HOME_WIDGETS)?;
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let bridge = app.state::<GlanceBridge>();
+        bridge
+            .0
+            .run_mobile_plugin::<()>("homeWidgetsSync", HomeWidgetsSyncArgs { snapshot: &text })
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, text);
+        Ok(())
+    }
+}
+
 /// Returns the `rein://` URLs that launched this process, if any.
 ///
 /// Android delivers a cold-start deep link through the launching intent rather
@@ -827,12 +896,18 @@ pub fn run() {
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("rein-glance")
                 .setup(|app, api| {
+                    #[cfg(target_os = "android")]
+                    {
+                        let handle =
+                            api.register_android_plugin("dev.spwnd.rein", "HomeWidgetPlugin")?;
+                        app.manage(GlanceBridge(handle));
+                    }
                     #[cfg(target_os = "ios")]
                     {
                         let handle = api.register_ios_plugin(init_plugin_rein_glance)?;
                         app.manage(GlanceBridge(handle));
                     }
-                    #[cfg(not(target_os = "ios"))]
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     {
                         let _ = (app, api);
                     }
@@ -864,6 +939,8 @@ pub fn run() {
             share_text,
             glance_status,
             glance_sync,
+            home_widgets_status,
+            home_widgets_sync,
             deep_link_current,
             preview::preview_capabilities,
             preview::preview_prepare,
@@ -987,7 +1064,7 @@ pub fn run() {
 mod tests {
     use super::{
         MAX_GLANCE_SNAPSHOT, MAX_SHARE_TEXT, MAX_SHARE_TITLE, PendingPushLink, PushStatusValue,
-        app_resumed_script, encode_glance, paused_ms_between, validate_share,
+        app_resumed_script, encode_glance, encode_snapshot, paused_ms_between, validate_share,
     };
 
     /// What `buildGlance` (apps/ui/src/features/notifications/glance.ts) sends.
@@ -1069,6 +1146,29 @@ mod tests {
         );
         snapshot["headline"] = serde_json::json!(format!("1 needs you{}", "x".repeat(room + 1)));
         assert!(encode_glance(&snapshot).is_err());
+    }
+
+    #[test]
+    fn a_widget_list_is_checked_like_a_glance_snapshot() {
+        let list = serde_json::json!({
+            "v": 1,
+            "widgets": [],
+            "words": { "choose": "Choose a widget", "gone": "Removed" },
+        });
+        let encode = |value, most| encode_snapshot(value, "the widget list", most);
+        let text = encode(&list, 1024).expect("a UI list is accepted");
+        assert!(encode(&list, text.len()).is_ok());
+        assert_eq!(
+            encode(&list, text.len() - 1),
+            Err(format!(
+                "the widget list is larger than {} bytes",
+                text.len() - 1
+            ))
+        );
+        assert_eq!(
+            encode(&serde_json::json!({ "v": 2 }), 1024),
+            Err("the widget list is not version 1".to_string())
+        );
     }
 
     #[test]

@@ -342,7 +342,8 @@ fn may_carry_fact(line: &str) -> bool {
         || line.contains("\"Task\"")
 }
 
-fn terminal_status(status: &str) -> Option<NativeSubagentStatus> {
+/// The final status a task frame names, `None` while the task still works.
+pub(super) fn terminal_status(status: &str) -> Option<NativeSubagentStatus> {
     match status {
         "completed" => Some(NativeSubagentStatus::Completed),
         "failed" => Some(NativeSubagentStatus::Failed),

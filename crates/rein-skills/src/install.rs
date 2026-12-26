@@ -9,6 +9,7 @@
 //! of a `.rein-managed` marker inside the folder; older markers are still
 //! read so existing copies are recognised.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -76,6 +77,50 @@ impl SkillLayout {
             .iter()
             .any(|candidate| same_dir(candidate, root))
     }
+}
+
+/// What an administrator's policy says about the harnesses on this computer.
+/// The default says nothing, and detection stays as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HarnessAccess {
+    /// The only harnesses that may run; `None` allows every one.
+    pub allowed: Option<Vec<HarnessKind>>,
+    /// The program each pinned harness runs, by absolute path.
+    pub programs: HashMap<HarnessKind, PathBuf>,
+}
+
+impl HarnessAccess {
+    /// Corrects `detected` in `layouts`: a denied harness is not here, and a
+    /// pinned one is here only when its pinned program is, whatever `PATH`
+    /// has. Looks at files; never starts one.
+    pub fn apply(&self, layouts: &mut [SkillLayout]) {
+        for layout in layouts {
+            let denied = self
+                .allowed
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&layout.harness));
+            if denied {
+                layout.detected = false;
+            } else if let Some(program) = self.programs.get(&layout.harness) {
+                layout.detected = is_program(program);
+            }
+        }
+    }
+}
+
+/// Whether `path` is a file this computer could run.
+fn is_program(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
 }
 
 /// Whether two directory paths name the same folder (resolving links when
@@ -689,6 +734,64 @@ mod tests {
         )
         .unwrap();
         read_bundle(&root).unwrap()
+    }
+
+    fn detected(access: &HarnessAccess, before: bool) -> Vec<HarnessKind> {
+        let mut layouts = sandbox_layouts(Path::new("/home/me"));
+        for layout in &mut layouts {
+            layout.detected = before;
+        }
+        access.apply(&mut layouts);
+        layouts
+            .iter()
+            .filter(|layout| layout.detected)
+            .map(|layout| layout.harness)
+            .collect()
+    }
+
+    #[test]
+    fn without_a_policy_detection_stays_as_it_was() {
+        assert_eq!(detected(&HarnessAccess::default(), true).len(), 4);
+        assert!(detected(&HarnessAccess::default(), false).is_empty());
+    }
+
+    #[test]
+    fn a_pinned_program_counts_by_its_pin_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        // Never started: this one could not run at all.
+        let program = dir.path().join("vendor-build.exe");
+        std::fs::write(&program, "not a program").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let pin = |path: PathBuf| HarnessAccess {
+            allowed: None,
+            programs: HashMap::from([(HarnessKind::Codex, path)]),
+        };
+        // Off PATH, and still found.
+        assert_eq!(detected(&pin(program), false), vec![HarnessKind::Codex]);
+        // Gone, or a folder: a copy found elsewhere does not stand in for it.
+        for missing in [dir.path().join("gone"), dir.path().to_path_buf()] {
+            assert!(!detected(&pin(missing), true).contains(&HarnessKind::Codex));
+        }
+        #[cfg(unix)]
+        {
+            let plain = dir.path().join("plain");
+            std::fs::write(&plain, "text").unwrap();
+            assert!(!detected(&pin(plain), true).contains(&HarnessKind::Codex));
+        }
+    }
+
+    #[test]
+    fn a_denied_harness_is_not_detected() {
+        let access = HarnessAccess {
+            allowed: Some(vec![HarnessKind::Codex, HarnessKind::Acp]),
+            programs: HashMap::new(),
+        };
+        assert_eq!(detected(&access, true), vec![HarnessKind::Codex]);
+        assert!(detected(&access, false).is_empty());
     }
 
     #[test]

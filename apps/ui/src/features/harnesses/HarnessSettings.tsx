@@ -48,7 +48,13 @@ import { useRemote } from "@/features/remote/remoteStore";
 import { storeGeneration } from "@/features/settingsScope/perComputer";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import { useResolvedSettingsScope } from "@/features/settingsScope/scope";
-import type { AcpAgent, HarnessKind, HarnessVersionInfo, MachineSummary } from "@/gen";
+import type {
+  AcpAgent,
+  HarnessKind,
+  HarnessVersionInfo,
+  MachineSummary,
+  ManagedPolicySummary,
+} from "@/gen";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
@@ -91,6 +97,7 @@ import {
   useHarnessStoreOf,
 } from "./harnessStore";
 import { harnessResultBad, harnessResultDetail, harnessResultText } from "./harnessText";
+import { ProviderCatalog } from "./ProviderCatalog";
 
 /** One sentence naming where the row stands; the version numbers sit beside it. */
 export function statusText(row: HarnessVersionInfo): string {
@@ -507,7 +514,15 @@ function AgentProbeLine({ id }: { id: string }) {
   return <p className="q-harness-manual">{parts.join(" · ")}</p>;
 }
 
-function AgentRow({ agent, onEdit }: { agent: AcpAgent; onEdit: () => void }) {
+function AgentRow({
+  agent,
+  onEdit,
+  managedBy,
+}: {
+  agent: AcpAgent;
+  onEdit: () => void;
+  managedBy: string | null;
+}) {
   const harnesses = useHarnessStore();
   const { t } = useTranslation(["settings", "common"]);
   const probing = harnesses.useHarnesses((state) => state.probing[agent.id] === true);
@@ -529,7 +544,11 @@ function AgentRow({ agent, onEdit }: { agent: AcpAgent; onEdit: () => void }) {
         </div>
         <div className="ctl">
           <span className="q-faint" style={{ fontSize: 12 }}>
-            {t("harnesses.acp.managedOutside")}
+            {managedBy !== null
+              ? t("managed.by", { organization: managedBy })
+              : t(
+                  agent.registry_id ? "harnesses.acp.fromRegistry" : "harnesses.acp.managedOutside",
+                )}
           </span>
           <button
             type="button"
@@ -545,39 +564,41 @@ function AgentRow({ agent, onEdit }: { agent: AcpAgent; onEdit: () => void }) {
             />
             {agent.installed ? t("harnesses.acp.check") : t("harnesses.checkAgain")}
           </button>
-          <Menu>
-            <MenuTrigger
-              className="q-ibtn"
-              aria-label={t("proxy.keys.actions", { label: agent.name })}
-            >
-              <MoreHorizontalIcon className="q-icon" aria-hidden />
-            </MenuTrigger>
-            <MenuContent align="end" className="w-44">
-              <MenuItem
-                icon={<PencilIcon />}
-                aria-label={t("harnesses.acp.editLabel", { name: agent.name })}
-                onSelect={onEdit}
+          {managedBy === null ? (
+            <Menu>
+              <MenuTrigger
+                className="q-ibtn"
+                aria-label={t("proxy.keys.actions", { label: agent.name })}
               >
-                {t("common:edit")}
-              </MenuItem>
-              <MenuSeparator />
-              <MenuItem
-                icon={<Trash2Icon />}
-                destructive
-                disabled={removing}
-                aria-label={t("harnesses.acp.removeLabel", { name: agent.name })}
-                onSelect={() => {
-                  setRemoving(true);
-                  void harnesses.removeAcpAgent(agent.id).then((message) => {
-                    setRemoving(false);
-                    setError(message);
-                  });
-                }}
-              >
-                {t("common:remove")}
-              </MenuItem>
-            </MenuContent>
-          </Menu>
+                <MoreHorizontalIcon className="q-icon" aria-hidden />
+              </MenuTrigger>
+              <MenuContent align="end" className="w-44">
+                <MenuItem
+                  icon={<PencilIcon />}
+                  aria-label={t("harnesses.acp.editLabel", { name: agent.name })}
+                  onSelect={onEdit}
+                >
+                  {t("common:edit")}
+                </MenuItem>
+                <MenuSeparator />
+                <MenuItem
+                  icon={<Trash2Icon />}
+                  destructive
+                  disabled={removing}
+                  aria-label={t("harnesses.acp.removeLabel", { name: agent.name })}
+                  onSelect={() => {
+                    setRemoving(true);
+                    void harnesses.removeAcpAgent(agent.id).then((message) => {
+                      setRemoving(false);
+                      setError(message);
+                    });
+                  }}
+                >
+                  {t("common:remove")}
+                </MenuItem>
+              </MenuContent>
+            </Menu>
+          ) : null}
         </div>
       </div>
       <AgentProbeLine id={agent.id} />
@@ -1238,6 +1259,8 @@ function ComputerHarnesses({
   // The computer's one store, the same the app's own screens use for it
   // while it is in front; a new client (switched off and on) is a new store.
   const store = useHarnessStoreOf(part.computer.key);
+  // Every section on All computers must use its own daemon's policy.
+  const policy = useApp(() => part.slice()?.managedPolicy ?? null);
   const accountId = machineIdOf(part.computer.key);
   const machine = part.computer.front
     ? null
@@ -1254,7 +1277,8 @@ function ComputerHarnesses({
         // client reads its versions.
         <ClientVersions computer={part.computer.key} />
       )}
-      <AcpAgents computer={part.computer.key} />
+      <AcpAgents computer={part.computer.key} policy={policy} />
+      {policy?.user_agents === false ? null : <KnownProviders computer={part.computer.key} />}
     </HarnessStoreContext.Provider>
   );
 }
@@ -1377,8 +1401,20 @@ function FrontVersions({
   );
 }
 
+/** One computer's agents rein knows by name, started over for another computer. */
+function KnownProviders({ computer }: { computer: string }) {
+  const harnesses = useHarnessStore();
+  return <ProviderCatalog key={computer} harnesses={harnesses} />;
+}
+
 /** One computer's configured ACP agents, read and changed through its own client. */
-function AcpAgents({ computer }: { computer: string }) {
+function AcpAgents({
+  computer,
+  policy,
+}: {
+  computer: string;
+  policy: ManagedPolicySummary | null;
+}) {
   const harnesses = useHarnessStore();
   const { t } = useTranslation(["settings", "common"]);
   harnesses.useAcpAgents();
@@ -1389,7 +1425,12 @@ function AcpAgents({ computer }: { computer: string }) {
   // Another machine came to the front: an open editor was for the last
   // one's agents, so it closes (its list is read again from the new one).
   const [editingOn, setEditingOn] = useState(computer);
-  if (editingOn !== computer) {
+  const mayAdd = policy?.user_agents !== false;
+  const mayEdit = (agent: AcpAgent) => !policy?.managed_agents.includes(agent.id);
+  if (
+    editingOn !== computer ||
+    (editing !== null && (!mayAdd || (editing !== "new" && !mayEdit(editing))))
+  ) {
     setEditingOn(computer);
     setEditing(null);
   }
@@ -1397,28 +1438,33 @@ function AcpAgents({ computer }: { computer: string }) {
     <div className="q-group">
       <div className="q-group-head">
         <h2>{t("harnesses.acp.title")}</h2>
-        {editing === null ? (
+        {mayAdd && editing === null ? (
           <button type="button" className="q-btn secondary" onClick={() => setEditing("new")}>
             <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             {t("harnesses.acp.addButton")}
           </button>
         ) : null}
       </div>
-      <p className="desc">{t("harnesses.acp.hint")}</p>
+      <p className="desc">{t(mayAdd ? "harnesses.acp.hint" : "managed.noOwnAgents")}</p>
       {!agentsLoaded ? (
         <LoadingState label={t("common:loading")}>
           <SkeletonFields rows={1} />
         </LoadingState>
       ) : agentsError ? (
         <p className="q-muted">{agentsError.message}</p>
-      ) : agents.length === 0 ? (
+      ) : agents.length === 0 && !mayAdd ? null : agents.length === 0 ? (
         <p className="q-muted flex items-center gap-2">
           <UnplugIcon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
           {t("harnesses.acp.empty")}
         </p>
       ) : (
         agents.map((agent) => (
-          <AgentRow key={agent.id} agent={agent} onEdit={() => setEditing(agent)} />
+          <AgentRow
+            key={agent.id}
+            agent={agent}
+            managedBy={policy && !mayEdit(agent) ? policy.organization : null}
+            onEdit={() => setEditing(agent)}
+          />
         ))
       )}
       {editing === null ? null : (

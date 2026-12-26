@@ -52,6 +52,8 @@
     "switchHarness": "Switching harness failed on {{host}}.",
     "rewind": "Rewinding failed on {{host}}.",
     "unsettle": "Un-settling failed on {{host}}.",
+    "archive": "Archiving failed on {{host}}.",
+    "unarchive": "Restoring from the archive failed on {{host}}.",
     "autoSettle": "Changing auto-settle failed on {{host}}.",
     "reorder": "Restoring the thread’s place failed on {{host}}.",
     "continue": "Continuing the thread failed on {{host}}.",
@@ -190,6 +192,9 @@
     "readyBody": "It's used the next time rein opens.",
     "restart": "Restart",
     "applyFailed": "Couldn't restart into the update."
+  },
+  "projectFolders": {
+    "failed": "Couldn't read or save the project's folders"
   },
   "errors": {
     "notConnected": {
@@ -420,6 +425,14 @@
       "message": "This daemon can't do that with threads yet.",
       "hint": "Update rein on that machine to regenerate titles, move threads and start side chats."
     },
+    "projectFoldersUnsupported": {
+      "message": "This computer's rein can't use several folders in one project yet.",
+      "hint": "Update rein on that computer, then try again."
+    },
+    "subagentLaunchUnsupported": {
+      "message": "This computer's rein can't limit or name a subagent yet, so nothing was started.",
+      "hint": "Update rein on that computer, then try again."
+    },
     "projectConfigUnsupported": {
       "message": "This computer's rein can't read rein.json yet.",
       "hint": "Update rein on that computer to use project actions."
@@ -428,9 +441,25 @@
       "message": "This computer can't list dev servers yet.",
       "hint": "Update rein on that computer to open the servers its threads start."
     },
+    "serverBrowserUnsupported": {
+      "message": "This computer can't host a browser yet.",
+      "hint": "Update rein on that computer to use its own browser."
+    },
     "browserAgentUnsupported": {
       "message": "This computer can't share its agents with this browser yet.",
       "hint": "Update rein on that computer to let its agents use the browser."
+    },
+    "localSpeechUnsupported": {
+      "message": "This computer can't run speech models itself yet.",
+      "hint": "Update rein on that computer, then open Voice settings again."
+    },
+    "homeWidgetsUnsupported": {
+      "message": "This computer can't keep phone widgets yet.",
+      "hint": "Update rein on that computer, then ask an agent again."
+    },
+    "appAppearanceUnsupported": {
+      "message": "This computer's agents can't change how the app looks yet.",
+      "hint": "Update rein on that computer, then ask an agent again."
     },
     "machineAppearanceUnsupported": {
       "message": "This computer can't keep a color yet.",
@@ -485,6 +514,12 @@
     "readFailed": "This device's secure storage didn't answer. Try again in a moment."
   },
   "undo": {
+    "archived_one": "Archived {{count, number}} thread",
+    "archived_other": "Archived {{count, number}} threads",
+    "archivedWhere_one": "Find it in Settings → Threads.",
+    "archivedWhere_other": "Find them in Settings → Threads.",
+    "undone_archived_one": "Restored {{count, number}} thread from the archive",
+    "undone_archived_other": "Restored {{count, number}} threads from the archive",
     "settled_one": "Settled {{count, number}} thread",
     "settled_other": "Settled {{count, number}} threads",
     "snoozed_one": "Snoozed {{count, number}} thread",
@@ -677,6 +712,16 @@
     "title": "Appearance reset",
     "body": "Quiet is back and custom CSS is off. Your own theme and CSS are kept."
   },
+  "agentAppearance": {
+    "unknownScheme": "Unknown color scheme.",
+    "unknownTheme": "Unknown theme.",
+    "invalidColor": "Use #rrggbb for every theme color.",
+    "missingTheme": "No custom theme exists yet. Provide custom_theme to create one.",
+    "unsupportedChange": "Update rein to use this appearance setting.",
+    "colorError": "The app could not calculate the theme colors.",
+    "title": "An agent changed how rein looks",
+    "undo": "Undo"
+  },
   "machineColors": {
     "offline": "This computer is not connected."
   },
@@ -712,6 +757,10 @@
       "send": "Couldn’t send the queued message.",
       "steer": "Couldn’t steer the queued message."
     }
+  },
+  "homeWidget": {
+    "choose": "Touch and hold, then edit to choose a widget",
+    "gone": "This widget was removed"
   },
   "glance": {
     "title": "Agents",

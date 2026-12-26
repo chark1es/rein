@@ -22,5 +22,17 @@
     "message": "Message",
     "showAll": "Show all",
     "showLess": "Show less"
+  },
+  "page": {
+    "title": "{{title}}",
+    "loading": "Loading “{{title}}”…",
+    "failed": "Couldn’t load “{{title}}”.",
+    "outdated": "“{{title}}” needs a newer rein on this thread’s computer. Update it to see the page.",
+    "offline": "Connect to this thread’s computer to see “{{title}}”.",
+    "stopped": "“{{title}}” left its page and was stopped.",
+    "show": "Show page",
+    "scriptsBlocked": "“{{title}}” couldn’t start: this device didn’t run its scripts.",
+    "gone": "“{{title}}” is no longer on this thread’s computer. Ask the agent to show it again.",
+    "untitled": "Page"
   }
 }

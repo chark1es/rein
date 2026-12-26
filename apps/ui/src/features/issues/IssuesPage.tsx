@@ -5,6 +5,7 @@ import {
   FolderIcon,
   LinkIcon,
   MessageSquareIcon,
+  PlusIcon,
   SearchIcon,
   UnlinkIcon,
 } from "lucide-react";
@@ -41,6 +42,7 @@ import type {
   LinearAccount,
   LinearIssue,
   LinearProjectTeam,
+  SavedIssueFilter,
   ThreadIssue,
 } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -48,6 +50,10 @@ import { formatList, formatNumber } from "@/lib/i18n";
 import { getClient, pushToast, useApp } from "@/lib/store/appStore";
 import { frontThreadId } from "@/lib/store/machines";
 
+import { JiraIssueDetail } from "./JiraIssueDetail";
+import { JiraApi, type JiraOverview, jiraBindingLabel, jiraIssueRow } from "./jira";
+import { type IssueTarget, NewIssueDialog } from "./NewIssueDialog";
+import { SavedFilters } from "./SavedFilters";
 import {
   forgeIssueRow,
   groupLabel,
@@ -60,6 +66,8 @@ import {
   issueStateLabel,
   linearIssueRow,
   linearStateIsClosed,
+  linearTeamLabel,
+  nameList,
   relativeIssueAge,
   type TrackerGroup,
   trackerKey,
@@ -67,6 +75,7 @@ import {
 import { notifyThreadIssueLinks } from "./threadLinks";
 
 const api = () => new IssueApi((request) => getClient().request(request));
+const jiraApi = () => new JiraApi((request) => getClient().request(request));
 
 const HIDDEN_PROJECTS = "rein:issues:hidden-projects";
 const PROJECT_ACCOUNTS = "rein:issues:project-accounts";
@@ -123,7 +132,30 @@ type Source =
       teamId: string;
       cursor: string | null;
       hasMore: boolean;
+    }
+  | {
+      kind: "jira";
+      accountId: string;
+      projectId: string;
+      /** The Jira project the issues belong to; part of the listing's identity. */
+      jiraProjectId: string;
+      cursor: string | null;
+      hasMore: boolean;
     };
+
+/** One page of a tracker that belongs to a project's own choice, not its remote. */
+async function readChosen(
+  source: Exclude<Source, { kind: "forge" }>,
+  filter: ForgeIssueFilter,
+  query: string | null,
+): Promise<{ rows: IssueRow[]; nextCursor: string | null; readOnly: boolean }> {
+  if (source.kind === "jira") {
+    const page = await jiraApi().list(source.projectId, filter, source.cursor, query);
+    return { ...page, rows: page.issues.map((issue) => jiraIssueRow(source.accountId, issue)) };
+  }
+  const page = await api().listLinearIssues(source.projectId, filter, source.cursor, query);
+  return { ...page, rows: page.issues.map((issue) => linearIssueRow(source.accountId, issue)) };
+}
 
 type Group = TrackerGroup & {
   sources: Source[];
@@ -191,6 +223,8 @@ export function IssuesPage() {
   const [linearCapabilities, setLinearCapabilities] = useState<ForgeCapabilities | null>(null);
   const [linearAccounts, setLinearAccounts] = useState<LinearAccount[]>([]);
   const [mappings, setMappings] = useState<LinearProjectTeam[]>([]);
+  // Null when the daemon does not know Jira.
+  const [jira, setJira] = useState<JiraOverview | null>(null);
   const [repos, setRepos] = useState<Record<string, ForgeRepoRef>>({});
   // Whether forge remotes were detected for the current project list. Until
   // then the list shows its skeleton, not "No issues to show".
@@ -202,6 +236,10 @@ export function IssuesPage() {
   const [filter, setFilter] = useState<ForgeIssueFilter>("open");
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
+  // Null until a daemon that keeps filters answered, so an older one shows
+  // no menu it could not serve.
+  const [savedFilters, setSavedFilters] = useState<SavedIssueFilter[] | null>(null);
+  const [creating, setCreating] = useState(false);
   const [groups, setGroups] = useState<Group[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -235,20 +273,16 @@ export function IssuesPage() {
 
   // Choosing the filter or search already applied is not a new query: it
   // must leave the list alone instead of blanking it with no effect to rerun.
-  const changeFilter = (next: ForgeIssueFilter) => {
-    if (next === filter) return;
+  const applyQuery = (next: ForgeIssueFilter, term: string) => {
+    if (next === filter && term === search) return;
     queryToken.current += 1;
     setGeneration(queryToken.current);
     setGroups([]);
     setFilter(next);
-  };
-  const runSearch = (term: string) => {
-    if (term === search) return;
-    queryToken.current += 1;
-    setGeneration(queryToken.current);
-    setGroups([]);
     setSearch(term);
   };
+  const changeFilter = (next: ForgeIssueFilter) => applyQuery(next, search);
+  const runSearch = (term: string) => applyQuery(filter, term);
 
   // A cold deep link mounts before the socket handshake finishes.
   useEffect(() => {
@@ -257,32 +291,54 @@ export function IssuesPage() {
     setAccountsError(null);
     // Each discovery can fail on its own: a Linear sign-in that expired must
     // not hide the forge accounts that did load, and vice versa.
-    Promise.allSettled([api().forgeAccounts(), api().linearAccounts(), api().projectTeams()]).then(
-      ([forge, linear, teams]) => {
-        if (cancelled) return;
-        const failures: string[] = [];
-        if (forge.status === "fulfilled") {
-          setAccounts(forge.value.accounts);
-          setForgeCapabilities(forge.value.capabilities);
-          setLinearCapabilities(forge.value.linear);
-          setForgeAccountsKnown(true);
-        } else {
-          failures.push(issueError(forge.reason));
-        }
-        if (linear.status === "fulfilled") {
-          setLinearAccounts(linear.value);
-        } else {
-          failures.push(issueError(linear.reason));
-        }
-        if (teams.status === "fulfilled") {
-          setMappings(teams.value);
-        } else {
-          failures.push(issueError(teams.reason));
-        }
-        setAccountsReady(true);
-        setAccountsError(failures[0] ?? null);
-      },
-    );
+    Promise.allSettled([
+      api().forgeAccounts(),
+      api().linearAccounts(),
+      api().projectTeams(),
+      jiraApi().overview(),
+    ]).then(([forge, linear, teams, jiraRead]) => {
+      if (cancelled) return;
+      // The daemon answers this from its own files, so a refusal is an
+      // older daemon that has no Jira, not a tracker that failed.
+      setJira(jiraRead.status === "fulfilled" ? jiraRead.value : null);
+      const failures: string[] = [];
+      if (forge.status === "fulfilled") {
+        setAccounts(forge.value.accounts);
+        setForgeCapabilities(forge.value.capabilities);
+        setLinearCapabilities(forge.value.linear);
+        setForgeAccountsKnown(true);
+      } else {
+        failures.push(issueError(forge.reason));
+      }
+      if (linear.status === "fulfilled") {
+        setLinearAccounts(linear.value);
+      } else {
+        failures.push(issueError(linear.reason));
+      }
+      if (teams.status === "fulfilled") {
+        setMappings(teams.value);
+      } else {
+        failures.push(issueError(teams.reason));
+      }
+      setAccountsReady(true);
+      setAccountsError(failures[0] ?? null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [connection]);
+
+  useEffect(() => {
+    if (connection === "connecting") return;
+    let cancelled = false;
+    api()
+      .issueFilters()
+      .then((filters) => {
+        if (!cancelled) setSavedFilters(filters);
+      })
+      .catch(() => {
+        if (!cancelled) setSavedFilters(null);
+      });
     return () => {
       cancelled = true;
     };
@@ -389,14 +445,14 @@ export function IssuesPage() {
         hasMore: false,
       });
     }
-    const linearSources: Source[] = [];
+    const chosenSources: Source[] = [];
     // Without Linear's capabilities there is nothing safe to ask it for: the
     // field is absent unless the daemon knows Linear can read issues.
     if (linearCapabilities?.issues.read) {
       for (const project of visible) {
         const mapping = mappings.find((candidate) => candidate.project_id === project.id);
         if (mapping) {
-          linearSources.push({
+          chosenSources.push({
             kind: "linear",
             accountId: mapping.account_id,
             projectId: project.id,
@@ -407,9 +463,23 @@ export function IssuesPage() {
         }
       }
     }
-    const sources = [...forgeSources, ...linearSources];
+    // Jira needs no git remote either, so it loads with Linear.
+    for (const project of jira?.capabilities.read ? visible : []) {
+      const binding = jira?.bindings.find((candidate) => candidate.project_id === project.id);
+      if (binding) {
+        chosenSources.push({
+          kind: "jira",
+          accountId: binding.account_id,
+          projectId: project.id,
+          jiraProjectId: binding.project.id,
+          cursor: null,
+          hasMore: false,
+        });
+      }
+    }
+    const sources = [...forgeSources, ...chosenSources];
     const listingKey = [
-      linearSources.map(sourceSignatureKey).join("|"),
+      chosenSources.map(sourceSignatureKey).join("|"),
       filter,
       search,
       String(refresh),
@@ -466,19 +536,14 @@ export function IssuesPage() {
               error: null as string | null,
             };
           }
-          const result = await api().listLinearIssues(
-            source.projectId,
-            filter,
-            null,
-            search || null,
-          );
+          const result = await readChosen(source, filter, search || null);
           return {
             source: {
               ...source,
               cursor: result.nextCursor,
               hasMore: result.nextCursor !== null,
             },
-            rows: result.issues.map((issue) => linearIssueRow(source.accountId, issue)),
+            rows: result.rows,
             readOnly: result.readOnly,
             error: null as string | null,
           };
@@ -500,7 +565,11 @@ export function IssuesPage() {
         const account =
           kind === "forge"
             ? accounts.find((candidate) => candidate.account_id === result.source.accountId)
-            : linearAccounts.find((candidate) => candidate.account_id === result.source.accountId);
+            : kind === "jira"
+              ? jira?.accounts.find((candidate) => candidate.account_id === result.source.accountId)
+              : linearAccounts.find(
+                  (candidate) => candidate.account_id === result.source.accountId,
+                );
         if (!account) continue;
         const group =
           byAccount.get(key) ??
@@ -515,12 +584,15 @@ export function IssuesPage() {
             error: null,
             sources: [],
             generation: token,
-            capabilities: issueCapabilitiesFor(
-              kind,
-              account,
-              forgeCapabilities,
-              linearCapabilities,
-            ),
+            capabilities:
+              kind === "jira" && jira
+                ? jira.capabilities
+                : issueCapabilitiesFor(
+                    kind === "forge" ? "forge" : "linear",
+                    account as ForgeAccount | LinearAccount,
+                    forgeCapabilities,
+                    linearCapabilities,
+                  ),
           } satisfies Group);
         group.rows = mergeRows(group.rows, result.rows);
         group.hasMore = group.hasMore || result.source.hasMore;
@@ -548,6 +620,7 @@ export function IssuesPage() {
     linearCapabilities,
     linearAccounts,
     mappings,
+    jira,
     projects,
     repos,
     hidden,
@@ -605,14 +678,9 @@ export function IssuesPage() {
                 error: null as string | null,
               };
             }
-            const result = await api().listLinearIssues(
-              source.projectId,
-              filter,
-              source.cursor,
-              search || null,
-            );
+            const result = await readChosen(source, filter, search || null);
             return {
-              rows: result.issues.map((issue) => linearIssueRow(source.accountId, issue)),
+              rows: result.rows,
               source: {
                 ...source,
                 cursor: result.nextCursor,
@@ -703,6 +771,94 @@ export function IssuesPage() {
             );
           });
 
+  // Where a new issue can go: each visible project's repository, once, and
+  // its Linear team. Only a project's own repository is writable.
+  const issueTargets: IssueTarget[] = [];
+  for (const project of projects) {
+    if (hidden.has(project.id)) continue;
+    const repo = repos[project.id];
+    const candidates = repo ? accountsForRepo(accounts, repo) : [];
+    const account =
+      candidates.find((candidate) => candidate.account_id === accountChoices[project.id]) ??
+      candidates[0];
+    if (repo && account) {
+      const capabilities = issueCapabilitiesFor("forge", account, forgeCapabilities);
+      const key = `forge:${account.account_id}:${repo.base_url}:${repo.owner}/${repo.repo}`;
+      if (capabilities.create && !issueTargets.some((known) => known.key === key)) {
+        issueTargets.push({
+          key,
+          label: `${repo.owner}/${repo.repo}`,
+          accountId: account.account_id,
+          capabilities,
+          kind: "forge",
+          repo,
+        });
+      }
+    }
+    const mapping = mappings.find((candidate) => candidate.project_id === project.id);
+    const key = mapping ? `linear:${mapping.account_id}:${mapping.team_id}` : "";
+    if (
+      mapping &&
+      linearCapabilities?.issues.create &&
+      !issueTargets.some((known) => known.key === key)
+    ) {
+      issueTargets.push({
+        key,
+        label: linearTeamLabel(mapping),
+        accountId: mapping.account_id,
+        capabilities: linearCapabilities.issues,
+        kind: "linear",
+        projectId: project.id,
+      });
+    }
+    const binding = jira?.bindings.find((candidate) => candidate.project_id === project.id);
+    const jiraKey = binding ? `jira:${binding.account_id}:${binding.project.id}` : "";
+    if (
+      jira?.capabilities.create &&
+      binding &&
+      !issueTargets.some((known) => known.key === jiraKey)
+    ) {
+      issueTargets.push({
+        key: jiraKey,
+        label: jiraBindingLabel(binding),
+        accountId: binding.account_id,
+        capabilities: jira.capabilities,
+        kind: "jira",
+        projectId: project.id,
+      });
+    }
+  }
+  const newIssueButton =
+    issueTargets.length > 0 ? (
+      <button
+        type="button"
+        className={isPhone ? "navbtn" : "q-btn secondary"}
+        aria-label={t("create.title")}
+        onClick={() => setCreating(true)}
+      >
+        {isPhone ? (
+          <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+        ) : (
+          t("create.title")
+        )}
+      </button>
+    ) : null;
+  const savedMenu = savedFilters ? (
+    <SavedFilters
+      phone={isPhone}
+      filters={savedFilters}
+      filter={filter}
+      query={search}
+      api={api}
+      onChange={setSavedFilters}
+      onApply={(saved) => {
+        const term = saved.query ?? "";
+        setSearchInput(term);
+        applyQuery(saved.filter, term);
+      }}
+    />
+  ) : null;
+
   const projectsMenu = (
     <Menu>
       {/* On a phone, Projects is an icon in the nav bar, so the filters
@@ -769,7 +925,16 @@ export function IssuesPage() {
           <span />
         </div>
       ) : isPhone ? (
-        <PhoneLargeTitle title={t("title")} actions={projectsMenu} />
+        <PhoneLargeTitle
+          title={t("title")}
+          actions={
+            <>
+              {newIssueButton}
+              {savedMenu}
+              {projectsMenu}
+            </>
+          }
+        />
       ) : null}
       <header className="q-page-head q-issues-head" hidden={onIssue}>
         {isPhone ? null : <h1>{t("title")}</h1>}
@@ -824,8 +989,25 @@ export function IssuesPage() {
           ))}
         </SegmentedControl>
         <span className="grow" />
-        {isPhone ? null : projectsMenu}
+        {isPhone ? null : (
+          <>
+            {savedMenu}
+            {newIssueButton}
+            {projectsMenu}
+          </>
+        )}
       </header>
+      <NewIssueDialog
+        open={creating}
+        onOpenChange={setCreating}
+        targets={issueTargets}
+        api={api}
+        onCreated={(row, capabilities) => {
+          setSelected({ row, capabilities });
+          setReading(true);
+          setRefresh((value) => value + 1);
+        }}
+      />
 
       <div className="q-issues-body">
         {/* Busy only while shown rows refresh; the first load is its own
@@ -932,7 +1114,23 @@ export function IssuesPage() {
           ))}
         </div>
         <div className="q-issues-detail" hidden={isPhone && !onIssue}>
-          {selected ? (
+          {selected?.row.scope.tracker === "jira" ? (
+            <JiraIssueDetail
+              key={`${selected.row.key}:${selected.row.accountId}`}
+              row={selected.row}
+              capabilities={selected.capabilities}
+              threadId={threadId}
+              linked={linked.has(selected.row.key)}
+              fallback={<IssueDetailSkeleton label={t("detail.reading")} />}
+              onChanged={() => {
+                setRefresh((value) => value + 1);
+              }}
+              onLinkChange={() => {
+                setRefresh((value) => value + 1);
+                if (threadId) notifyThreadIssueLinks(threadId);
+              }}
+            />
+          ) : selected ? (
             <IssueDetail
               // The pane stays mounted for the same issue and account, so a
               // comment draft survives saving an edit anywhere in the pane.
@@ -966,15 +1164,18 @@ export function IssuesPage() {
 function sourceKey(source: Source): string {
   return source.kind === "forge"
     ? `forge:${source.repo.base_url}:${source.repo.owner}/${source.repo.repo}`
-    : `linear:${source.projectId}`;
+    : `${source.kind}:${source.projectId}`;
 }
 
 /**
- * The identity of a listing. It names the account and, for Linear, the team,
- * so switching either one starts a new generation even though the source
- * itself (`sourceKey`) is matched as before.
+ * The identity of a listing. It names the account and the Linear team or Jira
+ * project, so switching either one starts a new generation even though the
+ * source itself (`sourceKey`) is matched as before.
  */
 function sourceSignatureKey(source: Source): string {
+  if (source.kind === "jira") {
+    return `jira:${source.accountId}:${source.projectId}:${source.jiraProjectId}`;
+  }
   return source.kind === "forge"
     ? `forge:${source.accountId}:${source.repo.base_url}:${source.repo.owner}/${source.repo.repo}`
     : `linear:${source.accountId}:${source.projectId}:${source.teamId}`;
@@ -1392,10 +1593,7 @@ function IssueDetail({
                 value={labels}
                 onChange={(event) => setLabels(event.target.value)}
                 onBlur={() => {
-                  const next = labels
-                    .split(",")
-                    .map((value) => value.trim())
-                    .filter(Boolean);
+                  const next = nameList(labels);
                   const before = forge?.summary.labels.map((label) => label.name) ?? [];
                   if (next.join("\u0000") !== before.join("\u0000")) {
                     void update({ labels: next });
@@ -1412,10 +1610,7 @@ function IssueDetail({
                 value={assignees}
                 onChange={(event) => setAssignees(event.target.value)}
                 onBlur={() => {
-                  const next = assignees
-                    .split(",")
-                    .map((value) => value.trim())
-                    .filter(Boolean);
+                  const next = nameList(assignees);
                   const before = forge?.summary.assignees.map((person) => person.login) ?? [];
                   if (next.join("\u0000") !== before.join("\u0000")) {
                     void update({ assignees: next });

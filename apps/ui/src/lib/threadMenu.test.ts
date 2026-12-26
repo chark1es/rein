@@ -61,12 +61,22 @@ describe("threadMenuModel", () => {
     expect(model({})).toEqual({
       pin: "pin",
       settle: "settle",
+      archive: "archive",
       snooze: "snooze",
       snoozeDisabled: false,
       autoSettle: "follow",
       share: true,
       rowAction: "settle",
     });
+  });
+
+  it("offers Restore on an archived thread and never archives a child or side chat", () => {
+    const archived = model({ archived_at: "2026-01-01T11:00:00.000Z" });
+    expect(archived.archive).toBe("unarchive");
+    expect(archived.snoozeDisabled).toBe(true);
+    expect(model({ settled_override: "settled", section: "settled" }).archive).toBe("archive");
+    expect(model({ parent_thread_id: "p" }).archive).toBeNull();
+    expect(model({ side_chat_of: "p" }).archive).toBeNull();
   });
 
   it("offers Unpin on a pinned thread", () => {

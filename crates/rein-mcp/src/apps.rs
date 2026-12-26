@@ -65,6 +65,11 @@ pub fn app_gone_error(server: &str) -> crate::jsonrpc::RpcErrorObject {
 /// The MCP Apps extension a host advertises in its client capabilities.
 pub const EXTENSION_ID: &str = "io.modelcontextprotocol/ui";
 
+/// The `server_id` of a page one of rein's own tools showed (ADR-270). A
+/// server's identity always carries a `#revision`, so this is never one: a
+/// page has no server, and every request that needs one refuses it.
+pub const BUILT_IN_ID: &str = "rein";
+
 /// Whether `uri` names an app resource (`ui://` and bounded).
 pub fn is_app_resource_uri(uri: &str) -> bool {
     uri.starts_with(APP_SCHEME) && uri.len() > APP_SCHEME.len() && uri.len() <= MAX_RESOURCE_URI
@@ -85,6 +90,22 @@ pub fn tool_resource_uri(meta: Option<&Value>) -> Option<String> {
         .or_else(|| meta.get("ui/resourceUri"))?
         .as_str()?;
     is_app_resource_uri(uri).then(|| uri.to_owned())
+}
+
+/// Takes the page a built-in tool's result shows out of its `_meta`
+/// (ADR-270). A tool of a server declares its view in its definition; rein's
+/// `html_render` makes one per call, and names it in the result. The harness
+/// has no use for the name, so it goes no further.
+pub fn take_result_page(result: &mut CallToolResult) -> Option<String> {
+    let uri = tool_resource_uri(result.meta.as_ref())?;
+    if let Some(meta) = result.meta.as_mut().and_then(Value::as_object_mut) {
+        meta.remove("ui");
+        meta.remove("ui/resourceUri");
+        if meta.is_empty() {
+            result.meta = None;
+        }
+    }
+    Some(uri)
 }
 
 fn visibility(meta: Option<&Value>) -> Option<Vec<&str>> {
@@ -299,6 +320,13 @@ pub fn bounded_arguments(arguments: &Value) -> Value {
     bounded(arguments.clone(), MAX_ARGUMENT_BYTES)
 }
 
+/// Names a call's arguments whole, however large they are.
+pub fn input_digest(arguments: &Value) -> String {
+    blake3::hash(arguments.to_string().as_bytes())
+        .to_hex()
+        .to_string()
+}
+
 /// One app tool call the hub ran for a harness, waiting for the harness to
 /// report the same call so the daemon can attach the app to it.
 #[derive(Clone, Debug, PartialEq)]
@@ -317,6 +345,8 @@ pub struct AppCall {
     pub arguments: Value,
     /// The call's result, bounded.
     pub result: Value,
+    /// [`input_digest`] of the arguments before they were bounded.
+    pub input: String,
 }
 
 impl AppCall {
@@ -405,6 +435,10 @@ impl AppCallLog {
 
     /// Takes the oldest call of `thread` the harness reported as `name` with
     /// `input` (when the harness reported its arguments).
+    ///
+    /// A call with exactly that input comes first: arguments too large to
+    /// keep would otherwise match any of the tool's calls, and two running at
+    /// once would swap their apps.
     pub fn take(&self, thread: &ThreadId, name: &str, input: Option<&Value>) -> Option<AppCall> {
         let mut log = self
             .0
@@ -413,15 +447,22 @@ impl AppCallLog {
         let now = Instant::now();
         let calls = log.threads.get_mut(thread)?;
         calls.retain(|(at, _)| now.duration_since(*at) < CALL_TTL);
-        let position = calls.iter().position(|(_, call)| {
-            harness_name_matches(name, &call.qualified)
-                && input.is_none_or(|input| {
-                    input == &call.arguments
-                        || call
-                            .arguments
-                            .as_object()
-                            .is_some_and(|args| args.is_empty())
-                })
+        let digest = input.map(input_digest);
+        let exact = calls.iter().position(|(_, call)| {
+            digest.as_deref() == Some(call.input.as_str())
+                && harness_name_matches(name, &call.qualified)
+        });
+        let position = exact.or_else(|| {
+            calls.iter().position(|(_, call)| {
+                harness_name_matches(name, &call.qualified)
+                    && input.is_none_or(|input| {
+                        input == &call.arguments
+                            || call
+                                .arguments
+                                .as_object()
+                                .is_some_and(|args| args.is_empty())
+                    })
+            })
         })?;
         calls.remove(position).map(|(_, call)| call)
     }
@@ -658,6 +699,7 @@ mod tests {
             tool: "show".into(),
             qualified: "chart__show".into(),
             resource_uri: "ui://chart/app.html".into(),
+            input: input_digest(&args),
             arguments: args,
             result: json!({"content": []}),
         };
@@ -682,6 +724,51 @@ mod tests {
                 .arguments,
             json!({"n": 1})
         );
+    }
+
+    #[test]
+    fn calls_with_arguments_too_large_to_keep_do_not_swap() {
+        let log = AppCallLog::default();
+        let thread = ThreadId::new("thr_1");
+        let input = |name: &str| json!({"html": name.repeat(MAX_ARGUMENT_BYTES)});
+        for name in ["a", "b"] {
+            log.record(
+                &thread,
+                AppCall {
+                    server: "rein".into(),
+                    server_id: BUILT_IN_ID.into(),
+                    tool: "html_render".into(),
+                    qualified: "rein__html_render".into(),
+                    resource_uri: format!("ui://rein/html/{name}"),
+                    arguments: bounded_arguments(&input(name)),
+                    result: json!({}),
+                    input: input_digest(&input(name)),
+                },
+            );
+        }
+        // The second call finished first.
+        for name in ["b", "a"] {
+            let call = log
+                .take(&thread, "mcp__rein__html_render", Some(&input(name)))
+                .unwrap();
+            assert_eq!(call.resource_uri, format!("ui://rein/html/{name}"));
+        }
+    }
+
+    #[test]
+    fn a_results_page_is_taken_out_of_what_the_harness_gets() {
+        let mut result = CallToolResult::text("shown");
+        assert_eq!(take_result_page(&mut result), None);
+        result.meta = Some(json!({"ui": {"resourceUri": "ui://rein/html/1"}}));
+        assert_eq!(
+            take_result_page(&mut result).as_deref(),
+            Some("ui://rein/html/1")
+        );
+        assert_eq!(result.meta, None);
+        // Not a page: left as it is.
+        result.meta = Some(json!({"ui": {"resourceUri": "https://x"}, "a": 1}));
+        assert_eq!(take_result_page(&mut result), None);
+        assert!(result.meta.is_some());
     }
 
     #[test]

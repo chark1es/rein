@@ -25,6 +25,23 @@
     "quit": "退出 rein",
     "quitHint": "停止 rein 及其在这台电脑上运行的对话（{{shortcut}}）"
   },
+  "managed": {
+    "by": "由 {{organization}} 管理",
+    "lead": "管理员设置了这台电脑的部分设置，无法在这里更改。",
+    "ask": "咨询你的管理员",
+    "locked": "已锁定的设置",
+    "agents": "可运行的智能体",
+    "configured": "管理员配置的智能体",
+    "updatePolicy": "此电脑的更新策略",
+    "mode": {
+      "auto": "自动检查更新。",
+      "manual": "仅在你手动检查时查找更新。",
+      "off": "更新已停用。"
+    },
+    "feed": "更新由你的组织提供。",
+    "stableOnly": "只能安装稳定版本。",
+    "noOwnAgents": "你无法在这台电脑上添加 ACP 智能体。"
+  },
   "about": {
     "title": "关于",
     "daemonVersion": "守护进程版本",
@@ -45,6 +62,9 @@
     "checkAutomaticallyLabel": "自动检查更新",
     "ready": "rein {{version}} 已下载，可以安装",
     "disabled": "此版本无法自行更新。",
+    "managedOff": "{{organization}} 管理这台电脑上的 rein 更新。",
+    "managedCheck": "这台电脑上由 {{organization}} 决定。",
+    "policyUnreadable": "更新已关闭：无法读取这台电脑的管理员策略。",
     "retryDownload": "重新下载",
     "ota": {
       "interface": "界面",
@@ -246,6 +266,14 @@
     "liveActivityHint": "实时活动会统计需要你处理和正在运行的智能体，并显示第一个的名称。rein 打开时或最近几分钟内打开过时会更新；内容过旧时 iOS 会将其变灰。",
     "liveActivityBlocked": "已在 iOS 设置 → rein 中关闭 rein 的实时活动。"
   },
+  "homeWidgets": {
+    "title": "手机小组件",
+    "lead": "这些小组件由智能体维护，用于手机主屏幕。在主屏幕上添加 rein 自定义小组件并选择其中一个。手机锁定时不会显示任何内容。",
+    "empty": "还没有智能体维护的小组件。请在设置 → 共享与访问中打开“管理主屏幕小组件”，然后让智能体创建一个。",
+    "remove": "移除",
+    "removeNamed": "移除小组件“{{title}}”",
+    "offline": "那台电脑未连接。请在它重新连接后移除小组件。"
+  },
   "chat": {
     "title": "聊天",
     "lead": "智能体正在工作时，你的回复如何处理。这些选项仅应用于此设备。",
@@ -299,6 +327,17 @@
     "permissionsHint": "新对话开始时使用的模式。可在对话中途从输入框更改。",
     "defaultPermissions": "默认权限",
     "planNote": "只有具备真正计划模式的 harness 才提供“计划”；无法遵循该模式的 harness 会在对话开始时拒绝。",
+    "autoMachine": {
+      "title": "新对话使用的电脑",
+      "automatic": "自动选择电脑",
+      "automaticHint": "如果项目在多台已连接的电脑上，新对话会在空闲内存和 CPU 最多的那台上开始。关闭时，会在你上次用于该项目的电脑上开始。",
+      "offline": "离线",
+      "preferenceFor": "何时使用 {{computer}}",
+      "prefer": "优先",
+      "normal": "自动",
+      "manual": "仅在我选择时",
+      "note": "开始之前，你仍可在草稿中更改电脑。如果不知道任何电脑的负载，rein 会使用你上次用的那台。此设置保存在这台设备上。"
+    },
     "title": "对话",
     "lead": "对话如何开始、去往何处：新对话的权限模式、空闲对话何时了结、侧边栏的分区，以及 rein 如何命名对话。",
     "titles": "标题",
@@ -360,6 +399,14 @@
       "continue": "重启后继续线程",
       "continueHint": "更新、崩溃或重启电脑后，被 rein 打断的轮次会在智能体能恢复对话时自动继续。其余的会等你点“继续”。",
       "updateDaemon": "请在这台电脑上更新 rein，才能在重启后继续线程。"
+    },
+    "archived": {
+      "title": "已归档的对话",
+      "lead": "已归档的对话会保留全部历史记录，但不显示在侧边栏中。发送新消息也会将其恢复。",
+      "empty": "没有已归档的对话。从对话菜单中归档，即可将其移出侧边栏并保留历史记录。",
+      "restore": "恢复",
+      "restoreNamed": "恢复“{{title}}”",
+      "more_other": "再显示 {{count, number}} 个"
     },
     "suggestions": {
       "title": "建议",
@@ -532,7 +579,7 @@
   },
   "sourceControl": {
     "title": "源代码管理与议题",
-    "lead": "点击“生成”以及运行 git 按钮时，由模型撰写提交信息和拉取请求文本；默认使用该线程自己的代理。没有可用模型时，git 按钮会根据更改写出简单的文字。你自己写的内容不会被替换，“生成”也不会提交或创建任何东西。Linear 团队在下方按项目选择。",
+    "lead": "点击“生成”以及运行 git 按钮时，由模型撰写提交信息和拉取请求文本；默认使用该线程自己的代理。没有可用模型时，git 按钮会根据更改写出简单的文字。你自己写的内容不会被替换，“生成”也不会提交或创建任何东西。Linear 团队和 Jira 项目在下方按项目选择。",
     "readingSetting": "正在读取设置…",
     "messages": "提交与 PR 信息",
     "modeLabel": "提交和拉取请求所用模型",
@@ -590,6 +637,28 @@
       "rejected": "Linear 拒绝了该密钥。",
       "removeFailed": "未能移除 Linear 连接。",
       "teamFailed": "未能保存 Linear 团队。"
+    }
+  },
+  "jira": {
+    "hint": "使用邮箱和 API 令牌连接 Jira Cloud。令牌保存在 {{computer}} 上，绝不会返回给客户端，只用于你或你的代理处理的议题和评论。",
+    "site": "站点",
+    "sitePlaceholder": "acme.atlassian.net",
+    "email": "Atlassian 邮箱",
+    "token": "API 令牌",
+    "tokenHint": "请在 Atlassian 账户设置中创建不带权限范围的经典 API 令牌。再次连接相同的站点和邮箱会替换其令牌。",
+    "connectForm": "Jira Cloud 账户",
+    "empty": "尚未连接 Jira 站点。",
+    "moreProjects": "此站点的项目比这里列出的更多。",
+    "serviceDesk": "Service Management：评论可能会发送给客户",
+    "projects": "Jira 项目",
+    "projectsHint": "项目的 Jira 项目会显示在“议题”页面中其他议题的旁边。",
+    "projectFor": "{{project}} 的 Jira 项目",
+    "noProject": "无 Jira 项目",
+    "toast": {
+      "connected": "Jira 已连接。",
+      "rejected": "未能连接 Jira 账户。",
+      "removeFailed": "未能移除 Jira 连接。",
+      "projectFailed": "未能保存 Jira 项目。"
     }
   },
   "hosts": {
@@ -984,18 +1053,95 @@
         "notPaired": "此设备未与这台机器配对，因此无法读取它的 Harness。"
       }
     },
+    "providers": {
+      "title": "更多编程智能体",
+      "browse": "浏览 ACP 注册表",
+      "hint": "rein 知道如何运行的智能体。添加只会保存它的命令，不会运行任何内容。在新线程中，它和其他智能体用法相同。",
+      "addedAs": "已添加为 {{ids}}",
+      "needs": "这台电脑需要 {{commands}}",
+      "runsIn": "可用权限：{{modes}}",
+      "docs": "文档",
+      "docsLabel": "打开 {{name}} 文档",
+      "add": "添加",
+      "addLabel": "添加 {{name}}",
+      "install": "安装…",
+      "installLabel": "查看 {{name}} 的安装内容",
+      "signIn": "在这台电脑的终端中登录：",
+      "signInPowerShell": "在这台电脑的 PowerShell 中登录：",
+      "sdk": "请使用 Node.js 22.13 或更高版本。在这台电脑上安装 SDK 后，选择“刷新”。",
+      "cursorAuth": "检查前，请在守护进程或智能体的环境中设置 CURSOR_API_KEY。",
+      "installPowerShell": "在这台电脑的 PowerShell 中安装：",
+      "installYourself": "或在终端中自行安装：",
+      "limits": {
+        "preview_protocol": "其厂商将这种运行方式称为预览版，更新后可能会有变化。",
+        "community_adapter": "通过社区适配器运行，而非厂商提供。",
+        "no_approvals": "它在编辑文件或运行命令前从不询问。",
+        "approvals_unconfirmed": "由它自行决定询问哪些操作，因此不提供“需要审批”。",
+        "permission_at_start": "权限更改从你的下一条消息开始生效。",
+        "sandbox_stays_on": "即使在完全访问下，它自己的沙盒仍然开启。",
+        "provider_chosen_in_agent": "请在智能体中选择模型提供商。rein 会列出该提供商的模型。",
+        "personas_chosen_in_agent": "请在智能体中选择它自带的智能体和模式。",
+        "no_windows": "不支持 Windows。"
+      }
+    },
+    "registry": {
+      "title": "ACP 注册表",
+      "description": "使用 Agent Client Protocol 的智能体公开列表。rein 不会审核它们。",
+      "loading": "正在读取 ACP 注册表…",
+      "search": "搜索智能体",
+      "none": "没有匹配的智能体。",
+      "refresh": "刷新",
+      "notHere": "不适用于这台电脑",
+      "installed": "已安装",
+      "review": "查看安装内容",
+      "reviewLabel": "查看 {{name}} 的安装内容",
+      "reviewUpdate": "查看更新内容",
+      "reviewUpdateLabel": "查看 {{name}} 的更新内容",
+      "planLoadingTitle": "查看安装内容",
+      "planLoading": "正在确定安装内容…",
+      "planTitle": "安装 {{name}}？",
+      "updateTitle": "更新 {{name}}？",
+      "planLead": "在你确认之前，不会下载任何内容。",
+      "warnBinary": "这会下载一个程序并以你的身份运行，它可以访问你的文件。仅在信任发布者和此地址时继续。",
+      "warnPackage": "这会安装一个软件包及其依赖，并以你的身份运行，它们可以访问你的文件。软件包在安装时也可能运行代码。仅在信任发布者时继续。",
+      "publisher": "发布者",
+      "unknownPublisher": "未注明",
+      "version": "版本",
+      "versionChange": "{{from}} → {{to}}",
+      "license": "许可证",
+      "source": {
+        "binary": "下载地址",
+        "npm": "npm 软件包",
+        "python": "Python 软件包"
+      },
+      "checksum": "SHA-256",
+      "noChecksum": "注册表没有提供校验和，因此 rein 无法校验此下载。",
+      "commands": "安装时运行",
+      "folder": "安装位置",
+      "starts": "线程启动",
+      "argumentsReplaced": "此更新会替换你编辑过的参数。",
+      "variables": "环境变量",
+      "keptVariables": "保留你的环境变量",
+      "keptVariablesNote": "已为此智能体保存。它们优先于发布者的值，保存的值不会在此显示。",
+      "addedAs": "添加为",
+      "back": "所有智能体",
+      "install": "安装并添加",
+      "update": "更新",
+      "installing": "正在安装…"
+    },
     "acp": {
-      "title": "本地 ACP 智能体",
+      "title": "本地编程智能体",
       "addButton": "添加 ACP 智能体",
-      "hint": "任何通过 stdio 使用 Agent Client Protocol 的命令。rein 会按你填写的参数原样启动它，不经过 shell。它以这台电脑的权限运行；安装、登录和更新需由你自己完成。",
-      "empty": "还没有本地 ACP 智能体。",
-      "probing": "正在启动智能体一次以完成 ACP 握手…",
+      "hint": "添加通过标准输入和输出使用 ACP 的命令，或以 RPC 模式使用 Pi。rein 会使用你提供的参数和账户权限直接运行命令。请在这台电脑上登录并管理更新。",
+      "empty": "尚无本地编程智能体。",
+      "probing": "正在启动智能体以检查其功能…",
       "version": "版本 {{version}}",
       "models_other": "{{count}} 个模型",
       "noModels": "未公布任何模型",
       "notFound": "未安装 · 找不到命令",
       "notInstalledOption": "{{name}} · 未安装",
       "managedOutside": "在 rein 之外管理",
+      "fromRegistry": "从 ACP 注册表安装",
       "check": "检查",
       "editLabel": "编辑 {{name}}",
       "removeLabel": "移除 {{name}}",
@@ -1094,6 +1240,16 @@
     "locationHint": "绝对路径，或以 <code>~/</code> 开头的路径。留空则使用 rein 数据目录。",
     "branchPrefix": "分支前缀",
     "branchPrefixHint": "守护进程生成的分支名以此开头。无效字符会变为连字符；末尾斜杠可省略。",
+    "naming": {
+      "style": "前缀样式",
+      "styleHint": "“固定”使用上面的前缀。“按工作类型”会读取第一条消息，并以 feat/、fix/、docs/、refactor/、perf/、test/、build/ 或 chore/ 开头命名。",
+      "fixed": "固定前缀",
+      "semantic": "按工作类型",
+      "instructions": "命名说明",
+      "instructionsHint": "可选规则。填写后，你为提交信息选择的模型会根据第一条消息为每个分支命名。留空则不会询问任何模型。",
+      "instructionsPlaceholder": "以工单编号开头，再加两三个词",
+      "saveInstructions": "保存命名说明"
+    },
     "saved": "已保存在 {{computer}} 上。",
     "inUse": "使用中",
     "settled": "已了结",
@@ -1400,7 +1556,7 @@
   },
   "forges": {
     "title": "代码托管平台",
-    "lead": "用于拉取请求、检查和评审的 GitHub、GitLab、Gitea、Forgejo、Bitbucket Cloud 和 Azure DevOps 账户。令牌保存在此主机上，所有调用都经过守护进程。",
+    "lead": "用于拉取请求、检查和评审的 GitHub、GitLab、Bitbucket、Azure DevOps 及其他平台的账户。令牌保存在此主机上，所有调用都经过守护进程。",
     "accounts": "账户",
     "noAccounts": "还没有平台账户。请在下方添加令牌，或导入 CLI 已保存的令牌。",
     "table": {
@@ -1420,7 +1576,10 @@
       "gh_cli": "从 gh 导入",
       "glab_cli": "从 glab 导入",
       "bitbucket_api_token": "API 令牌（邮箱 + 令牌）",
-      "bitbucket_access_token": "工作区、项目或仓库访问令牌"
+      "bitbucket_access_token": "工作区、项目或仓库访问令牌",
+      "cafe_cli": "从 cafe 导入",
+      "src_cli": "从 src 导入",
+      "origin_cli": "使用 Origin CLI"
     },
     "scopes": {
       "github": "请使用细粒度令牌，权限为 Contents: read、Pull requests: write 和 Checks: read。",
@@ -1428,7 +1587,11 @@
       "gitea": "请使用对你要查看的仓库具有 repo 范围的令牌。",
       "forgejo": "请使用对你要查看的仓库具有 repo 范围的令牌。",
       "bitbucket": "请使用 Atlassian API 令牌（Account: read、Repositories: read、Pull requests: read and write）并配合你的 Atlassian 账户邮箱，或使用工作区、项目或仓库访问令牌（应用密码已于 2026 年 7 月停用）。",
-      "azure_devops": "请使用具有 Code: read & write 权限的个人访问令牌。"
+      "azure_devops": "请使用具有 Code: read & write 权限的个人访问令牌。",
+      "bitbucket_data_center": "请使用具有 Repository write 权限的 HTTP 访问令牌，在 Bitbucket 的 Manage account → HTTP access tokens 中创建。rein 会以该令牌所属的账户操作。",
+      "gitcafe": "请使用 Agent / CLI 模板的个人访问令牌。",
+      "cursor_origin": "使用此计算机上 Origin CLI 的登录。",
+      "tanstack_source": "私有测试版。请使用对仓库和拉取请求具有读写权限的个人访问令牌。"
     },
     "add": {
       "title": "添加账户",
@@ -1437,6 +1600,9 @@
       "baseUrl": "基础 URL",
       "baseUrlAzure": "请包含组织，例如 https://dev.azure.com/acme",
       "baseUrlBitbucket": "仅支持 bitbucket.org 上的 Bitbucket Cloud",
+      "baseUrlDataCenter": "你打开 Bitbucket 时使用的地址，包括主机后的路径，例如 https://example.com/bitbucket",
+      "baseUrlCafe": "选择添加令牌和从 CLI 导入时使用的 GitCafe 主机。",
+      "baseUrlFixed": "{{forge}} 只有这一个地址",
       "baseUrlSelfHosted": "自托管平台请指向其自身的主机",
       "baseUrlLabel": "平台基础 URL",
       "email": "Atlassian 账户邮箱",
@@ -1467,9 +1633,14 @@
     },
     "import": {
       "title": "从 CLI 导入",
-      "hint": "读取 <code>gh</code> 或 <code>glab</code> 已为当前用户保存的令牌。确认之前不会导入任何内容。",
-      "fromGh": "从 gh 导入",
-      "fromGlab": "从 glab 导入",
+      "hint": "读取平台自带 CLI 已为当前用户保存的登录。确认之前不会导入任何内容。",
+      "from": "从 {{cli}} 导入",
+      "connectOrigin": "连接 Origin CLI",
+      "originHint": "Cursor Origin 不接受令牌。请先在此计算机上运行 origin auth login，然后连接它的 CLI。",
+      "cafeHost": "GitCafe 主机",
+      "cafeTitle": "要导入 {{host}} 的 cafe 令牌吗？",
+      "originTitle": "连接 Origin CLI？",
+      "originDescription": "rein 会在此计算机上以 origin 命令当前登录的账户运行该命令，不会复制任何令牌。如果 CLI 改为以其他人登录，此账户会停止工作，直到你切换回来。",
       "confirmTitle": "导入 {{cli}} 令牌？",
       "confirmDescription": "rein 会读取 {{cli}} 为已登录用户保存的凭据，并保存在此主机上。仅在你信任这台机器时执行此操作。",
       "confirmButton": "导入令牌"
@@ -1479,6 +1650,7 @@
     "remove": {
       "title": "移除 {{forge}} 账户？",
       "description": "{{url}} 的令牌会从此主机删除。在重新添加账户之前，该主机的拉取请求将无法加载。",
+      "originDescription": "rein 将不再使用此计算机上的 Origin CLI。CLI 仍保持登录；如需退出，请运行 origin auth logout。在你重新连接之前，Cursor Origin 的拉取请求将停止加载。",
       "button": "移除账户"
     },
     "toast": {
@@ -1536,12 +1708,45 @@
     "browserAgentNote": "智能体使用的是为这台电脑打开了“浏览器”标签页的 rein 桌面应用（macOS 或 Windows）中的浏览器。在智能体的标签页中输入前，请先接管；智能体会等你交还后再继续。关闭此项会立即收回这些工具。",
     "browserAgentReach": "智能体打开的页面仍可通过指向桌面电脑自身网络的站点名称访问该网络；在 Windows 上，还可通过页面内的框架访问。",
     "browserAgentUpdate": "请在这台电脑上更新 rein，让其智能体可以使用浏览器。",
+    "browserScripts": "智能体可以运行 JavaScript",
+    "browserScriptsHint": "同时允许智能体在自己打开的标签页中运行脚本。脚本无法访问 Cookie 和存储，也不会在你接管过的标签页中运行。默认关闭。",
     "devicesSwitch": "模拟器和 Android 手机",
     "devicesHint": "在线程的“设备”标签页中查看并操作这台电脑的设备。需要这台电脑上有 adb、Android 模拟器或 Xcode。",
     "deviceAgents": "智能体可以使用设备",
-    "deviceAgentsHint": "rein 在这台电脑上运行的智能体可获得列出设备、截图、轻触、滑动和输入的工具。",
+    "deviceAgentsHint": "rein 在这台电脑上运行的智能体可获得列出、打开和关闭设备、截图、轻触、滑动和输入的工具。",
     "devicesOffNote": "关闭后会停止所有设备画面，也不再运行任何设备工具。设备本身会继续运行。",
     "devicesNotAdmin": "只有拥有管理权限的设备才能更改这些设置。",
+    "providers": {
+      "title": "云端设备和设备池",
+      "hint": "使用 Expo 的云端模拟器，或你自己运行的 Simlock 设备池。每个都需要一个访问令牌，令牌保存在这台电脑上，不会再次显示。",
+      "add": "添加",
+      "editNamed": "编辑 {{name}}",
+      "kindLabel": "类型",
+      "kind": {
+        "eas": "Expo Simulators",
+        "simlock": "Simlock 设备池"
+      },
+      "easNote": "每个会话在停止之前都会向 Expo 账户计费。需要 Expo 付费方案，以及一个令牌，其用户在项目所属账户中至少拥有 Runner 角色。rein 会在启动前询问你。",
+      "simlockNote": "智能体令牌可以在设备池的电脑上运行命令，因此请专门为这台电脑创建一个。除非设备池就在这台电脑上，否则地址必须使用 https。",
+      "project": "Expo 项目 ID",
+      "address": "https://simlock.example.com",
+      "easToken": "Expo 访问令牌",
+      "simlockToken": "Simlock 智能体令牌",
+      "tokenKeep": "留空则继续使用已保存的令牌",
+      "maxMinutes": "多久后停止（分钟）",
+      "idleMinutes": "闲置多久后停止（分钟）",
+      "slots": "同时使用的设备数",
+      "agents": "智能体可以不经询问启动会话",
+      "agentsHint": "关闭时，智能体只能使用你启动的会话。打开后，智能体可以在这些限制内启动会话，费用由你承担。",
+      "limit_other": "最长 {{count, number}} 分钟",
+      "noToken": "未保存令牌"
+    },
+    "deviceHosts": "设备主机",
+    "deviceHostsHint": "使用这台电脑可通过 SSH 连接的 Mac 或 Linux 电脑上的设备。ssh 必须无需输入密码即可连接。",
+    "deviceHostTarget": "user@host 或 SSH 别名",
+    "deviceHostName": "名称",
+    "deviceHostAdd": "添加设备主机",
+    "deviceHostRemove": "移除 {{name}}",
     "vaultSync": "同步记忆和指令（端到端加密）",
     "vaultSyncHint": "让记忆、项目和你的指令在你信任的每台电脑上保持一致。rein-connect 只保存密文。笔记在开启了记忆的电脑上同步；指令无论如何都会同步。",
     "vaultOpen": "打开",
@@ -1575,6 +1780,46 @@
     "toolsOn": "关联拉取请求、关注它们并读取对话状态。",
     "toolsOff": "不向这些会话提供 rein 工具。",
     "toolsIn": "{{harness}} 中的 rein 工具",
+    "capabilities": {
+      "title": "智能体还可以做什么",
+      "hint": "默认关闭。只有你在本机创建的对话中具有完全访问权限的轮次才能使用这些工具。还需为对应的运行器启用 rein 工具。子智能体和外部智能体无法使用。",
+      "forge_actions": {
+        "label": "操作拉取请求和 CI",
+        "hint": "智能体可以处理其对话所在仓库的拉取请求和 CI 运行，包括不经询问直接审查和合并。"
+      },
+      "thread_coordination": {
+        "label": "操作其他对话",
+        "hint": "智能体可以在本机的任何项目中读取、创建和修改顶层对话，并向其发送消息。均开启此设置的关联计算机还可以互相查看对话摘要列表。"
+      },
+      "project_management": {
+        "label": "管理项目",
+        "hint": "智能体可以注册文件夹、创建或克隆仓库、修改项目默认设置和从列表中移除项目。移除项目会保留文件。"
+      },
+      "environment_management": {
+        "label": "管理此计算机和 MCP 服务器",
+        "hint": "智能体可以修改计算机偏好设置。配对、取消关联和更改 MCP 服务器都需要你批准。你的其他电脑如果也打开此开关，可以查看这台电脑的空闲内存和 CPU。"
+      },
+      "thread_moves": {
+        "label": "移动和导入对话",
+        "hint": "智能体可以将对话移到工作树或已关联的计算机，并继续导入的对话。移动其他对话还需要访问其他对话的权限。"
+      },
+      "app_appearance": {
+        "label": "更改应用外观",
+        "hint": "智能体可以查看并更改已连接应用的主题和侧边栏。"
+      },
+      "home_widgets": {
+        "label": "管理主屏幕小组件",
+        "hint": "智能体可以发布、编辑和移除小组件。任何能看到主屏幕的人都可能看到小组件的内容。"
+      },
+      "issue_actions": {
+        "label": "处理议题",
+        "hint": "智能体可以查看、创建、评论和关联此项目的议题，并修改其状态。"
+      },
+      "workflow_actions": {
+        "label": "管理工作流",
+        "hint": "在实验室中开启工作流后，智能体可以启动和停止工作流、发送信号和编辑工作流数据。"
+      }
+    },
     "connected": "{{when}}连接",
     "lastUsed": "{{when}}使用过",
     "signInUntil": "登录有效至 {{when}}",
@@ -1742,7 +1987,90 @@
     "language": "语言",
     "languageHint": "两个字母的代码，例如 en 或 ja。留空则自动检测语言。",
     "offline": "连接到主机以查看和更改其语音输入设置。",
-    "loadFailed": "无法读取主机的语音输入设置。"
+    "loadFailed": "无法读取主机的语音输入设置。",
+    "fillers": {
+      "title": "转写结果",
+      "label": "去除语气填充音",
+      "hint": "去除“呃”“um”之类的声音，不使用模型。如果由主机转写，请在上方设置语言，以便判断哪些是填充音。仅保存在此设备上。"
+    },
+    "words": {
+      "title": "首选写法",
+      "lead": "语音输入应按你的方式书写的名称和术语，按项目保存在主机上。如果由文本生成器为主机转写，它也会收到这些词，作为可能出现的词。",
+      "project": "项目",
+      "spellings": "词语",
+      "spellingsHint": "每行一个。在 = 后列出语音输入误写成的内容。所有匹配都会被替换，因此请不要加入日常用词。",
+      "spellingsExample": "TypeScript\nPostgreSQL = post gress, postgres",
+      "noProjects": "此主机上还没有项目。",
+      "unsupported": "请更新主机上的 rein，以保存首选写法并整理转写结果。"
+    },
+    "cleanup": {
+      "title": "转写整理",
+      "lead": "你选择的模型可以在文字进入草稿之前修正标点和听错的词。主机只会发送转写文字和项目的写法，绝不发送音频。",
+      "generator": "整理方式",
+      "none": "关闭",
+      "off": "已关闭。不会向任何模型发送转写文字。",
+      "on": "无论由哪种方式转写，所有结果都会发送给此生成器。",
+      "noGenerators": "请先在 设置 → 提供方 中添加文本生成器。",
+      "model": "整理模型",
+      "modelHint": "留空则使用生成器自己的模型。"
+    },
+    "readAloud": {
+      "title": "朗读",
+      "lead": "回复下方的扬声器按钮会用此设备上的语音朗读回复，代码块会被跳过。",
+      "unsupported": "此应用无法在这里朗读。",
+      "voice": "语音",
+      "voiceHint": "“自动”会按回复的语言选择此设备上的语音。如果选择在线语音，文字会发送给该语音的提供商。",
+      "automatic": "自动",
+      "missing": "你选择的语音已不在此设备上，因此使用“自动”。",
+      "online": "{{language}} · 在线",
+      "speed": "语速",
+      "rate": "{{rate}}×",
+      "listen": "试听",
+      "stop": "停止",
+      "sample": "测试已通过。我修复了重试循环，并创建了一个拉取请求。"
+    }
+  },
+  "localSpeech": {
+    "title": "主机上的语音模型",
+    "lead": "主机可以自己把录音转成文字，音频不会发往别处。按下“下载”之前不会下载任何内容。使用模型期间，不会使用下面的生成器。",
+    "noRuntime": "主机的系统无法运行语音模型。请改用下面的生成器。",
+    "about": "{{size}} · {{languages}} 种语言 · {{license}}",
+    "inUse": "正用于此主机上的听写。",
+    "download": "下载（{{size}}）",
+    "downloadLabel": "下载 {{model}}（{{size}}）",
+    "downloading": "正在下载 {{model}}",
+    "progress": "{{received}} / {{total}}",
+    "finishing": "正在校验并解压…",
+    "cancelLabel": "取消下载 {{model}}",
+    "failed": "下载失败，相关文件已删除：{{reason}}",
+    "use": "使用",
+    "useLabel": "使用 {{model}} 听写",
+    "stop": "停止使用",
+    "stopLabel": "停止使用 {{model}} 听写",
+    "removeLabel": "移除 {{model}}",
+    "removeTitle": "移除 {{model}}？",
+    "removeBody": "这会从主机上删除该模型，并释放 {{size}}。你可以重新下载。",
+    "removePicked": "之后主机上的听写会改回生成器（如果已设置），录音会发送给它。",
+    "languageHint": "指定语言有助于识别较短的录音。",
+    "detect": "自动检测",
+    "status": "在此录音，并由主机自己用 {{model}} 转写。文字返回后音频即被删除。",
+    "statusMissing": "已选择 {{model}}，但主机上没有下载它。请在下面重新下载，或停止使用。"
+  },
+  "projectFolders": {
+    "title": "其他仓库和文件夹",
+    "hint": "把多个仓库当作一个项目使用。新对话中的智能体可以使用你在这里包含的文件夹。新的 worktree 对话会为每个可更改的仓库创建自己的副本，你可以在开始时选择。",
+    "access": {
+      "label": "智能体可以在 {{name}} 中做什么",
+      "readWrite": "可更改",
+      "readOnly": "只读"
+    },
+    "include": "用于新对话",
+    "includeLabel": "在新对话中包含 {{name}}",
+    "remove": "从此项目中移除 {{name}}",
+    "missing": "此文件夹已不存在。新会话将不包含它。",
+    "path": "要添加的文件夹",
+    "showProjects": "显示此电脑上的项目",
+    "placeholder": "~/code/web"
   },
   "projectConfig": {
     "title": "项目",
@@ -1759,6 +2087,7 @@
       "trusted_other": "已批准 · {{count}} 个操作",
       "changed": "批准后已更改",
       "untrusted": "未批准",
+      "worktreeCommands": "worktree 命令未批准",
       "olderApproved": "较早的版本仍处于已批准状态"
     },
     "baseBranch": {

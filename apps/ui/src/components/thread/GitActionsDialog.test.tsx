@@ -7,11 +7,13 @@ import { ensureNamespaces } from "@/lib/i18n";
 
 const request = vi.hoisted(() => vi.fn());
 const pushToast = vi.hoisted(() => vi.fn());
+const openExternalUrl = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request }),
   pushToast,
 }));
+vi.mock("@/lib/platform/openExternal", () => ({ openExternalUrl }));
 
 import { CreatePullRequestDialog, GitActionsDialog } from "./GitActionsDialog";
 
@@ -347,7 +349,7 @@ describe("CreatePullRequestDialog", () => {
         expect(body.base).toBe("main");
         return {
           type: "forge_pr_opened",
-          pr: { summary: { repo: REPO, number: 7 } },
+          pr: { summary: { repo: REPO, number: 7, state: "draft", draft: true } },
         };
       }
       throw new Error(`unexpected ${body.type}`);
@@ -376,6 +378,62 @@ describe("CreatePullRequestDialog", () => {
     const openCall = request.mock.calls.find(([body]) => body.type === "forge_open_pr");
     expect(openCall?.[1]).toEqual({ timeoutMs: 240_000 });
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(pushToast).toHaveBeenCalledWith({
+      title: "Opened acme/widget#7.",
+      variant: "success",
+    });
+  });
+
+  it("says when the request opened but not as the draft asked for", async () => {
+    const url = "https://git.cafe/acme/widget/pull/7";
+    respond((body) => {
+      if (body.type === "forge_detect_repo") {
+        return { type: "forge_repos", repos: [{ remote: "origin", repo: REPO }] };
+      }
+      if (body.type === "forge_open_pr") {
+        return {
+          type: "forge_pr_opened",
+          pr: {
+            summary: {
+              repo: { ...REPO, forge: "gitcafe", base_url: "https://git.cafe" },
+              number: 7,
+              state: "open",
+              draft: false,
+              web_url: url,
+            },
+          },
+        };
+      }
+      throw new Error(`unexpected ${body.type}`);
+    });
+    const onOpenChange = vi.fn();
+    const onPushed = vi.fn();
+    render(
+      <CreatePullRequestDialog
+        summary={THREAD}
+        status={STATUS}
+        open
+        onOpenChange={onOpenChange}
+        onPushed={onPushed}
+      />,
+    );
+    await screen.findByText(/acme\/widget/);
+    fireEvent.click(screen.getByRole("checkbox", { name: /Open as a draft/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Open pull request" }));
+
+    // It exists: the dialog closes and the git button looks again.
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(onPushed).toHaveBeenCalledTimes(1);
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    const toast = pushToast.mock.calls[0]?.[0];
+    expect(toast.variant).toBe("info");
+    expect(toast.title).toContain("acme/widget#7");
+    expect(toast.title).toContain("not as a draft");
+    expect(toast.description).toContain("Do not create it again");
+    expect(toast.description).toContain("GitCafe");
+    toast.action.onClick();
+    expect(openExternalUrl).toHaveBeenCalledWith(url);
+    expect(request.mock.calls.filter(([body]) => body.type === "forge_open_pr")).toHaveLength(1);
   });
 
   it("seeds the fields on open only, not when the thread title changes", async () => {

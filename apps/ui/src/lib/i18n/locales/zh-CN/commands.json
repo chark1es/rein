@@ -125,6 +125,8 @@
       "pin": "置顶对话",
       "settle": "了结对话",
       "unsettle": "取消了结",
+      "archive": "归档对话",
+      "unarchive": "从归档中恢复",
       "wake": "取消稍后提醒",
       "autoSettleNever": "此对话从不自动了结",
       "autoSettleFollow": "此对话按设置自动了结",

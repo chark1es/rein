@@ -51,6 +51,17 @@
     "title": "Nuevo hilo",
     "hostLocalOnly": "Todavía no: los hilos nuevos se ejecutan en este host",
     "notOnComputer": "Este proyecto no está en ese equipo",
+    "auto": {
+      "label": "Automático",
+      "choose": "Equipo más libre",
+      "room": "{{memory}} y {{cpu}} de CPU libres",
+      "memory": "{{memory}} libres",
+      "cpu": "{{cpu}} de CPU libre",
+      "short": "Con pocos recursos",
+      "full": "Casi sin recursos",
+      "unknown": "Carga desconocida",
+      "manual": "Solo si lo eliges"
+    },
     "noHarness": "No se detectó ningún harness",
     "detectingHarnesses": "Detectando harnesses…",
     "checkingModes": "Comprobando los modos de permisos…",
@@ -113,6 +124,15 @@
       "chatFolder": "Se ejecuta en una carpeta nueva.",
       "fixed": "Este agente siempre se ejecuta en {{path}}.",
       "plain": "Se ejecuta en {{path}}."
+    },
+    "folders": {
+      "trigger": "Carpetas: {{chosen}} de {{total}}",
+      "title": "Otras carpetas en este hilo",
+      "hint": "El repositorio del proyecto siempre participa.",
+      "worktree": "Recibe su propio worktree",
+      "inPlace": "Se usa donde está, compartida con otro trabajo",
+      "readOnly": "Solo lectura, se usa donde está",
+      "missing": "Ya no está"
     },
     "origin": {
       "title": "No se pudo empezar desde el remoto.",
@@ -198,7 +218,9 @@
     "draft": "Abrir como borrador",
     "opening": "Abriendo…",
     "open": "Abrir pull request",
-    "opened": "Se abrió {{ref}}."
+    "opened": "Se abrió {{ref}}.",
+    "openedNotDraft": "Se abrió {{ref}}, pero no como borrador.",
+    "notDraftHint": "{{forge}} no confirmó el borrador, así que el pull request puede estar listo para revisión. Ya existe. No lo crees de nuevo; conviértelo en borrador en {{forge}}."
   },
   "gitButton": {
     "group": "Acciones de git",
@@ -323,11 +345,16 @@
     "title": "Delegar en un subagente",
     "description": "El hijo obtiene su propio hilo en el ordenador que elijas e informa a este. Las aprobaciones siguen llegando a este hilo.",
     "taskPlaceholder": "Reproduce el test de autenticación que falla e informa de la condición de carrera.",
+    "childTitle": "Título",
+    "childTitlePlaceholder": "Toma el nombre de la tarea",
+    "role": "Rol",
+    "rolePlaceholder": "Revisor de seguridad",
     "notOnAccount": "Inicia sesión en rein-connect en este ordenador para delegar en otros",
     "otherNotOnAccount": "No está en tu cuenta de rein-connect",
     "hostOff": "Desactivado",
     "hostOffline": "Sin conexión",
     "noHarnesses": "Allí no hay ningún harness instalado",
+    "agentNotInstalled": "No instalado",
     "isolated": "Worktree aislado",
     "shared": "Espacio compartido",
     "maxTurns": "Turnos máx.",
@@ -340,9 +367,15 @@
     "folderNew": "Carpeta nueva allí",
     "folderLoading": "Leyendo los proyectos de {{computer}}",
     "worktreeNeedsProject": "Necesita un proyecto",
+    "worktreeFixedFolder": "Este agente trabaja en su propia carpeta",
     "permissions": "Permisos",
     "permissionsInherited": "Heredados de este hilo · {{mode}}",
-    "note": "En otro ordenador, el hijo trabaja en su copia de este repositorio (si no, en una carpeta nueva allí) con el modo de permisos de este hilo, salvo que ese ordenador lo limite. Los límites en blanco usan los valores de ese ordenador (20 turnos, 15 minutos, 50k tokens). Cancelar el hijo limpia su worktree.",
+    "permissionsChoose": "Elige los permisos",
+    "permissionsKept": "Los mensajes posteriores y los subagentes del hijo mantienen este límite.",
+    "modeUnavailable": "{{name}} no tiene ese modo",
+    "planHint": "Lee y planifica, no cambia nada",
+    "launchOlder": "Actualiza rein en {{computer}} para dar a un hijo un título, un rol o permisos más estrictos, o para ejecutarlo en un agente ACP.",
+    "note": "En otro ordenador, el hijo trabaja en su copia de este repositorio (si no, en una carpeta nueva allí) con los permisos de arriba, salvo que ese ordenador los limite. Los límites en blanco usan los valores de ese ordenador (20 turnos, 15 minutos, 50k tokens). Cancelar el hijo limpia su worktree.",
     "submit": "Delegar"
   },
   "addProject": {

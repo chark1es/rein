@@ -2229,7 +2229,19 @@ id: string, } | { "type": "probe_acp_agent",
 /**
  * Instance id to probe.
  */
-id: string, } | { "type": "list_worktrees" } | { "type": "clear_worktrees", 
+id: string, } | { "type": "list_provider_catalog" } | { "type": "list_acp_registry", 
+/**
+ * Read it again instead of answering with a list read moments ago.
+ */
+refresh: boolean, } | { "type": "plan_acp_registry_install", 
+/**
+ * Registry id.
+ */
+registry_id: string, } | { "type": "install_acp_registry_agent", 
+/**
+ * The plan's `confirmation`.
+ */
+confirmation: string, } | { "type": "list_worktrees" } | { "type": "clear_worktrees", 
 /**
  * Worktree paths to clear; `None` clears every non-active entry
  * except thread workspaces, which are only removed when named.

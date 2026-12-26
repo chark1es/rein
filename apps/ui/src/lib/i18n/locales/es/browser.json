@@ -56,6 +56,15 @@
     "lock": "{{harness}} está usando esta pestaña",
     "lockUnnamed": "El agente está usando esta pestaña"
   },
+  "dialog": {
+    "says": "La página dice: {{message}}",
+    "asks": "La página pregunta: {{message}}",
+    "leave": "La página pregunta antes de salir: {{message}}",
+    "ok": "Aceptar",
+    "cancel": "Cancelar",
+    "text": "Respuesta",
+    "waits": "El agente responde. Toma el control para responder tú."
+  },
   "empty": {
     "title": "Abre una página",
     "body": "Escribe una dirección arriba. Aquí localhost es {{computer}}, el equipo del hilo, estés donde estés.",
@@ -105,6 +114,84 @@
     "webTitle": "El navegador está en la aplicación de escritorio",
     "webBody": "Las pestañas, el selector de elementos y el acceso de agentes necesitan la aplicación de escritorio de rein en macOS o Windows. Aquí, la pestaña Vista previa lista los servidores de desarrollo de un hilo y la aplicación del teléfono los abre.",
     "openPreview": "Abrir Vista previa"
+  },
+  "server": {
+    "where": "Este navegador se ejecuta en {{computer}}.",
+    "leave": "Mostrar el navegador de esta aplicación",
+    "also": "{{computer}} también tiene su propio navegador, con tus perfiles.",
+    "show": "Mostrarlo",
+    "offer": "También puedes usar un navegador que se ejecuta en el ordenador del hilo. Activa Navegador en este ordenador en Ajustes → Labs.",
+    "noAccessTitle": "Este dispositivo no puede ver el navegador",
+    "noAccess": "El navegador de {{computer}} puede mostrar sitios en los que has iniciado sesión, así que necesita acceso al terminal. Da ese permiso a este dispositivo en Ajustes → Acceso.",
+    "connecting": "Conectando con la página…",
+    "type": "Escribe en la página. Mayús y Escape a la vez salen de ella.",
+    "recording": "El agente está grabando esta pestaña",
+    "inProfile": "En el perfil {{name}}. Los sitios en los que inicies sesión aquí la conservan.",
+    "openIn": "Abrir en",
+    "private": "Una pestaña privada",
+    "openHome": "Abrir su página de inicio",
+    "privateHint": "Una pestaña privada no conserva nada al cerrarse.",
+    "profileHint": "Este perfil guarda sus propias sesiones en ese ordenador, aparte de cualquier otro navegador.",
+    "dismiss": "Descartar",
+    "ended": {
+      "turned_off": "Se desactivó el navegador de este ordenador.",
+      "tab_closed": "Esta pestaña se cerró.",
+      "browser_gone": "El navegador se detuvo. Abre la página de nuevo."
+    },
+    "settings": {
+      "title": "Navegador en este ordenador",
+      "hint": "Ejecuta un navegador en este ordenador y muéstralo en la pestaña Navegador de cualquier aplicación con acceso al terminal. Sus agentes lo usan cuando ninguna aplicación de escritorio tiene un navegador abierto.",
+      "missing": "No se encontró Chromium, Chrome ni Edge en este ordenador. Instala uno y vuelve a abrir esta página.",
+      "unsupported": "Este ordenador usa Windows. Usa allí la pestaña Navegador de la aplicación de escritorio de rein.",
+      "noRecorder": "Instala ffmpeg en este ordenador para que los agentes puedan grabar pestañas de este navegador.",
+      "profiles": "Perfiles",
+      "profilesHint": "Un perfil empieza vacío y conserva las sesiones que inicies en sus pestañas. Nunca toma cookies ni contraseñas de otro navegador.",
+      "add": "Añadir un perfil",
+      "name": "Nombre",
+      "language": "Idioma",
+      "timeZone": "Zona horaria",
+      "homePage": "Página de inicio",
+      "appearance": "Aspecto de las páginas",
+      "schemes": {
+        "system": "Como el sistema",
+        "light": "Claro",
+        "dark": "Oscuro"
+      },
+      "agents": "Los agentes pueden usar el perfil {{name}}",
+      "agentsOn": "Los agentes pueden abrir pestañas en él y actuar como tú en los sitios donde iniciaste sesión.",
+      "agentsOff": "Solo lo usas tú.",
+      "edit": "Editar el perfil {{name}}",
+      "delete": "Eliminar el perfil {{name}}",
+      "deleteAsk": "¿Eliminar {{name}}? Sus pestañas se cierran y sus sesiones se borran de este ordenador.",
+      "file": {
+        "button": "Archivo de preferencias",
+        "open": "Archivo de preferencias del perfil {{name}}",
+        "hint": "El archivo contiene solo las tres preferencias de abajo. Nunca contiene el nombre, la página de inicio, las sesiones, las cookies ni las contraseñas.",
+        "setting": "Preferencia",
+        "now": "Ahora",
+        "after": "Tras importar",
+        "own": "La del ordenador",
+        "export": "Exportar",
+        "import": "Importar desde un archivo…",
+        "confirm": "Importar preferencias",
+        "ask": "¿Importar estas preferencias en {{name}}? Las pestañas nuevas usarán la apariencia y la zona horaria. Cierra todas las pestañas de este perfil para aplicar el idioma. Su nombre, página de inicio, acceso de agentes y sesiones no cambian.",
+        "same": "{{name}} ya tiene estas preferencias. No hay nada que importar.",
+        "problems": {
+          "tooLarge": "Este archivo ocupa más de 4 KB, así que no se abrió. Elige un archivo de preferencias exportado desde rein.",
+          "unreadable": "No se pudo leer este archivo. Elígelo de nuevo.",
+          "notJson": "Este archivo no es JSON válido. No se cambió nada.",
+          "notPreferences": "Este no es un archivo de preferencias del navegador de rein. No se cambió nada.",
+          "newer": "Este archivo es de una versión más reciente de rein. Actualiza esta aplicación e impórtalo de nuevo.",
+          "extra": "Este archivo contiene algo más que aspecto, idioma y zona horaria, así que no se usó nada de él.",
+          "missing": "Este archivo debe tener un aspecto, un idioma y una zona horaria. No se cambió nada.",
+          "badAppearance": "El aspecto de este archivo debe ser system, light o dark. No se cambió nada.",
+          "badLanguage": "El idioma de este archivo debe ser un código como en-GB, o null. No se cambió nada.",
+          "badTimeZone": "La zona horaria de este archivo debe ser un nombre como Europe/Berlin, o null. No se cambió nada.",
+          "exportFailed": "No se pudo guardar el archivo. Inténtalo de nuevo."
+        }
+      },
+      "note": "Desactivado de forma predeterminada. Al desactivarlo se cierran todas las pestañas. Los agentes también necesitan Acceso de agentes al navegador, y solo llegan a los servidores que inició su propio hilo."
+    }
   },
   "demo": {
     "title": "Una página de demostración",

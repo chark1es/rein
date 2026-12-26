@@ -1,0 +1,332 @@
+import { PencilIcon, SmilePlusIcon } from "lucide-react";
+import { type CSSProperties, type ReactNode, useId, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import { ForgeMarkdown } from "@/components/thread/ForgeMarkdown";
+import { Menu, MenuCheckboxItem, MenuContent, MenuTrigger } from "@/components/ui/menu";
+import type { ForgePrSubject, ForgePrWrite, ForgeReaction, ForgeTextEdit } from "@/gen";
+import { formatNumber } from "@/lib/i18n";
+import { pushToast } from "@/lib/store/appStore";
+import { cn } from "@/lib/utils";
+import { errorText, isConflict, type PrDiscussion } from "./usePrDiscussion";
+import "./discussion.css";
+
+const EMOJI: Record<ForgeReaction, string> = {
+  thumbs_up: "👍",
+  thumbs_down: "👎",
+  laugh: "😄",
+  hooray: "🎉",
+  confused: "😕",
+  heart: "❤️",
+  rocket: "🚀",
+  eyes: "👀",
+};
+const REACTIONS = Object.keys(EMOJI) as ForgeReaction[];
+
+const PULL_REQUEST: ForgePrSubject = { type: "pull_request" };
+const focusOnMount = (element: HTMLElement | null) => element?.focus();
+
+/**
+ * An editor in place of the text it changes.
+ *
+ * It saves over the text it was opened with. When the forge has another one by
+ * then, nothing is saved: that text is shown, and only a second save, made
+ * after seeing it, replaces it. What was typed is kept until it is saved.
+ */
+function TextEditor({
+  label,
+  text,
+  line = false,
+  mayBeEmpty = false,
+  save,
+  latest,
+  onClose,
+}: {
+  label: string;
+  text: string;
+  /** One line, for a title. */
+  line?: boolean;
+  mayBeEmpty?: boolean;
+  save: (edit: ForgeTextEdit) => Promise<unknown>;
+  latest: () => Promise<string | null>;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation(["pullRequests", "common"]);
+  const [before, setBefore] = useState(text);
+  const [draft, setDraft] = useState(text);
+  const [theirs, setTheirs] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const errorId = useId();
+  const ready = !busy && (mayBeEmpty || draft.trim() !== "");
+
+  const submit = async () => {
+    if (!ready) return;
+    // A text area turns CRLF into LF, which is no change anyone made.
+    if (draft === before.replaceAll("\r\n", "\n")) {
+      onClose();
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await save({ before, after: draft });
+      onClose();
+    } catch (cause) {
+      const now = isConflict(cause) ? await latest() : null;
+      if (now !== null && now !== before) {
+        setBefore(now);
+        setTheirs(now);
+        setError(t("discussion.changedMeanwhile"));
+      } else {
+        setError(errorText(cause));
+      }
+      setBusy(false);
+    }
+  };
+
+  const field = {
+    className: "q-input",
+    ref: focusOnMount,
+    "aria-label": label,
+    "aria-invalid": error !== null || undefined,
+    "aria-describedby": error ? errorId : undefined,
+    value: draft,
+    readOnly: busy,
+  };
+  return (
+    <div className="q-cmt-reply q-dsc-edit">
+      {line ? (
+        <input
+          {...field}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "Enter") {
+              event.preventDefault();
+              void submit();
+            } else if (event.key === "Escape" && !busy) {
+              onClose();
+            }
+          }}
+        />
+      ) : (
+        <textarea
+          {...field}
+          rows={Math.min(16, Math.max(4, draft.split("\n").length + 1))}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (
+              event.key === "Enter" &&
+              (event.metaKey || event.ctrlKey) &&
+              !event.nativeEvent.isComposing
+            ) {
+              event.preventDefault();
+              void submit();
+            }
+          }}
+        />
+      )}
+      {error ? (
+        <p id={errorId} className="q-field-error q-danger" role="alert">
+          {error}
+        </p>
+      ) : null}
+      {theirs !== null ? (
+        <blockquote className="q-dsc-theirs">
+          {theirs === "" ? t("conversation.noDescription") : theirs}
+        </blockquote>
+      ) : null}
+      <div className="q-cmt-a">
+        <button
+          type="button"
+          className="q-btn primary"
+          disabled={!ready}
+          onClick={() => void submit()}
+        >
+          {busy
+            ? t("discussion.saving")
+            : theirs === null
+              ? t("common:save")
+              : t("discussion.replace")}
+        </button>
+        <button type="button" className="q-btn ghost" disabled={busy} onClick={onClose}>
+          {t("common:cancel")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** The reactions on one subject, and a way to add one. */
+function Reactions({ discussion, subject }: { discussion: PrDiscussion; subject: ForgePrSubject }) {
+  const { t } = useTranslation("pullRequests");
+  const [busy, setBusy] = useState<ForgeReaction | null>(null);
+  const tools = discussion.subject(subject);
+  if (!tools) return null;
+
+  const mine = (reaction: ForgeReaction) =>
+    tools.reactions.some((item) => item.reaction === reaction && item.mine);
+  const toggle = async (reaction: ForgeReaction) => {
+    if (busy) return;
+    setBusy(reaction);
+    try {
+      await discussion.write({ type: "react", subject, reaction, on: !mine(reaction) });
+    } catch (cause) {
+      pushToast({
+        title: t("discussion.reactFailed"),
+        description: errorText(cause),
+        variant: "error",
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <>
+      {tools.reactions.map(({ reaction, count, mine }) => (
+        <button
+          key={reaction}
+          type="button"
+          className={cn("q-dsc-reaction", mine && "mine")}
+          aria-pressed={mine}
+          aria-label={t("discussion.reactionCount", {
+            name: t(`discussion.reactions.${reaction}`),
+            total: formatNumber(count),
+          })}
+          aria-busy={busy === reaction || undefined}
+          disabled={!tools.can_react || busy !== null}
+          onClick={() => void toggle(reaction)}
+        >
+          <span aria-hidden>{EMOJI[reaction]}</span>
+          <span className="q-num">{formatNumber(count)}</span>
+        </button>
+      ))}
+      {tools.can_react ? (
+        <Menu>
+          <MenuTrigger
+            className="q-ibtn"
+            aria-label={t("discussion.addReaction")}
+            disabled={busy !== null}
+          >
+            <SmilePlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          </MenuTrigger>
+          <MenuContent align="start">
+            {REACTIONS.map((reaction) => (
+              <MenuCheckboxItem
+                key={reaction}
+                checked={mine(reaction)}
+                closeOnSelect
+                onCheckedChange={() => void toggle(reaction)}
+              >
+                <span aria-hidden>{EMOJI[reaction]}</span> {t(`discussion.reactions.${reaction}`)}
+              </MenuCheckboxItem>
+            ))}
+          </MenuContent>
+        </Menu>
+      ) : null}
+    </>
+  );
+}
+
+/** The description or a comment, with what the account can do to it. */
+export function SubjectText({
+  discussion,
+  subject,
+  text,
+  empty,
+}: {
+  discussion: PrDiscussion;
+  subject: ForgePrSubject;
+  text: string;
+  /** Shown when there is no text. */
+  empty?: ReactNode;
+}) {
+  const { t } = useTranslation("pullRequests");
+  const [editing, setEditing] = useState(false);
+  const tools = discussion.subject(subject);
+  const pullRequest = subject.type === "pull_request";
+
+  if (editing) {
+    const change = (edit: ForgeTextEdit): ForgePrWrite =>
+      subject.type === "pull_request"
+        ? { type: "edit", title: null, body: edit }
+        : { type: "edit_comment", subject, text: edit };
+    return (
+      <TextEditor
+        label={t(pullRequest ? "discussion.description" : "discussion.commentText")}
+        text={text}
+        mayBeEmpty={pullRequest}
+        save={(edit) => discussion.write(change(edit))}
+        latest={() => discussion.latest(subject, "body")}
+        onClose={() => setEditing(false)}
+      />
+    );
+  }
+  return (
+    <>
+      {text ? <ForgeMarkdown text={text} /> : (empty ?? null)}
+      {tools && (tools.can_edit || tools.can_react || tools.reactions.length > 0) ? (
+        <div className="q-dsc-tools">
+          <Reactions discussion={discussion} subject={subject} />
+          {tools.can_edit ? (
+            <button
+              type="button"
+              className="q-ibtn"
+              aria-label={t(pullRequest ? "discussion.editDescription" : "discussion.editComment")}
+              onClick={() => setEditing(true)}
+            >
+              <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+/** The page's heading, which turns into a field when the title is edited. */
+export function SubjectTitle({
+  discussion,
+  title,
+  number,
+  style,
+}: {
+  discussion: PrDiscussion;
+  title: string;
+  number: number;
+  style?: CSSProperties | undefined;
+}) {
+  const { t } = useTranslation("pullRequests");
+  const [editing, setEditing] = useState(false);
+  if (editing) {
+    return (
+      <TextEditor
+        label={t("discussion.title")}
+        text={title}
+        line
+        save={(edit) => discussion.write({ type: "edit", title: edit, body: null })}
+        latest={() => discussion.latest(PULL_REQUEST, "title")}
+        onClose={() => setEditing(false)}
+      />
+    );
+  }
+  return (
+    <div className="q-dsc-title">
+      <h1 style={style}>
+        {title} <span className="q-faint font-normal">#{number}</span>
+      </h1>
+      {discussion.subject(PULL_REQUEST)?.can_edit ? (
+        <button
+          type="button"
+          className="q-ibtn"
+          aria-label={t("discussion.editTitle")}
+          onClick={() => setEditing(true)}
+        >
+          <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        </button>
+      ) : null}
+    </div>
+  );
+}

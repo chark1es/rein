@@ -272,3 +272,18 @@ resuming their conversations.
   serve on a port too, as a cgroup or a Windows job would (ADR-203). A dev server you may
   still be previewing stays up because the idle reaper keeps a session whose agent has one
   listening (for up to a day), not because the launch's end spares it.
+
+## Free memory and CPU for choosing a computer
+
+The same sampler keeps its last reading for two readers, and asking starts no new one:
+
+- **Your apps** send `get_machine_capacity` (scope `view`) to choose where a new thread starts
+  ([computers.md](computers.md#choosing-the-computer-by-free-memory-and-cpu)). A daemon that answers
+  it says so in its load state (`answers_capacity`); an app never sends it to an older one.
+- **Agents on another of your computers** use the peer request `machine_load`, only while
+  **Settings → Sharing & access** lets agents manage computers on both
+  ([mcp.md](mcp.md)).
+
+Both get whole-machine figures and the age of the reading, never the agents a warning names. Past
+one minute the reading counts as unknown. macOS gives no amount of available memory and Windows no
+CPU load; that figure is then absent and counts as middling.

@@ -1,0 +1,52 @@
+{
+  "window": {
+    "open": "在新窗口中打开",
+    "openFailed": "无法打开窗口",
+    "openFailedBody": "对话仍在此处打开。请稍后重试。",
+    "noDraft": "请在主窗口中新建对话",
+    "awayLabel": "对话窗口",
+    "awayTitle": "没有打开的对话",
+    "awayBody": "此窗口只显示一个对话。",
+    "awayAction": "显示对话",
+    "waitingTitle": "正在等待电脑",
+    "waitingBody": "电脑连接后，对话就会打开。"
+  },
+  "timeline": {
+    "label": "此对话的回合",
+    "previous": "上一回合",
+    "next": "下一回合",
+    "earlier": "加载更早的回合",
+    "turn": "第 {{number}} 回合",
+    "turns": "第 {{first}} 至 {{last}} 回合",
+    "about": "{{where}}：{{prompt}}"
+  },
+  "promptLink": {
+    "title": "使用这个提示词？",
+    "description": "一个链接请求填写新对话。请先阅读提示词。在你按下“开始”之前，不会发送任何内容。",
+    "prompt": "提示词",
+    "cleaned": "已从此提示词中移除不可见字符。",
+    "repo": "仓库",
+    "model": "模型",
+    "modelOn": "{{harness}} 上的 {{model}}",
+    "openIn": "打开位置",
+    "pickProject": "选择项目",
+    "noProject": "无项目",
+    "looking": "正在查找你的项目…",
+    "noMatch": "没有项目能明确对应 {{repo}}。请选择在哪里打开提示词。rein 不会克隆或添加任何内容。",
+    "open": "打开草稿",
+    "noDraft": "无法打开草稿。请检查电脑是否已连接。",
+    "noHarness": "此电脑上没有 {{harness}}。草稿保留原来的选择。",
+    "noModel": "无法选择 {{model}}。草稿保留当前模型。",
+    "badTitle": "无法使用此提示词链接",
+    "bad": {
+      "damaged": "链接不完整或已损坏。请索取新的链接。",
+      "empty": "链接中没有提示词。",
+      "tooLong": "链接过长。提示词链接最多包含 {{max}} 个字符。"
+    },
+    "copy": "复制提示词链接",
+    "copied": "已复制提示词链接",
+    "copiedBody": "其中包含提示词、仓库、harness 和所选模型，不包含文件和引用。",
+    "copyTooLong": "此提示词过长，无法放入链接",
+    "copyFailed": "无法复制链接"
+  }
+}

@@ -20,10 +20,13 @@
  * - put only the non-secret `?daemon=` on the URL; the token stays in the
  *   secret store and an in-memory cache that `lib/client/config.ts` reads;
  * - open the thread a tapped alert names, cold or warm;
+ * - offer a `rein://new-thread?prompt=…` link for review (`features/promptLinks`);
  * - make `env(safe-area-inset-*)` available by forcing `viewport-fit=cover`.
  */
 
 import { isDemoMode } from "@/features/demo/demoMode";
+import { offerPromptLink } from "@/features/promptLinks/offers";
+import { isPromptLink } from "@/features/promptLinks/promptLink";
 import { clearActiveRemote, readActiveRemote } from "@/features/remote/active";
 import {
   type DirectPairing,
@@ -282,10 +285,12 @@ export async function commitPairing(
 /**
  * Whether acting on a link changes stored state, so a new process must not
  * replay it either. Opening a thread changes nothing: the next alert for the
- * same thread, tapped after the app was closed, has to open it again.
+ * same thread, tapped after the app was closed, has to open it again. Nor
+ * does a prompt link: it only shows a review, and a shared link may be opened
+ * again another day.
  */
 function isDurableLink(raw: string): boolean {
-  return parseThreadUrl(raw) === null;
+  return parseThreadUrl(raw) === null && !isPromptLink(raw);
 }
 
 /**
@@ -610,6 +615,8 @@ async function boot(): Promise<void> {
   // ran first, so the link this reads is handled like any other tap.
   coldStartThread(links);
   await openPendingPushTap();
+  // Shown for review once the shell has rendered; nothing is filled in here.
+  for (const raw of links) offerPromptLink(raw);
 
   // Demo mode (ADR-069) runs on sample data: no pairing is read or stored, so
   // nothing from it can reach the real session.
@@ -702,6 +709,7 @@ function watchDeepLinks(): void {
           openThreadLink(thread);
           return;
         }
+        if (offerPromptLink(raw)) return;
         // The demo stores no pairing; leaving it is the way to pair for real.
         if (isDemoMode()) continue;
         // Sign-in callbacks are handed to the remote store inside

@@ -56,6 +56,15 @@
     "lock": "{{harness}} 正在使用此标签页",
     "lockUnnamed": "智能体正在使用此标签页"
   },
+  "dialog": {
+    "says": "页面提示：{{message}}",
+    "asks": "页面询问：{{message}}",
+    "leave": "离开页面前的询问：{{message}}",
+    "ok": "确定",
+    "cancel": "取消",
+    "text": "回答",
+    "waits": "由智能体回答。如需自己回答，请先接管。"
+  },
   "empty": {
     "title": "打开一个页面",
     "body": "在上方输入地址。这里的 localhost 指的是该线程所在的电脑 {{computer}}，无论你在哪里。",
@@ -105,6 +114,84 @@
     "webTitle": "浏览器在桌面应用中",
     "webBody": "标签页、元素选取和智能体访问需要 macOS 或 Windows 上的 rein 桌面应用。在这里，“预览”标签页会列出线程的开发服务器，手机应用可以打开它们。",
     "openPreview": "打开预览"
+  },
+  "server": {
+    "where": "此浏览器在 {{computer}} 上运行。",
+    "leave": "显示此应用的浏览器",
+    "also": "{{computer}} 也有自己的浏览器，其中有你的配置文件。",
+    "show": "显示",
+    "offer": "你也可以使用在线程所在电脑上运行的浏览器。请在“设置 → Labs”中打开“这台电脑上的浏览器”。",
+    "noAccessTitle": "此设备无法查看该浏览器",
+    "noAccess": "{{computer}} 上的浏览器可能会显示你已登录的网站，因此需要终端权限。请在“设置 → 访问”中为此设备授予该权限。",
+    "connecting": "正在连接页面…",
+    "type": "在页面中输入。同时按 Shift 和 Escape 可离开。",
+    "recording": "智能体正在录制此标签页",
+    "inProfile": "位于配置文件 {{name}} 中。你在这里登录的网站会保持登录。",
+    "openIn": "打开方式",
+    "private": "无痕标签页",
+    "openHome": "打开其主页",
+    "privateHint": "无痕标签页关闭后不保留任何内容。",
+    "profileHint": "此配置文件把自己的登录状态保存在那台电脑上，与其他浏览器分开。",
+    "dismiss": "关闭",
+    "ended": {
+      "turned_off": "这台电脑上的浏览器已关闭。",
+      "tab_closed": "此标签页已关闭。",
+      "browser_gone": "浏览器已停止。请重新打开页面。"
+    },
+    "settings": {
+      "title": "这台电脑上的浏览器",
+      "hint": "在这台电脑上运行浏览器，并在任何拥有终端权限的应用的“浏览器”标签页中显示。没有桌面应用打开浏览器时，智能体会使用它。",
+      "missing": "这台电脑上未找到 Chromium、Chrome 或 Edge。请安装其中之一，然后重新打开此页面。",
+      "unsupported": "这台电脑运行 Windows。请在那台电脑上使用 rein 桌面应用的“浏览器”标签页。",
+      "noRecorder": "在这台电脑上安装 ffmpeg 后，智能体即可录制此浏览器的标签页。",
+      "profiles": "配置文件",
+      "profilesHint": "配置文件一开始是空的，会保留你在其标签页中登录的网站。它绝不会从其他浏览器获取 Cookie 或密码。",
+      "add": "添加配置文件",
+      "name": "名称",
+      "language": "语言",
+      "timeZone": "时区",
+      "homePage": "主页",
+      "appearance": "页面外观",
+      "schemes": {
+        "system": "跟随系统",
+        "light": "浅色",
+        "dark": "深色"
+      },
+      "agents": "智能体可以使用配置文件 {{name}}",
+      "agentsOn": "智能体可以在其中打开标签页，并在你已登录的网站上以你的身份操作。",
+      "agentsOff": "只有你使用它。",
+      "edit": "编辑配置文件 {{name}}",
+      "delete": "删除配置文件 {{name}}",
+      "deleteAsk": "要删除 {{name}} 吗？其标签页会关闭，登录状态也会从这台电脑上删除。",
+      "file": {
+        "button": "偏好文件",
+        "open": "配置文件 {{name}} 的偏好文件",
+        "hint": "该文件只包含下面三项偏好，绝不包含名称、主页、登录状态、Cookie 或密码。",
+        "setting": "偏好",
+        "now": "当前",
+        "after": "导入后",
+        "own": "跟随电脑",
+        "export": "导出",
+        "import": "从文件导入…",
+        "confirm": "导入偏好",
+        "ask": "要将这些偏好导入 {{name}} 吗？新标签页将使用导入的外观和时区。请关闭此配置中的所有标签页以使语言更改生效。其名称、主页、智能体权限和登录状态保持不变。",
+        "same": "{{name}} 已经是这些偏好，无需导入。",
+        "problems": {
+          "tooLarge": "此文件超过 4 KB，因此没有打开。请选择从 rein 导出的偏好文件。",
+          "unreadable": "无法读取此文件。请重新选择。",
+          "notJson": "此文件不是有效的 JSON。未做任何更改。",
+          "notPreferences": "这不是 rein 的浏览器偏好文件。未做任何更改。",
+          "newer": "此文件来自更新版本的 rein。请更新此应用，然后重新导入。",
+          "extra": "此文件包含外观、语言和时区以外的内容，因此完全没有使用。",
+          "missing": "此文件必须包含外观、语言和时区。未做任何更改。",
+          "badAppearance": "此文件中的外观必须是 system、light 或 dark。未做任何更改。",
+          "badLanguage": "此文件中的语言必须是 en-GB 这样的代码，或 null。未做任何更改。",
+          "badTimeZone": "此文件中的时区必须是 Europe/Berlin 这样的名称，或 null。未做任何更改。",
+          "exportFailed": "无法保存文件。请重试。"
+        }
+      },
+      "note": "默认关闭。关闭此项会关闭所有标签页。智能体还需要“智能体浏览器访问”，并且只能访问其所在线程启动的服务器。"
+    }
   },
   "demo": {
     "title": "演示页面",

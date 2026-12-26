@@ -304,6 +304,15 @@ describe("every computer at once (ADR-115)", () => {
     await settle();
   });
 
+  it("has an archive when any connected computer does, whichever is in front", () => {
+    expect(store.anyThreadArchive()).toBe(false);
+    store.patchMachine(LAPTOP, () => ({ threadLifecycle: 6 }));
+    expect(store.threadArchiveFor("t_1")).toBe(false);
+    expect(store.anyThreadArchive()).toBe(true);
+    store.focusMachine(LAPTOP);
+    expect(store.anyThreadArchive()).toBe(true);
+  });
+
   it("keeps the immediate retry snapshot when focusing a parked computer", () => {
     const app = clientNamed("laptop");
     const parked = { ...online(), status: "degraded", nextRetryAt: Date.now() + 180_000 };

@@ -163,6 +163,12 @@ pub struct HostLoad {
     /// each and marks rows with it.
     #[serde(default)]
     pub agents_by: LoadMeasure,
+    /// Whether the daemon answers [`crate::ClientRequest::GetMachineCapacity`].
+    /// An older daemon omits it (`false`) and cannot parse that request, so a
+    /// client does not send it there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub answers_capacity: bool,
 }
 
 impl HostLoad {
@@ -181,9 +187,122 @@ impl HostLoad {
     }
 }
 
+/// The oldest a [`MachineCapacity`] may be and still describe its machine.
+/// A daemon samples every few seconds, so an older one means its sampler is
+/// stuck (a network volume that does not answer) or the answer waited.
+pub const CAPACITY_STALE_MS: u64 = 60_000;
+
+/// How much room a machine has for more work, for choosing where to start it.
+///
+/// Totals for the whole machine only: it names no process, agent, thread,
+/// folder or volume. A figure the platform cannot read is absent (macOS
+/// gives no available memory, Windows no CPU load), and its level then says
+/// what is known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct MachineCapacity {
+    /// How long ago the machine was read, in milliseconds, when this was
+    /// answered. An age and not a time, so two clocks need not agree.
+    #[ts(type = "number")]
+    pub age_ms: u64,
+    /// How short memory is, as the load warnings say it.
+    #[serde(default)]
+    pub memory: LoadLevel,
+    /// How short disk space is.
+    #[serde(default)]
+    pub disk: LoadLevel,
+    /// How overloaded the CPUs are.
+    #[serde(default)]
+    pub cpu: LoadLevel,
+    /// Memory available to new work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub memory_available_bytes: Option<u64>,
+    /// All of the memory work here can use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub memory_total_bytes: Option<u64>,
+    /// CPU cores work here can use; a quota can make it a fraction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cpu_cores: Option<f32>,
+    /// The one-minute load average divided by those cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cpu_load_per_core: Option<f32>,
+    /// The share of CPU time that was idle, from 0 to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cpu_idle: Option<f32>,
+}
+
+impl MachineCapacity {
+    /// Whether it is too old to describe the machine now.
+    pub fn is_stale(&self) -> bool {
+        self.age_ms > CAPACITY_STALE_MS
+    }
+
+    /// The worst level of any kind.
+    pub fn worst(&self) -> LoadLevel {
+        self.memory.max(self.disk).max(self.cpu)
+    }
+
+    /// Cores not in use: the lower of what the load average and the idle
+    /// time say, since either alone misses a kind of busy.
+    pub fn free_cores(&self) -> Option<f32> {
+        let cores = self.cpu_cores?;
+        let by_load = self.cpu_load_per_core.map(|load| cores * (1.0 - load));
+        let by_idle = self.cpu_idle.map(|idle| cores * idle);
+        let free = match (by_load, by_idle) {
+            (Some(load), Some(idle)) => load.min(idle),
+            (Some(free), None) | (None, Some(free)) => free,
+            (None, None) => return None,
+        };
+        Some(free.clamp(0.0, cores.max(0.0)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_cores_take_the_busier_of_the_two_readings() {
+        let capacity = |load, idle| MachineCapacity {
+            cpu_cores: Some(8.0),
+            cpu_load_per_core: load,
+            cpu_idle: idle,
+            ..MachineCapacity::default()
+        };
+        assert_eq!(capacity(Some(0.25), Some(0.5)).free_cores(), Some(4.0));
+        assert_eq!(capacity(Some(0.75), Some(0.9)).free_cores(), Some(2.0));
+        assert_eq!(capacity(Some(0.5), None).free_cores(), Some(4.0));
+        // More work than cores is no room, never a negative amount.
+        assert_eq!(capacity(Some(3.0), None).free_cores(), Some(0.0));
+        assert_eq!(capacity(None, None).free_cores(), None);
+    }
+
+    #[test]
+    fn an_old_or_partial_capacity_still_reads() {
+        let partial: MachineCapacity =
+            serde_json::from_str(r#"{"age_ms": 60001, "memory": "severe", "later": 1}"#)
+                .expect("readable");
+        assert!(partial.is_stale());
+        assert_eq!(partial.worst(), LoadLevel::Severe);
+        assert_eq!(partial.memory_available_bytes, None);
+        assert!(
+            !MachineCapacity {
+                age_ms: CAPACITY_STALE_MS,
+                ..partial
+            }
+            .is_stale()
+        );
+    }
+
+    #[test]
+    fn only_a_daemon_that_answers_capacity_says_so() {
+        let calm = serde_json::to_value(HostLoad::default()).expect("serialize");
+        assert!(calm.get("answers_capacity").is_none());
+    }
 
     #[test]
     fn a_calm_load_serializes_small_and_reads_back_from_nothing() {

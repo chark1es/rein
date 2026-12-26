@@ -62,6 +62,11 @@ const stored = storedSetting<ThreadRowLayout>({
 
 let layout: ThreadRowLayout = stored.get();
 
+/** What rows show now, a choice storage refused included. */
+export function getThreadRowLayout(): ThreadRowLayout {
+  return layout;
+}
+
 export function setThreadRowItem(item: ThreadRowItem, shown: boolean): void {
   // A refused write still applies for this session.
   stored.update((latest) => ({ ...latest, [item]: shown }));

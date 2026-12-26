@@ -40,6 +40,7 @@ pub mod acp_agents;
 #[cfg(unix)]
 pub(crate) mod agent_ledger;
 pub mod alerts;
+pub mod app_appearance;
 pub mod auth;
 pub mod blobs;
 pub mod browser_agent;
@@ -65,17 +66,22 @@ pub mod harness_models;
 pub mod harness_setup;
 pub mod harness_versions;
 pub mod harnesses;
+pub mod home_widgets;
 pub mod host_load;
 pub mod host_update;
 pub mod hosts;
+pub mod html_tools;
 pub mod import;
 pub mod instructions;
 pub mod issue_links;
+pub mod jira;
 pub mod journal;
 pub mod legacy;
 pub mod linear;
 pub mod local_servers;
+pub mod local_speech;
 pub mod machine_appearance;
+pub mod managed_policy;
 pub mod mcp;
 pub mod mcp_peers;
 pub mod mcp_server;
@@ -85,6 +91,7 @@ pub mod network_access;
 pub mod pr_links;
 pub mod process_tree;
 pub mod project_config;
+pub mod project_folders;
 pub mod projects;
 pub mod provider_switch;
 pub mod remote;
@@ -94,10 +101,12 @@ pub(crate) mod scrubbed_session;
 pub mod secret_requests;
 pub mod secrets;
 pub mod server;
+pub mod server_browser;
 pub mod service;
 pub mod ssh_pair;
 pub mod subagents;
 pub mod supervisor;
+pub(crate) mod telemetry;
 pub mod terminal;
 pub mod text_generation;
 pub mod thread_lifecycle;
@@ -173,6 +182,7 @@ pub fn init_tracing(log_level: &str) {
     let _ = tracing_subscriber::registry()
         .with(frame_ceiling())
         .with(tracing_subscriber::fmt::layer().with_filter(log_filter(log_level)))
+        .with(telemetry::log_layer())
         .try_init();
 }
 
@@ -227,6 +237,7 @@ pub fn init_tracing_to(log_level: &str, log_file: Option<&std::path::Path>) -> O
                 .with_writer(std::sync::Mutex::new(log))
                 .with_filter(log_filter(log_level)),
         )
+        .with(telemetry::log_layer())
         .try_init();
     note
 }
@@ -358,6 +369,13 @@ pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
     match command {
         Command::Serve => daemon::serve(config).await,
         Command::RestartWatch(args) => host_update::in_place::watch_main(args).await,
+        Command::DeviceCli { target, args } => {
+            match devices::agent_cli::run(&target, &args).await {
+                // The call's own exit code, so an agent's script can use it.
+                Ok(code) => std::process::exit(code),
+                Err(error) => anyhow::bail!("{error}"),
+            }
+        }
         Command::Token { rotate } => {
             let tokens = TokenStore::new(&config.data_dir);
             let token = if rotate {
@@ -437,6 +455,7 @@ pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
             println!("{}", workflows::cli::run(&config, command).await?);
             Ok(())
         }
+        Command::Control(command) => cli::control::run(&config, command).await,
         Command::Update {
             check,
             version,
@@ -867,6 +886,14 @@ fn direct_pair(
     // A direct QR points at the network listener; without it the address would
     // be a dead end. Say so instead of printing an unusable QR.
     if !config.network_access_enabled() {
+        let policy = managed_policy::current();
+        let access = managed_policy::network_access(&policy, || None);
+        if access.locked && !access.enabled {
+            anyhow::bail!(
+                "direct pairing is disabled: {}",
+                policy.locked_message("network.access")
+            );
+        }
         anyhow::bail!(
             "network access is off, so no device can reach this daemon directly; \
              run `reind serve --network-access on` (or enable it in Settings → Remote), then retry"

@@ -290,6 +290,18 @@ pub fn fingerprint(block: &str) -> String {
 }
 
 impl Composed {
+    /// Adds a block about this one session (its project folders) after rein
+    /// core, in both forms, so a changed or dropped one is sent like any
+    /// other change.
+    pub fn append(&mut self, note: &str) {
+        for text in [&mut self.block, &mut self.explicit] {
+            text.push('\n');
+            text.push_str(note);
+        }
+        self.fp = fingerprint(&self.block);
+        self.meaningful = true;
+    }
+
     /// The `<rein_instructions_update>` that replaces whatever the
     /// conversation was given before: every layer, an empty one explicit,
     /// and rein core.

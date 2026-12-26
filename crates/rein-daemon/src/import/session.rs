@@ -1,0 +1,487 @@
+//! Importing one saved conversation for an agent.
+//!
+//! The person's import works on whole projects. An agent asked to continue one
+//! conversation must not bring in the others, so this finds a single
+//! transcript and turns only that one into a thread. Which transcripts may be
+//! read, how they are grouped, how an imported one is recognised and what is
+//! kept of it are the project import's own checks.
+//!
+//! A conversation a rein thread already runs is left out: rein's own sessions
+//! are saved in the same folders, and importing one would make a second thread
+//! write to it.
+
+use std::ops::ControlFlow;
+
+use rein_protocol::HarnessKind;
+
+use super::*;
+use crate::threads::AGENT_LAUNCH_PREFIX;
+
+#[cfg(test)]
+mod tests;
+
+/// Transcript heads one lookup reads. A project import stops at its own quota;
+/// a lookup has none, so an old conversation can still be named.
+const MAX_HEADS: usize = 2_000;
+
+/// The project a saved conversation belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionProject {
+    pub(crate) key: String,
+    pub(crate) name: String,
+    path: String,
+}
+
+/// One saved conversation to choose from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SavedSession {
+    pub(crate) source: ImportSource,
+    /// The harness's own id. A transcript that records none cannot be named.
+    pub(crate) session_id: Option<String>,
+    /// The first line of its first request.
+    pub(crate) title: Option<String>,
+    /// When its transcript was last written.
+    pub(crate) last_active: DateTime<Utc>,
+    /// The thread it was imported as.
+    pub(crate) thread_id: Option<ThreadId>,
+}
+
+/// Part of a project's saved conversations, newest first.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionPage {
+    pub(crate) project: SessionProject,
+    pub(crate) sessions: Vec<SavedSession>,
+    /// Older ones follow.
+    pub(crate) more: bool,
+    pub(crate) warnings: Vec<String>,
+}
+
+/// One conversation found on disk, ready to import.
+#[derive(Clone, Debug)]
+pub(crate) struct FoundSession {
+    pub(crate) session: SavedSession,
+    pub(crate) project: SessionProject,
+    file: ConversationFile,
+    /// The identity the transcript's head gives it.
+    head_key: String,
+    named_session: bool,
+}
+
+/// The thread one conversation became.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImportedSession {
+    pub(crate) thread_id: ThreadId,
+    /// `false` when it had been imported before.
+    pub(crate) created: bool,
+    pub(crate) warnings: Vec<String>,
+}
+
+/// What a walk over the transcripts met besides the conversations it visited.
+#[derive(Default)]
+struct Walk {
+    project: Option<SessionProject>,
+    /// Transcripts that cannot be imported, and why.
+    unusable: Vec<(PathBuf, String)>,
+    /// It ended at [`MAX_HEADS`].
+    capped: bool,
+}
+
+/// Everything a lookup reads, so it can run off the async runtime.
+struct Lookup {
+    home: PathBuf,
+    claude_home: PathBuf,
+    codex_home: PathBuf,
+    imported: ImportedSources,
+    /// The conversations rein's threads run, by source key.
+    owned: HashSet<String>,
+    max_heads: usize,
+}
+
+impl Lookup {
+    /// Visits the project's conversations, newest first, until `visit` breaks.
+    /// With `named`, transcripts whose file carries that id come first. The
+    /// second argument says whether a rein thread already runs the
+    /// conversation without having imported it.
+    fn walk(
+        &self,
+        project_key: &str,
+        named: Option<&str>,
+        warnings: &mut Vec<String>,
+        mut visit: impl FnMut(FoundSession, bool) -> ControlFlow<()>,
+    ) -> Walk {
+        let mut candidates = discover_all(&self.claude_home, &self.codex_home, warnings);
+        if let Some(id) = named {
+            // Stable, so equal ones keep their order.
+            candidates.sort_by_key(|candidate| !file_names_session(&candidate.path, id));
+        }
+        let mut walk = Walk {
+            capped: candidates.len() > self.max_heads,
+            ..Walk::default()
+        };
+        let mut identities = HashMap::new();
+        for candidate in candidates.into_iter().take(self.max_heads) {
+            let located = match examine(&candidate, &self.home, &self.imported, &mut identities) {
+                Examined::Located(located) => *located,
+                Examined::Hidden => continue,
+                Examined::Unusable(warning) => {
+                    walk.unusable.push((candidate.path, warning));
+                    continue;
+                }
+            };
+            if located.key != project_key {
+                continue;
+            }
+            let project = walk.project.get_or_insert_with(|| SessionProject {
+                key: located.key.clone(),
+                name: located.name.clone(),
+                path: located.path.display().to_string(),
+            });
+            let owned = located.claim.is_none() && self.owned.contains(&located.head_key);
+            let found = FoundSession {
+                session: SavedSession {
+                    source: candidate.source,
+                    session_id: located
+                        .claim
+                        .as_deref()
+                        .and_then(|claim| claimed_session(candidate.source, claim))
+                        .or(located.peek.session_id),
+                    title: located
+                        .peek
+                        .first_prompt
+                        .map(|title| rein_forge::redact(&title)),
+                    last_active: candidate.mtime,
+                    thread_id: located
+                        .claim
+                        .as_ref()
+                        .and_then(|claim| self.imported.threads.get(claim))
+                        .cloned(),
+                },
+                project: project.clone(),
+                file: ConversationFile {
+                    source: candidate.source,
+                    path: candidate.path,
+                    size: candidate.size,
+                    already_imported: located.claim.is_some(),
+                    project_path: located.project_path,
+                },
+                head_key: located.head_key,
+                named_session: located.peek.named_session,
+            };
+            if visit(found, owned).is_break() {
+                // What lies beyond was not needed.
+                walk.capped = false;
+                break;
+            }
+        }
+        walk
+    }
+
+    fn page(&self, project_key: &str, offset: usize, limit: usize) -> Option<SessionPage> {
+        let mut warnings = Vec::new();
+        // Copies of one conversation are one choice: the newest.
+        let mut seen = HashSet::new();
+        let mut met = 0usize;
+        let mut sessions = Vec::new();
+        let mut more = false;
+        let walk = self.walk(project_key, None, &mut warnings, |found, owned| {
+            if owned || !seen.insert(found.identity()) {
+                return ControlFlow::Continue(());
+            }
+            met += 1;
+            if met <= offset {
+                return ControlFlow::Continue(());
+            }
+            if sessions.len() == limit {
+                more = true;
+                return ControlFlow::Break(());
+            }
+            sessions.push(found.session);
+            ControlFlow::Continue(())
+        });
+        if walk.capped {
+            warnings.push(format!(
+                "Only the {} newest transcripts on this computer were read; name an older conversation by its session id.",
+                self.max_heads
+            ));
+        }
+        warnings.extend(walk.unusable.into_iter().map(|(_, warning)| warning));
+        warnings.sort();
+        warnings.dedup();
+        Some(SessionPage {
+            project: walk.project?,
+            sessions,
+            more,
+            warnings,
+        })
+    }
+
+    /// The conversation called `session_id`, else the newest that is not the
+    /// thread `except`.
+    fn find(
+        &self,
+        project_key: &str,
+        session_id: Option<&str>,
+        except: &ThreadId,
+    ) -> Result<FoundSession, ProtoError> {
+        let mut result = None;
+        let walk = self.walk(project_key, session_id, &mut Vec::new(), |found, owned| {
+            match session_id {
+                Some(id) if !found.is_called(id) => return ControlFlow::Continue(()),
+                Some(_) if owned => {
+                    result = Some(Err(runs_in_rein()));
+                    return ControlFlow::Break(());
+                }
+                None if owned || found.session.thread_id.as_ref() == Some(except) => {
+                    return ControlFlow::Continue(());
+                }
+                _ => {}
+            }
+            result = Some(Ok(found));
+            ControlFlow::Break(())
+        });
+        if let Some(result) = result {
+            return result;
+        }
+        // The named conversation can be there and still not be importable.
+        if let Some(reason) = session_id.and_then(|id| {
+            walk.unusable
+                .iter()
+                .find(|(path, _)| file_names_session(path, id))
+                .map(|(_, reason)| reason.clone())
+        }) {
+            return Err(ProtoError::plain(ProtoErrorCode::InvalidRequest, reason));
+        }
+        let message = match (&walk.project, session_id) {
+            (None, _) => format!("No saved conversations of `{project_key}` were found."),
+            (Some(project), Some(_)) => {
+                format!(
+                    "{} has no saved conversation with that session id.",
+                    project.name
+                )
+            }
+            (Some(project), None) => {
+                format!("{} has no saved conversation to import.", project.name)
+            }
+        };
+        let hint = if walk.capped {
+            format!(
+                "Only the {} newest transcripts on this computer were read.",
+                self.max_heads
+            )
+        } else {
+            "Scan again; the transcript may have been removed.".to_owned()
+        };
+        Err(ProtoError::new(ProtoErrorCode::NotFound, message, hint))
+    }
+}
+
+impl FoundSession {
+    /// Whether `id` names this conversation, as its transcript's head or the
+    /// stored claim spells it.
+    fn is_called(&self, id: &str) -> bool {
+        self.session.session_id.as_deref() == Some(id)
+            || self.head_key == session_key(self.file.source, id)
+    }
+
+    /// What copies of one conversation share.
+    fn identity(&self) -> String {
+        match &self.session.session_id {
+            Some(id) => session_key(self.file.source, id),
+            None => self.head_key.clone(),
+        }
+    }
+}
+
+/// The source key of a conversation that has a session id.
+fn session_key(source: ImportSource, id: &str) -> String {
+    // The path is only read without an id.
+    rein_protocol::source_key(source, Some(id), "")
+}
+
+/// The session id a stored claim names.
+fn claimed_session(source: ImportSource, claim: &str) -> Option<String> {
+    claim
+        .strip_prefix(source.as_str())?
+        .strip_prefix(":session:")
+        .map(str::to_owned)
+}
+
+/// Whether a transcript's file name carries `id`: Claude Code names the file
+/// after the session, Codex ends the name with it.
+fn file_names_session(path: &Path, id: &str) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.strip_suffix(id))
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with(['-', '_']))
+}
+
+fn runs_in_rein() -> ProtoError {
+    ProtoError::new(
+        ProtoErrorCode::Conflict,
+        "That conversation is a rein thread's own, so there is nothing to import.",
+        "Continue the thread instead.",
+    )
+}
+
+fn internal(error: impl std::fmt::Display) -> ProtoError {
+    ProtoError::plain(ProtoErrorCode::Internal, error.to_string())
+}
+
+fn nothing_to_import(reason: &str) -> ProtoError {
+    ProtoError::plain(
+        ProtoErrorCode::InvalidRequest,
+        format!("That conversation was not imported: {reason}."),
+    )
+}
+
+impl ImportService {
+    /// Lists a project's saved conversations, newest first, without changing
+    /// anything. `None` when it has none.
+    pub(crate) async fn sessions(
+        &self,
+        project_key: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<SessionPage>, ProtoError> {
+        let lookup = self.lookup().await?;
+        let key = project_key.to_owned();
+        let mut page = tokio::task::spawn_blocking(move || lookup.page(&key, offset, limit))
+            .await
+            .map_err(internal)?;
+        if let Some(page) = &mut page {
+            page.warnings.splice(0..0, self.home_warnings.clone());
+        }
+        Ok(page)
+    }
+
+    /// Finds the conversation to import without changing anything: the one
+    /// called `session_id`, else the project's newest. An imported one counts,
+    /// so asking for the newest twice never moves on to an older one. The
+    /// newest is never the thread `except`, whose own transcript is being
+    /// written while it asks.
+    pub(crate) async fn find_session(
+        &self,
+        project_key: &str,
+        session_id: Option<&str>,
+        except: &ThreadId,
+    ) -> Result<FoundSession, ProtoError> {
+        let lookup = self.lookup().await?;
+        let key = project_key.to_owned();
+        let session = session_id.map(str::to_owned);
+        let except = except.clone();
+        tokio::task::spawn_blocking(move || lookup.find(&key, session.as_deref(), &except))
+            .await
+            .map_err(internal)?
+    }
+
+    /// Imports one conversation for an agent, or finds the thread it already
+    /// is. No other conversation is touched.
+    ///
+    /// The new thread is marked as made by an agent, so it cannot coordinate
+    /// other threads. One the person imported keeps being theirs.
+    pub(crate) async fn import_session(
+        &self,
+        found: FoundSession,
+    ) -> Result<ImportedSession, ProtoError> {
+        let _one_at_a_time = self.single.lock().await;
+        let existing = |thread_id: &ThreadId| ImportedSession {
+            thread_id: thread_id.clone(),
+            created: false,
+            warnings: Vec::new(),
+        };
+        let imported = self.claims().await?;
+        if let Some(thread_id) = imported
+            .claim(&found.file.path, &found.head_key, found.named_session)
+            .and_then(|claim| imported.threads.get(claim))
+        {
+            return Ok(existing(thread_id));
+        }
+        let request = prepare(&found.file, &self.host, &self.home)
+            .await
+            .map_err(|failure| match failure {
+                ImportFailure::Skipped(reason) => nothing_to_import(reason.message()),
+                ImportFailure::Failed => nothing_to_import("its transcript could not be read"),
+            })?
+            .ok_or_else(|| nothing_to_import("there is nothing in it to import"))?;
+        // The full parse can find a session id the head did not show.
+        let key = request.source_key.clone();
+        let imported = self.claims().await?;
+        if let Some(thread_id) = imported.threads.get(&key) {
+            return Ok(existing(thread_id));
+        }
+        if self.owned().await?.contains(&key) {
+            return Err(runs_in_rein());
+        }
+        let mut warnings = Vec::new();
+        let project = &found.project;
+        if !self
+            .projects
+            .list()
+            .await
+            .iter()
+            .any(|registered| registered.path == project.path)
+        {
+            warnings.extend(add_project(&self.projects, project.path.clone(), &project.name).await);
+        }
+        let start_id = format!(
+            "{AGENT_LAUNCH_PREFIX}import:{}",
+            uuid::Uuid::now_v7().simple()
+        );
+        let created = self
+            .threads
+            .import_thread_with_start(request, Some(start_id))
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "could not create an imported thread");
+                internal("That conversation could not be turned into a thread.")
+            })?;
+        // `created` is false when the person's import took it in the meantime;
+        // the claim names the thread either way.
+        let thread_id = self
+            .claims()
+            .await?
+            .threads
+            .remove(&key)
+            .ok_or_else(|| internal("The imported thread could not be found."))?;
+        Ok(ImportedSession {
+            thread_id,
+            created,
+            warnings,
+        })
+    }
+
+    async fn claims(&self) -> Result<ImportedSources, ProtoError> {
+        self.journal
+            .list_imported_sources()
+            .await
+            .map(ImportedSources::from_records)
+            .map_err(internal)
+    }
+
+    /// The source keys of the conversations rein's threads run.
+    async fn owned(&self) -> Result<HashSet<String>, ProtoError> {
+        let sessions = self.journal.owned_sessions().await.map_err(internal)?;
+        Ok(sessions
+            .into_iter()
+            .filter_map(|(harness, id)| {
+                let source = match harness {
+                    HarnessKind::ClaudeCode => ImportSource::ClaudeCode,
+                    HarnessKind::Codex => ImportSource::Codex,
+                    _ => return None,
+                };
+                Some(session_key(source, &id))
+            })
+            .collect())
+    }
+
+    async fn lookup(&self) -> Result<Lookup, ProtoError> {
+        Ok(Lookup {
+            home: self.home.clone(),
+            claude_home: self.claude_home.clone(),
+            codex_home: self.codex_home.clone(),
+            imported: self.claims().await?,
+            owned: self.owned().await?,
+            max_heads: MAX_HEADS,
+        })
+    }
+}

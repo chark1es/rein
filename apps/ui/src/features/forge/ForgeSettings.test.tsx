@@ -1,8 +1,15 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { ClientRequest, ForgeRemote, ResponseBody } from "@/gen";
+import type {
+  ClientRequest,
+  ForgeAccount,
+  ForgeCapabilityEntry,
+  ForgeKind,
+  ForgeRemote,
+  ResponseBody,
+} from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
@@ -15,6 +22,9 @@ const mock = vi.hoisted(() => {
   return {
     state,
     requests: [] as ClientRequest[],
+    accounts: [] as ForgeAccount[],
+    /** The forges the daemon lists. Only their names matter here. */
+    offered: [] as ForgeKind[],
     pushToast: vi.fn(),
     // A workspace remote for each of the two checkouts.
     client: {
@@ -22,7 +32,14 @@ const mock = vi.hoisted(() => {
         mock.requests.push(request);
         switch (request.type) {
           case "forge_list_accounts":
-            return { type: "forge_accounts", accounts: [], capabilities: [], linear: null };
+            return {
+              type: "forge_accounts",
+              accounts: mock.accounts,
+              capabilities: mock.offered.map(
+                (forge) => ({ forge, capabilities: {} }) as ForgeCapabilityEntry,
+              ),
+              linear: null,
+            };
           case "forge_detect_repo": {
             const workspace = request.workspace;
             const remote: ForgeRemote = {
@@ -103,6 +120,8 @@ beforeAll(() => {
 afterEach(() => {
   cleanup();
   mock.requests.length = 0;
+  mock.accounts = [];
+  mock.offered = [];
   mock.client.request.mockClear();
   mock.pushToast.mockClear();
 });
@@ -150,5 +169,132 @@ describe("Bitbucket token validation repository", () => {
         },
       });
     });
+  });
+});
+
+describe("forges a daemon lists", () => {
+  async function options(): Promise<string[]> {
+    openChip(await screen.findByRole("combobox", { name: "Forge: GitHub" }));
+    return (await screen.findAllByRole("option")).map((option) => option.textContent ?? "");
+  }
+
+  it("offers the newer ones only where the daemon has them", async () => {
+    render(<ForgeSettings />);
+    // An older daemon lists none of them.
+    const older = await options();
+    expect(older).toHaveLength(6);
+    expect(screen.queryByRole("button", { name: "Connect Origin CLI" })).toBeNull();
+    cleanup();
+
+    mock.offered = ["bitbucket_data_center", "gitcafe", "cursor_origin"];
+    render(<ForgeSettings />);
+    await screen.findByRole("button", { name: "Connect Origin CLI" });
+    const names = (await options()).join(" ");
+    expect(names).toContain("Bitbucket Data Center");
+    expect(names).toContain("GitCafe");
+    // Origin takes no token, and the beta is off.
+    expect(names).not.toContain("Cursor Origin");
+    expect(names).not.toContain("TanStack Source");
+    expect(screen.queryByRole("button", { name: "Import from src" })).toBeNull();
+  });
+
+  it("adds a Data Center server at its own address", async () => {
+    mock.offered = ["bitbucket_data_center"];
+    render(<ForgeSettings />);
+    await waitFor(() => expect(mock.client.request).toHaveBeenCalled());
+    await options();
+    fireEvent.click(await screen.findByRole("option", { name: /Bitbucket Data Center/ }));
+    // It is not Bitbucket Cloud: no email, and no repository to prove it.
+    expect(screen.queryByLabelText("Atlassian account email")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Forge base URL"), {
+      target: { value: "https://acme.test/bitbucket/" },
+    });
+    fireEvent.change(screen.getByLabelText("Forge token"), { target: { value: "dc-token" } });
+    fireEvent.click(screen.getByRole("button", { name: /Add account/ }));
+    await waitFor(() =>
+      expect(mock.requests.find((request) => request.type === "forge_add_account")).toMatchObject({
+        forge: "bitbucket_data_center",
+        base_url: "https://acme.test/bitbucket",
+        username: null,
+        repository: null,
+      }),
+    );
+  });
+
+  it("uses the selected GitCafe host for both CLI import and token setup", async () => {
+    mock.offered = ["gitcafe"];
+    render(<ForgeSettings />);
+    const staging = "https://staging.git.cafe";
+    openChip(await screen.findByRole("combobox", { name: "GitCafe host: https://git.cafe" }));
+    fireEvent.click(await screen.findByRole("option", { name: staging }));
+    fireEvent.click(screen.getByRole("button", { name: "Import from cafe" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent).toContain(staging);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Import token" }));
+    await waitFor(() =>
+      expect(mock.requests.find((request) => request.type === "forge_import_cli")).toMatchObject({
+        forge: "gitcafe",
+        base_url: staging,
+      }),
+    );
+    await options();
+    fireEvent.click(await screen.findByRole("option", { name: "GitCafe" }));
+    expect(
+      await screen.findByRole("combobox", { name: `Forge base URL: ${staging}` }),
+    ).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Forge token"), { target: { value: "staging-only" } });
+    fireEvent.click(screen.getByRole("button", { name: /Add account/ }));
+    await waitFor(() =>
+      expect(mock.requests.find((request) => request.type === "forge_add_account")).toMatchObject({
+        forge: "gitcafe",
+        base_url: staging,
+      }),
+    );
+  });
+
+  it("clears the token when switching GitCafe hosts", async () => {
+    mock.offered = ["gitcafe"];
+    render(<ForgeSettings />);
+    await screen.findByRole("button", { name: "Import from cafe" });
+    await options();
+    fireEvent.click(await screen.findByRole("option", { name: "GitCafe" }));
+    const token = screen.getByLabelText("Forge token") as HTMLInputElement;
+    fireEvent.change(token, { target: { value: "production-only" } });
+    openChip(screen.getByRole("combobox", { name: "Forge base URL: https://git.cafe" }));
+    fireEvent.click(await screen.findByRole("option", { name: "https://staging.git.cafe" }));
+    expect(token.value).toBe("");
+  });
+
+  it("connects the Origin CLI once, after saying what it does", async () => {
+    mock.offered = ["cursor_origin"];
+    render(<ForgeSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: "Connect Origin CLI" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent).toContain("copies no token");
+    expect(mock.requests.some((request) => request.type === "forge_import_cli")).toBe(false);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Connect Origin CLI" }));
+    await waitFor(() =>
+      expect(mock.requests.find((request) => request.type === "forge_import_cli")).toMatchObject({
+        forge: "cursor_origin",
+        base_url: null,
+      }),
+    );
+    cleanup();
+
+    mock.accounts = [
+      {
+        account_id: "acct_origin",
+        forge: "cursor_origin",
+        base_url: "https://cursor.com/codebase",
+        username: "ada@acme.dev",
+        display_name: null,
+        scopes: [],
+        source: "origin_cli",
+        created_at: "2026-01-01T00:00:00Z",
+      },
+    ];
+    render(<ForgeSettings />);
+    await screen.findByText("ada@acme.dev");
+    expect(screen.queryByRole("button", { name: "Connect Origin CLI" })).toBeNull();
   });
 });

@@ -1,4 +1,5 @@
 import type {
+  AppAppearanceOp,
   BrowserAgentSettings,
   BrowserOp,
   ClientFrame,
@@ -8,14 +9,17 @@ import type {
   Event,
   HarnessSetupEvent,
   HarnessUpdateEvent,
+  HomeWidgetsView,
   HostLoad,
   HostUpdateEvent,
   MachineAppearance,
   ProtoErrorCode,
   ResponseBody,
   SelfUpdate,
+  ServerBrowserStreamEnd,
   ServerFrame,
   TerminalExitNotice,
+  ThreadId,
   TransportStatus,
   TunnelCloseReason,
 } from "@/gen";
@@ -25,6 +29,9 @@ import { DaemonClock } from "./daemonClock";
 
 /** An agent's call for a desktop app's browser tabs (ADR-148). */
 export type BrowserCall = { callId: number; threadId: string; op: BrowserOp };
+
+/** An agent reading or changing this app's theme and sidebar. */
+export type AppAppearanceCall = { callId: number; op: AppAppearanceOp };
 
 import {
   type ClientErrorKind,
@@ -111,6 +118,26 @@ const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "list_project_action_runs",
 ]);
 
+/** The project's other folders, and a start that names some (`hello.project_folders`, ADR-261). */
+function needsProjectFolders(body: ClientRequest): boolean {
+  return (
+    body.type === "project_folders" ||
+    (body.type === "create_thread" && typeof body.worktree === "object" && body.worktree !== null)
+  );
+}
+
+/**
+ * A delegation that shapes its child beyond task and target
+ * (`hello.subagent_launch`). An older daemon ignores the field, so a child
+ * asked to do less would run with everything its parent may do. A request id
+ * alone limits nothing and may go anywhere.
+ */
+function needsSubagentLaunch(body: ClientRequest): boolean {
+  if (body.type !== "subagent" || body.request.type !== "spawn_subagent") return false;
+  const { request_id: _, ...choices } = body.request.request.launch ?? {};
+  return Object.values(choices).some((value) => value !== undefined && value !== false);
+}
+
 /** Requests only a daemon that reports `hello.local_servers` understands (ADR-158). */
 const LOCAL_SERVER_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["local_servers"]);
 /** Requests only a daemon that reports `hello.thread_extras` understands (ADR-112). */
@@ -121,23 +148,121 @@ const THREAD_EXTRAS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "start_side_chat",
 ]);
 
+/** Known agents and the public ACP registry. */
+type ResponseOfAcpRegistry<T extends ClientRequest["type"]> = T extends "list_provider_catalog"
+  ? Extract<ResponseBody, { type: "provider_catalog" }>
+  : T extends "list_acp_registry"
+    ? Extract<ResponseBody, { type: "acp_registry" }>
+    : T extends "plan_acp_registry_install"
+      ? Extract<ResponseBody, { type: "acp_registry_plan" }>
+      : T extends "install_acp_registry_agent"
+        ? Extract<ResponseBody, { type: "acp_agent" }>
+        : ResponseOfRest<T>;
+
 type ResponseOfRest<T extends ClientRequest["type"]> = T extends "thread_move_options"
   ? Extract<ResponseBody, { type: "thread_move_options" }>
   : T extends "move_thread_to_computer" | "cancel_thread_move"
     ? Extract<ResponseBody, { type: "thread_moved" }>
     : T extends "set_thread_moves_enabled"
       ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
-      : T extends "set_machine_appearance"
-        ? Extract<ResponseBody, { type: "machine_appearance" }>
-        : T extends "get_secrets_status"
-          ? Extract<ResponseBody, { type: "secrets_status" }>
-          : T extends "check_secret_reference"
-            ? Extract<ResponseBody, { type: "secret_reference_checked" }>
-            : T extends "get_compaction_settings" | "set_compaction_checkpoints"
-              ? Extract<ResponseBody, { type: "compaction_settings" }>
-              : T extends "compact_thread"
-                ? Extract<ResponseBody, { type: "compact_started" }>
-                : ResponseOfOthers<T>;
+      : T extends "home_widgets" | "local_speech" | "project_folders"
+        ? Extract<ResponseBody, { type: T }>
+        : T extends "server_browser"
+          ? Extract<
+              ResponseBody,
+              { type: "server_browser" | "server_browser_tab" | "server_browser_watch" | "ack" }
+            >
+          : T extends "set_machine_appearance"
+            ? Extract<ResponseBody, { type: "machine_appearance" }>
+            : T extends "get_secrets_status"
+              ? Extract<ResponseBody, { type: "secrets_status" }>
+              : T extends "check_secret_reference"
+                ? Extract<ResponseBody, { type: "secret_reference_checked" }>
+                : T extends "get_compaction_settings" | "set_compaction_checkpoints"
+                  ? Extract<ResponseBody, { type: "compaction_settings" }>
+                  : T extends "compact_thread"
+                    ? Extract<ResponseBody, { type: "compact_started" }>
+                    : T extends "voice_words"
+                      ? Extract<ResponseBody, { type: "voice_words" | "transcription" }>
+                      : ResponseOfTable<T>;
+
+/**
+ * The answer to each forge and issue tracker request, and to a capacity
+ * question. A table, not more arms of the chain: one lookup covers them all,
+ * so new rows make the type no deeper. A request answered with a bare `ack`
+ * (`forge_remove_account`, `unlink_issue`) has no row.
+ */
+type AnswerTypes = {
+  get_machine_capacity: "machine_capacity";
+  forge_list_accounts: "forge_accounts";
+  forge_add_account: "forge_account";
+  forge_import_cli: "forge_account";
+  forge_device_flow_start: "forge_device_flow";
+  forge_device_flow_poll: "forge_device_flow_status";
+  forge_detect_repo: "forge_repos";
+  forge_repo_info: "forge_repo_info";
+  forge_list_prs: "forge_prs";
+  forge_get_pr: "forge_pr";
+  forge_get_pr_diff: "forge_diff";
+  forge_list_pr_comments: "forge_comments";
+  forge_list_checks: "forge_checks";
+  forge_rerun_checks: "forge_checks";
+  forge_list_pr_commits: "forge_commits";
+  forge_get_pr_lifecycle: "forge_pr_lifecycle";
+  forge_act_on_pr: "forge_pr_acted";
+  forge_get_pr_review_tools: "forge_pr_review_tools";
+  forge_list_pr_choices: "forge_pr_choices";
+  forge_write_pr: "forge_pr_written";
+  forge_list_pr_artifacts: "forge_pr_artifacts";
+  forge_open_pr_artifact: "forge_pr_artifact_contents";
+  forge_read_pr_artifact: "forge_pr_artifact_chunk";
+  forge_get_pr_stack: "forge_pr_stack";
+  forge_restack_prs: "forge_pr_stack_changed";
+  forge_merge_pr_stack: "forge_pr_stack_changed";
+  forge_reply: "forge_review_comment_posted";
+  forge_comment: "forge_comment_posted";
+  forge_open_pr: "forge_pr_opened";
+  forge_hand_pr_to_agent: "forge_handoff";
+  forge_list_issues: "forge_issues";
+  forge_get_issue: "forge_issue";
+  forge_create_issue: "forge_issue";
+  forge_update_issue: "forge_issue";
+  forge_list_issue_comments: "forge_issue_comments";
+  forge_comment_issue: "forge_issue_comment_posted";
+  list_issue_filters: "issue_filters";
+  save_issue_filter: "issue_filters";
+  delete_issue_filter: "issue_filters";
+  linear_list_accounts: "linear_accounts";
+  linear_connect: "linear_accounts";
+  linear_list_teams: "linear_teams";
+  linear_project_teams: "linear_project_teams";
+  linear_set_project_team: "linear_project_teams";
+  linear_list_issues: "linear_issues";
+  linear_get_issue: "linear_issue";
+  linear_create_issue: "linear_issue";
+  linear_comment_issue: "linear_issue_comment_posted";
+  jira_list_accounts: "jira_accounts";
+  jira_connect: "jira_accounts";
+  jira_list_projects: "jira_projects";
+  jira_project_bindings: "jira_project_bindings";
+  jira_set_project_binding: "jira_project_bindings";
+  jira_list_issue_types: "jira_issue_types";
+  jira_list_issues: "jira_issues";
+  jira_get_issue: "jira_issue";
+  jira_create_issue: "jira_issue";
+  jira_update_issue: "jira_issue";
+  jira_transition_issue: "jira_issue";
+  jira_comment_issue: "jira_issue_comment_posted";
+  link_issue: "thread_issue";
+  list_thread_issues: "thread_issues";
+  link_pull_request: "thread_pull_request";
+  list_thread_pull_requests: "thread_pull_requests";
+  list_pr_threads: "pr_threads";
+};
+
+type ResponseOfTable<T extends ClientRequest["type"]> = T extends keyof AnswerTypes
+  ? Extract<ResponseBody, { type: AnswerTypes[T] }>
+  : ResponseOfOthers<T>;
 
 /** Revert needs a daemon that verifies the turn and refuses redirected paths. */
 function isGuardedRevert(body: ClientRequest): boolean {
@@ -651,7 +776,7 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                                                 ? Extract<ResponseBody, { type: "prompt_enhanced" }>
                                                 : T extends "set_computer_name"
                                                   ? Extract<ResponseBody, { type: "computer_name" }>
-                                                  : ResponseOfRest<T>;
+                                                  : ResponseOfAcpRegistry<T>;
 
 /**
  * Events that carry no durable position: `seq` is the daemon's current
@@ -743,6 +868,8 @@ const ONCE_ACTIONS = new Set<ClientRequest["type"]>([
   "unpin_thread",
   "settle_thread",
   "unsettle_thread",
+  "archive_thread",
+  "unarchive_thread",
   "set_thread_tab",
   "rename_thread",
   "set_thread_model",
@@ -1032,6 +1159,9 @@ function emit<T>(listeners: Iterable<(value: T) => void>, value: T): void {
   }
 }
 
+/** A device an agent put in, or took off, its thread's Device tab (ADR-153). */
+export type DevicePanelChange = { threadId: ThreadId; deviceId: string; open: boolean };
+
 export class ReinClient {
   private readonly options: Required<
     Pick<ClientOptions, "url" | "transportLabel" | "requestTimeoutMs">
@@ -1058,6 +1188,7 @@ export class ReinClient {
   private readonly deviceStreamEndListeners = new Set<
     (ended: { streamId: number; reason: DeviceStreamEnd }) => void
   >();
+  private readonly devicePanelListeners = new Set<(change: DevicePanelChange) => void>();
   /**
    * Between a hello and the ready it leads to (the subscribe and its replay
    * run in between), an availability push is held here instead of heard
@@ -1262,11 +1393,31 @@ export class ReinClient {
   private threadExtrasSupported = false;
   /** Whether the daemon reads `rein.json` (`hello.project_config`, ADR-147). */
   private projectConfigSupported = false;
+  /** Whether the daemon keeps a project's other folders (`hello.project_folders`, ADR-261). */
+  private projectFoldersSupported = false;
+  /** Whether the daemon reads a delegation's launch choices (`hello.subagent_launch`). */
+  private subagentLaunchSupported = false;
   private promptEnhancementSupported = false;
+  /** Whether the daemon keeps spellings and a cleanup model for dictation (`hello.voice_words`, ADR-276). */
+  private voiceWordsSupported = false;
   /** Whether the daemon lists dev servers and tunnels to them (`hello.local_servers`). */
   private localServersSupported = false;
+  /** Whether the daemon keeps phone widgets (`hello.home_widgets`, ADR-260). */
+  private homeWidgetsSupported = false;
+  /** Whether the daemon runs speech models itself (`hello.local_speech`). */
+  private localSpeechSupported = false;
+  private readonly homeWidgetsListeners = new Set<(view: HomeWidgetsView) => void>();
   /** Whether the daemon lets its agents use this app's browser (`hello.browser_agent`, ADR-148). */
   private browserAgentSupported = false;
+  /** Whether the computer can host a browser of its own (`hello.server_browser`, ADR-280). */
+  private serverBrowserSupported = false;
+  private readonly serverBrowserListeners = new Set<() => void>();
+  private readonly serverBrowserEndListeners = new Set<
+    (ended: { streamId: number; reason: ServerBrowserStreamEnd }) => void
+  >();
+  /** Whether the daemon's agents may ask about this app's look (`hello.app_appearance`). */
+  private appAppearanceSupported = false;
+  private readonly appAppearanceListeners = new Set<(call: AppAppearanceCall) => void>();
   private readonly browserCallListeners = new Set<(call: BrowserCall) => void>();
   private readonly browserAgentListeners = new Set<(settings: BrowserAgentSettings) => void>();
   private readonly tunnelClosedListeners = new Set<
@@ -1569,6 +1720,12 @@ export class ReinClient {
     return () => this.deviceStreamEndListeners.delete(listener);
   }
 
+  /** An agent opened a device in its thread's Device tab, or closed it (ADR-153). */
+  onDevicePanel(listener: (change: DevicePanelChange) => void): () => void {
+    this.devicePanelListeners.add(listener);
+    return () => this.devicePanelListeners.delete(listener);
+  }
+
   onThreadGroupsChanged(listener: (enabled: boolean) => void): () => void {
     this.threadGroupsListeners.add(listener);
     return () => this.threadGroupsListeners.delete(listener);
@@ -1704,6 +1861,33 @@ export class ReinClient {
   }
 
   /**
+   * Whether the daemon last reached keeps a project's other repositories and
+   * folders and lets a worktree start choose among them (ADR-261). `false`
+   * before the first hello and for an older daemon.
+   */
+  get projectFolders(): boolean {
+    return this.projectFoldersSupported;
+  }
+
+  /**
+   * Whether the daemon last reached keeps preferred spellings and a cleanup
+   * model for dictation (ADR-276). `false` before the first hello and for an
+   * older daemon, which must not be asked `voice_words`.
+   */
+  get voiceWords(): boolean {
+    return this.voiceWordsSupported;
+  }
+
+  /**
+   * Whether the daemon last reached takes a delegated child's title, role,
+   * stricter mode, plan mode, configured agent and request id. `false` before
+   * the first hello and for an older daemon.
+   */
+  get subagentLaunch(): boolean {
+    return this.subagentLaunchSupported;
+  }
+
+  /**
    * Whether the daemon last reached answers the MCP editor's `create` and
    * `update`, which never overwrite or bring back a server changed
    * elsewhere. `false` before the first hello and for an older daemon.
@@ -1753,6 +1937,40 @@ export class ReinClient {
     return () => this.browserCallListeners.delete(listener);
   }
 
+  /**
+   * Whether the daemon last reached lets its agents read and change this
+   * app's theme and sidebar. `false` for an older daemon, which must not be
+   * sent an `app_appearance` request: it cannot parse one.
+   */
+  get appAppearance(): boolean {
+    return this.appAppearanceSupported;
+  }
+
+  /** An agent's call about this app's theme and sidebar. */
+  onAppAppearanceCall(listener: (call: AppAppearanceCall) => void): () => void {
+    this.appAppearanceListeners.add(listener);
+    return () => this.appAppearanceListeners.delete(listener);
+  }
+
+  /** Whether this computer answers `server_browser` requests (ADR-280). */
+  get serverBrowser(): boolean {
+    return this.serverBrowserSupported;
+  }
+
+  /** The computer's own browser changed: read it again to see what (ADR-280). */
+  onServerBrowserChanged(listener: () => void): () => void {
+    this.serverBrowserListeners.add(listener);
+    return () => this.serverBrowserListeners.delete(listener);
+  }
+
+  /** A tab of the computer's own browser this client watched stopped coming. */
+  onServerBrowserStreamEnded(
+    listener: (ended: { streamId: number; reason: ServerBrowserStreamEnd }) => void,
+  ): () => void {
+    this.serverBrowserEndListeners.add(listener);
+    return () => this.serverBrowserEndListeners.delete(listener);
+  }
+
   /** The computer's agent browser setting changed, from any device (ADR-148). */
   onBrowserAgentChanged(listener: (settings: BrowserAgentSettings) => void): () => void {
     this.browserAgentListeners.add(listener);
@@ -1761,6 +1979,15 @@ export class ReinClient {
 
   get localServers(): boolean {
     return this.localServersSupported;
+  }
+
+  /**
+   * The computer's home-screen widgets changed (ADR-260). Not replayed: a
+   * reconnecting client reads the list again.
+   */
+  onHomeWidgets(listener: (view: HomeWidgetsView) => void): () => void {
+    this.homeWidgetsListeners.add(listener);
+    return () => this.homeWidgetsListeners.delete(listener);
   }
 
   /**
@@ -1878,8 +2105,26 @@ export class ReinClient {
     if (PROJECT_CONFIG_REQUESTS.has(body.type) && !this.projectConfigSupported) {
       throw new ReinRequestError(clientProto("unsupported", "projectConfigUnsupported"));
     }
+    if (needsProjectFolders(body) && !this.projectFoldersSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "projectFoldersUnsupported"));
+    }
+    if (needsSubagentLaunch(body) && !this.subagentLaunchSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "subagentLaunchUnsupported"));
+    }
     if (LOCAL_SERVER_REQUESTS.has(body.type) && !this.localServersSupported) {
       throw new ReinRequestError(clientProto("unsupported", "localServersUnsupported"));
+    }
+    if (body.type === "home_widgets" && !this.homeWidgetsSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "homeWidgetsUnsupported"));
+    }
+    if (body.type === "app_appearance" && !this.appAppearanceSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "appAppearanceUnsupported"));
+    }
+    if (body.type === "local_speech" && !this.localSpeechSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "localSpeechUnsupported"));
+    }
+    if (body.type === "server_browser" && !this.serverBrowserSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "serverBrowserUnsupported"));
     }
     if (body.type === "browser" && !this.browserAgentSupported) {
       throw new ReinRequestError(clientProto("unsupported", "browserAgentUnsupported"));
@@ -2328,9 +2573,16 @@ export class ReinClient {
       this.threadWatchSupported = hello.thread_watch ?? false;
       this.threadExtrasSupported = hello.thread_extras ?? false;
       this.projectConfigSupported = hello.project_config ?? false;
+      this.projectFoldersSupported = hello.project_folders ?? false;
+      this.subagentLaunchSupported = hello.subagent_launch ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
+      this.voiceWordsSupported = hello.voice_words ?? false;
       this.localServersSupported = hello.local_servers ?? false;
+      this.homeWidgetsSupported = hello.home_widgets ?? false;
+      this.localSpeechSupported = hello.local_speech ?? false;
       this.browserAgentSupported = hello.browser_agent ?? false;
+      this.serverBrowserSupported = hello.server_browser ?? false;
+      this.appAppearanceSupported = hello.app_appearance ?? false;
       // A new session (perhaps a restarted daemon, whose numbering starts
       // again) is read afresh.
       if (this.devicesSwitchesNow) {
@@ -2523,6 +2775,7 @@ export class ReinClient {
         // Unknown until the daemon measured two days, and from an older one.
         alwaysOn: hello.always_on ?? null,
         computerName: hello.computer_name ?? null,
+        managedPolicy: hello.managed_policy ?? null,
         serverVersion: hello.server_version,
         selfUpdate: withAvailableVersion(hello.self_update ?? null, this.heldAvailable),
         // A push that came after the hello is newer than it.
@@ -2799,6 +3052,14 @@ export class ReinClient {
       emit([...this.deviceStreamEndListeners], { streamId: frame.stream_id, reason: frame.reason });
       return;
     }
+    if (frame.kind === "device_panel") {
+      emit([...this.devicePanelListeners], {
+        threadId: frame.thread_id,
+        deviceId: frame.device_id,
+        open: frame.open,
+      });
+      return;
+    }
 
     // Thread groups was turned on or off on this machine (ADR-145); a
     // reconnect's hello says it again, so nothing is replayed.
@@ -2819,6 +3080,11 @@ export class ReinClient {
         return;
       }
       emit(this.appearanceListeners, frame.appearance);
+      return;
+    }
+
+    if (frame.kind === "home_widgets_changed") {
+      emit([...this.homeWidgetsListeners], frame.view);
       return;
     }
 
@@ -2866,6 +3132,24 @@ export class ReinClient {
     if (frame.kind === "browser_call") {
       const call: BrowserCall = { callId: frame.call_id, threadId: frame.thread_id, op: frame.op };
       emit([...this.browserCallListeners], call);
+      return;
+    }
+    // An agent reads or changes this app's theme and sidebar.
+    if (frame.kind === "app_appearance_call") {
+      emit([...this.appAppearanceListeners], { callId: frame.call_id, op: frame.op });
+      return;
+    }
+    // The computer's own browser (ADR-280): only that it changed, and the end
+    // of a watch. Neither is replayed; a view reads it on every connection.
+    if (frame.kind === "server_browser_changed") {
+      emit([...this.serverBrowserListeners], undefined);
+      return;
+    }
+    if (frame.kind === "server_browser_stream_ended") {
+      emit([...this.serverBrowserEndListeners], {
+        streamId: frame.stream_id,
+        reason: frame.reason,
+      });
       return;
     }
     if (frame.kind === "browser_agent_changed") {

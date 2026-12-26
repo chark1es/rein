@@ -56,6 +56,19 @@ export type TabProblem =
   /** Anything else, in the words the error came with. */
   | { kind: "failed"; message: string };
 
+/** A dialog an agent's page has open: the page stands still until it is answered. */
+export type PageDialog = {
+  /** The shell's id for it, so an answer never reaches the next one. */
+  id: number;
+  kind: "alert" | "confirm" | "prompt" | "before_unload";
+  /** The page's words. */
+  message: string;
+  defaultText: string | null;
+};
+
+/** The color scheme an agent's page is told about. */
+export type Appearance = "system" | "light" | "dark";
+
 export type BrowserTab = {
   id: string;
   threadId: string;
@@ -69,6 +82,13 @@ export type BrowserTab = {
   viewport: Viewport;
   /** Who may use an agent's tab now; the person's own tab is always theirs. */
   control: TabOwner;
+  /**
+   * The person took control of this agent's tab at some point, so it may
+   * hold what they signed in to: no script runs in it again (ADR-251).
+   */
+  personUsed: boolean;
+  appearance: Appearance;
+  dialog: PageDialog | null;
   problem: TabProblem | null;
   /** The forward a thread's `localhost` page loads through, if any. */
   forwarded: Forwarded | null;
@@ -110,6 +130,9 @@ export function addTab(
     loading: true,
     viewport: "fill",
     control: tab.owner,
+    personUsed: false,
+    appearance: "system",
+    dialog: null,
     problem: null,
     forwarded: null,
     live: false,

@@ -1,0 +1,109 @@
+# Local speech models
+
+The host (the computer a thread belongs to) can transcribe dictation by itself, with a speech model
+it downloads and runs. The recording then goes to no service, and once a model is downloaded the
+host needs no internet connection to transcribe. For dictation in general, see
+[voice.md](voice.md).
+
+## Using it
+
+In Settings → Voice → **Speech models on the host**:
+
+1. Press **Download** on a model. The button says how much it fetches. The first download also
+   fetches the program that runs the models, about 35 to 50 MB.
+2. Press **Use** once it is ready. Downloading alone changes nothing about dictation.
+3. Dictate as before. On a device set to **Automatic**, a browser with its own speech recognition
+   still uses that; set **Transcribe with** to **The host** to use the model there.
+
+| Model                  | Download | Languages | Licence   |
+| ---------------------- | -------- | --------- | --------- |
+| Whisper Tiny           | 104 MB   | 99        | MIT       |
+| Whisper Base           | 161 MB   | 99        | MIT       |
+| Whisper Small          | 375 MB   | 99        | MIT       |
+| Parakeet TDT 0.6B v3   | 672 MB   | 25        | CC BY 4.0 |
+| Whisper Large v3 Turbo | 1.04 GB  | 99        | MIT       |
+
+Larger Whisper models are more accurate and slower. Whisper takes the spoken language as a setting,
+or detects it; Parakeet covers European languages and always detects it.
+
+If a recording is still being transcribed, a download can stay at 100% while rein waits to install
+the files. You can cancel during that wait.
+
+- **Cancel** stops a download and deletes everything it fetched. A download that fails does the
+  same and says why. A connection that only breaks for a moment continues where it stopped.
+- **Remove** asks first, says how much space it frees, and deletes the model. Removing the last
+  model deletes the program too. If the model was in use, dictation on the host goes back to the
+  generator in **On the host**, when one is set up.
+- **Stop using** keeps the model and goes back to the generator.
+
+Downloading, picking and removing need the `admin` scope. Reading the list needs `view`.
+
+While a model is in use, the host never sends a recording to the generator. If the model cannot run
+(its files are gone, or it fails), the dictation fails and says so. If **Transcript cleanup** is on, the
+finished text, not the audio, still goes to the generator picked there.
+
+## Where it runs
+
+macOS, Linux and Windows, on x86-64 and ARM64. Linux needs glibc: on Alpine and other musl systems
+the program does not start, and dictation says so. Models run on the processor, not the graphics
+card, one recording at a time, with half the cores and at most eight threads. A recording that is
+not done within two minutes fails; pick a smaller model then.
+
+A daemon without local speech reports no `local_speech` in its `hello`, and the section is hidden.
+
+## What is downloaded, and from where
+
+Nothing ships with rein, and nothing downloads until **Download** is pressed. Every file has a
+fixed address, size and digest in
+[`catalog.rs`](../crates/rein-daemon/src/local_speech/catalog.rs). A client can only name a model
+from that list, never an address.
+
+| What                                      | From                                            |
+| ----------------------------------------- | ----------------------------------------------- |
+| The program, sherpa-onnx 2.0.4            | PyPI (`sherpa-onnx-bin`, `sherpa-onnx-core`)    |
+| The voice detector, Silero VAD            | sherpa-onnx's GitHub releases                   |
+| The models, converted for sherpa-onnx     | Hugging Face (`csukuangfj/sherpa-onnx-…`), at a fixed revision |
+
+These hosts see the host's IP address and which file it asks for. They get no audio or text.
+
+Files are checked with SHA-256 while they arrive. The exception is each model's `tokens.txt`:
+Hugging Face publishes no SHA-256 for small files, so it is checked against its Git blob id
+(SHA-1), its exact size and the fixed revision.
+
+**Why sherpa-onnx.** whisper.cpp publishes no macOS program, and linking either library into the
+daemon would need a C++ build for every release target, the static Linux one included. sherpa-onnx's
+own PyPI packages cover all six targets and are zip files, which the daemon can already unpack.
+
+## Files
+
+Everything is in `<data_dir>/local-speech`:
+
+| Path                 | What it holds                                               |
+| -------------------- | ----------------------------------------------------------- |
+| `settings.json`      | The model in use and the language.                          |
+| `models/<id>/`       | One model.                                                  |
+| `runtime/<version>/` | The program, its libraries and the voice detector.          |
+| `tmp/`               | Downloads and recordings in progress; emptied on each start. |
+
+A download is finished and checked in `tmp/` and then renamed into place, so a folder under
+`models/` or `runtime/` is always whole. When rein moves to another version of the program, the old
+one is deleted on start and each model offers a small download to get the new one.
+
+## How a recording is transcribed
+
+1. The device records as usual. With a model in use it converts the recording to 16 kHz mono WAV
+   before uploading (`apps/ui/src/features/localSpeech/wav.ts`), so the daemon needs no audio
+   decoder.
+2. The daemon adds half a second of silence and writes the WAV to a private folder in `tmp/`.
+3. It runs `sherpa-onnx-vad-with-offline-asr` with an empty environment. The voice detector splits
+   the recording into spoken parts, which also keeps each part inside Whisper's 30 second limit.
+4. The parts are joined into the transcript, and the recording is deleted, whether or not it worked.
+
+A project's preferred spellings are not given to a local model, which has no field for them. They
+still apply to the finished text, as for any other engine.
+
+## Updating the catalog
+
+Change a file's address, size and digest together. Raise the version in the `runtime/` folder name
+with the program. PyPI and GitHub publish SHA-256 digests; Hugging Face's
+`/api/models/<repository>?blobs=true` lists them for large files and the blob id for the rest.

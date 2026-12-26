@@ -117,7 +117,7 @@ impl ThreadManager {
             .find(|entry| {
                 entry.message.role == MessageRole::User && !entry.message.text.trim().is_empty()
             })
-            .map(|entry| entry.message.text);
+            .map(|entry| agent_delivery::without_attribution(&entry.message.text).to_owned());
         let Some(prompt) = prompt else {
             return Err(ManagerError::Refused {
                 message: "This thread has no message to write a title from yet.".into(),

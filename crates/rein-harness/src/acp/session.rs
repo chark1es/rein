@@ -30,11 +30,12 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::acp::vendor::{self, AcpVendor, SteerState};
 use crate::acp::{
-    AcpClient, AcpConfigSnapshot, AcpError, AcpEvent, AcpLocation, AcpMcpServer, AcpMode,
-    AcpPermissionOption, AcpPermissionRequest, AcpServerInfo, AcpSessionInfo, AcpToolCall,
-    AcpToolKind, AcpToolStatus, AcpUpdate, AcpUsage, AgentCapabilities, ENV_MCP_STDIO_BRIDGE,
-    PromptContent,
+    AcpClient, AcpConfigSnapshot, AcpError, AcpEvent, AcpLocation, AcpMcpServer,
+    AcpPermissionOption, AcpPermissionRequest, AcpPermissions, AcpServerInfo, AcpSessionInfo,
+    AcpToolCall, AcpToolKind, AcpToolStatus, AcpUpdate, AcpUsage, AgentCapabilities,
+    ENV_MCP_STDIO_BRIDGE, PromptContent,
 };
 use crate::attachments::{self, AttachmentClass, AttachmentDelivery};
 use crate::{
@@ -134,6 +135,8 @@ pub(crate) struct AcpSessionPolicy {
     /// Whether a requested mode the agent did not advertise is a caller error
     /// (the adapter had an explicit override) instead of a warning.
     pub missing_mode_is_error: fn(&SessionSpec) -> bool,
+    /// Where the agent's permission level is read and set.
+    pub permissions: AcpPermissions,
     /// Model ids that mean "the agent's own default".
     pub default_models: &'static [&'static str],
     /// How the unknown-model error names the list it prints ("the account
@@ -239,6 +242,8 @@ pub(crate) struct AcpSession {
     /// A stored id the agent could neither load nor resume: this session is
     /// a new conversation, though the daemon asked for the old one.
     opened_new: bool,
+    /// How to open an fx session again after a Stop ended its subagents.
+    reopen: Option<Arc<vendor_events::Reopen>>,
 }
 
 /// A started shared ACP session.
@@ -301,8 +306,10 @@ impl AcpSession {
                 message: "initialize reply did not carry a protocolVersion".into(),
             });
         }
-        let native_steer = policy.harness == HarnessKind::Antigravity
-            && crate::opencode::parse_semver(&info.agent_version).is_some_and(|v| v >= (1, 5, 0));
+        let native_steer = client.vendor().steers(&info.capabilities)
+            || (policy.harness == HarnessKind::Antigravity
+                && crate::opencode::parse_semver(&info.agent_version)
+                    .is_some_and(|v| v >= (1, 5, 0)));
         let capabilities = info.capabilities.clone();
         let servers = mcp_servers(spec, &capabilities);
         // The instruction block rides `session/new` or `session/resume` when
@@ -317,10 +324,19 @@ impl AcpSession {
             )
             .map(|params| (block, params))
         });
-        let extra = channel
+        let mut extra = channel
             .as_ref()
             .map(|(_, params)| params.clone())
             .unwrap_or_default();
+        // The project's other folders, for an agent that takes them (ADR-261).
+        let dirs = crate::extra_dirs::acp_params(&spec.env_overrides, &capabilities.raw);
+        // What a named agent needs to open the session as the person has it.
+        let dirs = {
+            let mut dirs = dirs;
+            dirs.extend(client.vendor().session_params());
+            dirs
+        };
+        extra.extend(dirs.clone());
         let mut channel_used = false;
 
         // Whether the agent continued an existing conversation. A load/resume
@@ -344,7 +360,7 @@ impl AcpSession {
                 Some(session_id) if capabilities.supports_load() => {
                     resumed = true;
                     client
-                        .load_session(session_id, workspace, &servers)
+                        .load_session_with(session_id, workspace, &servers, &dirs)
                         .await
                         .map_err(|error| map_resume_error(error, policy.harness))?
                 }
@@ -355,7 +371,7 @@ impl AcpSession {
                 Some(session_id) if capabilities.supports_resume() => {
                     resumed = true;
                     client
-                        .resume_session(session_id, workspace, &servers)
+                        .resume_session_with(session_id, workspace, &servers, &dirs)
                         .await
                         .map_err(|error| map_resume_error(error, policy.harness))?
                 }
@@ -393,49 +409,22 @@ impl AcpSession {
             session.prefer_config_options()
         } else {
             session
-        };
+        }
+        .with_permissions(policy.permissions);
         // An option list the agent announced after its opening reply is newer
         // than that reply.
         fold_config(client, &mut session, None);
 
-        // A resumed session already has the thread's model and mode. When the
-        // reply names no catalogue there is nothing to validate them against,
-        // so the saved selection is kept and the prompt is sent; failing here
-        // would turn a silent resume into a dead thread.
-        let unknown_model_catalogue = resumed && session.models.is_empty();
         let requested = spec.model.trim();
-        if !requested.is_empty() && !policy.is_default_model(requested) && !unknown_model_catalogue
-        {
-            match session.resolve_model(requested) {
-                Some(model_id) => {
-                    if session.current_model_id.as_deref() != Some(model_id.as_str()) {
-                        let config = match session.model_config_id.as_deref() {
-                            Some(config_id) => client
-                                .set_config_option(&session.session_id, config_id, &model_id)
-                                .await
-                                .map_err(|error| map_acp_error(error, policy.harness))?,
-                            None => client
-                                .set_model(&session.session_id, &model_id)
-                                .await
-                                .map(|()| None)
-                                .map_err(|error| map_acp_error(error, policy.harness))?,
-                        };
-                        // The selection succeeded: the session now runs this
-                        // model, so its controls must name it rather than the
-                        // model the agent restored on resume.
-                        session.current_model_id = Some(model_id);
-                        // The new model can offer other thinking levels; the
-                        // effort below is checked against these.
-                        fold_config(client, &mut session, config);
-                    }
-                }
-                None => {
-                    return Err(HarnessError::Unsupported {
-                        harness: policy.harness,
-                        feature: policy.unknown_model(requested, &session),
-                    });
-                }
-            }
+        if !requested.is_empty() && !policy.is_default_model(requested) {
+            select_model(
+                client,
+                &mut session,
+                &policy,
+                requested,
+                Selection::Start { resumed },
+            )
+            .await?;
         }
 
         let wanted_mode = (policy.mode_for)(spec);
@@ -446,11 +435,34 @@ impl AcpSession {
         let resolved_mode = session
             .modes
             .iter()
-            .find(|mode| mode.id == wanted_mode)
+            // rein's own ids mean nothing to an agent with its own control:
+            // fx's `auto` is not the full access rein calls `auto`.
+            .find(|mode| policy.permissions.is_advertised() && mode.id == wanted_mode)
             .map(|mode| mode.id.clone())
-            .or_else(|| advertised_mode_for(spec.runtime_mode, &session.modes));
+            .or_else(|| {
+                policy
+                    .permissions
+                    .mode_id(spec.runtime_mode, &session.modes)
+            });
         if let Some(mode_id) = resolved_mode {
-            if session.current_mode_id.as_deref() != Some(mode_id.as_str()) {
+            if policy.permissions.fixed_at_start() {
+                // The process was started in this level. A session that says
+                // it runs in another one did not take it.
+                if let Some(running) = session
+                    .current_mode_id
+                    .as_deref()
+                    .filter(|running| *running != mode_id)
+                {
+                    return Err(HarnessError::Unsupported {
+                        harness: policy.harness,
+                        feature: format!(
+                            "{}; the agent was started in it but reports `{running}`. Update the agent",
+                            super::permissions::label(spec.runtime_mode)
+                        ),
+                    });
+                }
+                session.current_mode_id = Some(mode_id);
+            } else if session.current_mode_id.as_deref() != Some(mode_id.as_str()) {
                 let config = match session.mode_config_id.as_deref() {
                     Some(config_id) => client
                         .set_config_option(&session.session_id, config_id, &mode_id)
@@ -485,12 +497,24 @@ impl AcpSession {
             );
         } else if !session.modes.is_empty()
             || spec.runtime_mode != RuntimeMode::ApprovalRequired
+            || !policy.permissions.is_advertised()
             || (policy.missing_mode_is_error)(spec)
         {
             // The agent named modes and none of them is this one, or it named
             // none at all: say so instead of warning and starting in a mode the
             // thread did not ask for. With no catalogue only "approval
             // required" is honest, because it asks for no mode change at all.
+            if !policy.permissions.is_advertised() {
+                return Err(HarnessError::Unsupported {
+                    harness: policy.harness,
+                    feature: format!(
+                        "{} with {}; {}",
+                        super::permissions::label(spec.runtime_mode),
+                        policy.failure_label,
+                        policy.permissions.offered(&session.modes)
+                    ),
+                });
+            }
             let offered = if session.modes.is_empty() {
                 "the agent advertised no mode catalogue".to_string()
             } else {
@@ -560,6 +584,17 @@ impl AcpSession {
         })?;
         let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let shared = Arc::new(Mutex::new(AcpShared::new()));
+        lock(&shared).vendor.full_access = spec.runtime_mode == RuntimeMode::FullAccess;
+        let reopen = (client.vendor() == AcpVendor::Fx
+            && capabilities.close_session
+            && capabilities.supports_resume())
+        .then(|| {
+            Arc::new(vendor_events::Reopen {
+                workspace: workspace.to_path_buf(),
+                servers,
+                params: dirs,
+            })
+        });
         let prompt_running = Arc::new(AtomicBool::new(false));
         let interrupt_requested = Arc::new(AtomicBool::new(false));
         let shutting_down = Arc::new(AtomicBool::new(false));
@@ -613,6 +648,7 @@ impl AcpSession {
                 policy,
                 outcome_log: None,
                 instruction_channel: channel_used,
+                reopen,
                 opened_new: !resumed
                     && spec
                         .resume_id
@@ -624,6 +660,76 @@ impl AcpSession {
 
     fn set_state(&self, state: AgentState) {
         lock(&self.shared).state = state;
+    }
+
+    /// Steers Kiro or fx, which say later when they read the message
+    /// ([`HarnessEvent::SteerReceipt`]).
+    async fn steer_vendor(
+        &mut self,
+        input: UserInput,
+        steer_id: &str,
+    ) -> Result<crate::SteerWrite, HarnessError> {
+        let harness = self.policy.harness;
+        let not_sent = |message: &str| HarnessError::NotSent {
+            harness,
+            message: message.into(),
+        };
+        let content = build_prompt(&input.text, &input.attachments, &self.capabilities, harness)?;
+        let Some(text) = vendor_events::steer_text(&content) else {
+            return Err(not_sent("the agent takes only text into a running turn"));
+        };
+        // Held while fx's prompt is sent, so the turn's end sees it.
+        let mut following = self.following.lock().await;
+        let generation = self.client.prompt_generation();
+        let can_steer = self.native_steer
+            && self.prompt_running.load(Ordering::SeqCst)
+            && !self.interrupt_requested.load(Ordering::SeqCst)
+            && lock(&self.shared).pending.is_empty();
+        if !can_steer {
+            return Err(not_sent("the agent cannot read another message now"));
+        }
+        let native = if self.client.vendor() == AcpVendor::Fx {
+            if text.len() > super::fx::MAX_STEER_BYTES {
+                return Err(not_sent("the message is too long for a running turn"));
+            }
+            let next = self
+                .client
+                .start_prompt_with(&self.session_id, &content, Some(super::fx::steer_meta()))
+                .await
+                .map_err(|error| map_acp_error(error, harness))?;
+            let native = next.request_key().to_owned();
+            following.push_back(next);
+            native
+        } else {
+            drop(following);
+            // Kiro can lose a steer, like a cancel, sent before it started.
+            if !vendor_events::prompt_started(&self.client, &self.shared, &self.prompt_running)
+                .await
+            {
+                return Err(not_sent("the turn ended before the message was sent"));
+            }
+            if self.interrupt_requested.load(Ordering::SeqCst)
+                || self.client.prompt_generation() != generation
+                || !lock(&self.shared).pending.is_empty()
+            {
+                return Err(not_sent("the agent cannot read another message now"));
+            }
+            match self.client.steer_kiro(&self.session_id, &text).await {
+                Ok(Some(native)) => native,
+                Ok(None) => return Err(not_sent("Kiro did not queue the message")),
+                Err(AcpError::Rpc { message, .. }) => return Err(not_sent(&message)),
+                Err(error) => return Err(map_acp_error(error, harness)),
+            }
+        };
+        let registered = lock(&self.shared)
+            .vendor
+            .steers
+            .register(native, steer_id, generation);
+        match registered {
+            SteerState::Pending => Ok(crate::SteerWrite::Pending),
+            SteerState::Read => Ok(crate::SteerWrite::Delivered),
+            SteerState::TurnOver => Err(not_sent("the turn ended before the agent read it")),
+        }
     }
 
     /// Folds what the agent announced since the last fold (and `reply`, a
@@ -644,6 +750,82 @@ fn fold_config(client: &AcpClient, session: &mut AcpSessionInfo, reply: Option<A
     if let Some(update) = client.latest_config_update() {
         session.apply_config_at(update.seq, update.config);
     }
+}
+
+/// When a model is selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Selection {
+    /// While the session opens; `resumed` when it continues a conversation.
+    Start { resumed: bool },
+    /// On a session that is already open.
+    Live,
+}
+
+/// Switches the session to the model `requested` names.
+async fn select_model(
+    client: &AcpClient,
+    session: &mut AcpSessionInfo,
+    policy: &AcpSessionPolicy,
+    requested: &str,
+    when: Selection,
+) -> Result<(), HarnessError> {
+    let request = vendor::prepare_model(client, session, requested)
+        .await
+        .map_err(|error| map_acp_error(error, policy.harness))?;
+    let selected = write_model(client, session, policy, requested, &request, when).await;
+    if selected.is_err() {
+        vendor::undo_model(client, session, request).await;
+    }
+    selected
+}
+
+async fn write_model(
+    client: &AcpClient,
+    session: &mut AcpSessionInfo,
+    policy: &AcpSessionPolicy,
+    requested: &str,
+    request: &vendor::ModelRequest,
+    when: Selection,
+) -> Result<(), HarnessError> {
+    // A resumed session already has the thread's model. When the reply names
+    // no catalogue there is nothing to validate it against, so the saved
+    // selection is kept and the prompt is sent; failing here would turn a
+    // silent resume into a dead thread.
+    if request.unlisted
+        || (session.models.is_empty() && when == (Selection::Start { resumed: true }))
+    {
+        return Ok(());
+    }
+    let Some(model_id) = session.resolve_model(&request.model) else {
+        return Err(HarnessError::Unsupported {
+            harness: policy.harness,
+            feature: policy.unknown_model(requested, session),
+        });
+    };
+    if when != Selection::Live && session.current_model_id.as_deref() == Some(model_id.as_str()) {
+        return Ok(());
+    }
+    let config = match session.model_config_id.as_deref() {
+        Some(config_id) => {
+            client
+                .set_config_option(&session.session_id, config_id, &model_id)
+                .await
+        }
+        None => client
+            .set_model(&session.session_id, &model_id)
+            .await
+            .map(|()| None),
+    }
+    .map_err(|error| map_acp_error(error, policy.harness))?;
+    // The selection succeeded: the session now runs this model, so its
+    // controls must name it rather than the model the agent restored on
+    // resume.
+    session.current_model_id = Some(model_id.clone());
+    // The new model can offer other thinking levels; an effort is checked
+    // against these.
+    fold_config(client, session, config);
+    vendor::settle_model(client, session, &model_id).await;
+    Ok(())
 }
 
 fn available_models(session: &AcpSessionInfo) -> String {
@@ -675,14 +857,6 @@ pub(crate) fn mode_id_for(mode: RuntimeMode) -> &'static str {
 /// An id rein has no label for is not guessed: it is simply not offered.
 pub(crate) fn runtime_mode_for_id(id: &str) -> Option<RuntimeMode> {
     crate::controls::runtime_mode_for_acp_mode_id(id)
-}
-
-/// The id of the advertised mode that maps to `mode`.
-fn advertised_mode_for(mode: RuntimeMode, modes: &[AcpMode]) -> Option<String> {
-    modes
-        .iter()
-        .find(|advertised| runtime_mode_for_id(&advertised.id) == Some(mode))
-        .map(|advertised| advertised.id.clone())
 }
 
 fn mcp_servers(spec: &SessionSpec, capabilities: &AgentCapabilities) -> Vec<AcpMcpServer> {
@@ -782,7 +956,25 @@ impl HarnessSession for AcpSession {
         }
     }
 
+    async fn steer_tagged(
+        &mut self,
+        input: UserInput,
+        steer_id: &str,
+    ) -> Result<crate::SteerWrite, HarnessError> {
+        if self.client.vendor() == AcpVendor::Standard {
+            return self
+                .steer(input)
+                .await
+                .map(|()| crate::SteerWrite::Delivered);
+        }
+        self.steer_vendor(input, steer_id).await
+    }
+
     async fn steer(&mut self, input: UserInput) -> Result<(), HarnessError> {
+        if self.client.vendor() != AcpVendor::Standard {
+            let tag = rein_protocol::QueuedMessageId::new_uuid_v7();
+            return self.steer_vendor(input, tag.as_str()).await.map(|_| ());
+        }
         let harness = self.policy.harness;
         let content = build_prompt(&input.text, &input.attachments, &self.capabilities, harness)?;
         let mut following = self.following.lock().await;
@@ -830,17 +1022,24 @@ impl HarnessSession for AcpSession {
         let modes = info
             .modes
             .iter()
-            .filter_map(|mode| runtime_mode_for_id(&mode.id))
+            .filter_map(|mode| self.policy.permissions.runtime_mode(&mode.id))
             .collect::<Vec<_>>();
+        let vendor = self.client.vendor();
+        let shown_model = |model: &str| vendor.shown_model(&info.config_options, model);
         Some(crate::SessionControls {
             modes,
-            models: (!info.models.is_empty()).then(|| {
+            // fx advertises one provider at a time. Let the picker use the
+            // combined probe list and validate against the selected provider
+            // in set_model, after switching to it.
+            models: (!info.models.is_empty()
+                && !(vendor == AcpVendor::Fx && super::fx::providers(&info.config_options).len() > 1))
+            .then(|| {
                 info.models
                     .iter()
-                    .map(|model| model.model_id.clone())
+                    .map(|model| shown_model(&model.model_id))
                     .collect()
             }),
-            current_model: info.current_model_id.clone(),
+            current_model: info.current_model_id.as_deref().map(shown_model),
             default_models: self
                 .policy
                 .default_models
@@ -872,7 +1071,7 @@ impl HarnessSession for AcpSession {
             });
         }
         self.fold_config(None);
-        let Some(mode_id) = advertised_mode_for(mode, &self.info.modes) else {
+        let Some(mode_id) = self.policy.permissions.mode_id(mode, &self.info.modes) else {
             return Err(HarnessError::Unsupported {
                 harness: self.policy.harness,
                 feature: format!(
@@ -887,6 +1086,21 @@ impl HarnessSession for AcpSession {
                 ),
             });
         };
+        if self.policy.permissions.fixed_at_start() {
+            if self.info.current_mode_id.as_deref() == Some(mode_id.as_str()) {
+                return Ok(());
+            }
+            // The next session starts the process in the new level.
+            return Err(HarnessError::Deferred {
+                harness: self.policy.harness,
+                feature: format!(
+                    "{} is set when the agent starts",
+                    super::permissions::label(mode)
+                ),
+            });
+        }
+        // Stricter at once, looser only when the agent agreed.
+        let had_full_access = std::mem::take(&mut lock(&self.shared).vendor.full_access);
         let result = match self.info.mode_config_id.as_deref() {
             Some(config_id) => {
                 self.client
@@ -898,6 +1112,10 @@ impl HarnessSession for AcpSession {
                 .set_mode(&self.session_id, &mode_id)
                 .await
                 .map(|()| None),
+        };
+        lock(&self.shared).vendor.full_access = match &result {
+            Ok(_) => mode == RuntimeMode::FullAccess,
+            Err(_) => had_full_access,
         };
         let config = result.map_err(|error| map_acp_error(error, self.policy.harness))?;
         self.info.current_mode_id = Some(mode_id);
@@ -930,29 +1148,28 @@ impl HarnessSession for AcpSession {
             });
         }
         self.fold_config(None);
-        let Some(model_id) = self.info.resolve_model(model) else {
-            return Err(HarnessError::Unsupported {
+        // Kiro reveals its catalogue by writing "auto", with no way to
+        // restore an unknown default. Only do that when starting a session.
+        // fx cannot switch providers while Stop may be restoring this turn.
+        if (self.client.vendor() == AcpVendor::Kiro
+            && self.info.models.is_empty()
+            && super::kiro::is_v3(&self.client.capabilities().raw))
+            || (self.client.vendor() == AcpVendor::Fx
+                && self.prompt_running.load(Ordering::SeqCst))
+        {
+            return Err(HarnessError::Deferred {
                 harness: self.policy.harness,
-                feature: self.policy.unknown_model(model, &self.info),
+                feature: "selecting the model at the start of the next turn".into(),
             });
-        };
-        let result = match self.info.model_config_id.as_deref() {
-            Some(config_id) => {
-                self.client
-                    .set_config_option(&self.session_id, config_id, &model_id)
-                    .await
-            }
-            None => self
-                .client
-                .set_model(&self.session_id, &model_id)
-                .await
-                .map(|()| None),
-        };
-        let config = result.map_err(|error| map_acp_error(error, self.policy.harness))?;
-        self.info.current_model_id = Some(model_id);
-        // A model switch often changes the thinking levels on offer.
-        self.fold_config(config);
-        Ok(())
+        }
+        select_model(
+            &self.client,
+            &mut self.info,
+            &self.policy,
+            model,
+            Selection::Live,
+        )
+        .await
     }
 
     async fn set_reasoning_effort(&mut self, effort: Option<&str>) -> Result<(), HarnessError> {
@@ -960,6 +1177,12 @@ impl HarnessSession for AcpSession {
             return Err(HarnessError::Transport {
                 harness: self.policy.harness,
                 message: "session is shut down".into(),
+            });
+        }
+        if self.client.vendor() == AcpVendor::Fx && self.prompt_running.load(Ordering::SeqCst) {
+            return Err(HarnessError::Deferred {
+                harness: self.policy.harness,
+                feature: "selecting reasoning effort at the start of the next turn".into(),
             });
         }
         let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty()) else {
@@ -1039,6 +1262,7 @@ impl HarnessSession for AcpSession {
             shared.reply_expected = !input.text.trim_start().starts_with('/');
             shared.log_answered = false;
             shared.state = AgentState::Thinking;
+            shared.vendor.prompt_sent_at = Some(tokio::time::Instant::now());
         }
 
         // Where the agent's own log stands before this prompt, so the turn's
@@ -1071,7 +1295,15 @@ impl HarnessSession for AcpSession {
         // prompt's span.
         let generation = client.begin_prompt();
         let _ = client.queue_behind_reader(AcpEvent::PromptStarted { generation });
-        let pending = match client.start_prompt(&session_id, &content).await {
+        let started_prompt = if client
+            .vendor()
+            .compacts_with_a_request(&self.capabilities, &input.text)
+        {
+            client.start_kiro_compaction(&session_id).await
+        } else {
+            client.start_prompt(&session_id, &content).await
+        };
+        let pending = match started_prompt {
             Ok(pending) => pending,
             Err(error) => {
                 self.prompt_running.store(false, Ordering::SeqCst);
@@ -1148,20 +1380,33 @@ impl HarnessSession for AcpSession {
 
         let task_policy = policy.clone();
         let following = self.following.clone();
+        let reopen = self.reopen.clone().map(|reopen| {
+            self.fold_config(None);
+            (reopen, vendor_events::FxSelection::from(&self.info))
+        });
         self.prompt_task = Some(tokio::spawn(async move {
             let policy = task_policy;
-            let mut reply = pending;
             let mut previous = Usage::default();
-            let (result, boundary) = loop {
-                let result = reply.wait().await;
+            // Events that go ahead of the turn's own last ones.
+            let mut receipts = Vec::new();
+            let mut result = pending.wait().await;
+            let boundary = loop {
                 let mut boundary = following.lock().await;
                 let Some(next) = boundary.pop_front() else {
-                    break (result, boundary);
+                    break boundary;
                 };
-                if let Ok(prompt) = result {
-                    previous.merge(&usage_from_acp(&prompt.usage, 0));
-                }
-                reply = next;
+                drop(boundary);
+                let key = next.request_key().to_owned();
+                let answer = next.wait().await;
+                result = vendor_events::follow(
+                    client.vendor(),
+                    result,
+                    answer,
+                    &key,
+                    &shared,
+                    &mut previous,
+                    &mut receipts,
+                );
             };
             let duration_ms = millis(started.elapsed());
             // Read the stop flag before releasing the prompt slot: a new send
@@ -1169,6 +1414,12 @@ impl HarnessSession for AcpSession {
             // first.
             let interrupted = interrupt_requested.swap(false, Ordering::SeqCst)
                 || result.as_ref().is_ok_and(|prompt| prompt.cancelled());
+            // Before the slot is free: the next prompt needs the session open.
+            if interrupted && client.take_fx_subagents() {
+                receipts.extend(
+                    vendor_events::stop_fx_subagents(&client, &session_id, reopen, &policy).await,
+                );
+            }
             prompt_running.store(false, Ordering::SeqCst);
             drop(boundary);
             match result {
@@ -1252,7 +1503,7 @@ impl HarnessSession for AcpSession {
                         });
                         shared.state = turn_state(status, limit.is_some());
                     }
-                    let mut settled = Vec::new();
+                    let mut settled = receipts;
                     if let Some(signal) = limit {
                         settled.push(HarnessEvent::LimitHit {
                             reset_at: signal.reset_at,
@@ -1309,6 +1560,8 @@ impl HarnessSession for AcpSession {
                     let exit = exit
                         .as_ref()
                         .map(|report| exit_detail(&policy.label, &report.status, &report.stderr));
+                    // A named agent writes its refusals for the person.
+                    let refusal = client.vendor().prompt_failure(&error);
                     let mut detail = match &error {
                         AcpError::Rpc {
                             data: Some(data), ..
@@ -1318,7 +1571,10 @@ impl HarnessSession for AcpSession {
                         {
                             "Context window exceeded".to_owned()
                         }
-                        _ => error.to_string(),
+                        _ => match &refusal {
+                            Some((message, _)) => message.clone(),
+                            None => error.to_string(),
+                        },
                     };
                     match &exit {
                         // The exit report is this death's specific account: it
@@ -1328,6 +1584,7 @@ impl HarnessSession for AcpSession {
                         Some(report) => {
                             detail = merge_transport_detail(detail, true, report.clone(), false);
                         }
+                        None if refusal.is_some() => {}
                         None => {
                             // No process to wait for (an in-process transport):
                             // the ring's tail is all the adapter knows.
@@ -1357,7 +1614,7 @@ impl HarnessSession for AcpSession {
                             subtype: Some("error".into()),
                         });
                     }
-                    let mut settled = Vec::new();
+                    let mut settled = receipts;
                     if let Some(signal) = limit {
                         settled.push(HarnessEvent::LimitHit {
                             reset_at: signal.reset_at,
@@ -1376,7 +1633,8 @@ impl HarnessSession for AcpSession {
                         // stderr is the non-retryable exit report, exactly as
                         // the bridge tags the same death; only the bare close
                         // notice is retryable.
-                        let retryable = exit.is_none()
+                        let retryable = refusal.as_ref().is_none_or(|(_, retryable)| *retryable)
+                            && exit.is_none()
                             && !matches!(
                                 error,
                                 AcpError::Protocol { .. } | AcpError::OutsideWorkspace { .. }
@@ -1447,6 +1705,10 @@ impl HarnessSession for AcpSession {
                     // only queued: `session/cancel` takes the same writer, so
                     // it cannot overtake them.
                     cancel_pending_permissions(&client, &shared, &events, false).await;
+                    if !vendor_events::prompt_started(&client, &shared, &prompt_running).await {
+                        // The prompt ended while Stop waited to cancel it.
+                        return Ok(());
+                    }
                     client
                         .cancel(&session_id)
                         .await
@@ -1629,6 +1891,8 @@ struct AcpShared {
     /// Paces the proof of life sent for thoughts, which rein does not show
     /// (ADR-201).
     progress: crate::progress::ProgressThrottle,
+    /// What rein keeps for an agent it supports by name.
+    vendor: vendor_events::VendorState,
 }
 
 /// The raw fields of a tool call, merged across its `tool_call` and
@@ -1717,6 +1981,7 @@ impl AcpShared {
             log_answered: false,
             last_turn: None,
             progress: crate::progress::ProgressThrottle::default(),
+            vendor: vendor_events::VendorState::new(),
         }
     }
 }
@@ -1765,8 +2030,13 @@ fn spawn_event_bridge(
                     );
                     Vec::new()
                 }
-                AcpEvent::SessionUpdate { update, .. } => {
-                    let mapped = map_update(&update, &shared);
+                AcpEvent::SessionUpdate {
+                    update,
+                    meta,
+                    generation,
+                    ..
+                } => {
+                    let mapped = vendor_events::map(&client, update, &meta, generation, &shared);
                     replied |= mapped.iter().any(is_reply);
                     mapped
                 }
@@ -1776,6 +2046,21 @@ fn spawn_event_bridge(
                     generation,
                 } => {
                     replied = true;
+                    let request = vendor_events::narrow(&client, request);
+                    if let Some(option) =
+                        vendor_events::answer(&client, &request, generation, &shared)
+                    {
+                        if let Err(error) =
+                            client.respond_permission(&request_id, Some(option)).await
+                        {
+                            tracing::debug!(
+                                target: "rein_harness::acp",
+                                %error,
+                                "could not answer a full access permission request"
+                            );
+                        }
+                        continue;
+                    }
                     match register_approval(
                         &request_id,
                         &request,
@@ -1784,7 +2069,11 @@ fn spawn_event_bridge(
                         &policy,
                         &shutting_down,
                     ) {
-                        Some(asked) => vec![asked],
+                        Some(asked) => {
+                            vec![vendor_events::describe_approval(
+                                &client, &request, &shared, asked,
+                            )]
+                        }
                         None => {
                             // A Stop or a shutdown already cancelled this
                             // prompt's requests: this one was still queued, or
@@ -1903,6 +2192,7 @@ fn spawn_event_bridge(
                         {
                             fail_empty_reply(&mut events, message, &shared);
                         }
+                        vendor_events::settle(&client, generation, &shared, &mut events);
                     }
                     events
                 }
@@ -2342,6 +2632,19 @@ fn approval_prompt(request: &AcpPermissionRequest, policy: &AcpSessionPolicy) ->
     let Some(call) = &request.tool_call else {
         return policy.permission_prompt.into();
     };
+    if call.raw.pointer("/_meta/reinSdkApproval").and_then(Value::as_bool) == Some(true) {
+        let title = call.title.as_deref().unwrap_or_else(|| call.kind.label());
+        let mut prompt = format!("Allow {title}?");
+        for item in &call.content {
+            if let super::ToolCallContent::Text(note) = item
+                && !note.trim().is_empty()
+            {
+                prompt.push('\n');
+                prompt.push_str(note);
+            }
+        }
+        return prompt;
+    }
     let name = tool_name(call).unwrap_or_else(|| call.kind.label().to_string());
     let summary = call.summary();
     if summary.is_empty() {
@@ -2735,8 +3038,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+mod vendor_events;
+
 #[cfg(test)]
 mod instructions_tests;
+#[cfg(test)]
+mod permission_tests;
+#[cfg(test)]
+mod vendor_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2747,6 +3056,24 @@ mod tests {
     use crate::acp::parse_session_update;
     use serde_json::json;
 
+    #[test]
+    fn sdk_approval_preserves_warnings() {
+        let request = AcpPermissionRequest::from_value(&json!({
+            "toolCall": {
+                "toolCallId": "write",
+                "title": "Edit file",
+                "_meta": {"reinSdkApproval": true},
+                "content": [{"type": "content", "content": {
+                    "type": "text", "text": "This writes to a protected location."
+                }}]
+            }
+        }));
+        assert_eq!(
+            approval_prompt(&request, &policy()),
+            "Allow Edit file?\nThis writes to a protected location."
+        );
+    }
+
     pub(crate) fn policy() -> AcpSessionPolicy {
         AcpSessionPolicy {
             harness: HarnessKind::Acp,
@@ -2756,6 +3083,7 @@ mod tests {
             detect_limit: |_, _| None,
             mode_for: default_mode,
             missing_mode_is_error: |_| false,
+            permissions: AcpPermissions::Advertised,
             default_models: &["default"],
             model_list_label: "the agent offers",
             case_sensitive_default_models: false,
@@ -5808,6 +6136,7 @@ mod tests {
             }))
             .expect("update")
             .1,
+            meta: Value::Null,
         };
 
         // Turn 1's update and settlement, then turn 2 starts.
@@ -6231,15 +6560,20 @@ mod tests {
         assert_eq!(runtime_mode_for_id("auto"), Some(RuntimeMode::FullAccess));
         assert_eq!(runtime_mode_for_id("agent-specific-mode"), None);
 
-        let modes = vec![AcpMode {
+        let modes = vec![crate::acp::AcpMode {
             id: "plan".into(),
             name: "Plan".into(),
             description: None,
         }];
         assert_eq!(
-            advertised_mode_for(RuntimeMode::Plan, &modes).as_deref(),
+            AcpPermissions::Advertised
+                .mode_id(RuntimeMode::Plan, &modes)
+                .as_deref(),
             Some("plan")
         );
-        assert_eq!(advertised_mode_for(RuntimeMode::FullAccess, &modes), None);
+        assert_eq!(
+            AcpPermissions::Advertised.mode_id(RuntimeMode::FullAccess, &modes),
+            None
+        );
     }
 }

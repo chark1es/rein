@@ -28,12 +28,15 @@ import { cn } from "@/lib/utils";
 import { visibleInterval } from "@/lib/visibleInterval";
 import {
   type AccessStore,
+  AGENT_CAPABILITIES,
+  type AgentCapability,
   agentToolsResource,
   createAccessStore,
   levelDescription,
   levelLabel,
   previewTunnelResource,
   TOOL_HARNESSES,
+  type ToolSwitches,
   type TunnelSetting,
 } from "./store";
 
@@ -196,6 +199,7 @@ export function AccessSettings() {
       <h1>{t("access.title")}</h1>
       <p className="lead">{t("access.lead")}</p>
       <ToolsSetting />
+      <AgentCapabilitySettings />
       <PreviewTunnelSetting />
       <EachComputer>{(part) => <ComputerOutsideAgents part={part} />}</EachComputer>
     </div>
@@ -262,6 +266,106 @@ function ToolsSetting() {
         })
       )}
     </div>
+  );
+}
+
+/** Each capability is for the daemons that send it; one from before it is named. */
+const CAPABILITY_FIELDS: Record<AgentCapability, FieldSpec<ToolSwitches>> = {
+  forge_actions: {
+    policyKey: "agentTools.forgeActions",
+    present: (value) => value.forge_actions !== undefined,
+  },
+  thread_coordination: {
+    policyKey: "agentTools.threadCoordination",
+    present: (value) => value.thread_coordination !== undefined,
+  },
+  project_management: {
+    policyKey: "agentTools.projectManagement",
+    present: (value) => value.project_management !== undefined,
+  },
+  environment_management: {
+    policyKey: "agentTools.environmentManagement",
+    present: (value) => value.environment_management !== undefined,
+  },
+  thread_moves: {
+    policyKey: "agentTools.threadMoves",
+    present: (value) => value.thread_moves !== undefined,
+  },
+  app_appearance: {
+    policyKey: "agentTools.appAppearance",
+    present: (value) => value.app_appearance !== undefined,
+  },
+  home_widgets: {
+    policyKey: "agentTools.homeWidgets",
+    present: (value) => value.home_widgets !== undefined,
+  },
+  issue_actions: {
+    policyKey: "agentTools.issueActions",
+    present: (value) => value.issue_actions !== undefined,
+  },
+  workflow_actions: {
+    policyKey: "agentTools.workflowActions",
+    present: (value) => value.workflow_actions !== undefined,
+  },
+};
+
+/**
+ * What else rein's tools may do, off until the person turns it on: act on pull
+ * requests and CI, and reach the computer's other threads.
+ */
+function AgentCapabilitySettings() {
+  const { t } = useTranslation("settings");
+  const scoped = useScopedSettings(agentToolsResource);
+  // The group above shows the loading and error states the two share.
+  if (scoped.writable.length === 0 || scoped.value === null) return null;
+  return (
+    <div className="q-group">
+      <h2>{t("access.capabilities.title")}</h2>
+      <p className="q-faint" style={{ marginTop: -4, marginBottom: 12, textWrap: "pretty" }}>
+        {t("access.capabilities.hint")}
+      </p>
+      {AGENT_CAPABILITIES.map((capability) => (
+        <CapabilitySwitch key={capability} capability={capability} />
+      ))}
+    </div>
+  );
+}
+
+function CapabilitySwitch({ capability }: { capability: AgentCapability }) {
+  const { t } = useTranslation("settings");
+  const scoped = useScopedSettings(agentToolsResource, CAPABILITY_FIELDS[capability]);
+  const label = t(`access.capabilities.${capability}.label`);
+  const known = scoped.value !== null;
+  const change = async (next: boolean) => {
+    // A save that failed may still have landed (its answer was lost), so the
+    // switch goes by what the computer says it stores, not by the last read.
+    if (!(await scoped.save({ [capability]: next }))) scoped.reload();
+  };
+  return (
+    <>
+      <div className="q-field">
+        <div className="lab" style={{ flex: 1 }}>
+          <div className="t">{label}</div>
+          <div className="s">{t(`access.capabilities.${capability}.hint`)}</div>
+        </div>
+        {known ? (
+          <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
+            <ScopedSwitch
+              checked={scoped.value?.[capability] === true}
+              mixed={scoped.mixed((value) => value[capability] === true)}
+              label={label}
+              disabled={scoped.saving || !scoped.canEdit}
+              onChange={(next) => void change(next)}
+            />
+          </div>
+        ) : null}
+      </div>
+      <OutdatedNote
+        computers={scoped.skipped}
+        readOnly={scoped.readOnly}
+        unreadable={scoped.unreadable}
+      />
+    </>
   );
 }
 

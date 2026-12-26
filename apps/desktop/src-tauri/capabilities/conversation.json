@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "conversation",
+  "description": "What a window that shows one conversation may use: events, reading its own window's state, and opening allowlisted web links. It has the system's title bar, so it needs no window controls or drag permission, and it raises no notifications of its own (the main window does). The shell's own commands it may run are listed in src/conversation_windows.rs.",
+  "webviews": ["conversation-*"],
+  "permissions": [
+    "core:event:default",
+    "core:window:default",
+    "core:webview:default",
+    "opener:allow-open-url",
+    "opener:allow-default-urls"
+  ]
+}

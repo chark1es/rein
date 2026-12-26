@@ -72,9 +72,12 @@ import {
   setViewport,
   takeControl,
 } from "./controller";
+import { DialogLine } from "./DialogLine";
 import { attachDemoHost, demoDocument, demoTabUrl, onDemoPages, shadowParts } from "./demoBridge";
+import { ServerBrowserPane } from "./ServerBrowserPane";
+import { useServerBrowser } from "./serverBrowser";
 import { activeTab, type BrowserTab, type TabProblem, tabsOf, useTabsState } from "./tabs";
-import { placePage, presetSize, VIEWPORTS, type Viewport } from "./viewport";
+import { type Preset, placePage, presetOf, presetSize, VIEWPORTS } from "./viewport";
 import "./browser.css";
 
 /** Overlays of rein's own that a native page would otherwise cover. */
@@ -286,11 +289,17 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
   // "New tab": the empty page shows until the address bar opens one.
   const [blank, setBlank] = useState(false);
   const addressRef = useRef<HTMLInputElement | null>(null);
-  const usable = support === "native" || support === "demo";
+  // The browser on the thread's computer (ADR-280): what this app shows where
+  // it has none of its own, and on request where it has.
+  const server = useServerBrowser();
+  const serverReady = server.view?.state === "ready" ? server.view : null;
+  const [onServer, setOnServer] = useState(false);
+  const elsewhere = onServer && !!serverReady;
+  const usable = (support === "native" || support === "demo") && !elsewhere;
   const showingTab = blank ? null : tab;
   const blocking =
     !!showingTab?.problem && (!showingTab.live || showingTab.problem.kind === "unreachable");
-  useStage(thread.thread_id, box, support === "native" && !!showingTab && !blocking);
+  useStage(thread.thread_id, box, support === "native" && !elsewhere && !!showingTab && !blocking);
   const servers = useThreadServers(usable && !showingTab ? thread.thread_id : null);
 
   // A localhost link clicked in the thread opens here (ADR-148).
@@ -333,16 +342,30 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
   // The new-device card sits under the tab strip and status lines below
   // (`.q-bw-line`) while the panel is maximized: attributes, not a :has()
   // over the pane that holds the stream (streamRestyle.sweep.test.ts).
-  const drawn = support !== "loading" && support !== "linux" && support !== "web";
+  const drawn = support !== "loading" && support !== "linux" && support !== "web" && !elsewhere;
   const lines =
     (addressError ? 1 : 0) +
     (picking || showingTab?.owner === "agent" || notice ? 1 : 0) +
+    (showingTab?.dialog ? 1 : 0) +
     (showingTab?.problem && !blocking ? 1 : 0);
   useRootFlag("bw-tabs", drawn && tabs.length > 0);
   useRootFlag("bw-line", drawn && lines > 0);
   useRootFlag("bw-lines", drawn && lines > 1);
 
   if (support === "loading") return <div className="q-bw" />;
+  const own = support === "native" || support === "demo";
+  if (serverReady && (elsewhere || !own)) {
+    return (
+      <ServerBrowserPane
+        key={thread.thread_id}
+        thread={thread}
+        computer={computer}
+        view={serverReady}
+        browser={server}
+        onLeave={own ? () => setOnServer(false) : undefined}
+      />
+    );
+  }
   if (support === "linux" || support === "web") {
     const linux = support === "linux";
     return (
@@ -352,6 +375,8 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
             {linux ? t("browser:unsupported.linuxTitle") : t("browser:unsupported.webTitle")}
           </p>
           <p>{linux ? t("browser:unsupported.linuxBody") : t("browser:unsupported.webBody")}</p>
+          {server.view?.state === "off" ? <p>{t("browser:server.offer")}</p> : null}
+          {server.view?.state === "missing" ? <p>{t("browser:server.settings.missing")}</p> : null}
           <button type="button" className="q-btn secondary" onClick={() => setPanelTab("preview")}>
             {t("browser:unsupported.openPreview")}
           </button>
@@ -447,13 +472,26 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
   const agentTab = showingTab?.owner === "agent";
   const controlBlocked = agentTab && showingTab?.control === "agent";
   const viewport = showingTab?.viewport ?? "fill";
-  const ViewportIcon = VIEWPORT_ICONS[viewport];
-  const viewportName = (value: Viewport) => t(`browser:viewport.${value}`);
+  // A size an agent asked for is no preset: it goes by its measure.
+  const preset = presetOf(viewport);
+  const ViewportIcon = VIEWPORT_ICONS[preset ?? "fill"];
+  const presetName = (value: Preset) => t(`browser:viewport.${value}`);
+  const viewportName = preset
+    ? presetName(preset)
+    : t("browser:viewport.size", presetSize(viewport) ?? { width: 0, height: 0 });
   const problem = showingTab?.problem ?? null;
   const problemText = problem ? problemWords(t, problem, computer) : null;
 
   return (
     <div className="q-bw">
+      {serverReady ? (
+        <div className="q-bw-line" role="note">
+          <span className="grow">{t("browser:server.also", { computer })}</span>
+          <button type="button" className="q-btn ghost" onClick={() => setOnServer(true)}>
+            {t("browser:server.show")}
+          </button>
+        </div>
+      ) : null}
       {tabs.length > 0 ? (
         <div className="q-bw-tabs" role="tablist" aria-label={t("browser:tabs")}>
           {tabs.map((item) => {
@@ -569,10 +607,10 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
           />
         </form>
         <Menu>
-          <Tip label={t("browser:viewport.label", { name: viewportName(viewport) })}>
+          <Tip label={t("browser:viewport.label", { name: viewportName })}>
             <MenuTrigger
               className="q-ibtn"
-              aria-label={t("browser:viewport.label", { name: viewportName(viewport) })}
+              aria-label={t("browser:viewport.label", { name: viewportName })}
               disabled={!showingTab}
             >
               <ViewportIcon className="q-icon" strokeWidth={1.5} aria-hidden />
@@ -580,10 +618,10 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
           </Tip>
           <MenuContent align="end" className="w-52">
             <MenuRadioGroup
-              value={viewport}
+              value={preset ?? ""}
               onValueChange={(value: string) => {
                 if (showingTab && (VIEWPORTS as readonly string[]).includes(value)) {
-                  setViewport(showingTab.id, value as Viewport);
+                  setViewport(showingTab.id, value as Preset);
                 }
               }}
             >
@@ -593,7 +631,7 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
                 return (
                   <MenuRadioItem key={value} value={value} closeOnSelect>
                     <span className="q-bw-vp">
-                      <span>{viewportName(value)}</span>
+                      <span>{presetName(value)}</span>
                       {size ? (
                         <span className="q-bw-vp-s">{t("browser:viewport.size", size)}</span>
                       ) : null}
@@ -674,6 +712,9 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
         <p className="q-bw-line" role="status">
           {notice}
         </p>
+      ) : null}
+      {showingTab?.dialog ? (
+        <DialogLine key={showingTab.dialog.id} tab={showingTab} dialog={showingTab.dialog} />
       ) : null}
       {problemText && !blocking ? (
         <p className="q-bw-line bad" role="alert">

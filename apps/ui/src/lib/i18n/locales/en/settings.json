@@ -25,6 +25,23 @@
     "quit": "Quit rein",
     "quitHint": "Stops rein and the threads it runs on this computer ({{shortcut}})"
   },
+  "managed": {
+    "by": "Managed by {{organization}}",
+    "lead": "An administrator sets some of this computer's settings. They can't be changed here.",
+    "ask": "Ask your administrator",
+    "locked": "Locked settings",
+    "agents": "Agents that can run",
+    "configured": "Agents configured by your administrator",
+    "updatePolicy": "Update policy for this computer",
+    "mode": {
+      "auto": "Checks for updates automatically.",
+      "manual": "Checks for updates only when you ask.",
+      "off": "Updates are disabled."
+    },
+    "feed": "Updates come from your organization.",
+    "stableOnly": "Only stable releases can be installed.",
+    "noOwnAgents": "You can't add ACP agents on this computer."
+  },
   "about": {
     "title": "About",
     "daemonVersion": "Daemon version",
@@ -45,6 +62,9 @@
     "checkAutomaticallyLabel": "Check for updates automatically",
     "ready": "rein {{version}} is downloaded and ready to install",
     "disabled": "This build can't update itself.",
+    "managedOff": "{{organization}} manages rein updates on this computer.",
+    "managedCheck": "{{organization}} decides this on this computer.",
+    "policyUnreadable": "Updates are off: this computer's administrator policy can't be read.",
     "retryDownload": "Retry download",
     "ota": {
       "interface": "Interface",
@@ -246,6 +266,14 @@
     "liveActivityHint": "A Live Activity counts the agents that need you and those working, and names the first. It updates while rein is open or was opened in the last few minutes; iOS greys it when it is older.",
     "liveActivityBlocked": "Live Activities are off for rein in iOS Settings → rein."
   },
+  "homeWidgets": {
+    "title": "Phone widgets",
+    "lead": "Agents keep these for your phone’s home screen. Add the custom rein widget there and pick one. Nothing shows while the phone is locked.",
+    "empty": "No agent keeps a widget yet. Turn on “Manage home screen widgets” in Settings → Sharing & access, then ask an agent to make one.",
+    "remove": "Remove",
+    "removeNamed": "Remove the widget {{title}}",
+    "offline": "That computer is not connected. Remove the widget when it is back."
+  },
   "chat": {
     "title": "Chat",
     "lead": "How a reply behaves while the agent is already working. These choices apply to this device.",
@@ -299,6 +327,17 @@
     "permissionsHint": "The mode a new thread starts in. Change it mid-thread from the composer.",
     "defaultPermissions": "Default permissions",
     "planNote": "Plan is offered only by harnesses with a real plan mode; a harness that cannot honour the mode refuses it when the thread starts.",
+    "autoMachine": {
+      "title": "Computer for new threads",
+      "automatic": "Choose the computer automatically",
+      "automaticHint": "New thread in a project that is on several connected computers starts on the one with the most free memory and CPU. When off, it starts on the computer you last used for that project.",
+      "offline": "Offline",
+      "preferenceFor": "When to use {{computer}}",
+      "prefer": "Prefer",
+      "normal": "Automatic",
+      "manual": "Only when I choose it",
+      "note": "You can still change the computer in the draft before you start. When no computer’s load is known, rein uses the one you last used. This setting is kept on this device."
+    },
     "title": "Threads",
     "lead": "How threads start and where they go: the permission mode a new thread starts in, when idle threads settle, the sidebar’s sections, and how rein names threads.",
     "titles": "Titles",
@@ -365,6 +404,15 @@
       "continue": "Continue threads after restarts",
       "continueHint": "After an update, a crash or a reboot, a turn rein cut short continues on its own when its agent can resume the conversation. The others wait for you to press Continue.",
       "updateDaemon": "Update rein on this computer to continue threads after restarts."
+    },
+    "archived": {
+      "title": "Archived threads",
+      "lead": "Archived threads keep their whole history and stay out of the sidebar. A new message also brings one back.",
+      "empty": "No archived threads. Archive one from its menu to take it out of the sidebar and keep its history.",
+      "restore": "Restore",
+      "restoreNamed": "Restore “{{title}}”",
+      "more_one": "Show {{count, number}} more",
+      "more_other": "Show {{count, number}} more"
     },
     "suggestions": {
       "title": "Suggestions",
@@ -539,7 +587,7 @@
   },
   "sourceControl": {
     "title": "Source control & issues",
-    "lead": "A model writes commit messages and pull request text when you click Generate and when the git button runs; by default it is the thread's own agent. With no model available, the git button writes plain words from the change instead. A message you write yourself is never replaced, and Generate never commits or opens anything. Linear teams are chosen per project below.",
+    "lead": "A model writes commit messages and pull request text when you click Generate and when the git button runs; by default it is the thread's own agent. With no model available, the git button writes plain words from the change instead. A message you write yourself is never replaced, and Generate never commits or opens anything. Linear teams and Jira projects are chosen per project below.",
     "readingSetting": "Reading the setting…",
     "messages": "Commit & PR messages",
     "modeLabel": "Commit and pull request model",
@@ -597,6 +645,28 @@
       "rejected": "Linear rejected the key.",
       "removeFailed": "The Linear connection was not removed.",
       "teamFailed": "The Linear team was not saved."
+    }
+  },
+  "jira": {
+    "hint": "Connect Jira Cloud with your email and an API token. The token stays on {{computer}}, is never returned to a client, and is only used for the issues and comments you or your agents work on.",
+    "site": "Site",
+    "sitePlaceholder": "acme.atlassian.net",
+    "email": "Atlassian email",
+    "token": "API token",
+    "tokenHint": "Create a classic API token (without scopes) in your Atlassian account settings. Connecting the same site and email again replaces its token.",
+    "connectForm": "Jira Cloud account",
+    "empty": "No Jira site connected yet.",
+    "moreProjects": "This site has more projects than are listed here.",
+    "serviceDesk": "Service Management: comments can reach customers",
+    "projects": "Jira projects",
+    "projectsHint": "A project's Jira project appears beside its other issues on the Issues page.",
+    "projectFor": "Jira project for {{project}}",
+    "noProject": "No Jira project",
+    "toast": {
+      "connected": "Jira connected.",
+      "rejected": "The Jira account was not connected.",
+      "removeFailed": "The Jira connection was not removed.",
+      "projectFailed": "The Jira project was not saved."
     }
   },
   "hosts": {
@@ -994,12 +1064,88 @@
         "notPaired": "This device isn’t paired with this machine, so it can’t read its harnesses."
       }
     },
+    "providers": {
+      "title": "More coding agents",
+      "browse": "Browse ACP registry",
+      "hint": "Agents rein knows how to run. Adding one stores its command and runs nothing. It works like any other agent in New thread.",
+      "addedAs": "Added as {{ids}}",
+      "needs": "Needs {{commands}} on this computer",
+      "runsIn": "Runs in: {{modes}}",
+      "docs": "Docs",
+      "docsLabel": "Open the {{name}} docs",
+      "add": "Add",
+      "addLabel": "Add {{name}}",
+      "install": "Install…",
+      "installLabel": "Review installing {{name}}",
+      "signIn": "Sign in from a terminal on this computer:",
+      "signInPowerShell": "Sign in from PowerShell on this computer:",
+      "sdk": "Use Node.js 22.13 or later. After installing the SDK on this computer, choose Refresh.",
+      "cursorAuth": "Set CURSOR_API_KEY in the daemon environment or in the agent’s environment before choosing Check.",
+      "installPowerShell": "Install from PowerShell on this computer:",
+      "installYourself": "Or install it yourself from a terminal:",
+      "limits": {
+        "preview_protocol": "Its vendor calls this way of running it a preview, so an update can change it.",
+        "community_adapter": "Runs through a community adapter, not one from its vendor.",
+        "no_approvals": "It never asks before it edits files or runs commands.",
+        "approvals_unconfirmed": "It decides by itself what to ask about, so Approval required isn’t offered.",
+        "permission_at_start": "A permission change starts with your next message.",
+        "sandbox_stays_on": "Its own sandbox stays on, even in Full access.",
+        "provider_chosen_in_agent": "Choose its model provider in the agent itself. rein lists that provider’s models.",
+        "personas_chosen_in_agent": "Choose its own agents and modes in the agent itself.",
+        "no_windows": "Not available for Windows."
+      }
+    },
+    "registry": {
+      "title": "ACP registry",
+      "description": "A public list of agents that speak the Agent Client Protocol. rein doesn’t check them.",
+      "loading": "Reading the ACP registry…",
+      "search": "Search agents",
+      "none": "No agent matches.",
+      "refresh": "Refresh",
+      "notHere": "Not for this computer",
+      "installed": "Installed",
+      "review": "Review install",
+      "reviewLabel": "Review installing {{name}}",
+      "reviewUpdate": "Review update",
+      "reviewUpdateLabel": "Review updating {{name}}",
+      "planLoadingTitle": "Review install",
+      "planLoading": "Working out what this installs…",
+      "planTitle": "Install {{name}}?",
+      "updateTitle": "Update {{name}}?",
+      "planLead": "Nothing is downloaded until you confirm.",
+      "warnBinary": "This downloads a program and runs it as you, with access to your files. Only continue if you trust the publisher and this address.",
+      "warnPackage": "This installs a package and what it depends on, and runs them as you, with access to your files. Packages can also run code while they install. Only continue if you trust the publisher.",
+      "publisher": "Publisher",
+      "unknownPublisher": "Not named",
+      "version": "Version",
+      "versionChange": "{{from}} → {{to}}",
+      "license": "License",
+      "source": {
+        "binary": "Downloads",
+        "npm": "npm package",
+        "python": "Python package"
+      },
+      "checksum": "SHA-256",
+      "noChecksum": "The registry gives no checksum, so rein can’t check this download.",
+      "commands": "Runs to install",
+      "folder": "Installs in",
+      "starts": "Starts for a thread",
+      "argumentsReplaced": "This update replaces any arguments you edited.",
+      "variables": "With variables",
+      "keptVariables": "Keeps your variables",
+      "keptVariablesNote": "Already saved for this agent. They win over the publisher’s values, and their own values stay hidden here.",
+      "addedAs": "Added as",
+      "back": "All agents",
+      "install": "Install and add",
+      "update": "Update",
+      "installing": "Installing…"
+    },
     "acp": {
-      "title": "Local ACP agents",
+      "title": "Local coding agents",
       "addButton": "Add ACP agent",
-      "hint": "Any command that speaks the Agent Client Protocol over stdio. rein launches it with the arguments you write, literally, and no shell. It runs with this computer's privileges; install, sign in and update it yourself.",
-      "empty": "No local ACP agents yet.",
-      "probing": "Starting the agent once for its ACP handshake…",
+      "hint": "Add a command that speaks ACP over standard input and output, or use Pi in RPC mode. rein runs the command directly with your arguments and your account’s permissions. Sign in and manage updates on this computer.",
+      "empty": "No local coding agents yet.",
+      "probing": "Starting the agent to check its capabilities…",
       "version": "version {{version}}",
       "models_one": "{{count}} model",
       "models_other": "{{count}} models",
@@ -1007,6 +1153,7 @@
       "notFound": "Not installed · command not found",
       "notInstalledOption": "{{name}} · not installed",
       "managedOutside": "Managed outside rein",
+      "fromRegistry": "Installed from the ACP registry",
       "check": "Check",
       "editLabel": "Edit {{name}}",
       "removeLabel": "Remove {{name}}",
@@ -1105,6 +1252,16 @@
     "locationHint": "An absolute path or one starting with <code>~/</code>. Empty uses the rein data folder.",
     "branchPrefix": "Branch prefix",
     "branchPrefixHint": "Starts daemon-generated branch names. Invalid characters become hyphens; the trailing slash is optional.",
+    "naming": {
+      "style": "Prefix style",
+      "styleHint": "Fixed uses the prefix above. By kind of work reads the first message and starts names with feat/, fix/, docs/, refactor/, perf/, test/, build/ or chore/.",
+      "fixed": "Fixed prefix",
+      "semantic": "By kind of work",
+      "instructions": "Naming instructions",
+      "instructionsHint": "Optional rules. With any set, the model you picked for commit messages names each branch from your first message. Without them no model is asked.",
+      "instructionsPlaceholder": "Start with the ticket number, then two or three words",
+      "saveInstructions": "Save naming instructions"
+    },
     "saved": "Saved on {{computer}}.",
     "inUse": "In use",
     "settled": "Settled",
@@ -1422,7 +1579,7 @@
   },
   "forges": {
     "title": "Forges",
-    "lead": "GitHub, GitLab, Gitea, Forgejo, Bitbucket Cloud and Azure DevOps accounts used for pull requests, checks and reviews. Tokens stay on this host and every call goes through the daemon.",
+    "lead": "Accounts on GitHub, GitLab, Bitbucket, Azure DevOps and other forges used for pull requests, checks and reviews. Tokens stay on this host and every call goes through the daemon.",
     "accounts": "Accounts",
     "noAccounts": "No forge accounts yet. Add a token below, or import one your CLI already stores.",
     "table": {
@@ -1442,7 +1599,10 @@
       "gh_cli": "Imported from gh",
       "glab_cli": "Imported from glab",
       "bitbucket_api_token": "API token (email + token)",
-      "bitbucket_access_token": "Workspace, project or repository access token"
+      "bitbucket_access_token": "Workspace, project or repository access token",
+      "cafe_cli": "Imported from cafe",
+      "src_cli": "Imported from src",
+      "origin_cli": "Uses the Origin CLI"
     },
     "scopes": {
       "github": "Use a fine-grained token with Contents: read, Pull requests: write and Checks: read.",
@@ -1450,7 +1610,11 @@
       "gitea": "Use a token with repo scope on the repositories you want to see.",
       "forgejo": "Use a token with repo scope on the repositories you want to see.",
       "bitbucket": "Use an Atlassian API token (Account: read, Repositories: read, Pull requests: read and write) with your Atlassian account email, or a workspace, project or repository access token (app passwords were retired in July 2026).",
-      "azure_devops": "Use a personal access token with Code: read & write."
+      "azure_devops": "Use a personal access token with Code: read & write.",
+      "bitbucket_data_center": "Use an HTTP access token with Repository write, created in Bitbucket under Manage account → HTTP access tokens. rein acts as the account it belongs to.",
+      "gitcafe": "Use a personal access token from the Agent / CLI template.",
+      "cursor_origin": "Uses the sign-in of the Origin CLI on this computer.",
+      "tanstack_source": "Private beta. Use a personal access token with read and write access to repositories and pull requests."
     },
     "add": {
       "title": "Add an account",
@@ -1459,6 +1623,9 @@
       "baseUrl": "Base URL",
       "baseUrlAzure": "Include the organization, e.g. https://dev.azure.com/acme",
       "baseUrlBitbucket": "Bitbucket Cloud only, at bitbucket.org",
+      "baseUrlDataCenter": "The address you open Bitbucket at, with any path below the host, e.g. https://example.com/bitbucket",
+      "baseUrlCafe": "Choose the GitCafe host used by both the token form and CLI import.",
+      "baseUrlFixed": "{{forge}} has only this address",
       "baseUrlSelfHosted": "Point a self-hosted forge at its own host",
       "baseUrlLabel": "Forge base URL",
       "email": "Atlassian account email",
@@ -1490,9 +1657,14 @@
     },
     "import": {
       "title": "Import from a CLI",
-      "hint": "Reads the token <code>gh</code> or <code>glab</code> already stored for the current user. Nothing is imported until you confirm.",
-      "fromGh": "Import from gh",
-      "fromGlab": "Import from glab",
+      "hint": "Reads the login a forge's own CLI already stored for the current user. Nothing is imported until you confirm.",
+      "from": "Import from {{cli}}",
+      "connectOrigin": "Connect Origin CLI",
+      "originHint": "Cursor Origin takes no token. Run origin auth login on this computer first, then connect its CLI.",
+      "cafeHost": "GitCafe host",
+      "cafeTitle": "Import the cafe token for {{host}}?",
+      "originTitle": "Connect the Origin CLI?",
+      "originDescription": "rein runs the origin command on this computer as whoever it is signed in as. It copies no token. If the CLI signs in as someone else, this account stops until you change it back.",
       "confirmTitle": "Import the {{cli}} token?",
       "confirmDescription": "rein reads the credential {{cli}} stores for the signed-in user and saves it on this host. Only do this if you trust this machine.",
       "confirmButton": "Import token"
@@ -1502,6 +1674,7 @@
     "remove": {
       "title": "Remove {{forge}} account?",
       "description": "The token for {{url}} is deleted from this host. Pull requests for that host stop loading until you add an account again.",
+      "originDescription": "rein stops using the Origin CLI on this computer. The CLI stays signed in; run origin auth logout to sign out. Pull requests on Cursor Origin stop loading until you connect it again.",
       "button": "Remove account"
     },
     "toast": {
@@ -1559,12 +1732,46 @@
     "browserAgentNote": "Agents reach the browser of a rein desktop app (macOS or Windows) that has its Browser tab open for this computer. Take control of an agent's tab before you type in it; the agent waits until you give it back. Turning this off takes the tools away at once.",
     "browserAgentReach": "Pages an agent opens can still reach the desktop's own network through site names that point at it, and on Windows through frames inside a page.",
     "browserAgentUpdate": "Update rein on this computer to let its agents use the browser.",
+    "browserScripts": "Agents can run JavaScript",
+    "browserScriptsHint": "Also let them run their own scripts in the tabs they open. Scripts are kept from cookies and storage, and never run in a tab you have taken control of. Off by default.",
     "devicesSwitch": "Simulators, emulators and Android phones",
     "devicesHint": "Watch and drive this computer's devices from a thread's Device tab. Needs adb, the Android Emulator or Xcode here.",
     "deviceAgents": "Agents can use devices",
-    "deviceAgentsHint": "Agents rein runs on this computer get tools to list devices, take screenshots, tap, swipe and type.",
+    "deviceAgentsHint": "Agents rein runs on this computer get tools to list, open and close devices, take screenshots, tap, swipe and type.",
     "devicesOffNote": "Off stops every device screen and runs no device tools. Devices keep running.",
     "devicesNotAdmin": "Only a device with admin access can change these.",
+    "providers": {
+      "title": "Cloud devices and pools",
+      "hint": "Use Expo's cloud simulators or a Simlock pool you run. Each needs an access token, which this computer keeps and never shows again.",
+      "add": "Add",
+      "editNamed": "Edit {{name}}",
+      "kindLabel": "Kind",
+      "kind": {
+        "eas": "Expo Simulators",
+        "simlock": "Simlock pool"
+      },
+      "easNote": "Every session is billed to the Expo account until it stops. Expo needs a paid plan and a token whose user has at least the Runner role on the project's account. rein asks you before it starts one.",
+      "simlockNote": "An agent token can run commands on the pool's computers, so make one for this computer only. The address has to use https, unless the pool runs on this computer.",
+      "project": "Expo project ID",
+      "address": "https://simlock.example.com",
+      "easToken": "Expo access token",
+      "simlockToken": "Simlock agent token",
+      "tokenKeep": "Leave empty to keep the saved token",
+      "maxMinutes": "Stop after (minutes)",
+      "idleMinutes": "Stop when idle for (minutes)",
+      "slots": "Devices at once",
+      "agents": "Agents may start sessions without asking",
+      "agentsHint": "Off, an agent can only use a session you started. On, an agent can start one within these limits, and you pay for it.",
+      "limit_one": "{{count, number}} minute at most",
+      "limit_other": "{{count, number}} minutes at most",
+      "noToken": "No token saved"
+    },
+    "deviceHosts": "Device hosts",
+    "deviceHostsHint": "Use the devices of a Mac or Linux computer this one reaches over SSH. ssh has to connect to it without asking for a password.",
+    "deviceHostTarget": "user@host or SSH alias",
+    "deviceHostName": "Name",
+    "deviceHostAdd": "Add device host",
+    "deviceHostRemove": "Remove {{name}}",
     "vaultSync": "Sync memory and instructions (end-to-end encrypted)",
     "vaultSyncHint": "Keep memory, projects and your instructions the same on every computer you trust. rein-connect stores only ciphertext. Notes sync on computers where memory is on; instructions sync either way.",
     "vaultOpen": "Open",
@@ -1598,6 +1805,46 @@
     "toolsOn": "Link pull requests, watch them and read the thread's status.",
     "toolsOff": "No rein tools are offered to these sessions.",
     "toolsIn": "rein tools in {{harness}}",
+    "capabilities": {
+      "title": "What agents may also do",
+      "hint": "These tools start turned off. Only full-access turns in threads you start here can use them. You must also enable rein tools for the harness. Subagents and outside agents are excluded.",
+      "forge_actions": {
+        "label": "Act on pull requests and CI",
+        "hint": "Agents can work on pull requests and CI runs in their thread’s repository, including reviewing and merging without asking you."
+      },
+      "thread_coordination": {
+        "label": "Work with other threads",
+        "hint": "Agents can read, start, message and change top-level threads in any project on this computer. Linked computers with this setting on can also list each other’s thread summaries."
+      },
+      "project_management": {
+        "label": "Manage projects",
+        "hint": "Agents can register folders, create or clone repositories, edit project defaults and remove projects from the list. Removing a project keeps its files."
+      },
+      "environment_management": {
+        "label": "Manage this computer and MCP servers",
+        "hint": "Agents can change computer preferences. Pairing, unlinking and MCP server changes require your approval. Your other computers with this switch on can see how much memory and CPU this one has free."
+      },
+      "thread_moves": {
+        "label": "Move and import threads",
+        "hint": "Agents can move a conversation into a worktree or to a linked computer and continue an imported conversation. Moving another thread also requires access to other threads."
+      },
+      "app_appearance": {
+        "label": "Change the app’s appearance",
+        "hint": "Agents can read and change the theme and sidebar on a connected app."
+      },
+      "home_widgets": {
+        "label": "Manage home screen widgets",
+        "hint": "Agents can publish, edit and remove widgets. Anyone who can see your home screen may see their contents."
+      },
+      "issue_actions": {
+        "label": "Work with issues",
+        "hint": "Agents can read, create, comment on, link and change the state of issues in this project’s trackers."
+      },
+      "workflow_actions": {
+        "label": "Manage workflows",
+        "hint": "Agents can start and stop workflows, send signals and edit workflow data when Workflows is on in Labs."
+      }
+    },
     "connected": "Connected {{when}}",
     "lastUsed": "Last used {{when}}",
     "signInUntil": "Sign-in until {{when}}",
@@ -1768,7 +2015,90 @@
     "language": "Language",
     "languageHint": "A two-letter code such as en or ja. Leave it empty to detect the language.",
     "offline": "Connect to the host to see and change its dictation settings.",
-    "loadFailed": "Couldn't read the host's dictation settings."
+    "loadFailed": "Couldn't read the host's dictation settings.",
+    "fillers": {
+      "title": "Transcript",
+      "label": "Remove filler sounds",
+      "hint": "Takes out sounds such as “um” and “uh”, without a model. If the host transcribes, set Language above so it knows which sounds are fillers. Saved on this device."
+    },
+    "words": {
+      "title": "Preferred spellings",
+      "lead": "Names and terms dictation should write your way, kept per project on the host. A text generator that transcribes for the host also gets them as words to expect.",
+      "project": "Project",
+      "spellings": "Words",
+      "spellingsHint": "One per line. After =, list what dictation writes instead. Every match is changed, so leave out everyday words.",
+      "spellingsExample": "TypeScript\nPostgreSQL = post gress, postgres",
+      "noProjects": "No projects on this host yet.",
+      "unsupported": "Update rein on the host to keep preferred spellings and clean up transcripts."
+    },
+    "cleanup": {
+      "title": "Transcript cleanup",
+      "lead": "A model of your choice can fix punctuation and misheard words before the text reaches your draft. The host sends it the transcript and the project's spellings, never the audio.",
+      "generator": "Clean up with",
+      "none": "Off",
+      "off": "Off. No transcript is sent to a model.",
+      "on": "Every transcript goes to this generator, whichever engine heard it.",
+      "noGenerators": "Add a text generator in Settings → Providers to use this.",
+      "model": "Cleanup model",
+      "modelHint": "Leave it empty to use the generator's own model."
+    },
+    "readAloud": {
+      "title": "Read aloud",
+      "lead": "The speaker button under a reply reads it with a voice from this device. Code blocks are skipped.",
+      "unsupported": "This app can't read aloud here.",
+      "voice": "Voice",
+      "voiceHint": "Automatic picks a voice on this device for the reply's language. The text goes to the voice's maker if you pick an online voice.",
+      "automatic": "Automatic",
+      "missing": "The voice you picked isn't on this device any more, so Automatic is used.",
+      "online": "{{language}} · online",
+      "speed": "Speed",
+      "rate": "{{rate}}×",
+      "listen": "Listen",
+      "stop": "Stop",
+      "sample": "The tests pass. I fixed the retry loop and opened a pull request."
+    }
+  },
+  "localSpeech": {
+    "title": "Speech models on the host",
+    "lead": "The host can turn recordings into text by itself, so the audio goes nowhere else. Nothing downloads until you press Download. While a model is in use, the generator below isn't.",
+    "noRuntime": "Speech models don't run on the host's system. Use a generator below instead.",
+    "about": "{{size}} · {{languages}} languages · {{license}}",
+    "inUse": "In use for dictation on this host.",
+    "download": "Download ({{size}})",
+    "downloadLabel": "Download {{model}} ({{size}})",
+    "downloading": "Downloading {{model}}",
+    "progress": "{{received}} of {{total}}",
+    "finishing": "Checking and unpacking…",
+    "cancelLabel": "Cancel downloading {{model}}",
+    "failed": "The download failed and its files were deleted: {{reason}}",
+    "use": "Use",
+    "useLabel": "Use {{model}} for dictation",
+    "stop": "Stop using",
+    "stopLabel": "Stop using {{model}} for dictation",
+    "removeLabel": "Remove {{model}}",
+    "removeTitle": "Remove {{model}}?",
+    "removeBody": "This deletes the model from the host and frees {{size}}. You can download it again.",
+    "removePicked": "Dictation on the host then goes back to the generator, if one is set up, which receives your recordings.",
+    "languageHint": "Naming the language helps with short recordings.",
+    "detect": "Detect automatically",
+    "status": "Recording here and transcribing on the host itself with {{model}}. The audio is deleted once the text is back.",
+    "statusMissing": "{{model}} is picked but not downloaded on the host. Download it again below, or stop using it."
+  },
+  "projectFolders": {
+    "title": "Other repositories and folders",
+    "hint": "Work with several repositories as one project. Agents in a new thread can use the folders you include here. A new worktree thread gets its own copy of each repository it may change, and you can choose them when you start it.",
+    "access": {
+      "label": "What agents may do in {{name}}",
+      "readWrite": "Can change",
+      "readOnly": "Read only"
+    },
+    "include": "In new threads",
+    "includeLabel": "Include {{name}} in new threads",
+    "remove": "Remove {{name}} from this project",
+    "missing": "This folder isn't there any more. New sessions start without it.",
+    "path": "Folder to add",
+    "showProjects": "Show this computer's projects",
+    "placeholder": "~/code/web"
   },
   "projectConfig": {
     "title": "Projects",
@@ -1786,6 +2116,7 @@
       "trusted_other": "Approved · {{count}} actions",
       "changed": "Changed since approved",
       "untrusted": "Not approved",
+      "worktreeCommands": "Worktree commands not approved",
       "olderApproved": "An earlier version is still approved"
     },
     "baseBranch": {

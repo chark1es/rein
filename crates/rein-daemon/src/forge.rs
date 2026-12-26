@@ -35,10 +35,26 @@ use tokio::task::JoinHandle;
 use crate::config::create_private_dir;
 use crate::threads::{ManagerError, NewThread, ThreadManager};
 
+mod artifacts;
+mod data_center;
+mod issues;
+mod pr_actions;
+mod pr_review;
+mod pull_requests;
+mod stacks;
+
+pub use artifacts::ArtifactRef;
+pub use issues::IssueFilterStore;
+
 /// File holding public account metadata (never a token).
 pub const ACCOUNTS_FILE: &str = "forge-accounts.json";
 /// File holding custom host mappings (`forge-hosts.json`).
 pub const HOSTS_FILE: &str = "forge-hosts.json";
+/// Turns TanStack Source on when set to `1` or `true`.
+///
+/// It is an invite-only beta whose API may still change, so nothing of it
+/// shows until the person who runs the daemon asks for it.
+pub const TANSTACK_SOURCE_ENV: &str = "REIN_TANSTACK_SOURCE";
 /// Append-only local audit trail for forge writes.
 pub const AUDIT_FILE: &str = "forge-audit.jsonl";
 /// OS keychain service name for forge tokens.
@@ -60,8 +76,8 @@ const LISTENED_POLL: Duration = Duration::from_secs(5 * 60);
 /// How many of its most recently read PRs one connection keeps listening for.
 /// A window left open for days reads many PRs and never says it left one.
 const READS_PER_LISTENER: usize = 20;
-/// How often an account imported from `gh` or `glab` may re-read its token
-/// after the forge rejected it.
+/// How often an account imported from a CLI may re-read its token after the
+/// forge rejected it.
 const CLI_REIMPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a repository write-ownership answer is reused.
 const WRITE_OWNERSHIP_TTL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -143,13 +159,19 @@ fn forge_proto_error(error: ForgeError) -> ProtoError {
             ProtoErrorCode::InvalidRequest,
             "Fix the request; the message names the field the forge rejected",
         ),
-        ForgeError::RateLimited { .. } | ForgeError::LinearRateLimited { .. } => (
+        ForgeError::RateLimited { .. }
+        | ForgeError::LinearRateLimited { .. }
+        | ForgeError::JiraRateLimited { .. } => (
             ProtoErrorCode::RateLimited,
             "Wait for the reset, or add a second account with its own quota",
         ),
         ForgeError::LinearForbidden { .. } => (
             ProtoErrorCode::Forbidden,
             "Check the Linear workspace's permissions for this key",
+        ),
+        ForgeError::JiraForbidden { .. } => (
+            ProtoErrorCode::Forbidden,
+            "Check this account's permissions in the Jira project",
         ),
         ForgeError::Unsupported(_) => (
             ProtoErrorCode::Unsupported,
@@ -438,7 +460,13 @@ struct DeviceFlowState {
 /// The daemon's forge service.
 pub struct ForgeService {
     accounts_path: PathBuf,
-    hosts: ForgeHosts,
+    /// The public hosts and those `forge-hosts.json` names. Use
+    /// [`Self::hosts`], which adds the connected servers.
+    configured_hosts: ForgeHosts,
+    /// SSH hosts of connected Bitbucket Data Center servers.
+    ssh_hosts: data_center::SshHosts,
+    /// TanStack Source, a private beta, is turned on.
+    tanstack_source: bool,
     tokens: SecretStore,
     accounts: RwLock<Vec<ForgeAccount>>,
     clients: RwLock<HashMap<String, Arc<dyn Forge>>>,
@@ -458,10 +486,14 @@ pub struct ForgeService {
     /// kept for the session: the git button asks on every forge refresh, and
     /// a fork's parent does not change under a running daemon.
     repo_infos: Mutex<HashMap<String, rein_protocol::ForgeRepoInfo>>,
+    /// The person's named issue filters.
+    issue_filters: IssueFilterStore,
+    /// CI artifacts opened last.
+    artifacts: artifacts::ArtifactCache,
     requests_per_minute: u32,
     /// When each CLI-imported account last re-read its token.
     reimports: Mutex<HashMap<String, Instant>>,
-    /// Reads a token from `gh` or `glab`; a test stands in for the CLIs.
+    /// Reads a token from a forge's CLI; a test stands in for the CLIs.
     cli_importer: RwLock<CliImporter>,
 }
 
@@ -478,7 +510,7 @@ pub(crate) type CliImporter = Arc<
         + Sync,
 >;
 
-/// Reads the token `gh` or `glab` holds for `base_url`'s host.
+/// Reads the token a forge's CLI holds for `base_url`'s host.
 ///
 /// The host is always named, the cloud host included, and only an https base
 /// is accepted ([`auth::cli_host`]), so a CLI default (`GH_HOST`,
@@ -492,11 +524,21 @@ fn read_cli_token(
         match source {
             ForgeCredentialSource::GhCli => auth::import_gh_token(&host).await,
             ForgeCredentialSource::GlabCli => auth::import_glab_token(&host).await,
+            ForgeCredentialSource::CafeCli => auth::import_cafe_token(&host).await,
+            ForgeCredentialSource::SrcCli => auth::import_src_token(&host).await,
             other => Err(ForgeError::Unsupported(format!(
                 "{} is not a CLI credential",
                 other.label()
             ))),
         }
+    })
+}
+
+/// Whether an environment variable's value turns something on.
+fn is_on(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
     })
 }
 
@@ -522,9 +564,20 @@ enum CliRefresh {
 impl ForgeService {
     /// Opens the service, reading accounts and host mappings from `data_dir`.
     pub fn open(data_dir: &Path) -> Result<Arc<Self>, ForgeServiceError> {
+        let tanstack_source = is_on(std::env::var(TANSTACK_SOURCE_ENV).ok().as_deref());
+        Self::open_with(data_dir, tanstack_source)
+    }
+
+    /// [`Self::open`] with the TanStack Source beta on or off.
+    fn open_with(data_dir: &Path, tanstack_source: bool) -> Result<Arc<Self>, ForgeServiceError> {
         create_private_dir(data_dir)
             .map_err(|error| ForgeServiceError::Local(format!("prepare data dir: {error}")))?;
-        let hosts = ForgeHosts::load(&data_dir.join(HOSTS_FILE))?;
+        let mut configured_hosts = ForgeHosts::load(&data_dir.join(HOSTS_FILE))?;
+        if tanstack_source {
+            configured_hosts.insert_tanstack_source();
+        } else {
+            configured_hosts.remove_kind(ForgeKind::TanStackSource);
+        }
         let accounts = load_accounts(&data_dir.join(ACCOUNTS_FILE))?;
         let (updates, _) = broadcast::channel(64);
         let requests_per_minute = std::env::var("REIN_FORGE_RPM")
@@ -534,7 +587,9 @@ impl ForgeService {
             .unwrap_or(rein_forge::DEFAULT_REQUESTS_PER_MINUTE);
         let service = Arc::new(Self {
             accounts_path: data_dir.join(ACCOUNTS_FILE),
-            hosts,
+            configured_hosts,
+            ssh_hosts: data_center::SshHosts::open(data_dir),
+            tanstack_source,
             tokens: SecretStore::new(data_dir, KEYCHAIN_SERVICE, "forge-token-"),
             accounts: RwLock::new(accounts),
             clients: RwLock::new(HashMap::new()),
@@ -546,6 +601,8 @@ impl ForgeService {
             flows: Mutex::new(HashMap::new()),
             owned_repos: Mutex::new(HashMap::new()),
             repo_infos: Mutex::new(HashMap::new()),
+            issue_filters: IssueFilterStore::open(data_dir),
+            artifacts: artifacts::ArtifactCache::default(),
             requests_per_minute,
             reimports: Mutex::new(HashMap::new()),
             cli_importer: RwLock::new(Arc::new(read_cli_token)),
@@ -578,7 +635,24 @@ impl ForgeService {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        (accounts, rein_forge::capability_entries())
+        (
+            accounts,
+            rein_forge::capability_entries(self.tanstack_source),
+        )
+    }
+
+    /// Refuses a forge this daemon does not offer.
+    ///
+    /// An account added while the beta was on stays listed, so it can be
+    /// removed, but nothing is sent for it.
+    fn check_offered(&self, forge: ForgeKind) -> Result<(), ForgeError> {
+        if forge == ForgeKind::TanStackSource && !self.tanstack_source {
+            return Err(ForgeError::Unsupported(format!(
+                "TanStack Source is a private beta and is turned off; start the daemon with \
+                 {TANSTACK_SOURCE_ENV}=1 to use it"
+            )));
+        }
+        Ok(())
     }
 
     /// Validates a token with the forge, then stores the account.
@@ -591,6 +665,15 @@ impl ForgeService {
         source: ForgeCredentialSource,
         repository: Option<ForgeRepoRef>,
     ) -> Result<ForgeAccount, ForgeServiceError> {
+        self.check_offered(forge)?;
+        if forge == ForgeKind::CursorOrigin {
+            return Err(ForgeError::Unsupported(
+                "Cursor Origin takes no token here: its logins are bound to its own CLI. Run \
+                 `origin auth login` on this computer, then connect the Origin CLI"
+                    .into(),
+            )
+            .into());
+        }
         let token = token.trim();
         if token.is_empty() {
             return Err(ForgeError::InvalidRequest("the token is empty".into()).into());
@@ -653,10 +736,21 @@ impl ForgeService {
         account.display_name = viewer.display_name;
         account.scopes = viewer.scopes;
 
-        self.tokens.save(&account.account_id, token)?;
+        if account.source.stores_token() {
+            self.tokens.save(&account.account_id, token)?;
+        }
         if let Err(error) = self.insert_account(account.clone()) {
-            self.tokens.remove(&account.account_id);
+            if account.source.stores_token() {
+                self.tokens.remove(&account.account_id);
+            }
             return Err(error);
+        }
+        // A server that does not say is still recognised by its web host.
+        match client.ssh_host().await {
+            Ok(host) => self.ssh_hosts.set(&account.account_id, host),
+            Err(error) => {
+                tracing::debug!(%error, account = account.account_id, "no SSH host learned");
+            }
         }
         self.clients
             .write()
@@ -791,27 +885,75 @@ impl ForgeService {
         }
     }
 
-    /// Imports a token the user already stored with `gh` or `glab`.
+    /// Connects through a login the user already has in a forge's own CLI.
     pub async fn import_cli_account(
         &self,
         forge: ForgeKind,
         base_url: Option<String>,
     ) -> Result<ForgeAccount, ForgeServiceError> {
+        self.check_offered(forge)?;
+        if forge == ForgeKind::CursorOrigin {
+            return self.connect_origin_cli().await;
+        }
         let (source, default_base) = match forge {
             ForgeKind::GitHub => (ForgeCredentialSource::GhCli, "https://github.com"),
             ForgeKind::GitLab => (ForgeCredentialSource::GlabCli, "https://gitlab.com"),
+            ForgeKind::GitCafe => (ForgeCredentialSource::CafeCli, "https://git.cafe"),
+            ForgeKind::TanStackSource => {
+                (ForgeCredentialSource::SrcCli, "https://source.tanstack.com")
+            }
             other => {
                 return Err(ForgeError::Unsupported(format!(
                     "{} has no CLI to import from; add a personal access token",
-                    other.slug()
+                    other.display_name()
                 ))
                 .into());
             }
         };
-        let base_url = validate_base_url(base_url.as_deref().unwrap_or(default_base))?;
+        let base_url = base_url.as_deref().unwrap_or(default_base);
+        // Checked before the CLI runs, so it is never asked about another host.
+        let base_url =
+            validate_cloud_base_url(forge, base_url).and_then(|()| validate_base_url(base_url))?;
         let token = self.read_cli(source, &base_url).await?;
         self.add_account(forge, &base_url, &token, None, source, None)
             .await
+    }
+
+    /// Connects the account the `origin` CLI is signed in as.
+    ///
+    /// The CLI's login serves the whole computer, so there is one account for
+    /// it: connecting again after signing in as someone else needs the old
+    /// one removed first.
+    async fn connect_origin_cli(&self) -> Result<ForgeAccount, ForgeServiceError> {
+        let connected = self
+            .accounts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|account| account.forge == ForgeKind::CursorOrigin)
+            .cloned();
+        if let Some(connected) = connected {
+            return Err(ForgeError::Conflict(format!(
+                "Cursor Origin is already connected as {}; remove that account to connect another",
+                connected.username.as_deref().unwrap_or("another account")
+            ))
+            .into());
+        }
+        let mut account = ForgeAccount {
+            account_id: format!("acct_{}", uuid::Uuid::now_v7().simple()),
+            forge: ForgeKind::CursorOrigin,
+            base_url: rein_forge::CURSOR_ORIGIN_BASE_URL.into(),
+            username: None,
+            display_name: None,
+            scopes: Vec::new(),
+            source: ForgeCredentialSource::OriginCli,
+            created_at: Utc::now(),
+        };
+        let unnamed = client_for_with_budget(&account, "", self.requests_per_minute)?;
+        account.username = Some(unnamed.viewer().await?.login);
+        // The stored client knows who it acts as, and stops if that changes.
+        let client = client_for_with_budget(&account, "", self.requests_per_minute)?;
+        self.finish_add_account(account, "", client, None).await
     }
 
     /// Runs the CLI importer.
@@ -844,7 +986,7 @@ impl ForgeService {
     ///
     /// glab's OAuth tokens expire after about two hours and glab refreshes
     /// them itself; the copy rein imported does not. Only accounts the user
-    /// imported from `gh` or `glab` are refreshed, at most once per
+    /// imported from such a CLI are refreshed, at most once per
     /// [`CLI_REIMPORT_INTERVAL`], and the CLI is bounded by
     /// [`auth::CLI_IMPORT_TIMEOUT`]. The candidate token must belong to the
     /// account's own user: a CLI that was switched to another account never
@@ -862,7 +1004,10 @@ impl ForgeService {
         };
         if !matches!(
             account.source,
-            ForgeCredentialSource::GhCli | ForgeCredentialSource::GlabCli
+            ForgeCredentialSource::GhCli
+                | ForgeCredentialSource::GlabCli
+                | ForgeCredentialSource::CafeCli
+                | ForgeCredentialSource::SrcCli
         ) {
             return CliRefresh::NotRefreshed;
         }
@@ -934,7 +1079,7 @@ impl ForgeService {
     }
 
     /// Runs one forge call with the repository's client. When the forge
-    /// rejects the token of an account imported from `gh` or `glab`, the
+    /// rejects the token of an account imported from its CLI, the
     /// token is read from the CLI again and the call is retried once with the
     /// new one (a `401` means the forge did nothing).
     async fn with_client<T, F, Fut>(
@@ -973,7 +1118,7 @@ impl ForgeService {
     }
 
     /// Adds "log in with the CLI again" to a rejected token's message for an
-    /// account imported from `gh` or `glab`.
+    /// account imported from one.
     fn cli_login_hint(&self, account_id: &str, message: String) -> String {
         let source = self
             .accounts
@@ -988,6 +1133,12 @@ impl ForgeService {
             }
             Some(ForgeCredentialSource::GlabCli) => {
                 format!("{message}; run `glab auth login`, then try again")
+            }
+            Some(ForgeCredentialSource::CafeCli) => {
+                format!("{message}; run `cafe auth login`, then try again")
+            }
+            Some(ForgeCredentialSource::SrcCli) => {
+                format!("{message}; run `src auth login --web`, then try again")
             }
             _ => message,
         }
@@ -1024,7 +1175,10 @@ impl ForgeService {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(watched_by, _, _), _| watched_by != account_id);
-        self.tokens.remove(account_id);
+        if removed.source.stores_token() {
+            self.tokens.remove(account_id);
+        }
+        self.ssh_hosts.set(account_id, None);
         self.audit.record(
             "account.removed",
             account_id,
@@ -1042,7 +1196,7 @@ impl ForgeService {
 
     /// Detects forge remotes in a workspace.
     pub fn detect_repo(&self, workspace: &str) -> Result<Vec<ForgeRemote>, ForgeServiceError> {
-        Ok(detect_repos(Path::new(workspace), &self.hosts)?)
+        Ok(detect_repos(Path::new(workspace), &self.hosts())?)
     }
 
     /// Whether `repo` is the repository a local project designates for writes.
@@ -1101,7 +1255,7 @@ impl ForgeService {
             .iter()
             .map(|project| project.path.clone())
             .collect::<Vec<_>>();
-        let hosts = self.hosts.clone();
+        let hosts = self.hosts();
         let target = repo.clone();
         tokio::task::spawn_blocking(move || {
             paths.iter().any(|path| {
@@ -1328,6 +1482,23 @@ impl ForgeService {
         Ok(checks)
     }
 
+    /// Reads what only a pull-request watch reports (held approvals, a branch
+    /// that is behind, removal from a merge queue), without enrolling the PR
+    /// in the checks poller.
+    pub async fn watch_signals_quiet(
+        &self,
+        account_id: Option<&str>,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<rein_forge::PrWatchSignals, ForgeServiceError> {
+        let (_account, signals) = self
+            .with_client(account_id, repo, |client| async move {
+                client.watch_signals(repo, number).await
+            })
+            .await?;
+        Ok(signals)
+    }
+
     /// Lists a PR's commits, oldest first.
     pub async fn list_commits(
         &self,
@@ -1510,6 +1681,10 @@ impl ForgeService {
     }
 
     /// Pushes a thread's branch and opens a PR.
+    ///
+    /// A forge that opens a PR and makes it a draft in two steps (GitCafe) can
+    /// finish only the first. That is still `Ok`, since the PR exists: a
+    /// caller that asked for a draft checks `summary.draft` on the answer.
     #[allow(clippy::too_many_arguments)]
     pub async fn open_pr(
         &self,
@@ -1532,7 +1707,7 @@ impl ForgeService {
                 )
                 .await;
         }
-        let remotes = detect_repos(&workspace, &self.hosts)?;
+        let remotes = detect_repos(&workspace, &self.hosts())?;
         let repo = match repo {
             Some(repo) => repo,
             None => remotes
@@ -1568,7 +1743,13 @@ impl ForgeService {
             &account,
             &repo,
             pr.summary.number,
-            json!({"base": base, "thread": thread_id.as_ref(), "draft": draft}),
+            json!({
+                "base": base,
+                "thread": thread_id.as_ref(),
+                // What the forge opened, which can differ from the request.
+                "draft": pr.summary.draft,
+                "draft_requested": draft,
+            }),
         );
         Ok(pr)
     }
@@ -1592,7 +1773,7 @@ impl ForgeService {
         let pinned = {
             let workspace = workspace.to_path_buf();
             let expect = expect.clone();
-            let hosts = self.hosts.clone();
+            let hosts = self.hosts();
             tokio::task::spawn_blocking(move || {
                 pinned_workspace(&workspace, &expect, &hosts, fork_prs)
             })
@@ -1637,16 +1818,22 @@ impl ForgeService {
             json!({
                 "base": base,
                 "thread": thread_id.as_ref(),
-                "draft": draft,
+                "draft": pr.summary.draft,
+                "draft_requested": draft,
                 "from_fork": plan.head_repo.is_some(),
             }),
         );
         Ok(pr)
     }
 
-    /// The forge host table, for naming a push URL's repository.
+    /// The forge host table, for naming a remote's repository: the public and
+    /// configured hosts, and the servers the connected accounts are on.
     pub fn hosts(&self) -> ForgeHosts {
-        self.hosts.clone()
+        let accounts = self
+            .accounts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.ssh_hosts.extend(&self.configured_hosts, &accounts)
     }
 
     /// Pushes when the remote needs it, then opens the PR with `client`.
@@ -1888,13 +2075,17 @@ impl ForgeService {
         {
             return Ok(client);
         }
-        let token =
+        self.check_offered(account.forge)?;
+        let token = if account.source.stores_token() {
             self.tokens
                 .load(&account.account_id)?
                 .ok_or_else(|| ForgeError::Unauthorized {
                     forge: account.forge,
                     message: "the stored token is missing; add the account again".into(),
-                })?;
+                })?
+        } else {
+            String::new()
+        };
         let client = client_for_with_budget(account, &token, self.requests_per_minute)?;
         self.clients
             .write()
@@ -2361,16 +2552,19 @@ mod tests {
     #[tokio::test]
     async fn the_capability_list_names_only_forges() {
         let dir = tempfile::tempdir().unwrap();
-        let service = ForgeService::open(dir.path()).unwrap();
+        let service = ForgeService::open_with(dir.path(), false).unwrap();
         let (_, entries) = service.list_accounts();
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 9);
         for forge in [
             ForgeKind::GitHub,
             ForgeKind::GitLab,
             ForgeKind::Gitea,
             ForgeKind::Forgejo,
             ForgeKind::Bitbucket,
+            ForgeKind::BitbucketDataCenter,
             ForgeKind::AzureDevOps,
+            ForgeKind::GitCafe,
+            ForgeKind::CursorOrigin,
         ] {
             assert!(
                 entries.iter().any(|entry| entry.forge == forge),
@@ -2381,6 +2575,161 @@ mod tests {
         // its own `linear` field so older clients keep their old shape.
         assert!(crate::linear::capabilities().issues.read);
         service.shutdown();
+    }
+
+    /// Off, the beta is not offered, not recognised and not reachable.
+    #[tokio::test]
+    async fn tanstack_source_stays_out_of_sight_until_it_is_turned_on() {
+        assert!(is_on(Some("1")) && is_on(Some(" TRUE ")));
+        assert!(!is_on(None) && !is_on(Some("")) && !is_on(Some("0")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let offers = |service: &ForgeService| {
+            service
+                .list_accounts()
+                .1
+                .iter()
+                .any(|entry| entry.forge == ForgeKind::TanStackSource)
+        };
+        let off = ForgeService::open_with(dir.path(), false).unwrap();
+        off.shutdown();
+        assert!(!offers(&off));
+        assert!(off.hosts().get("source.tanstack.com").is_none());
+        let source = "https://source.tanstack.com";
+        let added = off
+            .add_account(
+                ForgeKind::TanStackSource,
+                source,
+                "token",
+                None,
+                ForgeCredentialSource::Pat,
+                None,
+            )
+            .await;
+        let imported = off
+            .import_cli_account(ForgeKind::TanStackSource, None)
+            .await;
+        for refused in [added, imported] {
+            let error = refused.expect_err("the beta is off").to_string();
+            assert!(error.contains(TANSTACK_SOURCE_ENV), "{error}");
+        }
+
+        // An account from when it was on stays listed, and sends nothing.
+        let account = ForgeAccount {
+            account_id: "acct_source".into(),
+            forge: ForgeKind::TanStackSource,
+            base_url: source.into(),
+            username: Some("ada".into()),
+            display_name: None,
+            scopes: Vec::new(),
+            source: ForgeCredentialSource::Pat,
+            created_at: Utc::now(),
+        };
+        off.insert_account(account.clone()).unwrap();
+        assert_eq!(off.list_accounts().0, vec![account.clone()]);
+        assert!(off.client(&account).is_err());
+
+        let on = ForgeService::open_with(dir.path(), true).unwrap();
+        on.shutdown();
+        assert!(offers(&on));
+        assert!(on.hosts().get("source.tanstack.com").is_some());
+    }
+
+    /// Origin's logins cannot be copied, so a pasted token is refused before
+    /// anything is sent or stored.
+    #[tokio::test]
+    async fn cursor_origin_takes_no_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = ForgeService::open_with(dir.path(), false).unwrap();
+        service.shutdown();
+        let error = service
+            .add_account(
+                ForgeKind::CursorOrigin,
+                rein_forge::CURSOR_ORIGIN_BASE_URL,
+                "token",
+                None,
+                ForgeCredentialSource::Pat,
+                None,
+            )
+            .await
+            .expect_err("no token");
+        assert!(error.to_string().contains("origin auth login"), "{error}");
+        assert!(service.list_accounts().0.is_empty());
+
+        // A connected account needs no stored secret to act.
+        let account = ForgeAccount {
+            account_id: "acct_origin".into(),
+            forge: ForgeKind::CursorOrigin,
+            base_url: rein_forge::CURSOR_ORIGIN_BASE_URL.into(),
+            username: Some("ada@acme.dev".into()),
+            display_name: None,
+            scopes: Vec::new(),
+            source: ForgeCredentialSource::OriginCli,
+            created_at: Utc::now(),
+        };
+        service.insert_account(account.clone()).unwrap();
+        assert!(service.client(&account).is_ok());
+        let again = service
+            .import_cli_account(ForgeKind::CursorOrigin, None)
+            .await
+            .expect_err("one login per computer");
+        assert!(again.to_string().contains("ada@acme.dev"), "{again}");
+    }
+
+    /// The server's own answer makes its SSH remotes known, and removing the
+    /// account forgets them.
+    #[tokio::test]
+    async fn a_data_center_account_teaches_its_hosts() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bitbucket/rest/api/latest/application-properties"))
+            .and(header("authorization", "Bearer dc-token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-ausername", "ada%40acme")
+                    .set_body_json(json!({"version": "9.4.0"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bitbucket/rest/api/latest/repos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{"slug": "shop", "links": {"clone": [
+                    {"name": "http", "href": "https://acme.test/bitbucket/scm/web/shop.git"},
+                    {"name": "ssh", "href": "ssh://git@ssh.acme.test:7999/web/shop.git"}
+                ]}}],
+                "isLastPage": true
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let service = ForgeService::open_with(dir.path(), false).unwrap();
+        service.shutdown();
+        let base_url = format!("{}/bitbucket", server.uri());
+        let account = service
+            .add_account(
+                ForgeKind::BitbucketDataCenter,
+                &format!("{base_url}/"),
+                "dc-token",
+                None,
+                ForgeCredentialSource::Pat,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(account.username.as_deref(), Some("ada@acme"));
+        assert_eq!(account.base_url, base_url);
+        let known = service.hosts().get("ssh.acme.test").cloned().unwrap();
+        assert_eq!(known.kind, ForgeKind::BitbucketDataCenter);
+        assert_eq!(known.base_url, base_url);
+
+        // Leave no stored credential behind in the developer's keychain.
+        service.remove_account(&account.account_id).unwrap();
+        assert!(service.hosts().get("ssh.acme.test").is_none());
     }
 
     #[test]

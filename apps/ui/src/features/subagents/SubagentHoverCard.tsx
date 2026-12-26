@@ -35,7 +35,8 @@ export function hoverFacts(row: SubagentRow, harness: HarnessKind) {
   }
   const view = row.source.view;
   return {
-    task: null,
+    // The card's heading is the task already, unless the child has a title.
+    task: view.launch?.title ? excerpt(view.task) : null,
     harness: view.harness,
     tokens: view.progress.tokens,
     toolUses: 0,

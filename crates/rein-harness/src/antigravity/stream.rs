@@ -35,7 +35,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::acp::{GroupSignal, StderrRing, signal_group, spawn_agent, spawn_stderr_reader};
 use crate::tool_summary::{input_summary, one_line};
 use crate::{
-    AttachmentRef, HarnessError, HarnessEvent, HarnessInstall, HarnessSession, SessionSpec,
+    AttachmentRef, HarnessError, HarnessEvent, HarnessProgram, HarnessSession, SessionSpec,
     TurnReport, UserInput, detect_limit,
 };
 
@@ -674,7 +674,7 @@ impl Drop for StreamJsonSession {
 
 /// Spawns one `agy` `stream-json` process.
 pub(crate) fn spawn(
-    install: &HarnessInstall,
+    program: &HarnessProgram,
     spec: &SessionSpec,
     mode: &str,
 ) -> Result<StreamJsonSession, HarnessError> {
@@ -688,13 +688,17 @@ pub(crate) fn spawn(
         });
     }
 
-    let mut args: Vec<String> = vec![
-        "--input-format".into(),
-        "stream-json".into(),
-        "--output-format".into(),
-        "stream-json".into(),
-        "--sandbox".into(),
-    ];
+    let mut args = program.args().to_vec();
+    args.extend(
+        [
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--sandbox",
+        ]
+        .map(String::from),
+    );
     args.push("--mode".into());
     args.push(mode.to_string());
     if !spec.model.trim().is_empty()
@@ -719,11 +723,13 @@ pub(crate) fn spawn(
             env.insert(key.clone(), value.clone());
         }
     }
+    // Last: the administrator's value wins over the session's own.
+    env.extend(program.env().clone());
 
-    let mut child = spawn_agent(&install.path, &args, &spec.workspace, &env, SCRUBBED_ENV)
+    let mut child = spawn_agent(program.path(), &args, &spec.workspace, &env, SCRUBBED_ENV)
         .map_err(|error| HarnessError::Spawn {
             harness: HarnessKind::Antigravity,
-            message: format!("failed to spawn {}: {error}", install.path.display()),
+            message: format!("failed to spawn {}: {error}", program.path().display()),
         })?;
     let pid = child.id().ok_or_else(|| HarnessError::Spawn {
         harness: HarnessKind::Antigravity,
@@ -741,7 +747,7 @@ pub(crate) fn spawn(
 
     let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     let (stdin_tx, stdin_rx) = mpsc::channel(STDIN_CHANNEL_CAPACITY);
-    let stderr_ring = StderrRing::new();
+    let stderr_ring = StderrRing::hiding(program.hidden_values());
     let shutting_down = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Mutex::new(StreamShared {
         session_id: spec.resume_id.clone(),

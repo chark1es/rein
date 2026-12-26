@@ -36,7 +36,7 @@ use super::wire::{
 };
 use super::{
     Inner, Record, RemoteOrigin, SubagentError, SubagentEvent, SubagentManager, depth_allowed,
-    reject_bare_acp, resolve_budget, short_id, validate_budget, worktree,
+    resolve_budget, short_id, validate_budget, worktree,
 };
 use crate::threads::NewThread;
 
@@ -45,6 +45,17 @@ const SESSION_CONCURRENCY: usize = 8;
 /// How long admitting work under a vouched grant waits for the parent's
 /// computer to confirm it (ADR-157). No answer by then is a refusal.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether the computer a session belongs to is still one of the account's.
+type StillPeer = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What starting a child for another computer came to, and which computer
+/// asked. The child itself is found by its record.
+#[derive(Clone)]
+pub(super) struct PeerStart {
+    origin: rein_protocol::HostId,
+    outcome: Result<(), SubagentError>,
+}
 
 /// Serves peer daemons' subagent sessions on this computer.
 #[derive(Clone)]
@@ -111,9 +122,10 @@ impl PeerSubagents {
                         sender.close();
                         break;
                     }
-                    let (manager, origin, sender, watched, permits) = (
+                    let (manager, origin, still_peer, sender, watched, permits) = (
                         manager.clone(),
                         origin.clone(),
+                        Arc::clone(&still_peer),
                         sender.clone(),
                         Arc::clone(&watched),
                         Arc::clone(&permits),
@@ -123,9 +135,10 @@ impl PeerSubagents {
                             .acquire_owned()
                             .await
                             .expect("the session semaphore is never closed");
-                        let outcome = answer(&manager, &origin, &watched, &method, params)
-                            .await
-                            .map_err(|error| WireError::from(&error));
+                        let outcome =
+                            answer(&manager, &origin, &still_peer, &watched, &method, params)
+                                .await
+                                .map_err(|error| WireError::from(&error));
                         // A new child's hands follow its answer, in order: one
                         // raised before this session followed it is not lost.
                         let started = match (&outcome, method.as_str()) {
@@ -200,6 +213,8 @@ impl PeerSubagents {
                 Some(_) = calls.join_next(), if !calls.is_empty() => {}
             }
         }
+        // A child being started is not one of these calls: it runs on, and the
+        // next session is answered with it.
         calls.shutdown().await;
         // Nothing more is confirmed over this session; a question still
         // waiting is refused now rather than at its timeout.
@@ -501,6 +516,7 @@ async fn resend_all(
 async fn answer(
     manager: &SubagentManager,
     origin: &RemoteOrigin,
+    still_peer: &StillPeer,
     watched: &Arc<Mutex<Watched>>,
     method: &str,
     params: Value,
@@ -509,7 +525,10 @@ async fn answer(
         "thread_move" => return manager.inner.answer_move(origin, params).await,
         "spawn" => {
             let spawn: RemoteSpawn = decode(params)?;
-            let state = manager.inner.spawn_for_peer(origin, spawn).await?;
+            let state = manager
+                .inner
+                .start_for_peer(origin, spawn, Arc::clone(still_peer))
+                .await?;
             watched.lock().await.follow(&state.view);
             to_value(&state)?
         }
@@ -581,6 +600,16 @@ async fn answer(
             Value::Null
         }
         "capabilities" => to_value(&manager.inner.local_capabilities().await)?,
+        "threads_list" => {
+            let page = manager.inner.threads_for_peer(decode(params)?).await?;
+            tracing::debug!(
+                peer = %origin.machine,
+                threads = page.threads.len(),
+                "listed this computer's threads for another computer"
+            );
+            to_value(&page)?
+        }
+        "machine_load" => to_value(&manager.inner.machine_load_for_peer().await?)?,
         "watch" => {
             let RemoteWatch { subagent_ids } = decode(params)?;
             let mut answer = RemoteWatched::default();
@@ -784,18 +813,46 @@ impl Inner {
 
     /// Refuses a subagent `origin` did not ask for, as if it did not exist:
     /// a computer never learns of another computer's children.
+    ///
+    /// One still being started has no record at first. Its start is waited
+    /// for: "it does not exist" would tell the asking computer that nothing
+    /// runs here, moments before the child does.
     pub(super) async fn ensure_owned(
         &self,
         origin: &RemoteOrigin,
         id: &SubagentId,
     ) -> Result<(), SubagentError> {
+        // Join even when the Starting record already exists. Its thread
+        // may not exist yet, so claiming that cancellation succeeded or
+        // acknowledging the launch would both be premature.
+        let nothing = || PeerStart {
+            origin: origin.machine.clone(),
+            outcome: Ok(()),
+        };
+        let start = self
+            .peer_spawns
+            .run(
+                id.as_str(),
+                || Some(nothing()),
+                || std::future::ready(nothing()),
+            )
+            .await;
         if self.owned_by(id, origin).await {
-            Ok(())
-        } else {
-            Err(SubagentError::NotFound(format!(
-                "subagent {id} does not exist here"
-            )))
+            return Ok(());
         }
+        // A rolled-back start is still Gone for retry purposes. Only the
+        // computer that requested it can see the underlying failure.
+        if let Some(start) = start
+            && start.origin == origin.machine
+            && let Err(error) = start.outcome
+        {
+            return Err(SubagentError::NotFound(format!(
+                "the subagent could not start: {error}"
+            )));
+        }
+        Err(SubagentError::NotFound(format!(
+            "subagent {id} does not exist here"
+        )))
     }
 
     /// The child's view and its waiting hands, for the computer that asked.
@@ -938,17 +995,96 @@ impl Inner {
         })
     }
 
-    /// Starts a child for another computer's thread.
-    pub(super) async fn spawn_for_peer(
+    /// Starts a child for another computer's thread, at most once per id.
+    ///
+    /// The start runs in a task of its own, so a session that closes halfway
+    /// neither stops it nor leaves its record without a thread. The same
+    /// request again (a reply lost on a dropped link) joins it while it runs,
+    /// and is answered from the child's record after that. A start that made
+    /// nothing leaves no record, and the same id then tries again.
+    ///
+    /// `still_peer` is asked once more right before the child's thread is
+    /// made: the session that would have been closed may be gone by then.
+    pub(super) async fn start_for_peer(
         self: &Arc<Self>,
         origin: &RemoteOrigin,
         spawn: RemoteSpawn,
+        still_peer: StillPeer,
     ) -> Result<RemoteState, SubagentError> {
         // The id names this computer's records and folders: only a canonical
         // one is taken from another computer.
         worktree::canonical_id(spawn.subagent_id.as_str()).map_err(SubagentError::Invalid)?;
-        // The same request again (a reply lost on a dropped link) answers
-        // with the child it already started.
+        let id = spawn.subagent_id.clone();
+        // The record decides, inside the run below, where no other start of
+        // this id can be under way; a kept outcome could be stale.
+        self.peer_spawns.forget_finished(id.as_str());
+        let (inner, owner) = (Arc::clone(self), origin.clone());
+        let started = self
+            .peer_spawns
+            .run(
+                id.as_str(),
+                || None,
+                move || async move {
+                    let outcome = inner.make_peer_child(&owner, spawn, &still_peer).await;
+                    PeerStart {
+                        origin: owner.machine,
+                        outcome,
+                    }
+                },
+            )
+            .await
+            .ok_or_else(|| {
+                SubagentError::Internal("the subagent's start ended without an answer".into())
+            })?;
+        if started.origin != origin.machine {
+            // Another computer's request under this id: neither its child nor
+            // why it was refused is this one's to know.
+            return Err(SubagentError::Conflict(format!(
+                "subagent {id} already exists here"
+            )));
+        }
+        started.outcome?;
+        self.state_for_peer(origin, &id).await
+    }
+
+    /// [`Self::start_for_peer`] for a computer that stays on the account.
+    #[cfg(test)]
+    async fn spawn_for_peer(
+        self: &Arc<Self>,
+        origin: &RemoteOrigin,
+        spawn: RemoteSpawn,
+    ) -> Result<RemoteState, SubagentError> {
+        self.start_for_peer(origin, spawn, Arc::new(|| true)).await
+    }
+
+    /// Takes back what a start made before its thread could run: its grant,
+    /// its record and its checkout.
+    async fn undo_peer_child(&self, id: &SubagentId, family: Option<&str>) {
+        if let Some(family) = family {
+            self.close_vouched(family);
+        }
+        let record = self.records.lock().await.remove(id.as_str());
+        let _ = self.store.remove(id.as_str()).await;
+        if let Some(record) = record
+            && let (Some(repo), Some(worktree)) = (record.repo, record.worktree)
+            && let Some(branch) = record.view.branch
+        {
+            let data_dir = self.data_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = worktree::remove(&data_dir, &repo, &worktree, &branch, true);
+            })
+            .await;
+        }
+    }
+
+    /// The start itself. Only [`Self::start_for_peer`] calls it, one at a time
+    /// per id, so the look for an existing child holds until its record is in.
+    async fn make_peer_child(
+        self: &Arc<Self>,
+        origin: &RemoteOrigin,
+        spawn: RemoteSpawn,
+        still_peer: &StillPeer,
+    ) -> Result<(), SubagentError> {
         let existing = {
             let records = self.records.lock().await;
             records
@@ -956,9 +1092,7 @@ impl Inner {
                 .map(|record| record.origin.as_ref().map(|owner| owner.machine.clone()))
         };
         match existing {
-            Some(Some(owner)) if owner == origin.machine => {
-                return self.state_for_peer(origin, &spawn.subagent_id).await;
-            }
+            Some(Some(owner)) if owner == origin.machine => return Ok(()),
             Some(_) => {
                 return Err(SubagentError::Conflict(format!(
                     "subagent {} already exists here",
@@ -981,9 +1115,11 @@ impl Inner {
                 self.options.max_depth
             )));
         }
-        let harness = spawn.harness;
-        reject_bare_acp(harness)?;
-        if self.catalog.get(harness).is_none() {
+        let launch = super::launch::checked(spawn.launch.clone())?;
+        let target = super::agents::Target::from_peer(spawn.harness, launch.agent_id.as_deref())?;
+        let harness = target.harness;
+        // A configured agent that cannot run is refused by name below.
+        if target.agent_id.is_none() && self.catalog.get(harness).is_none() {
             let available: Vec<&str> = self
                 .catalog
                 .available()
@@ -1000,9 +1136,20 @@ impl Inner {
                 }
             )));
         }
+        // The parent's mode for the turn that asked, held to this computer's
+        // limit when its owner set one.
+        let runtime_mode = peer_mode(spawn.runtime_mode, self.options.peer_mode_ceiling);
         // The parent chose the target; it must be one this computer runs.
+        self.check_runs(
+            &target,
+            runtime_mode,
+            spawn.isolation,
+            spawn.chosen,
+            spawn.reasoning_effort.as_deref(),
+        )
+        .await?;
         self.check_target(
-            harness,
+            &target,
             &spawn.model,
             spawn.chosen,
             spawn.reasoning_effort.as_deref(),
@@ -1011,9 +1158,6 @@ impl Inner {
         .await?;
         let folder = self.peer_folder(&spawn.workspace).await?;
         let budget = resolve_budget(&spawn.budget, &self.options.default_budget);
-        // The parent's mode for the turn that asked, held to this computer's
-        // limit when its owner set one.
-        let runtime_mode = peer_mode(spawn.runtime_mode, self.options.peer_mode_ceiling);
         let subagent_id = spawn.subagent_id.clone();
         let child_thread_id = ThreadId::new_uuid_v7();
         let host = self.threads.local_host();
@@ -1066,6 +1210,7 @@ impl Inner {
             result: None,
             remote: None,
             nested: None,
+            launch: launch.clone(),
         };
         {
             let mut records = self.records.lock().await;
@@ -1095,6 +1240,9 @@ impl Inner {
                     continuing_until: None,
                     wake_grant: None,
                     grant_recorded: true,
+                    // The computer that asked keeps track of resends; the
+                    // subagent id already names this one here.
+                    request_hash: None,
                 },
             );
         }
@@ -1106,6 +1254,25 @@ impl Inner {
             "starting a subagent for another computer"
         );
 
+        let cancelled = self
+            .records
+            .lock()
+            .await
+            .get(subagent_id.as_str())
+            .is_none_or(|record| record.cancel_requested || record.view.is_terminal());
+        if cancelled {
+            self.undo_peer_child(&subagent_id, family.as_deref()).await;
+            return Err(SubagentError::Conflict(
+                "the subagent was cancelled before it started".into(),
+            ));
+        }
+        if !still_peer() {
+            tracing::warn!(peer = %origin.machine, "dropped a subagent's start: the computer left the account");
+            self.undo_peer_child(&subagent_id, family.as_deref()).await;
+            return Err(SubagentError::Conflict(
+                "this computer is no longer on the account".into(),
+            ));
+        }
         let created = self
             .threads
             .create_thread_for_work(
@@ -1117,7 +1284,7 @@ impl Inner {
                     subagent_id: Some(subagent_id.clone()),
                     host,
                     harness,
-                    agent_id: None,
+                    agent_id: target.agent_id.clone(),
                     workspace_path,
                     model: spawn.model,
                     prompt: spawn.prompt,
@@ -1137,30 +1304,19 @@ impl Inner {
         let created = match created {
             Ok(created) => created,
             Err(error) => {
-                if let Some(family) = &family {
-                    self.close_vouched(family);
-                }
-                let record = self.records.lock().await.remove(subagent_id.as_str());
-                let _ = self.store.remove(subagent_id.as_str()).await;
-                if let Some(record) = record
-                    && let (Some(repo), Some(worktree)) = (record.repo, record.worktree)
-                    && let Some(branch) = record.view.branch
-                {
-                    let data_dir = self.data_dir.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = worktree::remove(&data_dir, &repo, &worktree, &branch, true);
-                    })
-                    .await;
-                }
+                self.undo_peer_child(&subagent_id, family.as_deref()).await;
                 return Err(error.into());
             }
         };
+        self.name_child(&created.thread_id, &launch).await;
         let (view, cancelled) = {
             let mut records = self.records.lock().await;
             let record = records
                 .get_mut(subagent_id.as_str())
                 .expect("the record was inserted before the thread");
-            if record.view.workspace_path.is_empty() {
+            // A new folder's path is known now, and so is the folder an ACP
+            // agent is configured to run in.
+            if record.view.workspace_path.is_empty() || target.agent_id.is_some() {
                 record.view.workspace_path = created.summary.workspace_path.clone();
             }
             if !record.view.is_terminal() {
@@ -1172,20 +1328,11 @@ impl Inner {
             (record.view.clone(), record.cancel_requested)
         };
         self.persist_id(subagent_id.as_str()).await;
-        self.broadcast(view.clone());
+        self.broadcast(view);
         if cancelled {
             let _ = self.threads.stop_for_rein(&created.thread_id).await;
         }
-        let approvals = self
-            .threads
-            .pending_approval_cues(&created.thread_id)
-            .await
-            .unwrap_or_default();
-        Ok(RemoteState {
-            view,
-            approvals,
-            nested: None,
-        })
+        Ok(())
     }
 
     /// The folder a peer's child runs in here, the way T3 Code picks one: the
@@ -1519,6 +1666,149 @@ mod tests {
         assert!(error.to_string().contains("not a project"), "{error}");
     }
 
+    fn peer_record(id: &SubagentId, studio: &RemoteOrigin) -> Record {
+        Record {
+            view: SubagentView {
+                subagent_id: id.clone(),
+                parent_thread_id: ThreadId::new("th_parent_elsewhere"),
+                child_thread_id: None,
+                task: "x".into(),
+                harness: rein_protocol::HarnessKind::Codex,
+                host: rein_protocol::HostId::new("host_studio"),
+                model: "default".into(),
+                isolation: SubagentIsolation::Shared,
+                workspace_path: String::new(),
+                branch: None,
+                depth: 1,
+                state: SubagentState::Running,
+                agent_state: AgentState::Thinking,
+                progress: SubagentProgress::default(),
+                budget: Default::default(),
+                context: Default::default(),
+                credential: SubagentCredential {
+                    label: "x".into(),
+                    shared_with_parent: false,
+                },
+                created_at: Utc::now(),
+                started_at: None,
+                finished_at: None,
+                result: None,
+                remote: None,
+                nested: None,
+                launch: Default::default(),
+            },
+            created: Instant::now(),
+            turns_started: 0,
+            turns_completed: 0,
+            cancel_requested: false,
+            budget_error: None,
+            last_error: None,
+            finalizing: false,
+            repo: None,
+            worktree: None,
+            paused: Duration::ZERO,
+            paused_since: None,
+            origin: Some(studio.clone()),
+            stop_owed: false,
+            token_base: 0,
+            run_since: None,
+            run_grant: None,
+            sent_family: None,
+            run_from: None,
+            wake_owed: false,
+            continuing_until: None,
+            wake_grant: None,
+            grant_recorded: true,
+            request_hash: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_finalizer_waits_for_rollback_and_leaves_a_retried_child_alone() {
+        let data = tempfile::tempdir().expect("data");
+        let (manager, _projects) = manager_with_projects(data.path(), data.path()).await;
+        let studio = laptop();
+        let id = SubagentId::new_uuid_v7();
+        let repo = tempfile::tempdir().expect("repo");
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.email", "t@rein.invalid"]);
+        git(repo.path(), &["config", "user.name", "t"]);
+        git(repo.path(), &["commit", "-qm", "init", "--allow-empty"]);
+        let dest = worktree::worktree_path(data.path(), id.as_str()).unwrap();
+        let branch = format!("rein/sa-{}", short_id(id.as_str()));
+        let new_child = || {
+            worktree::create(repo.path(), &dest, &branch).expect("create child checkout");
+            let mut record = peer_record(&id, &studio);
+            record.view.isolation = SubagentIsolation::Worktree;
+            record.view.workspace_path = dest.display().to_string();
+            record.view.branch = Some(branch.clone());
+            record.repo = Some(repo.path().to_path_buf());
+            record.worktree = Some(dest.clone());
+            record
+        };
+        let mut original = new_child();
+        original.view.state = SubagentState::Starting;
+        original.view.child_thread_id = Some(ThreadId::new("th_original"));
+        manager
+            .inner
+            .records
+            .lock()
+            .await
+            .insert(id.as_str().to_owned(), original);
+
+        // Keep the launch in progress while cancellation tries to clean up.
+        let (release, wait) = oneshot::channel();
+        let owner = studio.machine.clone();
+        let start = manager.inner.peer_spawns.run(
+            id.as_str(),
+            || None,
+            move || async move {
+                wait.await.unwrap();
+                PeerStart {
+                    origin: owner,
+                    outcome: Err(SubagentError::Conflict("cancelled".into())),
+                }
+            },
+        );
+        tokio::pin!(start);
+        assert!(futures::poll!(start.as_mut()).is_pending());
+        let finish = manager
+            .inner
+            .finalize(id.as_str(), rein_protocol::TurnStatus::Interrupted);
+        tokio::pin!(finish);
+        assert!(futures::poll!(finish.as_mut()).is_pending());
+
+        // Model a rollback followed by a same-id retry before the finalizer resumes.
+        worktree::remove(data.path(), repo.path(), &dest, &branch, true).expect("rollback");
+        release.send(()).unwrap();
+        assert!(start.await.unwrap().outcome.is_err());
+        let mut retry = new_child();
+        retry.view.child_thread_id = Some(ThreadId::new("th_retry"));
+        let marker = dest.join("retry.txt");
+        std::fs::write(&marker, "retry work").unwrap();
+        let previous = manager
+            .inner
+            .records
+            .lock()
+            .await
+            .insert(id.as_str().to_owned(), retry)
+            .unwrap();
+        assert!(previous.finalizing);
+        assert!(!previous.view.is_terminal());
+        finish.await;
+        worktree::verify(data.path(), repo.path(), &dest).expect("retry is still checked out");
+        git(
+            repo.path(),
+            &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")],
+        );
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "retry work");
+        let records = manager.inner.records.lock().await;
+        let current = &records[id.as_str()];
+        assert!(!current.finalizing);
+        assert_eq!(current.view.state, SubagentState::Running);
+        assert!(current.view.result.is_none());
+    }
+
     #[tokio::test]
     async fn a_peer_only_reaches_the_children_it_started() {
         let data = tempfile::tempdir().expect("data");
@@ -1532,61 +1822,35 @@ mod tests {
             machine_name: "Other".into(),
         };
         let id = SubagentId::new("sa_owned");
-        manager.inner.records.lock().await.insert(
-            id.as_str().to_owned(),
-            Record {
-                view: SubagentView {
-                    subagent_id: id.clone(),
-                    parent_thread_id: ThreadId::new("th_parent_elsewhere"),
-                    child_thread_id: None,
-                    task: "x".into(),
-                    harness: rein_protocol::HarnessKind::Codex,
-                    host: rein_protocol::HostId::new("host_studio"),
-                    model: "default".into(),
-                    isolation: SubagentIsolation::Shared,
-                    workspace_path: String::new(),
-                    branch: None,
-                    depth: 1,
-                    state: SubagentState::Running,
-                    agent_state: AgentState::Thinking,
-                    progress: SubagentProgress::default(),
-                    budget: Default::default(),
-                    context: Default::default(),
-                    credential: SubagentCredential {
-                        label: "x".into(),
-                        shared_with_parent: false,
-                    },
-                    created_at: Utc::now(),
-                    started_at: None,
-                    finished_at: None,
-                    result: None,
-                    remote: None,
-                    nested: None,
-                },
-                created: Instant::now(),
-                turns_started: 0,
-                turns_completed: 0,
-                cancel_requested: false,
-                budget_error: None,
-                last_error: None,
-                finalizing: false,
-                repo: None,
-                worktree: None,
-                paused: Duration::ZERO,
-                paused_since: None,
-                origin: Some(studio.clone()),
-                stop_owed: false,
-                token_base: 0,
-                run_since: None,
-                run_grant: None,
-                sent_family: None,
-                run_from: None,
-                wake_owed: false,
-                continuing_until: None,
-                wake_grant: None,
-                grant_recorded: true,
+        manager
+            .inner
+            .records
+            .lock()
+            .await
+            .insert(id.as_str().to_owned(), peer_record(&id, &studio));
+        // The peer's cancel path must wait even after its record appears.
+        // Hold the registry open until we have polled that path once.
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let owner = studio.machine.clone();
+        let start = manager.inner.peer_spawns.run(
+            id.as_str(),
+            || None,
+            move || async move {
+                wait.await.unwrap();
+                PeerStart {
+                    origin: owner,
+                    outcome: Ok(()),
+                }
             },
         );
+        tokio::pin!(start);
+        assert!(futures::poll!(start.as_mut()).is_pending());
+        let authorized = manager.inner.ensure_owned(&studio, &id);
+        tokio::pin!(authorized);
+        assert!(futures::poll!(authorized.as_mut()).is_pending());
+        release.send(()).unwrap();
+        assert!(start.await.unwrap().outcome.is_ok());
+        authorized.await.unwrap();
         assert!(manager.inner.state_for_peer(&studio, &id).await.is_ok());
         assert!(matches!(
             manager.inner.state_for_peer(&stranger, &id).await,
@@ -1633,6 +1897,7 @@ mod tests {
             reasoning_effort: None,
             fast: false,
             chosen: Default::default(),
+            launch: Default::default(),
             parent_depth: 0,
             workspace: RemoteWorkspace {
                 requested: Some(workspace.into()),
@@ -2242,6 +2507,7 @@ mod tests {
             isolation: SubagentIsolation::Shared,
             context: Default::default(),
             budget: Default::default(),
+            launch: Default::default(),
         }
     }
 
@@ -2381,6 +2647,134 @@ mod tests {
         assert_ne!(first.view.workspace_path, second.view.workspace_path);
     }
 
+    /// Waits until the start of `id` is under way, or already made a record.
+    async fn start_under_way(manager: &SubagentManager, id: &SubagentId) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !manager.inner.peer_spawns.running(id.as_str())
+            && !manager.inner.owned_by(id, &laptop()).await
+        {
+            assert!(tokio::time::Instant::now() < deadline, "never started");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The same request twice at once, then once more: one child, one session.
+    /// Another computer that uses the id gets nothing of it.
+    #[tokio::test]
+    async fn a_peer_spawn_sent_again_joins_the_one_under_way() {
+        let (claude, sessions) = rein_harness::FakeHarness::new().with_session_count();
+        let (manager, _data, _home, _project) =
+            peer_host_with(super::super::SubagentOptions::default(), claude).await;
+        let origin = laptop();
+        let stranger = RemoteOrigin {
+            machine: rein_protocol::HostId::new("host_nas"),
+            machine_name: "NAS".into(),
+        };
+        let spawn = peer_spawn("api", SubagentIsolation::Shared);
+        let id = spawn.subagent_id.clone();
+        let (first, second, other) = tokio::join!(
+            manager.inner.spawn_for_peer(&origin, spawn.clone()),
+            manager.inner.spawn_for_peer(&origin, spawn.clone()),
+            manager.inner.spawn_for_peer(&stranger, spawn.clone()),
+        );
+        let child = first.expect("first").view.child_thread_id;
+        assert!(child.is_some());
+        assert_eq!(second.expect("second").view.child_thread_id, child);
+        assert!(matches!(other, Err(SubagentError::Conflict(_))));
+        let done = manager
+            .wait(&id, Duration::from_secs(10))
+            .await
+            .expect("wait");
+        assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+
+        let again = manager
+            .inner
+            .spawn_for_peer(&origin, spawn.clone())
+            .await
+            .expect("again");
+        assert_eq!(again.view.child_thread_id, child);
+        assert_eq!(again.view.state, SubagentState::Completed);
+        assert!(matches!(
+            manager.inner.spawn_for_peer(&stranger, spawn).await,
+            Err(SubagentError::Conflict(_))
+        ));
+        assert!(matches!(
+            manager.inner.state_for_peer(&stranger, &id).await,
+            Err(SubagentError::NotFound(_))
+        ));
+        assert_eq!(sessions.get(), 1);
+        assert_eq!(manager.list(None, true).await.len(), 1);
+    }
+
+    /// The session closes while the child is being started. The start goes on,
+    /// and the next session is told of the child, never that there is none.
+    #[tokio::test]
+    async fn a_session_that_closes_does_not_cut_a_peer_spawn_short() {
+        let (claude, sessions) = rein_harness::FakeHarness::new().with_session_count();
+        let (manager, _data, _home, _project) =
+            peer_host_with(super::super::SubagentOptions::default(), claude).await;
+        let spawn = peer_spawn("api", SubagentIsolation::Shared);
+        let id = spawn.subagent_id.clone();
+        let call = {
+            let (manager, spawn) = (manager.clone(), spawn.clone());
+            tokio::spawn(async move { manager.inner.spawn_for_peer(&laptop(), spawn).await })
+        };
+        start_under_way(&manager, &id).await;
+        call.abort();
+        let _ = call.await;
+        let state = manager
+            .inner
+            .state_for_peer(&laptop(), &id)
+            .await
+            .expect("the child is known");
+        let resent = manager
+            .inner
+            .spawn_for_peer(&laptop(), spawn)
+            .await
+            .expect("resent");
+        assert_eq!(resent.view.child_thread_id, state.view.child_thread_id);
+        let done = manager
+            .wait(&id, Duration::from_secs(10))
+            .await
+            .expect("wait");
+        assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+        assert_eq!(sessions.get(), 1);
+    }
+
+    /// A start that outlives its session still answers to the account: a
+    /// computer removed meanwhile gets no child, and nothing of it stays.
+    #[tokio::test]
+    async fn a_computer_removed_during_a_peer_spawn_starts_nothing() {
+        let (claude, sessions) = rein_harness::FakeHarness::new().with_session_count();
+        let (manager, _data, _home, _project) =
+            peer_host_with(super::super::SubagentOptions::default(), claude).await;
+        let spawn = peer_spawn("api", SubagentIsolation::Shared);
+        let id = spawn.subagent_id.clone();
+        let refused = manager
+            .inner
+            .start_for_peer(&laptop(), spawn.clone(), Arc::new(|| false))
+            .await;
+        assert!(matches!(refused, Err(SubagentError::Conflict(_))));
+        assert!(manager.list(None, true).await.is_empty());
+        assert!(matches!(
+            manager.inner.state_for_peer(&laptop(), &id).await,
+            Err(SubagentError::NotFound(reason)) if reason.contains("no longer on the account")
+        ));
+        let mut stranger = laptop();
+        stranger.machine = rein_protocol::HostId::new("host_other");
+        assert!(matches!(
+            manager.inner.state_for_peer(&stranger, &id).await,
+            Err(SubagentError::NotFound(reason)) if !reason.contains("no longer on the account")
+        ));
+        assert_eq!(sessions.get(), 0);
+        // A start that made nothing leaves the id free.
+        manager
+            .inner
+            .spawn_for_peer(&laptop(), spawn)
+            .await
+            .expect("back on the account");
+    }
+
     #[tokio::test]
     async fn a_peer_child_is_held_to_this_computers_limit() {
         let (manager, _data, _home, _project) = peer_host(super::super::SubagentOptions {
@@ -2401,6 +2795,55 @@ mod tests {
             .await
             .expect("child");
         assert_eq!(meta.runtime_mode, RuntimeMode::AutoAcceptEdits);
+    }
+
+    #[tokio::test]
+    async fn a_peers_launch_choices_are_kept_and_checked_here() {
+        let (manager, _data, _home, _project) =
+            peer_host(super::super::SubagentOptions::default()).await;
+        let mut spawn = peer_spawn("api", SubagentIsolation::Shared);
+        spawn.runtime_mode = RuntimeMode::Plan;
+        spawn.launch = rein_protocol::SubagentLaunch {
+            title: Some("Retry audit".into()),
+            plan: true,
+            ..Default::default()
+        };
+        let state = manager
+            .inner
+            .spawn_for_peer(&laptop(), spawn)
+            .await
+            .expect("spawn");
+        assert_eq!(state.view.launch.title.as_deref(), Some("Retry audit"));
+        let child = state.view.child_thread_id.expect("child");
+        let threads = &manager.inner.threads;
+        let meta = threads.thread_meta(&child).await.expect("child");
+        assert_eq!(meta.runtime_mode, RuntimeMode::Plan);
+        assert_eq!(meta.title, "Retry audit");
+
+        // An ACP agent this computer does not have, or none named at all.
+        for agent in [Some("deepseek".to_owned()), None] {
+            let mut spawn = peer_spawn("api", SubagentIsolation::Shared);
+            spawn.harness = rein_protocol::HarnessKind::Acp;
+            spawn.launch.agent_id = agent;
+            assert!(
+                manager
+                    .inner
+                    .spawn_for_peer(&laptop(), spawn)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(manager.list(None, true).await.len(), 1);
+    }
+
+    /// A computer on an older rein sends no launch choices.
+    #[test]
+    fn a_peer_spawn_without_launch_choices_still_reads() {
+        let mut old =
+            serde_json::to_value(peer_spawn("api", SubagentIsolation::Shared)).expect("json");
+        old.as_object_mut().expect("object").remove("launch");
+        let spawn: RemoteSpawn = serde_json::from_value(old).expect("an older spawn");
+        assert!(spawn.launch.is_empty());
     }
 
     #[test]

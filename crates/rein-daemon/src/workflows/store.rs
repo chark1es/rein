@@ -12,14 +12,22 @@
 //! lock from its first read. Two writers never race for the lock half way
 //! through (`SQLITE_BUSY_SNAPSHOT`, which a busy timeout does not retry);
 //! they queue instead. Reads use their own connections and never wait.
+//!
+//! A child run is stored in the same transaction as the `workflow` step that
+//! waits for it, and a signal in the same transaction that moves its waiting
+//! step on, so a restart finds both or neither.
+
+mod forge_events;
 
 use std::path::Path;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{
-    WorkflowRunId, WorkflowRunStatus, WorkflowStepKind, WorkflowStepStatus, WorkflowTrigger,
+    WorkflowRunId, WorkflowRunStatus, WorkflowSignalField, WorkflowStepKind, WorkflowStepStatus,
+    WorkflowTrigger,
 };
+use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, Sqlite, Transaction};
 
@@ -42,7 +50,13 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     finished_at TEXT,
-    queued_at TEXT
+    queued_at TEXT,
+    subject TEXT,
+    tags TEXT,
+    parent_run_id TEXT,
+    parent_step_id TEXT,
+    parent_step_index INTEGER,
+    idempotency_key TEXT
 );
 CREATE INDEX IF NOT EXISTS workflow_runs_by_workflow ON workflow_runs (workflow, created_at);
 CREATE INDEX IF NOT EXISTS workflow_runs_by_status ON workflow_runs (status);
@@ -62,6 +76,11 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
     ask_choices TEXT,
     started_at TEXT,
     finished_at TEXT,
+    attempt INTEGER,
+    wake_at TEXT,
+    child_run_id TEXT,
+    signal TEXT,
+    work TEXT,
     PRIMARY KEY (run_id, step_index)
 );
 CREATE TABLE IF NOT EXISTS workflow_triggers (
@@ -74,8 +93,54 @@ CREATE TABLE IF NOT EXISTS workflow_triggers (
 CREATE TABLE IF NOT EXISTS workflow_stops (
     run_id TEXT PRIMARY KEY,
     workflow TEXT NOT NULL,
-    thread_id TEXT NOT NULL
+    thread_id TEXT NOT NULL,
+    work TEXT
 );
+CREATE TABLE IF NOT EXISTS workflow_signals (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES workflow_runs (run_id) ON DELETE CASCADE,
+    signal_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    untrusted INTEGER NOT NULL,
+    received_at TEXT NOT NULL,
+    taken_at TEXT,
+    UNIQUE (run_id, signal_id)
+);
+CREATE TABLE IF NOT EXISTS workflow_values (
+    workflow TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workflow, key)
+);
+"#;
+
+/// Columns added since the tables were first released, as (table, column,
+/// type). All may be empty: a run or step from before them reads as one
+/// without the feature.
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("workflow_runs", "queued_at", "TEXT"),
+    ("workflow_runs", "subject", "TEXT"),
+    ("workflow_runs", "tags", "TEXT"),
+    ("workflow_runs", "parent_run_id", "TEXT"),
+    ("workflow_runs", "parent_step_id", "TEXT"),
+    ("workflow_runs", "parent_step_index", "INTEGER"),
+    ("workflow_runs", "idempotency_key", "TEXT"),
+    ("workflow_steps", "attempt", "INTEGER"),
+    ("workflow_steps", "wake_at", "TEXT"),
+    ("workflow_steps", "child_run_id", "TEXT"),
+    ("workflow_steps", "signal", "TEXT"),
+    ("workflow_steps", "work", "TEXT"),
+    ("workflow_stops", "work", "TEXT"),
+];
+
+/// Indexes on added columns, made once every column is there.
+const ADDED_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS workflow_runs_by_parent ON workflow_runs (parent_run_id);
+CREATE INDEX IF NOT EXISTS workflow_runs_by_subject ON workflow_runs (subject);
+CREATE UNIQUE INDEX IF NOT EXISTS workflow_runs_by_key ON workflow_runs (workflow, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
 "#;
 
 const ACTIVE: &str = "('queued', 'running', 'waiting')";
@@ -85,7 +150,12 @@ const ACTIVE: &str = "('queued', 'running', 'waiting')";
 /// the old schema), and a `*` that grew then has more columns than sqlx
 /// counted when it prepared it, which panics its worker thread (WP66).
 const RUN_COLUMNS: &str = "run_id, workflow, version, title, definition, trigger, payload, \
-    untrusted, status, step_index, detail, created_at, updated_at, finished_at";
+    untrusted, status, step_index, detail, created_at, updated_at, finished_at, subject, tags, \
+    parent_run_id, parent_step_id, parent_step_index, idempotency_key";
+/// The columns a step is read from, named for the same reason.
+const STEP_COLUMNS: &str = "run_id, step_index, step_id, kind, status, output, exit_code, \
+    thread_id, choice, error, ask_title, ask_body, ask_choices, started_at, finished_at, attempt, \
+    wake_at, child_run_id, signal, work";
 
 /// A storage failure, in words.
 #[derive(Debug)]
@@ -115,6 +185,28 @@ pub struct PendingStop {
     pub workflow: String,
     /// The step's thread.
     pub thread_id: String,
+    /// Which turn it is, as [`super::work::AgentWork`] saves it.
+    pub work: Option<String>,
+}
+
+/// The run and step a child run belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParentRef {
+    /// The parent run.
+    pub run_id: WorkflowRunId,
+    /// Its `workflow` step.
+    pub step_id: String,
+    /// That step's index.
+    pub step_index: usize,
+}
+
+/// What a waiting `signal` step waits for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalSpec {
+    /// The signal's name.
+    pub name: String,
+    /// Its fields.
+    pub fields: Vec<WorkflowSignalField>,
 }
 
 /// One run as stored.
@@ -134,7 +226,7 @@ pub struct RunRow {
     pub trigger: WorkflowTrigger,
     /// JSON payload.
     pub payload: String,
-    /// The payload came from a webhook.
+    /// The payload, a signal or a child run's result came from outside.
     pub untrusted: bool,
     /// Where it is.
     pub status: WorkflowRunStatus,
@@ -148,6 +240,74 @@ pub struct RunRow {
     pub updated_at: DateTime<Utc>,
     /// Ended.
     pub finished_at: Option<DateTime<Utc>>,
+    /// What it is about.
+    pub subject: Option<String>,
+    /// Its tags.
+    pub tags: Vec<String>,
+    /// The step that started it.
+    pub parent: Option<ParentRef>,
+    /// The key its starter gave.
+    pub idempotency_key: Option<String>,
+}
+
+/// Which runs a list holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunFilter {
+    /// Only this workflow's.
+    pub workflow: Option<String>,
+    /// Only runs that carry every one of these.
+    pub tags: Vec<String>,
+    /// Only runs with exactly this subject.
+    pub subject: Option<String>,
+}
+
+/// A run a cancel ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CancelledRun {
+    /// The run.
+    pub run_id: WorkflowRunId,
+    /// Its workflow.
+    pub workflow: String,
+    /// The step it was at.
+    pub step_index: usize,
+}
+
+/// A signal to store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewSignal {
+    /// The sender's id, or a fresh one.
+    pub signal_id: String,
+    /// The signal's name.
+    pub name: String,
+    /// JSON payload.
+    pub payload: String,
+    /// The payload is not the person's own words.
+    pub untrusted: bool,
+}
+
+/// Why a signal was refused.
+#[derive(Debug, PartialEq)]
+pub enum SignalError {
+    /// The run ended, or no step left in it waits for this signal.
+    NotWaiting,
+    /// Every step left that waits for it already has one.
+    AlreadySent,
+    /// The id was used for another signal.
+    IdReused,
+    /// Storage failed.
+    Store(String),
+}
+
+impl From<StoreError> for SignalError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error.0)
+    }
+}
+
+impl From<sqlx::Error> for SignalError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Store(error.to_string())
+    }
 }
 
 /// One step checkpoint.
@@ -181,6 +341,16 @@ pub struct StepRow {
     pub started_at: Option<DateTime<Utc>>,
     /// Ended.
     pub finished_at: Option<DateTime<Utc>>,
+    /// Which attempt this is, from 1; 0 when none was recorded.
+    pub attempt: u32,
+    /// When it moves on by itself.
+    pub wake_at: Option<DateTime<Utc>>,
+    /// A `workflow` step's child run.
+    pub child_run_id: Option<WorkflowRunId>,
+    /// What a `signal` step waits for.
+    pub signal: Option<SignalSpec>,
+    /// Which turn an `agent` step owns, as [`super::work::AgentWork`] saves it.
+    pub work: Option<String>,
 }
 
 /// A step's result and where the run goes next, committed together.
@@ -253,6 +423,19 @@ fn run_from(row: &SqliteRow) -> Result<RunRow> {
     let trigger: String = row.try_get("trigger")?;
     let version: i64 = row.try_get("version")?;
     let index: i64 = row.try_get("step_index")?;
+    let tags: Option<String> = row.try_get("tags")?;
+    let parent = match (
+        row.try_get::<Option<String>, _>("parent_run_id")?,
+        row.try_get::<Option<String>, _>("parent_step_id")?,
+        row.try_get::<Option<i64>, _>("parent_step_index")?,
+    ) {
+        (Some(run_id), Some(step_id), Some(step_index)) => Some(ParentRef {
+            run_id: WorkflowRunId(run_id),
+            step_id,
+            step_index: usize::try_from(step_index).unwrap_or(0),
+        }),
+        _ => None,
+    };
     Ok(RunRow {
         run_id: WorkflowRunId(row.try_get("run_id")?),
         workflow: row.try_get("workflow")?,
@@ -269,6 +452,12 @@ fn run_from(row: &SqliteRow) -> Result<RunRow> {
         created_at: parse_time(row.try_get("created_at")?).unwrap_or_default(),
         updated_at: parse_time(row.try_get("updated_at")?).unwrap_or_default(),
         finished_at: parse_time(row.try_get("finished_at")?),
+        subject: row.try_get("subject")?,
+        tags: tags
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default(),
+        parent,
+        idempotency_key: row.try_get("idempotency_key")?,
     })
 }
 
@@ -277,6 +466,8 @@ fn step_from(row: &SqliteRow) -> Result<StepRow> {
     let kind: String = row.try_get("kind")?;
     let status: String = row.try_get("status")?;
     let choices: Option<String> = row.try_get("ask_choices")?;
+    let signal: Option<String> = row.try_get("signal")?;
+    let child: Option<String> = row.try_get("child_run_id")?;
     Ok(StepRow {
         step_index: usize::try_from(index).unwrap_or(0),
         step_id: row.try_get("step_id")?,
@@ -296,7 +487,19 @@ fn step_from(row: &SqliteRow) -> Result<StepRow> {
             .unwrap_or_default(),
         started_at: parse_time(row.try_get("started_at")?),
         finished_at: parse_time(row.try_get("finished_at")?),
+        attempt: row
+            .try_get::<Option<i64>, _>("attempt")?
+            .and_then(|attempt| u32::try_from(attempt).ok())
+            .unwrap_or(0),
+        wake_at: parse_time(row.try_get("wake_at")?),
+        child_run_id: child.map(WorkflowRunId),
+        signal: signal.and_then(|text| serde_json::from_str(&text).ok()),
+        work: row.try_get("work")?,
     })
+}
+
+fn index_of(index: usize) -> i64 {
+    i64::try_from(index).unwrap_or(0)
 }
 
 fn kind_text(kind: WorkflowStepKind) -> String {
@@ -364,19 +567,24 @@ impl Store {
 
     async fn migrate(pool: SqlitePool, writer: SqlitePool) -> Result<Self> {
         sqlx::raw_sql(SCHEMA).execute(&writer).await?;
-        // A database from before runs had a queue time gets the column; a
-        // missing value falls back to the creation time.
-        let columns = sqlx::query("SELECT name FROM pragma_table_info('workflow_runs')")
-            .fetch_all(&writer)
-            .await?;
-        if !columns.iter().any(|row| {
-            row.try_get::<String, _>("name")
-                .is_ok_and(|name| name == "queued_at")
-        }) {
-            sqlx::query("ALTER TABLE workflow_runs ADD COLUMN queued_at TEXT")
-                .execute(&writer)
+        sqlx::raw_sql(forge_events::SCHEMA).execute(&writer).await?;
+        // An older database gets the columns it lacks. Every one may be
+        // empty (a missing queue time falls back to the creation time), so
+        // its runs carry on as they were. Each is added on its own, so an
+        // upgrade cut short finishes on the next open.
+        for (table, column, kind) in ADDED_COLUMNS {
+            let known = sqlx::query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
+                .bind(*table)
+                .bind(*column)
+                .fetch_optional(&writer)
                 .await?;
+            if known.is_none() {
+                sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))
+                    .execute(&writer)
+                    .await?;
+            }
         }
+        sqlx::raw_sql(ADDED_INDEXES).execute(&writer).await?;
         Ok(Self {
             pool,
             writer,
@@ -444,9 +652,40 @@ impl Store {
         slot: Option<(&str, &ScheduleSlot)>,
     ) -> Result<()> {
         let mut tx = immediate(&self.writer).await?;
+        Self::write_run(&mut tx, run).await?;
+        if let Some((workflow, slot)) = slot {
+            Self::write_schedule(&mut tx, workflow, slot).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Inserts a child run and checkpoints its parent's `workflow` step as
+    /// running it, in one transaction: a restart can neither start the child
+    /// twice nor lose it. False when the parent is no longer at that step.
+    pub async fn insert_child(
+        &self,
+        child: &RunRow,
+        parent: &ParentRef,
+        step: &StepRow,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.checkpoint_failpoint()?;
+        let mut tx = immediate(&self.writer).await?;
+        if !Self::run_is_at(&mut tx, &parent.run_id, parent.step_index).await? {
+            return Ok(false);
+        }
+        Self::write_run(&mut tx, child).await?;
+        Self::write_step_start(&mut tx, &parent.run_id, step, now).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn write_run(tx: &mut Transaction<'_, Sqlite>, run: &RunRow) -> Result<()> {
+        let parent = run.parent.as_ref();
         sqlx::query(
-            "INSERT INTO workflow_runs (run_id, workflow, version, title, definition, trigger, payload, untrusted, status, step_index, detail, created_at, updated_at, finished_at, queued_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO workflow_runs (run_id, workflow, version, title, definition, trigger, payload, untrusted, status, step_index, detail, created_at, updated_at, finished_at, queued_at, subject, tags, parent_run_id, parent_step_id, parent_step_index, idempotency_key)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&run.run_id.0)
         .bind(&run.workflow)
@@ -463,12 +702,73 @@ impl Store {
         .bind(time(run.updated_at))
         .bind(run.finished_at.map(time))
         .bind(time(run.created_at))
-        .execute(&mut *tx)
+        .bind(&run.subject)
+        .bind(
+            (!run.tags.is_empty()).then(|| serde_json::to_string(&run.tags).unwrap_or_default()),
+        )
+        .bind(parent.map(|parent| parent.run_id.0.clone()))
+        .bind(parent.map(|parent| parent.step_id.clone()))
+        .bind(parent.map(|parent| index_of(parent.step_index)))
+        .bind(&run.idempotency_key)
+        .execute(&mut **tx)
         .await?;
-        if let Some((workflow, slot)) = slot {
-            Self::write_schedule(&mut tx, workflow, slot).await?;
-        }
-        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The run of `workflow` started with this key.
+    pub async fn run_by_key(&self, workflow: &str, key: &str) -> Result<Option<RunRow>> {
+        let row = sqlx::query(&format!(
+            "SELECT {RUN_COLUMNS} FROM workflow_runs WHERE workflow = ? AND idempotency_key = ?"
+        ))
+        .bind(workflow)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(run_from).transpose()
+    }
+
+    /// The newest run a step started, whatever became of it.
+    pub async fn latest_child(
+        &self,
+        parent: &WorkflowRunId,
+        step_index: usize,
+    ) -> Result<Option<RunRow>> {
+        let row = sqlx::query(&format!(
+            "SELECT {RUN_COLUMNS} FROM workflow_runs WHERE parent_run_id = ? AND parent_step_index = ? \
+             ORDER BY created_at DESC, run_id DESC LIMIT 1"
+        ))
+        .bind(&parent.0)
+        .bind(index_of(step_index))
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(run_from).transpose()
+    }
+
+    /// The cancelled runs started below this one, at any depth: the ones whose
+    /// command or turn may still be stopping.
+    pub async fn cancelled_below(&self, run_id: &WorkflowRunId) -> Result<Vec<WorkflowRunId>> {
+        let rows = sqlx::query(
+            "WITH RECURSIVE below (run_id) AS (
+                SELECT run_id FROM workflow_runs WHERE parent_run_id = ?
+                UNION
+                SELECT r.run_id FROM workflow_runs r JOIN below b ON r.parent_run_id = b.run_id)
+             SELECT run_id FROM workflow_runs
+             WHERE status = 'cancelled' AND run_id IN (SELECT run_id FROM below)",
+        )
+        .bind(&run_id.0)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok(WorkflowRunId(row.try_get("run_id")?)))
+            .collect()
+    }
+
+    /// Remembers that outside text reached a run, so later prompts wrap it.
+    pub async fn mark_untrusted(&self, run_id: &WorkflowRunId) -> Result<()> {
+        sqlx::query("UPDATE workflow_runs SET untrusted = 1 WHERE run_id = ?")
+            .bind(&run_id.0)
+            .execute(&self.writer)
+            .await?;
         Ok(())
     }
 
@@ -494,16 +794,34 @@ impl Store {
         rows.iter().map(run_from).collect()
     }
 
-    /// Every active run plus the newest `limit` finished ones, newest first.
+    /// [`Self::find_runs`] by workflow alone.
+    #[cfg(test)]
+    pub async fn runs(&self, workflow: Option<&str>, limit: u32) -> Result<Vec<RunRow>> {
+        let filter = RunFilter {
+            workflow: workflow.map(str::to_owned),
+            ..RunFilter::default()
+        };
+        self.find_runs(&filter, limit).await
+    }
+
+    /// Every matching active run plus the newest `limit` matching finished
+    /// ones, newest first.
     ///
     /// One statement, so a run that finishes while the list is read appears
     /// once, on whichever side SQLite's snapshot puts it.
-    pub async fn runs(&self, workflow: Option<&str>, limit: u32) -> Result<Vec<RunRow>> {
-        let filter = if workflow.is_some() {
-            "AND workflow = ?"
-        } else {
-            ""
-        };
+    pub async fn find_runs(&self, wanted: &RunFilter, limit: u32) -> Result<Vec<RunRow>> {
+        let mut filter = String::new();
+        if wanted.workflow.is_some() {
+            filter.push_str(" AND workflow = ?");
+        }
+        if wanted.subject.is_some() {
+            filter.push_str(" AND subject = ?");
+        }
+        for _ in &wanted.tags {
+            filter.push_str(
+                " AND EXISTS (SELECT 1 FROM json_each(workflow_runs.tags) AS tag WHERE tag.value = ?)",
+            );
+        }
         let sql = format!(
             "SELECT {RUN_COLUMNS} FROM workflow_runs
              WHERE (status IN {ACTIVE} {filter})
@@ -514,8 +832,12 @@ impl Store {
              ORDER BY created_at DESC, run_id DESC"
         );
         let mut query = sqlx::query(&sql);
-        if let Some(workflow) = workflow {
-            query = query.bind(workflow).bind(workflow);
+        // The filter stands in the statement twice.
+        for _ in 0..2 {
+            let values = wanted.workflow.iter().chain(&wanted.subject);
+            for value in values.chain(&wanted.tags) {
+                query = query.bind(value);
+            }
         }
         let rows = query.bind(i64::from(limit)).fetch_all(&self.pool).await?;
         rows.iter().map(run_from).collect()
@@ -581,20 +903,24 @@ impl Store {
 
     /// Every step checkpoint of a run, in order.
     pub async fn steps(&self, run_id: &WorkflowRunId) -> Result<Vec<StepRow>> {
-        let rows = sqlx::query("SELECT * FROM workflow_steps WHERE run_id = ? ORDER BY step_index")
-            .bind(&run_id.0)
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(&format!(
+            "SELECT {STEP_COLUMNS} FROM workflow_steps WHERE run_id = ? ORDER BY step_index"
+        ))
+        .bind(&run_id.0)
+        .fetch_all(&self.pool)
+        .await?;
         rows.iter().map(step_from).collect()
     }
 
     /// One step checkpoint.
     pub async fn step(&self, run_id: &WorkflowRunId, index: usize) -> Result<Option<StepRow>> {
-        let row = sqlx::query("SELECT * FROM workflow_steps WHERE run_id = ? AND step_index = ?")
-            .bind(&run_id.0)
-            .bind(i64::try_from(index).unwrap_or(0))
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(&format!(
+            "SELECT {STEP_COLUMNS} FROM workflow_steps WHERE run_id = ? AND step_index = ?"
+        ))
+        .bind(&run_id.0)
+        .bind(index_of(index))
+        .fetch_optional(&self.pool)
+        .await?;
         row.as_ref().map(step_from).transpose()
     }
 
@@ -611,9 +937,29 @@ impl Store {
         Ok(row.is_some())
     }
 
+    /// Whether a run is active and at this step. A wait that times out checks
+    /// it in the transaction that ends the step, so an answer or a signal that
+    /// landed first keeps its result.
+    async fn run_is_at(
+        tx: &mut Transaction<'_, Sqlite>,
+        run_id: &WorkflowRunId,
+        index: usize,
+    ) -> Result<bool> {
+        let row = sqlx::query(&format!(
+            "SELECT 1 FROM workflow_runs WHERE run_id = ? AND step_index = ? AND status IN {ACTIVE}"
+        ))
+        .bind(&run_id.0)
+        .bind(index_of(index))
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(row.is_some())
+    }
+
     /// Checkpoints that a step started: running (with an agent's thread id
-    /// already chosen) or waiting (with the rendered question). Moves the run
-    /// to running or waiting. False when the run is no longer active.
+    /// already chosen) or waiting (with the rendered question, or the time a
+    /// sleep ends). Moves the run to running or waiting. A `signal` step whose
+    /// signal is already here takes it in the same transaction. False when the
+    /// run is no longer active.
     pub async fn step_started(
         &self,
         run_id: &WorkflowRunId,
@@ -625,14 +971,60 @@ impl Store {
         if !Self::run_is_active(&mut tx, run_id).await? {
             return Ok(false);
         }
+        Self::write_step_start(&mut tx, run_id, step, now).await?;
+        if let Some(signal) = &step.signal {
+            Self::take_signal(&mut tx, run_id, step.step_index, &signal.name, now).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Replaces which turn a running agent step owns. False when the run is no
+    /// longer active at that step.
+    pub async fn save_work(
+        &self,
+        run_id: &WorkflowRunId,
+        index: usize,
+        work: String,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.checkpoint_failpoint()?;
+        let mut tx = immediate(&self.writer).await?;
+        if !Self::run_is_at(&mut tx, run_id, index).await? {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE workflow_steps SET work = ? WHERE run_id = ? AND step_index = ?")
+            .bind(work)
+            .bind(&run_id.0)
+            .bind(index_of(index))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE workflow_runs SET updated_at = ? WHERE run_id = ?")
+            .bind(time(now))
+            .bind(&run_id.0)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn write_step_start(
+        tx: &mut Transaction<'_, Sqlite>,
+        run_id: &WorkflowRunId,
+        step: &StepRow,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         let status = step.status.unwrap_or(WorkflowStepStatus::Running);
         sqlx::query(
-            "INSERT INTO workflow_steps (run_id, step_index, step_id, kind, status, thread_id, ask_title, ask_body, ask_choices, started_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO workflow_steps (run_id, step_index, step_id, kind, status, thread_id, ask_title, ask_body, ask_choices, started_at, attempt, wake_at, child_run_id, signal, work)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (run_id, step_index) DO UPDATE SET
                 status = excluded.status, thread_id = excluded.thread_id,
                 ask_title = excluded.ask_title, ask_body = excluded.ask_body,
                 ask_choices = excluded.ask_choices, started_at = excluded.started_at,
+                attempt = excluded.attempt, wake_at = excluded.wake_at,
+                child_run_id = excluded.child_run_id, signal = excluded.signal,
+                work = excluded.work,
                 output = NULL, exit_code = NULL, choice = NULL, error = NULL, finished_at = NULL",
         )
         .bind(&run_id.0)
@@ -648,9 +1040,23 @@ impl Store {
                 .then(|| serde_json::to_string(&step.ask_choices).unwrap_or_default()),
         )
         .bind(time(now))
-        .execute(&mut *tx)
+        .bind(i64::from(step.attempt.max(1)))
+        .bind(step.wake_at.map(time))
+        .bind(step.child_run_id.as_ref().map(|child| child.0.clone()))
+        .bind(
+            step.signal
+                .as_ref()
+                .map(|signal| serde_json::to_string(signal).unwrap_or_default()),
+        )
+        .bind(&step.work)
+        .execute(&mut **tx)
         .await?;
-        let run_status = if status == WorkflowStepStatus::Waiting {
+        // Only a question or a signal needs someone; a sleep passes by itself.
+        let run_status = if status == WorkflowStepStatus::Waiting
+            && matches!(
+                step.kind,
+                Some(WorkflowStepKind::Ask | WorkflowStepKind::Signal)
+            ) {
             WorkflowRunStatus::Waiting
         } else {
             WorkflowRunStatus::Running
@@ -662,14 +1068,195 @@ impl Store {
         .bind(i64::try_from(step.step_index).unwrap_or(0))
         .bind(time(now))
         .bind(&run_id.0)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Checkpoints a failed attempt and when the next one starts. The step's
+    /// result stays readable until then. False when the run is no longer
+    /// active at this step.
+    pub async fn step_retry(
+        &self,
+        run_id: &WorkflowRunId,
+        step: &StepRow,
+        outcome: &StepOutcome,
+        wake_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.checkpoint_failpoint()?;
+        let mut tx = immediate(&self.writer).await?;
+        if !Self::run_is_at(&mut tx, run_id, step.step_index).await? {
+            return Ok(false);
+        }
+        // An upsert: an attempt can fail before it was checkpointed as
+        // started (a child whose queue is full).
+        sqlx::query(
+            "INSERT INTO workflow_steps (run_id, step_index, step_id, kind, status, output, exit_code, thread_id, error, started_at, finished_at, attempt, wake_at, child_run_id)
+             VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (run_id, step_index) DO UPDATE SET
+                status = excluded.status, output = excluded.output, exit_code = excluded.exit_code,
+                thread_id = excluded.thread_id, error = excluded.error, choice = NULL,
+                started_at = excluded.started_at, finished_at = excluded.finished_at,
+                attempt = excluded.attempt, wake_at = excluded.wake_at,
+                child_run_id = excluded.child_run_id",
+        )
+        .bind(&run_id.0)
+        .bind(index_of(step.step_index))
+        .bind(&step.step_id)
+        .bind(step.kind.map(kind_text).unwrap_or_default())
+        .bind(&outcome.output)
+        .bind(outcome.exit_code.map(i64::from))
+        .bind(&step.thread_id)
+        .bind(&outcome.error)
+        .bind(time(step.started_at.unwrap_or(now)))
+        .bind(time(now))
+        .bind(i64::from(step.attempt.max(1)))
+        .bind(time(wake_at))
+        .bind(step.child_run_id.as_ref().map(|child| child.0.clone()))
         .execute(&mut *tx)
         .await?;
+        sqlx::query("UPDATE workflow_runs SET status = 'running', updated_at = ? WHERE run_id = ?")
+            .bind(time(now))
+            .bind(&run_id.0)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(true)
     }
 
+    /// Gives a waiting step the oldest unread signal of its name and moves the
+    /// run past it. False when none has arrived.
+    async fn take_signal(
+        tx: &mut Transaction<'_, Sqlite>,
+        run_id: &WorkflowRunId,
+        index: usize,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let row = sqlx::query(
+            "SELECT seq, payload, untrusted FROM workflow_signals
+             WHERE run_id = ? AND name = ? AND taken_at IS NULL ORDER BY seq LIMIT 1",
+        )
+        .bind(&run_id.0)
+        .bind(name)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let seq: i64 = row.try_get("seq")?;
+        let payload: String = row.try_get("payload")?;
+        let untrusted: i64 = row.try_get("untrusted")?;
+        sqlx::query("UPDATE workflow_signals SET taken_at = ? WHERE seq = ?")
+            .bind(time(now))
+            .bind(seq)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(
+            "UPDATE workflow_steps SET status = 'succeeded', output = ?, finished_at = ?, wake_at = NULL WHERE run_id = ? AND step_index = ?",
+        )
+        .bind(&payload)
+        .bind(time(now))
+        .bind(&run_id.0)
+        .bind(index_of(index))
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "UPDATE workflow_runs SET status = 'running', step_index = ?, updated_at = ?, untrusted = MAX(untrusted, ?) WHERE run_id = ?",
+        )
+        .bind(index_of(index + 1))
+        .bind(time(now))
+        .bind(untrusted)
+        .bind(&run_id.0)
+        .execute(&mut **tx)
+        .await?;
+        Ok(true)
+    }
+
+    /// Stores a signal and, when the run waits for it right now, moves the run
+    /// on, in one transaction. `steps` are the indexes of the run's `signal`
+    /// steps of this name; one that comes before its step is reached is kept
+    /// for it. Sending the same id again changes nothing.
+    pub async fn signal(
+        &self,
+        run_id: &WorkflowRunId,
+        signal: &NewSignal,
+        steps: &[usize],
+        now: DateTime<Utc>,
+    ) -> std::result::Result<(), SignalError> {
+        let mut tx = immediate(&self.writer).await?;
+        let sent = sqlx::query(
+            "SELECT name, payload FROM workflow_signals WHERE run_id = ? AND signal_id = ?",
+        )
+        .bind(&run_id.0)
+        .bind(&signal.signal_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(sent) = sent {
+            let name: String = sent.try_get("name")?;
+            let payload: String = sent.try_get("payload")?;
+            let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).ok();
+            return if name == signal.name && json(&payload) == json(&signal.payload) {
+                Ok(())
+            } else {
+                Err(SignalError::IdReused)
+            };
+        }
+        let run = sqlx::query(&format!(
+            "SELECT step_index FROM workflow_runs WHERE run_id = ? AND status IN {ACTIVE}"
+        ))
+        .bind(&run_id.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(run) = run else {
+            return Err(SignalError::NotWaiting);
+        };
+        let at: i64 = run.try_get("step_index")?;
+        let at = usize::try_from(at).unwrap_or(0);
+        let left = steps.iter().filter(|step| **step >= at).count();
+        if left == 0 {
+            return Err(SignalError::NotWaiting);
+        }
+        let unread: i64 = sqlx::query(
+            "SELECT COUNT(*) AS unread FROM workflow_signals WHERE run_id = ? AND name = ? AND taken_at IS NULL",
+        )
+        .bind(&run_id.0)
+        .bind(&signal.name)
+        .fetch_one(&mut *tx)
+        .await?
+        .try_get("unread")?;
+        if usize::try_from(unread).unwrap_or(usize::MAX) >= left {
+            return Err(SignalError::AlreadySent);
+        }
+        sqlx::query(
+            "INSERT INTO workflow_signals (run_id, signal_id, name, payload, untrusted, received_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&run_id.0)
+        .bind(&signal.signal_id)
+        .bind(&signal.name)
+        .bind(&signal.payload)
+        .bind(i64::from(signal.untrusted))
+        .bind(time(now))
+        .execute(&mut *tx)
+        .await?;
+        let waiting = sqlx::query(
+            "SELECT 1 FROM workflow_steps WHERE run_id = ? AND step_index = ? AND kind = 'signal' AND status = 'waiting'",
+        )
+        .bind(&run_id.0)
+        .bind(index_of(at))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if waiting.is_some() && steps.contains(&at) {
+            Self::take_signal(&mut tx, run_id, at, &signal.name, now).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Commits a step's result and the run's next position in one
-    /// transaction. False when the run is no longer active (a cancel won).
+    /// transaction. False when the run is no longer active at this step: a
+    /// cancel won, or an answer or signal landed before its timeout.
     pub async fn step_finished(
         &self,
         run_id: &WorkflowRunId,
@@ -679,15 +1266,16 @@ impl Store {
     ) -> Result<bool> {
         self.checkpoint_failpoint()?;
         let mut tx = immediate(&self.writer).await?;
-        if !Self::run_is_active(&mut tx, run_id).await? {
+        if !Self::run_is_at(&mut tx, run_id, step.step_index).await? {
             return Ok(false);
         }
         sqlx::query(
-            "INSERT INTO workflow_steps (run_id, step_index, step_id, kind, status, output, exit_code, thread_id, choice, error, started_at, finished_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO workflow_steps (run_id, step_index, step_id, kind, status, output, exit_code, thread_id, choice, error, started_at, finished_at, attempt)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (run_id, step_index) DO UPDATE SET
                 status = excluded.status, output = excluded.output, exit_code = excluded.exit_code,
                 choice = excluded.choice, error = excluded.error, finished_at = excluded.finished_at,
+                wake_at = NULL,
                 thread_id = COALESCE(excluded.thread_id, workflow_steps.thread_id),
                 started_at = COALESCE(workflow_steps.started_at, excluded.started_at)",
         )
@@ -703,6 +1291,7 @@ impl Store {
         .bind(&outcome.error)
         .bind(time(step.started_at.unwrap_or(now)))
         .bind(time(now))
+        .bind((step.attempt > 0).then(|| i64::from(step.attempt)))
         .execute(&mut *tx)
         .await?;
         let finished = outcome.run_status.is_terminal().then(|| time(now));
@@ -770,12 +1359,14 @@ impl Store {
         let mut tx = immediate(&self.writer)
             .await
             .map_err(|error| AnswerError::Store(error.0))?;
-        let row = sqlx::query(
-            "SELECT s.* FROM workflow_steps s JOIN workflow_runs r ON r.run_id = s.run_id
-             WHERE s.run_id = ? AND s.step_id = ? AND s.status = 'waiting' AND r.status = 'waiting'",
-        )
+        let row = sqlx::query(&format!(
+            "SELECT {STEP_COLUMNS} FROM workflow_steps
+             WHERE run_id = ? AND step_id = ? AND status = 'waiting' AND kind = 'ask'
+                AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.run_id = ? AND r.status = 'waiting')"
+        ))
         .bind(&run_id.0)
         .bind(step_id)
+        .bind(&run_id.0)
         .fetch_optional(&mut *tx)
         .await
         .map_err(store)?;
@@ -788,7 +1379,7 @@ impl Store {
         }
         let index = i64::try_from(step.step_index).unwrap_or(0);
         sqlx::query(
-            "UPDATE workflow_steps SET status = 'succeeded', choice = ?, output = ?, finished_at = ? WHERE run_id = ? AND step_index = ?",
+            "UPDATE workflow_steps SET status = 'succeeded', choice = ?, output = ?, finished_at = ?, wake_at = NULL WHERE run_id = ? AND step_index = ?",
         )
         .bind(choice)
         .bind(choice)
@@ -811,42 +1402,73 @@ impl Store {
         Ok(step.step_index)
     }
 
-    /// Cancels an active run and its running or waiting step. Returns the
-    /// status it had, or `None` when it was not active.
+    /// Cancels an active run and every active run it started, at any depth,
+    /// with their running or waiting steps, in one transaction: a restart
+    /// never finds a child still going under a cancelled parent. Returns what
+    /// it ended, the run itself first; empty when the run was not active.
     pub async fn cancel(
         &self,
         run_id: &WorkflowRunId,
         now: DateTime<Utc>,
-    ) -> Result<Option<WorkflowRunStatus>> {
+    ) -> Result<Vec<CancelledRun>> {
         let mut tx = immediate(&self.writer).await?;
-        let row = sqlx::query(&format!(
-            "SELECT status FROM workflow_runs WHERE run_id = ? AND status IN {ACTIVE}"
-        ))
-        .bind(&run_id.0)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let status: String = row.try_get("status")?;
+        let mut cancelled = Vec::new();
+        let mut next = vec![run_id.0.clone()];
+        while let Some(id) = next.pop() {
+            let row = sqlx::query(&format!(
+                "SELECT workflow, step_index FROM workflow_runs WHERE run_id = ? AND status IN {ACTIVE}"
+            ))
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            // An ended run is not walked through: what it started and a
+            // person retried since is that person's.
+            let Some(row) = row else {
+                continue;
+            };
+            let index: i64 = row.try_get("step_index")?;
+            let run = CancelledRun {
+                run_id: WorkflowRunId(id),
+                workflow: row.try_get("workflow")?,
+                step_index: usize::try_from(index).unwrap_or(0),
+            };
+            Self::write_cancel(&mut tx, &run.run_id, now).await?;
+            let children = sqlx::query("SELECT run_id FROM workflow_runs WHERE parent_run_id = ?")
+                .bind(&run.run_id.0)
+                .fetch_all(&mut *tx)
+                .await?;
+            for child in &children {
+                next.push(child.try_get("run_id")?);
+            }
+            cancelled.push(run);
+        }
+        tx.commit().await?;
+        Ok(cancelled)
+    }
+
+    async fn write_cancel(
+        tx: &mut Transaction<'_, Sqlite>,
+        run_id: &WorkflowRunId,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         // A running agent step's turn must still be stopped after the run is
         // terminal. Saved in the same write, so a restart that cuts the stop
         // short finds it and neither continues the turn nor hands the slot on.
         sqlx::query(
-            "INSERT OR REPLACE INTO workflow_stops (run_id, workflow, thread_id)
-             SELECT r.run_id, r.workflow, s.thread_id FROM workflow_runs r
+            "INSERT OR REPLACE INTO workflow_stops (run_id, workflow, thread_id, work)
+             SELECT r.run_id, r.workflow, s.thread_id, s.work FROM workflow_runs r
              JOIN workflow_steps s ON s.run_id = r.run_id AND s.step_index = r.step_index
              WHERE r.run_id = ? AND s.kind = 'agent' AND s.status = 'running' AND s.thread_id IS NOT NULL",
         )
         .bind(&run_id.0)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
-            "UPDATE workflow_steps SET status = 'cancelled', finished_at = ? WHERE run_id = ? AND status IN ('running', 'waiting')",
+            "UPDATE workflow_steps SET status = 'cancelled', finished_at = ?, wake_at = NULL WHERE run_id = ? AND status IN ('running', 'waiting')",
         )
         .bind(time(now))
         .bind(&run_id.0)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             "UPDATE workflow_runs SET status = 'cancelled', detail = ?, updated_at = ?, finished_at = ? WHERE run_id = ?",
@@ -855,15 +1477,14 @@ impl Store {
         .bind(time(now))
         .bind(time(now))
         .bind(&run_id.0)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await?;
-        Ok(WorkflowRunStatus::parse(&status))
+        Ok(())
     }
 
     /// Cancelled runs whose agent turn has not been seen to stop yet.
     pub async fn pending_stops(&self) -> Result<Vec<PendingStop>> {
-        let rows = sqlx::query("SELECT run_id, workflow, thread_id FROM workflow_stops")
+        let rows = sqlx::query("SELECT run_id, workflow, thread_id, work FROM workflow_stops")
             .fetch_all(&self.pool)
             .await?;
         rows.iter()
@@ -872,6 +1493,7 @@ impl Store {
                     run_id: WorkflowRunId(row.try_get("run_id")?),
                     workflow: row.try_get("workflow")?,
                     thread_id: row.try_get("thread_id")?,
+                    work: row.try_get("work")?,
                 })
             })
             .collect()
@@ -951,12 +1573,16 @@ impl Store {
         Ok(true)
     }
 
-    /// Deletes the oldest finished runs of a workflow beyond `keep`.
+    /// Deletes the oldest finished runs of a workflow beyond `keep`. A child
+    /// stays while its parent is active, which may still have to read its
+    /// result.
     pub async fn prune(&self, workflow: &str, keep: u32) -> Result<()> {
         sqlx::query(&format!(
             "DELETE FROM workflow_runs WHERE run_id IN (
                 SELECT run_id FROM workflow_runs WHERE workflow = ? AND status NOT IN {ACTIVE}
-                ORDER BY created_at DESC, run_id DESC LIMIT -1 OFFSET ?)"
+                ORDER BY created_at DESC, run_id DESC LIMIT -1 OFFSET ?)
+             AND (parent_run_id IS NULL OR parent_run_id NOT IN (
+                SELECT run_id FROM workflow_runs WHERE status IN {ACTIVE}))"
         ))
         .bind(workflow)
         .bind(i64::from(keep))
@@ -1051,6 +1677,70 @@ impl Store {
         Ok(())
     }
 
+    /// One of a workflow's stored values.
+    pub async fn value(&self, workflow: &str, key: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT value FROM workflow_values WHERE workflow = ? AND key = ?")
+            .bind(workflow)
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|row| row.try_get("value")).transpose()?)
+    }
+
+    /// A workflow's stored values whose keys start with `prefix`, by key.
+    pub async fn values(&self, workflow: &str, prefix: &str) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT key, value FROM workflow_values
+             WHERE workflow = ? AND substr(key, 1, length(?)) = ? ORDER BY key",
+        )
+        .bind(workflow)
+        .bind(prefix)
+        .bind(prefix)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get("key")?, row.try_get("value")?)))
+            .collect()
+    }
+
+    /// Stores a value under a key. False when the key is new and the workflow
+    /// already has `most` of them.
+    pub async fn set_value(
+        &self,
+        workflow: &str,
+        key: &str,
+        value: &str,
+        most: u32,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let done = sqlx::query(
+            "INSERT INTO workflow_values (workflow, key, value, updated_at)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE EXISTS (SELECT 1 FROM workflow_values WHERE workflow = ?1 AND key = ?2)
+                OR (SELECT COUNT(*) FROM workflow_values WHERE workflow = ?1) < ?5
+             ON CONFLICT (workflow, key) DO UPDATE SET
+                value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(workflow)
+        .bind(key)
+        .bind(value)
+        .bind(time(now))
+        .bind(i64::from(most))
+        .execute(&self.writer)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Deletes a value. False when there was none.
+    pub async fn delete_value(&self, workflow: &str, key: &str) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM workflow_values WHERE workflow = ? AND key = ?")
+            .bind(workflow)
+            .bind(key)
+            .execute(&self.writer)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// Replaces a workflow's whole trigger state (tests).
     #[cfg(test)]
     pub async fn set_trigger(&self, workflow: &str, trigger: &TriggerRow) -> Result<()> {
@@ -1107,6 +1797,10 @@ mod tests {
             created_at: created,
             updated_at: created,
             finished_at: None,
+            subject: None,
+            tags: Vec::new(),
+            parent: None,
+            idempotency_key: None,
         }
     }
 
@@ -1199,9 +1893,10 @@ mod tests {
                 .unwrap()
         );
         let id = WorkflowRunId("a".into());
-        assert_eq!(
-            store.cancel(&id, now).await.unwrap(),
-            Some(WorkflowRunStatus::Running)
+        assert_eq!(store.cancel(&id, now).await.unwrap().len(), 1);
+        assert!(
+            store.cancel(&id, now).await.unwrap().is_empty(),
+            "only once"
         );
         let late = StepOutcome {
             status: WorkflowStepStatus::Succeeded,
@@ -1513,5 +2208,323 @@ mod tests {
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].output.as_deref(), Some("1"));
         assert!(!store.retry(&id, now).await.unwrap(), "only a failed run");
+    }
+
+    /// `workflows.db` as the first release wrote it, with a run waiting on a
+    /// question: it opens, keeps the run and takes the new features.
+    #[tokio::test]
+    async fn an_older_database_gains_the_new_columns_and_keeps_its_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        let old = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            r#"
+CREATE TABLE workflow_runs (
+    run_id TEXT PRIMARY KEY, workflow TEXT NOT NULL, version INTEGER NOT NULL,
+    title TEXT NOT NULL, definition TEXT NOT NULL, trigger TEXT NOT NULL,
+    payload TEXT NOT NULL, untrusted INTEGER NOT NULL, status TEXT NOT NULL,
+    step_index INTEGER NOT NULL, detail TEXT, created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL, finished_at TEXT
+);
+CREATE TABLE workflow_steps (
+    run_id TEXT NOT NULL REFERENCES workflow_runs (run_id) ON DELETE CASCADE,
+    step_index INTEGER NOT NULL, step_id TEXT NOT NULL, kind TEXT NOT NULL,
+    status TEXT NOT NULL, output TEXT, exit_code INTEGER, thread_id TEXT,
+    choice TEXT, error TEXT, ask_title TEXT, ask_body TEXT, ask_choices TEXT,
+    started_at TEXT, finished_at TEXT, PRIMARY KEY (run_id, step_index)
+);
+INSERT INTO workflow_runs VALUES ('old', 'w', 1, 'W', '', 'manual', '{}', 0, 'waiting', 0,
+    NULL, '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z', NULL);
+INSERT INTO workflow_steps (run_id, step_index, step_id, kind, status, ask_title, ask_choices)
+    VALUES ('old', 0, 'go', 'ask', 'waiting', 'Go?', '["Yes","No"]');
+"#,
+        )
+        .execute(&old)
+        .await
+        .unwrap();
+        old.close().await;
+
+        let id = WorkflowRunId("old".into());
+        // Twice: the second open finds everything in place.
+        for _ in 0..2 {
+            let store = Store::open(&path).await.unwrap();
+            let kept = store.run(&id).await.unwrap().unwrap();
+            assert_eq!(kept.status, WorkflowRunStatus::Waiting);
+            assert_eq!((kept.subject, kept.parent), (None, None));
+            assert!(kept.tags.is_empty());
+            let step = store.step(&id, 0).await.unwrap().unwrap();
+            assert_eq!((step.attempt, step.wake_at), (0, None));
+            store.close().await;
+        }
+        let store = Store::open(&path).await.unwrap();
+        assert_eq!(store.answer(&id, "go", "Yes", Utc::now()).await, Ok(0));
+        let mut tagged = run("new", WorkflowRunStatus::Queued, 2);
+        tagged.tags = vec!["app".into()];
+        store.insert_run(&tagged).await.unwrap();
+        let filter = RunFilter {
+            tags: vec!["app".into()],
+            ..RunFilter::default()
+        };
+        assert_eq!(store.find_runs(&filter, 10).await.unwrap(), vec![tagged]);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn runs_are_found_by_every_tag_and_the_exact_subject() {
+        let store = Store::in_memory().await.unwrap();
+        for (id, tags, subject, status) in [
+            (
+                "a",
+                vec!["app", "ci"],
+                Some("v1"),
+                WorkflowRunStatus::Queued,
+            ),
+            ("b", vec!["app"], Some("v1"), WorkflowRunStatus::Succeeded),
+            (
+                "c",
+                vec!["app", "ci"],
+                Some("v10"),
+                WorkflowRunStatus::Succeeded,
+            ),
+            ("d", vec![], None, WorkflowRunStatus::Queued),
+        ] {
+            let mut row = run(id, status, 1);
+            row.tags = tags.into_iter().map(str::to_owned).collect();
+            row.subject = subject.map(str::to_owned);
+            store.insert_run(&row).await.unwrap();
+        }
+        let find = |tags: &[&str], subject: Option<&str>| RunFilter {
+            workflow: Some("w".into()),
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            subject: subject.map(str::to_owned),
+        };
+        for (filter, expected) in [
+            (find(&["app"], None), vec!["c", "b", "a"]),
+            (find(&["app", "ci"], None), vec!["c", "a"]),
+            (find(&[], Some("v1")), vec!["b", "a"]),
+            (find(&["ci"], Some("v1")), vec!["a"]),
+            (find(&["ap"], None), vec![]),
+        ] {
+            let found = store.find_runs(&filter, 10).await.unwrap();
+            let ids: Vec<&str> = found.iter().map(|run| run.run_id.0.as_str()).collect();
+            assert_eq!(ids, expected, "{filter:?}");
+        }
+    }
+
+    fn signal(id: &str, payload: &str) -> NewSignal {
+        NewSignal {
+            signal_id: id.into(),
+            name: "deployed".into(),
+            payload: payload.into(),
+            untrusted: false,
+        }
+    }
+
+    fn signal_step(index: usize) -> StepRow {
+        StepRow {
+            step_index: index,
+            step_id: format!("s{index}"),
+            kind: Some(WorkflowStepKind::Signal),
+            status: Some(WorkflowStepStatus::Waiting),
+            signal: Some(SignalSpec {
+                name: "deployed".into(),
+                fields: Vec::new(),
+            }),
+            ..StepRow::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signal_is_kept_until_its_step_and_taken_once() {
+        let store = Store::in_memory().await.unwrap();
+        let now = Utc::now();
+        let id = WorkflowRunId("a".into());
+        store
+            .insert_run(&run("a", WorkflowRunStatus::Running, 1))
+            .await
+            .unwrap();
+        // Two steps wait for it, neither reached: two are kept, not three.
+        let steps = [1, 2];
+        let send = |signal: NewSignal| {
+            let (store, id) = (store.clone(), id.clone());
+            async move { store.signal(&id, &signal, &steps, now).await }
+        };
+        assert_eq!(send(signal("one", r#"{"n":1}"#)).await, Ok(()));
+        assert_eq!(send(signal("one", r#"{"n":1}"#)).await, Ok(()), "again");
+        assert_eq!(
+            send(signal("one", r#"{"n":2}"#)).await,
+            Err(SignalError::IdReused)
+        );
+        assert_eq!(send(signal("two", r#"{"n":2}"#)).await, Ok(()));
+        assert_eq!(
+            send(signal("three", "{}")).await,
+            Err(SignalError::AlreadySent)
+        );
+        // The first step takes the oldest as it starts.
+        assert!(store.step_started(&id, &signal_step(1), now).await.unwrap());
+        let at = store.run(&id).await.unwrap().unwrap();
+        assert_eq!((at.status, at.step_index), (WorkflowRunStatus::Running, 2));
+        let step = store.step(&id, 1).await.unwrap().unwrap();
+        assert_eq!(step.status, Some(WorkflowStepStatus::Succeeded));
+        assert_eq!(step.output.as_deref(), Some(r#"{"n":1}"#));
+        assert!(store.step_started(&id, &signal_step(2), now).await.unwrap());
+        assert_eq!(
+            store.step(&id, 2).await.unwrap().unwrap().output.as_deref(),
+            Some(r#"{"n":2}"#)
+        );
+        assert_eq!(
+            send(signal("late", "{}")).await,
+            Err(SignalError::NotWaiting)
+        );
+    }
+
+    /// A timeout decided on a stale read never undoes the answer or signal
+    /// that landed first.
+    #[tokio::test]
+    async fn a_timeout_loses_to_a_signal_that_landed_first() {
+        let store = Store::in_memory().await.unwrap();
+        let now = Utc::now();
+        let id = WorkflowRunId("a".into());
+        store
+            .insert_run(&run("a", WorkflowRunStatus::Running, 1))
+            .await
+            .unwrap();
+        let step = signal_step(0);
+        store.step_started(&id, &step, now).await.unwrap();
+        assert_eq!(
+            store.run(&id).await.unwrap().unwrap().status,
+            WorkflowRunStatus::Waiting
+        );
+        let mut outside = signal("one", "{}");
+        outside.untrusted = true;
+        store.signal(&id, &outside, &[0], now).await.unwrap();
+        let timed_out = StepOutcome {
+            status: WorkflowStepStatus::Failed,
+            output: None,
+            exit_code: None,
+            choice: None,
+            error: Some("too late".into()),
+            run_status: WorkflowRunStatus::Failed,
+            next_index: 0,
+            detail: None,
+        };
+        assert!(
+            !store
+                .step_finished(&id, &step, &timed_out, now)
+                .await
+                .unwrap()
+        );
+        let stored = store.run(&id).await.unwrap().unwrap();
+        assert_eq!(
+            (stored.status, stored.step_index),
+            (WorkflowRunStatus::Running, 1)
+        );
+        assert!(stored.untrusted, "a signal from outside marks the run");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_takes_the_whole_tree_and_a_child_outlives_the_prune() {
+        let store = Store::in_memory().await.unwrap();
+        let now = Utc::now();
+        let step = |child: &str| StepRow {
+            step_index: 0,
+            step_id: "call".into(),
+            kind: Some(WorkflowStepKind::Workflow),
+            status: Some(WorkflowStepStatus::Running),
+            child_run_id: Some(WorkflowRunId(child.into())),
+            ..StepRow::default()
+        };
+        let parent = |id: &str| ParentRef {
+            run_id: WorkflowRunId(id.into()),
+            step_id: "call".into(),
+            step_index: 0,
+        };
+        store
+            .insert_run(&run("top", WorkflowRunStatus::Running, 1))
+            .await
+            .unwrap();
+        for (id, above) in [("mid", "top"), ("low", "mid")] {
+            let mut child = run(id, WorkflowRunStatus::Queued, 2);
+            child.workflow = id.into();
+            child.parent = Some(parent(above));
+            assert!(
+                store
+                    .insert_child(&child, &parent(above), &step(id), now)
+                    .await
+                    .unwrap()
+            );
+        }
+        let mut ended = run("ended", WorkflowRunStatus::Succeeded, 3);
+        ended.workflow = "mid".into();
+        ended.parent = Some(parent("top"));
+        store.insert_run(&ended).await.unwrap();
+        store.prune("mid", 0).await.unwrap();
+        assert!(
+            store.run(&ended.run_id).await.unwrap().is_some(),
+            "its parent is still active"
+        );
+        assert_eq!(
+            store
+                .latest_child(&WorkflowRunId("top".into()), 0)
+                .await
+                .unwrap()
+                .unwrap()
+                .run_id,
+            ended.run_id
+        );
+        let cancelled = store
+            .cancel(&WorkflowRunId("top".into()), now)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = cancelled.iter().map(|run| run.run_id.0.as_str()).collect();
+        assert_eq!(ids, ["top", "mid", "low"]);
+        assert_eq!(
+            store
+                .cancelled_below(&WorkflowRunId("top".into()))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        // A child cannot start under a cancelled parent.
+        let mut late = run("late", WorkflowRunStatus::Queued, 4);
+        late.parent = Some(parent("top"));
+        assert!(
+            !store
+                .insert_child(&late, &parent("top"), &step("late"), now)
+                .await
+                .unwrap()
+        );
+        assert!(store.run(&late.run_id).await.unwrap().is_none());
+        store.prune("mid", 0).await.unwrap();
+        assert!(store.run(&ended.run_id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stored_values_are_kept_per_workflow_up_to_a_limit() {
+        let store = Store::in_memory().await.unwrap();
+        let now = Utc::now();
+        assert!(store.set_value("w", "a.1", "x", 2, now).await.unwrap());
+        assert!(store.set_value("w", "a.2", "y", 2, now).await.unwrap());
+        assert!(!store.set_value("w", "b", "z", 2, now).await.unwrap());
+        assert!(store.set_value("w", "a.1", "new", 2, now).await.unwrap());
+        assert!(store.set_value("other", "b", "z", 2, now).await.unwrap());
+        assert_eq!(
+            store.value("w", "a.1").await.unwrap().as_deref(),
+            Some("new")
+        );
+        assert_eq!(store.values("w", "a.").await.unwrap().len(), 2);
+        assert!(store.values("w", "a%").await.unwrap().is_empty());
+        assert!(store.delete_value("w", "a.1").await.unwrap());
+        assert!(!store.delete_value("w", "a.1").await.unwrap());
+        assert_eq!(store.value("w", "a.1").await.unwrap(), None);
     }
 }

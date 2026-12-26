@@ -15,6 +15,7 @@ import type {
   ForgeIssueCommentPage,
   ForgeIssueSummary,
   ForgeIssueUpdate,
+  ForgeKind,
   ForgePrFilter,
   ForgePrSummary,
   ForgePullRequest,
@@ -26,10 +27,15 @@ import type {
   PrLinkedThread,
   ProtoError,
   ResponseBody,
+  SavedIssueFilter,
   ThreadId,
   ThreadIssue,
   ThreadPullRequest,
 } from "@/gen";
+import { MockPrActions } from "./mockPrActions";
+import { mockPrArtifacts } from "./mockPrArtifacts";
+import { MockPrDiscussion } from "./mockPrDiscussion";
+import { MockPrStacks } from "./mockPrStacks";
 
 type MockHooks = {
   ok: (body: ResponseBody) => void;
@@ -64,6 +70,9 @@ const CAPABILITIES: ForgeCapabilityEntry[] = [
       graphql: true,
       rerun_checks: true,
       conditional_poll: true,
+      pull_request_actions: true,
+      pull_request_review: true,
+      pull_request_artifacts: true,
       issues: {
         read: true,
         write: true,
@@ -76,6 +85,7 @@ const CAPABILITIES: ForgeCapabilityEntry[] = [
         created_filter: true,
         mentioning_filter: true,
         linked_pull_requests: true,
+        create: true,
       },
     },
   },
@@ -93,6 +103,9 @@ const CAPABILITIES: ForgeCapabilityEntry[] = [
       graphql: false,
       rerun_checks: true,
       conditional_poll: false,
+      pull_request_actions: true,
+      pull_request_review: true,
+      pull_request_artifacts: true,
       issues: {
         read: true,
         write: true,
@@ -105,6 +118,7 @@ const CAPABILITIES: ForgeCapabilityEntry[] = [
         created_filter: true,
         mentioning_filter: false,
         linked_pull_requests: true,
+        create: true,
       },
     },
   },
@@ -122,6 +136,8 @@ const CAPABILITIES: ForgeCapabilityEntry[] = [
       graphql: false,
       rerun_checks: false,
       conditional_poll: false,
+      pull_request_actions: true,
+      pull_request_review: true,
       issues: {
         read: true,
         write: true,
@@ -134,6 +150,7 @@ const CAPABILITIES: ForgeCapabilityEntry[] = [
         created_filter: true,
         mentioning_filter: true,
         linked_pull_requests: false,
+        create: true,
       },
     },
   },
@@ -151,6 +168,8 @@ const CAPABILITIES: ForgeCapabilityEntry[] = [
       graphql: false,
       rerun_checks: false,
       conditional_poll: false,
+      pull_request_actions: true,
+      pull_request_review: true,
       issues: {
         read: true,
         write: true,
@@ -163,6 +182,7 @@ const CAPABILITIES: ForgeCapabilityEntry[] = [
         created_filter: true,
         mentioning_filter: true,
         linked_pull_requests: false,
+        create: true,
       },
     },
   },
@@ -192,6 +212,7 @@ const CAPABILITIES: ForgeCapabilityEntry[] = [
         created_filter: false,
         mentioning_filter: false,
         linked_pull_requests: false,
+        create: false,
       },
     },
   },
@@ -221,10 +242,52 @@ const CAPABILITIES: ForgeCapabilityEntry[] = [
         created_filter: true,
         mentioning_filter: false,
         linked_pull_requests: true,
+        create: true,
       },
     },
   },
+  // The mock daemon has the TanStack Source beta off, as a real one does
+  // unless its operator turns it on.
+  ...(["bitbucket_data_center", "gitcafe", "cursor_origin"] as const).map((forge) => ({
+    forge,
+    capabilities: {
+      device_flow: false,
+      review_threads: true,
+      resolve_threads: false,
+      nested_replies: true,
+      inline_review_comments: true,
+      checks: true,
+      pipelines: false,
+      diff_pagination: forge !== "bitbucket_data_center",
+      graphql: false,
+      rerun_checks: false,
+      conditional_poll: false,
+      issues: {
+        read: false,
+        write: false,
+        comments: false,
+        labels: false,
+        assignees: false,
+        close_reason: false,
+        search: false,
+        assigned_filter: false,
+        created_filter: false,
+        mentioning_filter: false,
+        linked_pull_requests: false,
+        create: false,
+      },
+    },
+  })),
 ];
+
+/** How each CLI import looks once connected. */
+const CLI_IMPORTS: Partial<Record<ForgeKind, Pick<ForgeAccount, "base_url" | "source">>> = {
+  github: { base_url: "https://github.com", source: "gh_cli" },
+  gitlab: { base_url: "https://gitlab.com", source: "glab_cli" },
+  gitcafe: { base_url: "https://git.cafe", source: "cafe_cli" },
+  cursor_origin: { base_url: "https://cursor.com/codebase", source: "origin_cli" },
+  tanstack_source: { base_url: "https://source.tanstack.com", source: "src_cli" },
+};
 
 /// Linear is not a forge: its capabilities travel in their own field.
 const LINEAR_CAPABILITIES: ForgeCapabilities = {
@@ -251,6 +314,7 @@ const LINEAR_CAPABILITIES: ForgeCapabilities = {
     created_filter: true,
     mentioning_filter: false,
     linked_pull_requests: true,
+    create: true,
   },
 };
 
@@ -309,6 +373,37 @@ const SUMMARIES: ForgePrSummary[] = [
     review: "pending",
     draft: false,
   },
+  // #478 builds on #477, which builds on #476: the demo's stack.
+  {
+    repo: REPO,
+    number: 478,
+    title: "Block duplicate packages in CI",
+    state: "open",
+    author: "mara-k",
+    head_branch: "mara/block-duplicates",
+    base_branch: "mara/drop-unused-deps",
+    head_sha: "7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f809",
+    updated_at: now(-90 * 60_000),
+    web_url: "https://github.com/rein/api/pull/478",
+    checks: "passing",
+    review: "pending",
+    draft: false,
+  },
+  {
+    repo: REPO,
+    number: 477,
+    title: "Drop unused dependencies",
+    state: "open",
+    author: "mara-k",
+    head_branch: "mara/drop-unused-deps",
+    base_branch: "mara/audit-deps",
+    head_sha: "3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e",
+    updated_at: now(-120 * 60_000),
+    web_url: "https://github.com/rein/api/pull/477",
+    checks: "passing",
+    review: "pending",
+    draft: false,
+  },
   {
     repo: REPO,
     number: 476,
@@ -325,6 +420,9 @@ const SUMMARIES: ForgePrSummary[] = [
     draft: false,
   },
 ];
+
+/** Layers opened before the branch below them moved on, so a restack has work to do. */
+const BEHIND = [478];
 
 const FILE_DIFFS: ForgeFileDiff[] = [
   {
@@ -567,7 +665,12 @@ function checksFor(repo: ForgeRepoRef, summary: ForgePrSummary): ForgeChecks {
                 reason:
                   "Azure DevOps can only re-queue a pipeline through the Builds API with extra scopes; re-run it in Azure Pipelines",
               }
-            : { supported: true, reason: null },
+            : repo.forge === "github" || repo.forge === "gitlab"
+              ? { supported: true, reason: null }
+              : {
+                  supported: false,
+                  reason: "rein cannot re-run checks on this forge yet; re-run them on its website",
+                },
     updated_at: now(-60_000),
   };
 }
@@ -580,6 +683,9 @@ function checksFor(repo: ForgeRepoRef, summary: ForgePrSummary): ForgeChecks {
  * failing with "unsupported".
  */
 export class MockForge {
+  private prActions = new MockPrActions();
+  private stacks = new MockPrStacks(this.prActions, SUMMARIES, BEHIND);
+  private discussion = new MockPrDiscussion();
   private accounts: ForgeAccount[] = [
     {
       account_id: "acct_mock_github",
@@ -635,6 +741,8 @@ export class MockForge {
     close_reason: null,
     linked_pull_requests: [],
   };
+  private issueFilters: SavedIssueFilter[] = [];
+  private filterSeq = 0;
   private issueComments: ForgeIssueComment[] = [...ISSUE_COMMENTS];
   /**
    * Thread → issue keys, the same live link the daemon keeps in its journal.
@@ -652,6 +760,11 @@ export class MockForge {
   );
 
   handle(body: { type: string }, hooks: MockHooks): boolean {
+    const artifacts = mockPrArtifacts(body as ClientRequest);
+    if (artifacts) {
+      hooks.ok(artifacts);
+      return true;
+    }
     switch (body.type) {
       case "forge_list_accounts": {
         hooks.ok({
@@ -698,17 +811,19 @@ export class MockForge {
           hooks.ok({ type: "forge_account", account: existing });
           return true;
         }
+        const cli = CLI_IMPORTS[request.forge] ?? {
+          base_url: "https://github.com",
+          source: "gh_cli" as const,
+        };
         this.accountsSeq += 1;
         const account: ForgeAccount = {
           account_id: `acct_mock_${this.accountsSeq}`,
           forge: request.forge,
-          base_url:
-            request.base_url ??
-            (request.forge === "gitlab" ? "https://gitlab.com" : "https://github.com"),
+          base_url: request.base_url ?? cli.base_url,
           username: "you",
           display_name: null,
           scopes: ["repo"],
-          source: request.forge === "gitlab" ? "glab_cli" : "gh_cli",
+          source: cli.source,
           created_at: now(),
         };
         this.accounts = [...this.accounts, account];
@@ -751,6 +866,19 @@ export class MockForge {
       }
       case "linear_project_teams": {
         hooks.ok({ type: "linear_project_teams", teams: [] });
+        return true;
+      }
+      case "jira_list_accounts": {
+        // The dev page has no Jira account; Settings still shows its form.
+        hooks.ok({
+          type: "jira_accounts",
+          accounts: [],
+          capabilities: LINEAR_CAPABILITIES.issues,
+        });
+        return true;
+      }
+      case "jira_project_bindings": {
+        hooks.ok({ type: "jira_project_bindings", bindings: [] });
         return true;
       }
       case "forge_list_issues": {
@@ -839,6 +967,59 @@ export class MockForge {
         hooks.ok({ type: "forge_issue", issue: this.issue, read_only: false });
         return true;
       }
+      case "forge_create_issue": {
+        const request = body as Extract<ClientRequest, { type: "forge_create_issue" }>;
+        const number = this.issue.summary.number + 1;
+        // The demo keeps one issue, so the new one takes its place.
+        this.issueComments = [];
+        this.issue = {
+          summary: {
+            repo: request.repo,
+            number,
+            title: request.issue.title,
+            state: "open",
+            author: "you",
+            labels: request.issue.labels.map((name) => ({ name, color: null })),
+            assignees: request.issue.assignees.map((login) => ({ login, name: null })),
+            comment_count: 0,
+            updated_at: now(),
+            web_url: `${request.repo.base_url}/${request.repo.owner}/${request.repo.repo}/issues/${number}`,
+          },
+          body: request.issue.body,
+          created_at: now(),
+          closed_at: null,
+          close_reason: null,
+          linked_pull_requests: [],
+        };
+        hooks.ok({ type: "forge_issue", issue: this.issue, read_only: false });
+        return true;
+      }
+      case "list_issue_filters": {
+        hooks.ok({ type: "issue_filters", filters: this.issueFilters });
+        return true;
+      }
+      case "save_issue_filter": {
+        const request = body as Extract<ClientRequest, { type: "save_issue_filter" }>;
+        this.filterSeq += 1;
+        const saved: SavedIssueFilter = {
+          id: request.filter_id ?? `flt_mock_${this.filterSeq}`,
+          name: request.name.trim(),
+          filter: request.filter,
+          query: request.query,
+        };
+        this.issueFilters = [
+          ...this.issueFilters.filter((known) => known.id !== saved.id),
+          saved,
+        ].sort((a, b) => a.name.localeCompare(b.name));
+        hooks.ok({ type: "issue_filters", filters: this.issueFilters });
+        return true;
+      }
+      case "delete_issue_filter": {
+        const request = body as Extract<ClientRequest, { type: "delete_issue_filter" }>;
+        this.issueFilters = this.issueFilters.filter((known) => known.id !== request.filter_id);
+        hooks.ok({ type: "issue_filters", filters: this.issueFilters });
+        return true;
+      }
       case "link_issue": {
         const request = body as Extract<ClientRequest, { type: "link_issue" }>;
         const key = issueScopeKey(request.scope, request.issue_id);
@@ -879,7 +1060,10 @@ export class MockForge {
       }
       case "forge_list_prs": {
         const request = body as Extract<ClientRequest, { type: "forge_list_prs" }>;
-        const prs = filterPrs(SUMMARIES, request.filter).map((summary) => ({
+        const open = SUMMARIES.map((summary) => this.prActions.apply(summary)).filter(
+          (summary) => summary.state === "open" || summary.state === "draft",
+        );
+        const prs = filterPrs(open, request.filter).map((summary) => ({
           ...summary,
           repo: request.repo,
           web_url: `${request.repo.base_url}/${request.repo.owner}/${request.repo.repo}/pull/${summary.number}`,
@@ -892,13 +1076,25 @@ export class MockForge {
         });
         return true;
       }
-      case "forge_get_pr": {
-        const request = body as Extract<ClientRequest, { type: "forge_get_pr" }>;
+      case "forge_get_pr":
+      case "forge_get_pr_review_tools":
+      case "forge_list_pr_choices":
+      case "forge_write_pr": {
+        const request = body as Extract<
+          ClientRequest,
+          {
+            type:
+              | "forge_get_pr"
+              | "forge_get_pr_review_tools"
+              | "forge_list_pr_choices"
+              | "forge_write_pr";
+          }
+        >;
         const summary =
           SUMMARIES.find((item) => item.number === request.number) ??
           (SUMMARIES[0] as ForgePrSummary);
         const pr: ForgePullRequest = {
-          summary: { ...summary, repo: request.repo },
+          summary: { ...this.prActions.apply(summary), repo: request.repo },
           body: "Pins the clock in the test setup so `createPool()` no longer reads `Date.now()` at import time.\n\nAdds a regression test at the 30 s session boundary and closes the pool in `afterAll`.",
           labels: [
             { name: "tests", color: "0e8a16" },
@@ -916,7 +1112,26 @@ export class MockForge {
           reviewers: REVIEWS[request.number] ?? [],
           merge_commit_sha: null,
         };
-        hooks.ok({ type: "forge_pr", pr });
+        if (request.type === "forge_get_pr") {
+          hooks.ok({ type: "forge_pr", pr: this.discussion.apply(pr) });
+          return true;
+        }
+        if (request.type === "forge_list_pr_choices") {
+          const choices = this.discussion.choices(pr.summary, request.kind, request.query);
+          hooks.ok({ type: "forge_pr_choices", choices });
+          return true;
+        }
+        const comments = this.comments.get(request.number) ?? [];
+        const threads = this.threads.get(request.number) ?? [];
+        this.threads.set(request.number, threads);
+        if (request.type === "forge_get_pr_review_tools") {
+          const tools = this.discussion.tools(pr.summary, { comments, threads });
+          hooks.ok({ type: "forge_pr_review_tools", tools });
+          return true;
+        }
+        const written = this.discussion.write(pr, { comments, threads }, request.write, now());
+        if (written) hooks.ok({ type: "forge_pr_written", written });
+        else hooks.err("conflict", "The pull request changed meanwhile, so nothing was sent", null);
         return true;
       }
       case "forge_get_pr_diff": {
@@ -953,9 +1168,7 @@ export class MockForge {
       }
       case "forge_list_checks": {
         const request = body as Extract<ClientRequest, { type: "forge_list_checks" }>;
-        const summary =
-          SUMMARIES.find((item) => item.number === request.number) ??
-          (SUMMARIES[0] as ForgePrSummary);
+        const summary = this.summary(request.number) ?? (SUMMARIES[0] as ForgePrSummary);
         hooks.ok({ type: "forge_checks", checks: checksFor(request.repo, summary) });
         return true;
       }
@@ -1000,11 +1213,56 @@ export class MockForge {
         });
         return true;
       }
+      case "forge_get_pr_lifecycle": {
+        const request = body as Extract<ClientRequest, { type: "forge_get_pr_lifecycle" }>;
+        const summary = SUMMARIES.find((item) => item.number === request.number);
+        if (!summary) {
+          hooks.err("not_found", `No pull request #${request.number} in the demo`, null);
+          return true;
+        }
+        hooks.ok({
+          type: "forge_pr_lifecycle",
+          lifecycle: { ...this.prActions.lifecycle(summary), repo: request.repo },
+        });
+        return true;
+      }
+      case "forge_act_on_pr": {
+        const request = body as Extract<ClientRequest, { type: "forge_act_on_pr" }>;
+        const summary = SUMMARIES.find((item) => item.number === request.number);
+        const outcome = summary ? this.prActions.act(summary, request.action, now()) : null;
+        if (!outcome) {
+          hooks.err("conflict", "The pull request does not allow this now", null);
+          return true;
+        }
+        this.stacks.acted(request.number, outcome.action, now());
+        hooks.ok({ type: "forge_pr_acted", outcome });
+        return true;
+      }
+      case "forge_get_pr_stack": {
+        const request = body as Extract<ClientRequest, { type: "forge_get_pr_stack" }>;
+        const stack = this.stacks.read(request.repo, request.number);
+        if ("code" in stack) hooks.err(stack.code, stack.message, null);
+        else hooks.ok({ type: "forge_pr_stack", stack });
+        return true;
+      }
+      case "forge_restack_prs":
+      case "forge_merge_pr_stack": {
+        const request = body as Extract<
+          ClientRequest,
+          { type: "forge_restack_prs" | "forge_merge_pr_stack" }
+        >;
+        const { repo, base_branch, pins } = request;
+        const outcome =
+          request.type === "forge_restack_prs"
+            ? this.stacks.restack(repo, request.number, base_branch, pins, now())
+            : this.stacks.merge(repo, base_branch, pins, request.method, now());
+        if ("code" in outcome) hooks.err(outcome.code, outcome.message, null);
+        else hooks.ok({ type: "forge_pr_stack_changed", outcome });
+        return true;
+      }
       case "forge_rerun_checks": {
         const request = body as Extract<ClientRequest, { type: "forge_rerun_checks" }>;
-        const summary =
-          SUMMARIES.find((item) => item.number === request.number) ??
-          (SUMMARIES[0] as ForgePrSummary);
+        const summary = this.summary(request.number) ?? (SUMMARIES[0] as ForgePrSummary);
         const checks = checksFor(request.repo, summary);
         if (!checks.rerun.supported) {
           hooks.err("unsupported", checks.rerun.reason ?? "Not supported", null);
@@ -1072,7 +1330,7 @@ export class MockForge {
           repo,
           number: this.openedSeq,
           title: request.title,
-          state: "open",
+          state: request.draft ? "draft" : "open",
           author: "you",
           head_branch: "rein/new-branch",
           base_branch: request.base,
@@ -1081,7 +1339,7 @@ export class MockForge {
           web_url: `${repo.base_url}/${repo.owner}/${repo.repo}/pull/${this.openedSeq}`,
           checks: "pending",
           review: "pending",
-          draft: false,
+          draft: request.draft,
         };
         const pr: ForgePullRequest = {
           summary,
@@ -1113,9 +1371,7 @@ export class MockForge {
       }
       case "forge_hand_pr_to_agent": {
         const request = body as Extract<ClientRequest, { type: "forge_hand_pr_to_agent" }>;
-        const summary =
-          SUMMARIES.find((item) => item.number === request.number) ??
-          (SUMMARIES[0] as ForgePrSummary);
+        const summary = this.summary(request.number) ?? (SUMMARIES[0] as ForgePrSummary);
         const handoff: ForgeHandoff = {
           thread_id: (request.thread_id ?? "thr_a") as ThreadId,
           turn_id: null,
@@ -1223,9 +1479,15 @@ export class MockForge {
     };
   }
 
+  /** A demo pull request with what was done to it here. */
+  private summary(number: number): ForgePrSummary | null {
+    const original = SUMMARIES.find((item) => item.number === number);
+    return original ? this.prActions.apply(original) : null;
+  }
+
   private pullsFor(threadId: string): ThreadPullRequest[] {
     return (this.links.get(threadId) ?? []).map((link) => {
-      const summary = SUMMARIES.find((item) => item.number === link.number);
+      const summary = this.summary(link.number);
       return {
         repo: link.repo,
         number: link.number,
@@ -1251,6 +1513,7 @@ function issueScopeKey(scope: IssueScope, issueId: string): string {
   if (scope.tracker === "forge") {
     return `forge:${scope.repo.base_url}:${scope.repo.owner}/${scope.repo.repo}#${issueId}`;
   }
+  if (scope.tracker === "jira") return `jira:${scope.site}:${issueId}`;
   return `linear:${issueId}`;
 }
 
@@ -1275,6 +1538,25 @@ function sameLink(
 
 function cloneThreads(threads: ForgeReviewThread[]): ForgeReviewThread[] {
   return threads.map((thread) => ({ ...thread, comments: [...thread.comments] }));
+}
+
+/** The demo's guided review: one step per folder of the request's file list. */
+export function demoGuide(prompt: string): string | null {
+  const listed = prompt.split("\nChanged files:\n")[1];
+  if (!prompt.startsWith("Title: ") || listed === undefined) return null;
+  const folders = new Map<string, string[]>();
+  for (const [, reference = "", path = ""] of listed.matchAll(/^(F\d+) \S+ \+\d+ -\d+ (.+)$/gm)) {
+    const folder = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "the project root";
+    folders.set(folder, [...(folders.get(folder) ?? []), reference]);
+  }
+  return JSON.stringify({
+    summary: "A sample guide. On your own computer, the model you choose writes it from the diff.",
+    steps: [...folders].map(([folder, files]) => ({
+      title: `Changes in ${folder}`,
+      about: "Read these files together. Check the edge cases and whether the tests cover them.",
+      files,
+    })),
+  });
 }
 
 function filterPrs(prs: ForgePrSummary[], filter: ForgePrFilter): ForgePrSummary[] {

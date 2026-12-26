@@ -378,7 +378,7 @@ const TRACE_VARS: &[&str] = &[
 /// A daemon started from a hook, a wrapper or `git rebase --exec` can inherit
 /// them; an inherited `GIT_INDEX_FILE` would make the staged-work check read a
 /// clean index while the registration's own index holds staged changes.
-const LOCATION_VARS: &[&str] = &[
+pub(crate) const LOCATION_VARS: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",

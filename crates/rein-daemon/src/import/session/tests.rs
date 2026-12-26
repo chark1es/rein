@@ -1,0 +1,532 @@
+use std::time::{Duration, SystemTime};
+
+use rein_harness::FakeHarness;
+use rein_protocol::{Event, Item, RuntimeMode, ThreadFilter};
+
+use super::*;
+use crate::harnesses::StaticHarnessCatalog;
+use crate::journal::SqliteJournal;
+use crate::threads::ThreadManagerOptions;
+
+struct Fixture {
+    import: ImportService,
+    manager: Arc<ThreadManager>,
+    projects: Arc<ProjectService>,
+    home: PathBuf,
+    workspace: PathBuf,
+    /// A thread no conversation here belongs to.
+    caller: ThreadId,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().expect("home");
+        let home = std::fs::canonicalize(dir.path()).expect("canonical home");
+        let workspace = home.join("code/api");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let host = HostId::new("host_import");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let catalog = StaticHarnessCatalog::with(Arc::new(FakeHarness::new()))
+            .and(Arc::new(FakeHarness::new().with_kind(HarnessKind::Codex)));
+        let manager = Arc::new(
+            ThreadManager::open(
+                Arc::clone(&journal),
+                Arc::new(catalog),
+                host.clone(),
+                ThreadManagerOptions {
+                    tick_interval: Duration::from_secs(3600),
+                    ..ThreadManagerOptions::default()
+                },
+                None,
+            )
+            .await
+            .expect("manager"),
+        );
+        let projects = Arc::new(
+            ProjectService::open_with_home(&home.join("data"), host.clone(), home.clone())
+                .expect("projects"),
+        );
+        let import = ImportService::with_homes(
+            journal,
+            Arc::clone(&projects),
+            Arc::clone(&manager),
+            host,
+            home.clone(),
+            home.join(".claude"),
+            home.join(".codex"),
+        );
+        Self {
+            import,
+            manager,
+            projects,
+            home,
+            workspace,
+            caller: ThreadId::new("th_caller"),
+            _dir: dir,
+        }
+    }
+
+    fn key(&self) -> String {
+        format!("path:{}", self.workspace.display())
+    }
+
+    /// Saves a Claude Code conversation last written `age` seconds ago.
+    fn claude(&self, file: &str, session: Option<&str>, prompt: &str, age: u64) -> PathBuf {
+        self.claude_in(&self.workspace, file, session, prompt, age)
+    }
+
+    fn claude_in(
+        &self,
+        cwd: &Path,
+        file: &str,
+        session: Option<&str>,
+        prompt: &str,
+        age: u64,
+    ) -> PathBuf {
+        let mut records = vec![
+            serde_json::json!({
+                "type": "user",
+                "cwd": cwd.display().to_string(),
+                "timestamp": "2026-11-20T10:00:00Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "cwd": cwd.display().to_string(),
+                "timestamp": "2026-11-20T10:00:01Z",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-5",
+                    "content": [{"type": "text", "text": "done"}],
+                },
+            }),
+        ];
+        if let Some(session) = session {
+            for record in &mut records {
+                record["sessionId"] = serde_json::json!(session);
+            }
+        }
+        write(
+            &self.home.join(format!(".claude/projects/api/{file}.jsonl")),
+            &records,
+            age,
+        )
+    }
+
+    fn codex(&self, session: Option<&str>, prompt: &str, age: u64) -> PathBuf {
+        let name = session.unwrap_or("nameless");
+        let mut meta = serde_json::json!({"cwd": self.workspace.display().to_string()});
+        if let Some(session) = session {
+            meta["id"] = serde_json::json!(session);
+        }
+        write(
+            &self.home.join(format!(
+                ".codex/sessions/2026/11/20/rollout-2026-11-20T10-00-00-{name}.jsonl"
+            )),
+            &[
+                serde_json::json!({
+                    "timestamp": "2026-11-20T10:00:00Z",
+                    "type": "session_meta",
+                    "payload": meta,
+                }),
+                serde_json::json!({
+                    "timestamp": "2026-11-20T10:00:01Z",
+                    "type": "event_msg",
+                    "payload": {"type": "user_message", "message": prompt},
+                }),
+            ],
+            age,
+        )
+    }
+
+    async fn find(&self, session: Option<&str>) -> Result<FoundSession, ProtoError> {
+        self.import
+            .find_session(&self.key(), session, &self.caller)
+            .await
+    }
+
+    async fn import(&self, session: Option<&str>) -> ImportedSession {
+        let found = self.find(session).await.expect("found");
+        self.import.import_session(found).await.expect("imported")
+    }
+
+    async fn page(&self, offset: usize, limit: usize) -> SessionPage {
+        self.import
+            .sessions(&self.key(), offset, limit)
+            .await
+            .expect("sessions")
+            .expect("the project")
+    }
+
+    async fn threads(&self) -> usize {
+        let every = ThreadFilter::default();
+        self.manager.list_threads(&every).await.len()
+    }
+
+    /// Imports the whole project the way the person does.
+    async fn import_project(&self) {
+        let mut events = self.import.subscribe();
+        self.import
+            .start(vec![self.key()], None)
+            .await
+            .expect("start");
+        while events.recv().await.expect("progress").progress.running {}
+    }
+}
+
+fn write(path: &Path, records: &[serde_json::Value], age: u64) -> PathBuf {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+    let body: String = records.iter().map(|record| format!("{record}\n")).collect();
+    std::fs::write(path, body).expect("transcript");
+    written(path, age);
+    path.to_path_buf()
+}
+
+/// Dates a transcript's last write `age` seconds back.
+fn written(path: &Path, age: u64) {
+    File::options()
+        .write(true)
+        .open(path)
+        .expect("open")
+        .set_modified(SystemTime::now() - Duration::from_secs(age))
+        .expect("mtime");
+}
+
+fn ids(page: &SessionPage) -> Vec<&str> {
+    page.sessions
+        .iter()
+        .map(|session| session.session_id.as_deref().unwrap_or("-"))
+        .collect()
+}
+
+#[tokio::test]
+async fn one_conversation_is_imported_and_the_others_are_left_alone() {
+    let fixture = Fixture::new().await;
+    fixture.claude("one", Some("one"), "Write the parser", 300);
+    fixture.claude("two", Some("two"), "Tune the cache", 200);
+    fixture.codex(Some("three"), "Port the importer", 100);
+
+    let done = fixture.import(Some("one")).await;
+    assert!(done.created);
+    assert_eq!(done.warnings, Vec::<String>::new());
+    assert_eq!(fixture.threads().await, 1, "only the named one");
+    let meta = fixture.manager.thread_meta(&done.thread_id).await.unwrap();
+    assert_eq!(meta.title, "Write the parser");
+    assert_eq!(meta.resume_id.as_deref(), Some("one"));
+    let project = fixture.workspace.display().to_string();
+    assert!(
+        fixture
+            .projects
+            .list()
+            .await
+            .iter()
+            .any(|registered| registered.path == project),
+        "a new project is added as by the person's import"
+    );
+    let scan = fixture.import.scan().await;
+    assert_eq!(scan.projects[0].importable, 2, "the others stay on offer");
+    assert!(
+        fixture.import.status().await.is_none(),
+        "the person's import dialog shows no run of theirs"
+    );
+
+    // Codex goes the same way.
+    let done = fixture.import(Some("three")).await;
+    let meta = fixture.manager.thread_meta(&done.thread_id).await.unwrap();
+    assert_eq!(meta.harness, HarnessKind::Codex);
+    assert_eq!(fixture.threads().await, 2);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_agents_import_is_marked_and_the_persons_is_not() {
+    let fixture = Fixture::new().await;
+    fixture.claude("one", Some("one"), "Write the parser", 300);
+    let done = fixture.import(None).await;
+    let meta = fixture.manager.thread_meta(&done.thread_id).await.unwrap();
+    let start_id = meta.start_id.expect("a start id");
+    assert!(start_id.starts_with(AGENT_LAUNCH_PREFIX), "{start_id}");
+    assert!(crate::thread_starts::valid_start_id(&start_id));
+    assert_eq!(meta.runtime_mode, RuntimeMode::ApprovalRequired);
+
+    fixture.claude("two", Some("two"), "Tune the cache", 200);
+    fixture.import_project().await;
+    let done = fixture.import(Some("two")).await;
+    assert!(!done.created);
+    let meta = fixture.manager.thread_meta(&done.thread_id).await.unwrap();
+    assert_eq!(
+        meta.start_id, None,
+        "finding it does not make it an agent's"
+    );
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_newest_stays_the_newest_once_it_is_imported() {
+    let fixture = Fixture::new().await;
+    fixture.claude("older", Some("older"), "Write the parser", 300);
+    fixture.claude("newer", Some("newer"), "Tune the cache", 200);
+    let first = fixture.import(None).await;
+    assert!(first.created);
+    let again = fixture.import(None).await;
+    assert_eq!(again.thread_id, first.thread_id);
+    assert!(!again.created);
+    assert_eq!(fixture.threads().await, 1, "never the next older one");
+
+    // For the thread it became, the newest is another conversation: its own
+    // transcript is being written while it asks.
+    let other = fixture
+        .import
+        .find_session(&fixture.key(), None, &first.thread_id)
+        .await
+        .expect("another");
+    assert_eq!(other.session.session_id.as_deref(), Some("older"));
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn overlapping_imports_of_one_conversation_make_one_thread() {
+    let fixture = Fixture::new().await;
+    fixture.claude("one", Some("one"), "Write the parser", 300);
+    // Both found it before either imported it.
+    let first = fixture.find(Some("one")).await.unwrap();
+    let second = fixture.find(Some("one")).await.unwrap();
+    let (first, second) = tokio::join!(
+        fixture.import.import_session(first),
+        fixture.import.import_session(second)
+    );
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_eq!(first.thread_id, second.thread_id);
+    assert!(first.created != second.created);
+    assert_eq!(fixture.threads().await, 1);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_id_past_the_head_and_a_copy_still_import_once() {
+    let fixture = Fixture::new().await;
+    // The head reads 200 records; the id comes after them.
+    let cwd = fixture.workspace.display().to_string();
+    let mut records = vec![serde_json::json!({
+        "type": "user", "cwd": cwd, "timestamp": "2026-11-20T10:00:00Z",
+        "message": {"role": "user", "content": "Write the parser"},
+    })];
+    records.extend((0..220).map(|_| serde_json::json!({"type": "progress"})));
+    records.push(serde_json::json!({
+        "type": "assistant", "cwd": cwd, "sessionId": "late", "timestamp": "2026-11-20T10:00:01Z",
+        "message": {"role": "assistant", "model": "claude-sonnet-5", "content": "done"},
+    }));
+    let folder = fixture.home.join(".claude/projects/api");
+    write(&folder.join("copy-a.jsonl"), &records, 300);
+    write(&folder.join("copy-b.jsonl"), &records, 200);
+
+    let first = fixture.import(Some("copy-a")).await;
+    assert!(first.created);
+    let copy = fixture.import(Some("copy-b")).await;
+    assert_eq!(copy.thread_id, first.thread_id);
+    assert!(!copy.created);
+    // From now on it goes by the id it was imported under, and by its file.
+    for name in ["late", "copy-a"] {
+        let again = fixture.import(Some(name)).await;
+        assert_eq!(again.thread_id, first.thread_id, "{name}");
+        assert!(!again.created);
+    }
+    assert_eq!(fixture.threads().await, 1);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_conversation_beyond_the_project_quota_can_be_named() {
+    let fixture = Fixture::new().await;
+    for index in 0..=u64::from(MAX_CONVERSATIONS_PER_PROJECT) {
+        let session = format!("session-{index:03}");
+        fixture.claude(&session, Some(&session), "Filler", 100 + index);
+    }
+    fixture.claude("oldest", Some("oldest"), "Write the parser", 9_000);
+    let done = fixture.import(Some("oldest")).await;
+    assert!(done.created);
+    assert_eq!(fixture.threads().await, 1);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn never_another_conversation_than_the_one_named() {
+    let fixture = Fixture::new().await;
+    fixture.claude("one", Some("one"), "Write the parser", 300);
+    let elsewhere = fixture.home.join("code/web");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    fixture.claude_in(&elsewhere, "web", Some("web"), "Fix the page", 200);
+    let gone = fixture.home.join("code/gone");
+    fixture.claude_in(&gone, "gone", Some("gone"), "Lost", 100);
+
+    // The end of an id is not the id.
+    for missing in ["two", "ne", "web"] {
+        let error = fixture.find(Some(missing)).await.unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::NotFound, "{missing}");
+    }
+    let error = fixture.find(Some("gone")).await.unwrap_err();
+    assert!(error.message.contains("no longer exists"), "{error:?}");
+    let error = fixture
+        .import
+        .find_session("path:/nowhere", None, &fixture.caller)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ProtoErrorCode::NotFound);
+    let none = fixture.import.sessions("path:/nowhere", 0, 10).await;
+    assert!(none.unwrap().is_none());
+    assert_eq!(fixture.threads().await, 0);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_project_imports_protections_hold_for_one_conversation() {
+    let fixture = Fixture::new().await;
+    let downloads = fixture.home.join("Downloads/thing");
+    std::fs::create_dir_all(&downloads).unwrap();
+    fixture.claude_in(&downloads, "bad", Some("bad"), "From the web", 100);
+    let key = format!("path:{}", downloads.display());
+    for session in [None, Some("bad")] {
+        let found = fixture
+            .import
+            .find_session(&key, session, &fixture.caller)
+            .await;
+        assert!(found.is_err(), "nothing under Downloads");
+    }
+
+    let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+    fixture.claude("one", Some("one"), &format!("Use {token}"), 200);
+    let page = fixture.page(0, 10).await;
+    let title = page.sessions[0].title.clone().unwrap();
+    assert!(!title.contains(&token), "{title}");
+    let done = fixture.import(Some("one")).await;
+    let snapshot = fixture
+        .manager
+        .get_thread(&done.thread_id, 0)
+        .await
+        .unwrap();
+    let texts: Vec<String> = snapshot
+        .events
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::ItemCompleted {
+                item: Item::Message { text, .. },
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), 2);
+    assert!(texts.iter().all(|text| !text.contains(&token)), "{texts:?}");
+
+    // A transcript with only commands has no conversation in it.
+    fixture.claude(
+        "clear",
+        Some("clear"),
+        "<command-name>/clear</command-name>",
+        50,
+    );
+    let path = fixture.home.join(".claude/projects/api/clear.jsonl");
+    let first = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{}\n", first.lines().next().unwrap())).unwrap();
+    let found = fixture.find(Some("clear")).await.expect("its head");
+    let error = fixture.import.import_session(found).await.unwrap_err();
+    assert!(error.message.contains("only commands"), "{error:?}");
+    assert_eq!(fixture.threads().await, 1);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_rein_threads_own_session_is_not_imported() {
+    let fixture = Fixture::new().await;
+    fixture.claude("one", Some("one"), "Write the parser", 300);
+    let imported = fixture.import(Some("one")).await;
+    // The thread went on under a new id, as after a handoff.
+    let mut meta = fixture
+        .manager
+        .thread_meta(&imported.thread_id)
+        .await
+        .unwrap();
+    meta.resume_id = Some("live".into());
+    fixture.import.journal.upsert_thread(&meta).await.unwrap();
+    fixture.claude("live", Some("live"), "Write the parser", 100);
+    fixture.claude("other", Some("other"), "Tune the cache", 200);
+
+    assert_eq!(ids(&fixture.page(0, 10).await), ["other", "one"]);
+    let newest = fixture.find(None).await.unwrap();
+    assert_eq!(newest.session.session_id.as_deref(), Some("other"));
+    let error = fixture.find(Some("live")).await.unwrap_err();
+    assert_eq!(error.code, ProtoErrorCode::Conflict);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_choices_are_listed_newest_first_in_pages() {
+    let fixture = Fixture::new().await;
+    fixture.claude("a", Some("a"), "Write the parser\nwith care", 400);
+    fixture.codex(Some("b"), "Port the importer", 300);
+    fixture.claude("c", Some("c"), "Tune the cache", 200);
+    // A second copy of `a` and a rollout without an id.
+    fixture.claude("a-copy", Some("a"), "Write the parser", 500);
+    fixture.codex(None, "Nameless", 100);
+    let imported = fixture.import(Some("c")).await;
+
+    let page = fixture.page(0, 3).await;
+    assert_eq!(ids(&page), ["-", "c", "b"]);
+    assert!(page.more);
+    assert_eq!(page.sessions[1].thread_id, Some(imported.thread_id));
+    assert_eq!(page.sessions[2].thread_id, None);
+    assert_eq!(page.sessions[2].source, ImportSource::Codex);
+    assert_eq!(page.sessions[2].title.as_deref(), Some("Port the importer"));
+    let rest = fixture.page(3, 3).await;
+    assert_eq!(ids(&rest), ["a"], "a copy is not a second choice");
+    assert_eq!(rest.sessions[0].title.as_deref(), Some("Write the parser"));
+    assert!(!rest.more);
+
+    // The one without an id is still the newest, and imports once.
+    let first = fixture.import(None).await;
+    assert!(first.created);
+    let again = fixture.import(None).await;
+    assert_eq!(again.thread_id, first.thread_id);
+    assert_eq!(fixture.threads().await, 2, "listing imported nothing");
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_lookup_reads_a_bounded_number_of_heads_and_says_so() {
+    let fixture = Fixture::new().await;
+    fixture.claude("a", Some("a"), "Write the parser", 400);
+    fixture.claude("b", Some("b"), "Port the importer", 300);
+    fixture.claude("c", Some("c"), "Tune the cache", 200);
+    let mut lookup = fixture.import.lookup().await.unwrap();
+    lookup.max_heads = 2;
+    let page = lookup.page(&fixture.key(), 0, 10).unwrap();
+    assert_eq!(ids(&page), ["c", "b"]);
+    assert!(
+        page.warnings
+            .iter()
+            .any(|warning| warning.contains("2 newest"))
+    );
+    // A file named after the session is read first, however old it is.
+    assert!(
+        lookup
+            .find(&fixture.key(), Some("a"), &fixture.caller)
+            .is_ok()
+    );
+    let error = lookup
+        .find(&fixture.key(), Some("z"), &fixture.caller)
+        .unwrap_err();
+    assert!(error.hint.unwrap().contains("2 newest"));
+    fixture.manager.shutdown().await;
+}
+
+#[test]
+fn a_file_name_carries_the_whole_session_id() {
+    let named = |name: &str, id: &str| file_names_session(Path::new(name), id);
+    assert!(named("/p/abc.jsonl", "abc"));
+    assert!(named("/p/rollout-2026-11-20T10-00-00-abc.jsonl", "abc"));
+    assert!(named("/p/base_abc.jsonl", "abc"));
+    assert!(!named("/p/xabc.jsonl", "abc"));
+    assert!(!named("/p/abc-2.jsonl", "abc"));
+}

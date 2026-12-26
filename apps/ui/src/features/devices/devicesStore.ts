@@ -29,16 +29,20 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import type {
+  DeviceHostConfig,
   DeviceInput,
+  DeviceProviderEntry,
+  DeviceProviderSetup,
   DeviceSummary,
   DevicesSettingsView,
   DevicesView,
   ProtoError,
   ResponseBody,
+  ThreadId,
 } from "@/gen";
-import type { DevicesSwitches, ReinClient } from "@/lib/client/client";
+import type { DevicePanelChange, DevicesSwitches, ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
-import { getClient, onClientChange } from "@/lib/store/appStore";
+import { getClient, getState, onClientChange, setPanelTab } from "@/lib/store/appStore";
 
 export type DevicesState = {
   status: "loading" | "ready" | "error";
@@ -67,9 +71,21 @@ export type DevicesLabsState = {
   editable: boolean | null;
   /** Why the switches could not be read. */
   error: ProtoError | null;
+  /**
+   * The computers it reaches devices on over SSH; `null` for a connection
+   * that may not change them, and from an older daemon.
+   */
+  hosts: DeviceHostConfig[] | null;
+  /** The Expo accounts and Simlock pools it uses devices of, as `hosts`. */
+  providers: DeviceProviderEntry[] | null;
 };
 
-const LABS_UNREAD: DevicesLabsState = { editable: null, error: null };
+const LABS_UNREAD: DevicesLabsState = {
+  editable: null,
+  error: null,
+  hosts: null,
+  providers: null,
+};
 const labs = new WeakMap<ReinClient, DevicesLabsState>();
 
 /** How long an open Device tab waits after one listing before the next. */
@@ -157,7 +173,7 @@ function track(client: ReinClient): void {
     invalidateDevices(client);
     const known = labs.get(client);
     if (known && known.editable !== null) {
-      labs.set(client, { ...known, editable: null });
+      labs.set(client, { ...known, editable: null, hosts: null, providers: null });
       notify();
     }
   });
@@ -192,7 +208,12 @@ function applySettings(client: ReinClient, settings: DevicesSettingsView): void 
     agent_tools: settings.agent_tools,
     revision: settings.revision,
   });
-  labs.set(client, { editable: settings.editable, error: null });
+  labs.set(client, {
+    editable: settings.editable,
+    error: null,
+    hosts: settings.hosts ?? null,
+    providers: settings.providers ?? null,
+  });
   notify();
 }
 
@@ -313,7 +334,24 @@ export function startDevice(client: ReinClient, deviceId: string): Promise<void>
   );
 }
 
-/** Stops a running emulator or Simulator. */
+/**
+ * Starts a cloud device that is billed, once the person agreed to pay for
+ * `approvedMinutes` of it.
+ */
+export function startBilledDevice(
+  client: ReinClient,
+  deviceId: string,
+  approvedMinutes: number,
+): Promise<void> {
+  return withPending(client, deviceId, () =>
+    client.request({
+      type: "devices",
+      request: { type: "start_billed", device_id: deviceId, approved_minutes: approvedMinutes },
+    }),
+  );
+}
+
+/** Stops a running emulator or Simulator, or gives a cloud or pool device back. */
 export function stopDevice(client: ReinClient, deviceId: string): Promise<void> {
   return withPending(client, deviceId, () =>
     client.request({ type: "devices", request: { type: "stop", device_id: deviceId } }),
@@ -357,6 +395,103 @@ export async function setDevicesSettings(
     void loadDevicesSettings(client);
     return toProtoError(error);
   }
+}
+
+/** Sends a change of the device hosts or providers; the answer says what they are now. */
+async function changeHosts(
+  client: ReinClient,
+  request:
+    | { type: "save_host"; label: string; target: string }
+    | { type: "remove_host"; id: string }
+    | {
+        type: "save_provider";
+        id?: string;
+        label: string;
+        setup: DeviceProviderSetup;
+        token?: string;
+      }
+    | { type: "remove_provider"; id: string },
+): Promise<ProtoError | null> {
+  try {
+    const answer = (await client.request({ type: "devices", request })) as ResponseBody;
+    if (answer.type === "devices_settings") applySettings(client, answer.settings);
+    if (panelOpen(client)) void refreshDevices(client, { fresh: true });
+    return null;
+  } catch (error) {
+    void loadDevicesSettings(client);
+    return toProtoError(error);
+  }
+}
+
+/** Adds a computer whose devices `client`'s computer reaches over SSH. */
+export function addDeviceHost(
+  client: ReinClient,
+  host: { label: string; target: string },
+): Promise<ProtoError | null> {
+  return changeHosts(client, { type: "save_host", ...host });
+}
+
+/** Removes a device host; its devices keep running. */
+export function removeDeviceHost(client: ReinClient, id: string): Promise<ProtoError | null> {
+  return changeHosts(client, { type: "remove_host", id });
+}
+
+/** Adds an Expo account or Simlock pool, or changes the one `id` names. */
+export function saveDeviceProvider(
+  client: ReinClient,
+  provider: { id?: string; label: string; setup: DeviceProviderSetup; token?: string },
+): Promise<ProtoError | null> {
+  return changeHosts(client, { type: "save_provider", ...provider });
+}
+
+/** Removes a provider; the computer gives its devices back. */
+export function removeDeviceProvider(client: ReinClient, id: string): Promise<ProtoError | null> {
+  return changeHosts(client, { type: "remove_provider", id });
+}
+
+/** What each thread's agent last asked its Device tab to show, or to stop showing. */
+const panelChanges = new WeakMap<ReinClient, Map<ThreadId, DevicePanelChange>>();
+
+/** Records an agent's request, and brings the Device tab up when its thread is in front. */
+export function noteDevicePanel(client: ReinClient, change: DevicePanelChange): void {
+  const changes = panelChanges.get(client) ?? new Map<ThreadId, DevicePanelChange>();
+  changes.set(change.threadId, change);
+  panelChanges.set(client, changes);
+  notify();
+  if (!change.open) return;
+  // A device that just started may not be in the cached list.
+  if (panelOpen(client)) void refreshDevices(client, { fresh: true });
+  const route = getState().ui.route;
+  if (client === getClient() && route.kind === "thread" && route.threadId === change.threadId) {
+    setPanelTab("device");
+  }
+}
+
+/**
+ * The newest request of `threadId`'s agent, for its Device tab; `null` before
+ * any this session. Each request is a new object.
+ */
+export function useDevicePanelChange(
+  client: ReinClient,
+  threadId: ThreadId,
+): DevicePanelChange | null {
+  const read = () => panelChanges.get(client)?.get(threadId) ?? null;
+  return useSyncExternalStore(subscribe, read, read);
+}
+
+/** Follows the agents' device requests of the computer in front, from start-up on. */
+export function startDevicePanelWatch(): () => void {
+  let stop: (() => void) | null = null;
+  const follow = (client: ReinClient) => {
+    stop?.();
+    stop = client.onDevicePanel((change) => noteDevicePanel(client, change));
+  };
+  follow(getClient());
+  const off = onClientChange(follow);
+  return () => {
+    off();
+    stop?.();
+  };
 }
 
 function subscribeClient(listener: () => void): () => void {
@@ -470,6 +605,7 @@ export function resetDevicesStore(client: ReinClient): void {
   scanEpochs.delete(client);
   tracked.delete(client);
   panels.delete(client);
+  panelChanges.delete(client);
   resets.set(client, (resets.get(client) ?? 0) + 1);
   notify();
 }

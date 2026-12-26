@@ -27,8 +27,19 @@ use crate::common::{
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, auth_header, next_link};
+use crate::pulls::{check_head, full_sha};
 use crate::remote::{api_base_url, validate_base_url};
-use crate::{Forge, ForgeViewer, PrPage};
+use crate::signals::{github_removal_reason, github_removed_by_merge, optional};
+use crate::{
+    Forge, ForgeViewer, MergeQueueHistory, MergeQueueRemoval, PendingApproval, PrPage,
+    PrWatchSignals,
+};
+
+mod artifacts;
+mod pr_actions;
+mod pr_review;
+mod pull_requests;
+mod stacks;
 
 /// Pages per check source and commit (100 rows each).
 const CHECK_PAGES: usize = 10;
@@ -36,6 +47,10 @@ const CHECK_PAGES: usize = 10;
 /// Pages of branch rules or workflow runs read before the list counts as
 /// incomplete (100 rows each).
 const LINKED_PAGES: usize = 10;
+
+/// Held runs whose environments are read per watch poll. A run past this is
+/// still reported, without its environment.
+const HELD_RUN_READS: usize = 10;
 
 enum CheckSource {
     Runs,
@@ -546,12 +561,275 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         Ok(())
     }
 
+    /// Whether the branch rules refuse the merge until the branch contains
+    /// the newest base commit.
+    ///
+    /// `behind` says so directly. GitHub reports one state at a time, so a PR
+    /// that also misses a review reads as `blocked`; the rule and the commit
+    /// distance are then read on their own. `None` when GitHub has not worked
+    /// it out, the branch conflicts, or no rule source is readable.
+    async fn rebase_required(&self, repo: &ForgeRepoRef, pr: &Value) -> Result<Option<bool>> {
+        match pr["mergeable_state"].as_str() {
+            Some("behind") => return Ok(Some(true)),
+            Some("clean" | "unstable" | "has_hooks") => return Ok(Some(false)),
+            Some("blocked" | "draft") => {}
+            _ => return Ok(None),
+        }
+        let (Some(branch), Some(sha)) = (pr["base"]["ref"].as_str(), pr["head"]["sha"].as_str())
+        else {
+            return Ok(None);
+        };
+        match self.requires_newest_base(repo, branch).await? {
+            Some(true) => {}
+            known => return Ok(known),
+        }
+        // The first page of a comparison carries every changed file; a later
+        // page has the same counts without them.
+        let compare = self
+            .get_json(&format!(
+                "{}/compare/{}...{sha}?per_page=1&page=2",
+                self.repo_url(repo),
+                encode_segment(branch)
+            ))
+            .await?;
+        Ok(compare["behind_by"].as_u64().map(|behind| behind > 0))
+    }
+
+    /// Whether branch protection or a ruleset wants branches up to date
+    /// before merging. `None` when none that is readable says so and classic
+    /// protection could not be read: it may still hold the rule.
+    async fn requires_newest_base(
+        &self,
+        repo: &ForgeRepoRef,
+        base_ref: &str,
+    ) -> Result<Option<bool>> {
+        let base = self.repo_url(repo);
+        let branch = encode_segment(base_ref);
+        let classic = self
+            .branch_rules(&format!(
+                "{base}/branches/{branch}/protection/required_status_checks"
+            ))
+            .await?;
+        if classic
+            .as_ref()
+            .is_some_and(|rule| rule["strict"].as_bool() == Some(true))
+        {
+            return Ok(Some(true));
+        }
+        let rules = self
+            .linked_pages(
+                &format!("{base}/rules/branches/{branch}?per_page=100"),
+                None,
+            )
+            .await?;
+        let strict = rules.iter().flatten().any(|rule| {
+            rule["type"] == "required_status_checks"
+                && rule["parameters"]["strict_required_status_checks_policy"].as_bool()
+                    == Some(true)
+        });
+        Ok(match (strict, classic) {
+            (true, _) => Some(true),
+            (false, Some(_)) => Some(false),
+            (false, None) => None,
+        })
+    }
+
+    /// Every workflow run of the head commit that waits for a person: a
+    /// fork's workflow a maintainer has to allow, or a deployment environment
+    /// that needs a review.
+    ///
+    /// A held fork workflow has no check runs, so only this read shows it.
+    /// `None` when the token cannot see workflow runs.
+    async fn pending_approvals(
+        &self,
+        repo: &ForgeRepoRef,
+        pr: &Value,
+    ) -> Result<Option<Vec<PendingApproval>>> {
+        let Some(sha) = pr["head"]["sha"].as_str() else {
+            return Ok(None);
+        };
+        let base = self.repo_url(repo);
+        let Some(runs) = self
+            .linked_pages(
+                &format!("{base}/actions/runs?head_sha={sha}&per_page=100"),
+                Some("workflow_runs"),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        // A run that a newer one of the same workflow, event and branch
+        // replaced can stay held for ever; nobody has to approve it.
+        let lineage = |run: &Value| {
+            Some((
+                run["workflow_id"].as_u64()?,
+                text(run, "event"),
+                text(run, "head_branch"),
+            ))
+        };
+        let mut newest = std::collections::HashMap::new();
+        for run in &runs {
+            if let (Some(lineage), Some(number)) = (lineage(run), run["run_number"].as_u64()) {
+                let top = newest.entry(lineage).or_insert(number);
+                *top = (*top).max(number);
+            }
+        }
+
+        let mut approvals = Vec::new();
+        let mut reads = 0;
+        for run in &runs {
+            let replaced = lineage(run)
+                .and_then(|lineage| newest.get(&lineage))
+                .zip(run["run_number"].as_u64())
+                .is_some_and(|(top, number)| number < *top);
+            let Some(id) = run["id"].as_u64().filter(|_| !replaced) else {
+                continue;
+            };
+            let held = PendingApproval {
+                run_id: id.to_string(),
+                name: optional_text(run, "name")
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| "workflow".into()),
+                environment: None,
+                url: optional_text(run, "html_url"),
+            };
+            if run["conclusion"] == "action_required" || run["status"] == "action_required" {
+                approvals.push(held);
+                continue;
+            }
+            if run["status"] != "waiting" {
+                continue;
+            }
+            reads += 1;
+            if reads > HELD_RUN_READS {
+                approvals.push(held);
+                continue;
+            }
+            let deployments = match self
+                .get_json(&format!("{base}/actions/runs/{id}/pending_deployments"))
+                .await
+            {
+                Ok(value) => value,
+                // The run is still held; only its environment is unknown.
+                Err(ForgeError::Forbidden { .. } | ForgeError::NotFound(_)) => {
+                    approvals.push(held);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let deployments = deployments
+                .as_array()
+                .ok_or_else(|| ForgeError::Parse("invalid GitHub pending deployments".into()))?;
+            approvals.extend(
+                deployments
+                    .iter()
+                    .filter(|deployment| !waits_only_for_time(deployment))
+                    .map(|deployment| PendingApproval {
+                        environment: optional_text(&deployment["environment"], "name"),
+                        ..held.clone()
+                    }),
+            );
+        }
+        Ok(Some(approvals))
+    }
+
+    /// The newest time the merge queue dropped the PR without merging it.
+    ///
+    /// Only GraphQL has the reason. A server without merge queues rejects the
+    /// query, which reads as "cannot say".
+    async fn merge_queue_history(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<Option<MergeQueueHistory>> {
+        let query = r#"
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+        nodes {
+          ... on RemovedFromMergeQueueEvent { id createdAt reason }
+        }
+      }
+    }
+  }
+}"#;
+        let body = json!({
+            "query": query,
+            "variables": {"owner": repo.owner, "repo": repo.repo, "number": number}
+        });
+        let value = self.http.post_json(&self.graphql, &body).await?;
+        if let Some(error) = graphql_rate_limit(&value) {
+            return Err(error);
+        }
+        if value["errors"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty())
+        {
+            return Ok(None);
+        }
+        let Some(nodes) =
+            value["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"].as_array()
+        else {
+            return Ok(None);
+        };
+        let last_removal = match nodes.last() {
+            None => None,
+            Some(node) if github_removed_by_merge(&text(node, "reason")) => None,
+            Some(node) => Some(MergeQueueRemoval {
+                id: optional_text(node, "id")
+                    .ok_or_else(|| ForgeError::Parse("a merge queue removal has no id".into()))?,
+                removed_at: parse_datetime(&node["createdAt"], "createdAt")?,
+                reason: github_removal_reason(&text(node, "reason")),
+            }),
+        };
+        Ok(Some(MergeQueueHistory { last_removal }))
+    }
+
     async fn head_sha(&self, repo: &ForgeRepoRef, number: u32) -> Result<String> {
         let pr = self.fetch_pr(repo, number).await?;
         pr["head"]["sha"]
             .as_str()
             .map(ToOwned::to_owned)
             .ok_or_else(|| ForgeError::Parse("the PR has no head SHA".into()))
+    }
+
+    /// The check suites of commit `sha` with a failed run, each once. Reads
+    /// every page of check runs; an incomplete list is an error.
+    async fn failed_suites(&self, repo: &ForgeRepoRef, sha: &str) -> Result<Vec<u64>> {
+        let commit = format!("{}/commits/{sha}", self.repo_url(repo));
+        let mut suites: Vec<u64> = Vec::new();
+        for run in &self.check_pages(&commit, CheckSource::Runs).await? {
+            let failed = github_check_status(
+                run["status"].as_str().unwrap_or_default(),
+                run["conclusion"].as_str(),
+            )
+            .is_failure();
+            if let Some(id) = run["check_suite"]["id"].as_u64()
+                && failed
+                && !suites.contains(&id)
+            {
+                suites.push(id);
+            }
+        }
+        if suites.is_empty() {
+            return Err(ForgeError::Conflict(
+                "there are no failed checks to re-run".into(),
+            ));
+        }
+        Ok(suites)
+    }
+
+    /// Re-requests check suites. A suite belongs to one commit, so a push
+    /// cannot redirect this.
+    async fn rerequest_suites(&self, repo: &ForgeRepoRef, suites: &[u64]) -> Result<u32> {
+        let base = self.repo_url(repo);
+        for id in suites {
+            self.http
+                .post_json(&format!("{base}/check-suites/{id}/rerequest"), &json!({}))
+                .await?;
+        }
+        Ok(suites.len() as u32)
     }
 }
 
@@ -781,6 +1059,23 @@ impl Forge for GitHubClient {
         Ok(finish_checks(repo, number, sha, checks))
     }
 
+    async fn watch_signals(&self, repo: &ForgeRepoRef, number: u32) -> Result<PrWatchSignals> {
+        validate_repo(repo)?;
+        let pr = self.fetch_pr(repo, number).await?;
+        if !matches!(pr_state(&pr), ForgePrState::Open | ForgePrState::Draft) {
+            return Ok(PrWatchSignals {
+                head_sha: optional_text(&pr["head"], "sha"),
+                ..PrWatchSignals::default()
+            });
+        }
+        Ok(PrWatchSignals {
+            head_sha: optional_text(&pr["head"], "sha"),
+            rebase_required: optional("rebase", self.rebase_required(repo, &pr).await)?,
+            approvals: optional("approvals", self.pending_approvals(repo, &pr).await)?,
+            merge_queue: optional("merge queue", self.merge_queue_history(repo, number).await)?,
+        })
+    }
+
     async fn list_commits(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeCommits> {
         validate_repo(repo)?;
         let url = format!(
@@ -799,35 +1094,23 @@ impl Forge for GitHubClient {
     async fn rerun_failed_checks(&self, repo: &ForgeRepoRef, number: u32) -> Result<u32> {
         validate_repo(repo)?;
         let sha = self.head_sha(repo, number).await?;
-        let base = self.repo_url(repo);
-        let value = self
-            .get_json(&format!("{base}/commits/{sha}/check-runs?per_page=100"))
-            .await?;
-        let mut suites: Vec<u64> = Vec::new();
-        for run in value["check_runs"].as_array().into_iter().flatten() {
-            let failed = github_check_status(
-                run["status"].as_str().unwrap_or_default(),
-                run["conclusion"].as_str(),
-            )
-            .is_failure();
-            if let Some(id) = run["check_suite"]["id"].as_u64()
-                && failed
-                && !suites.contains(&id)
-            {
-                suites.push(id);
-            }
-        }
-        if suites.is_empty() {
-            return Err(ForgeError::Conflict(
-                "there are no failed checks to re-run".into(),
-            ));
-        }
-        for id in &suites {
-            self.http
-                .post_json(&format!("{base}/check-suites/{id}/rerequest"), &json!({}))
-                .await?;
-        }
-        Ok(suites.len() as u32)
+        let suites = self.failed_suites(repo, &sha).await?;
+        self.rerequest_suites(repo, &suites).await
+    }
+
+    async fn rerun_failed_checks_at(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        expected_head: &str,
+    ) -> Result<u32> {
+        validate_repo(repo)?;
+        let sha = full_sha(expected_head)?;
+        check_head(&sha, &self.head_sha(repo, number).await?, "re-run")?;
+        let suites = self.failed_suites(repo, &sha).await?;
+        // A push while the runs were read makes them old news.
+        check_head(&sha, &self.head_sha(repo, number).await?, "re-run")?;
+        self.rerequest_suites(repo, &suites).await
     }
 
     async fn reply(
@@ -948,6 +1231,14 @@ impl Forge for GitHubClient {
         crate::issues::github::comment(&self.http, &self.api, repo, number, body).await
     }
 
+    async fn create_issue(
+        &self,
+        repo: &ForgeRepoRef,
+        issue: &rein_protocol::NewIssue,
+    ) -> Result<ForgeIssue> {
+        crate::issues::github::create(&self.http, &self.api, repo, issue).await
+    }
+
     async fn update_issue(
         &self,
         repo: &ForgeRepoRef,
@@ -955,6 +1246,139 @@ impl Forge for GitHubClient {
         update: &ForgeIssueUpdate,
     ) -> Result<ForgeIssue> {
         crate::issues::github::update(&self.http, &self.api, repo, number, update).await
+    }
+
+    async fn update_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        edit: &crate::pulls::PrEdit,
+    ) -> Result<ForgePullRequest> {
+        self.edit_pull(repo, number, edit).await
+    }
+
+    async fn set_thread_resolved(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        thread_id: &str,
+        resolved: bool,
+    ) -> Result<bool> {
+        self.resolve_thread(repo, number, thread_id, resolved).await
+    }
+
+    async fn submit_review(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        review: &crate::pulls::NewReview,
+    ) -> Result<crate::pulls::SubmittedReview> {
+        self.post_review(repo, number, review).await
+    }
+
+    async fn merge_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        merge: &crate::pulls::MergeRequest,
+    ) -> Result<crate::pulls::MergeOutcome> {
+        self.merge_pull(repo, number, merge).await
+    }
+
+    async fn pr_lifecycle(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<rein_protocol::ForgePrLifecycle> {
+        self.read_lifecycle(repo, number).await
+    }
+
+    async fn act_on_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        expected_head: &str,
+        action: rein_protocol::ForgePrAction,
+    ) -> Result<rein_protocol::ForgePrActionOutcome> {
+        self.perform(repo, number, expected_head, action).await
+    }
+
+    async fn pr_review_tools(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<rein_protocol::ForgePrReviewTools> {
+        self.read_review_tools(repo, number).await
+    }
+
+    async fn pr_choices(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        kind: rein_protocol::ForgePrChoiceKind,
+        query: &str,
+    ) -> Result<rein_protocol::ForgePrChoices> {
+        self.read_choices(repo, number, kind, query).await
+    }
+
+    async fn write_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        write: &rein_protocol::ForgePrWrite,
+    ) -> Result<rein_protocol::ForgePrWritten> {
+        self.write_review(repo, number, write).await
+    }
+
+    async fn list_artifacts(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        revision: Option<&str>,
+    ) -> Result<rein_protocol::ForgeArtifacts> {
+        self.commit_artifacts(repo, number, revision).await
+    }
+
+    async fn download_artifact(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        revision: &str,
+        artifact_id: &str,
+    ) -> Result<Vec<u8>> {
+        self.artifact_archive(repo, number, revision, artifact_id)
+            .await
+    }
+
+    async fn pr_stack(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<crate::stacks::StackRead> {
+        self.stack_around(repo, number).await
+    }
+
+    async fn retarget_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        from: &str,
+        to: &str,
+    ) -> Result<bool> {
+        self.retarget_pull(repo, number, from, to).await
+    }
+
+    async fn ci_jobs(&self, repo: &ForgeRepoRef, number: u32) -> Result<crate::pulls::CiJobs> {
+        self.head_jobs(repo, number).await
+    }
+
+    async fn ci_job_log(
+        &self,
+        repo: &ForgeRepoRef,
+        job_id: &str,
+        max_bytes: usize,
+    ) -> Result<crate::pulls::CiLog> {
+        self.job_log(repo, job_id, max_bytes).await
     }
 }
 
@@ -973,6 +1397,18 @@ fn graphql_rate_limit(value: &Value) -> Option<ForgeError> {
             retry_at: None,
             message: "the GraphQL rate limit was reached".into(),
         })
+}
+
+/// Whether a pending deployment waits for its timer and nothing else. A rule
+/// with reviewers needs a person; one with neither is a custom protection
+/// rule, which someone also has to look at.
+fn waits_only_for_time(deployment: &Value) -> bool {
+    deployment["wait_timer"]
+        .as_u64()
+        .is_some_and(|minutes| minutes > 0)
+        && deployment["reviewers"]
+            .as_array()
+            .is_none_or(|reviewers| reviewers.is_empty())
 }
 
 fn graphql_url(base_url: &str) -> String {

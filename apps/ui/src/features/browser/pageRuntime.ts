@@ -3,7 +3,8 @@
 // biome-ignore-all lint/complexity/useOptionalChain: kept to forms every page's engine runs as written.
 /**
  * The code the browser runs inside a page (ADR-148): the element picker, the
- * accessibility snapshot an agent reads, an agent's click and typing, and the
+ * accessibility snapshot an agent reads, what an agent does to the page
+ * (clicks, keys, hovers, drags, choices, uploads, scripts; ADR-251), and the
  * lock that keeps the person's input out while an agent has control.
  *
  * `pageRuntime` must stay self-contained: the desktop sends its source text
@@ -19,7 +20,7 @@
  */
 export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
   const KEY = "__reinBrowser";
-  if (!frame && win[KEY] && win[KEY].v === 1) return win[KEY];
+  if (!frame && win[KEY] && win[KEY].v === 2) return win[KEY];
   const refs = new Map<string, any>();
   let nextRef = 1;
   let pick: any = null;
@@ -111,6 +112,7 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     reset: "button",
     image: "button",
     search: "searchbox",
+    file: "button",
   };
   const roleOf = (el: any): string => {
     const explicit = el.getAttribute("role");
@@ -245,6 +247,14 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
             const secret = (child.getAttribute("type") || "").toLowerCase() === "password";
             line += ` value=${secret ? "(hidden)" : quote(squash(child.value, 200))}`;
           }
+          if (tag === "select") {
+            const all = Array.from(child.options) as any[];
+            const names = all.slice(0, 30).map((option) => quote(squash(option.label, 80)));
+            const more = all.length > 30 ? `, and ${all.length - 30} more` : "";
+            // i18n-ignore-next-line: an agent reads this, never the person
+            line += ` options=[${names.join(", ")}${more}]`;
+          }
+          if (isFileInput(child)) line += child.multiple ? " takes files" : " takes a file";
           if (child.disabled) line += " disabled";
           push(depth, line);
           continue;
@@ -277,27 +287,266 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     return el && el.isConnected ? el : null;
   };
   const fire = (el: any, type: string, Ctor: any, extra?: any): boolean => {
-    const init = { bubbles: true, cancelable: true, composed: true, view: win, ...extra };
-    let event: any;
-    try {
-      event = new (Ctor || win.Event)(type, init);
-    } catch {
-      event = new win.Event(type, init);
+    const init = { bubbles: true, cancelable: true, composed: true, ...extra };
+    let event: any = null;
+    // Some engines take no `view`; without it the event still says the rest.
+    for (const more of [{ view: win }, {}]) {
+      if (event) break;
+      try {
+        event = new (Ctor || win.Event)(type, { ...init, ...more });
+      } catch {
+        // Tried again without it, then as a plain event.
+      }
     }
-    return el.dispatchEvent(event);
+    return el.dispatchEvent(event || new win.Event(type, init));
   };
-  const click = (args: any) => {
+  const MODIFIERS: Record<string, string> = {
+    alt: "altKey",
+    control: "ctrlKey",
+    meta: "metaKey",
+    shift: "shiftKey",
+  };
+  const heldKeys = (list: any): any => {
+    const held: any = { altKey: false, ctrlKey: false, metaKey: false, shiftKey: false };
+    for (const name of Array.isArray(list) ? list : []) {
+      if (MODIFIERS[name]) held[MODIFIERS[name] as string] = true;
+    }
+    return held;
+  };
+  const isFileInput = (el: any): boolean =>
+    !!el &&
+    el.nodeType === 1 &&
+    el.tagName.toLowerCase() === "input" &&
+    (el.getAttribute("type") || "").toLowerCase() === "file";
+  /**
+   * Keeps the page's file inputs from opening the desktop's own file window
+   * until `off`, and notes the one that would have: an agent has no window to
+   * choose in, so a picker it opened would only sit in front of the person.
+   */
+  const watchPicker = () => {
+    const seen: any = { input: null };
+    const undo: any[] = [];
+    const proto = win.HTMLInputElement && win.HTMLInputElement.prototype;
+    for (const name of proto ? ["click", "showPicker"] : []) {
+      const original = proto[name];
+      if (typeof original !== "function") continue;
+      const before = Object.getOwnPropertyDescriptor(proto, name);
+      try {
+        Object.defineProperty(proto, name, {
+          configurable: true,
+          writable: true,
+          value: function (this: any) {
+            if (isFileInput(this)) {
+              seen.input = this;
+              return undefined;
+            }
+            // biome-ignore lint/complexity/noArguments: the page's own arguments pass through as they came.
+            return original.apply(this, arguments);
+          },
+        });
+        undo.push(() => {
+          if (before) Object.defineProperty(proto, name, before);
+          else delete proto[name];
+        });
+      } catch {
+        // A page that froze its prototypes keeps them.
+      }
+    }
+    const stop = (event: any) => {
+      const path = event.composedPath ? event.composedPath() : [event.target];
+      if (!isFileInput(path[0])) return;
+      seen.input = path[0];
+      event.preventDefault();
+    };
+    win.addEventListener("click", stop, true);
+    seen.off = () => {
+      win.removeEventListener("click", stop, true);
+      for (const back of undo) back();
+    };
+    return seen;
+  };
+  const centerOf = (el: any) => {
+    const r = el.getBoundingClientRect();
+    return { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+  };
+  const pointerInit = (extra: any) => ({
+    pointerId: 1,
+    pointerType: "mouse",
+    isPrimary: true,
+    ...extra,
+  });
+  const pointAt = (el: any, kind: string, extra: any): boolean =>
+    fire(el, `pointer${kind}`, win.PointerEvent || win.MouseEvent, pointerInit(extra));
+  const mouseAt = (el: any, kind: string, extra: any): boolean =>
+    fire(el, `mouse${kind}`, win.MouseEvent, extra);
+
+  // Hovering. A script's events never match `:hover`, so the rules the page
+  // has for it are copied onto an attribute that the hovered element and its
+  // ancestors carry meanwhile.
+  const HOVER = "data-rein-hover";
+  let hovered: any = null;
+  let hoverSheet: any = null;
+  const parentOf = (el: any): any => el.parentElement || (el.parentNode && el.parentNode.host);
+  const lineOf = (el: any): any[] => {
+    const line: any[] = [];
+    for (let node = el; node && node.nodeType === 1; node = parentOf(node)) line.push(node);
+    return line;
+  };
+  const hoverRules = (): string[] => {
+    const out: string[] = [];
+    let left = 20000;
+    const read = (rules: any, parent: string | null) => {
+      for (let i = 0; i < rules.length && left > 0; i += 1) {
+        left -= 1;
+        const rule = rules[i];
+        if (typeof rule.selectorText === "string") {
+          const own = rule.selectorText;
+          const full = !parent
+            ? own
+            : own.indexOf("&") >= 0
+              ? own.replace(/&/g, `:is(${parent})`)
+              : `:is(${parent}) ${own}`;
+          if (full.indexOf(":hover") >= 0 && rule.style && rule.style.cssText) {
+            out.push(`${full.replace(/:hover\b/g, `[${HOVER}]`)}{${rule.style.cssText}}`);
+          }
+          if (rule.cssRules && rule.cssRules.length) read(rule.cssRules, full);
+          continue;
+        }
+        if (rule.styleSheet) {
+          readSheet(rule.styleSheet);
+          continue;
+        }
+        if (!rule.cssRules) continue;
+        if (rule.media && win.matchMedia && !win.matchMedia(rule.media.mediaText).matches) continue;
+        read(rule.cssRules, parent);
+      }
+    };
+    const readSheet = (sheet: any) => {
+      try {
+        if (!sheet.disabled && sheet.cssRules) read(sheet.cssRules, null);
+      } catch {
+        // Another site's stylesheet: the page may not read it either.
+      }
+    };
+    const sheets = [
+      ...Array.from((frame ? root : doc).styleSheets || []),
+      ...Array.from((frame ? root : doc).adoptedStyleSheets || []),
+    ] as any[];
+    for (const sheet of sheets) if (sheet !== hoverSheet) readSheet(sheet);
+    return out;
+  };
+  const styleHover = (on: boolean) => {
+    const home = frame ? root : doc;
+    if (hoverSheet) {
+      if (hoverSheet.remove) hoverSheet.remove();
+      else {
+        home.adoptedStyleSheets = Array.from(home.adoptedStyleSheets).filter(
+          (sheet: any) => sheet !== hoverSheet,
+        );
+      }
+      hoverSheet = null;
+    }
+    if (!on) return;
+    const rules = hoverRules();
+    if (!rules.length) return;
+    // A sheet made by script is not held back by a page's style policy.
+    if (home.adoptedStyleSheets && typeof win.CSSStyleSheet === "function") {
+      try {
+        const sheet = new win.CSSStyleSheet();
+        for (const rule of rules) {
+          try {
+            sheet.insertRule(rule, sheet.cssRules.length);
+          } catch {
+            // A selector this engine does not take on its own.
+          }
+        }
+        home.adoptedStyleSheets = [...Array.from(home.adoptedStyleSheets), sheet];
+        hoverSheet = sheet;
+        return;
+      } catch {
+        // An engine without constructed sheets.
+      }
+    }
+    const style = doc.createElement("style");
+    style.setAttribute(MARK, "");
+    style.textContent = rules.join("\n");
+    (frame ? root : doc.head || doc.documentElement).appendChild(style);
+    hoverSheet = style;
+  };
+  const moveHover = (el: any) => {
+    const before = hovered && hovered.isConnected ? hovered : null;
+    const from = before ? lineOf(before) : [];
+    const to = el ? lineOf(el) : [];
+    if (before && before !== el) {
+      const out = { ...centerOf(before), relatedTarget: el };
+      pointAt(before, "out", out);
+      mouseAt(before, "out", out);
+      for (const node of from) {
+        if (to.indexOf(node) >= 0) continue;
+        pointAt(node, "leave", { ...out, bubbles: false, cancelable: false });
+        mouseAt(node, "leave", { ...out, bubbles: false, cancelable: false });
+      }
+    }
+    for (const node of from) if (to.indexOf(node) < 0) node.removeAttribute(HOVER);
+    hovered = el;
+    for (const node of to) node.setAttribute(HOVER, "");
+    styleHover(!!el);
+    if (!el) return;
+    const at = { ...centerOf(el), relatedTarget: before };
+    if (before !== el) {
+      pointAt(el, "over", at);
+      mouseAt(el, "over", at);
+      for (const node of to.slice().reverse()) {
+        if (from.indexOf(node) >= 0) continue;
+        pointAt(node, "enter", { ...at, bubbles: false, cancelable: false });
+        mouseAt(node, "enter", { ...at, bubbles: false, cancelable: false });
+      }
+    }
+    pointAt(el, "move", at);
+    mouseAt(el, "move", at);
+  };
+  const hover = (args: any) => {
     const el = element(args && args.ref);
     if (!el) return { error: "stale" };
     if (el.scrollIntoView) el.scrollIntoView({ block: "center", inline: "center" });
-    if (el.focus) el.focus();
-    const Pointer = win.PointerEvent || win.MouseEvent;
-    fire(el, "pointerdown", Pointer, { button: 0 });
-    fire(el, "mousedown", win.MouseEvent, { button: 0 });
-    fire(el, "pointerup", Pointer, { button: 0 });
-    fire(el, "mouseup", win.MouseEvent, { button: 0 });
-    el.click();
+    moveHover(el);
     return { ok: true };
+  };
+
+  const click = (args: any) => {
+    const el = element(args && args.ref);
+    if (!el) return { error: "stale" };
+    const button = args.button === "right" ? 2 : args.button === "middle" ? 1 : 0;
+    const buttons = button === 2 ? 2 : button === 1 ? 4 : 1;
+    const count = Math.min(3, Math.max(1, Number(args.count) || 1));
+    const held = heldKeys(args.modifiers);
+    const plain = !held.altKey && !held.ctrlKey && !held.metaKey && !held.shiftKey;
+    if (el.scrollIntoView) el.scrollIntoView({ block: "center", inline: "center" });
+    // A pointer that hovers somewhere goes where it clicks.
+    if (hovered && hovered !== el) moveHover(el);
+    if (el.focus) el.focus();
+    const picker = watchPicker();
+    try {
+      for (let i = 1; i <= count; i += 1) {
+        const at = { ...centerOf(el), ...held, button, detail: i };
+        pointAt(el, "down", { ...at, buttons, detail: 0 });
+        mouseAt(el, "down", { ...at, buttons });
+        pointAt(el, "up", { ...at, buttons: 0, detail: 0 });
+        mouseAt(el, "up", { ...at, buttons: 0 });
+        if (button === 0) {
+          if (plain && count === 1) el.click();
+          else fire(el, "click", win.MouseEvent, at);
+          if (i === 2) fire(el, "dblclick", win.MouseEvent, at);
+        } else {
+          fire(el, "auxclick", win.PointerEvent || win.MouseEvent, at);
+          if (button === 2) fire(el, "contextmenu", win.PointerEvent || win.MouseEvent, at);
+        }
+      }
+      if (count === 3 && el.select) el.select();
+    } finally {
+      picker.off();
+    }
+    return picker.input ? { ok: true, picker: true } : { ok: true };
   };
   const setValue = (el: any, text: string) => {
     const tag = el.tagName.toLowerCase();
@@ -319,6 +568,7 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     if (el.focus) el.focus();
     const tag = el.tagName.toLowerCase();
     const typed = { data: text, inputType: "insertText" };
+    if (isFileInput(el)) return { error: "file_input" };
     if (tag === "input" || tag === "textarea" || tag === "select") {
       setValue(el, text);
       fire(el, "input", win.InputEvent || win.Event, typed);
@@ -340,6 +590,588 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
       }
     }
     return { ok: true };
+  };
+
+  // One key. A script's key events reach the page's handlers but do nothing
+  // by themselves, so what the browser would do next is done here.
+  const KEY_CODES: Record<string, number> = {
+    Backspace: 8,
+    Tab: 9,
+    Enter: 13,
+    Escape: 27,
+    " ": 32,
+    PageUp: 33,
+    PageDown: 34,
+    End: 35,
+    Home: 36,
+    ArrowLeft: 37,
+    ArrowUp: 38,
+    ArrowRight: 39,
+    ArrowDown: 40,
+    Insert: 45,
+    Delete: 46,
+  };
+  const tagOf = (el: any): string => (el && el.tagName ? el.tagName.toLowerCase() : "");
+  const TEXTLESS = ["checkbox", "radio", "button", "submit", "reset", "file", "image", "range"];
+  const isTextField = (el: any): boolean =>
+    tagOf(el) === "textarea" ||
+    (tagOf(el) === "input" && TEXTLESS.indexOf((el.type || "text").toLowerCase()) < 0);
+  const isRich = (el: any): boolean =>
+    !!el &&
+    (el.isContentEditable === true ||
+      (!!el.getAttribute && el.getAttribute("contenteditable") === "true"));
+  /** Puts `text` where the caret is, or deletes `by` characters (-1 before it, 1 after). */
+  const edit = (el: any, text: string, by: number) => {
+    if (el.readOnly || el.disabled) return;
+    const kind = by < 0 ? "deleteContentBackward" : by > 0 ? "deleteContentForward" : "insertText";
+    if (!isTextField(el)) {
+      if (!isRich(el) || !doc.execCommand) return;
+      doc.execCommand(by < 0 ? "delete" : by > 0 ? "forwardDelete" : "insertText", false, text);
+      return;
+    }
+    const value = String(el.value);
+    let start = value.length;
+    let end = value.length;
+    try {
+      // A number or email field has no caret to ask for.
+      if (typeof el.selectionStart === "number") {
+        start = el.selectionStart;
+        end = el.selectionEnd;
+      }
+    } catch {
+      // The end, then.
+    }
+    if (by && start === end) {
+      if (by < 0) start = Math.max(0, start - 1);
+      else end = Math.min(value.length, end + 1);
+    }
+    if (start === end && !text) return;
+    const init = { data: text || null, inputType: kind };
+    if (!fire(el, "beforeinput", win.InputEvent || win.Event, init)) return;
+    setValue(el, value.slice(0, start) + text + value.slice(end));
+    try {
+      el.setSelectionRange(start + text.length, start + text.length);
+    } catch {
+      // No caret to put back.
+    }
+    fire(el, "input", win.InputEvent || win.Event, init);
+  };
+  const focusable = (): any[] => {
+    const all = Array.from(
+      (frame ? root : doc).querySelectorAll(
+        "a[href], button, input, select, textarea, summary, iframe, [tabindex], [contenteditable='true']",
+      ),
+    ) as any[];
+    const usable = all.filter(
+      (el) =>
+        !el.disabled &&
+        !ours(el) &&
+        Number(el.getAttribute("tabindex") || 0) >= 0 &&
+        el.getAttribute("type") !== "hidden" &&
+        lineOf(el).every((node) => !hidden(node)),
+    );
+    const order = (el: any) => Number(el.getAttribute("tabindex")) || 0;
+    // Positive tabindexes first, in their order; the rest as in the page.
+    return [
+      ...usable.filter((el) => order(el) > 0).sort((a, b) => order(a) - order(b)),
+      ...usable.filter((el) => order(el) <= 0),
+    ];
+  };
+  const submitFrom = (el: any) => {
+    const form = el.form;
+    if (!form) return;
+    // The browser's own rule: Enter presses the form's submit button.
+    const button = (Array.from(form.elements || []) as any[]).find(
+      (item) =>
+        (tagOf(item) === "button" && (item.type || "submit") === "submit") ||
+        (tagOf(item) === "input" && (item.type === "submit" || item.type === "image")),
+    );
+    if (button) {
+      if (!button.disabled) button.click();
+    } else if (form.requestSubmit) form.requestSubmit();
+    else form.submit();
+  };
+  const PRESSED = ["button", "submit", "reset", "image", "checkbox", "radio"];
+  const isPressable = (el: any): boolean =>
+    tagOf(el) === "button" ||
+    tagOf(el) === "summary" ||
+    (tagOf(el) === "input" && PRESSED.indexOf(el.type) >= 0);
+  const step = (el: any, up: boolean): boolean => {
+    if (tagOf(el) === "select") {
+      const options = el.options;
+      let at = el.selectedIndex + (up ? -1 : 1);
+      while (options[at] && options[at].disabled) at += up ? -1 : 1;
+      if (!options[at]) return true;
+      el.selectedIndex = at;
+    } else if (tagOf(el) === "input" && (el.type === "number" || el.type === "range")) {
+      try {
+        if (up) el.stepUp();
+        else el.stepDown();
+      } catch {
+        return true;
+      }
+    } else return false;
+    fire(el, "input", win.Event);
+    fire(el, "change", win.Event);
+    return true;
+  };
+  const caret = (el: any, key: string, extend: boolean): boolean => {
+    if (!isTextField(el)) return false;
+    try {
+      const size = String(el.value).length;
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      if (typeof start !== "number") return true;
+      const back = key === "ArrowLeft";
+      const to =
+        key === "Home"
+          ? 0
+          : key === "End"
+            ? size
+            : start !== end && !extend
+              ? back
+                ? start
+                : end
+              : back
+                ? Math.max(0, start - 1)
+                : Math.min(size, end + 1);
+      if (!extend) el.setSelectionRange(to, to);
+      else if (back || key === "Home") el.setSelectionRange(to, end, "backward");
+      else el.setSelectionRange(start, to, "forward");
+    } catch {
+      // A field without a caret.
+    }
+    return true;
+  };
+  const press = (args: any) => {
+    const wanted = args && args.ref ? element(args.ref) : null;
+    if (args && args.ref && !wanted) return { error: "stale" };
+    if (wanted) {
+      if (wanted.scrollIntoView) wanted.scrollIntoView({ block: "center", inline: "center" });
+      if (wanted.focus) wanted.focus();
+    }
+    let active = wanted || (frame ? root.activeElement : doc.activeElement);
+    while (!wanted && active && active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    const el = active || (frame ? root.firstElementChild : doc.body);
+    if (!el) return { error: "no_page" };
+    const key = String((args && args.key) || "");
+    const held = heldKeys(args && args.modifiers);
+    const command = held.ctrlKey || held.metaKey;
+    const letter = key.length === 1 && /[a-z]/i.test(key);
+    const shown = letter && held.shiftKey ? key.toUpperCase() : key;
+    const single = Array.from(key).length === 1;
+    const code = letter
+      ? `Key${key.toUpperCase()}`
+      : /^[0-9]$/.test(key)
+        ? `Digit${key}`
+        : key === " "
+          ? "Space"
+          : single
+            ? ""
+            : key;
+    const keyCode = KEY_CODES[key] || (single ? key.toUpperCase().charCodeAt(0) : 0);
+    const init = { key: shown, code, keyCode, which: keyCode, ...held };
+    const picker = watchPicker();
+    try {
+      const go = fire(el, "keydown", win.KeyboardEvent, init);
+      const types = !command && !held.altKey && (single || key === "Enter");
+      const typed = !go || !types || fire(el, "keypress", win.KeyboardEvent, init);
+      if (go && typed) {
+        const text = isTextField(el) || isRich(el);
+        if (command && key.toLowerCase() === "a") {
+          if (isTextField(el) && el.select) el.select();
+          else if (win.getSelection) {
+            win.getSelection().selectAllChildren(isRich(el) ? el : frame ? root : doc.body);
+          }
+        } else if (command) {
+          // A shortcut: the page's handlers had it, and nothing else happens.
+        } else if (key === "Enter") {
+          if (tagOf(el) === "textarea" || isRich(el)) edit(el, "\n", 0);
+          else if (tagOf(el) === "input" && !isPressable(el)) submitFrom(el);
+          else if (isPressable(el) || (tagOf(el) === "a" && el.href)) el.click();
+        } else if (key === "Tab") {
+          const list = focusable();
+          const at = list.indexOf(el);
+          const next = held.shiftKey
+            ? list[at < 0 ? list.length - 1 : at - 1] || list[list.length - 1]
+            : list[at + 1] || list[0];
+          if (next && next.focus) next.focus();
+        } else if (key === "Escape") {
+          const open = (frame ? root : doc).querySelectorAll("dialog[open]");
+          const top = open[open.length - 1];
+          if (top && fire(top, "cancel", win.Event, { bubbles: false }) && top.close) top.close();
+        } else if (key === "Backspace") edit(el, "", -1);
+        else if (key === "Delete") edit(el, "", 1);
+        else if (key === "ArrowUp" || key === "ArrowDown") {
+          if (!step(el, key === "ArrowUp") && !text) {
+            scrollNode(pageScroller(), 0, key === "ArrowUp" ? -40 : 40);
+          }
+        } else if (["ArrowLeft", "ArrowRight", "Home", "End"].indexOf(key) >= 0) {
+          if (!caret(el, key, held.shiftKey) && !text) {
+            const by = key === "Home" ? -1e7 : key === "End" ? 1e7 : 0;
+            const across = key === "ArrowLeft" ? -40 : key === "ArrowRight" ? 40 : 0;
+            scrollNode(pageScroller(), across, by);
+          }
+        } else if (key === "PageUp" || key === "PageDown") {
+          const page = viewport().height * 0.9;
+          scrollNode(pageScroller(), 0, key === "PageUp" ? -page : page);
+        } else if (key === " " && isPressable(el)) {
+          // Pressed when the key comes up, below.
+        } else if (single && !held.altKey && text) edit(el, shown, 0);
+      }
+      const up = fire(el, "keyup", win.KeyboardEvent, init);
+      if (go && typed && up && key === " " && !command && isPressable(el)) el.click();
+    } finally {
+      picker.off();
+    }
+    return picker.input ? { ok: true, picker: true } : { ok: true };
+  };
+
+  const select = (args: any) => {
+    const el = element(args && args.ref);
+    if (!el) return { error: "stale" };
+    if (tagOf(el) !== "select") return { error: "not_select" };
+    const values: any[] = Array.isArray(args.values) ? args.values : [];
+    if (!el.multiple && values.length > 1) return { error: "one_option" };
+    const options = Array.from(el.options) as any[];
+    const label = (option: any) => squash(option.label || option.textContent, 500);
+    const chosen: any[] = [];
+    for (const value of values) {
+      const wanted = String(value);
+      const found =
+        options.find((option) => option.value === wanted) ||
+        options.find((option) => label(option) === squash(wanted, 500));
+      if (!found) {
+        return { error: "no_option", missing: wanted, options: options.slice(0, 50).map(label) };
+      }
+      const group = found.parentElement;
+      if (el.disabled || found.disabled || (tagOf(group) === "optgroup" && group.disabled)) {
+        return { error: "disabled" };
+      }
+      chosen.push(found);
+    }
+    if (el.focus) el.focus();
+    for (const option of options) {
+      const on = chosen.indexOf(option) >= 0;
+      if (el.multiple) option.selected = on;
+      else if (on) el.selectedIndex = options.indexOf(option);
+    }
+    fire(el, "input", win.Event);
+    fire(el, "change", win.Event);
+    return { ok: true, selected: chosen.map(label) };
+  };
+
+  const scrolls = (node: any): boolean => {
+    const style = win.getComputedStyle(node);
+    const can = (value: string) => value === "auto" || value === "scroll" || value === "overlay";
+    return (
+      (node.scrollHeight > node.clientHeight + 1 && can(style.overflowY)) ||
+      (node.scrollWidth > node.clientWidth + 1 && can(style.overflowX))
+    );
+  };
+  /** What scrolls when the page does: the document, or an app's one big pane. */
+  const pageScroller = (): any => {
+    if (frame) return frame;
+    const page = doc.scrollingElement || doc.documentElement;
+    if (page.scrollHeight > page.clientHeight + 1 || page.scrollWidth > page.clientWidth + 1) {
+      return page;
+    }
+    let best = page;
+    let size = 0;
+    const all = doc.querySelectorAll("body *");
+    for (let i = 0; i < all.length && i < 5000; i += 1) {
+      const area = all[i].clientWidth * all[i].clientHeight;
+      if (area > size && !ours(all[i]) && scrolls(all[i])) {
+        best = all[i];
+        size = area;
+      }
+    }
+    return best;
+  };
+  const scrollNode = (node: any, dx: number, dy: number) => {
+    const left = node.scrollLeft + dx;
+    const top = node.scrollTop + dy;
+    // At once, whatever the page's own scroll behaviour is.
+    if (node.scrollTo) node.scrollTo({ left, top, behavior: "instant" });
+    else {
+      node.scrollLeft = left;
+      node.scrollTop = top;
+    }
+  };
+  const scroll = (args: any) => {
+    const el = args && args.ref ? element(args.ref) : null;
+    if (args && args.ref && !el) return { error: "stale" };
+    const dx = Number(args && args.dx) || 0;
+    const dy = Number(args && args.dy) || 0;
+    const to = args && args.to;
+    let node: any = null;
+    if (el) node = lineOf(el).find((item) => scrolls(item));
+    node = node || pageScroller();
+    if (el && !dx && !dy && !to) el.scrollIntoView({ block: "center", inline: "center" });
+    else if (to === "top") scrollNode(node, 0, -node.scrollTop);
+    else if (to === "bottom") scrollNode(node, 0, node.scrollHeight);
+    else scrollNode(node, dx, dy);
+    return {
+      ok: true,
+      x: Math.round(node.scrollLeft),
+      y: Math.round(node.scrollTop),
+      maxX: Math.max(0, node.scrollWidth - node.clientWidth),
+      maxY: Math.max(0, node.scrollHeight - node.clientHeight),
+    };
+  };
+
+  /**
+   * One step of a drag: `start`, `over`, then `drop` (or `cancel`). They come
+   * as calls of their own, so the page draws and reacts in between.
+   */
+  let drag: any = null;
+  const endDrag = () => {
+    if (drag) for (const cover of drag.covers) cover.style.pointerEvents = "";
+    drag = null;
+  };
+  const dragStep = (args: any) => {
+    const step = args && args.step;
+    if (step === "start") {
+      endDrag();
+      const from = element(args.from);
+      const to = element(args.to);
+      if (!from || !to) return { error: "stale" };
+      if (from.scrollIntoView) from.scrollIntoView({ block: "center", inline: "center" });
+      // A page that looks under the pointer must not find rein's own cover.
+      const covers = Array.from(doc.querySelectorAll(`[${MARK}]`)) as any[];
+      for (const cover of covers) cover.style.pointerEvents = "none";
+      const at = { ...centerOf(from), button: 0, buttons: 1 };
+      drag = { from, to, covers, native: null, data: null, at };
+      pointAt(from, "down", at);
+      if (!mouseAt(from, "down", at)) return { ok: true };
+      const native = lineOf(from).find((node) => node.draggable === true);
+      if (native && typeof win.DataTransfer === "function") {
+        const data = new win.DataTransfer();
+        const Drag = win.DragEvent || win.MouseEvent;
+        if (fire(native, "dragstart", Drag, { ...at, dataTransfer: data })) {
+          drag.native = native;
+          drag.data = data;
+          // The browser takes the pointer away for its own drag.
+          pointAt(from, "cancel", at);
+        }
+      }
+      return { ok: true };
+    }
+    if (!drag) return { error: "no_drag" };
+    const { from, to, native, data } = drag;
+    const Drag = win.DragEvent || win.MouseEvent;
+    if (step === "cancel" || !to.isConnected) {
+      if (native) fire(native, "dragend", Drag, { ...drag.at, dataTransfer: data });
+      else {
+        pointAt(doc, "cancel", drag.at);
+        mouseAt(doc, "up", { ...drag.at, buttons: 0 });
+      }
+      endDrag();
+      return step === "cancel" ? { ok: true } : { error: "stale" };
+    }
+    if (step === "over") {
+      if (to.scrollIntoView) to.scrollIntoView({ block: "nearest", inline: "nearest" });
+      const start = drag.at;
+      const end = centerOf(to);
+      for (let i = 1; i <= 5; i += 1) {
+        const at = {
+          ...start,
+          clientX: start.clientX + ((end.clientX - start.clientX) * i) / 5,
+          clientY: start.clientY + ((end.clientY - start.clientY) * i) / 5,
+        };
+        // Early moves are still over what is dragged, the last over its goal.
+        const over = i < 4 && from.isConnected ? from : to;
+        if (native) {
+          fire(native, "drag", Drag, { ...at, dataTransfer: data });
+        } else {
+          pointAt(over, "move", at);
+          mouseAt(over, "move", at);
+        }
+        drag.at = at;
+      }
+      if (native) {
+        fire(to, "dragenter", Drag, { ...drag.at, dataTransfer: data });
+        // A target takes a drop by cancelling this event.
+        drag.taken = !fire(to, "dragover", Drag, { ...drag.at, dataTransfer: data });
+      }
+      return { ok: true };
+    }
+    const at = drag.at;
+    const taken = native ? !fire(to, "dragover", Drag, { ...at, dataTransfer: data }) : true;
+    if (native) {
+      fire(to, taken ? "drop" : "dragleave", Drag, { ...at, dataTransfer: data });
+      if (native.isConnected) fire(native, "dragend", Drag, { ...at, dataTransfer: data });
+    } else {
+      pointAt(to, "up", { ...at, buttons: 0 });
+      mouseAt(to, "up", { ...at, buttons: 0 });
+    }
+    endDrag();
+    return { ok: true, taken };
+  };
+
+  /** The parts of files on their way to an input, by the upload's own name. */
+  let staged: any = null;
+  const filePart = (args: any) => {
+    if (!staged || staged.id !== args.id) staged = { id: args.id, files: [] };
+    const text = win.atob(String(args.data || ""));
+    const bytes = new win.Uint8Array(text.length);
+    for (let i = 0; i < text.length; i += 1) bytes[i] = text.charCodeAt(i);
+    const at = Number(args.file) || 0;
+    if (!staged.files[at]) staged.files[at] = [];
+    staged.files[at].push(bytes);
+    return { ok: true };
+  };
+  const upload = (args: any) => {
+    const parts = staged && args && staged.id === args.id ? staged.files : [];
+    staged = null;
+    const el = element(args && args.ref);
+    if (!el) return { error: "stale" };
+    const names: any[] = Array.isArray(args.files) ? args.files : [];
+    let input: any = isFileInput(el) ? el : isFileInput(el.control) ? el.control : null;
+    if (!input && el.querySelector) input = el.querySelector('input[type="file"]');
+    if (!input) {
+      // A button of the page's own: press it and see which input it opens.
+      const picker = watchPicker();
+      try {
+        el.click();
+      } finally {
+        picker.off();
+      }
+      input = picker.input;
+    }
+    if (!input) return { error: "no_file_input" };
+    if (input.disabled) return { error: "disabled" };
+    if (names.length > 1 && !input.multiple) return { error: "one_file" };
+    // A page that loaded again meanwhile lost what was on its way.
+    const whole = names.every((file: any, i: number) => {
+      let size = 0;
+      for (const part of parts[i] || []) size += part.length;
+      return size === file.size;
+    });
+    if (!whole) return { error: "incomplete" };
+    const data = new win.DataTransfer();
+    names.forEach((file: any, i: number) => {
+      data.items.add(new win.File(parts[i] || [], String(file.name), { type: String(file.mime) }));
+    });
+    input.files = data.files;
+    if (!input.files || input.files.length !== names.length) return { error: "not_taken" };
+    fire(input, "input", win.Event);
+    fire(input, "change", win.Event);
+    return { ok: true };
+  };
+
+  /** Whether an element shows: drawn, and nothing around it hidden. */
+  const shows = (el: any): boolean =>
+    lineOf(el).every((node) => !hidden(node)) &&
+    (!el.checkVisibility || el.checkVisibility() !== false);
+  /** What the page's own content reads, without the lock's words. */
+  const pageText = (): string => {
+    const body = frame ? root : doc.body;
+    if (!body) return "";
+    let text = "";
+    for (let child = body.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 3) text += ` ${child.nodeValue}`;
+      if (child.nodeType !== 1 || ours(child) || hidden(child)) continue;
+      if (["script", "style", "noscript", "template"].indexOf(tagOf(child)) >= 0) continue;
+      text += ` ${textOf(child)}`;
+    }
+    return text;
+  };
+  /** Whether what a wait is for is there now. */
+  const check = (args: any) => {
+    const words = args && args.text ? squash(args.text, 1000) : "";
+    const reads = (text: any) => !words || squash(text, 5000000).indexOf(words) >= 0;
+    const url = pageUrl();
+    if (!args || !args.selector) return { met: !words || reads(pageText()), url };
+    let found: any;
+    try {
+      found = root.querySelectorAll(String(args.selector));
+    } catch {
+      return { error: "bad_selector" };
+    }
+    for (let i = 0; i < found.length; i += 1) {
+      if (!ours(found[i]) && shows(found[i]) && reads(textOf(found[i]))) {
+        return { met: true, url };
+      }
+    }
+    return { met: false, url };
+  };
+
+  const inspect = () => ({ ...viewport() });
+
+  /**
+   * Runs an agent's script with the page's cookies and storage out of its
+   * reach, and answers with what it returned, as text. The rule holds while
+   * the script runs, which is why it may not answer with a promise. It keeps
+   * a script from reading them; the wall that matters is around the tab,
+   * which has none of the person's sessions in the first place.
+   */
+  const evaluate = (run: any) => {
+    if (typeof run !== "function") return { error: "no_script" };
+    const undo: any[] = [];
+    const deny = () => {
+      throw new win.Error("rein keeps cookies and storage from scripts");
+    };
+    const close = (start: any, name: string): boolean => {
+      let owner = start;
+      while (owner && !Object.hasOwn(owner, name)) {
+        owner = Object.getPrototypeOf(owner);
+      }
+      if (!owner) return true;
+      const before = Object.getOwnPropertyDescriptor(owner, name) as PropertyDescriptor;
+      if (!before.configurable) return false;
+      try {
+        Object.defineProperty(owner, name, {
+          configurable: true,
+          enumerable: !!before.enumerable,
+          get: deny,
+          set: deny,
+        });
+      } catch {
+        return false;
+      }
+      undo.push(() => Object.defineProperty(owner, name, before));
+      return true;
+    };
+    const proto = (name: string) => win[name] && win[name].prototype;
+    const doors: [any, string[]][] = [
+      [doc, ["cookie"]],
+      [win, ["localStorage", "sessionStorage", "indexedDB", "caches", "cookieStore", "open"]],
+      [win.navigator, ["credentials", "serviceWorker"]],
+      [proto("Storage"), ["getItem", "setItem", "removeItem", "clear", "key"]],
+      [proto("IDBFactory"), ["open", "databases", "deleteDatabase"]],
+      [proto("CookieStore"), ["get", "getAll", "set", "delete"]],
+      [proto("CacheStorage"), ["open", "match", "keys", "has", "delete"]],
+      // A frame of the page's own site has doors of its own.
+      [proto("HTMLIFrameElement"), ["contentWindow", "contentDocument"]],
+    ];
+    try {
+      for (const [owner, names] of doors) {
+        for (const name of names) if (owner && !close(owner, name)) return { error: "not_guarded" };
+      }
+      const value = run.call(undefined);
+      if (value && typeof value.then === "function") return { error: "promise" };
+      let text: any;
+      if (value && value.nodeType === 1) text = `<${tagOf(value)}> ${selectorOf(value)}`;
+      else if (typeof value === "string") text = value;
+      else if (typeof value === "function" || typeof value === "symbol") text = String(value);
+      else {
+        try {
+          text = JSON.stringify(value, null, 2);
+        } catch {
+          text = String(value);
+        }
+      }
+      text = String(text);
+      const max = 32000;
+      return { ok: true, text: text.slice(0, max), truncated: text.length > max };
+    } catch (caught: any) {
+      return { error: "threw", message: squash((caught && caught.message) || caught, 500) };
+    } finally {
+      for (const back of undo.reverse()) back();
+    }
   };
 
   const layer = (): any => (frame ? root : doc.documentElement);
@@ -530,13 +1362,23 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
   };
 
   const api = {
-    v: 1,
+    v: 2,
     pickStart,
     pickPoll,
     pickCancel,
     snapshot,
     click,
     type: typeInto,
+    press,
+    hover,
+    drag: dragStep,
+    select,
+    scroll,
+    filePart,
+    upload,
+    check,
+    inspect,
+    evaluate,
     lock: setLock,
     frameOf,
     formSent,
@@ -558,6 +1400,15 @@ export type PageMethod =
   | "snapshot"
   | "click"
   | "type"
+  | "press"
+  | "hover"
+  | "drag"
+  | "select"
+  | "scroll"
+  | "filePart"
+  | "upload"
+  | "check"
+  | "inspect"
   | "lock"
   | "frameOf"
   | "formSent";
@@ -575,6 +1426,16 @@ export function pageCall(method: PageMethod, args: unknown = null): string {
   return `(function(){try{var api=(${source})(window,document,document,null);return api[${JSON.stringify(
     method,
   )}](${JSON.stringify(args)});}catch(e){return {error:String(e&&e.message||e)};}})()`;
+}
+
+/**
+ * The text that runs an agent's script (a function body) in a real page,
+ * under the runtime's guard. The script is part of the text, not a string the
+ * page evaluates, so a page's own script policy does not refuse it. One that
+ * does not parse runs nothing at all, and the shell answers with nothing.
+ */
+export function evaluateCall(script: string): string {
+  return `(function(){try{var api=(${pageRuntime.toString()})(window,document,document,null);return api.evaluate(function(){\n${script}\n});}catch(e){return {error:String(e&&e.message||e)};}})()`;
 }
 
 /**

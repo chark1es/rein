@@ -8,6 +8,8 @@
  */
 import { useMemo, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
+import { startCapacitySync } from "@/features/autoMachine/capacityStore";
+import { chooseByRoom } from "@/features/autoMachine/choose";
 import type {
   ClientRequest,
   DirectoryListing,
@@ -417,6 +419,7 @@ export function ensureProjectSync(): void {
   const app = subscribeApp(syncProjects);
   let ready: () => void = () => undefined;
   let started: () => void = () => undefined;
+  let capacities: () => void = () => undefined;
   try {
     ready = onMachineReady((key) => {
       connections.set(key, (connections.get(key) ?? 0) + 1);
@@ -424,6 +427,7 @@ export function ensureProjectSync(): void {
       void loadProjects(key);
     });
     started = onThreadStarted(rememberStartedThread);
+    capacities = startCapacitySync();
   } catch {
     // A test that replaces the app store has no handshakes to hear.
   }
@@ -431,6 +435,7 @@ export function ensureProjectSync(): void {
     app();
     ready();
     started();
+    capacities();
   };
   // Computers that said hello before this started are read now.
   for (const key of projectMachines(getState())) {
@@ -1214,7 +1219,8 @@ export function useAnyProject(): boolean {
 
 /**
  * Starts a new thread in a project, on the computer it belongs on
- * (`newThreadMember`): that computer comes to the front at once and the
+ * (`newThreadMember`, or the one with the most room while the person has
+ * that choice made automatically, `chooseByRoom`): that computer comes to the front at once and the
  * draft offers the project's other computers. A chats folder starts a chat.
  */
 export function startNewThreadIn(group: SidebarProject): void {
@@ -1223,11 +1229,8 @@ export function startNewThreadIn(group: SidebarProject): void {
     return;
   }
   const state = getState();
-  const member = newThreadMember(
-    group,
-    (machine) => sliceFor(machine, state)?.connection.status === "online",
-    state.focus,
-  );
+  const online = (machine: MachineKey) => sliceFor(machine, state)?.connection.status === "online";
+  const member = chooseByRoom(group.members, newThreadMember(group, online, state.focus), online);
   if (!member) return;
   openNewThreadOn(
     { machine: member.machine, host: member.ownHost, workspace: member.path },

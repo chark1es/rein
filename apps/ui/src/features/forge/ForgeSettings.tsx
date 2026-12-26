@@ -43,7 +43,48 @@ function useForgeClient(): ReinClient {
   return useContext(ForgeClientContext) ?? getClient();
 }
 
-const FORGES: ForgeKind[] = ["github", "gitlab", "gitea", "forgejo", "bitbucket", "azure_devops"];
+/** The forges a token connects. Cursor Origin takes none: see its import. */
+const TOKEN_FORGES: ForgeKind[] = [
+  "github",
+  "gitlab",
+  "gitea",
+  "forgejo",
+  "bitbucket",
+  "bitbucket_data_center",
+  "azure_devops",
+  "gitcafe",
+  "tanstack_source",
+];
+
+/**
+ * Forges a computer offers only when its daemon lists them: an older daemon
+ * does not know them, and TanStack Source is a beta its operator turns on.
+ */
+const LISTED_FORGES: ReadonlySet<ForgeKind> = new Set<ForgeKind>([
+  "bitbucket_data_center",
+  "gitcafe",
+  "cursor_origin",
+  "tanstack_source",
+]);
+
+function isOffered(data: ForgeAccounts, forge: ForgeKind): boolean {
+  return !LISTED_FORGES.has(forge) || data.capabilities.some((entry) => entry.forge === forge);
+}
+
+/** The forges whose own CLI can connect an account, and its command. */
+const IMPORT_CLIS: { forge: ForgeKind; cli: string }[] = [
+  { forge: "github", cli: "gh" },
+  { forge: "gitlab", cli: "glab" },
+  { forge: "gitcafe", cli: "cafe" },
+  { forge: "cursor_origin", cli: "origin" },
+  { forge: "tanstack_source", cli: "src" },
+];
+
+const cliOf = (forge: ForgeKind) =>
+  IMPORT_CLIS.find((entry) => entry.forge === forge)?.cli ?? forge;
+
+/** Forges with one address, which the form shows but does not let anyone change. */
+const FIXED_BASE: ReadonlySet<ForgeKind> = new Set<ForgeKind>(["tanstack_source"]);
 
 const DEFAULT_BASE: Record<ForgeKind, string> = {
   github: "https://github.com",
@@ -52,6 +93,10 @@ const DEFAULT_BASE: Record<ForgeKind, string> = {
   forgejo: "https://forgejo.example.com",
   bitbucket: "https://bitbucket.org",
   azure_devops: "https://dev.azure.com",
+  bitbucket_data_center: "https://bitbucket.example.com",
+  gitcafe: "https://git.cafe",
+  cursor_origin: "https://cursor.com/codebase",
+  tanstack_source: "https://source.tanstack.com",
 };
 
 /** OAuth device flow is a GitHub dotcom feature in this build. */
@@ -209,27 +254,50 @@ function AccountsTable({
   );
 }
 
+const CAFE_HOSTS = [DEFAULT_BASE.gitcafe, "https://staging.git.cafe"].map((url) => ({
+  value: url,
+  label: url,
+}));
+
 function AddAccountForm({
+  forge,
+  setForge,
+  cafeBase,
+  setCafeBase,
   onAdded,
   repositories,
+  forges,
 }: {
   onAdded: () => void;
   repositories: ForgeRemote[];
+  forges: ForgeKind[];
+  forge: ForgeKind;
+  setForge: (forge: ForgeKind) => void;
+  cafeBase: string;
+  setCafeBase: (url: string) => void;
 }) {
   const forgeClient = useForgeClient();
   const { t } = useTranslation(["settings", "common"]);
-  const [forge, setForge] = useState<ForgeKind>("github");
-  const [baseUrl, setBaseUrl] = useState(DEFAULT_BASE.github);
+  const [customBase, setBaseUrl] = useState(DEFAULT_BASE.github);
+  const baseUrl = forge === "gitcafe" ? cafeBase : customBase;
   const [username, setUsername] = useState("");
   const [token, setToken] = useState("");
   const [repositoryKey, setRepositoryKey] = useState("");
   const [busy, setBusy] = useState(false);
 
   const changeForge = (next: ForgeKind) => {
-    // Keep a deliberate self-hosted URL, replace a default one.
+    // Keep a deliberate self-hosted URL, replace a default one. A forge with
+    // one address always gets its own.
     setBaseUrl((current) =>
-      current === DEFAULT_BASE[forge] || current.trim() === "" ? DEFAULT_BASE[next] : current,
+      next === "gitcafe" ||
+      FIXED_BASE.has(next) ||
+      current === DEFAULT_BASE[forge] ||
+      current.trim() === ""
+        ? DEFAULT_BASE[next]
+        : current,
     );
+    // A credential typed for one service must not follow a change of host.
+    if (next !== forge) setToken("");
     setForge(next);
   };
 
@@ -315,7 +383,7 @@ function AddAccountForm({
           <ChipSelect
             label={t("forges.add.forge")}
             value={forge}
-            options={FORGES.map((kind) => ({ value: kind, label: forgeLabel(kind) }))}
+            options={forges.map((kind) => ({ value: kind, label: forgeLabel(kind) }))}
             onChange={changeForge}
           />
         </div>
@@ -328,17 +396,37 @@ function AddAccountForm({
               ? t("forges.add.baseUrlAzure")
               : forge === "bitbucket"
                 ? t("forges.add.baseUrlBitbucket")
-                : t("forges.add.baseUrlSelfHosted")}
+                : forge === "bitbucket_data_center"
+                  ? t("forges.add.baseUrlDataCenter")
+                  : forge === "gitcafe"
+                    ? t("forges.add.baseUrlCafe")
+                    : FIXED_BASE.has(forge)
+                      ? t("forges.add.baseUrlFixed", { forge: forgeLabel(forge) })
+                      : t("forges.add.baseUrlSelfHosted")}
           </div>
         </div>
         <div className="ctl">
-          <input
-            className="q-input q-mono"
-            aria-label={t("forges.add.baseUrlLabel")}
-            value={baseUrl}
-            onChange={(event) => setBaseUrl(event.target.value)}
-            placeholder={DEFAULT_BASE[forge]}
-          />
+          {forge === "gitcafe" ? (
+            <ChipSelect
+              label={t("forges.add.baseUrlLabel")}
+              value={cafeBase}
+              options={CAFE_HOSTS}
+              disabled={busy}
+              onChange={(url) => {
+                if (url !== cafeBase) setToken("");
+                setCafeBase(url);
+              }}
+            />
+          ) : (
+            <input
+              className="q-input q-mono"
+              aria-label={t("forges.add.baseUrlLabel")}
+              value={baseUrl}
+              readOnly={FIXED_BASE.has(forge)}
+              onChange={(event) => setBaseUrl(event.target.value)}
+              placeholder={DEFAULT_BASE[forge]}
+            />
+          )}
         </div>
       </div>
       {forge === "bitbucket" ? (
@@ -597,6 +685,9 @@ function ComputerForges({ computer }: { computer: string }) {
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [removing, setRemoving] = useState<ForgeAccount | null>(null);
+  const [tokenForge, setTokenForge] = useState<ForgeKind>("github");
+  // One host per computer, shared by the token form and CLI import.
+  const [cafeBase, setCafeBase] = useState(DEFAULT_BASE.gitcafe);
   const [importForge, setImportForge] = useState<ForgeKind | null>(null);
   const [importing, setImporting] = useState(false);
 
@@ -692,7 +783,10 @@ function ComputerForges({ computer }: { computer: string }) {
   const importCli = async (forge: ForgeKind) => {
     setImporting(true);
     try {
-      const account = await api(forgeClient).importCli(forge, null);
+      const account = await api(forgeClient).importCli(
+        forge,
+        forge === "gitcafe" ? cafeBase : null,
+      );
       pushToast({
         title: t("forges.toast.imported", {
           forge: forgeLabel(forge),
@@ -703,7 +797,7 @@ function ComputerForges({ computer }: { computer: string }) {
       load();
     } catch (cause) {
       pushToast({
-        title: t("forges.toast.importFailed", { cli: forge === "github" ? "gh" : "glab" }),
+        title: t("forges.toast.importFailed", { cli: cliOf(forge) }),
         description: cause instanceof Error ? cause.message : String(cause),
         variant: "error",
       });
@@ -713,6 +807,16 @@ function ComputerForges({ computer }: { computer: string }) {
   };
 
   const deviceFlow = supportsDeviceFlow(data, DEFAULT_BASE.github);
+  const tokenForges = TOKEN_FORGES.filter((forge) => isOffered(data, forge));
+  // The Origin CLI's login serves the whole computer, so it connects once.
+  const importClis = IMPORT_CLIS.filter(
+    ({ forge }) =>
+      isOffered(data, forge) &&
+      !(
+        forge === "cursor_origin" &&
+        data.accounts.some((account) => account.forge === "cursor_origin")
+      ),
+  );
 
   return (
     <>
@@ -739,37 +843,49 @@ function ComputerForges({ computer }: { computer: string }) {
         )}
       </div>
 
-      <AddAccountForm onAdded={load} repositories={repositories} />
+      <AddAccountForm
+        forge={tokenForge}
+        setForge={setTokenForge}
+        cafeBase={cafeBase}
+        setCafeBase={setCafeBase}
+        onAdded={load}
+        repositories={repositories}
+        forges={tokenForges}
+      />
 
       <div className="q-group">
         <h2>{t("forges.import.title")}</h2>
         <div className="q-field q-field-auto">
           <div className="lab">
-            <div className="s">
-              <Trans
-                t={t}
-                i18nKey="forges.import.hint"
-                components={{ code: <span className="q-mono" /> }}
-              />
-            </div>
+            <div className="s">{t("forges.import.hint")}</div>
+            {importClis.some(({ forge }) => forge === "cursor_origin") ? (
+              <div className="s">{t("forges.import.originHint")}</div>
+            ) : null}
           </div>
-          <div className="ctl">
-            <button
-              type="button"
-              className="q-btn secondary"
-              disabled={importing}
-              onClick={() => setImportForge("github")}
-            >
-              {t("forges.import.fromGh")}
-            </button>
-            <button
-              type="button"
-              className="q-btn secondary"
-              disabled={importing}
-              onClick={() => setImportForge("gitlab")}
-            >
-              {t("forges.import.fromGlab")}
-            </button>
+          <div className="ctl flex-wrap">
+            {importClis.map(({ forge, cli }) => (
+              <span key={forge} className="inline-flex items-center gap-2">
+                {forge === "gitcafe" && tokenForge !== "gitcafe" ? (
+                  <ChipSelect
+                    label={t("forges.import.cafeHost")}
+                    value={cafeBase}
+                    options={CAFE_HOSTS}
+                    onChange={setCafeBase}
+                    disabled={importing}
+                  />
+                ) : null}
+                <button
+                  type="button"
+                  className="q-btn secondary"
+                  disabled={importing}
+                  onClick={() => setImportForge(forge)}
+                >
+                  {forge === "cursor_origin"
+                    ? t("forges.import.connectOrigin")
+                    : t("forges.import.from", { cli })}
+                </button>
+              </span>
+            ))}
           </div>
         </div>
       </div>
@@ -784,7 +900,13 @@ function ComputerForges({ computer }: { computer: string }) {
       <ConfirmDialog
         open={removing !== null}
         title={t("forges.remove.title", { forge: removing ? forgeLabel(removing.forge) : "" })}
-        description={removing ? t("forges.remove.description", { url: removing.base_url }) : ""}
+        description={
+          removing
+            ? removing.source === "origin_cli"
+              ? t("forges.remove.originDescription")
+              : t("forges.remove.description", { url: removing.base_url })
+            : ""
+        }
         confirmLabel={t("forges.remove.button")}
         onOpenChange={(open) => {
           if (!open) setRemoving(null);
@@ -797,15 +919,25 @@ function ComputerForges({ computer }: { computer: string }) {
 
       <ConfirmDialog
         open={importForge !== null}
-        title={t("forges.import.confirmTitle", { cli: importForge === "github" ? "gh" : "glab" })}
-        description={
-          importForge
-            ? t("forges.import.confirmDescription", {
-                cli: importForge === "github" ? "gh" : "glab",
-              })
-            : ""
+        title={
+          importForge === "cursor_origin"
+            ? t("forges.import.originTitle")
+            : importForge === "gitcafe"
+              ? t("forges.import.cafeTitle", { host: cafeBase })
+              : t("forges.import.confirmTitle", { cli: importForge ? cliOf(importForge) : "" })
         }
-        confirmLabel={t("forges.import.confirmButton")}
+        description={
+          importForge === "cursor_origin"
+            ? t("forges.import.originDescription")
+            : importForge
+              ? t("forges.import.confirmDescription", { cli: cliOf(importForge) })
+              : ""
+        }
+        confirmLabel={
+          importForge === "cursor_origin"
+            ? t("forges.import.connectOrigin")
+            : t("forges.import.confirmButton")
+        }
         onOpenChange={(open) => {
           if (!open) setImportForge(null);
         }}

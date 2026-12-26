@@ -3,12 +3,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { request, client } = vi.hoisted(() => {
+const { request, client, app } = vi.hoisted(() => {
   const request = vi.fn();
   // One client, as the app keeps: a computer without the device hub, so
   // Labs shows no Devices group (ADR-153).
   return {
     request,
+    /** The computer in front's policy: none unless a test sets one. */
+    app: { managedPolicy: null as { organization: string; locked_settings: string[] } | null },
     client: {
       request,
       devices: null,
@@ -17,6 +19,8 @@ const { request, client } = vi.hoisted(() => {
       onDevicesSwitchesChanged: () => () => undefined,
       onSessionEnd: () => () => undefined,
       onBrowserAgentChanged: () => () => undefined,
+      // The computer's own browser (ADR-280): this one has none.
+      onServerBrowserChanged: () => () => undefined,
       // The agent browser switch reads its setting again on every reconnect.
       onReady: () => () => undefined,
     },
@@ -37,7 +41,11 @@ vi.mock("@/lib/store/appStore", () => ({
   sliceFor: () => undefined,
   clientFor: () => null,
   useApp: (selector: (state: unknown) => unknown) =>
-    selector({ connection: { status: "online" }, localHostId: "atlas" }),
+    selector({
+      connection: { status: "online" },
+      localHostId: "atlas",
+      managedPolicy: app.managedPolicy,
+    }),
 }));
 
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
@@ -53,6 +61,7 @@ import { resetGuestStoreForTests } from "./guestStore";
 await ensureNamespaces(["memory", "settings"]);
 
 beforeEach(() => {
+  app.managedPolicy = null;
   resetGuestStoreForTests();
   resetAccessStore();
   resetRewindSettingsForTests();
@@ -226,6 +235,23 @@ describe("Settings → Labs", () => {
       expect(screen.getByRole("switch", { name }).getAttribute("aria-checked")).toBe("true"),
     );
     expect(request).toHaveBeenCalledWith({ type: "set_compaction_checkpoints", enabled: true });
+  });
+
+  it("shows the fork pull request switch as an administrator locked it", async () => {
+    app.managedPolicy = { organization: "Acme", locked_settings: ["git.forkPullRequests"] };
+    const fallback = request.getMockImplementation();
+    request.mockImplementation((body: { type: string }) =>
+      body.type === "get_git_settings"
+        ? Promise.resolve({ type: "git_settings", settings: { fork_prs: true } })
+        : fallback?.(body),
+    );
+    render(<GuestSettingsForm />);
+    const toggle = (await screen.findByRole("switch", {
+      name: "Open fork pull requests in the main project",
+    })) as HTMLButtonElement;
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+    expect(toggle.disabled).toBe(true);
+    expect(screen.getByText("Managed by Acme")).toBeTruthy();
   });
 
   it("keeps fork pull requests in the main project off by default and turns them on", async () => {

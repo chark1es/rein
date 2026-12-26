@@ -9,7 +9,8 @@ use std::sync::Arc;
 use rein_protocol::HarnessKind;
 
 use crate::{
-    AntigravityHarness, ClaudeCodeHarness, CodexHarness, Harness, HarnessInstall, OpenCodeHarness,
+    AntigravityHarness, ClaudeCodeHarness, CodexHarness, Harness, HarnessInstall, ManagedPrograms,
+    OpenCodeHarness,
 };
 
 /// Returns one adapter instance per built-in harness.
@@ -17,11 +18,30 @@ use crate::{
 /// Detected installs are resolved lazily by [`Harness::detect`], so the
 /// registry is cheap to build at daemon start even when nothing is installed.
 pub fn builtin_adapters() -> Vec<Arc<dyn Harness>> {
+    builtin_adapters_with(&ManagedPrograms::new())
+}
+
+/// [`builtin_adapters`], where a harness with a program in `managed` starts
+/// that program and never looks for another.
+pub fn builtin_adapters_with(managed: &ManagedPrograms) -> Vec<Arc<dyn Harness>> {
+    let program = |kind| managed.get(&kind).cloned();
     vec![
-        Arc::new(ClaudeCodeHarness::new()),
-        Arc::new(CodexHarness::new()),
-        Arc::new(OpenCodeHarness::new()),
-        Arc::new(AntigravityHarness::new()),
+        Arc::new(program(HarnessKind::ClaudeCode).map_or_else(
+            ClaudeCodeHarness::new,
+            ClaudeCodeHarness::with_managed_program,
+        )),
+        Arc::new(
+            program(HarnessKind::Codex)
+                .map_or_else(CodexHarness::new, CodexHarness::with_managed_program),
+        ),
+        Arc::new(
+            program(HarnessKind::Opencode)
+                .map_or_else(OpenCodeHarness::new, OpenCodeHarness::with_managed_program),
+        ),
+        Arc::new(program(HarnessKind::Antigravity).map_or_else(
+            AntigravityHarness::new,
+            AntigravityHarness::with_managed_program,
+        )),
     ]
 }
 
@@ -105,5 +125,35 @@ mod tests {
             .get(HarnessKind::Opencode)
             .expect("opencode adapter");
         assert_eq!(adapter.kind(), HarnessKind::Opencode);
+    }
+
+    #[test]
+    fn a_pinned_program_reaches_its_own_adapter_only() {
+        // Never there, so nothing on this machine is started.
+        let path = if cfg!(windows) {
+            r"C:\rein-test-missing\cli.exe"
+        } else {
+            "/rein-test-missing/cli"
+        };
+        for kind in [
+            HarnessKind::ClaudeCode,
+            HarnessKind::Codex,
+            HarnessKind::Opencode,
+            HarnessKind::Antigravity,
+        ] {
+            let program =
+                crate::HarnessProgram::managed(kind, path, Vec::new(), Default::default())
+                    .expect("a valid pin");
+            let managed = ManagedPrograms::from([(kind, program.clone())]);
+            for adapter in builtin_adapters_with(&managed) {
+                if adapter.kind() == kind {
+                    assert_eq!(adapter.managed_program(), Some(&program));
+                    assert_eq!(adapter.detect(), None, "{kind:?} used another copy");
+                    assert_eq!(adapter.detect_install(), crate::Detection::Missing);
+                } else {
+                    assert_eq!(adapter.managed_program(), None);
+                }
+            }
+        }
     }
 }

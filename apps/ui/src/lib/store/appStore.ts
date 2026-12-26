@@ -37,6 +37,7 @@ import type {
   HostSummary,
   LimitStatus,
   MachineColor,
+  ManagedPolicySummary,
   ProtoError,
   QueueAction,
   QueuedMessage,
@@ -68,11 +69,12 @@ import type {
 } from "@/lib/client/types";
 import { drafts, moveLocalThreadDraft } from "@/lib/drafts";
 import { type HostSwitches, onHostSwitchNews, withConnectSwitches } from "@/lib/host-switch";
-import { i18n } from "@/lib/i18n";
+import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { isLegacySummary, isSettled, partitionThreads, withDrop } from "@/lib/inbox";
+import { isArchived, isLegacySummary, isSettled, partitionThreads, withDrop } from "@/lib/inbox";
 import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
+import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
 import { tellComputerNamed } from "@/lib/store/computerNamed";
@@ -381,6 +383,8 @@ export type AppState = {
   threadsError: ProtoError | null;
   lastSyncAt: number | null;
   serverVersion: string | null;
+  /** The administrator's policy on the connected computer; `null` without one. */
+  managedPolicy?: ManagedPolicySummary | null;
   /**
    * How another rein can update the connected machine (ADR-095); `null`
    * before the handshake and for an older daemon.
@@ -474,6 +478,7 @@ export const SLICE_KEYS = [
   "threadsError",
   "lastSyncAt",
   "serverVersion",
+  "managedPolicy",
   "selfUpdate",
   "selfUpdateAt",
   "localHostId",
@@ -557,6 +562,7 @@ function createInitialState(): AppState {
     threadsError: null,
     lastSyncAt: null,
     serverVersion: null,
+    managedPolicy: null,
     selfUpdate: null,
     selfUpdateAt: null,
     localHostId: null,
@@ -716,6 +722,13 @@ export function navigate(
   route: Route,
   options: { keepNewThread?: boolean; replace?: boolean } = {},
 ): void {
+  // The IDE route names no thread. A conversation window has only its
+  // thread's own IDE view, which keeps the thread in the address.
+  if (route.kind === "ide" && isConversationWindow()) {
+    setUi({ paletteOpen: false });
+    if (getState().ui.route.kind === "thread") setView("ide");
+    return;
+  }
   // `replace` rewrites the current history entry, so Back does not return to
   // a screen that has finished its job (Add a computer once a computer is set).
   if (options.replace) replaceRoute(route);
@@ -1383,8 +1396,18 @@ function sameNewThreadTarget(a: NewThreadTarget | null, b: NewThreadTarget | nul
  * front first, at once and reading nothing again; one whose computer is no
  * longer connected is refused (false), never opened on whichever computer
  * happens to be in front.
+ *
+ * A window that shows one conversation has no place for a draft: it is
+ * refused there too, and a notice says where new threads start.
  */
 export function openNewThread(preset?: NewThreadTarget): boolean {
+  if (isConversationWindow()) {
+    setUi({ paletteOpen: false });
+    void translateNamespace("navigation", "window.noDraft")
+      .then((title) => pushToast({ variant: "info", title }))
+      .catch(() => undefined);
+    return false;
+  }
   if (!preset) {
     // The chooser lists every connected computer's projects (ADR-134): the
     // computer is chosen with the project, so nothing moves to the front
@@ -2918,6 +2941,7 @@ function readyFields(
   return {
     ...hostsFrom(state, info.hosts, info.daemonMachineId),
     serverVersion: info.serverVersion,
+    managedPolicy: info.managedPolicy ?? null,
     selfUpdate: info.selfUpdate,
     selfUpdateAt: Date.now(),
     localHostId: info.localHostId,
@@ -5131,6 +5155,8 @@ export function summaryAfter(summary: ThreadSummary, event: Event): ThreadSummar
 export type ThreadActionKind =
   | "settle"
   | "unsettle"
+  | "archive"
+  | "unarchive"
   | "pin"
   | "unpin"
   | "snooze"
@@ -5179,6 +5205,8 @@ async function runThreadAction(
         | "rename_thread"
         | "settle_thread"
         | "unsettle_thread"
+        | "archive_thread"
+        | "unarchive_thread"
         | "pin_thread"
         | "unpin_thread"
         | "reorder_active_thread"
@@ -5197,7 +5225,9 @@ async function runThreadAction(
   const placement =
     (body.type === "set_thread_tab" && isPlacementMove(body.tab)) ||
     body.type === "settle_thread" ||
-    body.type === "unsettle_thread";
+    body.type === "unsettle_thread" ||
+    body.type === "archive_thread" ||
+    body.type === "unarchive_thread";
   // A row of another computer is acted on through that computer's own
   // connection, by its own id (ADR-115); the computer in front stays. What
   // is in flight is marked on that computer too, under its own id, and
@@ -5276,6 +5306,10 @@ setUndoNoticeView({
     if (!notice) return;
     undoToast = pushToast({
       title: i18n.t(`shell:undo.${notice.action}`, { count: notice.count }),
+      // No list shows an archived thread, so its notice says where it went.
+      ...(notice.action === "archived"
+        ? { description: i18n.t("shell:undo.archivedWhere", { count: notice.count }) }
+        : {}),
       variant: "info",
       ttlMs: UNDO_WINDOW_MS,
       action: {
@@ -5305,6 +5339,17 @@ export function threadLifecycleSupported(state: AppState = getState()): boolean 
 export function threadLifecycleFor(id: string, state: AppState = getState()): boolean {
   const slice = sliceFor(threadTarget(id, state).key, state);
   return slice !== undefined && slice.threadLifecycle >= 2;
+}
+
+/** Whether a thread's own computer can archive it (`thread_lifecycle` 6, ADR-250). */
+export function threadArchiveFor(id: string, state: AppState = getState()): boolean {
+  const slice = sliceFor(threadTarget(id, state).key, state);
+  return slice !== undefined && slice.threadLifecycle >= 6;
+}
+
+/** Whether any connected computer can archive, for a page that lists every computer's threads. */
+export function anyThreadArchive(state: AppState = getState()): boolean {
+  return [state, ...Object.values(state.elsewhere)].some((slice) => slice.threadLifecycle >= 6);
 }
 
 /**
@@ -5409,6 +5454,7 @@ async function sendPin(
   dropThreadUndo("pin", threadId);
   dropThreadUndo("settle", threadId);
   dropThreadUndo("snooze", threadId);
+  dropThreadUndo("archive", threadId);
   if (!threadLifecycleFor(threadId)) {
     return runThreadAction(
       threadId,
@@ -5447,6 +5493,7 @@ async function sendUnsettle(
   report?: ActionReport,
 ): Promise<boolean> {
   dropThreadUndo("settle", threadId);
+  dropThreadUndo("archive", threadId);
   if (!threadLifecycleFor(threadId)) {
     return runThreadAction(
       threadId,
@@ -5788,6 +5835,7 @@ async function sendSettle(
   // An older unpin or snooze Undo would re-pin or re-snooze, which un-settles.
   dropThreadUndo("pin", threadId);
   dropThreadUndo("snooze", threadId);
+  dropThreadUndo("archive", threadId);
   const claim = claimThreadUndo("settle", threadId);
   const ok = threadLifecycleFor(threadId)
     ? await runThreadAction(
@@ -5814,11 +5862,37 @@ export async function unsettleThread(threadId: ThreadId): Promise<boolean> {
   return sendUnsettle(threadId);
 }
 
-/** Settles an unsettled thread; un-settles a settled one (T3's Settle shortcut). */
+/** Archives a thread and says where it went, with an Undo that restores it (ADR-250). */
+export async function archiveThread(threadId: ThreadId): Promise<boolean> {
+  const fixed = fixedThreadId(threadId);
+  // An older Undo would place the thread, which takes it out of the archive.
+  for (const kind of ["settle", "pin", "snooze"] as const) dropThreadUndo(kind, threadId);
+  const claim = claimThreadUndo("archive", threadId);
+  const ok = await runThreadAction(threadId, "archive", {
+    type: "archive_thread",
+    thread_id: threadId,
+  });
+  if (ok) showUndoNotice({ action: "archived", claim, undo: () => unarchiveThread(fixed) });
+  else claim.finish();
+  return ok;
+}
+
+/** Restores an archived thread to Active, or to Settled if it was settled before. */
+export function unarchiveThread(threadId: ThreadId): Promise<boolean> {
+  dropThreadUndo("archive", threadId);
+  return runThreadAction(threadId, "unarchive", { type: "unarchive_thread", thread_id: threadId });
+}
+
+/**
+ * Settles an unsettled thread; un-settles a settled one (T3's Settle shortcut).
+ * An archived thread is settled too, but un-settling it would forget that it
+ * was settled before the archive, so it is restored instead (ADR-250).
+ */
 export function toggleSettle(threadId: ThreadId): void {
   const summary = summaryOf(threadId);
   if (!summary) return;
-  if (isSettled(summary)) void unsettleThread(threadId);
+  if (isArchived(summary)) void unarchiveThread(threadId);
+  else if (isSettled(summary)) void unsettleThread(threadId);
   else void settleThread(threadId);
 }
 

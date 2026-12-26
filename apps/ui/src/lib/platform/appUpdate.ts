@@ -48,6 +48,12 @@ export type AppUpdateState = {
   autoCheck: boolean;
   /** An install of this version ran, but the app relaunched on the old one. */
   notAppliedVersion: string | null;
+  /** The administrator who decides how this app updates, when one does. */
+  managedBy?: string | null;
+  /** That administrator also decides `autoCheck`. */
+  autoCheckLocked?: boolean;
+  /** The administrator's policy could not be read, so updates are off. */
+  policyUnreadable?: boolean;
   /**
    * Goes up by one with every change in the shell. Events and command replies
    * can arrive out of order; the view keeps the highest it has seen.

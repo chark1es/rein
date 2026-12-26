@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { type DeviceStream, watchDevice } from "@/features/devices/deviceStream";
 import {
   emulatorConfirmed,
@@ -15,6 +15,7 @@ import type {
   Event,
   ResponseBody,
   ServerFrame,
+  SubagentLaunch,
   ThreadFilter,
   Topic,
 } from "@/gen";
@@ -31,6 +32,7 @@ import {
   neverDispatched,
   outcomeUnknown,
   ReinClient,
+  type ResponseOf,
 } from "./client";
 import { diagnoseConnection } from "./connectionStatus";
 import { clientSource, errorWords, ReinRequestError } from "./errors";
@@ -1171,6 +1173,97 @@ describe("ReinClient", () => {
     }
   });
 
+  it("follows the phone widgets, and asks no older daemon for them (ADR-260)", async () => {
+    const run = async (supported: boolean) => {
+      const { client, transports } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "home_widgets") {
+              reply({ type: "home_widgets", view: { revision: 1, widgets: [] } });
+              return true;
+            }
+            if (frame.body.type !== "hello") return false;
+            reply({
+              type: "hello",
+              protocol_version: 1,
+              server_version: "2.10.0",
+              device_id: "dev_test",
+              daemon_machine_id: null,
+              local_host: "host_test",
+              hosts: [],
+              daemon_timezone: "UTC",
+              ...(supported ? { home_widgets: true } : {}),
+            });
+            return true;
+          }),
+      );
+      const heard: number[] = [];
+      client.onHomeWidgets((view) => heard.push(view.revision));
+      client.start();
+      await settle();
+      const answer = await client
+        .request({ type: "home_widgets", request: { type: "list" } })
+        .catch((caught: unknown) => caught);
+      transports[0]?.frame({ kind: "home_widgets_changed", view: { revision: 2, widgets: [] } });
+      client.stop();
+      return { answer, heard };
+    };
+    const current = await run(true);
+    expect(current.answer).toEqual({ type: "home_widgets", view: { revision: 1, widgets: [] } });
+    expect(current.heard).toEqual([2]);
+    const older = await run(false);
+    expect(clientSource((older.answer as ReinRequestError).proto)?.kind).toBe(
+      "homeWidgetsUnsupported",
+    );
+  });
+
+  it("offers the app's look only to a daemon whose agents may ask about it", async () => {
+    for (const supported of [false, true]) {
+      const { client, transports } = harness(() => {
+        const transport = new FakeTransport((frame, reply) => {
+          if (frame.body.type !== "app_appearance") return false;
+          reply({ type: "ack" });
+          return true;
+        });
+        if (supported) transport.hello = { app_appearance: true };
+        return transport;
+      });
+      client.start();
+      await settle();
+      expect(client.appAppearance).toBe(supported);
+      const answer = await client
+        .request({ type: "app_appearance", request: { type: "host", active: true, version: 1 } })
+        .catch((caught: unknown) => caught);
+      const sent = (transports[0]?.sent ?? []).filter(
+        (frame) => frame.body.type === "app_appearance",
+      );
+      expect(sent).toHaveLength(supported ? 1 : 0);
+      if (supported) {
+        expect(answer).toEqual({ type: "ack" });
+      } else {
+        expect(answer).toBeInstanceOf(ReinRequestError);
+        expect(clientSource((answer as ReinRequestError).proto)?.kind).toBe(
+          "appAppearanceUnsupported",
+        );
+      }
+      client.stop();
+    }
+  });
+
+  // Checked by the type checker: a request missing from the table reads as `ack`.
+  it("types capacity, forge and issue tracker answers as the daemon sends them", () => {
+    type Answer<T extends ClientRequest["type"]> = ResponseOf<T>["type"];
+    expectTypeOf<Answer<"get_machine_capacity">>().toEqualTypeOf<"machine_capacity">();
+    expectTypeOf<Answer<"forge_get_pr_stack">>().toEqualTypeOf<"forge_pr_stack">();
+    expectTypeOf<Answer<"forge_merge_pr_stack">>().toEqualTypeOf<"forge_pr_stack_changed">();
+    expectTypeOf<Answer<"forge_create_issue">>().toEqualTypeOf<"forge_issue">();
+    expectTypeOf<Answer<"delete_issue_filter">>().toEqualTypeOf<"issue_filters">();
+    expectTypeOf<Answer<"jira_connect">>().toEqualTypeOf<"jira_accounts">();
+    expectTypeOf<Answer<"jira_transition_issue">>().toEqualTypeOf<"jira_issue">();
+    expectTypeOf<Answer<"jira_remove_account">>().toEqualTypeOf<"ack">();
+    expectTypeOf<Answer<"app_appearance">>().toEqualTypeOf<"ack">();
+  });
+
   it("never sends a colour picked during a slow hello to a daemon that cannot keep one (ADR-150)", async () => {
     const hellos: Reply[] = [];
     const { client, transports } = harness(
@@ -1317,6 +1410,79 @@ describe("ReinClient", () => {
     const deletes = (transports[0]?.sent ?? []).filter((frame) => frame.body.type === "fs_delete");
     expect(deletes.map((frame) => (frame.body as { path: string }).path)).toEqual(["b.ts"]);
     client.stop();
+  });
+
+  it("never sends a delegation's limits to a daemon that would ignore them", async () => {
+    const spawn = (launch?: SubagentLaunch) =>
+      ({
+        type: "subagent",
+        request: {
+          type: "spawn_subagent",
+          request: {
+            parent_thread: "th_a",
+            task: "look into it",
+            harness: null,
+            host: null,
+            model: null,
+            isolation: "shared",
+            context: { kind: "none" },
+            budget: { max_turns: null, max_wall_time_secs: null, max_tokens: null },
+            ...(launch ? { launch } : {}),
+          },
+        },
+      }) as const;
+    for (const supported of [false, true]) {
+      const { client, transports } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "test",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "UTC",
+                ...(supported ? { subagent_launch: true } : {}),
+              });
+              return true;
+            }
+            if (frame.body.type !== "subagent") return false;
+            reply({ type: "ack" });
+            return true;
+          }),
+      );
+      client.start();
+      await settle();
+      expect(client.subagentLaunch).toBe(supported);
+      const limited: SubagentLaunch[] = [
+        { mode: "approval_required" },
+        { plan: true },
+        { title: "Audit" },
+        { role: "reviewer" },
+        { agent_id: "deepseek" },
+      ];
+      for (const launch of limited) {
+        const answer = client.request(spawn(launch)).catch((caught: unknown) => caught);
+        if (supported) {
+          await expect(answer).resolves.toEqual({ type: "ack" });
+        } else {
+          const error = await answer;
+          expect(error).toBeInstanceOf(ReinRequestError);
+          expect(clientSource((error as ReinRequestError).proto)?.kind).toBe(
+            "subagentLaunchUnsupported",
+          );
+        }
+      }
+      // A plain delegation, or one that only names itself, goes anywhere.
+      await client.request(spawn());
+      await client.request(spawn({ request_id: "req-1" }));
+      const sent = (transports[0]?.sent ?? []).filter((frame) => frame.body.type === "subagent");
+      expect(sent).toHaveLength(supported ? limited.length + 2 : 2);
+      client.stop();
+    }
   });
 
   it("never sends the MCP editor's create or update to a daemon that cannot parse them", async () => {

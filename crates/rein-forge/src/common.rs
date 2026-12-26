@@ -279,6 +279,17 @@ pub fn finish_checks(
     }
 }
 
+/// The one state a pull request row shows for its reviewers' decisions.
+pub(crate) fn aggregate_review(
+    reviews: &[rein_protocol::ForgeReview],
+) -> rein_protocol::ForgeReviewState {
+    use rein_protocol::ForgeReviewState::{Approved, ChangesRequested, Commented, Pending};
+    [ChangesRequested, Approved, Commented]
+        .into_iter()
+        .find(|state| reviews.iter().any(|review| review.state == *state))
+        .unwrap_or(Pending)
+}
+
 /// Splits a commit message into its title and the rest.
 pub fn split_message(message: &str) -> (String, Option<String>) {
     let message = message.trim_end();
@@ -644,6 +655,9 @@ pub fn github_check_status(status: &str, conclusion: Option<&str>) -> ForgeCheck
     match status {
         "queued" => ForgeCheckStatus::Queued,
         "in_progress" => ForgeCheckStatus::InProgress,
+        // Held by a deployment protection rule until someone approves it.
+        "waiting" => ForgeCheckStatus::ActionRequired,
+        "requested" => ForgeCheckStatus::Queued,
         "completed" => ForgeCheckStatus::Unknown,
         "pending" => ForgeCheckStatus::Queued,
         "success" => ForgeCheckStatus::Success,

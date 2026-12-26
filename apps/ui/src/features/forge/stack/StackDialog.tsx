@@ -1,0 +1,310 @@
+import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import { ChipSelect } from "@/components/common/ChipSelect";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Radio, RadioGroup } from "@/components/ui/radio-group";
+import type {
+  ForgeMergeMethod,
+  ForgePrLifecycle,
+  ForgePrStack,
+  ForgeStackLayer,
+  ForgeStackOutcome,
+} from "@/gen";
+import { joinSentences } from "@/lib/i18n/sentences";
+import { pushToast } from "@/lib/store/appStore";
+import { usePrApi } from "../route/usePrRoute";
+import { shortSha } from "../store";
+import { mergePath, pinsOf, stackMethods } from "./model";
+
+/**
+ * Asks before a change to several pull requests, then says what became of each.
+ *
+ * It lists the exact commits it will act on and sends them along. Closing it
+ * does not stop a change that is running; the result then comes as a toast.
+ */
+export function StackDialog({
+  open,
+  action,
+  stack,
+  number,
+  accountId,
+  onOpenChange,
+  onSettled,
+}: {
+  open: boolean;
+  action: "restack" | "merge";
+  stack: ForgePrStack;
+  number: number;
+  accountId: string | null;
+  onOpenChange: (open: boolean) => void;
+  /** The change ended, well or not, so what the page shows may be old. */
+  onSettled: () => void;
+}) {
+  const { t } = useTranslation(["pullRequests", "common"]);
+  const api = usePrApi();
+  const path = mergePath(stack, number);
+  const [through, setThrough] = useState(number);
+  const [picked, setPicked] = useState<ForgeMergeMethod | null>(null);
+  const [rules, setRules] = useState<ForgePrLifecycle | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [outcome, setOutcome] = useState<ForgeStackOutcome | null>(null);
+  const visible = useRef(open);
+  visible.current = open;
+  useEffect(
+    () => () => {
+      visible.current = false;
+    },
+    [],
+  );
+  const bottom = stack.layers[0]?.number;
+
+  // Each opening asks a new question about the stack it was opened with.
+  useEffect(() => {
+    if (!open) return;
+    void stack;
+    setThrough(number);
+    setError(null);
+    setOutcome(null);
+  }, [open, stack, number]);
+
+  // Only the bottom layer merges into the branch whose rules count.
+  useEffect(() => {
+    if (!open || action !== "merge" || bottom === undefined) return;
+    let cancelled = false;
+    setRules(null);
+    api()
+      .prLifecycle(stack.repo, bottom, accountId)
+      .then((next) => {
+        if (!cancelled) setRules(next);
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, open, action, stack.repo, bottom, accountId]);
+
+  const merging = action === "merge";
+  const taken = merging
+    ? path.slice(0, path.findIndex((layer) => layer.number === through) + 1)
+    : stack.layers;
+  const methods = stackMethods(rules?.merge_methods ?? [], taken.length);
+  const wanted = picked ?? rules?.default_merge_method ?? null;
+  const method = wanted && methods.includes(wanted) ? wanted : (methods[0] ?? null);
+  const draft = merging ? taken.find((layer) => layer.draft) : undefined;
+  const base = stack.base_branch;
+
+  const blocked = !merging
+    ? null
+    : draft
+      ? t("stack.ask.draft", { number: draft.number })
+      : rules?.merge_queue
+        ? t("stack.ask.queue", { base })
+        : rules && methods.length === 0
+          ? t("stack.ask.noMethod")
+          : null;
+  const ready = !merging || (rules !== null && method !== null && blocked === null);
+
+  const run = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const pins = pinsOf(taken);
+      let done: ForgeStackOutcome;
+      if (merging) {
+        if (!method) return;
+        done = await api().mergePrStack(stack.repo, accountId, base, pins, method);
+      } else {
+        done = await api().restackPrs(stack.repo, number, accountId, base, pins);
+      }
+      setOutcome(done);
+      if (!visible.current) {
+        pushToast({
+          title: resultTitle(done),
+          ...(done.complete ? {} : { description: joinSentences(problems(done)) }),
+          variant: done.complete ? "success" : "error",
+        });
+      }
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      setError(message);
+      if (!visible.current) {
+        pushToast({ title: t("stack.failed"), description: message, variant: "error" });
+      }
+    } finally {
+      setBusy(false);
+      onSettled();
+    }
+  };
+
+  const resultTitle = (done: ForgeStackOutcome) =>
+    done.complete ? t(`stack.result.${done.action}`) : t(`stack.result.${done.action}Partly`);
+
+  const confirm = merging
+    ? t("stack.ask.mergeConfirm", { count: taken.length })
+    : t("stack.ask.restackConfirm");
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>
+            {outcome
+              ? resultTitle(outcome)
+              : merging
+                ? t("stack.ask.merge", { base })
+                : t("stack.ask.restack", { base })}
+          </DialogTitle>
+          <DialogDescription>
+            {outcome
+              ? outcome.complete
+                ? t("stack.result.completeBody")
+                : t("stack.result.partlyBody")
+              : merging
+                ? t("stack.ask.mergeBody", { base })
+                : t("stack.ask.restackBody")}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody>
+          {outcome ? (
+            <Result outcome={outcome} layers={stack.layers} />
+          ) : merging ? (
+            <>
+              <RadioGroup
+                aria-label={t("stack.ask.through")}
+                value={String(through)}
+                disabled={busy}
+                onValueChange={(value) => {
+                  if (value) setThrough(Number(value));
+                }}
+              >
+                {path.map((layer) => (
+                  // biome-ignore lint/a11y/noLabelWithoutControl: the radio is the control
+                  <label key={layer.number} className="q-pr-layer">
+                    <Radio
+                      value={String(layer.number)}
+                      aria-label={`#${layer.number} ${layer.title}`}
+                    />
+                    <LayerLine
+                      layer={layer}
+                      note={
+                        taken.includes(layer) ? t("stack.ask.merges") : t("stack.ask.staysOpen")
+                      }
+                    />
+                  </label>
+                ))}
+              </RadioGroup>
+              {methods.length > 0 && method ? (
+                <div className="q-pr-stack-method">
+                  <ChipSelect
+                    label={t("actions.chooseMethod")}
+                    value={method}
+                    disabled={busy}
+                    options={methods.map((item) => ({
+                      value: item,
+                      label: t(`actions.method.${item}`),
+                    }))}
+                    onChange={setPicked}
+                  />
+                </div>
+              ) : null}
+              {blocked ? <p className="q-pr-stack-why">{blocked}</p> : null}
+            </>
+          ) : (
+            <ul className="q-pr-layers">
+              {taken.map((layer) => (
+                <li key={layer.number} className="q-pr-layer">
+                  <LayerLine layer={layer} />
+                </li>
+              ))}
+            </ul>
+          )}
+          {error ? (
+            <p className="q-pr-stack-why" role="alert">
+              {error}
+            </p>
+          ) : null}
+          {busy ? (
+            <p className="q-muted q-pr-stack-wait" role="status">
+              {t("stack.ask.running")}
+            </p>
+          ) : null}
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            {outcome || busy ? t("common:close") : t("common:cancel")}
+          </Button>
+          {outcome ? null : (
+            // After a refusal the pins are old, so the question starts over.
+            <Button disabled={busy || !ready || error !== null} onClick={() => void run()}>
+              {confirm}
+            </Button>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function LayerLine({ layer, note }: { layer: ForgeStackLayer; note?: string }) {
+  return (
+    <span className="q-pr-layer-text">
+      <span>
+        #{layer.number} {layer.title}
+      </span>
+      <span className="q-muted">
+        <span className="mono">{layer.head_branch}</span>{" "}
+        <span className="mono">{shortSha(layer.head_sha)}</span>
+        {note ? <> · {note}</> : null}
+      </span>
+    </span>
+  );
+}
+
+function Result({ outcome, layers }: { outcome: ForgeStackOutcome; layers: ForgeStackLayer[] }) {
+  const { t } = useTranslation("pullRequests");
+  return (
+    <>
+      <ul className="q-pr-layers">
+        {outcome.steps.map((step) => (
+          <li key={step.number} className="q-pr-layer" data-status={step.status}>
+            <span className="q-pr-layer-text">
+              <span>
+                #{step.number} {layers.find((layer) => layer.number === step.number)?.title}
+              </span>
+              <span className="q-pr-layer-status">
+                {step.status === "done"
+                  ? t(`stack.status.${outcome.action}`)
+                  : t(`stack.status.${step.status}`)}
+                {step.commit ? <span className="mono"> {shortSha(step.commit)}</span> : null}
+              </span>
+              {step.message ? <span className="q-muted">{step.message}</span> : null}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {outcome.warnings.map((warning) => (
+        <p key={warning} className="q-pr-stack-why">
+          {warning}
+        </p>
+      ))}
+    </>
+  );
+}
+
+function problems(outcome: ForgeStackOutcome): string[] {
+  const messages = outcome.steps.flatMap((step) => (step.message ? [step.message] : []));
+  return [...new Set([...messages, ...outcome.warnings])];
+}

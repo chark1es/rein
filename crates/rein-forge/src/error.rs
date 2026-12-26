@@ -50,6 +50,19 @@ pub enum ForgeError {
         /// What Linear said, with secrets removed.
         message: String,
     },
+    /// The account lacks a permission in Jira, or rein does not let this
+    /// project write there.
+    #[error("{message}")]
+    JiraForbidden {
+        /// Who refused and why, with secrets removed.
+        message: String,
+    },
+    /// Jira is rate limiting this account.
+    #[error("Jira is rate limiting requests: {message}")]
+    JiraRateLimited {
+        /// What Jira said, with secrets removed.
+        message: String,
+    },
     /// The forge is rate limiting this account.
     #[error("the {} API is rate limited{}", forge.display_name(), retry_suffix(*retry_after_secs))]
     RateLimited {
@@ -102,7 +115,10 @@ impl ForgeError {
     pub fn retryable(&self) -> bool {
         matches!(
             self,
-            Self::RateLimited { .. } | Self::LinearRateLimited { .. } | Self::Network(_)
+            Self::RateLimited { .. }
+                | Self::LinearRateLimited { .. }
+                | Self::JiraRateLimited { .. }
+                | Self::Network(_)
         )
     }
 }

@@ -3,6 +3,10 @@ import { MonitorIcon } from "lucide-react";
 import { type ReactNode, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
+import { useCapacities } from "@/features/autoMachine/capacityStore";
+import { chooseByRoom } from "@/features/autoMachine/choose";
+import { roomText } from "@/features/autoMachine/roomText";
+import { preferenceOf, useAutoMachineSettings } from "@/features/autoMachine/settings";
 import { placesOf, useProjectGroups } from "@/features/projects/store";
 import { moveDraftTo } from "@/features/threads/groups";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
@@ -14,6 +18,9 @@ import {
   type NewThreadTarget,
   useApp,
 } from "@/lib/store/appStore";
+
+/** The menu row that picks the computer with the most room; no machine key looks like it. */
+const BY_ROOM = "\u0000by-room";
 
 /**
  * How the draft names its computer, after T3 Code: a muted monitor, and on a
@@ -42,6 +49,10 @@ export function machineTrigger(phone: boolean, t: TFunction<"dialogs">) {
  * was typed; a computer the project is not on cannot be chosen. The project
  * remembers the computer once a thread starts there. With one computer it
  * shows `fallback` (the host chip) instead.
+ *
+ * While computers are chosen automatically, each row also says how much room
+ * its computer has, and the first one moves the draft to the one with the
+ * most. The draft never moves by itself: a computer chosen here stays.
  */
 export function DraftMachineChip({
   preset,
@@ -59,6 +70,8 @@ export function DraftMachineChip({
   const { t } = useTranslation("dialogs");
   const focus = useApp((state) => state.focus);
   const names = useApp((state) => state.machines);
+  const auto = useAutoMachineSettings();
+  useCapacities();
   const keys = useApp((state) => connectedMachines(state).join("\u0000"));
   const chat = preset?.chat === true;
   // A chat can start on any connected computer; read as one string so the
@@ -103,7 +116,18 @@ export function DraftMachineChip({
       const label = machineName(key, names[key]?.name);
       const available = key === focus || places.some((place) => place.machine === key);
       return available
-        ? { value: key, label }
+        ? {
+            value: key,
+            label,
+            ...(auto.automatic
+              ? {
+                  hint:
+                    preferenceOf(auto, key) === "manual"
+                      ? t("newThread.auto.manual")
+                      : roomText(key, t),
+                }
+              : {}),
+          }
         : { value: key, label, disabled: true, hint: t("newThread.notOnComputer") };
     })
     .sort((left, right) => left.label.localeCompare(right.label));
@@ -114,15 +138,30 @@ export function DraftMachineChip({
       label={t("newThread.chooser.computer")}
       placeholder={t("newThread.chooser.computer")}
       value={focus}
-      groups={[{ key: "computers", label: t("newThread.chooser.computer"), options }]}
+      groups={[
+        ...(auto.automatic && places.length > 1
+          ? [
+              {
+                key: "auto",
+                label: t("newThread.auto.label"),
+                options: [{ value: BY_ROOM, label: t("newThread.auto.choose") }],
+              },
+            ]
+          : []),
+        { key: "computers", label: t("newThread.chooser.computer"), options },
+      ]}
       side="top"
       align="start"
       triggerClassName="q-model"
       {...machineTrigger(phone, t)}
       onChange={(value) => {
         if (value === "" || value === focus) return;
-        const place = places.find((candidate) => candidate.machine === value);
-        if (!place) return;
+        const here = places.find((candidate) => candidate.machine === focus) ?? null;
+        const place =
+          value === BY_ROOM
+            ? chooseByRoom(places, here)
+            : places.find((candidate) => candidate.machine === value);
+        if (!place || place.machine === focus) return;
         // **New thread in group** (ADR-145): the group comes along.
         moveDraftTo(place, {
           places,

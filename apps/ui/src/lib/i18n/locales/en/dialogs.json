@@ -51,6 +51,17 @@
     "title": "New thread",
     "hostLocalOnly": "Not yet: new threads run on this host",
     "notOnComputer": "This project isn’t on that computer",
+    "auto": {
+      "label": "Automatic",
+      "choose": "Most free computer",
+      "room": "{{memory}} and {{cpu}} CPU free",
+      "memory": "{{memory}} free",
+      "cpu": "{{cpu}} CPU free",
+      "short": "Short of resources",
+      "full": "Nearly out of resources",
+      "unknown": "Load not known",
+      "manual": "Only when you choose it"
+    },
     "noHarness": "No harness detected",
     "detectingHarnesses": "Detecting harnesses…",
     "checkingModes": "Checking permission modes…",
@@ -112,6 +123,15 @@
       "chatFolder": "Runs in a new folder.",
       "fixed": "This agent always runs in {{path}}.",
       "plain": "Runs in {{path}}."
+    },
+    "folders": {
+      "trigger": "Folders: {{chosen}} of {{total}}",
+      "title": "Other folders in this thread",
+      "hint": "The project's own repository always takes part.",
+      "worktree": "Gets its own worktree",
+      "inPlace": "Used where it is, shared with other work",
+      "readOnly": "Read only, used where it is",
+      "missing": "Not there any more"
     },
     "origin": {
       "title": "Couldn't start from the remote.",
@@ -194,7 +214,9 @@
     "draft": "Open as a draft",
     "opening": "Opening…",
     "open": "Open pull request",
-    "opened": "Opened {{ref}}."
+    "opened": "Opened {{ref}}.",
+    "openedNotDraft": "Opened {{ref}}, but not as a draft.",
+    "notDraftHint": "{{forge}} did not confirm the draft, so the pull request may be ready for review. It already exists. Do not create it again; make it a draft on {{forge}}."
   },
   "gitButton": {
     "group": "Git actions",
@@ -319,11 +341,16 @@
     "title": "Delegate a subagent",
     "description": "The child gets its own thread on the computer you choose and reports to this one. Approvals still come to this thread.",
     "taskPlaceholder": "Reproduce the failing auth test and report the race.",
+    "childTitle": "Title",
+    "childTitlePlaceholder": "Named after the task",
+    "role": "Role",
+    "rolePlaceholder": "Security reviewer",
     "notOnAccount": "Sign this computer in to rein-connect to delegate to others",
     "otherNotOnAccount": "Not on your rein-connect account",
     "hostOff": "Switched off",
     "hostOffline": "Offline",
     "noHarnesses": "No harness is installed there",
+    "agentNotInstalled": "Not installed",
     "isolated": "Isolated worktree",
     "shared": "Shared workspace",
     "maxTurns": "Max turns",
@@ -336,9 +363,15 @@
     "folderNew": "New folder there",
     "folderLoading": "Reading the projects on {{computer}}",
     "worktreeNeedsProject": "Needs a project",
+    "worktreeFixedFolder": "This agent runs in its own folder",
     "permissions": "Permissions",
     "permissionsInherited": "Inherited from this thread · {{mode}}",
-    "note": "On another computer the child runs in its checkout of this repository (else in a new folder there) in this thread's permission mode unless that computer limits it. Blank limits use that computer's defaults (20 turns, 15 minutes, 50k tokens). Cancelling the child cleans up its worktree.",
+    "permissionsChoose": "Choose permissions",
+    "permissionsKept": "Follow-ups and the child's own subagents keep this limit.",
+    "modeUnavailable": "{{name}} has no such mode",
+    "planHint": "Reads and plans, changes nothing",
+    "launchOlder": "Update rein on {{computer}} to give a child a title, a role or stricter permissions, or to run it on an ACP agent.",
+    "note": "On another computer the child runs in its checkout of this repository (else in a new folder there) with the permissions above unless that computer limits them. Blank limits use that computer's defaults (20 turns, 15 minutes, 50k tokens). Cancelling the child cleans up its worktree.",
     "submit": "Delegate"
   },
   "addProject": {

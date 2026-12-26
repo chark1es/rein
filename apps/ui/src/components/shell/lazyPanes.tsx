@@ -181,8 +181,10 @@ export const PANE_NAMESPACES = {
     "issues",
     "ide",
     "secrets",
+    "navigation",
   ],
-  newThreadView: ["composer", "dialogs", "commands"],
+  newThreadView: ["composer", "dialogs", "commands", "navigation"],
+  conversationWindowAway: ["navigation"],
 } as const satisfies Record<string, readonly Namespace[]>;
 
 const ide = lazyPane(
@@ -286,6 +288,13 @@ const threadPane = lazyPane(
 const newThreadView = lazyPane(
   () => import("@/features/newThread/NewThreadView").then((module) => module?.NewThreadView),
   PANE_NAMESPACES.newThreadView,
+);
+const conversationWindowAway = lazyPane(
+  () =>
+    import("@/features/conversationWindow/ConversationWindowAway").then(
+      (module) => module?.ConversationWindowAway,
+    ),
+  PANE_NAMESPACES.conversationWindowAway,
 );
 
 export const preloadPanes = {
@@ -777,6 +786,19 @@ export function NewThreadView() {
       props={{}}
       label={t("newThread")}
       skeleton={<NewThreadArriving />}
+    />
+  );
+}
+
+/** A conversation's own window while no thread is open in it. */
+export function ConversationWindowAway() {
+  const { t } = useTranslation("common");
+  return (
+    <LazyMainPage
+      pane={conversationWindowAway}
+      props={{}}
+      label={t("loading")}
+      skeleton={null}
     />
   );
 }

@@ -1832,12 +1832,27 @@ impl McpHub {
                 "\"{qualified}\" can only be called by its MCP App"
             )));
         }
+        let built_in = matches!(tool.source, ToolSource::Provider { .. });
         // Only a tool with an MCP App keeps a copy of its arguments.
         let app_arguments = crate::apps::tool_resource_uri(tool.definition.meta.as_ref())
             .map(|_| crate::apps::bounded_arguments(&arguments));
-        let result = self.run_tool(scope, &tool, arguments, context).await;
-        if let (Ok((result, Some(revision))), Some(arguments)) = (&result, app_arguments) {
-            self.remember_app_call(scope, &tool, revision, arguments, result)
+        let input = if built_in || app_arguments.is_some() {
+            crate::apps::input_digest(&arguments)
+        } else {
+            String::new()
+        };
+        let mut result = self.run_tool(scope, &tool, arguments, context).await;
+        if built_in {
+            // One of rein's own tools shows a page by naming it in its
+            // result (ADR-270); a server's result never can.
+            if let Ok((result, _)) = &mut result
+                && let Some(page) = crate::apps::take_result_page(result)
+                && !result.is_error
+            {
+                self.remember_page(scope, &tool, page, input, result);
+            }
+        } else if let (Ok((result, Some(revision))), Some(arguments)) = (&result, app_arguments) {
+            self.remember_app_call(scope, &tool, revision, arguments, input, result)
                 .await;
         }
         result.map(|(result, _)| result)
@@ -1955,6 +1970,39 @@ impl McpHub {
             .ok_or(HubError::NotFound(name))
     }
 
+    /// Remembers the page a built-in tool showed (ADR-270), so the daemon can
+    /// attach it like an MCP App. It belongs to no server, and its arguments
+    /// are not kept with it: they hold the page itself.
+    fn remember_page(
+        &self,
+        scope: &McpScope,
+        tool: &ResolvedTool,
+        page: String,
+        input: String,
+        result: &CallToolResult,
+    ) {
+        let McpCaller::Harness {
+            thread_id: Some(thread_id),
+            ..
+        } = &scope.caller
+        else {
+            return;
+        };
+        self.app_calls.record(
+            thread_id,
+            crate::apps::AppCall {
+                server: tool.server.clone(),
+                server_id: crate::apps::BUILT_IN_ID.to_owned(),
+                tool: tool.tool.clone(),
+                qualified: tool.qualified.clone(),
+                resource_uri: page,
+                arguments: json!({}),
+                result: crate::apps::bounded_result(result),
+                input,
+            },
+        );
+    }
+
     /// Remembers a harness's call of a tool with an MCP App, so the daemon
     /// can attach the app when the harness reports the call (ADR-149).
     ///
@@ -1966,6 +2014,7 @@ impl McpHub {
         tool: &ResolvedTool,
         revision: &str,
         arguments: Value,
+        input: String,
         result: &CallToolResult,
     ) {
         let McpCaller::Harness {
@@ -2002,6 +2051,7 @@ impl McpHub {
                 resource_uri,
                 arguments,
                 result: crate::apps::bounded_result(result),
+                input,
             },
         );
     }
@@ -2307,6 +2357,11 @@ impl McpHub {
         offset: u64,
         digest: Option<&str>,
     ) -> Result<rein_protocol::McpAppDocument, HubError> {
+        if app.server_id.as_deref() == Some(crate::apps::BUILT_IN_ID) {
+            return self
+                .read_page_document(scope, &app.resource_uri, offset, digest)
+                .await;
+        }
         let server = self.app_server(scope, app).await?;
         let mut part = self
             .document_part(
@@ -2329,6 +2384,63 @@ impl McpHub {
             };
         }
         Ok(part)
+    }
+
+    /// One part of a page a built-in tool showed (ADR-270), from the provider
+    /// that keeps it. It never has an origin or a device feature: whatever
+    /// its `_meta` might say is not read. A page that is no longer kept is
+    /// [`HubError::AppGone`].
+    async fn read_page_document(
+        &self,
+        scope: &McpScope,
+        uri: &str,
+        offset: u64,
+        digest: Option<&str>,
+    ) -> Result<rein_protocol::McpAppDocument, HubError> {
+        let gone = || HubError::AppGone(crate::HUB_SERVER_NAME.to_owned());
+        if !crate::apps::is_app_resource_uri(uri) {
+            return Err(gone());
+        }
+        let mut html = None;
+        for (_namespace, _index, provider) in self.provider_snapshot() {
+            if let Ok(contents) = provider.read_resource(uri, scope).await {
+                html = contents
+                    .into_iter()
+                    .find(|content| {
+                        content.uri == uri && crate::apps::is_app_mime(content.mime_type.as_deref())
+                    })
+                    .and_then(|content| content.text);
+                break;
+            }
+        }
+        let page = crate::apps::CachedDocument::new(
+            html.ok_or_else(gone)?,
+            rein_protocol::McpAppCsp::default(),
+            rein_protocol::McpAppPermissions::default(),
+            None,
+        )
+        .map_err(HubError::Invalid)?;
+        if offset != 0 && digest != Some(page.digest.as_str()) {
+            return Err(HubError::Invalid(
+                "the page changed while it was loading; open it again".into(),
+            ));
+        }
+        let start = usize::try_from(offset)
+            .map_err(|_| HubError::Invalid("offset is out of range".into()))?;
+        let (html, next) = crate::apps::document_part(&page.html, start, crate::apps::PART_BUDGET)
+            .ok_or_else(|| HubError::Invalid("offset is not a part boundary".into()))?;
+        Ok(rein_protocol::McpAppDocument {
+            resource_uri: uri.to_owned(),
+            html: html.to_owned(),
+            offset,
+            next_offset: next.map(|next| next as u64),
+            total_bytes: page.html.len() as u64,
+            digest: page.digest.clone(),
+            csp: page.csp.clone(),
+            permissions: page.permissions,
+            prefers_border: None,
+            tool: None,
+        })
     }
 
     /// One part of a shared server's app document, for the computer it is
@@ -2824,7 +2936,8 @@ impl McpHub {
             | McpRequest::OutsideAgentSettings
             | McpRequest::SetOutsideAgentSettingsEnabled { .. }
             | McpRequest::AgentTools
-            | McpRequest::SetAgentToolsEnabled { .. } => Err(HubError::Invalid(
+            | McpRequest::SetAgentToolsEnabled { .. }
+            | McpRequest::SetAgentCapability { .. } => Err(HubError::Invalid(
                 "outside-agent grants are held by the daemon".into(),
             )),
             McpRequest::TestCall {

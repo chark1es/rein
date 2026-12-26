@@ -10,7 +10,13 @@
  * connection was down are not replayed.
  */
 import { useEffect, useSyncExternalStore } from "react";
-import type { ProtoError, WorkflowDefinition, WorkflowRunDetail, WorkflowRunSummary } from "@/gen";
+import type {
+  ProtoError,
+  WorkflowDefinition,
+  WorkflowRequest,
+  WorkflowRunDetail,
+  WorkflowRunSummary,
+} from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import {
   expectBody,
@@ -21,11 +27,17 @@ import {
   workflowGeneration,
 } from "./store";
 
+/** Which runs the list shows: every tag, and the exact subject. */
+export type RunFilter = { tags: string[]; subject: string | null };
+
+const NO_FILTER: RunFilter = { tags: [], subject: null };
+
 export type WorkflowsPageState = {
   definitions: WorkflowDefinition[] | null;
   definitionsError: ProtoError | null;
   runs: WorkflowRunSummary[] | null;
   runsError: ProtoError | null;
+  runFilter: RunFilter;
   /** Runs read one by one, by id. */
   details: Record<string, WorkflowRunDetail>;
   detailErrors: Record<string, ProtoError>;
@@ -38,6 +50,7 @@ const initialState: WorkflowsPageState = {
   definitionsError: null,
   runs: null,
   runsError: null,
+  runFilter: NO_FILTER,
   details: {},
   detailErrors: {},
   pending: {},
@@ -126,14 +139,50 @@ export async function loadDefinitions(): Promise<void> {
 
 export async function loadRuns(): Promise<void> {
   const asked = workflowGeneration();
+  const filter = state.runFilter;
   try {
-    const reply = await current(() => sendWorkflow({ type: "runs", workflow: null, limit: 50 }));
-    if (reply === STALE) return;
+    const request: WorkflowRequest = { type: "runs", workflow: null, limit: 50 };
+    if (filter.tags.length > 0) request.tags = filter.tags;
+    if (filter.subject) request.subject = filter.subject;
+    const reply = await current(() => sendWorkflow(request));
+    // The filter changed while it was read: the newer read shows its own.
+    if (reply === STALE || filter !== state.runFilter) return;
     const body = expectBody(reply, "workflow_runs");
-    set({ runs: body.runs, runsError: null });
+    // An older computer ignores the filter and sends every run.
+    set({ runs: body.runs.filter((run) => matchesFilter(run, filter)), runsError: null });
   } catch (error) {
-    if (asked === workflowGeneration()) set({ runsError: toProtoError(error) });
+    if (asked === workflowGeneration() && filter === state.runFilter) {
+      set({ runsError: toProtoError(error) });
+    }
   }
+}
+
+function matchesFilter(run: WorkflowRunSummary, filter: RunFilter): boolean {
+  return (
+    filter.tags.every((tag) => run.tags?.includes(tag)) &&
+    (!filter.subject || run.subject === filter.subject)
+  );
+}
+
+/** Reads `#tag` words as tags and the rest as the subject. */
+export function parseRunFilter(text: string): RunFilter {
+  const words = text.split(/\s+/).filter(Boolean);
+  const tags = words.filter((word) => /^#./.test(word)).map((word) => word.slice(1));
+  const subject = words.filter((word) => !/^#./.test(word)).join(" ");
+  return { tags: [...new Set(tags)], subject: subject || null };
+}
+
+/** The filter as `parseRunFilter` reads it. */
+export function runFilterText(filter: RunFilter): string {
+  return [...filter.tags.map((tag) => `#${tag}`), ...(filter.subject ? [filter.subject] : [])].join(
+    " ",
+  );
+}
+
+/** Shows only matching runs. */
+export function setRunFilter(filter: RunFilter): void {
+  set({ runFilter: filter });
+  void loadRuns();
 }
 
 export async function loadRun(runId: string): Promise<void> {
@@ -220,6 +269,26 @@ async function runAction(kind: "cancel" | "retry", runId: string): Promise<Proto
     return asked === workflowGeneration() ? toProtoError(error) : null;
   } finally {
     setPending(`${kind}:${runId}`, false);
+  }
+}
+
+/** Sends a run the signal it waits for. Returns the error to show. */
+export async function sendSignal(
+  runId: string,
+  name: string,
+  payload: Record<string, unknown>,
+): Promise<ProtoError | null> {
+  const asked = workflowGeneration();
+  try {
+    const reply = await current(() =>
+      sendWorkflow({ type: "signal", run_id: runId, name, payload }),
+    );
+    if (reply === STALE) return null;
+    remember(expectBody(reply, "workflow_run").run);
+    void loadRuns();
+    return null;
+  } catch (error) {
+    return asked === workflowGeneration() ? toProtoError(error) : null;
   }
 }
 

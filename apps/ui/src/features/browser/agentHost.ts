@@ -19,13 +19,28 @@
  * computer; it may not click or type while the person has taken control of
  * the tab; and its tabs keep no cookies or storage. A tab closed without the
  * agent (by the person, or because it failed to open) is reported, so the
- * thread may open another. When a hosting session ends, the computer forgets
+ * thread may open another.
+ *
+ * Two more rules of ADR-251: a script runs only while the computer permits
+ * scripts, and never in a tab the person has taken control of, even once it
+ * is given back (they may have signed in there); an upload's files are the
+ * ones the computer found on the call's thread, fetched from that computer.
+ *
+ * When a hosting session ends, the computer forgets
  * its agents' tabs, so this app closes them too (and lets go of their
  * forwards), including tabs whose page is still opening; the person's own
  * tabs stay.
  */
 
-import type { BrowserCallResult, BrowserOp } from "@/gen";
+import { downloadBlob } from "@/features/attachments/download";
+import { AttachmentUploader } from "@/features/attachments/upload";
+import type {
+  BrowserCallResult,
+  BrowserDialog,
+  BrowserFile,
+  BrowserOp,
+  BrowserTabStatus,
+} from "@/gen";
 import type { BrowserCall, ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import {
@@ -37,14 +52,47 @@ import {
 } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
 import { onAgentSettingChange } from "./agentSetting";
-import { browserBridge, capture, closeTab, navigateTab, openTab, requestOf } from "./controller";
-import { type BrowserTab, findTab, getTabs, subscribeTabs } from "./tabs";
+import type { BrowserBridge } from "./bridge";
+import {
+  answerDialog,
+  browserBridge,
+  capture,
+  closeTab,
+  navigateTab,
+  openTab,
+  requestOf,
+  setAppearance,
+  setViewport,
+  threadAddress,
+} from "./controller";
+import { isRecording, startRecording, takeRecording } from "./recording";
+import {
+  type BrowserTab,
+  findTab,
+  getTabs,
+  newTabId,
+  subscribeTabs,
+  type TabProblem,
+} from "./tabs";
+import { presetOf, resized } from "./viewport";
 
 /** Longest a page may take to load before the agent hears what it has. */
 const LOAD_WAIT_MS = 20_000;
 /** Screenshots are scaled down to at most this many pixels across. */
 const SHOT_WIDTH = 1280;
 const SNAPSHOT_CHARS = 48_000;
+/** The operations this app knows (`BROWSER_HOST_VERSION` in rein-protocol). */
+const HOST_VERSION = 3;
+/** How often a wait looks at the page. */
+const WAIT_POLL_MS = 150;
+/** Between the steps of a drag, so the page can draw. */
+const DRAG_STEP_MS = 60;
+/** For the shell to lay a page out anew. */
+const LAYOUT_MS = 200;
+/** For a page's next dialog to show after one is answered. */
+const NEXT_DIALOG_MS = 150;
+/** Bytes of a file per call into the page: its base64 fits the shell's script limit. */
+const FILE_PART = 96 * 1024;
 
 let started = false;
 let stopStarted: (() => void) | null = null;
@@ -100,6 +148,8 @@ function hostFor(client: ReinClient, machine: MachineKey | null): () => void {
   let live = true;
   /** The computer accepted this app's offer on the connection now open. */
   let accepted = false;
+  /** The computer permits scripts in its agents' tabs. */
+  let scripts = false;
   /** Each offer's turn: an older offer's late answer never changes the session. */
   let turn = 0;
   /**
@@ -122,11 +172,13 @@ function hostFor(client: ReinClient, machine: MachineKey | null): () => void {
     if (!live || !client.browserAgent) return;
     try {
       const answer = await client.request({ type: "browser", request: { type: "get_settings" } });
-      const on =
+      const settings =
         answer && typeof answer === "object" && "settings" in answer
-          ? Boolean((answer as { settings: { agent_access: boolean } }).settings.agent_access)
-          : false;
+          ? (answer as { settings: { agent_access: boolean; scripts?: boolean } }).settings
+          : null;
+      const on = settings?.agent_access === true;
       if (!live || mine !== turn) return;
+      scripts = on && settings?.scripts === true;
       if (!on) {
         if (accepted) {
           stopHosting();
@@ -134,7 +186,10 @@ function hostFor(client: ReinClient, machine: MachineKey | null): () => void {
         }
         return;
       }
-      await client.request({ type: "browser", request: { type: "host", enabled: true } });
+      await client.request({
+        type: "browser",
+        request: { type: "host", enabled: true, version: HOST_VERSION },
+      });
       if (live && mine === turn) accepted = true;
     } catch {
       // An older computer, or one that went offline: the next ready tries again.
@@ -154,6 +209,7 @@ function hostFor(client: ReinClient, machine: MachineKey | null): () => void {
     stopHosting();
   });
   const offSetting = client.onBrowserAgentChanged((settings) => {
+    scripts = settings.agent_access && settings.scripts === true;
     if (!settings.agent_access) {
       turn += 1;
       stopHosting();
@@ -163,7 +219,11 @@ function hostFor(client: ReinClient, machine: MachineKey | null): () => void {
   });
   const offCall = client.onBrowserCall((call) => {
     const result: Promise<BrowserCallResult> = accepted
-      ? answer(call, machine, { opened: (tab) => held.add(tab) })
+      ? answer(call, machine, {
+          opened: (tab) => held.add(tab),
+          scripts: () => scripts,
+          client,
+        })
       : Promise.resolve(err("failed", "this app is not hosting agents' tabs"));
     void result.then((done) =>
       client
@@ -214,9 +274,9 @@ type OkFields = Omit<Extract<BrowserCallResult, { result: "ok" }>, "result">;
 
 /** A success; fields left undefined are left out. */
 function ok(extra: { [K in keyof OkFields]?: OkFields[K] | undefined } = {}): BrowserCallResult {
-  const fields: Record<string, string> = {};
+  const fields: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(extra)) {
-    if (typeof value === "string") fields[key] = value;
+    if (value !== undefined) fields[key] = value;
   }
   return { result: "ok", ...fields };
 }
@@ -263,7 +323,8 @@ function settled(tabId: string, request: number | undefined): Promise<Settled> {
       const tab = findTab(getTabs(), tabId);
       if (!tab) return "closed";
       if (request === undefined || requestOf(tabId) !== request) return "superseded";
-      return tab.problem || (tab.live && !tab.loading) ? tab : null;
+      // A dialog keeps a page from loading any further until it is answered.
+      return tab.problem || tab.dialog || (tab.live && !tab.loading) ? tab : null;
     };
     const check = () => {
       const done = now();
@@ -297,13 +358,233 @@ function loadedResult(done: Settled): BrowserCallResult {
     );
   }
   const tab = done;
-  const problem = tab.problem;
-  if (problem?.kind === "refused") return err("refused", problem.reason);
-  if (problem?.kind === "unreachable")
-    return err("unreachable", `${problem.reason}:${problem.port}`);
-  if (problem?.kind === "form") return err("refused", `form:${problem.port}`);
-  if (problem?.kind === "failed") return err("failed", problem.message);
-  return ok({ tab: tab.id, url: tab.url, title: tab.title || undefined });
+  if (tab.problem) {
+    const code =
+      tab.problem.kind === "unreachable"
+        ? "unreachable"
+        : tab.problem.kind === "failed"
+          ? "failed"
+          : "refused";
+    return err(code, problemText(tab.problem));
+  }
+  return ok({
+    tab: tab.id,
+    url: tab.url,
+    title: tab.title || undefined,
+    dialog: wireDialog(tab),
+  });
+}
+
+function problemText(problem: TabProblem): string {
+  switch (problem.kind) {
+    case "refused":
+      return problem.reason;
+    case "unreachable":
+      return `${problem.reason}:${problem.port}`;
+    case "form":
+      return `form:${problem.port}`;
+    case "failed":
+      return problem.message;
+  }
+}
+
+/** The tab's open dialog as the protocol carries it. */
+function wireDialog(tab: BrowserTab | null): BrowserDialog | undefined {
+  const dialog = tab?.dialog;
+  if (!dialog) return undefined;
+  const { kind, message, defaultText } = dialog;
+  return defaultText === null ? { kind, message } : { kind, message, default_text: defaultText };
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** What the page runtime answers an agent's action with. */
+type PageAnswer = {
+  ok?: boolean;
+  error?: string;
+  message?: string;
+  picker?: boolean;
+  selected?: string[];
+  missing?: string;
+  options?: string[];
+  taken?: boolean;
+  met?: boolean;
+  url?: string;
+  text?: string;
+  truncated?: boolean;
+  x?: number;
+  y?: number;
+  maxX?: number;
+  maxY?: number;
+  width?: number;
+  height?: number;
+};
+
+/**
+ * Waits for `run`, a call into the page, or for the page to open a dialog: a
+ * click that asks "Are you sure?" answers only once the dialog is.
+ */
+async function act(tabId: string, run: Promise<unknown>): Promise<PageAnswer | null | "dialog"> {
+  // Late, once the dialog is answered or the shell gave up on it.
+  run.catch(() => undefined);
+  let off: (() => void) | null = null;
+  const dialog = new Promise<"dialog">((resolve) => {
+    const look = () => {
+      if (findTab(getTabs(), tabId)?.dialog) resolve("dialog");
+    };
+    off = subscribeTabs(look);
+    look();
+  });
+  try {
+    return (await Promise.race([run, dialog])) as PageAnswer | null | "dialog";
+  } finally {
+    (off as (() => void) | null)?.();
+  }
+}
+
+/** Names in a row, for the agent. */
+// i18n-ignore-next-line: an agent reads this, never the person
+const listed = (names: readonly string[]) => names.join(", ");
+
+const PAGE_ERRORS: Record<string, string> = {
+  not_editable: "that element takes no text",
+  file_input: "that is a file input; use browser_upload",
+  not_select: "that element is not a native dropdown; click it and its options instead",
+  one_option: "that dropdown takes one option",
+  disabled: "that element is disabled",
+  no_file_input: "that element is no file input and opened no file picker",
+  one_file: "that input takes one file",
+  not_taken: "the page did not take the files",
+  incomplete: "the page changed while the files were on their way; try again",
+  bad_selector: "that is not a CSS selector the page understands",
+  no_page: "the tab shows no page yet",
+  no_drag: "the page changed during the drag",
+  promise: "the script answered with a promise; it must finish at once",
+  not_guarded: "this page's cookies and storage cannot be kept from a script, so none runs",
+};
+
+function pageError(answer: PageAnswer | null): BrowserCallResult {
+  const error = answer?.error;
+  if (error === "stale") return err("stale_element");
+  if (error === "no_option") {
+    const options = listed((answer?.options ?? []).map((option) => JSON.stringify(option)));
+    return err("failed", `no option ${JSON.stringify(answer?.missing)}; it has ${options}`);
+  }
+  if (error === "threw") return err("failed", `the script threw: ${answer?.message ?? ""}`);
+  return err("failed", (error && PAGE_ERRORS[error]) ?? error ?? "the page did not answer");
+}
+
+/** An action's success: where the tab is, `note`, and a dialog it led to. */
+function acted(tabId: string, note?: string): BrowserCallResult {
+  const tab = findTab(getTabs(), tabId);
+  return ok({ tab: tabId, url: tab?.url, note, dialog: wireDialog(tab) });
+}
+
+/** The words for an app whose shell is older than its view. */
+function shellError(caught: unknown): BrowserCallResult {
+  const words = caught instanceof Error ? caught.message : String(caught);
+  return err(
+    "failed",
+    /command \S+ not found/i.test(words)
+      ? "this rein desktop app is too old for that; the person has to update it"
+      : words,
+  );
+}
+
+function base64(bytes: Uint8Array): string {
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(text);
+}
+
+/**
+ * Fetches `files` from the call's computer and hands them to the page. Their
+ * ids come from that computer, which found them on the call's thread; the
+ * app reads no file of its own.
+ */
+async function uploadFiles(
+  bridge: BrowserBridge,
+  client: ReinClient,
+  own: () => BrowserTab | BrowserCallResult,
+  tabId: string,
+  element: string,
+  files: BrowserFile[],
+): Promise<BrowserCallResult> {
+  const id = newTabId();
+  for (const [index, file] of files.entries()) {
+    const { bytes } = await downloadBlob(client, file.id);
+    if (bytes.length !== file.size) return err("failed", `${file.name} did not arrive whole`);
+    for (let at = 0; at < bytes.length; at += FILE_PART) {
+      // Taken over, closed or stopped by a dialog meanwhile: nothing more goes in.
+      const tab = own();
+      if (isResult(tab)) return tab;
+      const data = base64(bytes.subarray(at, at + FILE_PART));
+      const part = await act(tabId, bridge.call(tabId, "filePart", { id, file: index, data }));
+      if (part === "dialog") return dialogOpen(findTab(getTabs(), tabId));
+      if (!part?.ok) return pageError(part);
+    }
+  }
+  const tab = own();
+  if (isResult(tab)) return tab;
+  const answer = await act(
+    tabId,
+    bridge.call(tabId, "upload", {
+      id,
+      ref: element,
+      files: files.map(({ name, mime, size }) => ({ name, mime, size })),
+    }),
+  );
+  if (answer !== "dialog" && !answer?.ok) return pageError(answer);
+  return acted(tabId, `uploaded: ${listed(files.map((file) => file.name))}`);
+}
+
+function dialogOpen(tab: BrowserTab | null): BrowserCallResult {
+  const dialog = tab?.dialog;
+  return err("dialog_open", dialog ? `${dialog.kind} ${JSON.stringify(dialog.message)}` : "");
+}
+
+/** Looks at the page until what `op` waits for is there. */
+async function waitFor(
+  bridge: BrowserBridge,
+  own: () => BrowserTab | BrowserCallResult,
+  op: Extract<BrowserOp, { op: "wait" }>,
+): Promise<BrowserCallResult> {
+  const until = Date.now() + op.timeout_ms;
+  for (;;) {
+    const tab = own();
+    if (isResult(tab)) return tab;
+    if (tab.dialog) return dialogOpen(tab);
+    // A page between two documents answers nothing yet: not met.
+    const answer = await act(
+      tab.id,
+      bridge.call(tab.id, "check", { selector: op.selector, text: op.text }).catch(() => null),
+    );
+    if (answer === "dialog") return dialogOpen(findTab(getTabs(), tab.id));
+    if (answer?.error === "bad_selector") return pageError(answer);
+    const there = !op.url || (!!answer?.url && threadAddress(tab.id, answer.url).includes(op.url));
+    const dom = !(op.selector || op.text) || answer?.met === !op.gone;
+    if (answer && !answer.error && there && dom) {
+      return ok({
+        tab: tab.id,
+        url: answer.url ? threadAddress(tab.id, answer.url) : tab.url,
+        note: "the condition holds",
+      });
+    }
+    const left = until - Date.now();
+    if (left <= 0) return err("timed_out", `after ${op.timeout_ms} ms at ${tab.url}`);
+    await sleep(Math.min(WAIT_POLL_MS, left));
+  }
+}
+
+async function pageSize(bridge: BrowserBridge, tab: BrowserTab): Promise<PageAnswer | null> {
+  if (!tab.live || tab.dialog) return null;
+  const answer = await act(
+    tab.id,
+    bridge.call(tab.id, "inspect").catch(() => null),
+  );
+  return answer === "dialog" || !answer?.width || !answer.height ? null : answer;
 }
 
 async function screenshot(tabId: string): Promise<BrowserCallResult> {
@@ -322,21 +603,69 @@ async function screenshot(tabId: string): Promise<BrowserCallResult> {
   }
 }
 
+/** What an agent may ask of a tab whose page a dialog holds still. */
+const DURING_DIALOG: readonly BrowserOp["op"][] = ["status", "dialog", "record_stop", "close"];
+
+/** What only reads the tab, or closes it: allowed while the person has it. */
+const NO_CONTROL: readonly BrowserOp["op"][] = [
+  "snapshot",
+  "screenshot",
+  "status",
+  "wait",
+  "record_stop",
+  "close",
+];
+
 /**
  * Does what one call asks, within the rules above, for the computer
  * `machine` (null: the one in front, as in tests). `opened` hears an `open`'s
- * tab as soon as it exists, before its page has loaded.
+ * tab as soon as it exists, before its page has loaded. `scripts` says
+ * whether that computer permits scripts now, and `client` is its connection,
+ * which an upload's files come from.
  */
 export async function answer(
   call: BrowserCall,
   machine: MachineKey | null = null,
-  { opened: onOpened }: { opened?: (tab: string) => void } = {},
+  {
+    opened: onOpened,
+    scripts = () => false,
+    client = null,
+  }: {
+    opened?: (tab: string) => void;
+    scripts?: () => boolean;
+    client?: ReinClient | null;
+  } = {},
 ): Promise<BrowserCallResult> {
   const op: BrowserOp = call.op;
+  // The computer's own browser has profiles (ADR-280), and is never asked here.
+  if (op.op === "open_profile") return err("failed", "this app has no such profile");
   const bridge = browserBridge();
   if (!bridge) return err("failed", "this app has no browser");
-  const own = (tab: string, typing: boolean) => agentTab(call.threadId, tab, { typing, machine });
+  /** The call's tab while it may use it, asked again after every wait. */
+  const own = (): BrowserTab | BrowserCallResult =>
+    op.op === "open"
+      ? err("no_tab")
+      : agentTab(call.threadId, op.tab, { typing: !NO_CONTROL.includes(op.op), machine });
+  /** One call into the page, and its result. */
+  const page = async (
+    tab: BrowserTab,
+    run: Promise<unknown>,
+    note?: (answer: PageAnswer) => string | undefined,
+  ): Promise<BrowserCallResult> => {
+    const answer = await act(tab.id, run);
+    if (answer === "dialog") return acted(tab.id);
+    if (!answer?.ok) return pageError(answer);
+    const picker = answer.picker
+      ? "it opens a file picker, which stays shut: use browser_upload on the same element"
+      : undefined;
+    return acted(tab.id, picker ?? note?.(answer));
+  };
   try {
+    if (op.op !== "open") {
+      const tab = own();
+      if (isResult(tab)) return tab;
+      if (tab.dialog && !DURING_DIALOG.includes(op.op)) return dialogOpen(tab);
+    }
     switch (op.op) {
       case "open": {
         const opened = openTab(call.threadId, op.url, { owner: "agent", machine });
@@ -365,50 +694,210 @@ export async function answer(
         return result;
       }
       case "navigate": {
-        const tab = own(op.tab, true);
+        const tab = own();
         if (isResult(tab)) return tab;
         if (!navigateTab(tab.id, op.url)) return err("refused", "not an http or https address");
         // Bound now, as the load starts: a later request's page is not this call's.
         return loadedResult(await settled(tab.id, requestOf(tab.id)));
       }
       case "snapshot": {
-        const tab = own(op.tab, false);
+        const tab = own();
         if (isResult(tab)) return tab;
-        const page = (await bridge.call(tab.id, "snapshot", { maxChars: SNAPSHOT_CHARS })) as {
+        const seen = (await bridge.call(tab.id, "snapshot", { maxChars: SNAPSHOT_CHARS })) as {
           text?: string;
           url?: string;
           title?: string;
           truncated?: boolean;
           error?: string;
         } | null;
-        if (!page || page.error) return err("failed", page?.error ?? "the page did not answer");
-        const text = page.truncated
-          ? `${page.text ?? ""}\n- (the page goes on)`
-          : (page.text ?? "");
-        return ok({ tab: tab.id, url: tab.url, title: page.title || undefined, text });
+        if (!seen || seen.error) return err("failed", seen?.error ?? "the page did not answer");
+        const text = seen.truncated
+          ? `${seen.text ?? ""}\n- (the page goes on)`
+          : (seen.text ?? "");
+        return ok({ tab: tab.id, url: tab.url, title: seen.title || undefined, text });
       }
       case "screenshot": {
-        const tab = own(op.tab, false);
+        const tab = own();
         if (isResult(tab)) return tab;
         return await screenshot(tab.id);
       }
-      case "click":
-      case "type": {
-        const tab = own(op.tab, true);
+      case "status": {
+        const tab = own();
         if (isResult(tab)) return tab;
-        const result = (await bridge.call(
+        const size = await pageSize(bridge, tab);
+        // As it is now: it may have changed while the page answered.
+        const now = own();
+        if (isResult(now)) return now;
+        const preset = presetOf(now.viewport);
+        const dialog = wireDialog(now);
+        const status: BrowserTabStatus = {
+          owner: now.owner,
+          control: now.control,
+          loading: now.loading,
+          appearance: now.appearance,
+          // The one profile an agent's tab has: it keeps nothing.
+          profile: "private",
+          scripts: scripts() && !now.personUsed,
+          recording: isRecording(now.id),
+          ...(preset ? { preset } : {}),
+          ...(size?.width && size.height ? { width: size.width, height: size.height } : {}),
+          ...(dialog ? { dialog } : {}),
+          ...(now.problem ? { problem: problemText(now.problem) } : {}),
+        };
+        return ok({ tab: now.id, url: now.url, title: now.title || undefined, status });
+      }
+      case "wait":
+        return await waitFor(bridge, own, op);
+      case "click": {
+        const tab = own();
+        if (isResult(tab)) return tab;
+        const { element: ref, button, count, modifiers } = op;
+        return await page(tab, bridge.call(tab.id, "click", { ref, button, count, modifiers }));
+      }
+      case "type": {
+        const tab = own();
+        if (isResult(tab)) return tab;
+        const { element: ref, text, submit } = op;
+        return await page(tab, bridge.call(tab.id, "type", { ref, text, submit }));
+      }
+      case "press": {
+        const tab = own();
+        if (isResult(tab)) return tab;
+        const { element: ref, key, modifiers } = op;
+        return await page(tab, bridge.call(tab.id, "press", { ref, key, modifiers }));
+      }
+      case "hover": {
+        const tab = own();
+        if (isResult(tab)) return tab;
+        return await page(tab, bridge.call(tab.id, "hover", { ref: op.element }));
+      }
+      case "select": {
+        const tab = own();
+        if (isResult(tab)) return tab;
+        const run = bridge.call(tab.id, "select", { ref: op.element, values: op.values });
+        return await page(tab, run, (answer) => `chosen: ${listed(answer.selected ?? [])}`);
+      }
+      case "scroll": {
+        const tab = own();
+        if (isResult(tab)) return tab;
+        const { element: ref, dx, dy, to } = op;
+        return await page(
+          tab,
+          bridge.call(tab.id, "scroll", { ref, dx, dy, to }),
+          ({ x, y, maxX, maxY }) =>
+            `scrolled to ${y} of ${maxY} down${maxX ? `, ${x} of ${maxX} across` : ""}`,
+        );
+      }
+      case "drag": {
+        let result: BrowserCallResult = err("failed");
+        for (const step of ["start", "over", "drop"] as const) {
+          const tab = own();
+          if (isResult(tab)) {
+            // Taken over or closed mid-drag: the page lets go of it.
+            if (step !== "start") {
+              void bridge.call(op.tab, "drag", { step: "cancel" }).catch(() => undefined);
+            }
+            return tab;
+          }
+          const run = bridge.call(tab.id, "drag", { step, from: op.from, to: op.to });
+          result = await page(tab, run, (answer) =>
+            answer.taken === false ? "the page did not take the drop there" : undefined,
+          );
+          if (result.result === "err" || result.dialog) return result;
+          if (step !== "drop") await sleep(DRAG_STEP_MS);
+        }
+        return result;
+      }
+      case "upload": {
+        if (!client) return err("failed", "no computer to fetch the files from");
+        return await uploadFiles(bridge, client, own, op.tab, op.element, op.files);
+      }
+      case "dialog": {
+        const tab = own();
+        if (isResult(tab)) return tab;
+        if (!tab.dialog) return err("failed", "the page has no dialog open");
+        if (!(await answerDialog(tab.id, tab.dialog.id, op.accept, op.text ?? null))) {
+          return err("failed", "that dialog is no longer open");
+        }
+        await sleep(NEXT_DIALOG_MS);
+        return acted(tab.id, op.accept ? "accepted" : "cancelled");
+      }
+      case "resize": {
+        const tab = own();
+        if (isResult(tab)) return tab;
+        const viewport = resized(tab.viewport, op);
+        if (!viewport) {
+          return err(
+            "failed",
+            "the tab fills the panel, so it has no size to turn; give a preset or a width and height",
+          );
+        }
+        setViewport(tab.id, viewport);
+        await sleep(LAYOUT_MS);
+        const size = await pageSize(bridge, findTab(getTabs(), tab.id) ?? tab);
+        return acted(tab.id, size ? `the page is now ${size.width} × ${size.height}` : undefined);
+      }
+      case "appearance": {
+        const tab = own();
+        if (isResult(tab)) return tab;
+        try {
+          await setAppearance(tab.id, op.scheme);
+        } catch (caught) {
+          return shellError(caught);
+        }
+        return acted(tab.id, `appearance: ${op.scheme}`);
+      }
+      case "evaluate": {
+        const tab = own();
+        if (isResult(tab)) return tab;
+        if (!scripts()) return err("not_allowed", "the computer does not permit scripts");
+        if (tab.personUsed) {
+          return err("not_allowed", "the person has used this tab; open a new one for scripts");
+        }
+        const answer = await act(tab.id, bridge.evaluate(tab.id, op.script));
+        if (answer === "dialog") return acted(tab.id);
+        if (!answer) return err("failed", "the script did not run; check its syntax");
+        if (!answer.ok) return pageError(answer);
+        return ok({
+          tab: tab.id,
+          url: findTab(getTabs(), tab.id)?.url,
+          text: answer.truncated ? `${answer.text}\n(cut)` : answer.text,
+        });
+      }
+      case "record_start": {
+        const tab = own();
+        if (isResult(tab)) return tab;
+        if (isRecording(tab.id)) return err("failed", "this tab is already being recorded");
+        const started = await startRecording(
           tab.id,
-          op.op,
-          op.op === "click"
-            ? { ref: op.element }
-            : { ref: op.element, text: op.text, submit: op.submit },
-        )) as { ok?: boolean; error?: string } | null;
-        if (result?.error === "stale") return err("stale_element");
-        if (!result?.ok) return err("failed", result?.error ?? "the page did not answer");
-        return ok({ tab: tab.id, url: findTab(getTabs(), tab.id)?.url });
+          () => capture(tab.id),
+          () => {
+            const now = findTab(getTabs(), tab.id);
+            if (!now) return "gone";
+            return now.control === "person" ? "wait" : "yes";
+          },
+        );
+        return started
+          ? acted(tab.id, "recording; stop it with browser_record_stop, or it ends in 5 minutes")
+          : err("failed", "this computer's web view cannot record video");
+      }
+      case "record_stop": {
+        const tab = own();
+        if (isResult(tab)) return tab;
+        if (!client) return err("failed", "no computer to send the video to");
+        const video = await takeRecording(tab.id)?.finish();
+        if (!video) return err("failed", "this tab is not being recorded");
+        const blob = await new AttachmentUploader(client, video.file).start();
+        if (!blob) return err("failed", "the video did not reach the computer");
+        const { id, name, mime, size } = blob;
+        return ok({
+          tab: tab.id,
+          note: `recorded ${video.seconds} seconds`,
+          file: { id, name, mime, size },
+        });
       }
       case "close": {
-        const tab = own(op.tab, false);
+        const tab = own();
         if (isResult(tab)) return tab;
         closeTab(tab.id);
         return ok({ tab: tab.id });

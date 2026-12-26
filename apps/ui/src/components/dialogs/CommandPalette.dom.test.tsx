@@ -11,7 +11,11 @@ import { createThreadLog } from "@/lib/store/projection";
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/store/appStore")>();
-  return { ...actual, forkThread: vi.fn(async () => true) };
+  return {
+    ...actual,
+    forkThread: vi.fn(async () => true),
+    unarchiveThread: vi.fn(async () => true),
+  };
 });
 
 const extras = vi.hoisted(() => ({ on: false }));
@@ -21,7 +25,7 @@ vi.mock("@/features/threads/extras", async (importOriginal) => ({
 }));
 
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
-import { forkThread, getState, store } from "@/lib/store/appStore";
+import { forkThread, getState, store, unarchiveThread } from "@/lib/store/appStore";
 import { CommandPalette } from "./CommandPalette";
 
 // The screen's own production preload list, not a hand-written superset.
@@ -349,5 +353,43 @@ describe("CommandPalette keyboard", () => {
       fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
     });
     await waitFor(() => expect(getState().ui.paletteOpen).toBe(false));
+  });
+});
+
+describe("command palette: the archive (ADR-250)", () => {
+  const settled = { settled_override: "settled", section: "settled", tab: "settled" } as const;
+  const archived = { ...settled, archived_at: "2026-01-02T00:00:00Z" };
+  const item = (label: string) => screen.queryByText(label)?.closest("[data-slot=command-item]");
+
+  afterEach(() => {
+    cleanup();
+    store.setState({ ...getState(), threadLifecycle: 1 });
+  });
+
+  it("offers Restore in place of the settle row on an archived thread", () => {
+    store.setState({ ...getState(), threadLifecycle: 6 });
+    renderPalette([], { ...summary, ...archived });
+    expect(item("Un-settle thread")).toBeFalsy();
+    expect(item("Archive thread")).toBeFalsy();
+    fireEvent.click(item("Restore from archive") as HTMLElement);
+    expect(unarchiveThread).toHaveBeenCalledWith("thread_1");
+  });
+
+  it("offers Archive beside settle, only on a computer that has the archive", () => {
+    store.setState({ ...getState(), threadLifecycle: 5 });
+    renderPalette([], summary);
+    expect(item("Settle thread")).toBeTruthy();
+    expect(item("Archive thread")).toBeFalsy();
+    cleanup();
+
+    store.setState({ ...getState(), threadLifecycle: 6 });
+    renderPalette([], { ...summary, ...settled });
+    expect(item("Un-settle thread")).toBeTruthy();
+    expect(item("Archive thread")).toBeTruthy();
+    expect(item("Restore from archive")).toBeFalsy();
+    cleanup();
+
+    renderPalette([], { ...summary, side_chat_of: "thread_0" });
+    expect(item("Archive thread")).toBeFalsy();
   });
 });

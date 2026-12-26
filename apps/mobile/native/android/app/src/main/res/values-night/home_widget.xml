@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="home_widget_ground">#0D1017</color>
+    <color name="home_widget_text">#ECEEF2</color>
+    <color name="home_widget_muted">#9BA1AD</color>
+    <color name="home_widget_track">#2A2F3A</color>
+    <style name="HomeWidgetDialog" parent="@android:style/Theme.DeviceDefault.Dialog.Alert" />
+</resources>

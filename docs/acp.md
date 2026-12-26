@@ -5,13 +5,16 @@ over stdio, alongside the four built-in harnesses. You configure the command; re
 directly, drives the protocol, and shows the same thread, tool, approval, usage and resume surfaces
 as a built-in harness.
 
-There is **no registry download** in this release. rein does not install, pin, sign in to or update
-an ACP agent: you install it, keep it current and manage its credentials. Settings says
-**Managed outside rein** for exactly that reason.
+You install a command you configure here, keep it current and manage its credentials. Settings says
+**Managed outside rein** for exactly that reason. rein can also install an agent from the public ACP
+registry after you confirm it, and it knows how to run Copilot, Cursor, Kiro, Pi, Muse and fx by
+name: see [provider-catalog.md](provider-catalog.md). Pi is configured here too, but rein speaks its
+own RPC mode instead of ACP, so [its section](provider-catalog.md#pi) applies and not this page's
+protocol details.
 
 ## Add an agent
 
-1. Open **Settings → Harnesses → Local ACP agents**.
+1. Open **Settings → Harnesses → Local coding agents**.
 2. Choose **Add ACP agent** and fill in:
    - **Display name** — what the picker and Settings show.
    - **Instance id** — a lowercase slug, unique on this host (`deepseek`, `my-agent`).

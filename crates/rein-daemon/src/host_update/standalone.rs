@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use async_trait::async_trait;
+use rein_managed_policy::ManagedPolicy;
 use rein_protocol::{HostUpdateFailure, HostUpdateStage, SelfUpdateBlock, SelfUpdateMethod};
 use serde::{Deserialize, Serialize};
 
@@ -108,7 +109,8 @@ pub trait Releases: Send + Sync {
     async fn binary(&self, release: &ReleaseInfo) -> anyhow::Result<Vec<u8>>;
 }
 
-/// GitHub releases checked against the compiled key.
+/// The releases this computer's policy allows, from GitHub or from the
+/// administrator's feed, checked against the compiled key.
 pub struct SignedReleases {
     client: update::ReleaseClient,
     public_key: String,
@@ -280,15 +282,19 @@ impl StandaloneBackend {
     }
 
     /// The backend for this process. A signed build asks its service manager
-    /// whether it started this daemon; an unsigned one never does.
+    /// whether it started this daemon; an unsigned one never does. Its
+    /// releases, and whether it looks for them by itself, follow `policy`.
     pub async fn production(
         data_dir: &Path,
         launch: &LaunchEnv,
         restart: Arc<RestartSignal>,
+        policy: &ManagedPolicy,
     ) -> Arc<dyn Backend> {
         let releases = update::configured_public_key().and_then(|key| {
-            let repository = update::ReleaseRepository::configured().ok()?;
-            let client = update::ReleaseClient::new(repository).ok()?;
+            // No other feed is tried when the policy's cannot be used.
+            let client = update::ReleaseClient::for_policy(policy)
+                .inspect_err(|error| tracing::warn!("no updates of this machine: {error:#}"))
+                .ok()?;
             Some(Arc::new(SignedReleases {
                 client,
                 public_key: key.to_owned(),
@@ -335,8 +341,11 @@ impl StandaloneBackend {
             restart,
         );
         // Even a daemon that cannot update itself from here says how far
-        // behind it is ("update on that machine").
-        if let Some(check) = backend.release_check() {
+        // behind it is ("update on that machine"), unless an administrator
+        // turned the background check off.
+        if policy.background_checks().unwrap_or(true)
+            && let Some(check) = backend.release_check()
+        {
             check.spawn_startup();
         }
         Arc::new(backend)

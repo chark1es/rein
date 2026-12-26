@@ -58,9 +58,10 @@ too, and one **Undo** puts them all back, including those on a computer that is 
 unpin is cancelled before it is sent. With **Confirm before unpinning** on (Settings → Threads),
 **Unpin group** asks once for the whole group.
 
-Snoozed and Settled threads list as ordinary rows in their sections. A group whose threads are all
-settled has no heading and is not offered by **Add to group**; reopen one of its threads to list it
-again. Typing a settled group's name makes a separate group.
+Snoozed and Settled threads list as ordinary rows in their sections. An archived thread leaves the
+sidebar and keeps its group; restore it from **Settings → Threads → Archived threads**. A group
+whose threads are all settled or archived has no heading and is not offered by **Add to group**;
+reopen or restore one of its threads to list it again. Typing a settled group's name makes a separate group.
 
 ## Across computers
 
@@ -81,8 +82,19 @@ others' changes. If it cannot save them (its storage is full
 or blocked), it says so once: the changes still reach each computer while rein stays open, and
 closing rein loses them.
 
+## From an agent
+
+An agent that can manage your other threads has two tools for groups, on its own computer only:
+
+- `thread_groups` lists the groups, the threads in each and whether Thread groups is on. A settled
+  or archived thread is still listed, with `settled_at` or `archived_at`.
+- `thread_group_update` creates a group from threads, adds threads to one, takes them out, renames
+  a group or ungroups it. Threads on your other computers do not change.
+
+Putting a thread in a group is refused while Thread groups is off.
+
 ## What it cannot do yet
 
 - Reorder groups by dragging their heading.
 - Add several selected threads at once.
-- Give agents tools to read or change groups.
+- Change a group on another computer from an agent.

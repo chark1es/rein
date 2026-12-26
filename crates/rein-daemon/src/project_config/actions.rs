@@ -5,7 +5,8 @@
 //! start one:
 //!
 //! - a person, from the actions menu ([`ProjectActions::run_manual`]);
-//! - a new worktree for a thread a person started (`runOnWorktreeCreate`);
+//! - a new worktree for a thread a person started (`runOnWorktreeCreate`),
+//!   before its first turn for the steps that ask for it (ADR-262);
 //! - that thread settling in its worktree (`runOnSettle`), one at a time
 //!   across the daemon, each bounded by [`SETTLE_ACTION_TIMEOUT`].
 //!
@@ -280,7 +281,9 @@ impl Launch {
 
 /// Writes a launch's batch file, when it has one. The file is removed when
 /// the returned path is dropped, once the command has ended.
-fn write_script(launch: Launch) -> std::io::Result<(Launch, Option<tempfile::TempPath>)> {
+pub(super) fn write_script(
+    launch: Launch,
+) -> std::io::Result<(Launch, Option<tempfile::TempPath>)> {
     let Some(script) = launch.script.as_deref() else {
         return Ok((launch, None));
     };
@@ -587,6 +590,7 @@ impl ProjectActions {
             exit: None,
             skipped: None,
             preview_url: action.preview_url.clone(),
+            open_preview: action.auto_open_preview,
             project_path: Some(super::store::display(&folder.project)),
             config_hash: folder.hash.clone(),
         }
@@ -813,6 +817,7 @@ impl ProjectActions {
 
     /// Runs `actions` from `config` in order, each after the previous one
     /// ends (or, with `timeout`, is stopped), each through the approval gate.
+    /// With `guard`, none starts once its thread settled.
     async fn run_batch(
         self: &Arc<Self>,
         config: &FolderConfig,
@@ -820,6 +825,7 @@ impl ProjectActions {
         thread_id: &ThreadId,
         trigger: ProjectActionTrigger,
         timeout: Option<Duration>,
+        guard: Option<&SetupGuard>,
     ) {
         let approval = match (self.store.approved(config, None), &config.hash) {
             (Ok(_), Some(hash)) => Some(Approval {
@@ -829,15 +835,8 @@ impl ProjectActions {
             _ => None,
         };
         let device = automatic_device();
-        // Setup belongs to a thread that is still working: once it settles,
-        // the steps still waiting their turn never start (a dev server that
-        // stops on settle must not outlive the settle).
-        let guard = (trigger == ProjectActionTrigger::WorktreeCreate).then(|| SetupGuard {
-            thread_id: thread_id.clone(),
-            settles: lock(&self.runs).settles(thread_id),
-        });
         for action in actions {
-            if lock(&self.runs).settled_since(guard.as_ref()) {
+            if lock(&self.runs).settled_since(guard) {
                 tracing::info!(%thread_id, "the thread settled; its remaining setup steps do not start");
                 return;
             }
@@ -851,7 +850,7 @@ impl ProjectActions {
                         trigger,
                         (AUTO_COLS, AUTO_ROWS),
                         &device,
-                        guard.as_ref(),
+                        guard,
                     )
                     .await
                 }
@@ -889,25 +888,68 @@ impl ProjectActions {
     }
 
     /// A thread a person started now runs in a new worktree: run the file's
-    /// `runOnWorktreeCreate` actions there, in file order, each after the
-    /// previous one ends.
+    /// `runOnWorktreeCreate` actions there, one after the other.
     pub async fn worktree_created(self: &Arc<Self>, thread_id: ThreadId, worktree: PathBuf) {
-        let config = Self::read(worktree).await;
-        let setup: Vec<ProjectAction> = config
-            .actions()
-            .iter()
-            .filter(|action| action.run_on_worktree_create)
-            .cloned()
-            .collect();
-        if setup.is_empty() {
+        self.worktrees_created(thread_id, vec![worktree], || {})
+            .await;
+    }
+
+    /// [`Self::worktree_created`] for every worktree a thread got.
+    ///
+    /// The actions its first turn waits for (`"async": false`) run first, in
+    /// every worktree, in file order; `first_turn` is then called, and the
+    /// others follow. A blocking step that failed, or that is not approved,
+    /// is recorded like any other and does not hold the turn back for good.
+    pub async fn worktrees_created(
+        self: &Arc<Self>,
+        thread_id: ThreadId,
+        worktrees: Vec<PathBuf>,
+        first_turn: impl FnOnce() + Send,
+    ) {
+        // Setup belongs to a thread that is still working: once it settles,
+        // the steps still waiting their turn never start (a dev server that
+        // stops on settle must not outlive the settle).
+        let guard = SetupGuard {
+            settles: lock(&self.runs).settles(&thread_id),
+            thread_id: thread_id.clone(),
+        };
+        let mut setups = Vec::with_capacity(worktrees.len());
+        for worktree in worktrees {
+            let config = Self::read(worktree).await;
+            let (blocking, others): (Vec<ProjectAction>, Vec<ProjectAction>) = config
+                .actions()
+                .iter()
+                .filter(|action| action.run_on_worktree_create)
+                .cloned()
+                .partition(|action| action.blocks_first_turn);
+            setups.push((config, blocking, others));
+        }
+        for (config, blocking, _) in &setups {
+            self.run_setup(config, blocking, &thread_id, &guard).await;
+        }
+        first_turn();
+        for (config, _, others) in &setups {
+            self.run_setup(config, others, &thread_id, &guard).await;
+        }
+    }
+
+    async fn run_setup(
+        self: &Arc<Self>,
+        config: &FolderConfig,
+        actions: &[ProjectAction],
+        thread_id: &ThreadId,
+        guard: &SetupGuard,
+    ) {
+        if actions.is_empty() {
             return;
         }
         self.run_batch(
-            &config,
-            &setup,
-            &thread_id,
+            config,
+            actions,
+            thread_id,
             ProjectActionTrigger::WorktreeCreate,
             None,
+            Some(guard),
         )
         .await;
     }
@@ -981,6 +1023,7 @@ impl ProjectActions {
             &thread_id,
             ProjectActionTrigger::Settle,
             Some(self.settle_timeout),
+            None,
         )
         .await;
     }
@@ -1022,6 +1065,18 @@ impl crate::threads::WorktreeHook for ProjectActions {
     async fn worktree_created(self: Arc<Self>, thread_id: &ThreadId, worktree: &Path) {
         ProjectActions::worktree_created(&self, thread_id.clone(), worktree.to_path_buf()).await;
     }
+
+    async fn worktrees_created(
+        self: Arc<Self>,
+        thread_id: &ThreadId,
+        worktrees: Vec<PathBuf>,
+        first_turn: crate::threads::SetupHold,
+    ) {
+        ProjectActions::worktrees_created(&self, thread_id.clone(), worktrees, move || {
+            drop(first_turn);
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]
@@ -1042,6 +1097,7 @@ mod tests {
             exit: None,
             skipped: None,
             preview_url: None,
+            open_preview: false,
             project_path: None,
             config_hash: None,
         }
@@ -1599,6 +1655,61 @@ mod tests {
                 "while [ ! -e '{}' ]; do sleep 0.05; done",
                 outside.join("go").display()
             )
+        }
+
+        /// A step with `"async": false` ends before the agent starts, and runs
+        /// before the steps nobody waits for, wherever it is in the file.
+        #[tokio::test]
+        async fn a_blocking_setup_step_ends_before_the_first_turn_starts() {
+            let fixture = fixture_with(
+                |outside| {
+                    let done = outside.join("installed");
+                    serde_json::json!({"scripts": [
+                        {"name": "Later", "command": "true", "runOnWorktreeCreate": true},
+                        {
+                            "name": "Install",
+                            "command": format!("sleep 0.5; touch '{}'", done.display()),
+                            "runOnWorktreeCreate": true,
+                            "async": false
+                        }
+                    ]})
+                },
+                SETTLE_ACTION_TIMEOUT,
+            )
+            .await;
+            fixture.approve();
+            // Answers once the fake agent finished its first turn.
+            let (thread, _) = fixture.thread(true).await;
+            assert!(
+                fixture.outside.path().join("installed").exists(),
+                "the turn waited for the install"
+            );
+            let runs = fixture
+                .until("both steps", |runs| {
+                    runs.len() == 2 && runs.iter().all(|run| run.exit.is_some())
+                })
+                .await;
+            let runs = of(&runs, &thread, ProjectActionTrigger::WorktreeCreate);
+            let order: Vec<_> = runs.iter().map(|run| run.action.as_str()).collect();
+            assert_eq!(order, ["Install", "Later"]);
+        }
+
+        /// A blocking step that may not run does not strand the thread.
+        #[tokio::test]
+        async fn an_unapproved_blocking_step_lets_the_first_turn_start() {
+            let fixture = fixture_with(
+                |_| serde_json::json!({"worktree": {"setup": "touch setup-ran", "setupAsync": false}}),
+                SETTLE_ACTION_TIMEOUT,
+            )
+            .await;
+            let (thread, dir) = fixture.thread(true).await;
+            let runs = of(
+                &fixture.actions.runs(None),
+                &thread,
+                ProjectActionTrigger::WorktreeCreate,
+            );
+            assert_eq!(runs[0].skipped, Some(ProjectActionSkip::Untrusted));
+            assert!(!dir.join("setup-ran").exists());
         }
 
         #[tokio::test]

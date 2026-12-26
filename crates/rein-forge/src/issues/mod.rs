@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rein_protocol::issues::{
-    ForgeIssueCapabilities, ForgeIssueFilter, ForgeIssuePerson, ForgeIssueState, LinearIssue,
-    LinearIssueComment, LinearIssueLinkedPr, LinearIssuePage, LinearIssueSummary, LinearStateType,
-    LinearTeam,
+    ForgeIssueCapabilities, ForgeIssueCloseReason, ForgeIssueFilter, ForgeIssuePerson,
+    ForgeIssueState, LinearIssue, LinearIssueComment, LinearIssueLinkedPr, LinearIssuePage,
+    LinearIssueSummary, LinearStateType, LinearTeam, NewIssue,
 };
 use rein_protocol::{ForgeKind, ForgeLabel};
 use serde_json::{Value, json};
@@ -39,6 +39,7 @@ pub fn capabilities(kind: ForgeKind) -> ForgeIssueCapabilities {
             created_filter: true,
             mentioning_filter: true,
             linked_pull_requests: true,
+            create: true,
         },
         ForgeKind::GitLab => ForgeIssueCapabilities {
             read: true,
@@ -52,6 +53,7 @@ pub fn capabilities(kind: ForgeKind) -> ForgeIssueCapabilities {
             created_filter: true,
             mentioning_filter: false,
             linked_pull_requests: true,
+            create: true,
         },
         ForgeKind::Gitea | ForgeKind::Forgejo => ForgeIssueCapabilities {
             read: true,
@@ -65,11 +67,18 @@ pub fn capabilities(kind: ForgeKind) -> ForgeIssueCapabilities {
             created_filter: true,
             mentioning_filter: true,
             linked_pull_requests: false,
+            create: true,
         },
         // Atlassian removed Bitbucket Cloud's issue tracker API in August
         // 2026. The tracker is gone, not merely disabled, so the capability
         // row says unavailable rather than advertising a broken surface.
         ForgeKind::Bitbucket => ForgeIssueCapabilities::default(),
+        // Bitbucket Data Center and Cursor Origin have no issue tracker.
+        // GitCafe and TanStack Source have one this crate does not read yet.
+        ForgeKind::BitbucketDataCenter
+        | ForgeKind::GitCafe
+        | ForgeKind::CursorOrigin
+        | ForgeKind::TanStackSource => ForgeIssueCapabilities::default(),
         ForgeKind::AzureDevOps => ForgeIssueCapabilities {
             read: true,
             write: true,
@@ -82,6 +91,7 @@ pub fn capabilities(kind: ForgeKind) -> ForgeIssueCapabilities {
             created_filter: true,
             mentioning_filter: false,
             linked_pull_requests: true,
+            create: true,
         },
     }
 }
@@ -92,6 +102,56 @@ pub(crate) fn unavailable(kind: ForgeKind) -> ForgeError {
         "{} does not expose an issue tracker: Atlassian removed Bitbucket Cloud's issue API in August 2026",
         kind.display_name()
     ))
+}
+
+/// The refusal for a forge whose client has no issue support.
+pub(crate) fn unread(kind: ForgeKind) -> ForgeError {
+    let forge = kind.display_name();
+    ForgeError::Unsupported(match kind {
+        ForgeKind::GitCafe | ForgeKind::TanStackSource => {
+            format!("rein does not read {forge} issues yet; open them on its website")
+        }
+        _ => format!("{forge} does not expose issues"),
+    })
+}
+
+/// A new issue ready to send: the title and names trimmed, blank and repeated
+/// names dropped. An issue without a title is refused before any request.
+pub(crate) fn prepared(issue: &NewIssue) -> Result<NewIssue> {
+    let title = issue.title.trim();
+    if title.is_empty() {
+        return Err(ForgeError::InvalidRequest("the issue needs a title".into()));
+    }
+    Ok(NewIssue {
+        title: title.to_owned(),
+        body: issue.body.clone(),
+        labels: distinct(&issue.labels),
+        assignees: distinct(&issue.assignees),
+    })
+}
+
+fn distinct(names: &[String]) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for name in names.iter().map(|name| name.trim()) {
+        if !name.is_empty() && !kept.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+            kept.push(name.to_owned());
+        }
+    }
+    kept
+}
+
+/// Says so when a request that files an issue ended without a clear answer.
+///
+/// A dropped connection, a server error or an unreadable reply can all follow
+/// an issue the tracker did store, and filing it again would duplicate it.
+pub(crate) fn filing_error(error: ForgeError) -> ForgeError {
+    const CHECK: &str =
+        "the issue may already be filed, so look for it on the tracker before filing it again";
+    match error {
+        ForgeError::Network(message) => ForgeError::Network(format!("{message}; {CHECK}")),
+        ForgeError::Parse(message) => ForgeError::Parse(format!("{message}; {CHECK}")),
+        other => other,
+    }
 }
 
 /// Linear's public GraphQL endpoint.
@@ -420,6 +480,182 @@ impl LinearClient {
         optional_text(&data["issue"]["team"], "id").ok_or_else(linear_not_found)
     }
 
+    /// Files an issue in one team and returns what Linear stored.
+    ///
+    /// Label and assignee names become ids first; a name Linear does not know
+    /// is refused before anything is filed.
+    pub async fn create_issue(&self, team_id: &str, issue: &NewIssue) -> Result<LinearIssue> {
+        let issue = prepared(issue)?;
+        let assignee = match issue.assignees.as_slice() {
+            [] => None,
+            [name] => Some(self.member_id(team_id, name).await?),
+            _ => {
+                return Err(ForgeError::Unsupported(
+                    "a Linear issue has one assignee".into(),
+                ));
+            }
+        };
+        let labels = self.label_ids(team_id, &issue.labels).await?;
+        let mut input = json!({"teamId": team_id, "title": issue.title});
+        if !issue.body.is_empty() {
+            input["description"] = json!(issue.body);
+        }
+        if !labels.is_empty() {
+            input["labelIds"] = json!(labels);
+        }
+        if let Some(assignee) = assignee {
+            input["assigneeId"] = json!(assignee);
+        }
+        let data = self
+            .query(LINEAR_CREATE_MUTATION, json!({"input": input}))
+            .await
+            .map_err(filing_error)?;
+        let stored = &data["issueCreate"]["issue"];
+        let summary = map_issue_summary(stored).ok_or_else(|| {
+            filing_error(ForgeError::Parse(
+                "Linear returned no issue after filing it".into(),
+            ))
+        })?;
+        Ok(LinearIssue {
+            summary,
+            description: text(stored, "description"),
+            created_at: parse_datetime(&stored["createdAt"], "createdAt").ok(),
+            comments: Vec::new(),
+            comments_next_cursor: None,
+            linked_pull_requests: Vec::new(),
+        })
+    }
+
+    /// Closes or reopens an issue by moving it to one of its team's own
+    /// workflow states: the first finished state (or the first canceled one
+    /// for work that is not planned), or the first state not started yet.
+    ///
+    /// An issue already open or closed as asked keeps its state, so reopening
+    /// never moves work that is in progress. `false` says nothing changed.
+    pub async fn set_state(
+        &self,
+        issue_id: &str,
+        state: ForgeIssueState,
+        reason: Option<ForgeIssueCloseReason>,
+    ) -> Result<(LinearIssueSummary, bool)> {
+        if reason == Some(ForgeIssueCloseReason::Duplicate) {
+            return Err(ForgeError::Unsupported(
+                "Linear marks a duplicate through a relation, which rein does not set; close it as not planned instead".into(),
+            ));
+        }
+        let current = self.get_issue(issue_id, None).await?.summary;
+        let wanted = wanted_states(state, reason);
+        let settled = match state {
+            ForgeIssueState::Open => !is_closed(current.state_type),
+            ForgeIssueState::Closed => match reason {
+                None => is_closed(current.state_type),
+                Some(_) => wanted.contains(&current.state_type),
+            },
+        };
+        if settled {
+            return Ok((current, false));
+        }
+        let data = self
+            .query(LINEAR_STATES_QUERY, json!({"teamId": current.team_id}))
+            .await?;
+        let target = pick_state(&data["workflowStates"]["nodes"], wanted).ok_or_else(|| {
+            ForgeError::Unsupported(format!(
+                "the Linear team {} has no workflow state to {} the issue",
+                current.team_key,
+                match state {
+                    ForgeIssueState::Open => "reopen",
+                    ForgeIssueState::Closed => "close",
+                }
+            ))
+        })?;
+        let data = self
+            .query_issue(
+                LINEAR_STATE_MUTATION,
+                json!({"id": current.id, "stateId": target}),
+            )
+            .await?;
+        let summary = map_issue_summary(&data["issueUpdate"]["issue"]).ok_or_else(|| {
+            ForgeError::Parse("Linear returned no issue after changing its state".into())
+        })?;
+        Ok((summary, true))
+    }
+
+    /// The team member a name means: a display name, a full name or an email.
+    async fn member_id(&self, team_id: &str, name: &str) -> Result<String> {
+        let data = self
+            .query(
+                LINEAR_MEMBER_QUERY,
+                json!({
+                    "teamId": team_id,
+                    "filter": {"or": [
+                        {"displayName": {"eqIgnoreCase": name}},
+                        {"name": {"eqIgnoreCase": name}},
+                        {"email": {"eqIgnoreCase": name}},
+                    ]},
+                }),
+            )
+            .await?;
+        let found: Vec<String> = data["team"]["members"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|member| optional_text(member, "id"))
+            .collect();
+        match found.as_slice() {
+            [only] => Ok(only.clone()),
+            [] => Err(ForgeError::InvalidRequest(format!(
+                "the Linear team has no member called {name}"
+            ))),
+            _ => Err(ForgeError::InvalidRequest(format!(
+                "several members of the Linear team are called {name}; use an email address"
+            ))),
+        }
+    }
+
+    /// The ids of the labels a team can use: its own, then the workspace's.
+    async fn label_ids(&self, team_id: &str, names: &[String]) -> Result<Vec<String>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let named: Vec<Value> = names
+            .iter()
+            .map(|name| json!({"name": {"eqIgnoreCase": name}}))
+            .collect();
+        let data = self
+            .query(
+                LINEAR_LABELS_QUERY,
+                json!({"filter": {"and": [
+                    {"or": [{"team": {"id": {"eq": team_id}}}, {"team": {"null": true}}]},
+                    {"or": named},
+                ]}}),
+            )
+            .await?;
+        let nodes = data["issueLabels"]["nodes"].as_array();
+        names
+            .iter()
+            .map(|name| {
+                let mut matching: Vec<&Value> = nodes
+                    .into_iter()
+                    .flatten()
+                    .filter(|label| {
+                        text(label, "name").eq_ignore_ascii_case(name)
+                            // A label group only holds other labels.
+                            && label["isGroup"].as_bool() != Some(true)
+                    })
+                    .collect();
+                matching.sort_by_key(|label| text(&label["team"], "id") != team_id);
+                matching
+                    .first()
+                    .and_then(|label| optional_text(label, "id"))
+                    .ok_or_else(|| {
+                        ForgeError::InvalidRequest(format!(
+                            "Linear has no label called {name} for this team; create it there first"
+                        ))
+                    })
+            })
+            .collect()
+    }
+
     /// Posts a comment and returns what Linear stored.
     pub async fn create_comment(&self, issue_id: &str, body: &str) -> Result<LinearIssueComment> {
         let data = self
@@ -432,6 +668,51 @@ impl LinearClient {
         map_comment(comment)
             .ok_or_else(|| ForgeError::Parse("Linear returned no comment after posting".into()))
     }
+}
+
+/// Whether a workflow family is a closed one.
+fn is_closed(state: LinearStateType) -> bool {
+    matches!(
+        state,
+        LinearStateType::Completed | LinearStateType::Canceled | LinearStateType::Duplicate
+    )
+}
+
+/// The workflow families a state change may land in, best first.
+fn wanted_states(
+    state: ForgeIssueState,
+    reason: Option<ForgeIssueCloseReason>,
+) -> &'static [LinearStateType] {
+    match (state, reason) {
+        (ForgeIssueState::Open, _) => &[
+            LinearStateType::Unstarted,
+            LinearStateType::Backlog,
+            LinearStateType::Started,
+        ],
+        (ForgeIssueState::Closed, Some(ForgeIssueCloseReason::NotPlanned)) => {
+            &[LinearStateType::Canceled]
+        }
+        (ForgeIssueState::Closed, _) => &[LinearStateType::Completed],
+    }
+}
+
+/// The first state, in the team's own order, of the best family it has.
+fn pick_state(nodes: &Value, wanted: &[LinearStateType]) -> Option<String> {
+    let nodes = nodes.as_array()?;
+    wanted.iter().find_map(|family| {
+        nodes
+            .iter()
+            // `triage` has no family here and must not pass for "unstarted".
+            .filter(|node| {
+                let kind = text(node, "type");
+                kind != "triage" && state_type(&kind) == *family
+            })
+            .min_by(|a, b| {
+                let position = |node: &Value| node["position"].as_f64().unwrap_or(f64::MAX);
+                position(a).total_cmp(&position(b))
+            })
+            .and_then(|node| optional_text(node, "id"))
+    })
 }
 
 /// Whether a request looks up one specific issue.
@@ -556,6 +837,60 @@ mutation($issueId: String!, $body: String!) {
   commentCreate(input: { issueId: $issueId, body: $body }) {
     success
     comment { id body createdAt updatedAt user { displayName } }
+  }
+}"#;
+
+/// GraphQL mutation that files one issue.
+pub const LINEAR_CREATE_MUTATION: &str = r#"
+mutation($input: IssueCreateInput!) {
+  issueCreate(input: $input) {
+    success
+    issue {
+      id identifier title description createdAt updatedAt url
+      state { name type }
+      team { id key }
+      assignee { displayName }
+      labels { nodes { name } }
+    }
+  }
+}"#;
+
+/// GraphQL document that finds a team member by name or email.
+pub const LINEAR_MEMBER_QUERY: &str = r#"
+query($teamId: String!, $filter: UserFilter!) {
+  team(id: $teamId) {
+    members(first: 10, filter: $filter) { nodes { id } }
+  }
+}"#;
+
+/// GraphQL document that finds labels by name.
+pub const LINEAR_LABELS_QUERY: &str = r#"
+query($filter: IssueLabelFilter!) {
+  issueLabels(first: 100, filter: $filter) {
+    nodes { id name isGroup team { id } }
+  }
+}"#;
+
+/// GraphQL document that lists a team's workflow states.
+pub const LINEAR_STATES_QUERY: &str = r#"
+query($teamId: ID!) {
+  workflowStates(first: 100, filter: { team: { id: { eq: $teamId } } }) {
+    nodes { id type position }
+  }
+}"#;
+
+/// GraphQL mutation that moves an issue to another workflow state.
+pub const LINEAR_STATE_MUTATION: &str = r#"
+mutation($id: String!, $stateId: String!) {
+  issueUpdate(id: $id, input: { stateId: $stateId }) {
+    success
+    issue {
+      id identifier title updatedAt url
+      state { name type }
+      team { id key }
+      assignee { displayName }
+      labels { nodes { name } }
+    }
   }
 }"#;
 
@@ -718,6 +1053,65 @@ pub(crate) fn state_from_closed(closed: bool) -> ForgeIssueState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_issue_is_trimmed_and_needs_a_title() {
+        let issue = prepared(&NewIssue {
+            title: "  Fix the flicker ".into(),
+            body: "  indented".into(),
+            labels: vec![" bug".into(), "Bug".into(), String::new()],
+            assignees: vec!["alice".into(), "bob".into(), "alice ".into()],
+        })
+        .unwrap();
+        assert_eq!(issue.title, "Fix the flicker");
+        // Leading spaces are Markdown, so the body is sent as written.
+        assert_eq!(issue.body, "  indented");
+        assert_eq!(issue.labels, vec!["bug"]);
+        assert_eq!(issue.assignees, vec!["alice", "bob"]);
+        let blank = NewIssue {
+            title: " ".into(),
+            ..NewIssue::default()
+        };
+        assert!(matches!(
+            prepared(&blank),
+            Err(ForgeError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn only_an_unclear_answer_warns_about_filing_twice() {
+        let warned = filing_error(ForgeError::Network("timed out".into())).to_string();
+        assert!(warned.contains("may already be filed"), "{warned}");
+        let refused = filing_error(ForgeError::Conflict("validation failed".into())).to_string();
+        assert_eq!(refused, "validation failed");
+    }
+
+    #[test]
+    fn a_state_change_picks_the_teams_first_state_of_the_right_family() {
+        let nodes = json!([
+            {"id": "triage", "type": "triage", "position": -1.0},
+            {"id": "review", "type": "started", "position": 3.0},
+            {"id": "done", "type": "completed", "position": 5.0},
+            {"id": "shipped", "type": "completed", "position": 6.0},
+            {"id": "todo", "type": "unstarted", "position": 2.0},
+            {"id": "canceled", "type": "canceled", "position": 7.0},
+        ]);
+        let pick = |state, reason| pick_state(&nodes, wanted_states(state, reason));
+        assert_eq!(pick(ForgeIssueState::Closed, None).as_deref(), Some("done"));
+        assert_eq!(
+            pick(
+                ForgeIssueState::Closed,
+                Some(ForgeIssueCloseReason::NotPlanned)
+            )
+            .as_deref(),
+            Some("canceled")
+        );
+        assert_eq!(pick(ForgeIssueState::Open, None).as_deref(), Some("todo"));
+        assert_eq!(
+            pick_state(&json!([]), wanted_states(ForgeIssueState::Open, None)),
+            None
+        );
+    }
 
     #[test]
     fn issue_state_names_map_to_linear_families() {

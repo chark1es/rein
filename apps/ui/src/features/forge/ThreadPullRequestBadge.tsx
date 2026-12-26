@@ -43,10 +43,16 @@ function issueScopeLabel(issue: ThreadIssue): string {
     // Name the team the way Linear shows it (`ENG`), not its internal UUID.
     return `${state.issue.identifier} (${state.issue.team_key})`;
   }
+  if (state?.tracker === "jira") return state.issue.key;
   // A failed refresh empties the state. The identifier stored at link time
   // still names the issue; a link made before it was stored gets a label
   // instead of the provider's internal id.
-  return issue.identifier ?? i18n.t("pullRequests:linked.linearIssue");
+  return (
+    issue.identifier ??
+    (issue.scope.tracker === "jira"
+      ? i18n.t("pullRequests:linked.jiraIssue")
+      : i18n.t("pullRequests:linked.linearIssue"))
+  );
 }
 
 /**
@@ -59,6 +65,7 @@ function issueScopeKey(issue: ThreadIssue): string {
     const { base_url, owner, repo } = issue.scope.repo;
     return `forge:${base_url}:${owner}/${repo}#${issue.issue_id}`;
   }
+  if (issue.scope.tracker === "jira") return `jira:${issue.scope.site}:${issue.issue_id}`;
   return `linear:${issue.scope.team_id}:${issue.issue_id}`;
 }
 
@@ -68,6 +75,7 @@ function issueLabel(issue: ThreadIssue): string {
   if (state.tracker === "forge") {
     return `${issueScopeLabel(issue)} ${issueStateLabel(state.issue.state)}`;
   }
+  if (state.tracker === "jira") return `${issueScopeLabel(issue)} ${state.issue.status_name}`;
   return `${issueScopeLabel(issue)} ${state.issue.state_name}`;
 }
 

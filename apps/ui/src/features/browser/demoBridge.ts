@@ -166,6 +166,10 @@ export function demoBrowserBridge(): BrowserBridge {
       if (!api) return { error: "not_shown" };
       return api[method](args);
     },
+    // Demo mode has no agents, and its pages open no dialogs.
+    evaluate: async () => ({ error: "no_script" }),
+    dialog: async () => undefined,
+    appearance: async () => undefined,
     screenshot: async (id) => {
       const host = tabOf(id).host;
       // i18n-ignore-next-line: a developer-facing failure

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The words the home-screen widget draws itself (ADR-260); the rest comes
+     from the agent. Each language has the same names; HomeWidgetResourcesTest
+     checks it. -->
+<resources>
+    <string name="home_widget_name">rein custom</string>
+    <string name="home_widget_description">A widget your agents keep up to date</string>
+    <string name="home_widget_pick">Choose a widget</string>
+    <string name="home_widget_none">No agent keeps a widget yet. Ask one to make a widget, open rein once, then try again.</string>
+    <string name="home_widget_choose">Touch and hold to choose a widget</string>
+    <string name="home_widget_gone">This widget was removed</string>
+</resources>

@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::config::Config;
 use crate::remote::pairing::{DirectPairingFile, direct_payload, write_direct_pairing};
 use crate::service::RegisteredTarget;
-use crate::update::{self, DaemonState, ReleaseClient, ReleaseRepository, UpdateTarget};
+use crate::update::{self, DaemonState, ReleaseClient, UpdateTarget};
 
 /// How long an SSH pairing stays open. The app uses it within seconds; the
 /// margin covers a slow first handshake over a long SSH path.
@@ -522,6 +522,8 @@ struct SystemHost {
     /// The home the start scripts run in; `None` is this login's own. A test
     /// points it at a folder of its own.
     home: Option<std::path::PathBuf>,
+    /// The policy a replaced binary is held to; a test sets its own.
+    policy: std::sync::Arc<rein_managed_policy::ManagedPolicy>,
 }
 
 impl SystemHost {
@@ -548,6 +550,7 @@ impl SystemHost {
             binary,
             service_binary,
             home: None,
+            policy: crate::managed_policy::current(),
         }
     }
 
@@ -735,11 +738,21 @@ impl UpgradeHost for SystemHost {
     }
 
     fn install(&mut self) -> Result<()> {
+        let replaces_service = self
+            .service_binary
+            .as_deref()
+            .is_some_and(|service| !crate::service::same_binary(service, &self.binary));
+        if self.install_to.is_some() || replaces_service {
+            // This reind takes another one's place, at `install_to` or at the
+            // service's own path: an update like any other, and this one was
+            // not read from the policy's feed.
+            crate::managed_policy::updates::check_copied(&self.policy, crate::version())?;
+        }
         // The service's binary is replaced only when it is reind itself;
         // anything else (a version manager, a wrapper) is refused before a
         // single file moves.
         if let Some(service) = &self.service_binary
-            && !crate::service::same_binary(service, &self.binary)
+            && replaces_service
             && !is_reind_binary(service)
         {
             bail!("{}", launcher_refusal(service));
@@ -869,7 +882,7 @@ fn write_binary(path: &Path, bytes: &[u8]) -> Result<()> {
 /// `{"version","target","sha256"}`; with `out`, writes the binary there.
 pub async fn fetch_command(target: &str, version: Option<&str>, out: Option<&Path>) -> Result<()> {
     check_target(target)?;
-    let client = ReleaseClient::new(ReleaseRepository::configured()?)?;
+    let client = ReleaseClient::for_policy(&crate::managed_policy::current())?;
     let Some(out) = out else {
         // Only which release would be installed: nothing is downloaded, so
         // the app can compare it with a reind the host already has.
@@ -1722,6 +1735,51 @@ mod tests {
 
             assert_eq!(error.to_string(), launcher_refusal(&wrapper));
             assert_nothing_moved(home.path(), &staged, &wrapper, &before);
+        }
+
+        #[test]
+        fn a_managed_service_binary_is_not_replaced_without_install_to_either() {
+            let home = tempfile::tempdir().unwrap();
+            let this = home.path().join("bin/reind");
+            write_executable(&this, "the new reind");
+            let service = home.path().join("service/reind");
+            write_executable(&service, "the service's reind");
+            let host_for = |service: &Path, install_to, updates: &str| {
+                let target = UpdateTarget {
+                    registered: RegisteredTarget::Runs {
+                        binary: service.to_path_buf(),
+                        health: "127.0.0.1:47800".parse().unwrap(),
+                        data_dir: None,
+                    },
+                    standalone_health: "127.0.0.1:47800".parse().unwrap(),
+                };
+                let mut host =
+                    SystemHost::for_binary(this.clone(), UpgradeRequest { install_to }, &target);
+                let policy = format!(
+                    r#"{{"schemaVersion": 1, "organization": "Example Corp", "updates": {updates}}}"#
+                );
+                host.policy = std::sync::Arc::new(
+                    rein_managed_policy::ManagedPolicy::parse(policy.as_bytes()).unwrap(),
+                );
+                host
+            };
+            let installed = home.path().join(".rein/bin/reind");
+
+            for updates in [
+                r#"{"mode": "off"}"#,
+                r#"{"feedUrl": "https://updates.example.com/rein"}"#,
+            ] {
+                for install_to in [None, Some(installed.clone())] {
+                    let error = host_for(&service, install_to, updates)
+                        .install()
+                        .expect_err("refused before anything moves");
+                    assert!(error.to_string().contains("Example Corp"), "{error}");
+                    assert_eq!(std::fs::read(&service).unwrap(), b"the service's reind");
+                    assert!(this.exists() && !installed.exists());
+                }
+                // The service already runs this reind: nothing is replaced.
+                host_for(&this, None, updates).install().unwrap();
+            }
         }
 
         /// A reind whose service manager always fails: no user manager. It notes

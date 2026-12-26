@@ -5,7 +5,10 @@
 use super::{Inner, RemoteOrigin, SubagentError, SubagentManager, follow::CallError};
 use crate::{
     thread_move_git as git,
-    threads::{ManagerError, moves::Conversation},
+    threads::{
+        ManagerError,
+        moves::{Conversation, carried::MAX_WORK_BYTES},
+    },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{StreamExt, stream};
@@ -23,10 +26,14 @@ use std::{
 };
 use tokio::{sync::Mutex, time::Instant};
 
+pub(super) mod work;
+
 // Safely below the 512 KiB transport frame after base64 and JSON framing.
 const CHUNK: usize = 256 * 1024;
 const MAX_UPLOADS: usize = 4;
 const METHOD: &str = "thread_move";
+/// Kept free for the note about the thread's subagents, as JSON.
+const NOTE_ROOM: usize = 16 * 1024;
 const TTL: Duration = Duration::from_secs(180);
 
 #[derive(Serialize, Deserialize)]
@@ -65,6 +72,11 @@ struct Manifest {
     project: String,
     branch: String,
     conversation: Conversation,
+    /// The thread's finished subagents (ADR-265). An older rein sends none
+    /// and ignores these. Kept loose, so a record from a newer rein that this
+    /// one cannot read is left out instead of failing the move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subagents: Option<Value>,
 }
 
 struct Upload {
@@ -78,6 +90,8 @@ pub(super) struct IncomingMoves {
     // Survives a connection closing. Publication is detached from the
     // connection and owns this guard through commit or rollback.
     publication: Mutex<()>,
+    /// What threads that moved here brought.
+    carried: work::Cache,
 }
 
 impl SubagentManager {
@@ -236,6 +250,7 @@ impl Inner {
             return Err(Failure::Busy);
         }
         let (workspace, conversation) = self.threads.export_move(id).await?;
+        let gathered = self.gather_work(id).await?;
         let project = attempt.project_id.clone();
         let repo = tokio::task::spawn_blocking({
             let workspace = workspace.clone();
@@ -257,15 +272,45 @@ impl Inner {
             Answer::Refused(reason) => return Err(reason),
             _ => return Err(Failure::Repository),
         }
+        let secondaries = self.threads.folder_checkouts(id);
         let bytes = tokio::task::spawn_blocking(move || {
+            // Check after any pending turn has ended, immediately before packing.
+            for checkout in &secondaries {
+                git::check_secondary(Path::new(checkout))?;
+            }
             let (branch, bundle) = git::pack(Path::new(&workspace), &repo)?;
-            let mut bytes = serde_json::to_vec(&Manifest {
+            let mut manifest = Manifest {
                 repo,
                 project,
                 branch,
                 conversation,
-            })
-            .map_err(|_| Failure::Interrupted)?;
+                subagents: None,
+            };
+            if !secondaries.is_empty() {
+                manifest.conversation.push_note(format!(
+                    "Only the main repository moved. {} stayed on the source computer. At transfer time, each checkout was clean and its commit was on a remote-tracking branch.",
+                    match secondaries.len() {
+                        1 => "One additional worktree".to_owned(),
+                        n => format!("{n} additional worktrees"),
+                    }
+                ));
+            }
+            let json = |manifest: &Manifest| {
+                serde_json::to_vec(manifest).map_err(|_| Failure::Interrupted)
+            };
+            // The subagents take only the room the thread itself leaves, so
+            // they never make a move too large.
+            let taken = json(&manifest)?.len() + 1 + bundle.len() + NOTE_ROOM;
+            let room = git::MAX_BYTES.saturating_sub(taken);
+            let computer = gathered.computer();
+            let mut work = gathered.settle(Path::new(&workspace));
+            work.fit(room.min(MAX_WORK_BYTES));
+            if let Some(note) = work.note(&computer) {
+                manifest.conversation.push_note(note);
+                manifest.subagents =
+                    Some(serde_json::to_value(&work).map_err(|_| Failure::Interrupted)?);
+            }
+            let mut bytes = json(&manifest)?;
             if bytes.len() + 1 + bundle.len() > git::MAX_BYTES {
                 return Err(Failure::Size);
             }
@@ -414,8 +459,9 @@ impl Inner {
         })
         .await
         .map_err(|_| Failure::Interrupted)??;
+        let work = self.received_work(manifest.subagents);
         self.threads
-            .accept_move(key, &path, snapshot, manifest.conversation)
+            .accept_move(key, &path, snapshot, manifest.conversation, work)
             .await
     }
 

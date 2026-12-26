@@ -21,6 +21,11 @@ import {
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
 import { closeGuestShare, useGuest } from "@/features/guest/guestStore";
 import { pendingMcpApprovals, useMcp } from "@/features/mcp/store";
+import {
+  closePromptLink,
+  usePromptLinkOffer,
+  watchPromptLinks,
+} from "@/features/promptLinks/offers";
 import { closeArrange, useArrangeOpen } from "@/features/threads/arrange";
 import { closeCustomSnooze, useCustomSnooze } from "@/features/threads/customSnooze";
 import {
@@ -79,6 +84,7 @@ export const DIALOG_NAMESPACES = {
   createPullRequestDialog: ["dialogs", "pullRequests"],
   gitDefaultBranchConfirmDialog: ["dialogs"],
   renameComputerDialog: ["settings", "dialogs"],
+  promptLinkReview: ["navigation"],
 } as const satisfies Record<string, readonly Namespace[]>;
 
 const commandPalette = lazyPane(
@@ -179,6 +185,11 @@ const renameComputerDialog = lazyPane(
   () =>
     import("@/features/remote/RenameComputerDialog").then((module) => module?.RenameComputerDialog),
   DIALOG_NAMESPACES.renameComputerDialog,
+);
+const promptLinkReview = lazyPane(
+  () =>
+    import("@/features/promptLinks/PromptLinkReview").then((module) => module?.PromptLinkReview),
+  DIALOG_NAMESPACES.promptLinkReview,
 );
 
 /** Warms a dialog's code; resolves either way (a failure shows on open, with Retry). */
@@ -359,6 +370,31 @@ export function ShortcutsDialog() {
   const open = useApp((state) => state.ui.shortcutsOpen);
   return (
     <LazyModalOverlay pane={shortcutsDialog} props={{}} open={open} onClose={closeShortcuts} />
+  );
+}
+
+/**
+ * The review of a prompt link, and the watch for links while the app runs.
+ * Mounted once, outside the layout switch, so a review being read survives
+ * the window crossing the phone breakpoint.
+ */
+export function PromptLinkReview() {
+  const open = usePromptLinkOffer() !== null;
+  useEffect(() => watchPromptLinks(), []);
+  return (
+    <RegionBoundary
+      region="prompt-link"
+      resetKey={open}
+      fallback="hidden"
+      onFail={() => closePromptLink()}
+    >
+      <LazyModalOverlay
+        pane={promptLinkReview}
+        props={{}}
+        open={open}
+        onClose={() => closePromptLink()}
+      />
+    </RegionBoundary>
   );
 }
 

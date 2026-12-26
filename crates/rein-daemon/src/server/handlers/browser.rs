@@ -53,7 +53,33 @@ pub(super) async fn handle(
                 editable: true,
             })
         }
-        BrowserRequest::Host { enabled } => {
+        BrowserRequest::SetAgentScripts { enabled } => {
+            if enabled && !service.enabled() {
+                return Err(ProtoError::new(
+                    rein_protocol::ProtoErrorCode::InvalidRequest,
+                    "agent browser access is off on this computer",
+                    "Turn it on first in Settings → Labs → Agent browser access",
+                ));
+            }
+            let settings = service.set_scripts(enabled).map_err(|error| {
+                ProtoError::new(
+                    rein_protocol::ProtoErrorCode::Internal,
+                    format!("the agent browser setting could not be saved: {error}"),
+                    "Check that rein can write its data folder, then try again",
+                )
+            })?;
+            conn.audit(
+                "browser_agent.scripts.set",
+                None,
+                None,
+                serde_json::json!({ "enabled": settings.scripts }),
+            );
+            Ok(ResponseBody::BrowserSettings {
+                settings,
+                editable: true,
+            })
+        }
+        BrowserRequest::Host { enabled, version } => {
             if enabled {
                 if !service.enabled() {
                     return Err(ProtoError::new(
@@ -62,7 +88,7 @@ pub(super) async fn handle(
                         "Turn it on in Settings → Labs → Agent browser access",
                     ));
                 }
-                service.host(conn.browser_connection, conn.tx.clone());
+                service.host(conn.browser_connection, conn.tx.clone(), version);
             } else {
                 service.unhost(conn.browser_connection);
             }

@@ -12,10 +12,17 @@ use std::time::Duration;
 
 use rein_protocol::WorktreeRequest;
 
+use super::branch_naming;
 use super::git;
 use super::settings::{
     WorktreeSettingsStore, expand_location, location_inside_repo, validate_location,
 };
+use crate::project_config::worktree_commands::{
+    self, WorktreeCommand, WorktreeStep, WorktreeTarget,
+};
+
+/// Why a worktree whose create command is not approved is not made.
+const CREATE_NOT_APPROVED: &str = "this project's rein.json sets its own worktree create command, which is not approved on this computer; review it in Settings → Projects, or start in the project's own folder";
 
 /// How long each short git step of a create may take: probes, the
 /// registration (`git worktree add --no-checkout`, which runs no hook), and
@@ -129,16 +136,32 @@ pub struct ProjectWorktreeOptions {
     pub base_branch: Option<String>,
     /// How submodules are checked out.
     pub submodules: rein_protocol::WorktreeSubmodules,
+    /// The project's own approved create command, instead of `git worktree
+    /// add` and its checkout (ADR-262).
+    pub create_command: Option<WorktreeCommand>,
+    /// A name for a branch rein makes, from a model the person's naming
+    /// rules asked (ADR-262). `None` uses the first prompt.
+    pub suggested_name: Option<String>,
 }
 
 impl ProjectWorktreeOptions {
-    /// The options `folder`'s project resolves to on this computer.
-    pub fn resolve(store: &crate::project_config::ProjectConfigStore, folder: &Path) -> Self {
+    /// The options `folder`'s project resolves to on this computer, or why
+    /// its worktree may not be made: the file names a create command that is
+    /// not approved. rein does not make a plain worktree in its place, since
+    /// the project says one is not enough.
+    pub fn resolve(
+        store: &Arc<crate::project_config::ProjectConfigStore>,
+        folder: &Path,
+    ) -> Result<Self, String> {
         let resolved = store.resolve(&crate::project_config::read_folder(folder));
-        Self {
+        let create_command = worktree_commands::resolve(store, folder, WorktreeStep::Create)
+            .map_err(|_| CREATE_NOT_APPROVED.to_owned())?;
+        Ok(Self {
             base_branch: resolved.base_branch,
             submodules: resolved.submodules,
-        }
+            create_command,
+            suggested_name: None,
+        })
     }
 }
 
@@ -1373,6 +1396,8 @@ pub struct WorktreeCreator {
     pending: Arc<PendingWorktrees>,
     /// Per-project base branch and submodules (ADR-147).
     project_config: Option<Arc<crate::project_config::ProjectConfigStore>>,
+    /// Branch names a model gave to starts under way (ADR-262).
+    names: branch_naming::Names,
 }
 
 impl WorktreeCreator {
@@ -1383,7 +1408,23 @@ impl WorktreeCreator {
             settings,
             pending: Arc::default(),
             project_config: None,
+            names: branch_naming::Names::default(),
         }
+    }
+
+    /// Asks the model for a branch name before a person's start makes its
+    /// checkouts, when their settings hold naming rules (ADR-262). Never
+    /// fails: without an answer the name comes from the prompt.
+    pub(crate) async fn prepare_name(
+        &self,
+        service: &dyn crate::text_generation::TextGeneration,
+        request: &WorktreeRequest,
+        prompt: &str,
+        harness: rein_protocol::HarnessKind,
+    ) {
+        self.names
+            .prepare(&self.settings.get(), service, request, prompt, harness)
+            .await;
     }
 
     /// Resolves each project's base branch and submodules from `store`.
@@ -1428,16 +1469,31 @@ impl WorktreeCreator {
         let data_dir = self.data_dir.clone();
         let prompt = prompt.to_owned();
         let request = request.clone();
+        // A computer move checks out a snapshot and runs none of the
+        // project's code, its create command included.
         let project_config = self.project_config.clone();
+        let moving = matches!(base, WorktreeBase::Moved(_));
+        let suggested_name = self.names.get(&settings, &prompt);
         // Set by a shutdown, or by dropping this future: the checkout and
         // submodule steps then end at once and the create rolls back.
         let running = self.pending.running();
         let cancel = running.cancel.clone();
         // Every probe and `git worktree add` shells out and blocks.
         let mut created = tokio::task::spawn_blocking(move || {
-            let options = project_config
-                .map(|store| ProjectWorktreeOptions::resolve(&store, &workspace))
-                .unwrap_or_default();
+            let mut options = match project_config {
+                // A move uses neither the base branch nor the command, so an
+                // unapproved one does not stop it.
+                Some(store) if moving => {
+                    let config = crate::project_config::read_folder(&workspace);
+                    ProjectWorktreeOptions {
+                        submodules: store.resolve(&config).submodules,
+                        ..ProjectWorktreeOptions::default()
+                    }
+                }
+                Some(store) => ProjectWorktreeOptions::resolve(&store, &workspace)?,
+                None => ProjectWorktreeOptions::default(),
+            };
+            options.suggested_name = suggested_name;
             let created = create_blocking_cancellable(
                 &workspace,
                 &request,
@@ -1688,7 +1744,7 @@ pub(crate) fn create_blocking_cancellable(
         data_dir,
         home,
         origin.as_ref(),
-        options.submodules,
+        options,
         moving,
         cancel,
     )
@@ -1744,10 +1800,12 @@ fn create_at(
     data_dir: &Path,
     home: Option<&Path>,
     origin: Option<&OriginBase>,
-    submodules: rein_protocol::WorktreeSubmodules,
+    options: &ProjectWorktreeOptions,
     moving: bool,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<CreatedWorktree, String> {
+    let submodules = options.submodules;
+    let create_command = options.create_command.as_ref().filter(|_| !moving);
     if !workspace.is_dir() {
         return Err(format!(
             "the workspace {} does not exist on this host",
@@ -1845,7 +1903,14 @@ fn create_at(
             // is the one the person asked for.
             (named.to_owned(), !branches.contains(named), dest, claim)
         }
-        _ => claim_generated_branch(settings, prompt, &branches, &worktrees, &destination)?,
+        _ => claim_generated_branch(
+            settings,
+            prompt,
+            options.suggested_name.as_deref(),
+            &branches,
+            &worktrees,
+            &destination,
+        )?,
     };
 
     // The branch was read before the folder was claimed. A rollback of the same
@@ -1923,7 +1988,27 @@ fn create_at(
     // written while the registration exists, and only then does the checkout
     // (and its post-checkout hook) run. A kill in that hook leaves both the
     // marker and the record.
-    let add = if let Some(origin) = start {
+    let add = if let Some(command) = create_command {
+        // The project's own way of making a worktree (ADR-262). It gets the
+        // empty folder claimed above and must leave this repository's
+        // worktree there, on this branch; it does its own checkout.
+        command
+            .run(
+                &WorktreeTarget {
+                    repo: &repo,
+                    path: &dest,
+                    branch: Some(&branch),
+                    base: head.as_deref().filter(|_| created_branch),
+                    new_branch: created_branch,
+                    force: false,
+                },
+                cancel,
+                LONG_WRITE,
+            )
+            .and_then(|()| verify_command_made(&repo, &dest, &branch))
+            .map(|()| String::new())
+            .map_err(|error| format!("the project's worktree create command: {error}"))
+    } else if let Some(origin) = start {
         // `--no-track`: the branch is the thread's own, so it must not
         // inherit the remote default branch as its upstream.
         git::run_with_timeout(
@@ -2023,6 +2108,7 @@ fn create_at(
     // can legitimately take many minutes on a big repository: it has no
     // deadline but the leak guard, and a cancel ends it (ADR-208).
     if !moving
+        && create_command.is_none()
         && let Err(error) = {
             tracing::info!(
                 path = %dest.display(),
@@ -2101,6 +2187,34 @@ fn create_at(
         branch,
         created_branch,
     })
+}
+
+/// Checks that a project's create command made what it was asked for: a
+/// worktree of `repo` registered at `dest`, on `branch`. Everything rein does
+/// with the checkout later (status, turns, clearing) relies on it.
+fn verify_command_made(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
+    let expected = git::norm(dest);
+    let registrations = git::registrations(repo)
+        .map_err(|error| format!("its result could not be checked: {error}"))?;
+    let made = registrations
+        .iter()
+        .find(|registration| registration.path == expected);
+    match made {
+        Some(made) if made.branch() == Some(branch) => Ok(()),
+        Some(_) => Err(format!(
+            "it finished, but the worktree is not on the branch `{branch}` (REIN_WORKTREE_BRANCH)"
+        )),
+        None => Err(format!(
+            "it finished, but left no git worktree of this repository at {} (REIN_WORKTREE_PATH)",
+            dest.display()
+        )),
+    }
+}
+
+/// Whether rein made the registration `admin` names, for a thread: only then
+/// does a project's remove command apply to it (ADR-262).
+pub(super) fn made_by_rein(admin: &Path) -> bool {
+    registration_owner(admin).is_some()
 }
 
 /// Best-effort cleanup after `git worktree add` failed.
@@ -2263,13 +2377,13 @@ fn submodule_args(dest: &Path, mode: rein_protocol::WorktreeSubmodules) -> Vec<&
 fn claim_generated_branch(
     settings: &rein_protocol::WorktreeSettings,
     prompt: &str,
+    suggested: Option<&str>,
     branches: &std::collections::HashSet<&str>,
     worktrees: &[git::GitWorktree],
     destination: &ProjectDestination,
 ) -> Result<(String, bool, std::path::PathBuf, Claim), String> {
-    let prefix = branch_prefix(&settings.branch_prefix);
-    let slug = prompt_slug(prompt);
-    let base = format!("{prefix}{slug}");
+    let prefix = branch_naming::prefix(settings, prompt);
+    let base = branch_naming::base_name(settings, prompt, suggested);
     for suffix in 1..=1000 {
         let candidate = if suffix == 1 {
             base.clone()
@@ -2629,7 +2743,7 @@ pub fn branch_prefix(prefix: &str) -> String {
 }
 
 /// A short, readable slug for the branch from the first prompt.
-fn prompt_slug(prompt: &str) -> String {
+pub(super) fn prompt_slug(prompt: &str) -> String {
     let mut slug = String::new();
     for word in prompt.split_whitespace().take(8) {
         let cleaned: String = word

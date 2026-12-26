@@ -34,7 +34,12 @@ const client = {
         }
         // The daemon approves only the content the person was shown.
         if (body.hash !== view.hash) throw new Error("changed");
-        view = { ...view, trust: "trusted", has_approvals: true };
+        view = {
+          ...view,
+          trust: "trusted",
+          has_approvals: true,
+          ...(body.worktree_commands ? { worktree_commands_approved: true } : {}),
+        };
         return { type: "project_config", view };
       case "get_project_config_defaults":
         return { type: "project_config_defaults", defaults: {} };
@@ -232,6 +237,47 @@ describe("project actions", () => {
     });
     // Its output opens in the thread's terminal panel.
     await waitFor(() => expect(hasQueuedTerminal("thread_1")).toBe(true));
+  });
+
+  it("shows worktree commands and approves them by name, even in an approved file", async () => {
+    // Approved by an app that never showed these commands.
+    view = {
+      ...file(),
+      trust: "trusted",
+      has_approvals: true,
+      config: {
+        actions: [],
+        worktree_create: "./new-tree.sh",
+        worktree_remove: "./drop-tree.sh",
+      },
+    };
+    render(<ProjectConfigReviewDialog />);
+    act(() => openReview({ host: "host_1", path: "/work" }));
+    expect(await screen.findByText("./new-tree.sh")).toBeTruthy();
+    expect(screen.getByText("./drop-tree.sh")).toBeTruthy();
+    expect(screen.getByText(/were not part of your earlier approval/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() =>
+      expect(requests.find((r) => r.type === "set_project_config_trust")).toMatchObject({
+        hash: "abc123",
+        worktree_commands: true,
+      }),
+    );
+    // Covered now: the review only offers to withdraw.
+    await waitFor(() => expect(view.worktree_commands_approved).toBe(true));
+    act(() => openReview({ host: "host_1", path: "/work" }));
+    expect(await screen.findByRole("button", { name: "Withdraw approval" })).toBeTruthy();
+  });
+
+  it("does not claim worktree commands for a file that has none", async () => {
+    render(<ProjectConfigReviewDialog />);
+    act(() => openReview({ host: "host_1", path: "/work" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    await waitFor(() =>
+      expect(requests.some((r) => r.type === "set_project_config_trust")).toBe(true),
+    );
+    const sent = requests.find((r) => r.type === "set_project_config_trust");
+    expect(sent && "worktree_commands" in sent).toBe(false);
   });
 
   it("names a failed automatic run once, with a way to its output", async () => {

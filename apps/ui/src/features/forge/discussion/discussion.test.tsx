@@ -1,0 +1,354 @@
+// @vitest-environment jsdom
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
+import type {
+  ClientRequest,
+  ForgeFileDiff,
+  ForgePrReviewTools,
+  ForgePrWrite,
+  ForgePrWritten,
+  ResponseBody,
+} from "@/gen";
+import { protoError, ReinRequestError } from "@/lib/client/errors";
+import { ensureNamespaces } from "@/lib/i18n";
+
+const mock = vi.hoisted(() => ({
+  request: vi.fn<(request: ClientRequest) => Promise<ResponseBody>>(),
+  toast: vi.fn(),
+}));
+
+vi.mock("@/lib/store/appStore", () => ({ pushToast: mock.toast }));
+vi.mock("../route/usePrRoute", async () => {
+  const { ForgeApi } = await vi.importActual<typeof import("../store")>("../store");
+  const api = new ForgeApi((request) => mock.request(request));
+  const open = () => api;
+  return { usePrApi: () => open };
+});
+
+import { parsePatch } from "../store";
+import { DiffLines } from "./DiffLines";
+import { reloadReviews, useDraftReview } from "./draftReview";
+import { ResolveThread } from "./ResolveThread";
+import { ReviewButton } from "./ReviewForm";
+import { LabelPicker, ReviewerPicker } from "./SidePickers";
+import { SubjectText, SubjectTitle } from "./SubjectText";
+import { usePrDiscussion } from "./usePrDiscussion";
+
+await ensureNamespaces(PANE_NAMESPACES.pullRequests);
+
+const HEAD = "9f2c1d0e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d";
+const NEWER = "1".repeat(40);
+const repo = {
+  forge: "github" as const,
+  base_url: "https://github.com",
+  owner: "acme",
+  repo: "widget",
+};
+const COMMENT = { type: "comment" as const, comment_id: "5" };
+
+const file: ForgeFileDiff = {
+  path: "a.ts",
+  previous_path: null,
+  status: "modified",
+  additions: 1,
+  deletions: 0,
+  patch: "@@ -1 +1,2 @@\n keep\n+added",
+  binary: false,
+  truncated: false,
+};
+
+const tools: ForgePrReviewTools = {
+  repo,
+  number: 7,
+  head_sha: HEAD,
+  subjects: [
+    { subject: { type: "pull_request" }, can_edit: true, can_react: false, reactions: [] },
+    {
+      subject: COMMENT,
+      can_edit: true,
+      can_react: true,
+      reactions: [{ reaction: "heart", count: 2, mine: true }],
+    },
+  ],
+  requested_reviewers: [{ kind: "user", id: "bob", name: null }],
+  can_request_reviewers: true,
+  can_label: true,
+  verdicts: ["comment", "approve", "request_changes"],
+  resolvable_threads: ["T1"],
+  reopenable_threads: ["T2"],
+};
+
+const done: ForgePrWritten = { changed: true, web_url: null, problem: null };
+
+function serve({
+  change = {},
+  write = async () => done,
+  body = "Theirs",
+}: {
+  change?: Partial<ForgePrReviewTools>;
+  write?: (write: ForgePrWrite) => Promise<ForgePrWritten>;
+  body?: string;
+} = {}) {
+  mock.request.mockImplementation(async (request) => {
+    switch (request.type) {
+      case "forge_get_pr_review_tools":
+        return { type: "forge_pr_review_tools", tools: { ...tools, ...change } };
+      case "forge_list_pr_choices":
+        return {
+          type: "forge_pr_choices",
+          choices: {
+            reviewers: [{ kind: "team", id: "core", name: "Core" }],
+            labels: [
+              { name: "bug", color: "d73a4a" },
+              { name: "docs", color: null },
+            ],
+            truncated: false,
+            teams_hidden: false,
+          },
+        };
+      case "forge_list_pr_comments":
+        return {
+          type: "forge_comments",
+          page: {
+            repo,
+            number: 7,
+            comments: [
+              {
+                comment_id: "5",
+                author: "alice",
+                body,
+                created_at: "2026-01-01T00:00:00Z",
+                updated_at: null,
+                web_url: null,
+              },
+            ],
+            threads: [],
+            reviews: [],
+            has_more: false,
+          },
+        };
+      case "forge_write_pr":
+        return { type: "forge_pr_written", written: await write(request.write) };
+      default:
+        throw new Error(`unexpected ${request.type}`);
+    }
+  });
+}
+
+const onWritten = vi.fn();
+
+function Page({ head = HEAD }: { head?: string }) {
+  const discussion = usePrDiscussion({
+    repo,
+    number: 7,
+    accountId: "acct_1",
+    signal: "",
+    onWritten,
+  });
+  const draft = useDraftReview("acme#7");
+  const target = { discussion, repo, number: 7, accountId: "acct_1" };
+  return (
+    <>
+      <SubjectTitle discussion={discussion} title="Fix it" number={7} />
+      <SubjectText discussion={discussion} subject={COMMENT} text="Mine" />
+      <ResolveThread discussion={discussion} threadId="T1" />
+      <ResolveThread discussion={discussion} threadId="T3" />
+      <ReviewerPicker {...target} reviews={[]} />
+      <LabelPicker {...target} labels={[{ name: "bug", color: null }]} />
+      <DiffLines file={file} rows={parsePatch(file.patch)} draft={draft} head={head} />
+      <ReviewButton
+        discussion={discussion}
+        draft={draft}
+        head={head}
+        files={[file]}
+        more={false}
+        onOpenFile={() => {}}
+      />
+    </>
+  );
+}
+
+const sent = () =>
+  mock.request.mock.calls.flatMap(([request]) =>
+    request.type === "forge_write_pr" ? [request] : [],
+  );
+const press = async (name: string | RegExp) =>
+  fireEvent.click(await screen.findByRole("button", { name }));
+const type = (name: string, value: string) =>
+  fireEvent.change(screen.getByRole("textbox", { name }), { target: { value } });
+
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+  reloadReviews();
+  mock.request.mockReset();
+  mock.toast.mockReset();
+  onWritten.mockReset();
+});
+
+describe("editing", () => {
+  it("saves a title over the one it was opened with, as the page's account", async () => {
+    serve();
+    render(<Page />);
+    await press("Edit title");
+    type("Title", "Fix it well");
+    await press("Save");
+    await waitFor(() => expect(onWritten).toHaveBeenCalledWith("edit"));
+    expect(sent()).toEqual([
+      {
+        type: "forge_write_pr",
+        account_id: "acct_1",
+        repo,
+        number: 7,
+        write: { type: "edit", title: { before: "Fix it", after: "Fix it well" }, body: null },
+      },
+    ]);
+  });
+
+  it("shows a newer text and replaces it only when asked again", async () => {
+    const edits: ForgePrWrite[] = [];
+    serve({
+      write: async (write) => {
+        edits.push(write);
+        if (edits.length === 1) throw new ReinRequestError(protoError("conflict", "changed"));
+        return done;
+      },
+    });
+    render(<Page />);
+    await press("Edit comment");
+    type("Comment", "Better");
+    await press("Save");
+    expect(await screen.findByText("Theirs")).toBeTruthy();
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Comment" }).value).toBe(
+      "Better",
+    );
+    await press("Replace their text");
+    await waitFor(() => expect(edits).toHaveLength(2));
+    expect(edits[1]).toMatchObject({ text: { before: "Theirs", after: "Better" } });
+  });
+
+  it("sends nothing for an unchanged text", async () => {
+    serve();
+    render(<Page />);
+    await press("Edit comment");
+    await press("Save");
+    expect(await screen.findByRole("button", { name: "Edit comment" })).toBeTruthy();
+    expect(sent()).toEqual([]);
+  });
+});
+
+describe("reactions and threads", () => {
+  it("takes back a reaction and resolves only what it may", async () => {
+    serve();
+    render(<Page />);
+    await press("Heart: 2");
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0]?.write).toEqual({
+      type: "react",
+      subject: COMMENT,
+      reaction: "heart",
+      on: false,
+    });
+    expect(screen.getAllByRole("button", { name: "Resolve" })).toHaveLength(1);
+    await press("Resolve");
+    await waitFor(() => expect(onWritten).toHaveBeenCalledWith("resolve_thread"));
+  });
+});
+
+describe("pickers", () => {
+  it("sends one change with what was added and removed", async () => {
+    serve();
+    render(<Page />);
+    await press("Change labels");
+    fireEvent.click(await screen.findByRole("checkbox", { name: "docs" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "bug" }));
+    expect(sent()).toEqual([]);
+    await press("Save");
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0]?.write).toEqual({ type: "set_labels", add: ["docs"], remove: ["bug"] });
+  });
+
+  it("asks a team and says what the forge left out", async () => {
+    serve({ write: async () => ({ ...done, problem: "GitLab did not add core" }) });
+    render(<Page />);
+    await press("Change reviewers");
+    fireEvent.click(await screen.findByRole("checkbox", { name: "core" }));
+    await press("Save");
+    await waitFor(() =>
+      expect(mock.toast).toHaveBeenCalledWith(
+        expect.objectContaining({ variant: "error", description: "GitLab did not add core" }),
+      ),
+    );
+    expect(sent()[0]?.write).toEqual({
+      type: "set_reviewers",
+      add: [{ kind: "team", id: "core", name: "Core" }],
+      remove: [],
+    });
+  });
+});
+
+describe("a review", () => {
+  const draftLine = async () => {
+    await press("Comment on line 2");
+    type("Comment on line 2", "Why?");
+    await press("Add to review");
+  };
+
+  it("collects line comments and submits them with the commit on screen", async () => {
+    serve();
+    render(<Page />);
+    await draftLine();
+    expect(sent()).toEqual([]);
+    await press("Review with 1 comment");
+    const dialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(dialog.getByRole("radio", { name: "Request changes" }));
+    const submit = dialog.getByRole<HTMLButtonElement>("button", { name: "Submit review" });
+    expect(submit.disabled).toBe(true);
+    type("Summary", "Rename it");
+    fireEvent.click(submit);
+    await waitFor(() => expect(onWritten).toHaveBeenCalledWith("submit_review"));
+    expect(sent()[0]?.write).toEqual({
+      type: "submit_review",
+      verdict: "request_changes",
+      body: "Rename it",
+      comments: [{ path: "a.ts", previous_path: null, old_line: null, new_line: 2, body: "Why?" }],
+      expected_head: HEAD,
+    });
+    expect(await screen.findByRole("button", { name: "Review" })).toBeTruthy();
+  });
+
+  it("keeps the draft when it was refused", async () => {
+    serve({ write: () => Promise.reject(new Error("the head is now another")) });
+    render(<Page />);
+    await draftLine();
+    await press("Review with 1 comment");
+    await press("Submit review");
+    expect(await screen.findByText("the head is now another")).toBeTruthy();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(within(screen.getByRole("dialog")).getByText("Why?")).toBeTruthy();
+  });
+
+  it("holds a review whose commit was replaced while it was open", async () => {
+    serve();
+    const { rerender } = render(<Page />);
+    await draftLine();
+    await press("Review with 1 comment");
+    await screen.findByRole("dialog");
+    rerender(<Page head={NEWER} />);
+    expect(await screen.findByText(/New commits were pushed/)).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Submit review" }).disabled).toBe(
+      true,
+    );
+  });
+});
+
+it("draws no controls on a forge that has none of this", async () => {
+  mock.request.mockRejectedValue(new ReinRequestError(protoError("unsupported", "no")));
+  render(<Page />);
+  await waitFor(() => expect(mock.request).toHaveBeenCalled());
+  for (const name of ["Edit title", "Edit comment", "Resolve", "Change labels", "Review"]) {
+    expect(screen.queryByRole("button", { name })).toBeNull();
+  }
+});

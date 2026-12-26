@@ -8,9 +8,13 @@
 //!   returned to the daemon and stored in its secret store. GitLab, Gitea and
 //!   Forgejo use a personal access token instead (see `docs/forges.md`).
 //! - **CLI import** — [`import_gh_token`] and [`import_glab_token`] read an
-//!   existing token from the `gh`/`glab` CLIs. They are only called after the
-//!   user explicitly chooses "import from CLI"; nothing is imported at startup
-//!   and no token is ever logged.
+//!   existing token from the `gh`/`glab` CLIs, and [`import_cafe_token`] and
+//!   [`import_src_token`] do the same for GitCafe's and TanStack Source's.
+//!   They are only called after the user explicitly chooses "import from CLI";
+//!   nothing is imported at startup and no token is ever logged.
+//!
+//! Cursor Origin has no importer: its CLI's token works only with a key the
+//! CLI keeps, so that client runs the CLI instead.
 //!
 //! This module never persists a token. The daemon owns storage (ADR-016).
 
@@ -369,6 +373,82 @@ pub(crate) async fn import_glab_token_with(program: &str, host: &str) -> Result<
     }
 }
 
+/// Imports the login the GitCafe CLI stores for one host.
+///
+/// `cafe` has no command that prints a token for a person. This asks the Git
+/// credential helper that `cafe auth http setup` installs, which hands one
+/// over in Git's own credential format.
+///
+/// Only call this after the user explicitly asks to import, or to refresh an
+/// account the user imported from `cafe`. Nothing it printed reaches an error.
+pub async fn import_cafe_token(host: &str) -> Result<String> {
+    import_cafe_token_with("cafe", host).await
+}
+
+pub(crate) async fn import_cafe_token_with(program: &str, host: &str) -> Result<String> {
+    let server = format!("https://{host}/api");
+    let output = run_cli_with_input(
+        program,
+        &[
+            "auth",
+            "http",
+            "credential",
+            "--host",
+            &server,
+            "--no-input",
+            "get",
+        ],
+        Some(format!("protocol=https\nhost={host}\n\n")),
+        CLI_IMPORT_TIMEOUT,
+    )
+    .await?;
+    let login = format!("run `cafe auth login --host {server}`");
+    if !output.status.success() {
+        return Err(ForgeError::Local(format!(
+            "cafe could not hand over its login for {host} ({}); {login}",
+            exit_label(&output.status)
+        )));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("password="))
+        .and_then(usable_token)
+        .ok_or_else(|| ForgeError::Local(format!("cafe has no login for {host}; {login}")))
+}
+
+/// Imports the login the TanStack Source CLI stores for one host.
+///
+/// Only call this after the user explicitly asks to import, or to refresh an
+/// account the user imported from `src`. Nothing it printed reaches an error.
+pub async fn import_src_token(host: &str) -> Result<String> {
+    import_src_token_with("src", host).await
+}
+
+pub(crate) async fn import_src_token_with(program: &str, host: &str) -> Result<String> {
+    let output = run_cli(
+        program,
+        &["auth", "token", "--hostname", host],
+        CLI_IMPORT_TIMEOUT,
+    )
+    .await?;
+    let login = format!("run `src auth login --web --hostname {host}`");
+    if !output.status.success() {
+        return Err(ForgeError::Local(format!(
+            "src could not read a token for {host} ({}); {login}",
+            exit_label(&output.status)
+        )));
+    }
+    usable_token(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| ForgeError::Local(format!("src has no token for {host}; {login}")))
+}
+
+/// A printed token without the space around it, or `None` when it is empty or
+/// is not a single word.
+fn usable_token(printed: &str) -> Option<String> {
+    let token = printed.trim();
+    (!token.is_empty() && !token.chars().any(char::is_whitespace)).then(|| token.to_owned())
+}
+
 /// The token in `glab auth status --show-token` output, in either format:
 /// `Token: <value>` (older glab) or `Token found in <source>: <value>`
 /// (current glab; the source can be a Windows path with its own colon). A
@@ -444,8 +524,32 @@ pub(crate) async fn run_cli(
     args: &[&str],
     timeout: Duration,
 ) -> Result<std::process::Output> {
+    run_cli_with_input(program, args, None, timeout).await
+}
+
+/// [`run_cli`] with something to read on its standard input.
+async fn run_cli_with_input(
+    program: &str,
+    args: &[&str],
+    input: Option<String>,
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    use tokio::io::AsyncWriteExt as _;
+
     let mut command = cli_command(program, args);
-    match tokio::time::timeout(timeout, command.output()).await {
+    let run = async {
+        let Some(input) = input else {
+            return command.output().await;
+        };
+        let mut child = command.stdin(Stdio::piped()).spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // A CLI that already gave up closes its input; its exit says why.
+            let _ = stdin.write_all(input.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        child.wait_with_output().await
+    };
+    match tokio::time::timeout(timeout, run).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => Err(ForgeError::Local(format!("run {program}: {error}"))),
         Err(_) => Err(ForgeError::Local(format!(
@@ -468,11 +572,19 @@ fn cli_command(program: &str, args: &[&str]) -> tokio::process::Command {
         .env("GLAB_NO_PROMPT", "1")
         .env("NO_COLOR", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("CAFE_NO_UPDATE_CHECK", "1")
+        .env("SRC_NO_TELEMETRY", "1")
         // The host is always named; a default-host variable must not
         // compete with it.
         .env_remove("GH_HOST")
         .env_remove("GITLAB_HOST")
         .env_remove("GL_HOST")
+        .env_remove("CAFE_HOST")
+        .env_remove("SRC_HOST")
+        // These two may be meant for such another host, and would answer in
+        // place of the stored login that was asked for.
+        .env_remove("CAFE_TOKEN")
+        .env_remove("SRC_TOKEN")
         .kill_on_drop(true);
     command
 }
@@ -672,9 +784,77 @@ mod tests {
             .filter(|(_, value)| value.is_none())
             .map(|(key, _)| key.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        for name in ["GH_HOST", "GITLAB_HOST", "GL_HOST"] {
+        for name in [
+            "GH_HOST",
+            "GITLAB_HOST",
+            "GL_HOST",
+            "CAFE_HOST",
+            "CAFE_TOKEN",
+            "SRC_HOST",
+            "SRC_TOKEN",
+        ] {
             assert!(removed.iter().any(|key| key == name), "{name}: {removed:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cafe_and_src_logins_are_read_for_the_named_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = opaque_secret();
+        let cli = fake_cli(
+            dir.path(),
+            &format!("protocol=https\nhost=git.cafe\nusername=x\npassword={secret}\n"),
+            "",
+            0,
+        );
+        let token = import_cafe_token_with(&cli, "git.cafe").await.unwrap();
+        assert_eq!(token, secret);
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "auth",
+                "http",
+                "credential",
+                "--host",
+                "https://git.cafe/api",
+                "--no-input",
+                "get"
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = fake_cli(dir.path(), &format!("{secret}\n"), "", 0);
+        let token = import_src_token_with(&cli, "source.tanstack.com")
+            .await
+            .unwrap();
+        assert_eq!(token, secret);
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            ["auth", "token", "--hostname", "source.tanstack.com"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_signed_out_cafe_or_src_names_the_login_and_nothing_it_printed() {
+        let secret = opaque_secret();
+        let dir = tempfile::tempdir().unwrap();
+        let cli = fake_cli(dir.path(), "", &format!("no login near {secret}"), 1);
+        for error in [
+            import_cafe_token_with(&cli, "git.cafe").await,
+            import_src_token_with(&cli, "source.tanstack.com").await,
+        ] {
+            let error = error.expect_err("signed out").to_string();
+            assert!(!error.contains(&secret), "{error}");
+            assert!(error.contains("auth login"), "{error}");
+        }
+        // Git's format without a password is no login either.
+        let dir = tempfile::tempdir().unwrap();
+        let cli = fake_cli(dir.path(), "protocol=https\nhost=git.cafe\n", "", 0);
+        assert!(import_cafe_token_with(&cli, "git.cafe").await.is_err());
     }
 
     #[cfg(unix)]

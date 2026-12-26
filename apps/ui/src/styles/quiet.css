@@ -2420,7 +2420,8 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
 .q-you-msg:hover .q-msg-act,
 .q-msg-act:focus-visible,
 .q-msg-act[aria-expanded="true"],
-.q-msg-act[data-copied] {
+.q-msg-act[data-copied],
+.q-msg-act[data-reading] {
   opacity: 1;
 }
 .q-msg-act:hover {
@@ -6570,8 +6571,23 @@ dl.q-tool-io-in {
   align-items: flex-start;
 }
 /* The header block is centred on its title line, so the action sits there. */
-.q-pr-head > .q-btn {
+.q-pr-head > .q-btn,
+.q-pr-actions {
   align-self: center;
+}
+.q-pr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.q-pr-waiting {
+  font-size: 12px;
+}
+/* Not disabled: it takes focus so its tooltip can say what is missing. */
+.q-pr-blocked {
+  color: var(--fg-3);
+  cursor: default;
 }
 .q-pr-meta {
   display: flex;
@@ -9464,7 +9480,8 @@ html.q-scanning #root {
     flex-direction: column;
     align-items: stretch;
   }
-  .q-pr-head > .q-btn {
+  .q-pr-head > .q-btn,
+  .q-pr-actions {
     align-self: flex-start;
   }
   .q-pr-list-head h1,

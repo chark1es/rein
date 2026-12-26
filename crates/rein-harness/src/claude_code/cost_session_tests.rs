@@ -83,6 +83,7 @@ async fn turn_costs(harness: &ClaudeCodeHarness, spec: SessionSpec) -> Vec<u64> 
 fn harness_for(install: HarnessInstall, anchors: &cost::CostAnchors) -> ClaudeCodeHarness {
     ClaudeCodeHarness {
         install: Some(install),
+        managed: None,
         cost_anchors: anchors.clone(),
     }
 }

@@ -31,6 +31,7 @@ rein-core = { path = "crates/rein-core" }
 rein-forge = { path = "crates/rein-forge" }
 rein-harness = { path = "crates/rein-harness" }
 rein-log-file = { path = "crates/rein-log-file" }
+rein-managed-policy = { path = "crates/rein-managed-policy" }
 rein-mcp = { path = "crates/rein-mcp" }
 rein-memory = { path = "crates/rein-memory" }
 rein-meter = { path = "crates/rein-meter" }
@@ -81,6 +82,9 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "r
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+# Git blob ids of small Hugging Face files (rein-daemon `local_speech`); already
+# in the tree at this version.
+sha1 = "0.10.6"
 sha2 = "0.10.9"
 snow = { version = "0.10.3", default-features = false, features = [
     "use-blake2",

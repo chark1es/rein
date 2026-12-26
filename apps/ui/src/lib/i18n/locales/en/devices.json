@@ -2,7 +2,8 @@
   "loading": "Looking for devices…",
   "picker": {
     "label": "Choose a device",
-    "lost": "{{name}} is no longer on this computer. Choose a device to watch."
+    "lost": "{{name}} is no longer on this computer. Choose a device to watch.",
+    "closed": "The agent closed {{name}}. Choose a device to watch."
   },
   "kind": {
     "emulator": "Emulator",
@@ -43,7 +44,7 @@
     "label": "{{name}} screen. {{hint}}",
     "hint": "Click to tap, drag to swipe, and type while the screen has focus.",
     "hintPhone": "Tap or drag on the screen to use the device.",
-    "viewOnly": "View only. Use the Simulator app on that Mac to tap and type.",
+    "viewOnly": "View only. To tap and type, run npm install -g serve-sim on that Mac.",
     "viewOnlyAndroid": "View only. This device doesn't take input from rein."
   },
   "tools": {
@@ -67,7 +68,21 @@
       "name": "Xcode Simulator (simctl)",
       "install": "Install Xcode to use iOS Simulators.",
       "unsupported": "iOS Simulators need a Mac."
+    },
+    "serve_sim": {
+      "name": "serve-sim",
+      "install": "Run npm install -g serve-sim to tap and type in iOS Simulators.",
+      "unsupported": "iOS Simulators need a Mac."
+    },
+    "agent_device": {
+      "name": "agent-device",
+      "install": "Run npm install -g agent-device so agents can launch apps, open links and read the screen.",
+      "unsupported": "Not available on this computer."
     }
+  },
+  "hosts": {
+    "unreachable": "{{name}} can't be reached: {{message}}",
+    "connecting": "Connecting to {{names}}…"
   },
   "setup": {
     "title": "Set up devices",
@@ -88,6 +103,18 @@
     "open": "Open Labs",
     "device": "{{name}} is off."
   },
+  "billed": {
+    "title": "Start {{name}}?",
+    "body_one": "This cloud device is billed to your Expo account until it stops, for {{count, number}} minute at most.",
+    "body_other": "This cloud device is billed to your Expo account until it stops, for {{count, number}} minutes at most.",
+    "idle_one": "It also stops after {{count, number}} minute without input.",
+    "idle_other": "It also stops after {{count, number}} minutes without input.",
+    "price": "rein doesn't know your plan's price. Closing this tab doesn't stop it.",
+    "confirm": "Start and pay"
+  },
+  "bootingLease": "{{name}} is starting. It may wait in a queue first. Stop cancels it.",
+  "lease_one": "ends after {{count, number}} minute",
+  "lease_other": "ends after {{count, number}} minutes",
   "booting": "{{name}} is starting. This can take a minute.",
   "unauthorized": "Allow USB debugging on the phone, then it shows here.",
   "offline": "adb can see this device but can't talk to it. Reconnect it, then check again.",

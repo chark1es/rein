@@ -21,8 +21,11 @@
 //!    (`lifecycle`).
 
 mod browser;
+mod browser_appearance;
 #[cfg(any(target_os = "macos", windows))]
 mod browser_capture;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+mod browser_dialog;
 #[cfg(target_os = "macos")]
 mod browser_proxy;
 mod browser_socks;
@@ -30,6 +33,7 @@ mod browser_url;
 mod capture;
 mod commands;
 mod control;
+mod conversation_windows;
 mod daemon;
 mod device_info;
 mod diagnostics;
@@ -40,11 +44,13 @@ mod leftovers;
 mod legacy;
 mod lifecycle;
 mod main_view;
+mod managed_updates;
 mod navigation_guard;
 mod owned_children;
 mod platform;
 mod port_forward;
 mod preview;
+mod prompt_links;
 mod reload_policy;
 mod remote_update;
 mod remote_updates;
@@ -78,6 +84,7 @@ fn stop_daemon_then_exit(handle: &tauri::AppHandle, code: i32) -> bool {
     if let Some(window) = main_view::window(handle) {
         let _ = window.hide();
     }
+    conversation_windows::hide_all(handle);
     let app = handle.clone();
     let spawned = std::thread::Builder::new()
         .name("rein-quit".to_owned())
@@ -253,6 +260,9 @@ pub fn run() {
                 // layout; visibility and the frame stay owned by the shell
                 // (`window_chrome::remembered_state`).
                 .with_state_flags(window_chrome::remembered_state())
+                // A conversation's window is not a layout to remember: each
+                // thread's would leave an entry behind.
+                .with_filter(|label| !conversation_windows::is_conversation(label))
                 .build(),
         )
         .manage(DaemonState::default())
@@ -263,13 +273,15 @@ pub fn run() {
         .manage(remote_updates::RemoteUpdates::default())
         .manage(ssh::SshState::default())
         .manage(capture::CaptureState::default())
+        .manage(prompt_links::WaitingLinks::default())
         // A prepared preview gets its own origin, because a `srcdoc` frame
         // would inherit this window's `script-src 'self'` policy.
         .register_uri_scheme_protocol(preview::PREVIEW_SCHEME, |context, request| {
             let store = context.app_handle().state::<preview::PreviewStore>();
             preview::respond(&store, &request)
         })
-        // Commands answer the main view only, never a browser tab (ADR-148).
+        // Commands answer the main view, and a few a conversation's own
+        // window, never a browser tab (ADR-148).
         .invoke_handler(main_view::only_main(tauri::generate_handler![
             commands::daemon_endpoints,
             commands::own_daemon,
@@ -292,6 +304,9 @@ pub fn run() {
             commands::keychain_set,
             commands::keychain_delete,
             commands::device_info,
+            conversation_windows::conversation_window_open,
+            conversation_windows::conversation_window_title,
+            prompt_links::prompt_links_take,
             instructions_edit::instructions_edit_open,
             instructions_edit::instructions_edit_read,
             instructions_edit::instructions_edit_close,
@@ -329,6 +344,8 @@ pub fn run() {
             browser::browser_reload,
             browser::browser_focus,
             browser::browser_eval,
+            browser::browser_dialog,
+            browser::browser_appearance,
             browser::browser_screenshot,
             browser::browser_close,
             browser::browser_close_all,
@@ -457,8 +474,9 @@ pub fn run() {
                     tray::show_main(&deep_link_handle);
                     // To the main view alone: a sign-in callback carries a
                     // code no browser tab may hear (ADR-148).
-                    let urls: Vec<String> = event
-                        .urls()
+                    let opened = event.urls();
+                    prompt_links::receive(&deep_link_handle, &opened);
+                    let urls: Vec<String> = opened
                         .into_iter()
                         .map(|url| url.to_string())
                         .collect();
@@ -468,6 +486,11 @@ pub fn run() {
                         urls,
                     );
                 });
+                // On Windows and Linux the link that started the app came
+                // before the listener above; its page takes it once it runs.
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    prompt_links::receive(app.handle(), &urls);
+                }
 
                 // The notification plugin reports a tap here; the view opens
                 // the thread named in the notification's `extra`.

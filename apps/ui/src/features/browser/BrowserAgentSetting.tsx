@@ -5,22 +5,33 @@
  * an update. The switch follows the setting as it changes on any device
  * (`browser_agent_changed`), as the desktop's hosting does, and reads it
  * again after every reconnect.
+ *
+ * Under it, once it is on: whether those agents may also run JavaScript in
+ * their tabs (ADR-251), off by default. A computer that does not know that
+ * setting leaves it out of its answer, and the switch is not shown.
  */
 
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Switch } from "@/components/ui/switch";
+import type { BrowserAgentSettings } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { getClient, onClientChange } from "@/lib/store/appStore";
 import { agentSettingChanged } from "./agentSetting";
 
-type Setting = { on: boolean; editable: boolean } | "unsupported" | null;
+/** `scripts` is null on a computer that has no such setting. */
+type Value = { on: boolean; scripts: boolean | null; editable: boolean };
+type Setting = Value | "unsupported" | null;
 
-function read(answer: unknown): { on: boolean; editable: boolean } | null {
+function settingValue(settings: BrowserAgentSettings, editable: boolean): Value {
+  return { on: settings.agent_access === true, scripts: settings.scripts ?? null, editable };
+}
+
+function read(answer: unknown): Value | null {
   if (!answer || typeof answer !== "object" || !("settings" in answer)) return null;
-  const body = answer as { settings: { agent_access: boolean }; editable?: boolean };
-  return { on: body.settings.agent_access === true, editable: body.editable !== false };
+  const body = answer as { settings: BrowserAgentSettings; editable?: boolean };
+  return settingValue(body.settings, body.editable !== false);
 }
 
 export function BrowserAgentSetting() {
@@ -51,10 +62,9 @@ export function BrowserAgentSetting() {
     // connection that read the setting.
     const off = client.onBrowserAgentChanged((settings) => {
       if (!live) return;
-      setSetting((current) => ({
-        on: settings.agent_access === true,
-        editable: current && current !== "unsupported" ? current.editable : false,
-      }));
+      setSetting((current) =>
+        settingValue(settings, current && current !== "unsupported" ? current.editable : false),
+      );
     });
     // The computer forgets a connection's watch when it closes: each new
     // connection reads the setting again, which shows what changed while
@@ -68,14 +78,14 @@ export function BrowserAgentSetting() {
     };
   }, [client]);
 
-  const toggle = async (on: boolean) => {
+  const save = async (request: {
+    type: "set_agent_access" | "set_agent_scripts";
+    enabled: boolean;
+  }) => {
     setSaving(true);
     setError(null);
     try {
-      const answer = await client.request({
-        type: "browser",
-        request: { type: "set_agent_access", enabled: on },
-      });
+      const answer = await client.request({ type: "browser", request });
       setSetting(read(answer));
       agentSettingChanged();
     } catch (caught) {
@@ -98,10 +108,26 @@ export function BrowserAgentSetting() {
             checked={value?.on === true}
             aria-label={t("labs.browserAgent")}
             disabled={!value?.editable || saving}
-            onCheckedChange={(on) => void toggle(on)}
+            onCheckedChange={(enabled) => void save({ type: "set_agent_access", enabled })}
           />
         </div>
       </div>
+      {value?.on && value.scripts !== null ? (
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("labs.browserScripts")}</div>
+            <div className="s">{t("labs.browserScriptsHint")}</div>
+          </div>
+          <div className="ctl">
+            <Switch
+              checked={value.scripts}
+              aria-label={t("labs.browserScripts")}
+              disabled={!value.editable || saving}
+              onCheckedChange={(enabled) => void save({ type: "set_agent_scripts", enabled })}
+            />
+          </div>
+        </div>
+      ) : null}
       {setting === "unsupported" ? (
         <p className="q-field-note">{t("labs.browserAgentUpdate")}</p>
       ) : null}

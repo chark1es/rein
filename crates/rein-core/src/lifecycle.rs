@@ -117,6 +117,16 @@ pub struct ThreadState {
     pub settled_at: Option<DateTime<Utc>>,
     /// When the thread last came back from Settled.
     pub unsettled_at: Option<DateTime<Utc>>,
+    /// When the thread was archived; only [`ThreadEvent::Archived`] sets it.
+    ///
+    /// An archived thread is always settled too, so everything that leaves a
+    /// settled thread alone leaves it alone. Whatever takes it out of Settled
+    /// (a message, a pin) takes it out of the archive, and so does a raised
+    /// hand.
+    pub archived_at: Option<DateTime<Utc>>,
+    /// Whether the archived thread was already settled, so restoring it puts
+    /// it back in Settled rather than Active.
+    pub archived_from_settled: bool,
     /// When the thread was pinned.
     pub pinned_at: Option<DateTime<Utc>>,
     /// Order inside Pinned.
@@ -297,6 +307,8 @@ impl ThreadState {
             settled_override: None,
             settled_at: None,
             unsettled_at: None,
+            archived_at: None,
+            archived_from_settled: false,
             pinned_at: None,
             pin_order_key: None,
             active_order_key: None,
@@ -358,6 +370,11 @@ impl ThreadState {
     /// Whether the stored settlement says Settled.
     pub fn is_settled(&self) -> bool {
         self.settled_override == Some(SettledOverride::Settled)
+    }
+
+    /// Whether the thread is archived. A thread that is only settled is not.
+    pub fn is_archived(&self) -> bool {
+        self.archived_at.is_some()
     }
 
     /// The best agent state after a temporarily unreachable host returns.
@@ -459,12 +476,42 @@ impl ThreadState {
         self.last_visited_at = Some(self.last_visited_at.map_or(at, |seen| seen.max(at)));
     }
 
+    fn archive(&mut self, at: DateTime<Utc>) {
+        if self.is_archived() {
+            return;
+        }
+        self.archived_from_settled = self.is_settled();
+        if !self.archived_from_settled {
+            self.settle(at);
+        }
+        self.archived_at = Some(at);
+    }
+
+    fn unarchive(&mut self, at: DateTime<Utc>) {
+        if self.archived_at.take().is_some() && !self.archived_from_settled {
+            // An explicit Active, or the sweep would settle it again at once.
+            self.unsettle(Some(at));
+        }
+        self.archived_from_settled = false;
+    }
+
+    /// Puts the last visit just before the last finished run (T3's
+    /// `markThreadUnread`). With no finished run there is nothing to unread.
+    fn mark_unread(&mut self) {
+        if let (Some(completed), Some(visited)) =
+            (self.last_turn_completed_at, self.last_visited_at)
+            && visited >= completed
+        {
+            self.last_visited_at = Some(completed - Duration::milliseconds(1));
+        }
+    }
+
     /// Applies one event.
     pub fn apply(mut self, event: &ThreadEvent) -> Self {
         let at = event.at();
         let was_working = is_working(&self);
         self.last_event_at = at;
-        if !event.is_placement() && !matches!(event, ThreadEvent::Visited { .. }) {
+        if !event.is_placement() && !event.is_visit() {
             self.last_activity = self.last_activity.max(at);
         }
         if event.is_placement() {
@@ -531,7 +578,10 @@ impl ThreadState {
                 self.pending_failure = false;
                 self.usage_limit = None;
             }
-            ThreadEvent::ApprovalRequested { .. } => {
+            ThreadEvent::ApprovalRequested { at } => {
+                // A subagent can still ask through an archived thread, and
+                // nobody would see the card there.
+                self.unarchive(*at);
                 self.raise_hand();
                 self.pending_approval = true;
             }
@@ -540,6 +590,7 @@ impl ThreadState {
                 self.lower_hand(AgentState::RunningTool);
             }
             ThreadEvent::QuestionAsked { at, first_asked_at } => {
+                self.unarchive(*at);
                 self.raise_hand();
                 self.pending_question = true;
                 self.question_asked_at = Some(first_asked_at.unwrap_or(*at));
@@ -737,8 +788,15 @@ impl ThreadState {
                 self.auto_settle_disabled_at = if *enabled { None } else { Some(*at) };
             }
             ThreadEvent::Visited { at } => self.visit(*at),
+            ThreadEvent::Archived { at } => self.archive(*at),
+            ThreadEvent::Unarchived { at } => self.unarchive(*at),
+            ThreadEvent::MarkedUnread { .. } => self.mark_unread(),
         }
 
+        if !self.is_settled() {
+            self.archived_at = None;
+            self.archived_from_settled = false;
+        }
         if was_working && !is_working(&self) {
             self.returned_at = Some(at);
         }
@@ -1260,12 +1318,15 @@ pub fn tab_for(state: &ThreadState, now: DateTime<Utc>, settings: &LifecycleSett
 }
 
 /// Whether a thread is raising a hand, or finished work the person has not
-/// seen and has not put away.
+/// seen and has not put away. An archived thread never does.
 pub fn needs_attention(
     state: &ThreadState,
     now: DateTime<Utc>,
     settings: &LifecycleSettings,
 ) -> bool {
+    if state.is_archived() {
+        return false;
+    }
     if is_actionable(state) {
         return true;
     }
@@ -1588,6 +1649,25 @@ pub enum ThreadEvent {
         /// Event time.
         at: DateTime<Utc>,
     },
+    /// The thread was archived: out of every list until it is restored.
+    ///
+    /// One that was not settled settles with it, in the same event, which
+    /// clears the pin, both order keys and the snooze.
+    Archived {
+        /// Event time.
+        at: DateTime<Utc>,
+    },
+    /// The thread came back from the archive, to Settled if it was settled
+    /// before and to Active otherwise.
+    Unarchived {
+        /// Event time.
+        at: DateTime<Utc>,
+    },
+    /// The last finished run was marked as not seen yet.
+    MarkedUnread {
+        /// Event time.
+        at: DateTime<Utc>,
+    },
 }
 
 impl ThreadEvent {
@@ -1630,12 +1710,15 @@ impl ThreadEvent {
             | Self::ActiveReordered { at, .. }
             | Self::AutoSettleSet { at, .. }
             | Self::Unsnoozed { at, .. }
-            | Self::Visited { at } => *at,
+            | Self::Visited { at }
+            | Self::Archived { at }
+            | Self::Unarchived { at }
+            | Self::MarkedUnread { at } => *at,
         }
     }
 
-    /// Whether the event was added by ADR-056 (an older daemon cannot decode
-    /// it, which is why downgrading is unsupported).
+    /// Whether the event was added by ADR-056 or after it (an older daemon
+    /// cannot decode it, which is why downgrading is unsupported).
     pub fn is_lifecycle_v2(&self) -> bool {
         matches!(
             self,
@@ -1648,7 +1731,15 @@ impl ThreadEvent {
                 | Self::AutoSettleSet { .. }
                 | Self::Unsnoozed { .. }
                 | Self::Visited { .. }
+                | Self::Archived { .. }
+                | Self::Unarchived { .. }
+                | Self::MarkedUnread { .. }
         )
+    }
+
+    /// Whether the event only says what the person has seen.
+    fn is_visit(&self) -> bool {
+        matches!(self, Self::Visited { .. } | Self::MarkedUnread { .. })
     }
 
     /// Whether the event only places the thread (never counts as activity).
@@ -1664,7 +1755,7 @@ impl ThreadEvent {
                 | Self::PrClosed { .. }
                 | Self::PrWatchStarted { .. }
                 | Self::PrWatchStopped { .. }
-        ) || (self.is_lifecycle_v2() && !matches!(self, Self::Visited { .. }))
+        ) || (self.is_lifecycle_v2() && !self.is_visit())
     }
 
     /// Whether the event is the person placing the thread by hand.
@@ -1678,7 +1769,9 @@ impl ThreadEvent {
             | Self::Pinned { .. }
             | Self::Unpinned { .. }
             | Self::PinReordered { .. }
-            | Self::ActiveReordered { .. } => true,
+            | Self::ActiveReordered { .. }
+            | Self::Archived { .. }
+            | Self::Unarchived { .. } => true,
             _ => false,
         }
     }

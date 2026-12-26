@@ -321,6 +321,9 @@ function fakeBridge(
         options.page?.(method, args) ?? (method === "formSent" ? { method: null } : { ok: true })
       );
     },
+    evaluate: async () => null,
+    dialog: async () => undefined,
+    appearance: async () => undefined,
     screenshot: options.screenshot ?? (async () => new Blob([])),
     close: async (tab) => {
       calls.close.push(tab);

@@ -27,21 +27,20 @@
 //! line just before it.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use rein_harness::Detection;
 use rein_harness::setup::{InstallCommand, Platform, SignInFailure, SignInUpdate};
 use rein_harness::versions::UpdateLine;
+use rein_harness::{Detection, HarnessProgram};
 use rein_protocol::{
     HarnessKind, HarnessOutputStream, HarnessSetupEvent, HarnessSetupInfo, HarnessSetupOutcome,
     HarnessSetupStep, HarnessSignInMethod, HarnessSignInPrompt, ProtoError, ProtoErrorCode,
 };
 use tokio::sync::{broadcast, mpsc};
 
-use crate::harnesses::{HarnessCatalog, all_harness_kinds};
+use crate::harnesses::{HarnessCatalog, all_harness_kinds, check_policy};
 
 /// How often a running sign-in checks that its starter still holds `admin`.
 pub const DEMOTION_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
@@ -62,13 +61,13 @@ pub trait SetupRunner: Send + Sync {
     ) -> Result<i32, String>;
 
     /// Whether the CLI says it is signed in.
-    async fn signed_in(&self, kind: HarnessKind, program: &Path) -> Option<bool>;
+    async fn signed_in(&self, kind: HarnessKind, program: &HarnessProgram) -> Option<bool>;
 
     /// Runs the CLI's own sign-in to the end.
     async fn sign_in(
         &self,
         kind: HarnessKind,
-        program: &Path,
+        program: &HarnessProgram,
         same_machine: bool,
         updates: mpsc::UnboundedSender<SignInUpdate>,
         codes: mpsc::UnboundedReceiver<String>,
@@ -101,14 +100,14 @@ impl SetupRunner for ProcessSetupRunner {
         }
     }
 
-    async fn signed_in(&self, kind: HarnessKind, program: &Path) -> Option<bool> {
+    async fn signed_in(&self, kind: HarnessKind, program: &HarnessProgram) -> Option<bool> {
         rein_harness::setup::signed_in(kind, program).await
     }
 
     async fn sign_in(
         &self,
         kind: HarnessKind,
-        program: &Path,
+        program: &HarnessProgram,
         same_machine: bool,
         updates: mpsc::UnboundedSender<SignInUpdate>,
         codes: mpsc::UnboundedReceiver<String>,
@@ -269,7 +268,7 @@ pub struct HarnessSetupService {
 struct Found {
     installed: bool,
     version: Option<String>,
-    path: Option<PathBuf>,
+    program: Option<HarnessProgram>,
 }
 
 impl HarnessSetupService {
@@ -326,6 +325,20 @@ impl HarnessSetupService {
         futures::future::join_all(kinds.into_iter().map(|kind| self.info(kind, viewer))).await
     }
 
+    /// The program an administrator pinned for `kind`.
+    fn managed(&self, kind: HarnessKind) -> Option<HarnessProgram> {
+        self.catalog.get(kind)?.managed_program().cloned()
+    }
+
+    /// The installer rein would run for `kind`: none for a pinned program,
+    /// which is the administrator's to install.
+    fn install_command(&self, kind: HarnessKind) -> Option<InstallCommand> {
+        match self.managed(kind) {
+            Some(_) => None,
+            None => self.runner.install_command(kind),
+        }
+    }
+
     async fn detect(&self, kind: HarnessKind) -> Found {
         let catalog = Arc::clone(&self.catalog);
         let detection = tokio::task::spawn_blocking(move || catalog.detect_install(kind))
@@ -335,17 +348,19 @@ impl HarnessSetupService {
             Detection::Installed(install) => Found {
                 installed: true,
                 version: Some(install.version),
-                path: Some(install.path),
+                program: self
+                    .managed(kind)
+                    .or_else(|| Some(HarnessProgram::new(install.path))),
             },
             Detection::TimedOut => Found {
                 installed: true,
                 version: None,
-                path: None,
+                program: None,
             },
             Detection::Missing => Found {
                 installed: false,
                 version: None,
-                path: None,
+                program: None,
             },
         }
     }
@@ -360,8 +375,8 @@ impl HarnessSetupService {
                 (Some(run.step), run.prompt.clone().filter(|_| shown))
             })
         };
-        let signed_in = match (&found.path, running) {
-            (Some(path), None) => self.runner.signed_in(kind, path).await,
+        let signed_in = match (&found.program, running) {
+            (Some(program), None) => self.runner.signed_in(kind, program).await,
             _ => None,
         };
         HarnessSetupInfo {
@@ -369,10 +384,7 @@ impl HarnessSetupService {
             installed: found.installed,
             version: found.version,
             signed_in,
-            install_command: self
-                .runner
-                .install_command(kind)
-                .map(|command| command.display),
+            install_command: self.install_command(kind).map(|command| command.display),
             sign_in: rein_harness::setup::sign_in_method(kind),
             running,
             prompt,
@@ -387,8 +399,8 @@ impl HarnessSetupService {
     /// it is signed in, with nothing running.
     async fn settled_info(&self, kind: HarnessKind) -> HarnessSetupInfo {
         let found = self.detect(kind).await;
-        let signed_in = match &found.path {
-            Some(path) => self.runner.signed_in(kind, path).await,
+        let signed_in = match &found.program {
+            Some(program) => self.runner.signed_in(kind, program).await,
             None => None,
         };
         HarnessSetupInfo {
@@ -396,10 +408,7 @@ impl HarnessSetupService {
             installed: found.installed,
             version: found.version,
             signed_in,
-            install_command: self
-                .runner
-                .install_command(kind)
-                .map(|command| command.display),
+            install_command: self.install_command(kind).map(|command| command.display),
             sign_in: rein_harness::setup::sign_in_method(kind),
             running: None,
             prompt: None,
@@ -560,8 +569,19 @@ impl HarnessSetupService {
         kind: HarnessKind,
         starter: &Arc<SetupClient>,
     ) -> Result<(), ProtoError> {
+        check_policy(self.catalog.as_ref(), kind)?;
         if self.catalog.get(kind).is_none() {
             return Err(unknown(kind));
+        }
+        if self.managed(kind).is_some() {
+            return Err(ProtoError::new(
+                ProtoErrorCode::Forbidden,
+                format!(
+                    "An administrator chose the {} this computer runs, so rein can't install one.",
+                    display_name(kind)
+                ),
+                "Ask them to install it.",
+            ));
         }
         let command = self.runner.install_command(kind).ok_or_else(|| {
             ProtoError::new(
@@ -680,6 +700,7 @@ impl HarnessSetupService {
         same_machine: bool,
         starter: &Arc<SetupClient>,
     ) -> Result<(), ProtoError> {
+        check_policy(self.catalog.as_ref(), kind)?;
         if self.catalog.get(kind).is_none() {
             return Err(unknown(kind));
         }
@@ -692,7 +713,7 @@ impl HarnessSetupService {
             ));
         }
         let id = self.reserve(kind, HarnessSetupStep::SignIn, starter)?;
-        let Some(program) = self.detect(kind).await.path else {
+        let Some(program) = self.detect(kind).await.program else {
             self.release(kind, id);
             return Err(ProtoError::new(
                 ProtoErrorCode::NotFound,
@@ -904,6 +925,7 @@ fn unknown(kind: HarnessKind) -> ProtoError {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::path::PathBuf;
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
@@ -1036,14 +1058,14 @@ pub(crate) mod tests {
             Ok(self.exit)
         }
 
-        async fn signed_in(&self, _kind: HarnessKind, _program: &Path) -> Option<bool> {
+        async fn signed_in(&self, _kind: HarnessKind, _program: &HarnessProgram) -> Option<bool> {
             Some(self.signed_in.load(Ordering::SeqCst))
         }
 
         async fn sign_in(
             &self,
             _kind: HarnessKind,
-            _program: &Path,
+            _program: &HarnessProgram,
             _same_machine: bool,
             updates: mpsc::UnboundedSender<SignInUpdate>,
             mut codes: mpsc::UnboundedReceiver<String>,

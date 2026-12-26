@@ -5,6 +5,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
+  toSpeechWav: vi.fn<(recording: Blob) => Promise<Blob>>(),
   uploads: [] as Array<{
     file: File;
     cancelled: boolean;
@@ -15,6 +16,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: mocks.request }),
 }));
+
+vi.mock("../localSpeech/wav", () => ({ toSpeechWav: mocks.toSpeechWav }));
 
 vi.mock("../attachments/upload", () => {
   /** An upload the test finishes by hand. */
@@ -43,6 +46,7 @@ vi.mock("../attachments/upload", () => {
 });
 
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
+import { resetLocalSpeechForTests } from "../localSpeech/store";
 import { MAX_DICTATION_BYTES } from "./dictationStore";
 import {
   type DictationCallbacks,
@@ -111,10 +115,12 @@ beforeEach(() => {
   FakeRecorder.last = null;
   mocks.request.mockReset();
   mocks.request.mockResolvedValue({ type: "ack" });
+  mocks.toSpeechWav.mockReset();
   mocks.uploads.length = 0;
 });
 
 afterEach(() => {
+  resetLocalSpeechForTests();
   delete (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
 });
 
@@ -142,6 +148,20 @@ describe("a recording the host transcribes", () => {
     );
     expect(out.onText).not.toHaveBeenCalled();
     expect(tracks[0]?.stopped).toBe(true);
+  });
+
+  it("names the folder it was dictated for, so its spellings go along", async () => {
+    mocks.request.mockResolvedValue({ type: "transcription", text: "ship it" });
+    const session = startDictation("host", "en", callbacks(), "/srv/api");
+    await settle();
+    session.finish();
+    await settle();
+    mocks.uploads[0]?.resolve({ id: "blob-recording" });
+    await settle();
+    expect(mocks.request).toHaveBeenCalledWith(
+      { type: "transcribe_audio", blob: "blob-recording", path: "/srv/api" },
+      expect.anything(),
+    );
   });
 
   it("transcribes with a wait a little longer than the host's own deadline", async () => {
@@ -262,6 +282,47 @@ describe("a recording the host transcribes", () => {
     await settle();
     expect(mocks.uploads).toHaveLength(0);
     expect(out.onFailure).toHaveBeenCalledWith({ kind: "tooLarge" });
+  });
+
+  describe("with a speech model on the host", () => {
+    beforeEach(() => {
+      resetLocalSpeechForTests({
+        view: {
+          supported: true,
+          models: [],
+          selected: "whisper-tiny",
+          language: null,
+          download: null,
+          failure: null,
+        },
+      });
+    });
+
+    it("uploads the WAV made from the recording", async () => {
+      mocks.toSpeechWav.mockResolvedValue(new Blob(["wav"], { type: "audio/wav" }));
+      const recording = new Blob(["audio"], { type: "audio/webm" });
+      retryTranscription(recording, callbacks());
+      await settle();
+      expect(mocks.toSpeechWav).toHaveBeenCalledWith(recording);
+      expect(mocks.uploads).toHaveLength(1);
+      expect(mocks.uploads[0]?.file.name).toBe("dictation.wav");
+      expect(await mocks.uploads[0]?.file.text()).toBe("wav");
+    });
+
+    it("refuses a small recording whose WAV is larger than the host transcribes", async () => {
+      mocks.toSpeechWav.mockResolvedValue({
+        size: MAX_DICTATION_BYTES + 1,
+        type: "audio/wav",
+      } as Blob);
+      const out = callbacks();
+      retryTranscription(new Blob(["audio"], { type: "audio/webm" }), out);
+      await settle();
+      expect(mocks.toSpeechWav).toHaveBeenCalledTimes(1);
+      expect(mocks.uploads).toHaveLength(0);
+      expect(mocks.request).not.toHaveBeenCalled();
+      expect(out.onFailure).toHaveBeenCalledTimes(1);
+      expect(out.onFailure).toHaveBeenCalledWith({ kind: "tooLarge" });
+    });
   });
 
   it("keeps a finished recording when the connection drops while it uploads", async () => {

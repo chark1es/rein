@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use rein_managed_policy::ManagedPolicy;
 
 use crate::remote::TailscaleMode;
 
@@ -225,8 +226,47 @@ impl Config {
     /// The CLI flag and environment variable are one-shot inputs for a start;
     /// persisting them keeps `reind pair --direct` and the UI reading the same
     /// value, whether or not this process is still the one serving.
+    ///
+    /// A value the administrator locked wins over both, and is never written
+    /// to the person's own file.
     pub fn network_access_enabled(&self) -> bool {
-        let stored = crate::network_access::read_enabled(&self.data_dir);
+        self.network_access_under(&crate::managed_policy::current())
+    }
+
+    /// A locked-off network setting leaves only explicit loopback sockets.
+    /// Reject an incompatible primary address before starting any services.
+    pub(crate) fn apply_listener_policy(&mut self, policy: &ManagedPolicy) -> anyhow::Result<()> {
+        let access = crate::managed_policy::network_access(policy, || None);
+        if access.locked && !access.enabled {
+            if !self.bind.ip().is_loopback() {
+                anyhow::bail!(
+                    "{}; use a loopback address for --bind",
+                    policy.locked_message("network.access")
+                );
+            }
+            if self
+                .extra_bind
+                .is_some_and(|extra| !extra.ip().is_loopback())
+            {
+                tracing::warn!(
+                    "ignoring --extra-bind because the administrator disabled network access"
+                );
+                self.extra_bind = None;
+            }
+            self.tailscale = TailscaleMode::Off;
+        }
+        Ok(())
+    }
+
+    /// [`Self::network_access_enabled`] under a given policy.
+    pub(crate) fn network_access_under(&self, policy: &ManagedPolicy) -> bool {
+        let managed = crate::managed_policy::network_access(policy, || {
+            crate::network_access::chosen(&self.data_dir)
+        });
+        if managed.locked {
+            return managed.enabled;
+        }
+        let stored = managed.enabled;
         match self.network_access {
             Some(enabled) => {
                 if enabled != stored

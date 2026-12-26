@@ -78,6 +78,8 @@ const STDERR_RING_BYTES: usize = 8 * 1024;
 pub struct StderrRing {
     inner: Arc<Mutex<RingInner>>,
     bytes: Arc<AtomicUsize>,
+    /// Pinned environment values the CLI may quote.
+    hidden: crate::HiddenValues,
 }
 
 #[derive(Debug, Default)]
@@ -91,12 +93,21 @@ impl StderrRing {
         Self::default()
     }
 
+    /// An empty ring that takes `hidden` out of every line it keeps.
+    pub fn hiding(hidden: crate::HiddenValues) -> Self {
+        Self {
+            hidden,
+            ..Self::default()
+        }
+    }
+
     /// Appends one line, dropping the oldest lines to stay under the cap.
     pub fn push(&self, line: &str) {
         let line = line.trim_end();
         if line.is_empty() {
             return;
         }
+        let line = self.hidden.redact(line);
         let line = if line.len() > STDERR_RING_BYTES {
             let mut start = line.len() - STDERR_RING_BYTES;
             while start < line.len() && !line.is_char_boundary(start) {

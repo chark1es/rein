@@ -296,6 +296,25 @@ describe("one field's read states", () => {
     expect(view.failed).toEqual([]);
   });
 
+  it("excludes managed computers from edits even before the read returns", () => {
+    const locked = new Set([atlas.key]);
+    for (const base of [null, { on: true }]) {
+      const view = fieldView<V>(
+        { atlas: entry({ base, loading: !base }), orion: entry({ base: { on: false } }) },
+        [atlas, orion],
+        "atlas",
+        undefined,
+        undefined,
+        undefined,
+        locked,
+      );
+      expect(view.targets).toEqual([orion]);
+      expect(view.representative).toBe(orion);
+      expect(view.readOnly).toEqual(base ? [{ computer: atlas, value: base }] : []);
+      expect(view.pending).toEqual(base ? [] : [atlas]);
+    }
+  });
+
   it("leaves a computer whose answer lacks the field out of the targets", () => {
     const view = fieldView<V>(
       { atlas: entry({ base: { on: true } }), orion: entry({ base: { on: true, extra: "x" } }) },

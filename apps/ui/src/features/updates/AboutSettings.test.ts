@@ -32,6 +32,18 @@ afterEach(async () => {
 });
 
 describe("aboutStatus", () => {
+  it("says who turned updates off, and when the policy can't be read", async () => {
+    await setLocalePreference("en");
+    const off = { enabled: false, status: "disabled" } as const;
+    expect(aboutStatus(state(off), null)).toBe("This build can't update itself.");
+    expect(aboutStatus(state({ ...off, managedBy: "Example Corp" }), null)).toBe(
+      "Example Corp manages rein updates on this computer.",
+    );
+    expect(aboutStatus(state({ ...off, policyUnreadable: true }), null)).toBe(
+      "Updates are off: this computer's administrator policy can't be read.",
+    );
+  });
+
   it("says a download is ready", async () => {
     await setLocalePreference("en");
     expect(aboutStatus(state(), null)).toBe("rein 1.1.0 is downloaded and ready to install");

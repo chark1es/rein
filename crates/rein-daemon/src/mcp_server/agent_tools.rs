@@ -1,9 +1,8 @@
 //! rein's own tools for agents it runs.
 //!
-//! A harness session reaches these through the hub's per-session bearer token,
-//! whose scope names the thread. Every tool therefore acts on the calling
-//! thread and accepts no thread id: a token minted for thread A cannot name
-//! thread B even if a model tries. The tools read the daemon's real state
+//! By default a session acts only on the thread named in its token. The
+//! optional coordination tools have a separate machine-level grant and
+//! check both the calling turn and any target thread. Tools read live state
 //! (`PrLinkService`, the thread journal, the forge and the scheduler), never a
 //! cache of their own.
 //!
@@ -12,6 +11,20 @@
 //! `schedule_wakeup` each leave a wait that keeps the thread Waiting until the
 //! thing it waits on wakes it, is cleared, or expires.
 
+mod appearance;
+mod checkout;
+mod claude_workflow;
+mod controls;
+mod coordination;
+mod environment;
+mod issues;
+mod projects;
+mod pull_requests;
+mod transfer;
+mod widgets;
+mod workflows;
+
+pub(crate) use environment::EnvironmentServices;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -78,10 +91,100 @@ pub struct AgentToolsProvider {
     /// The daemon-wide redactor, shared with the outside-agent seat.
     redactor: Arc<Redactor>,
     host: HostId,
+    fs: Option<Arc<crate::fs::FsService>>,
+    worktrees: Option<Arc<crate::worktrees::WorktreeTracker>>,
+    projects: Option<Arc<crate::projects::ProjectService>>,
+    subagents: Option<Arc<crate::subagents::SubagentManager>>,
+    transfers: transfer::TransferState,
+    workflows: Option<Arc<crate::workflows::WorkflowService>>,
+    appearance: Option<Arc<crate::app_appearance::AppAppearanceService>>,
+    home_widgets: Option<Arc<crate::home_widgets::HomeWidgetStore>>,
+    linear: Option<Arc<crate::linear::LinearService>>,
+    issue_links: Option<Arc<crate::issue_links::IssueLinkService>>,
+    checkouts: checkout::CheckoutState,
+    environment: Option<EnvironmentServices>,
+    project_config: Option<Arc<crate::project_config::ProjectConfigStore>>,
+    import: Option<Arc<crate::import::ImportService>>,
     /// The scheduler behind the wake-up and scheduled-task tools.
     schedules: Option<Arc<ScheduleService>>,
     /// Secret cards behind `request_secret` (ADR-151).
     secret_requests: Option<Arc<SecretRequests>>,
+}
+
+/// Discovery and invocation share one mapping so a cached name cannot
+/// bypass the switch used to hide its definition.
+struct PrivilegedGroup {
+    enabled: bool,
+    names: &'static [&'static str],
+    definitions: fn() -> Vec<ToolDefinition>,
+    call: for<'a> fn(&'a AgentToolsProvider, &'a McpScope, &'a str, &'a Value) -> ToolFuture<'a>,
+}
+
+type ToolFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<CallToolResult, ToolError>> + Send + 'a>,
+>;
+
+macro_rules! tool_group {
+    ($enabled:expr, $module:ident, $call:ident) => {
+        PrivilegedGroup {
+            enabled: $enabled,
+            names: $module::NAMES,
+            definitions: $module::definitions,
+            call: |provider, scope, name, args| Box::pin(provider.$call(scope, name, args)),
+        }
+    };
+}
+
+impl AgentToolsProvider {
+    fn privileged_groups(
+        &self,
+        settings: &rein_protocol::AgentToolSettings,
+    ) -> [PrivilegedGroup; 12] {
+        let coordinate = settings.thread_coordination == Some(true);
+        [
+            tool_group!(settings.forge_actions == Some(true), pull_requests, call_pr),
+            tool_group!(
+                settings.app_appearance == Some(true) && self.appearance.is_some(),
+                appearance,
+                call_appearance
+            ),
+            tool_group!(
+                settings.home_widgets == Some(true) && self.home_widgets.is_some(),
+                widgets,
+                call_widgets
+            ),
+            tool_group!(
+                settings.issue_actions == Some(true) && self.issue_links.is_some(),
+                issues,
+                call_issues
+            ),
+            tool_group!(
+                settings.workflow_actions == Some(true)
+                    && self.workflows.as_ref().is_some_and(|w| w.enabled()),
+                workflows,
+                call_workflows
+            ),
+            tool_group!(coordinate, coordination, call_coordination),
+            tool_group!(coordinate, controls, call_controls),
+            tool_group!(coordinate, transfer, call_transfer),
+            tool_group!(coordinate, claude_workflow, call_claude_workflow),
+            tool_group!(
+                settings.project_management == Some(true) && self.project_config.is_some(),
+                projects,
+                call_projects
+            ),
+            tool_group!(
+                settings.environment_management == Some(true) && self.environment.is_some(),
+                environment,
+                call_environment
+            ),
+            tool_group!(
+                settings.thread_moves == Some(true) && self.import.is_some(),
+                checkout,
+                call_checkout
+            ),
+        ]
+    }
 }
 
 impl AgentToolsProvider {
@@ -101,9 +204,97 @@ impl AgentToolsProvider {
             settings,
             redactor,
             host,
+            fs: None,
+            worktrees: None,
+            projects: None,
+            subagents: None,
+            transfers: transfer::TransferState::default(),
+            workflows: None,
+            appearance: None,
+            home_widgets: None,
+            linear: None,
+            issue_links: None,
+            checkouts: checkout::CheckoutState::default(),
+            environment: None,
+            project_config: None,
+            import: None,
             schedules: None,
             secret_requests: None,
         }
+    }
+
+    pub(crate) fn with_workflows(
+        mut self,
+        service: Arc<crate::workflows::WorkflowService>,
+    ) -> Self {
+        self.workflows = Some(service);
+        self
+    }
+
+    pub(crate) fn with_issue_trackers(
+        mut self,
+        linear: Arc<crate::linear::LinearService>,
+        links: Arc<crate::issue_links::IssueLinkService>,
+    ) -> Self {
+        self.linear = Some(linear);
+        self.issue_links = Some(links);
+        self
+    }
+
+    pub(crate) fn with_project_services(
+        mut self,
+        config: Arc<crate::project_config::ProjectConfigStore>,
+        import: Arc<crate::import::ImportService>,
+    ) -> Self {
+        self.project_config = Some(config);
+        self.import = Some(import);
+        self
+    }
+
+    pub(crate) fn with_coordination(
+        mut self,
+        projects: Arc<crate::projects::ProjectService>,
+        subagents: Arc<crate::subagents::SubagentManager>,
+        fs: Arc<crate::fs::FsService>,
+        worktrees: Arc<crate::worktrees::WorktreeTracker>,
+    ) -> Self {
+        self.fs = Some(fs);
+        self.worktrees = Some(worktrees);
+        self.projects = Some(projects);
+        self.subagents = Some(subagents);
+        self
+    }
+
+    async fn authorized_caller(
+        &self,
+        scope: &McpScope,
+        admitted: Option<&rein_protocol::TurnId>,
+    ) -> bool {
+        let Some(id) = &scope.thread_id else {
+            return false;
+        };
+        matches!(&scope.caller, rein_protocol::McpCaller::Harness {
+            harness, thread_id: Some(thread),
+        } if *harness == scope.harness && thread == id)
+            && scope.machine == self.host
+            && self
+                .manager
+                .permits_agent_control(id, &self.host, Some((scope.harness, admitted)))
+                .await
+    }
+
+    async fn authorized_target(&self, scope: &McpScope, id: &ThreadId) -> Result<(), ToolError> {
+        if scope.machine != self.host
+            || !self
+                .manager
+                .permits_agent_control(id, &self.host, None)
+                .await
+        {
+            return Err(ToolError::tool(
+                "No accessible top-level thread with that ID on this machine",
+            ));
+        }
+        Ok(())
     }
 
     /// Adds `request_secret`, backed by `secret_requests` (ADR-151). A
@@ -596,6 +787,13 @@ impl ToolProvider for AgentToolsProvider {
             tools.push(checkpoint_get_tool());
             tools.push(thread_search_tool());
         }
+        let settings = self.settings.settings();
+        let groups = self.privileged_groups(&settings);
+        if groups.iter().any(|g| g.enabled) && self.authorized_caller(scope, None).await {
+            for group in groups.iter().filter(|g| g.enabled) {
+                tools.extend((group.definitions)());
+            }
+        }
         tools
     }
 
@@ -612,6 +810,51 @@ impl ToolProvider for AgentToolsProvider {
                 "rein tools are turned off for {} sessions on this machine",
                 harness_label(context.scope.harness)
             )));
+        }
+        // An MCP client may cache the tool list across turns. Recheck both
+        // the grant and the admitted turn for every privileged call.
+        let groups = self.privileged_groups(&self.settings.settings());
+        if let Some(group) = groups.iter().find(|g| g.names.contains(&tool)) {
+            if !group.enabled
+                || context.admission.grant.is_some()
+                || context.admission.turn_id.is_none()
+                || !self
+                    .authorized_caller(&context.scope, context.admission.turn_id.as_ref())
+                    .await
+            {
+                return Err(ToolError::tool(
+                    "This operation requires an enabled capability and a local full-access top-level turn",
+                ));
+            }
+            context.check_cancelled()?;
+            if tool == "threads_wait" {
+                // A wait can outlive its caller or the person's opt-in.
+                // Drop it promptly on revocation, including while the
+                // target's outcome is being read.
+                let wait = self.call_coordination(&context.scope, tool, &arguments);
+                tokio::pin!(wait);
+                loop {
+                    let finished = tokio::select! {
+                        result = &mut wait => Some(result),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(250)) => None,
+                    };
+                    context.check_cancelled()?;
+                    if !self.settings.is_enabled(context.scope.harness)
+                        || self.settings.settings().thread_coordination != Some(true)
+                        || !self
+                            .authorized_caller(&context.scope, context.admission.turn_id.as_ref())
+                            .await
+                    {
+                        return Err(ToolError::tool(
+                            "The calling turn no longer has access to other threads",
+                        ));
+                    }
+                    if let Some(result) = finished {
+                        return result;
+                    }
+                }
+            }
+            return (group.call)(self, &context.scope, tool, &arguments).await;
         }
         match tool {
             "link_pull_request" => {
@@ -1970,6 +2213,34 @@ mod tests {
                 .ends_with(" end")
         );
         assert!(rest["next"].is_null());
+    }
+
+    #[test]
+    fn privileged_tool_routes_match_their_schemas_without_collisions() {
+        let mut all: std::collections::HashSet<_> = TOOL_NAMES.iter().copied().collect();
+        for (names, definitions) in [
+            (appearance::NAMES, appearance::definitions()),
+            (widgets::NAMES, widgets::definitions()),
+            (workflows::NAMES, workflows::definitions()),
+            (issues::NAMES, issues::definitions()),
+            (projects::NAMES, projects::definitions()),
+            (environment::NAMES, environment::definitions()),
+            (checkout::NAMES, checkout::definitions()),
+            (pull_requests::NAMES, pull_requests::definitions()),
+            (coordination::NAMES, coordination::definitions()),
+            (controls::NAMES, controls::definitions()),
+            (transfer::NAMES, transfer::definitions()),
+            (claude_workflow::NAMES, claude_workflow::definitions()),
+        ] {
+            assert_eq!(names.len(), definitions.len());
+            for definition in definitions {
+                let name = names
+                    .iter()
+                    .find(|name| **name == definition.name)
+                    .unwrap_or_else(|| panic!("unrouted tool {}", definition.name));
+                assert!(all.insert(*name), "duplicate tool {name}");
+            }
+        }
     }
 
     #[test]

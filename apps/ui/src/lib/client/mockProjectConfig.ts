@@ -23,6 +23,7 @@ const REIN_ACTIONS: ProjectAction[] = [
     run_on_worktree_create: true,
     run_on_settle: false,
     stop_on_settle: false,
+    blocks_first_turn: true,
   },
   {
     name: "Dev",
@@ -32,6 +33,7 @@ const REIN_ACTIONS: ProjectAction[] = [
     run_on_settle: false,
     stop_on_settle: true,
     preview_url: "http://127.0.0.1:1420",
+    auto_open_preview: true,
   },
   {
     name: "Test",
@@ -61,7 +63,13 @@ const REIN_ACTIONS: ProjectAction[] = [
 
 const FILES: Record<string, { config: ProjectConfig; hash: string }> = {
   "/home/you/code/rein": {
-    config: { actions: REIN_ACTIONS, base_branch: "main", submodules: "top_level" },
+    config: {
+      actions: REIN_ACTIONS,
+      base_branch: "main",
+      submodules: "top_level",
+      worktree_create: "./scripts/new-worktree.sh",
+      worktree_remove: "./scripts/drop-worktree.sh",
+    },
     hash: "9f2c4e81a7d03b6e5c1f88a2d4b7e90c13a6f5d2e8b4c7a1093e6d5f2b8c4a71",
   },
   "/home/you/code/infra": {
@@ -136,6 +144,8 @@ export class MockProjectConfig {
   private trusted = new Map<string, string>([
     ["/home/you/code/infra", FILES["/home/you/code/infra"]?.hash ?? ""],
   ]);
+  /** The contents approved with their worktree commands (ADR-262). */
+  private worktreeCommands = new Map<string, string>();
   private overrides = new Map<string, ProjectConfigOverrides>([
     ["/home/you/code/infra", { base_branch: "release" }],
   ]);
@@ -188,7 +198,7 @@ export class MockProjectConfig {
       ...(file ? { hash: file.hash, config: file.config } : {}),
       warnings:
         file && project === "/home/you/code/rein"
-          ? [{ kind: "unknown_field", path: "scripts[1].autoOpenPreview" }]
+          ? [{ kind: "unknown_field", path: "scripts[1].keybinding" }]
           : [],
       ...(file
         ? {
@@ -196,6 +206,9 @@ export class MockProjectConfig {
           }
         : {}),
       ...(approved ? { has_approvals: true } : {}),
+      ...(file && this.worktreeCommands.get(project) === file.hash
+        ? { worktree_commands_approved: true }
+        : {}),
       overrides: this.overrides.get(project) ?? {},
       defaults: this.defaults,
       resolved: this.resolve(project, file?.config),
@@ -203,14 +216,16 @@ export class MockProjectConfig {
   }
 
   /** Approves `hash`, or refuses when it is not the file's content. */
-  trust(path: string, hash: string | null): "ok" | "changed" {
+  trust(path: string, hash: string | null, worktreeCommands = false): "ok" | "changed" {
     const project = this.projectOf(path);
     if (hash === null) {
       this.trusted.delete(project);
+      this.worktreeCommands.delete(project);
       return "ok";
     }
     if (FILES[project]?.hash !== hash) return "changed";
     this.trusted.set(project, hash);
+    if (worktreeCommands) this.worktreeCommands.set(project, hash);
     return "ok";
   }
 

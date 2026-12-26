@@ -8,14 +8,16 @@
 //! reports, all from the harness's own model list (never a hard-coded id).
 //! A spawn is checked against the same list on the computer that runs it, so
 //! a wrong model or effort is refused with a message the agent can act on.
-//! The permission mode is not a choice: every child runs in its parent's.
+//! A configured ACP agent is a target of its own, beside the built-in
+//! harnesses, with the models and modes it advertised.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use rein_protocol::{HarnessKind, HarnessModelStatus};
+use rein_protocol::{HarnessKind, HarnessModel, HarnessModelStatus, RuntimeMode};
 use serde::{Deserialize, Serialize};
 
+use super::agents::Target;
 use super::follow::CallError;
 use super::{Inner, SubagentError, SubagentManager};
 
@@ -53,14 +55,43 @@ pub struct ModelCapability {
     pub fast: Option<bool>,
 }
 
-/// One harness installed on a computer.
+/// `model` as a capability, with what is known about its fast tier.
+pub(super) fn model_capability(model: &HarnessModel, fast: Option<bool>) -> ModelCapability {
+    ModelCapability {
+        id: model.id.clone(),
+        label: model
+            .display_name
+            .clone()
+            .filter(|label| label != &model.id),
+        default: model.is_default,
+        efforts: model.efforts.clone(),
+        default_effort: model.default_effort.clone(),
+        effort_unsupported: model.effort_unsupported,
+        fast,
+    }
+}
+
+/// One harness installed on a computer, or one ACP agent configured there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessCapability {
     /// The id `spawn_subagent` takes as `harness`.
     pub harness: String,
+    /// For `acp`, the configured agent this entry is: the id
+    /// `spawn_subagent` takes as `agent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// That agent's display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    /// The permission modes it can run in; `plan` is among them when it has
+    /// a plan mode. Empty while an agent's are unknown, and from a computer
+    /// on an older rein.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<RuntimeMode>,
     /// Where its model list stands: `ready`, `detecting`, `error`,
-    /// `unavailable`, or `updating` while an update replaces its CLI
-    /// (ADR-227). Models are checked only against a `ready` list.
+    /// `unavailable`, `updating` while an update replaces its CLI
+    /// (ADR-227), or `unchecked` for an ACP agent rein has not asked yet.
+    /// Models are checked only against a `ready` list.
     pub models_status: String,
     /// Its models, from its own list.
     pub models: Vec<ModelCapability>,
@@ -89,7 +120,7 @@ pub(super) fn tool_slug(kind: HarnessKind) -> &'static str {
     kind.slug()
 }
 
-fn status_word(status: HarnessModelStatus) -> &'static str {
+pub(super) fn status_word(status: HarnessModelStatus) -> &'static str {
     match status {
         HarnessModelStatus::Detecting => "detecting",
         HarnessModelStatus::Ready => "ready",
@@ -193,27 +224,29 @@ impl Inner {
             .filter(|kind| !updating.contains(kind) && self.catalog.detect(*kind).is_some())
             .collect();
         let listed = |kind: HarnessKind| updating.contains(&kind) || kinds.contains(&kind);
-        let updating_row = |kind: HarnessKind| HarnessCapability {
-            harness: tool_slug(kind).to_owned(),
-            models_status: "updating".into(),
-            models: Vec::new(),
-        };
+        let row =
+            |kind: HarnessKind, status: &str, models: Vec<ModelCapability>| HarnessCapability {
+                harness: tool_slug(kind).to_owned(),
+                agent: None,
+                agent_name: None,
+                modes: rein_harness::thread_controls(kind).modes,
+                models_status: status.to_owned(),
+                models,
+            };
         let fast = self.fast_answers().await;
         let Some(models) = self.models.get() else {
             return available
                 .into_iter()
                 .filter(|kind| listed(*kind))
                 .map(|kind| {
-                    if updating.contains(&kind) {
-                        updating_row(kind)
+                    let status = if updating.contains(&kind) {
+                        "updating"
                     } else {
-                        HarnessCapability {
-                            harness: tool_slug(kind).to_owned(),
-                            models_status: "unavailable".into(),
-                            models: Vec::new(),
-                        }
-                    }
+                        "unavailable"
+                    };
+                    row(kind, status, Vec::new())
                 })
+                .chain(self.agent_capabilities())
                 .collect();
         };
         let deadline = tokio::time::Instant::now() + DETECT_WAIT;
@@ -237,39 +270,31 @@ impl Inner {
             .filter(|kind| listed(*kind))
             .map(|kind| {
                 if updating.contains(&kind) {
-                    return updating_row(kind);
+                    return row(kind, "updating", Vec::new());
                 }
                 let catalog = catalogs
                     .iter()
                     .find(|catalog| catalog.harness == kind && catalog.agent_id.is_none());
-                HarnessCapability {
-                    harness: tool_slug(kind).to_owned(),
-                    models_status: catalog
+                row(
+                    kind,
+                    catalog
                         .map(|catalog| status_word(catalog.status))
-                        .unwrap_or("unavailable")
-                        .to_owned(),
-                    models: catalog
+                        .unwrap_or("unavailable"),
+                    catalog
                         .map(|catalog| {
                             catalog
                                 .models
                                 .iter()
-                                .map(|model| ModelCapability {
-                                    id: model.id.clone(),
-                                    label: model
-                                        .display_name
-                                        .clone()
-                                        .filter(|label| label != &model.id),
-                                    default: model.is_default,
-                                    efforts: model.efforts.clone(),
-                                    default_effort: model.default_effort.clone(),
-                                    effort_unsupported: model.effort_unsupported,
-                                    fast: fast.get(&(kind, model.id.clone())).copied(),
+                                .map(|model| {
+                                    let fast = fast.get(&(kind, model.id.clone())).copied();
+                                    model_capability(model, fast)
                                 })
                                 .collect()
                         })
                         .unwrap_or_default(),
-                }
+                )
             })
+            .chain(self.agent_capabilities())
             .collect()
     }
 
@@ -292,7 +317,7 @@ impl Inner {
     }
 
     /// Checks what the caller chose against this computer's list for
-    /// `harness`: a chosen model must be one it lists, a chosen effort one
+    /// `target`: a chosen model must be one it lists, a chosen effort one
     /// the model takes, and a chosen fast tier only where it is not known to
     /// be missing. What was inherited or defaulted is not checked, so a
     /// parent's own setting never stops its child. A list that is not ready
@@ -300,7 +325,7 @@ impl Inner {
     /// harness's own).
     pub(super) async fn check_target(
         &self,
-        harness: HarnessKind,
+        target: &Target,
         model: &str,
         chosen: Chosen,
         effort: Option<&str>,
@@ -310,7 +335,7 @@ impl Inner {
             return Ok(());
         }
         let capabilities = self.local_capabilities().await;
-        check_target(&capabilities, harness, model, chosen, effort, fast)
+        check_target(&capabilities, target, model, chosen, effort, fast)
     }
 }
 
@@ -351,7 +376,7 @@ impl Chosen {
 /// [`Inner::check_target`] against a capabilities list.
 pub(super) fn check_target(
     capabilities: &[HarnessCapability],
-    harness: HarnessKind,
+    target: &Target,
     model: &str,
     chosen: Chosen,
     effort: Option<&str>,
@@ -359,11 +384,16 @@ pub(super) fn check_target(
 ) -> Result<(), SubagentError> {
     let effort = effort.filter(|_| chosen.effort);
     let fast = fast && chosen.fast;
-    let slug = tool_slug(harness);
-    let Some(listed) = capabilities.iter().find(|entry| entry.harness == slug) else {
+    let slug = tool_slug(target.harness);
+    let Some(listed) = capabilities
+        .iter()
+        .find(|entry| entry.harness == slug && entry.agent == target.agent_id)
+    else {
         // The installed check refuses a missing harness with its own message.
         return Ok(());
     };
+    // An ACP agent is named by its own id, not by the harness it shares.
+    let slug = target.agent_id.as_deref().unwrap_or(slug);
     if listed.models_status != "ready" || listed.models.is_empty() {
         return Ok(());
     }
@@ -431,9 +461,20 @@ fn model_names(listed: &HarnessCapability) -> String {
 mod tests {
     use super::*;
 
+    fn on(harness: HarnessKind) -> Target {
+        Target {
+            harness,
+            agent_id: None,
+            same_as_parent: false,
+        }
+    }
+
     fn codex() -> Vec<HarnessCapability> {
         vec![HarnessCapability {
             harness: "codex".into(),
+            agent: None,
+            agent_name: None,
+            modes: Vec::new(),
             models_status: "ready".into(),
             models: vec![
                 ModelCapability {
@@ -471,7 +512,7 @@ mod tests {
         assert!(
             check_target(
                 &caps,
-                HarnessKind::Codex,
+                &on(HarnessKind::Codex),
                 "gpt-old",
                 inherited,
                 Some("max"),
@@ -487,7 +528,7 @@ mod tests {
         assert!(
             check_target(
                 &caps,
-                HarnessKind::Codex,
+                &on(HarnessKind::Codex),
                 "gpt-old",
                 effort_only,
                 Some("max"),
@@ -498,7 +539,7 @@ mod tests {
         assert!(
             check_target(
                 &caps,
-                HarnessKind::Codex,
+                &on(HarnessKind::Codex),
                 "gpt-a",
                 effort_only,
                 Some("max"),
@@ -511,11 +552,21 @@ mod tests {
     #[test]
     fn a_target_is_checked_against_the_harness_reported_models() {
         let caps = codex();
-        assert!(check_target(&caps, HarnessKind::Codex, "gpt-a", ALL, Some("high"), false).is_ok());
         assert!(
             check_target(
                 &caps,
-                HarnessKind::Codex,
+                &on(HarnessKind::Codex),
+                "gpt-a",
+                ALL,
+                Some("high"),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            check_target(
+                &caps,
+                &on(HarnessKind::Codex),
                 "default",
                 ALL,
                 Some("low"),
@@ -524,20 +575,37 @@ mod tests {
             .is_ok()
         );
         // An unknown model names the real ones and the tool to ask.
-        let error = check_target(&caps, HarnessKind::Codex, "gpt-z", ALL, None, false)
+        let error = check_target(&caps, &on(HarnessKind::Codex), "gpt-z", ALL, None, false)
             .expect_err("unknown model")
             .to_string();
         assert!(error.contains("gpt-a, gpt-b"), "{error}");
         assert!(error.contains("subagent_capabilities"), "{error}");
         // An effort the model does not take, or a model without effort.
-        let error = check_target(&caps, HarnessKind::Codex, "gpt-a", ALL, Some("max"), false)
-            .expect_err("bad effort")
-            .to_string();
+        let error = check_target(
+            &caps,
+            &on(HarnessKind::Codex),
+            "gpt-a",
+            ALL,
+            Some("max"),
+            false,
+        )
+        .expect_err("bad effort")
+        .to_string();
         assert!(error.contains("low, high"), "{error}");
-        assert!(check_target(&caps, HarnessKind::Codex, "gpt-b", ALL, Some("low"), false).is_err());
+        assert!(
+            check_target(
+                &caps,
+                &on(HarnessKind::Codex),
+                "gpt-b",
+                ALL,
+                Some("low"),
+                false
+            )
+            .is_err()
+        );
         // Fast where it is known missing; unknown is left to the harness.
-        assert!(check_target(&caps, HarnessKind::Codex, "gpt-a", ALL, None, true).is_err());
-        assert!(check_target(&caps, HarnessKind::Codex, "gpt-b", ALL, None, true).is_ok());
+        assert!(check_target(&caps, &on(HarnessKind::Codex), "gpt-a", ALL, None, true).is_err());
+        assert!(check_target(&caps, &on(HarnessKind::Codex), "gpt-b", ALL, None, true).is_ok());
     }
 
     #[test]
@@ -547,7 +615,7 @@ mod tests {
         assert!(
             check_target(
                 &caps,
-                HarnessKind::Codex,
+                &on(HarnessKind::Codex),
                 "anything",
                 ALL,
                 Some("max"),
@@ -555,6 +623,6 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(check_target(&caps, HarnessKind::Opencode, "x", ALL, None, false).is_ok());
+        assert!(check_target(&caps, &on(HarnessKind::Opencode), "x", ALL, None, false).is_ok());
     }
 }

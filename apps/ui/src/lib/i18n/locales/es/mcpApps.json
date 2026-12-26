@@ -22,5 +22,17 @@
     "message": "Mensaje",
     "showAll": "Mostrar todo",
     "showLess": "Mostrar menos"
+  },
+  "page": {
+    "title": "{{title}}",
+    "loading": "Cargando «{{title}}»…",
+    "failed": "No se pudo cargar «{{title}}».",
+    "outdated": "«{{title}}» necesita un rein más reciente en el ordenador de este hilo. Actualízalo para ver la página.",
+    "offline": "Conéctate al ordenador de este hilo para ver «{{title}}».",
+    "stopped": "«{{title}}» salió de su página y se detuvo.",
+    "show": "Mostrar página",
+    "scriptsBlocked": "«{{title}}» no pudo iniciarse: este dispositivo no ejecutó sus scripts.",
+    "gone": "«{{title}}» ya no está en el ordenador de este hilo. Pide al agente que la muestre de nuevo.",
+    "untitled": "Página"
   }
 }

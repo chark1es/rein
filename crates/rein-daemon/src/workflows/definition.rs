@@ -11,16 +11,19 @@
 //! unknown keys, a step reading a later step's output, a placeholder in a
 //! shell command, an impossible schedule.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use rein_protocol::{
-    HarnessKind, IntervalUnit, RuntimeMode, ScheduleSpec, WorkflowPayloadField, WorkflowStepInfo,
-    WorkflowStepKind,
+    HarnessKind, IntervalUnit, RuntimeMode, ScheduleSpec, WORKFLOW_SUBJECT_MAX_CHARS,
+    WORKFLOW_TAG_MAX_CHARS, WORKFLOW_TAGS_MAX, WorkflowEventKind, WorkflowPayloadField,
+    WorkflowSignalField, WorkflowSignalFieldKind, WorkflowStepInfo, WorkflowStepKind,
 };
 use serde::Deserialize;
 
-use super::template::{self, Placeholder};
+use super::result::ResultSchema;
+use super::template::{self, Placeholder, StepField};
+use super::work::Follow;
 
 /// Largest definition file the daemon reads.
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
@@ -42,6 +45,26 @@ pub const MAX_SHELL_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 pub const DEFAULT_AGENT_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 /// Longest agent step time limit.
 pub const MAX_AGENT_TIMEOUT: Duration = Duration::from_secs(48 * 3600);
+/// How long a step with `wait_for` stays quiet before it is over, when
+/// `quiet` gives no time.
+pub const DEFAULT_QUIET: Duration = Duration::from_secs(10 * 60);
+/// Most corrections a step with a `result` may ask for.
+pub const MAX_CORRECTIONS: u32 = 5;
+/// Corrections asked for when `corrections` gives no number.
+pub const DEFAULT_CORRECTIONS: u32 = 2;
+/// Longest sleep, and longest time limit on a question, a signal or a child
+/// run.
+pub const MAX_WAIT: Duration = Duration::from_secs(365 * 86_400);
+/// Most fields one signal may carry.
+pub const MAX_SIGNAL_FIELDS: usize = 20;
+/// Most times a step may run in all under `retry`.
+pub const MAX_ATTEMPTS: u32 = 10;
+/// Pause before the second attempt when `retry` gives none.
+pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(10);
+/// Longest pause between two attempts.
+pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(24 * 3600);
+/// Where a growing pause stops growing when `retry` gives no `max_delay`.
+const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(3600);
 
 /// A parsed and validated workflow.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +77,10 @@ pub struct Definition {
     pub title: String,
     /// Optional description.
     pub description: Option<String>,
+    /// Tags every run of it carries.
+    pub tags: Vec<String>,
+    /// Template for what a run is about.
+    pub subject: Option<String>,
     /// Active runs allowed at once.
     pub concurrency: u32,
     /// The start form.
@@ -64,7 +91,7 @@ pub struct Definition {
     pub steps: Vec<Step>,
 }
 
-/// Schedule and webhook triggers. A manual start is always possible.
+/// Schedule, webhook and repository triggers. A manual start is always possible.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Trigger {
     /// The schedule, reusing the scheduled-task engine's shapes.
@@ -73,6 +100,19 @@ pub struct Trigger {
     pub timezone: Option<String>,
     /// Whether the workflow has a webhook path.
     pub webhook: bool,
+    /// The repository events that start it.
+    pub events: Option<EventTrigger>,
+}
+
+/// `[trigger] on`: start when something is opened in a project's repository.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EventTrigger {
+    /// The events, each once.
+    pub kinds: Vec<WorkflowEventKind>,
+    /// The folder whose repository is watched (absolute or `~/…`).
+    pub project: String,
+    /// The forge account's login or id, when several fit the repository.
+    pub account: Option<String>,
 }
 
 /// One step.
@@ -82,8 +122,47 @@ pub struct Step {
     pub id: String,
     /// The step runs only when this holds.
     pub condition: Option<Condition>,
+    /// How a failure is tried again.
+    pub retry: Option<RetryPolicy>,
     /// What it does.
     pub action: Action,
+}
+
+/// How the pause between attempts grows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backoff {
+    /// The same pause every time.
+    Fixed,
+    /// Twice the last pause.
+    Exponential,
+}
+
+/// A step's `retry`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// How often the step may run in all, the first time included.
+    pub attempts: u32,
+    /// Pause before the second attempt.
+    pub delay: Duration,
+    /// How later pauses grow.
+    pub backoff: Backoff,
+    /// The longest pause.
+    pub max_delay: Duration,
+}
+
+impl RetryPolicy {
+    /// The pause after `attempt` (from 1) failed.
+    pub fn pause_after(&self, attempt: u32) -> Duration {
+        match self.backoff {
+            Backoff::Fixed => self.delay,
+            Backoff::Exponential => {
+                let doublings = attempt.saturating_sub(1).min(31);
+                self.delay
+                    .saturating_mul(1_u32 << doublings)
+                    .min(self.max_delay)
+            }
+        }
+    }
 }
 
 /// What a step does.
@@ -100,25 +179,91 @@ pub enum Action {
         /// Template for why.
         reason: String,
     },
+    /// Run another workflow and wait for it.
+    Workflow(CallStep),
+    /// Wait for time to pass.
+    Sleep(SleepStep),
+    /// Wait for a signal.
+    Signal(SignalStep),
+}
+
+/// A `workflow` step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallStep {
+    /// The child workflow's name.
+    pub workflow: String,
+    /// Templates for the child's start form.
+    pub payload: BTreeMap<String, String>,
+    /// How long the child may take, its time in the queue included.
+    pub timeout: Option<Duration>,
+}
+
+/// A `sleep` step. Both forms are templates.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SleepStep {
+    /// `duration = "2h"`.
+    For(String),
+    /// `until = "2026-12-31T09:00:00Z"`.
+    Until(String),
+}
+
+/// A `signal` step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignalStep {
+    /// The signal's name.
+    pub name: String,
+    /// The fields it carries, in name order.
+    pub fields: Vec<WorkflowSignalField>,
+    /// How long to wait for it.
+    pub limit: Option<WaitLimit>,
+}
+
+/// A time limit on a question or a signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitLimit {
+    /// How long to wait.
+    pub timeout: Duration,
+    /// Carry on past the step instead of failing the run.
+    pub carry_on: bool,
 }
 
 /// An `agent` step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentStep {
-    /// Harness adapter.
-    pub harness: HarnessKind,
+    /// Harness adapter; absent when the step continues a thread, which has
+    /// its own.
+    pub harness: Option<HarnessKind>,
     /// ACP agent instance when the harness is ACP.
     pub agent_id: Option<String>,
     /// Model slug; `default` is the harness's own default.
     pub model: String,
-    /// Project folder (absolute or `~/…`).
+    /// Project folder (absolute or `~/…`), or a project on `machine` by its
+    /// path, name or id. Empty when the step continues a thread.
     pub project: String,
     /// Prompt template.
     pub prompt: String,
-    /// Permission mode for the thread.
+    /// Permission mode for the thread, or the most a continued thread may do
+    /// in this step.
     pub mode: RuntimeMode,
-    /// How long the turn may take.
+    /// How long the step may take, corrections and `wait_for` included.
     pub timeout: Duration,
+    /// The linked computer it runs on, by name or id.
+    pub machine: Option<String>,
+    /// The thread it continues: an id, or an earlier step's.
+    pub thread: Option<String>,
+    /// What its answer must fit.
+    pub result: Option<ResultSpec>,
+    /// What it waits for after its turn.
+    pub follow: Option<Follow>,
+}
+
+/// An agent step's `result` and `corrections`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResultSpec {
+    /// The declared schema.
+    pub schema: ResultSchema,
+    /// How often the agent is asked to correct an answer that does not fit.
+    pub corrections: u32,
 }
 
 /// Which program runs a shell step's command.
@@ -187,6 +332,8 @@ pub struct AskStep {
     pub body: Option<String>,
     /// The answers.
     pub choices: Vec<String>,
+    /// How long to wait for one.
+    pub limit: Option<WaitLimit>,
 }
 
 /// An `if` condition: the rendered value compared with a rendered operand.
@@ -221,6 +368,9 @@ impl Step {
             Action::Shell(_) => WorkflowStepKind::Shell,
             Action::Ask(_) => WorkflowStepKind::Ask,
             Action::Stop { .. } => WorkflowStepKind::Stop,
+            Action::Workflow(_) => WorkflowStepKind::Workflow,
+            Action::Sleep(_) => WorkflowStepKind::Sleep,
+            Action::Signal(_) => WorkflowStepKind::Signal,
         }
     }
 
@@ -240,15 +390,21 @@ impl Step {
         }
         match &self.action {
             Action::Agent(agent) => {
-                let harness = serde_json::to_value(agent.harness)
+                let mut who = serde_json::to_value(agent.harness)
                     .ok()
                     .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_default();
-                format!("{harness} · {}", first_line(&agent.prompt))
+                    .unwrap_or_else(|| "thread".to_owned());
+                if let Some(machine) = &agent.machine {
+                    who = format!("{who} @ {machine}");
+                }
+                format!("{who} · {}", first_line(&agent.prompt))
             }
             Action::Shell(shell) => first_line(&shell.command),
             Action::Ask(ask) => first_line(&ask.title),
             Action::Stop { reason } => first_line(reason),
+            Action::Workflow(call) => call.workflow.clone(),
+            Action::Sleep(SleepStep::For(text) | SleepStep::Until(text)) => first_line(text),
+            Action::Signal(signal) => signal.name.clone(),
         }
     }
 
@@ -259,6 +415,7 @@ impl Step {
             kind: self.kind(),
             summary: self.summary(),
             conditional: self.condition.is_some(),
+            attempts: self.retry.as_ref().map(|retry| retry.attempts),
         }
     }
 }
@@ -269,6 +426,9 @@ struct RawDefinition {
     version: i64,
     title: Option<String>,
     description: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    subject: Option<String>,
     concurrency: Option<i64>,
     #[serde(default)]
     payload: Vec<RawField>,
@@ -298,6 +458,9 @@ struct RawTrigger {
     timezone: Option<String>,
     #[serde(default)]
     webhook: bool,
+    on: Option<Vec<String>>,
+    project: Option<String>,
+    account: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,6 +476,12 @@ struct RawStep {
     model: Option<String>,
     prompt: Option<String>,
     mode: Option<String>,
+    machine: Option<String>,
+    thread: Option<String>,
+    result: Option<toml::Value>,
+    corrections: Option<i64>,
+    wait_for: Option<Vec<String>>,
+    quiet: Option<String>,
     // agent and shell
     project: Option<String>,
     timeout: Option<String>,
@@ -328,6 +497,69 @@ struct RawStep {
     choices: Option<Vec<String>>,
     // stop
     reason: Option<String>,
+    // workflow
+    workflow: Option<String>,
+    payload: Option<BTreeMap<String, String>>,
+    // sleep
+    duration: Option<String>,
+    until: Option<String>,
+    // signal
+    signal: Option<String>,
+    fields: Option<BTreeMap<String, String>>,
+    // ask and signal
+    on_timeout: Option<String>,
+    // agent, shell and workflow
+    retry: Option<RawRetry>,
+}
+
+impl RawStep {
+    /// The kind-specific keys the file sets.
+    fn keys(&self) -> Vec<&'static str> {
+        [
+            ("harness", self.harness.is_some()),
+            ("agent", self.agent.is_some()),
+            ("model", self.model.is_some()),
+            ("prompt", self.prompt.is_some()),
+            ("mode", self.mode.is_some()),
+            ("machine", self.machine.is_some()),
+            ("thread", self.thread.is_some()),
+            ("result", self.result.is_some()),
+            ("corrections", self.corrections.is_some()),
+            ("wait_for", self.wait_for.is_some()),
+            ("quiet", self.quiet.is_some()),
+            ("project", self.project.is_some()),
+            ("timeout", self.timeout.is_some()),
+            ("command", self.command.is_some()),
+            ("shell", self.shell.is_some()),
+            ("env", self.env.is_some()),
+            ("stdin", self.stdin.is_some()),
+            ("continue_on_error", self.continue_on_error.is_some()),
+            ("title", self.title.is_some()),
+            ("body", self.body.is_some()),
+            ("choices", self.choices.is_some()),
+            ("reason", self.reason.is_some()),
+            ("workflow", self.workflow.is_some()),
+            ("payload", self.payload.is_some()),
+            ("duration", self.duration.is_some()),
+            ("until", self.until.is_some()),
+            ("signal", self.signal.is_some()),
+            ("fields", self.fields.is_some()),
+            ("on_timeout", self.on_timeout.is_some()),
+            ("retry", self.retry.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRetry {
+    attempts: i64,
+    delay: Option<String>,
+    backoff: Option<String>,
+    max_delay: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,6 +597,56 @@ fn valid_field_name(name: &str) -> bool {
 
 fn valid_env_name(name: &str) -> bool {
     valid_field_name(name) && !name.to_ascii_uppercase().starts_with("REIN_")
+}
+
+/// Whether `name` can name a signal.
+pub fn valid_signal_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphanumeric())
+        && name.len() <= 64
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Checks run tags and drops repeats, keeping the first order.
+pub fn check_tags(tags: Vec<String>) -> Result<Vec<String>, String> {
+    if tags.len() > WORKFLOW_TAGS_MAX {
+        return Err(format!("at most {WORKFLOW_TAGS_MAX} tags are allowed."));
+    }
+    let mut out: Vec<String> = Vec::with_capacity(tags.len());
+    for tag in tags {
+        let valid = !tag.is_empty()
+            && tag.chars().count() <= WORKFLOW_TAG_MAX_CHARS
+            && tag.chars().all(|c| {
+                c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '@' | '#' | '+')
+            });
+        if !valid {
+            return Err(format!(
+                "the tag `{tag}` must be 1 to {WORKFLOW_TAG_MAX_CHARS} letters, digits or - _ . : / @ # +, without spaces."
+            ));
+        }
+        if !out.contains(&tag) {
+            out.push(tag);
+        }
+    }
+    Ok(out)
+}
+
+/// A rendered subject on one line, cut to its limit; `None` when nothing is
+/// left. A webhook's text can end up here, so it never fails a run.
+pub fn tidy_subject(text: &str) -> Option<String> {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let subject: String = line
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(WORKFLOW_SUBJECT_MAX_CHARS)
+        .collect();
+    let subject = subject.trim_end();
+    (!subject.is_empty()).then(|| subject.to_owned())
 }
 
 /// Variables that change what runs, or how a shell or interpreter starts,
@@ -511,16 +793,43 @@ pub fn parse(name: &str, source: &str) -> Result<Definition, String> {
         ));
     }
 
+    if trigger.events.is_some() {
+        if let Some(field) = payload
+            .iter()
+            .find(|field| field.required && field.default.is_none())
+        {
+            return Err(format!(
+                "Payload field `{}` is required but has no `default`, so a run started by `[trigger] on` could not start. Give it a default.",
+                field.name
+            ));
+        }
+        // What was opened arrives as `payload.event`.
+        if !field_names.insert("event".to_owned()) {
+            return Err(
+                "Payload field `event`: `[trigger] on` fills in `payload.event` itself. Use another name."
+                    .into(),
+            );
+        }
+    }
+
     if raw.steps.is_empty() {
         return Err("A workflow needs at least one `[[steps]]` entry.".into());
     }
     if raw.steps.len() > MAX_STEPS {
         return Err(format!("A workflow may have at most {MAX_STEPS} steps."));
     }
-    let scope = Scope {
+    let tags = check_tags(raw.tags).map_err(|error| format!("`tags`: {error}"))?;
+    let mut scope = Scope {
+        workflow: name.to_owned(),
         fields: field_names,
         webhook: trigger.webhook,
+        signals: HashMap::new(),
+        threads: HashSet::new(),
     };
+    let subject = raw.subject.filter(|subject| !subject.trim().is_empty());
+    if let Some(subject) = &subject {
+        check_template(subject, "subject", &scope, &[])?;
+    }
     let mut earlier: Vec<String> = Vec::new();
     let mut steps = Vec::new();
     for (index, raw_step) in raw.steps.into_iter().enumerate() {
@@ -539,6 +848,29 @@ pub fn parse(name: &str, source: &str) -> Result<Definition, String> {
         }
         let step = parse_step(&id, raw_step, &scope, &earlier)
             .map_err(|message| format!("Step `{id}`: {message}"))?;
+        if let Action::Signal(signal) = &step.action {
+            // A signal is checked when it arrives, which can be before its
+            // step is reached, so its name must mean one set of fields.
+            let differs = steps.iter().any(|earlier: &Step| {
+                matches!(&earlier.action, Action::Signal(other)
+                    if other.name == signal.name && other.fields != signal.fields)
+            });
+            if differs {
+                return Err(format!(
+                    "Step `{id}`: an earlier step waits for the signal `{}` with other `fields`. Use the same fields or another name.",
+                    signal.name
+                ));
+            }
+            scope.signals.insert(id.clone(), signal.fields.clone());
+        }
+        if let Action::Agent(agent) = &step.action {
+            if let Some(result) = &agent.result {
+                scope.signals.insert(id.clone(), result.schema.fields());
+            }
+            if agent.machine.is_none() {
+                scope.threads.insert(id.clone());
+            }
+        }
         earlier.push(id);
         steps.push(step);
     }
@@ -551,6 +883,8 @@ pub fn parse(name: &str, source: &str) -> Result<Definition, String> {
             .description
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty()),
+        tags,
+        subject,
         concurrency,
         payload,
         trigger,
@@ -646,13 +980,63 @@ fn parse_trigger(raw: Option<RawTrigger>) -> Result<Trigger, String> {
         schedule,
         timezone: raw.timezone,
         webhook: raw.webhook,
+        events: parse_events(raw.on, raw.project, raw.account)?,
     })
+}
+
+fn parse_events(
+    on: Option<Vec<String>>,
+    project: Option<String>,
+    account: Option<String>,
+) -> Result<Option<EventTrigger>, String> {
+    let Some(on) = on else {
+        let stray = [
+            ("project", project.is_some()),
+            ("account", account.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(key, set)| set.then_some(key));
+        return match stray {
+            Some(key) => Err(format!("`[trigger] {key}` only applies with `on`.")),
+            None => Ok(None),
+        };
+    };
+    let mut kinds = Vec::new();
+    for name in on {
+        let kind = WorkflowEventKind::parse(&name).ok_or_else(|| {
+            format!("`[trigger] on`: \"{name}\" must be issue_opened or pull_request_opened.")
+        })?;
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    if kinds.is_empty() {
+        return Err("`[trigger] on` needs issue_opened, pull_request_opened or both.".into());
+    }
+    let project = project
+        .filter(|project| !project.trim().is_empty())
+        .ok_or("`[trigger] on` needs `project`, the folder whose repository to watch.")?;
+    check_folder(&project).map_err(|error| format!("`[trigger]`: {error}"))?;
+    Ok(Some(EventTrigger {
+        kinds,
+        project,
+        account: account
+            .map(|account| account.trim().to_owned())
+            .filter(|account| !account.is_empty()),
+    }))
 }
 
 /// What templates may name.
 struct Scope {
+    /// The workflow's own name.
+    workflow: String,
     fields: HashSet<String>,
     webhook: bool,
+    /// The fields of each earlier `signal` step, and of each earlier `agent`
+    /// step's `result`, by step id.
+    signals: HashMap<String, Vec<WorkflowSignalField>>,
+    /// The earlier `agent` steps whose thread is on this computer.
+    threads: HashSet<String>,
 }
 
 /// Checks every placeholder in `text` against the payload and the steps
@@ -687,6 +1071,19 @@ fn check_template(text: &str, what: &str, scope: &Scope, earlier: &[String]) -> 
                     ));
                 }
             }
+            Placeholder::Signal { id, path } => {
+                let root = path.split('.').next().unwrap_or("");
+                let Some(fields) = scope.signals.get(&id) else {
+                    return Err(format!(
+                        "`{what}` names `steps.{id}.payload`, but `{id}` is not an earlier `signal` step or an `agent` step with a `result`."
+                    ));
+                };
+                if !fields.iter().any(|field| field.name == root) {
+                    return Err(format!(
+                        "`{what}` names `steps.{id}.payload.{path}`, but `{id}` has no field `{root}`."
+                    ));
+                }
+            }
             Placeholder::Run | Placeholder::Workflow => {}
         }
     }
@@ -694,16 +1091,150 @@ fn check_template(text: &str, what: &str, scope: &Scope, earlier: &[String]) -> 
 }
 
 /// Fails when a key that belongs to another kind of step is set.
-fn refuse(kind: &str, set: &[(&str, bool)]) -> Result<(), String> {
-    for (key, present) in set {
-        if *present {
-            return Err(format!("`{key}` does not apply to a `{kind}` step."));
-        }
+fn only(kind: &str, set: &[&str], allowed: &[&str]) -> Result<(), String> {
+    match set.iter().find(|key| !allowed.contains(key)) {
+        Some(key) => Err(format!("`{key}` does not apply to a `{kind}` step.")),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+fn parse_retry(raw: RawRetry) -> Result<RetryPolicy, String> {
+    let attempts = u32::try_from(raw.attempts)
+        .ok()
+        .filter(|attempts| (2..=MAX_ATTEMPTS).contains(attempts))
+        .ok_or_else(|| {
+            format!(
+                "`retry.attempts` counts every run of the step, the first included: 2 to {MAX_ATTEMPTS}."
+            )
+        })?;
+    let pause = |key: &str, value: Option<String>| {
+        match value {
+        None => Ok(None),
+        Some(value) => parse_duration(&value)
+            .filter(|pause| *pause <= MAX_RETRY_DELAY)
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "`retry.{key} = \"{value}\"` must be a duration such as \"30s\" or \"5m\", at most 24h."
+                )
+            }),
+    }
+    };
+    let delay = pause("delay", raw.delay)?.unwrap_or(DEFAULT_RETRY_DELAY);
+    let backoff = match raw.backoff.as_deref() {
+        None | Some("exponential") => Backoff::Exponential,
+        Some("fixed") => Backoff::Fixed,
+        Some(other) => {
+            return Err(format!(
+                "`retry.backoff = \"{other}\"` must be exponential or fixed."
+            ));
+        }
+    };
+    let max_delay = match pause("max_delay", raw.max_delay)? {
+        Some(_) if backoff == Backoff::Fixed => {
+            return Err("`retry.max_delay` only applies to an exponential `backoff`.".into());
+        }
+        Some(max_delay) if max_delay < delay => {
+            return Err("`retry.max_delay` is shorter than `retry.delay`.".into());
+        }
+        Some(max_delay) => max_delay,
+        None => DEFAULT_MAX_RETRY_DELAY.max(delay),
+    };
+    Ok(RetryPolicy {
+        attempts,
+        delay,
+        backoff,
+        max_delay,
+    })
+}
+
+/// Parses a wait's time limit, up to [`MAX_WAIT`].
+fn wait_timeout(raw: Option<String>) -> Result<Option<Duration>, String> {
+    match raw {
+        None => Ok(None),
+        Some(value) => parse_wait(&value)
+            .map(Some)
+            .map_err(|error| format!("`timeout`: {error}")),
+    }
+}
+
+/// Parses `timeout` with `on_timeout`.
+fn wait_limit(
+    timeout: Option<String>,
+    on_timeout: Option<String>,
+) -> Result<Option<WaitLimit>, String> {
+    let carry_on = match on_timeout.as_deref() {
+        None | Some("fail") => false,
+        Some("continue") => true,
+        Some(other) => {
+            return Err(format!(
+                "`on_timeout = \"{other}\"` must be fail or continue."
+            ));
+        }
+    };
+    match wait_timeout(timeout)? {
+        Some(timeout) => Ok(Some(WaitLimit { timeout, carry_on })),
+        None if on_timeout.is_some() => Err("`on_timeout` needs a `timeout`.".into()),
+        None => Ok(None),
+    }
+}
+
+/// A wait of up to [`MAX_WAIT`], as a file or a rendered template gives it.
+pub fn parse_wait(value: &str) -> Result<Duration, String> {
+    parse_duration(value)
+        .filter(|wait| *wait <= MAX_WAIT)
+        .ok_or_else(|| {
+            format!(
+                "\"{value}\" is not a duration such as \"90s\", \"10m\", \"2h\" or \"3d\", at most {} days.",
+                MAX_WAIT.as_secs() / 86_400
+            )
+        })
+}
+
+/// A moment, as a file or a rendered template gives it.
+pub fn parse_moment(value: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::parse_from_rfc3339(value.trim())
+        .map(|at| at.with_timezone(&chrono::Utc))
+        .map_err(|_| {
+            format!(
+                "\"{value}\" is not a date and time with its offset, such as \"2027-01-05T09:00:00+01:00\"."
+            )
+        })
+}
+
+fn parse_signal_fields(raw: BTreeMap<String, String>) -> Result<Vec<WorkflowSignalField>, String> {
+    if raw.len() > MAX_SIGNAL_FIELDS {
+        return Err(format!(
+            "a signal may carry at most {MAX_SIGNAL_FIELDS} fields."
+        ));
+    }
+    raw.into_iter()
+        .map(|(name, spec)| {
+            if !valid_field_name(&name) {
+                return Err(format!(
+                    "`fields.{name}`: a name starts with a letter or _ and uses only letters, digits and _."
+                ));
+            }
+            let (kind, required) = match spec.strip_suffix('?') {
+                Some(kind) => (kind, false),
+                None => (spec.as_str(), true),
+            };
+            let kind = enum_from_str::<WorkflowSignalFieldKind>(kind).ok_or_else(|| {
+                format!(
+                    "`fields.{name} = \"{spec}\"` must be string, number, integer, boolean or json, with a ? at the end when the field may be left out."
+                )
+            })?;
+            Ok(WorkflowSignalField {
+                name,
+                kind,
+                required,
+            })
+        })
+        .collect()
 }
 
 fn parse_step(id: &str, raw: RawStep, scope: &Scope, earlier: &[String]) -> Result<Step, String> {
+    let keys = raw.keys();
     let condition = match raw.condition {
         None => None,
         Some(condition) => {
@@ -734,38 +1265,60 @@ fn parse_step(id: &str, raw: RawStep, scope: &Scope, earlier: &[String]) -> Resu
 
     let action = match raw.kind.as_str() {
         "agent" => {
-            refuse(
+            only(
                 "agent",
+                &keys,
                 &[
-                    ("command", raw.command.is_some()),
-                    ("shell", raw.shell.is_some()),
-                    ("env", raw.env.is_some()),
-                    ("stdin", raw.stdin.is_some()),
-                    ("continue_on_error", raw.continue_on_error.is_some()),
-                    ("title", raw.title.is_some()),
-                    ("body", raw.body.is_some()),
-                    ("choices", raw.choices.is_some()),
-                    ("reason", raw.reason.is_some()),
+                    "harness",
+                    "agent",
+                    "model",
+                    "prompt",
+                    "mode",
+                    "project",
+                    "timeout",
+                    "retry",
+                    "machine",
+                    "thread",
+                    "result",
+                    "corrections",
+                    "wait_for",
+                    "quiet",
                 ],
             )?;
-            let harness_name = raw.harness.ok_or("an agent step needs `harness`.")?;
-            let harness: HarnessKind = enum_from_str(&harness_name).ok_or_else(|| {
-                format!("`harness = \"{harness_name}\"` is not a harness rein knows.")
-            })?;
-            if harness == HarnessKind::Acp && raw.agent.is_none() {
+            if let Some(thread) = &raw.thread {
+                check_thread(thread, &keys, scope, earlier)?;
+            }
+            let harness: Option<HarnessKind> = match raw.harness {
+                Some(name) => Some(enum_from_str(&name).ok_or_else(|| {
+                    format!("`harness = \"{name}\"` is not a harness rein knows.")
+                })?),
+                None if raw.thread.is_some() => None,
+                None => return Err("an agent step needs `harness`.".into()),
+            };
+            if harness == Some(HarnessKind::Acp) && raw.agent.is_none() {
                 return Err("an `acp` agent step needs `agent`, the configured agent's id.".into());
             }
-            let project = raw
-                .project
-                .filter(|project| !project.trim().is_empty())
-                .ok_or("an agent step needs `project`, the folder it works in.")?;
-            check_folder(&project)?;
+            let machine = raw.machine.map(check_machine).transpose()?;
+            let project = match raw.project.filter(|project| !project.trim().is_empty()) {
+                Some(project) => project.trim().to_owned(),
+                None if raw.thread.is_some() => String::new(),
+                None => {
+                    return Err("an agent step needs `project`, the folder it works in.".into());
+                }
+            };
+            // On another computer it is a project there, looked up there.
+            if raw.thread.is_none() && machine.is_none() {
+                check_folder(&project)?;
+            }
             let prompt = raw
                 .prompt
                 .filter(|prompt| !prompt.trim().is_empty())
                 .ok_or("an agent step needs `prompt`.")?;
             check_template(&prompt, "prompt", scope, earlier)?;
             let mode = match raw.mode {
+                // A continued thread keeps its own mode; `mode` can only
+                // lower it.
+                None if raw.thread.is_some() => RuntimeMode::FullAccess,
                 None => RuntimeMode::ApprovalRequired,
                 Some(mode) => enum_from_str(&mode).ok_or_else(|| {
                     format!(
@@ -774,6 +1327,13 @@ fn parse_step(id: &str, raw: RawStep, scope: &Scope, earlier: &[String]) -> Resu
                 })?,
             };
             let timeout = step_timeout(raw.timeout, DEFAULT_AGENT_TIMEOUT, MAX_AGENT_TIMEOUT)?;
+            let follow = parse_follow(raw.wait_for, raw.quiet)?;
+            if follow.is_some() && machine.is_some() {
+                return Err(
+                    "`wait_for` only works on this computer, not with `machine`: another computer ends the step with its turn."
+                        .into(),
+                );
+            }
             Action::Agent(AgentStep {
                 harness,
                 agent_id: raw.agent,
@@ -786,21 +1346,25 @@ fn parse_step(id: &str, raw: RawStep, scope: &Scope, earlier: &[String]) -> Resu
                 prompt,
                 mode,
                 timeout,
+                machine,
+                thread: raw.thread,
+                result: parse_result(raw.result, raw.corrections)?,
+                follow,
             })
         }
         "shell" => {
-            refuse(
+            only(
                 "shell",
+                &keys,
                 &[
-                    ("harness", raw.harness.is_some()),
-                    ("agent", raw.agent.is_some()),
-                    ("model", raw.model.is_some()),
-                    ("prompt", raw.prompt.is_some()),
-                    ("mode", raw.mode.is_some()),
-                    ("title", raw.title.is_some()),
-                    ("body", raw.body.is_some()),
-                    ("choices", raw.choices.is_some()),
-                    ("reason", raw.reason.is_some()),
+                    "project",
+                    "timeout",
+                    "command",
+                    "shell",
+                    "env",
+                    "stdin",
+                    "continue_on_error",
+                    "retry",
                 ],
             )?;
             let project = raw
@@ -859,23 +1423,10 @@ fn parse_step(id: &str, raw: RawStep, scope: &Scope, earlier: &[String]) -> Resu
             })
         }
         "ask" => {
-            refuse(
+            only(
                 "ask",
-                &[
-                    ("harness", raw.harness.is_some()),
-                    ("agent", raw.agent.is_some()),
-                    ("model", raw.model.is_some()),
-                    ("prompt", raw.prompt.is_some()),
-                    ("mode", raw.mode.is_some()),
-                    ("project", raw.project.is_some()),
-                    ("timeout", raw.timeout.is_some()),
-                    ("command", raw.command.is_some()),
-                    ("shell", raw.shell.is_some()),
-                    ("env", raw.env.is_some()),
-                    ("stdin", raw.stdin.is_some()),
-                    ("continue_on_error", raw.continue_on_error.is_some()),
-                    ("reason", raw.reason.is_some()),
-                ],
+                &keys,
+                &["title", "body", "choices", "timeout", "on_timeout"],
             )?;
             let title = raw
                 .title
@@ -905,29 +1456,11 @@ fn parse_step(id: &str, raw: RawStep, scope: &Scope, earlier: &[String]) -> Resu
                 title,
                 body: raw.body,
                 choices,
+                limit: wait_limit(raw.timeout, raw.on_timeout)?,
             })
         }
         "stop" => {
-            refuse(
-                "stop",
-                &[
-                    ("harness", raw.harness.is_some()),
-                    ("agent", raw.agent.is_some()),
-                    ("model", raw.model.is_some()),
-                    ("prompt", raw.prompt.is_some()),
-                    ("mode", raw.mode.is_some()),
-                    ("project", raw.project.is_some()),
-                    ("timeout", raw.timeout.is_some()),
-                    ("command", raw.command.is_some()),
-                    ("shell", raw.shell.is_some()),
-                    ("env", raw.env.is_some()),
-                    ("stdin", raw.stdin.is_some()),
-                    ("continue_on_error", raw.continue_on_error.is_some()),
-                    ("title", raw.title.is_some()),
-                    ("body", raw.body.is_some()),
-                    ("choices", raw.choices.is_some()),
-                ],
-            )?;
+            only("stop", &keys, &["reason"])?;
             let reason = raw
                 .reason
                 .filter(|reason| !reason.trim().is_empty())
@@ -935,20 +1468,224 @@ fn parse_step(id: &str, raw: RawStep, scope: &Scope, earlier: &[String]) -> Resu
             check_template(&reason, "reason", scope, earlier)?;
             Action::Stop { reason }
         }
+        "workflow" => {
+            only(
+                "workflow",
+                &keys,
+                &["workflow", "payload", "timeout", "retry"],
+            )?;
+            let workflow = raw
+                .workflow
+                .ok_or("a workflow step needs `workflow`, the name of the one it runs.")?;
+            if !valid_name(&workflow) {
+                return Err(format!(
+                    "`workflow = \"{workflow}\"` is not a workflow's name. Use its file name without .toml."
+                ));
+            }
+            if workflow == scope.workflow {
+                return Err("a workflow cannot run itself.".into());
+            }
+            let payload = raw.payload.unwrap_or_default();
+            if payload.len() > MAX_PAYLOAD_FIELDS {
+                return Err(format!(
+                    "`payload` may have at most {MAX_PAYLOAD_FIELDS} fields."
+                ));
+            }
+            for (key, value) in &payload {
+                if !valid_field_name(key) {
+                    return Err(format!(
+                        "`payload.{key}`: a name starts with a letter or _ and uses only letters, digits and _."
+                    ));
+                }
+                check_template(value, &format!("payload.{key}"), scope, earlier)?;
+            }
+            Action::Workflow(CallStep {
+                workflow,
+                payload,
+                timeout: wait_timeout(raw.timeout)?,
+            })
+        }
+        "sleep" => {
+            only("sleep", &keys, &["duration", "until"])?;
+            match (raw.duration, raw.until) {
+                (Some(duration), None) => {
+                    check_template(&duration, "duration", scope, earlier)?;
+                    if !duration.contains("{{") {
+                        parse_wait(&duration).map_err(|error| format!("`duration`: {error}"))?;
+                    }
+                    Action::Sleep(SleepStep::For(duration))
+                }
+                (None, Some(until)) => {
+                    check_template(&until, "until", scope, earlier)?;
+                    if !until.contains("{{") {
+                        parse_moment(&until).map_err(|error| format!("`until`: {error}"))?;
+                    }
+                    Action::Sleep(SleepStep::Until(until))
+                }
+                _ => return Err("a sleep step needs one of `duration` or `until`.".into()),
+            }
+        }
+        "signal" => {
+            only(
+                "signal",
+                &keys,
+                &["signal", "fields", "timeout", "on_timeout"],
+            )?;
+            let name = raw
+                .signal
+                .ok_or("a signal step needs `signal`, the name it waits for.")?;
+            if !valid_signal_name(&name) {
+                return Err(format!(
+                    "`signal = \"{name}\"`: a name starts with a letter or digit and uses only letters, digits, - _ and . (at most 64)."
+                ));
+            }
+            Action::Signal(SignalStep {
+                name,
+                fields: parse_signal_fields(raw.fields.unwrap_or_default())?,
+                limit: wait_limit(raw.timeout, raw.on_timeout)?,
+            })
+        }
         other => {
             return Err(format!(
-                "`kind = \"{other}\"` must be agent, shell, ask or stop."
+                "`kind = \"{other}\"` must be agent, shell, ask, stop, workflow, sleep or signal."
             ));
         }
     };
     Ok(Step {
         id: id.to_owned(),
         condition,
+        retry: raw.retry.map(parse_retry).transpose()?,
         action,
     })
 }
 
-fn check_folder(project: &str) -> Result<(), String> {
+/// Checks an agent step's `thread`: the id of one of the person's threads, or
+/// exactly an earlier step's thread. A payload can never choose it, so a
+/// webhook cannot point the step at another thread.
+fn check_thread(
+    thread: &str,
+    keys: &[&str],
+    scope: &Scope,
+    earlier: &[String],
+) -> Result<(), String> {
+    if let Some(key) = keys
+        .iter()
+        .find(|key| matches!(**key, "harness" | "agent" | "model" | "project" | "machine"))
+    {
+        return Err(format!(
+            "`{key}` does not apply with `thread`: the thread keeps its own."
+        ));
+    }
+    let thread = thread.trim();
+    let named = template::placeholders(thread).map_err(|error| format!("`thread`: {error}"))?;
+    match named.as_slice() {
+        [] if !thread.is_empty()
+            && thread.len() <= 128
+            && !thread.contains(|c: char| c.is_whitespace() || c.is_control()) =>
+        {
+            Ok(())
+        }
+        [
+            Placeholder::Step {
+                id,
+                field: StepField::Thread,
+            },
+        ] if thread.starts_with("{{") && thread.ends_with("}}") => {
+            check_template(thread, "thread", scope, earlier)?;
+            if scope.threads.contains(id) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "`thread` names `steps.{id}`, which is not an `agent` step on this computer."
+                ))
+            }
+        }
+        _ => Err(
+            "`thread` must be a thread's id or an earlier step's, as \"{{steps.<id>.thread}}\"."
+                .into(),
+        ),
+    }
+}
+
+fn check_machine(machine: String) -> Result<String, String> {
+    let machine = machine.trim();
+    if machine.is_empty()
+        || machine.chars().count() > 200
+        || machine.contains("{{")
+        || machine.chars().any(char::is_control)
+    {
+        return Err("`machine` must be the name or id of one of your computers.".into());
+    }
+    Ok(machine.to_owned())
+}
+
+fn parse_result(
+    raw: Option<toml::Value>,
+    corrections: Option<i64>,
+) -> Result<Option<ResultSpec>, String> {
+    let Some(raw) = raw else {
+        return match corrections {
+            Some(_) => Err("`corrections` needs a `result`.".into()),
+            None => Ok(None),
+        };
+    };
+    let corrections = match corrections {
+        None => DEFAULT_CORRECTIONS,
+        Some(count) => u32::try_from(count)
+            .ok()
+            .filter(|count| *count <= MAX_CORRECTIONS)
+            .ok_or_else(|| format!("`corrections` must be between 0 and {MAX_CORRECTIONS}."))?,
+    };
+    let schema = ResultSchema::parse(&raw).map_err(|error| format!("`result`: {error}"))?;
+    Ok(Some(ResultSpec {
+        schema,
+        corrections,
+    }))
+}
+
+fn parse_follow(
+    wait_for: Option<Vec<String>>,
+    quiet: Option<String>,
+) -> Result<Option<Follow>, String> {
+    let Some(wait_for) = wait_for else {
+        return match quiet {
+            Some(_) => Err("`quiet` needs `wait_for`.".into()),
+            None => Ok(None),
+        };
+    };
+    let mut follow = Follow {
+        pull_request: false,
+        background: false,
+        quiet: match quiet {
+            None => DEFAULT_QUIET,
+            Some(value) => parse_duration(&value)
+                .filter(|quiet| *quiet <= MAX_AGENT_TIMEOUT)
+                .ok_or_else(|| {
+                    format!(
+                        "`quiet = \"{value}\"` must be a duration such as \"90s\" or \"10m\", at most {}h.",
+                        MAX_AGENT_TIMEOUT.as_secs() / 3600
+                    )
+                })?,
+        },
+    };
+    for what in &wait_for {
+        match what.as_str() {
+            "pull_request" => follow.pull_request = true,
+            "background" => follow.background = true,
+            other => {
+                return Err(format!(
+                    "`wait_for` names `{other}`; it lists pull_request, background or both."
+                ));
+            }
+        }
+    }
+    if wait_for.is_empty() {
+        return Err("`wait_for` must list pull_request, background or both.".into());
+    }
+    Ok(Some(follow))
+}
+
+pub(super) fn check_folder(project: &str) -> Result<(), String> {
     let expanded = super::expand_home(project);
     if !std::path::Path::new(&expanded).is_absolute() {
         return Err(format!(
@@ -1097,6 +1834,52 @@ kind = "stop"
     }
 
     #[test]
+    fn a_repository_trigger_names_its_events_and_project() {
+        let source = |trigger: &str| {
+            format!(
+                "version = 1\n[trigger]\n{trigger}\n[[steps]]\nkind = \"stop\"\nreason = \"{{{{payload.event.title}}}}\"\n"
+            )
+        };
+        let both = parse(
+            "w",
+            &source(
+                "on = [\"issue_opened\", \"pull_request_opened\", \"issue_opened\"]\nproject = \"~/app\"\naccount = \"octo\"",
+            ),
+        )
+        .expect("both events");
+        assert_eq!(
+            both.trigger.events,
+            Some(EventTrigger {
+                kinds: vec![
+                    WorkflowEventKind::IssueOpened,
+                    WorkflowEventKind::PullRequestOpened
+                ],
+                project: "~/app".into(),
+                account: Some("octo".into()),
+            })
+        );
+        for (trigger, part) in [
+            ("webhook = true", "payload.event"),
+            ("project = \"~/app\"", "only applies with `on`"),
+            ("on = [\"issue_opened\"]", "needs `project`"),
+            ("on = []\nproject = \"~/app\"", "needs issue_opened"),
+            ("on = [\"push\"]\nproject = \"~/app\"", "must be"),
+            ("on = [\"issue_opened\"]\nproject = \"app\"", "absolute"),
+        ] {
+            let error = parse("w", &source(trigger)).expect_err(trigger);
+            assert!(error.contains(part), "{trigger}: {error}");
+        }
+        let field = |field: &str| {
+            format!(
+                "version = 1\n[trigger]\non = [\"issue_opened\"]\nproject = \"~/app\"\n[[payload]]\n{field}\n[[steps]]\nkind = \"stop\"\n"
+            )
+        };
+        assert!(parse("w", &field("name = \"event\"")).is_err());
+        assert!(parse("w", &field("name = \"tag\"\nrequired = true")).is_err());
+        parse("w", &field("name = \"tag\"")).expect("an optional field");
+    }
+
+    #[test]
     fn an_undeclared_payload_field_is_refused_unless_a_webhook_supplies_it() {
         let source = |webhook: bool| {
             format!(
@@ -1117,7 +1900,7 @@ kind = "stop"
         assert!(error.starts_with("Line 2:"), "{error}");
         let error = parse("w", "version = 1\n[[steps]]\nkind = \"deploy\"\n").unwrap_err();
         assert!(
-            error.contains("must be agent, shell, ask or stop"),
+            error.contains("must be agent, shell, ask, stop, workflow, sleep or signal"),
             "{error}"
         );
         let error = parse(
@@ -1244,6 +2027,183 @@ kind = "stop"
     }
 
     #[test]
+    fn workflow_sleep_and_signal_steps_parse() {
+        let definition = parse(
+            "w",
+            r#"
+version = 1
+tags = ["release", "app", "release"]
+subject = "app@{{payload.tag}}"
+[[payload]]
+name = "tag"
+[[steps]]
+id = "child"
+kind = "workflow"
+workflow = "deploy"
+payload = { version = "{{payload.tag}}" }
+timeout = "2d"
+retry = { attempts = 3, delay = "30s", max_delay = "1m" }
+[[steps]]
+id = "settle"
+kind = "sleep"
+duration = "10m"
+[[steps]]
+id = "later"
+kind = "sleep"
+until = "2027-01-05T09:00:00+01:00"
+[[steps]]
+id = "done"
+kind = "signal"
+signal = "deploy.finished"
+fields = { url = "string", ok = "boolean", note = "string?", extra = "json?" }
+timeout = "24h"
+on_timeout = "continue"
+[[steps]]
+kind = "stop"
+reason = "{{steps.done.payload.url}} {{steps.done.payload.extra.id}} {{steps.child.output}}"
+"#,
+        )
+        .expect("parses");
+        assert_eq!(definition.tags, ["release", "app"]);
+        assert_eq!(definition.subject.as_deref(), Some("app@{{payload.tag}}"));
+        let Action::Workflow(call) = &definition.steps[0].action else {
+            panic!("a workflow step");
+        };
+        assert_eq!(call.workflow, "deploy");
+        assert_eq!(call.timeout, Some(Duration::from_secs(2 * 86_400)));
+        let retry = definition.steps[0].retry.as_ref().expect("a retry");
+        assert_eq!(retry.attempts, 3);
+        assert_eq!(retry.pause_after(1), Duration::from_secs(30));
+        assert_eq!(retry.pause_after(2), Duration::from_secs(60));
+        assert_eq!(retry.pause_after(9), Duration::from_secs(60), "capped");
+        assert_eq!(definition.steps[0].info().attempts, Some(3));
+        assert_eq!(definition.steps[1].kind(), WorkflowStepKind::Sleep);
+        let Action::Signal(signal) = &definition.steps[3].action else {
+            panic!("a signal step");
+        };
+        let fields: Vec<(&str, bool)> = signal
+            .fields
+            .iter()
+            .map(|field| (field.name.as_str(), field.required))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("extra", false),
+                ("note", false),
+                ("ok", true),
+                ("url", true)
+            ]
+        );
+        assert_eq!(
+            signal.limit,
+            Some(WaitLimit {
+                timeout: Duration::from_secs(86_400),
+                carry_on: true
+            })
+        );
+    }
+
+    #[test]
+    fn mistakes_in_the_new_steps_are_reported() {
+        let step = |body: &str| format!("version = 1\n[[steps]]\nid = \"a\"\n{body}\n");
+        for (body, expected) in [
+            ("kind = \"workflow\"", "needs `workflow`"),
+            ("kind = \"workflow\"\nworkflow = \"w\"", "cannot run itself"),
+            (
+                "kind = \"workflow\"\nworkflow = \"../x\"",
+                "not a workflow's name",
+            ),
+            (
+                "kind = \"workflow\"\nworkflow = \"x\"\ncommand = \"ls\"",
+                "does not apply",
+            ),
+            ("kind = \"sleep\"", "one of `duration` or `until`"),
+            ("kind = \"sleep\"\nduration = \"soon\"", "`duration`"),
+            ("kind = \"sleep\"\nduration = \"400d\"", "365 days"),
+            ("kind = \"sleep\"\nuntil = \"tomorrow\"", "`until`"),
+            ("kind = \"signal\"", "needs `signal`"),
+            ("kind = \"signal\"\nsignal = \"a b\"", "`signal = "),
+            (
+                "kind = \"signal\"\nsignal = \"x\"\nfields = { n = \"text\" }",
+                "must be string",
+            ),
+            (
+                "kind = \"signal\"\nsignal = \"x\"\non_timeout = \"continue\"",
+                "needs a `timeout`",
+            ),
+            (
+                "kind = \"sleep\"\nduration = \"1m\"\nretry = { attempts = 2 }",
+                "does not apply",
+            ),
+            (
+                "kind = \"workflow\"\nworkflow = \"x\"\nretry = { attempts = 1 }",
+                "`retry.attempts`",
+            ),
+            (
+                "kind = \"workflow\"\nworkflow = \"x\"\nretry = { attempts = 2, delay = \"5m\", max_delay = \"1m\" }",
+                "shorter than",
+            ),
+        ] {
+            let error = parse("w", &step(body)).unwrap_err();
+            assert!(error.contains(expected), "{body}: {error}");
+        }
+        let error = parse(
+            "w",
+            "version = 1\n[[steps]]\nid = \"a\"\nkind = \"signal\"\nsignal = \"x\"\n[[steps]]\nid = \"b\"\nkind = \"signal\"\nsignal = \"x\"\nfields = { n = \"number\" }\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("other `fields`"), "{error}");
+        let error = parse(
+            "w",
+            "version = 1\n[[steps]]\nid = \"a\"\nkind = \"signal\"\nsignal = \"x\"\n[[steps]]\nkind = \"stop\"\nreason = \"{{steps.a.payload.n}}\"\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("no field `n`"), "{error}");
+        let error = parse(
+            "w",
+            "version = 1\ntags = [\"has space\"]\n[[steps]]\nkind = \"stop\"\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("`tags`"), "{error}");
+        let error = parse(
+            "w",
+            "version = 1\nsubject = \"{{payload.x}}\"\n[[steps]]\nkind = \"stop\"\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("`subject`"), "{error}");
+    }
+
+    #[test]
+    fn a_question_can_time_out() {
+        let definition = parse(
+            "w",
+            "version = 1\n[[steps]]\nkind = \"ask\"\ntitle = \"Go?\"\nchoices = [\"Yes\", \"No\"]\ntimeout = \"3d\"\n",
+        )
+        .expect("parses");
+        let Action::Ask(ask) = &definition.steps[0].action else {
+            panic!("an ask step");
+        };
+        assert_eq!(
+            ask.limit,
+            Some(WaitLimit {
+                timeout: Duration::from_secs(3 * 86_400),
+                carry_on: false
+            })
+        );
+    }
+
+    #[test]
+    fn a_subject_is_one_short_line() {
+        assert_eq!(tidy_subject(" a\n b\u{7} "), Some("a b".into()));
+        assert_eq!(tidy_subject(" \n"), None);
+        assert_eq!(
+            tidy_subject(&"x".repeat(500)).map(|subject| subject.len()),
+            Some(WORKFLOW_SUBJECT_MAX_CHARS)
+        );
+    }
+
+    #[test]
     fn durations_parse() {
         assert_eq!(parse_duration("90s"), Some(Duration::from_secs(90)));
         assert_eq!(parse_duration("10m"), Some(Duration::from_secs(600)));
@@ -1251,5 +2211,128 @@ kind = "stop"
         assert_eq!(parse_duration("0m"), None);
         assert_eq!(parse_duration("10"), None);
         assert_eq!(parse_duration("m"), None);
+    }
+
+    fn agent_step(body: &str) -> Result<AgentStep, String> {
+        let source = format!(
+            "version = 1\n[[steps]]\nid = \"first\"\nkind = \"agent\"\nharness = \"codex\"\nproject = \"{PROJECT}\"\nprompt = \"go\"\n[[steps]]\nid = \"away\"\nkind = \"agent\"\nharness = \"codex\"\nmachine = \"Studio\"\nproject = \"app\"\nprompt = \"go\"\n[[steps]]\nid = \"a\"\nkind = \"agent\"\nprompt = \"go\"\n{body}\n"
+        );
+        let definition = parse("w", &source)?;
+        match definition.steps.into_iter().next_back().map(|step| step.action) {
+            Some(Action::Agent(agent)) => Ok(agent),
+            other => panic!("an agent step: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_agent_step_can_name_a_linked_computer() {
+        // The project is one of that computer's, so any name goes.
+        let agent = agent_step(
+            "harness = \"claude_code\"\nmachine = \" Studio \"\nproject = \"app\"",
+        )
+        .expect("parses");
+        assert_eq!(agent.machine.as_deref(), Some("Studio"));
+        assert_eq!(agent.project, "app");
+        assert_eq!(agent.mode, RuntimeMode::ApprovalRequired);
+        for (body, expected) in [
+            (
+                "harness = \"codex\"\nproject = \"app\"",
+                "absolute path",
+            ),
+            (
+                "harness = \"codex\"\nproject = \"app\"\nmachine = \"{{run.id}}\"",
+                "`machine`",
+            ),
+            (
+                "harness = \"codex\"\nproject = \"app\"\nmachine = \"Studio\"\nwait_for = [\"background\"]",
+                "only works on this computer",
+            ),
+        ] {
+            let error = agent_step(body).unwrap_err();
+            assert!(error.contains(expected), "{body}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_agent_step_can_continue_a_thread_it_names_itself() {
+        let agent = agent_step("thread = \"th_1\"").expect("a thread id");
+        assert_eq!(agent.harness, None);
+        assert_eq!(agent.mode, RuntimeMode::FullAccess, "the thread's own mode");
+        let agent = agent_step("thread = \"{{steps.first.thread}}\"\nmode = \"plan\"")
+            .expect("an earlier step's thread");
+        assert_eq!(agent.mode, RuntimeMode::Plan);
+        for (body, expected) in [
+            ("thread = \"th_1\"\nharness = \"codex\"", "does not apply"),
+            ("thread = \"\"", "must be a thread's id"),
+            ("thread = \"{{run.id}}\"", "must be a thread's id"),
+            ("thread = \"{{steps.first.output}}\"", "must be a thread's id"),
+            ("thread = \"th_{{steps.first.thread}}\"", "must be a thread's id"),
+            ("thread = \"{{steps.later.thread}}\"", "not an earlier step"),
+            ("thread = \"{{steps.away.thread}}\"", "on this computer"),
+        ] {
+            let error = agent_step(body).unwrap_err();
+            assert!(error.contains(expected), "{body}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_agent_step_can_declare_its_result_and_a_later_step_reads_it() {
+        let with = |reason: &str| {
+            parse(
+                "w",
+                &format!(
+                    "version = 1\n[[steps]]\nid = \"a\"\nkind = \"agent\"\nharness = \"codex\"\nproject = \"{PROJECT}\"\nprompt = \"go\"\n[steps.result]\ntype = \"object\"\nrequired = [\"verdict\"]\n[steps.result.properties.verdict]\nenum = [\"ship\", \"hold\"]\n[[steps]]\nkind = \"stop\"\nreason = \"{reason}\"\n"
+                ),
+            )
+        };
+        let definition = with("{{steps.a.payload.verdict}}").expect("parses");
+        let Action::Agent(agent) = &definition.steps[0].action else {
+            panic!("an agent step");
+        };
+        let result = agent.result.as_ref().expect("a result");
+        assert_eq!(result.corrections, DEFAULT_CORRECTIONS);
+        let error = with("{{steps.a.payload.score}}").unwrap_err();
+        assert!(error.contains("no field `score`"), "{error}");
+
+        let base = format!("harness = \"codex\"\nproject = \"{PROJECT}\"\n");
+        for (body, expected) in [
+            ("corrections = 1", "needs a `result`"),
+            (
+                "corrections = 9\nresult = { type = \"object\" }",
+                "between 0 and 5",
+            ),
+            ("result = { type = \"string\" }", "`result`"),
+        ] {
+            let error = agent_step(&format!("{base}{body}")).unwrap_err();
+            assert!(error.contains(expected), "{body}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_agent_step_can_wait_for_what_its_thread_waits_for() {
+        let base = format!("harness = \"codex\"\nproject = \"{PROJECT}\"\n");
+        let agent = agent_step(&format!(
+            "{base}wait_for = [\"pull_request\"]\nquiet = \"5m\""
+        ))
+        .expect("parses");
+        assert_eq!(
+            agent.follow,
+            Some(Follow {
+                pull_request: true,
+                background: false,
+                quiet: Duration::from_secs(300),
+            })
+        );
+        let agent = agent_step(&format!("{base}wait_for = [\"background\"]")).expect("parses");
+        assert_eq!(agent.follow.map(|follow| follow.quiet), Some(DEFAULT_QUIET));
+        for (body, expected) in [
+            ("quiet = \"5m\"", "needs `wait_for`"),
+            ("wait_for = []", "must list"),
+            ("wait_for = [\"ci\"]", "names `ci`"),
+            ("wait_for = [\"background\"]\nquiet = \"soon\"", "`quiet"),
+        ] {
+            let error = agent_step(&format!("{base}{body}")).unwrap_err();
+            assert!(error.contains(expected), "{body}: {error}");
+        }
     }
 }

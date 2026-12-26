@@ -1,3 +1,6 @@
+import { startAgentAppearance } from "@/features/appearance/agentAppearance";
+import { startDevicePanelWatch } from "@/features/devices/devicesStore";
+import { startHomeWidgets } from "@/features/homeWidgets/native";
 import { startModelWatch } from "@/features/models/modelStore";
 import { startDevicePush } from "@/features/notifications/devicePush";
 import { startGlance } from "@/features/notifications/glance";
@@ -6,6 +9,7 @@ import { startComputerSignIn } from "@/features/remote/computerSignIn";
 import { initializeSubagents } from "@/features/subagents/subagentStore";
 import { startThreadGroupSync } from "@/features/threads/groups";
 import { startUsageWatch } from "@/features/usage/usageStore";
+import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { startDaemonStateNotice } from "@/lib/platform/daemonState";
 
 /**
@@ -14,10 +18,21 @@ import { startDaemonStateNotice } from "@/lib/platform/daemonState";
  * never blocks first paint.
  */
 export function startBootWatchers(): void {
+  // A window that shows one conversation only reads what its own view needs.
+  // Everything the app does once (notifications, groups, signing in, answering
+  // agents) stays with the main window, or it would happen in each.
+  if (isConversationWindow()) {
+    startUsageWatch();
+    startModelWatch();
+    initializeSubagents();
+    return;
+  }
   startNotifications();
   startDevicePush();
   // The iPhone's widget and Live Activity (ADR-118); inert elsewhere.
   startGlance();
+  // The widgets agents keep for the phone's home screen (ADR-260).
+  startHomeWidgets();
   startUsageWatch();
   // Harness model lists load as soon as the daemon is online, not when a
   // picker first opens.
@@ -27,6 +42,10 @@ export function startBootWatchers(): void {
   initializeSubagents();
   // A computer that missed a group rename or ungroup catches up (ADR-145).
   startThreadGroupSync();
+  // Agents that may change how rein looks ask this app.
+  startAgentAppearance();
+  // An agent that opens a device shows it in its thread's Device tab (ADR-153).
+  startDevicePanelWatch();
   // The desktop shell says when this computer's daemon cannot start (ADR-220).
   startDaemonStateNotice();
 }

@@ -97,6 +97,40 @@ If you sign in to the rein service, the relay keeps the following:
 Every server also briefly holds the IP address of each connection in memory,
 to rate-limit abuse.
 
+### Voice and dictation
+
+If you use browser dictation, your browser decides where it processes
+audio. Host dictation sends the recording to the computer running the
+thread. It uses the local model you select or sends the audio to the
+transcription service you configure. Downloading a local model contacts
+Hugging Face for the model files, PyPI for the speech software and GitHub
+Releases for the voice detector (Silero VAD). Each service can see the
+download request and the computer's IP address.
+
+Optional cleanup sends the transcript to the text model you choose.
+Choosing a local speech model does not also make cleanup local. Read aloud
+uses the voices your browser or operating system provides. Some voices
+process the text online.
+
+### Pull request guides
+
+When you ask for a review guide, rein sends the pull request title, branch
+names, description, file names and excerpts of the changes to the model
+shown on the page. This can include private code. The guide and your reading
+position are saved on that device. Opening a pull request does not request
+a guide.
+
+### A browser on your computer (only if you turn it on)
+
+Your computer can run a browser for you and your agents. The sites it opens
+see it as they see any browser, from your computer's address. A profile you
+make keeps the cookies and storage of the sites you sign in to in a folder on
+that computer. rein does not read those files, does not copy them to our
+servers or your other devices, and does not import them from another browser.
+Pictures of a tab go to the device you watch it on, over the same connection
+as your threads. An agent's recording is kept on your computer like a file
+attached to the thread. Deleting a profile deletes its folder.
+
 ### Memory (only if you turn it on)
 
 Memory is a Labs feature on your computer, off until you turn it on. It keeps
@@ -158,7 +192,10 @@ it and keeps it only in memory; nothing about it reaches the rein server.
 - Your location, contacts or photos. The phone app uses the camera only to
   scan a pairing QR code. The image is read on your phone and never uploaded.
 - Analytics, advertising identifiers or crash reports. rein has no analytics,
-  ads or tracking, and does not sell or share your data for advertising.
+  ads or tracking, and does not sell or share your data for advertising. You can
+  have your own computer send timings and error counts to a monitoring service
+  you choose. That is off until you set it up, never includes prompts, replies
+  or file paths, and never comes to us.
 
 ## Where it goes
 
@@ -182,6 +219,14 @@ it and keeps it only in memory; nothing about it reaches the rein server.
   tool from rein, that machine's own package manager (npm, bun, pnpm, Yarn or
   Homebrew), the tool's own updater or its vendor's installer downloads it from
   its usual source, as it would from a terminal.
+- **Coding agent SDKs.** When you choose **Check** for a provider SDK, the agent on that computer
+  may contact its provider to check sign-in, list models or open a session. When you send a prompt,
+  the provider receives the message, attachments and the context its agent reads. Each vendor
+  controls its own account, usage reports and session storage.
+- **The ACP registry.** When you open the ACP registry in Settings, that
+  machine's daemon reads the public list from the Agent Client Protocol
+  project's server. If you confirm an install, it downloads the agent from the
+  address or package registry shown to you first.
 
 We don't sell your data, and we don't share it with anyone else, except where
 the law requires it.
@@ -246,7 +291,9 @@ in its own storage, of what each of your computers last sent it:
   about (with the change's reason and file paths); each tool call's name, status, start and end
   time and a short result count (lines changed, matches found, tests passed), and for a tool that
   reads, edits or searches files, the file path or search pattern; and the paths and line counts
-  of files a turn changed.
+  of files a turn changed;
+- the widgets your agents keep for the phone's home screen: their text, when it changed and the
+  thread that keeps each. The phone app also puts this where its own widget can read it.
 
 Message text is kept as written, except that anything in it, or in a path, that looks like a
 password, key or token is replaced with "[redacted]". Tool arguments, tool output, the text of

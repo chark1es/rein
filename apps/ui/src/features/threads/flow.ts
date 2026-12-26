@@ -18,12 +18,15 @@ import type { ThreadSummary } from "@/gen";
 import {
   inboxForState,
   inboxOrder,
+  isArchived,
   isSettled,
   isSnoozed,
   routeThreadId,
   visibleInboxOrder,
 } from "@/lib/inbox";
+import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import {
+  archiveThread,
   fixedThreadId,
   getState,
   type NewThreadTarget,
@@ -34,6 +37,7 @@ import {
   settleThreads,
   summaryOf,
   toggleSettle,
+  unarchiveThread,
 } from "@/lib/store/appStore";
 import { mergedRows, splitThreadId } from "@/lib/store/machines";
 import { groupOf, mergeGroups, sectionUnits, shownUnitRows } from "@/lib/threadGroups";
@@ -167,10 +171,12 @@ export function isOpenThread(threadId: string, state: State = getState()): boole
 
 /**
  * Phone screens push a thread over the inbox, so finishing one returns there
- * rather than opening the next; only wider layouts advance. Every path that
- * moves on (settle, sweep, send-and-next) asks this.
+ * rather than opening the next; only wider layouts advance. A window for one
+ * conversation stays on it. Every path that moves on (settle, sweep,
+ * send-and-next) asks this.
  */
 export function advancesHere(): boolean {
+  if (isConversationWindow()) return false;
   try {
     return !window.matchMedia("(max-width: 639px)").matches;
   } catch {
@@ -180,7 +186,8 @@ export function advancesHere(): boolean {
 
 /**
  * Send and go to next: the move to plan when a send leaves `threadId`, or
- * null on a phone, where the person stays on the thread they wrote in.
+ * null on a phone or in a conversation's own window, where the person stays
+ * on the thread they wrote in.
  */
 export function planSendAndNext(threadId: string): ForwardPlan | null {
   return advancesHere() ? planForward(threadId, { wrap: false }) : null;
@@ -190,11 +197,23 @@ export function planSendAndNext(threadId: string): ForwardPlan | null {
  * Settles a thread; when it is the one on screen, moves on to the next thread
  * once the settle lands (T3's settle-then-next). A failed settle stays put.
  */
-export async function settleAndAdvance(threadId: string): Promise<boolean> {
+export function settleAndAdvance(threadId: string): Promise<boolean> {
+  return putAwayAndAdvance(threadId, settleThread);
+}
+
+/** {@link settleAndAdvance}, into the archive. */
+export function archiveAndAdvance(threadId: string): Promise<boolean> {
+  return putAwayAndAdvance(threadId, archiveThread);
+}
+
+async function putAwayAndAdvance(
+  threadId: string,
+  putAway: (threadId: string) => Promise<boolean>,
+): Promise<boolean> {
   const plan =
     isOpenThread(threadId) && advancesHere() ? planForward(threadId, { wrap: true }) : null;
-  const ok = await settleThread(threadId);
-  // The person may have opened something else while the settle was on its way.
+  const ok = await putAway(threadId);
+  // The person may have opened something else while it was on its way.
   if (ok && plan && isOpenThread(threadId)) plan();
   return ok;
 }
@@ -230,10 +249,11 @@ function listedId(id: string, state: State): string {
   return machine !== null && machine === state.focus ? threadId : id;
 }
 
-/** T3's Settle shortcut: settles (and moves on) or un-settles the thread. */
+/** T3's Settle shortcut: settles (and moves on), un-settles, or restores an archived thread. */
 export function toggleSettleAndAdvance(threadId: string): void {
   const summary = summaryOf(threadId);
   if (!summary) return;
-  if (isSettled(summary)) toggleSettle(threadId);
+  if (isArchived(summary)) void unarchiveThread(threadId);
+  else if (isSettled(summary)) toggleSettle(threadId);
   else void settleAndAdvance(threadId);
 }

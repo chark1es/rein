@@ -120,6 +120,36 @@ Setting a colour needs the admin scope on that computer. A computer on an older 
 colour: the picker says to update it first. The picker stays off until the computer has said it
 can keep a colour, and the app never sends a colour to one that has not.
 
+## Agents changing how rein looks
+
+An agent can read and change the theme and the sidebar with two tools, once the computer it runs on
+allows it under **Settings → Access** (off until you turn it on). Only a full-access turn in a
+thread you started there can use them.
+
+| Tool | What it does |
+|---|---|
+| `appearance_read {app?}` | Says how one connected app looks, and lists the connected apps. |
+| `appearance_update {app?, scheme?, theme?, custom_theme?, titlebar_tint?, sidebar?, preview?}` | Changes only the parts it names, and answers with the look now (`appearance`) and before (`previous`). `preview` works out the answer without saving or showing anything. |
+
+- **Which app.** Each device keeps its own look, so a call goes to one app: the one named by `app`,
+  or else the one whose window you last brought to the front. rein must be open and connected. An
+  app that does not answer within ten seconds is reported to the agent.
+- **What can change.** `scheme` is `system`, `light` or `dark`. `theme` is `quiet`, `paper`,
+  `contrast`, `graphite` or `custom`. `custom_theme` is a name and the same four colours per mode as
+  **Your own theme** (`bg`, `side`, `fg`, `accent`); it replaces your theme and chooses it.
+  `sidebar` takes the switches from Settings → Threads: `project`, `branch`, `pull_request`,
+  `provider`, `working_section` and `group_by_project`.
+- **What cannot.** Colours are `#rrggbb` and nothing else, checked by the daemon and again by the
+  app. No tool takes CSS, an address or code. Your custom CSS is never sent to an agent or changed;
+  it only hears whether it is on.
+- **Readable text.** `low_contrast` names a mode of your own theme in which some text falls short,
+  the same check as the editor's warning.
+- **Undo.** The app says that an agent changed how it looks, with **Undo**, for 20 seconds. Changes
+  made one after another are undone together, and anything you changed yourself since stays.
+
+The choices are saved like your own, so Settings → Appearance and its preview follow at once and
+the next start paints them.
+
 ## Out of scope
 
 Background images and publishing a theme for others to pick (T3 Code's environment themes and
@@ -153,3 +183,9 @@ typeset. KaTeX is not in the startup bundle: it loads the first time a reply cou
   on the page, the boot script adds nothing more.
 - The daemon's `machine_appearance` service stores the computer colour, reports it in the hello
   and pushes changes on the `hosts` topic.
+- `apps/ui/src/features/appearance/agentAppearance.ts` offers the app to each connected computer
+  whose hello has `app_appearance`, and answers its calls with the settings' own setters. The
+  daemon's `app_appearance.rs` picks the app and waits for the reply;
+  `mcp_server/agent_tools/appearance.rs` is the tools and their checks. Like the agent browser
+  (ADR-148), a reply counts only from the connection the call went to. A paired device needs the
+  `approve` scope to offer itself.

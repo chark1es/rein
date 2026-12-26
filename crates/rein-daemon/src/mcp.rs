@@ -226,6 +226,11 @@ impl McpService {
         self.sync.get().map(|(sync, _)| Arc::clone(sync))
     }
 
+    /// The same confirmation channel that handles the app's approval cards.
+    pub(crate) fn approval_gate(&self) -> Arc<dyn ConfirmationGate> {
+        Arc::clone(&self.gate)
+    }
+
     /// The hub itself.
     pub fn hub(&self) -> Arc<McpHub> {
         Arc::clone(&self.hub)
@@ -504,16 +509,31 @@ impl McpService {
                     settings: settings.settings(),
                 })
             }
-            McpRequest::SetAgentToolsEnabled { harness, enabled } => {
+            request @ (McpRequest::SetAgentToolsEnabled { .. }
+            | McpRequest::SetAgentCapability { .. }) => {
                 let settings = self.agent_tools.get().ok_or_else(|| {
                     ProtoError::plain(
                         rein_protocol::ProtoErrorCode::Unsupported,
                         "this daemon does not expose rein's own tool switches",
                     )
                 })?;
-                let settings = settings.set_harness(harness, enabled).map_err(|error| {
+                let settings = match request {
+                    McpRequest::SetAgentToolsEnabled { harness, enabled } => {
+                        settings.set_harness(harness, enabled)
+                    }
+                    McpRequest::SetAgentCapability {
+                        capability,
+                        enabled,
+                    } => settings.set_capability(capability, enabled),
+                    _ => unreachable!(),
+                }
+                .map_err(|error| {
                     ProtoError::plain(
-                        rein_protocol::ProtoErrorCode::Internal,
+                        if error.kind() == std::io::ErrorKind::PermissionDenied {
+                            rein_protocol::ProtoErrorCode::Forbidden
+                        } else {
+                            rein_protocol::ProtoErrorCode::Internal
+                        },
                         format!("could not save the rein tool switch: {error}"),
                     )
                 })?;

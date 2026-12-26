@@ -51,6 +51,17 @@
     "title": "新しいスレッド",
     "hostLocalOnly": "未対応：新しいスレッドはこのホストで実行されます",
     "notOnComputer": "このプロジェクトはそのコンピューターにありません",
+    "auto": {
+      "label": "自動",
+      "choose": "最も空いているコンピューター",
+      "room": "空き {{memory}}、CPU {{cpu}}",
+      "memory": "空き {{memory}}",
+      "cpu": "空き CPU {{cpu}}",
+      "short": "リソースが少なくなっています",
+      "full": "リソースがほとんどありません",
+      "unknown": "負荷は不明",
+      "manual": "自分で選んだときのみ"
+    },
     "noHarness": "harness が検出されません",
     "detectingHarnesses": "harness を検出しています…",
     "checkingModes": "権限モードを確認しています…",
@@ -111,6 +122,15 @@
       "chatFolder": "新しいフォルダーで実行します。",
       "fixed": "このエージェントは常に {{path}} で実行されます。",
       "plain": "{{path}} で実行します。"
+    },
+    "folders": {
+      "trigger": "フォルダー: {{chosen}} / {{total}}",
+      "title": "このスレッドのその他のフォルダー",
+      "hint": "プロジェクト自体のリポジトリは常に含まれます。",
+      "worktree": "専用の worktreeを作成",
+      "inPlace": "元の場所のまま、他の作業と共有",
+      "readOnly": "読み取り専用、元の場所のまま",
+      "missing": "もうありません"
     },
     "origin": {
       "title": "リモートから開始できませんでした。",
@@ -190,7 +210,9 @@
     "draft": "下書きとして作成",
     "opening": "作成しています…",
     "open": "プルリクエストを作成",
-    "opened": "{{ref}} を作成しました。"
+    "opened": "{{ref}} を作成しました。",
+    "openedNotDraft": "{{ref}} を作成しましたが、下書きにはなっていません。",
+    "notDraftHint": "{{forge}} で下書きへの変更を確認できなかったため、プルリクエストはレビュー可能な状態になっている可能性があります。プルリクエストはすでに存在します。もう一度作成せず、{{forge}} で下書きに変更してください。"
   },
   "gitButton": {
     "group": "Git 操作",
@@ -315,11 +337,16 @@
     "title": "サブエージェントに委任",
     "description": "子は選んだコンピューターに専用のスレッドを持ち、このスレッドに報告します。承認は引き続きこのスレッドに届きます。",
     "taskPlaceholder": "失敗している認証テストを再現し、競合状態を報告してください。",
+    "childTitle": "タイトル",
+    "childTitlePlaceholder": "タスクから名付けます",
+    "role": "役割",
+    "rolePlaceholder": "セキュリティレビュー担当",
     "notOnAccount": "ほかのコンピューターに任せるには、このコンピューターで rein-connect にサインインしてください",
     "otherNotOnAccount": "rein-connect アカウントにありません",
     "hostOff": "オフに設定されています",
     "hostOffline": "オフライン",
     "noHarnesses": "そこにはハーネスがインストールされていません",
+    "agentNotInstalled": "未インストール",
     "isolated": "独立した worktree",
     "shared": "共有ワークスペース",
     "maxTurns": "最大ターン数",
@@ -332,9 +359,15 @@
     "folderNew": "そこに新しいフォルダー",
     "folderLoading": "{{computer}} のプロジェクトを読み込み中",
     "worktreeNeedsProject": "プロジェクトが必要です",
+    "worktreeFixedFolder": "このエージェントは専用のフォルダーで動きます",
     "permissions": "権限",
     "permissionsInherited": "このスレッドから継承 · {{mode}}",
-    "note": "別のコンピューターでは、子はこのリポジトリのチェックアウト（なければ新しいフォルダー）で、そのコンピューターが制限しない限りこのスレッドの権限モードで動きます。空欄の上限はそのコンピューターの既定値（20 ターン、15 分、5 万トークン）です。子をキャンセルすると worktree が片付けられます。",
+    "permissionsChoose": "権限を選択",
+    "permissionsKept": "追加の指示や、子が起動するサブエージェントにもこの制限が適用されます。",
+    "modeUnavailable": "{{name}} にこのモードはありません",
+    "planHint": "読み取りと計画だけを行い、何も変更しません",
+    "launchOlder": "子にタイトル、役割、より厳しい権限を設定したり、ACP エージェントで実行したりするには、{{computer}} の rein を更新してください。",
+    "note": "別のコンピューターでは、子はこのリポジトリのチェックアウト（なければ新しいフォルダー）で、そのコンピューターが制限しない限り上の権限で動きます。空欄の上限はそのコンピューターの既定値（20 ターン、15 分、5 万トークン）です。子をキャンセルすると worktree が片付けられます。",
     "submit": "委任"
   },
   "addProject": {

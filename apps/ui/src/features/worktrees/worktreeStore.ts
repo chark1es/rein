@@ -120,9 +120,14 @@ export const WORKTREE_SKIP_REASONS = {
     "has a git operation in progress",
     "has staged changes",
     "the registration could no longer be located",
+    // The project's own remove command (ADR-262): forced, rein removes it.
+    "rein.json sets its own worktree remove command, which is not approved on this computer",
   ],
-  /** `checkout is no longer on <branch>` — force removes the replacement. */
-  forceablePrefixes: ["checkout is no longer on"],
+  /**
+   * `checkout is no longer on <branch>` — force removes the replacement; a
+   * project's remove command that failed — force lets rein remove it.
+   */
+  forceablePrefixes: ["checkout is no longer on", "the project's worktree remove command"],
   /**
    * `branch <name> has unmerged commits` and `branch <name> changed during the
    * clear` — the only branch skips force fixes.

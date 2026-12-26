@@ -8,13 +8,13 @@
 use rein_protocol::{
     ForgeIssue, ForgeIssueCloseReason, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter,
     ForgeIssueLinkedPr, ForgeIssuePage, ForgeIssueState, ForgeIssueSummary, ForgeIssueUpdate,
-    ForgePrState, ForgeRepoRef,
+    ForgePrState, ForgeRepoRef, NewIssue,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
 use url::form_urlencoded;
 
-use super::{labels, people, state_from_closed};
+use super::{filing_error, labels, people, prepared, state_from_closed};
 use crate::common::{optional_text, parse_datetime, parse_optional_datetime, text, validate_repo};
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, next_link};
@@ -234,6 +234,56 @@ pub(crate) async fn comment(
         )
         .await?;
     map_comment(&value).ok_or_else(|| ForgeError::Parse("GitHub returned no comment".into()))
+}
+
+/// Files an issue.
+///
+/// GitHub leaves out labels and assignees the account may not set, so the
+/// answer carries the ones it stored. A new issue has no timeline yet, which
+/// is why no linked pull requests are read.
+pub(crate) async fn create(
+    http: &ForgeHttp,
+    api: &str,
+    repo: &ForgeRepoRef,
+    issue: &NewIssue,
+) -> Result<ForgeIssue> {
+    validate_repo(repo)?;
+    let issue = prepared(issue)?;
+    let mut body = json!({"title": issue.title, "body": issue.body});
+    if !issue.labels.is_empty() {
+        body["labels"] = json!(issue.labels);
+    }
+    if !issue.assignees.is_empty() {
+        body["assignees"] = json!(issue.assignees);
+    }
+    let url = format!(
+        "{}/repos/{}/{}/issues",
+        api,
+        encode(&repo.owner),
+        encode(&repo.repo)
+    );
+    let response = http
+        .request(Method::POST, &url, Some(&body), false)
+        .await
+        .map_err(filing_error)?;
+    if !response.status.is_success() {
+        // The reasons a `422` lists name the assignee or label at fault.
+        return Err(filing_error(http.validation_error(&response)));
+    }
+    let value = http.json(response).map_err(filing_error)?;
+    let summary = map_summary(repo, &value).ok_or_else(|| {
+        filing_error(ForgeError::Parse(
+            "GitHub returned an incomplete issue".into(),
+        ))
+    })?;
+    Ok(ForgeIssue {
+        summary,
+        body: text(&value, "body"),
+        created_at: parse_datetime(&value["created_at"], "created_at").ok(),
+        closed_at: None,
+        close_reason: None,
+        linked_pull_requests: Vec::new(),
+    })
 }
 
 /// Applies a partial update.

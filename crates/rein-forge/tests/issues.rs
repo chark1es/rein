@@ -2646,6 +2646,11 @@ fn every_linear_document_matches_the_published_schema() {
         rein_forge::issues::LINEAR_DETAIL_QUERY,
         rein_forge::issues::LINEAR_ISSUE_TEAM_QUERY,
         rein_forge::issues::LINEAR_COMMENT_MUTATION,
+        rein_forge::issues::LINEAR_CREATE_MUTATION,
+        rein_forge::issues::LINEAR_MEMBER_QUERY,
+        rein_forge::issues::LINEAR_LABELS_QUERY,
+        rein_forge::issues::LINEAR_STATES_QUERY,
+        rein_forge::issues::LINEAR_STATE_MUTATION,
     ];
     for document in documents {
         check_document(document);

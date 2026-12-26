@@ -221,6 +221,22 @@ impl HarnessSession for ScrubbedSession {
         self.scrub(result)
     }
 
+    async fn stop_native_subagent(&mut self, task_id: &str) -> Result<(), HarnessError> {
+        let result = self.inner.stop_native_subagent(task_id).await;
+        self.scrub(result)
+    }
+
+    fn native_workflows(&self) -> Option<Vec<rein_harness::NativeWorkflow>> {
+        let mut workflows = self.inner.native_workflows()?;
+        for workflow in &mut workflows {
+            workflow.label = workflow
+                .label
+                .take()
+                .map(|label| scrub_text(label, &self.guard));
+        }
+        Some(workflows)
+    }
+
     fn events(&mut self) -> BoxStream<'static, HarnessEvent> {
         // The events reach the transcript redactor, which reads every held
         // value; the stream keeps this guard so they stay held while it runs.
@@ -357,6 +373,17 @@ mod tests {
         fn stderr_tail(&self) -> String {
             format!("using {}", self.value)
         }
+        async fn stop_native_subagent(&mut self, _task_id: &str) -> Result<(), HarnessError> {
+            Err(self.rpc_error())
+        }
+        fn native_workflows(&self) -> Option<Vec<rein_harness::NativeWorkflow>> {
+            Some(vec![rein_harness::NativeWorkflow {
+                task_id: "w1".into(),
+                tool_call_id: None,
+                label: Some(format!("deploy {}", self.value)),
+                status: rein_protocol::NativeSubagentStatus::Running,
+            }])
+        }
         async fn set_model(&mut self, _model: &str) -> Result<(), HarnessError> {
             Err(self.rpc_error())
         }
@@ -389,6 +416,17 @@ mod tests {
         let switched = session.set_model("other").await.unwrap_err().to_string();
         assert!(!switched.contains(&value), "{switched}");
         assert!(switched.contains("[redacted]"), "{switched}");
+        // A stop reaches the agent (its own error comes back, scrubbed), and
+        // the workflows it runs are listed without the value.
+        let refused = session.stop_native_subagent("w1").await.unwrap_err();
+        assert!(
+            matches!(refused, HarnessError::Protocol { .. }),
+            "{refused:?}"
+        );
+        assert!(!refused.to_string().contains(&value), "{refused}");
+        let workflows = session.native_workflows().expect("listed");
+        assert_eq!(workflows[0].task_id, "w1");
+        assert!(!format!("{workflows:?}").contains(&value), "{workflows:?}");
         let sent = session
             .send(UserInput {
                 text: "hi".into(),

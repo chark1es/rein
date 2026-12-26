@@ -5,6 +5,8 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import { LocalSpeechGroup } from "@/features/localSpeech/LocalSpeechGroup";
+import { pickedSpeechModel, useLocalSpeech } from "@/features/localSpeech/store";
 import {
   useTextGeneration,
   useTextGenerationData,
@@ -15,6 +17,8 @@ import { useApp } from "@/lib/store/appStore";
 import { useDictationChoice } from "./DictationButton";
 import { saveHostDictation, useHostDictation, useHostDictationData } from "./dictationStore";
 import { type DictationPreference, setDictationPreference, useDictationPreference } from "./engine";
+import { ReadAloudSettings } from "./ReadAloudSettings";
+import { WordsSettings } from "./WordsSettings";
 
 const PREFERENCES: DictationPreference[] = ["auto", "browser", "host", "off"];
 const NONE = "" as TextGeneratorId;
@@ -26,11 +30,16 @@ function DeviceGroup() {
   const generators = useTextGeneration((state) => state.generators);
   const host = useHostDictation((state) => state.settings);
   const generator = generators.find((entry) => entry.id === host?.generator_id);
+  const localModel = useLocalSpeech(pickedSpeechModel)?.name;
   const status = choice.engine
     ? choice.engine === "browser"
       ? t("voice.status.browser")
-      : t("voice.status.host", { generator: generator?.name ?? host?.model ?? "" })
-    : t(`voice.status.${choice.reason}`);
+      : localModel
+        ? t("localSpeech.status", { model: localModel })
+        : t("voice.status.host", { generator: generator?.name ?? host?.model ?? "" })
+    : localModel && choice.reason === "hostNotSetUp"
+      ? t("localSpeech.statusMissing", { model: localModel })
+      : t(`voice.status.${choice.reason}`);
   return (
     <div className="q-group">
       <h2>{t("voice.deviceGroup")}</h2>
@@ -239,7 +248,7 @@ function HostGroup() {
   return <HostForm saved={saved} />;
 }
 
-/** Settings → Voice: this device's engine, and the host's transcription. */
+/** Settings → Voice: this device's engine, the host's transcription, the words, and reading aloud. */
 export function VoiceSettings() {
   const { t } = useTranslation("settings");
   return (
@@ -247,7 +256,10 @@ export function VoiceSettings() {
       <h1>{t("voice.title")}</h1>
       <p className="lead">{t("voice.lead")}</p>
       <DeviceGroup />
+      <LocalSpeechGroup />
       <HostGroup />
+      <WordsSettings />
+      <ReadAloudSettings />
     </div>
   );
 }

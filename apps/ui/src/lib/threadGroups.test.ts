@@ -13,6 +13,7 @@ import {
   sectionUnits,
   shownUnitRows,
   staleGroupNames,
+  unarchivedMembers,
 } from "./threadGroups";
 
 const NOW = Date.parse("2026-12-13T12:00:00.000Z");
@@ -208,6 +209,24 @@ describe("listedGroups", () => {
       on,
     );
     expect(listedGroups(groups).map((group) => group.id)).toEqual(["g2"]);
+  });
+
+  it("keeps an archived thread in its group but out of its count", () => {
+    const away = { settled_override: "settled" as const, section: "settled" as const };
+    const archived = { ...away, archived_at: T3 };
+    const groups = mergeGroups(
+      [
+        thread("a", { ...archived, group: member("g1", "Docs", T1, T1) }),
+        thread("b", { group: member("g1", "Docs", T1, T2) }),
+        thread("c", { ...archived, group: member("g2", "Relay", T1, T1) }),
+      ],
+      on,
+    );
+    const docs = groups.get("g1");
+    // A rename or ungroup still reaches it, so it has the group once restored.
+    expect(docs?.members.map((row) => row.thread_id)).toEqual(["a", "b"]);
+    expect(docs && unarchivedMembers(docs).map((row) => row.thread_id)).toEqual(["b"]);
+    expect(listedGroups(groups).map((group) => group.id)).toEqual(["g1"]);
   });
 
   it("joins a listed group by name, and makes a new group for any other name", () => {

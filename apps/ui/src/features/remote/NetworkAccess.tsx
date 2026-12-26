@@ -28,6 +28,8 @@ import { useNow } from "@/hooks/use-now";
 import { rememberNeighbours } from "@/lib/focus";
 import { formatRelativeTime, i18n } from "@/lib/i18n";
 import { isHostedWeb } from "@/lib/platform/hosted";
+import { sliceFor, useApp } from "@/lib/store/appStore";
+import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { visibleInterval } from "@/lib/visibleInterval";
 import {
   cancelDirectPairing,
@@ -325,6 +327,11 @@ export function NetworkAccessSettings() {
   const local = useOwnDaemon();
   const status = local?.status ?? "offline";
   const hostName = local?.hostName ?? null;
+  // Who locks the listener on this computer, or `null` when it can be changed.
+  const managedBy = useApp((app) => {
+    const policy = sliceFor(LOCAL_MACHINE, app)?.managedPolicy;
+    return policy?.locked_settings.includes("network.access") ? policy.organization : null;
+  });
   const active = useRemote((state) => state.active);
   const state = useNetworkAccess();
   const [open, setOpen] = useState(false);
@@ -339,6 +346,8 @@ export function NetworkAccessSettings() {
   const ready = enabled && listening && addresses.length > 0;
   const offer = state.offer;
   const accessError = access?.error ?? state.error;
+  // Locked off, nobody here can turn it on first.
+  const pairOffHint = managedBy === null ? t("network.turnOnFirst") : null;
 
   useEffect(() => {
     if (!visible || status !== "online") return;
@@ -395,6 +404,9 @@ export function NetworkAccessSettings() {
         <div className="lab">
           <div className="t">{t("network.allow")}</div>
           <div className="s">{t("network.allowHint")}</div>
+          {managedBy !== null ? (
+            <div className="s">{t("managed.by", { organization: managedBy })}</div>
+          ) : null}
           {accessError ? (
             <div className="s q-danger" role="status">
               {accessError}
@@ -404,7 +416,7 @@ export function NetworkAccessSettings() {
         <div className="ctl">
           <Switch
             checked={enabled}
-            disabled={state.saving || !access}
+            disabled={state.saving || !access || managedBy !== null}
             aria-label={t("network.allow")}
             onCheckedChange={(next) => void setNetworkAccess(next)}
           />
@@ -441,7 +453,7 @@ export function NetworkAccessSettings() {
               ? listening
                 ? t("network.pairHint")
                 : t("network.waitingListener")
-              : t("network.turnOnFirst")}
+              : pairOffHint}
           </div>
           {state.offerError ? (
             <div className="s q-danger" role="status">

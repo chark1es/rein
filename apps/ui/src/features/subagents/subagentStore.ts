@@ -22,6 +22,7 @@ import {
   rowFromView,
   type SubagentGroups,
   type SubagentRow,
+  subagentTitle,
   unreachableLabel,
 } from "./subagentRows";
 
@@ -314,11 +315,12 @@ export function useApprovalAsker(
   threadId: ThreadId,
   approval: { subagentId?: SubagentId | null; nativeSubagent?: string | null } | undefined,
 ): string | null | undefined {
-  const reinTask = useSubagentStore((state) =>
-    approval?.subagentId
-      ? findView(state.byThread[threadId]?.views, approval.subagentId)?.task
-      : undefined,
-  );
+  const reinTask = useSubagentStore((state) => {
+    const view = approval?.subagentId
+      ? findView(state.byThread[threadId]?.views, approval.subagentId)
+      : undefined;
+    return view && subagentTitle(view);
+  });
   const nativeTitle = useApp((state) => {
     const taskId = approval?.nativeSubagent;
     if (!taskId) return undefined;
@@ -338,10 +340,12 @@ export function useApprovalAsker(
     const view = findView(state.byThread[threadId]?.views, approval.subagentId);
     const remote = view?.remote ?? view?.nested;
     if (!remote) return undefined;
+    const child = remote.subagents?.find(
+      (nested) => nested.subagent_id === approval.nativeSubagent,
+    );
     return (
       remote.native_subagents?.find((nested) => nested.task_id === approval.nativeSubagent)
-        ?.title ??
-      remote.subagents?.find((nested) => nested.subagent_id === approval.nativeSubagent)?.task
+        ?.title ?? (child && subagentTitle(child))
     );
   });
   if (!approval?.subagentId && !approval?.nativeSubagent) return undefined;

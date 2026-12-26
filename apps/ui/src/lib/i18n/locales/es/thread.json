@@ -491,6 +491,8 @@
       "progress": "Progreso",
       "approvals": "Aprobaciones",
       "inherited": "Heredadas del hilo padre",
+      "limited": "{{mode}} como máximo",
+      "role": "Rol",
       "credential": "Credencial",
       "sharedWithParent": "Compartida con el hilo padre · {{label}}",
       "openThread": "Abrir hilo",
@@ -533,6 +535,16 @@
       "truncated": "Se omiten los pasos más antiguos.",
       "empty": "Nada todavía.",
       "unsupported": "OpenCode todavía no comparte con rein las transcripciones de sus subagentes. La fila conserva su tarea, progreso e informe."
+    },
+    "moved": {
+      "work": "Trabajo",
+      "inThread": "Se trasladó con este hilo",
+      "pushed": "No está en la rama de este hilo; enviado a {{ref}}",
+      "pushedSomewhere": "No está en la rama de este hilo; enviado al remoto",
+      "leftBehind": "Solo en {{computer}}, no en la rama de este hilo",
+      "missing": "Su rama ya no existía cuando se trasladó el hilo",
+      "unknown": "Se desconoce; se ejecutó en {{computer}}",
+      "note": "Este subagente terminó antes de que el hilo se trasladara aquí. Su conversación está en {{computer}}, así que no puedes darle seguimiento aquí."
     },
     "followUp": {
       "label": "Seguimiento",
@@ -651,7 +663,12 @@
     "copied": "Copiado",
     "quote": "Citar en el editor",
     "share": "Compartir respuesta",
-    "shareFailed": "No se pudo abrir el menú para compartir. Copia la respuesta en su lugar."
+    "shareFailed": "No se pudo abrir el menú para compartir. Copia la respuesta en su lugar.",
+    "readAloud": "Leer en voz alta",
+    "readAloudStop": "Detener la lectura",
+    "readAloudFailed": "No se pudo leer en voz alta",
+    "readAloudVoice": "Prueba otra voz en Ajustes → Voz.",
+    "readAloudNothing": "Aquí no hay nada que leer en voz alta"
   },
   "find": {
     "label": "Buscar en el hilo",
@@ -667,7 +684,8 @@
     "unreadable": "No se puede leer rein.json. Revísalo en Ajustes → Proyectos.",
     "trust": {
       "changed": "Cambió desde que lo aprobaste",
-      "untrusted": "No aprobado en esta computadora"
+      "untrusted": "No aprobado en esta computadora",
+      "worktreeCommands": "Sus comandos de worktree necesitan aprobación"
     },
     "reviewEllipsis": "Revisar rein.json…",
     "review": "Revisar",
@@ -707,11 +725,21 @@
       "approve": "Aprobar",
       "approveAndRun": "Aprobar y ejecutar {{name}}"
     },
+    "worktree": {
+      "commands": "Comandos de worktree",
+      "create": "Crear worktrees",
+      "createWhen": "Reemplaza a git worktree add en cada hilo nuevo con worktree",
+      "remove": "Eliminar worktrees",
+      "removeWhen": "Se ejecuta al eliminar un worktree que rein creó para un hilo",
+      "pending": "Estos comandos de worktree no formaban parte de tu aprobación anterior. Solo se ejecutan cuando los apruebes aquí."
+    },
     "flags": {
       "worktreeCreate": "Se ejecuta al crear un worktree",
       "settle": "Se ejecuta al archivar el hilo",
       "stopOnSettle": "Se detiene al archivar el hilo",
-      "preview": "Sirve {{url}}"
+      "preview": "Sirve {{url}}",
+      "blocksFirstTurn": "El primer mensaje lo espera",
+      "opensPreview": "Abre {{url}} al iniciarse"
     },
     "warning": {
       "unknown_field": "campo desconocido",

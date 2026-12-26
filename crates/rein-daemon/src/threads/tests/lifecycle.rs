@@ -656,6 +656,211 @@ async fn an_old_clients_settled_move_visits_an_already_settled_thread() {
     manager.shutdown().await;
 }
 
+/// Archiving ends what settling ends and keeps the thread; restoring puts it
+/// back in Active, where the sweep leaves it alone.
+#[tokio::test]
+async fn an_archived_thread_keeps_its_history_and_is_restored() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let (harness, gate) = FakeHarness::new().with_send_gate();
+    let manager = open_test_manager(harness, host.clone()).await;
+    let hook = Arc::new(RecordingHook::default());
+    manager.set_settle_hook(Arc::clone(&hook) as Arc<dyn SettleHook>);
+    let mut events = manager.subscribe();
+    let thread_id = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "keep me"))
+        .await
+        .expect("create")
+        .thread_id;
+    let refused = manager
+        .archive_thread(&thread_id)
+        .await
+        .expect_err("a running turn cannot be archived");
+    assert!(
+        matches!(&refused, ManagerError::Conflict(message) if message.contains("be archived")),
+        "{refused:?}"
+    );
+    assert!(!state_of(&manager, &thread_id).await.is_settled());
+    gate.release();
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager.pin_thread(&thread_id, None).await.expect("pin");
+    let read = |manager: &ThreadManager| {
+        let journal = Arc::clone(&manager.inner.journal);
+        let thread_id = thread_id.clone();
+        async move {
+            let turns = journal.read_journaled_turns(&thread_id).await;
+            format!("{:?}", turns.expect("turns"))
+        }
+    };
+    let before = read(&manager).await;
+
+    let archived = manager.archive_thread(&thread_id).await.expect("archive");
+    assert!(archived.lifecycle.archived_at.is_some());
+    assert_eq!(
+        archived.lifecycle.section,
+        Some(rein_protocol::ThreadSection::Settled),
+        "an older client lists it in Settled"
+    );
+    assert!(!archived.pinned && !archived.needs_attention);
+    assert_eq!(hook.seen(), vec![thread_id.clone()]);
+    assert_eq!(read(&manager).await, before);
+    let again = manager.archive_thread(&thread_id).await.expect("again");
+    assert_eq!(
+        again.lifecycle.archived_at, archived.lifecycle.archived_at,
+        "a repeat keeps the first time"
+    );
+    assert_eq!(hook.seen().len(), 1);
+    // Lists still carry it: the client leaves it out, and worktree clean-up
+    // has to know it owns its folder.
+    let listed = manager.list_threads(&ThreadFilter::default()).await;
+    assert!(listed.iter().any(|thread| thread.thread_id == thread_id));
+    let until = Some(manager.now() + chrono::TimeDelta::hours(1));
+    assert!(manager.snooze(&thread_id, until).await.is_err());
+
+    let restored = manager.unarchive_thread(&thread_id).await.expect("restore");
+    assert_eq!(restored.lifecycle.archived_at, None);
+    assert_eq!(
+        restored.lifecycle.settled_override,
+        Some(rein_protocol::SettledOverride::Active)
+    );
+    assert_eq!(read(&manager).await, before);
+    manager.shutdown().await;
+}
+
+/// Settling is not archiving, a settled thread returns to Settled, and a
+/// message brings an archived one back.
+#[tokio::test]
+async fn a_settled_thread_is_archived_only_when_asked() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let mut events = manager.subscribe();
+    let thread_id = finished_thread(&manager, &mut events, workspace.path(), &host, "old").await;
+    let settled = manager.settle_thread(&thread_id).await.expect("settle");
+    assert_eq!(settled.lifecycle.archived_at, None);
+    let untouched = manager.unarchive_thread(&thread_id).await.expect("no-op");
+    assert_eq!(untouched.lifecycle, settled.lifecycle);
+
+    manager.archive_thread(&thread_id).await.expect("archive");
+    let restored = manager.unarchive_thread(&thread_id).await.expect("restore");
+    assert_eq!(restored.lifecycle.archived_at, None);
+    assert_eq!(restored.tab, ThreadTab::Settled);
+    assert_eq!(restored.lifecycle.settled_at, settled.lifecycle.settled_at);
+
+    manager.archive_thread(&thread_id).await.expect("archive");
+    manager
+        .send_message(&thread_id, "again".into(), Vec::new())
+        .await
+        .expect("send");
+    let state = state_of(&manager, &thread_id).await;
+    assert!(!state.is_archived() && !state.is_settled());
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_child_is_archived_with_its_thread_only() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let mut events = manager.subscribe();
+    let parent = finished_thread(&manager, &mut events, workspace.path(), &host, "parent").await;
+    let mut request = new_thread(host.clone(), workspace.path(), "child");
+    request.parent_thread_id = Some(parent.clone());
+    let child = manager.create_thread(request).await.expect("child");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let refused = manager
+        .archive_thread(&child.thread_id)
+        .await
+        .expect_err("a child has no row to restore");
+    assert!(matches!(refused, ManagerError::Conflict(_)), "{refused:?}");
+    assert!(!state_of(&manager, &child.thread_id).await.is_archived());
+    manager.shutdown().await;
+}
+
+/// The archive and an unread mark are in the journal, so a restart keeps
+/// both, and where the thread came from.
+#[tokio::test]
+async fn the_archive_and_unread_marks_survive_a_restart() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(
+        SqliteJournal::connect(&workspace.path().join("journal.sqlite"))
+            .await
+            .expect("journal"),
+    );
+    let first =
+        open_test_manager_with_journal(FakeHarness::new(), host.clone(), Arc::clone(&journal))
+            .await;
+    let mut events = first.subscribe();
+    let active = finished_thread(&first, &mut events, workspace.path(), &host, "active").await;
+    let settled = finished_thread(&first, &mut events, workspace.path(), &host, "settled").await;
+    let only_settled = finished_thread(&first, &mut events, workspace.path(), &host, "done").await;
+    let unread = finished_thread(&first, &mut events, workspace.path(), &host, "unread").await;
+    first.settle_thread(&settled).await.expect("settle");
+    first.settle_thread(&only_settled).await.expect("settle");
+    let at = first.archive_thread(&active).await.expect("archive");
+    first.archive_thread(&settled).await.expect("archive");
+    first.visit_thread(&unread).await.expect("visit");
+    let marked = first.mark_thread_unread(&unread).await.expect("mark");
+    assert!(marked.unread);
+    first.shutdown().await;
+
+    let second = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+    let summary = |id: &ThreadId| {
+        let (second, id) = (&second, id.clone());
+        async move { second.thread_summary(&id).await.expect("summary") }
+    };
+    assert_eq!(
+        summary(&active).await.lifecycle.archived_at,
+        at.lifecycle.archived_at
+    );
+    assert_eq!(summary(&only_settled).await.lifecycle.archived_at, None);
+    assert!(summary(&unread).await.unread);
+    let restored = second.unarchive_thread(&active).await.expect("restore");
+    assert_eq!(restored.tab, ThreadTab::Done);
+    let restored = second.unarchive_thread(&settled).await.expect("restore");
+    assert_eq!(restored.tab, ThreadTab::Settled);
+    second.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_seen_thread_is_marked_unread_once_and_read_again() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let (harness, gate) = FakeHarness::new().with_send_gate();
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+    let thread_id = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "read me"))
+        .await
+        .expect("create")
+        .thread_id;
+    let refused = manager.mark_thread_unread(&thread_id).await;
+    assert!(matches!(refused, Err(ManagerError::Conflict(_))));
+    gate.release();
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+    let seen = manager.visit_thread(&thread_id).await.expect("visit");
+    let marked = manager.mark_thread_unread(&thread_id).await.expect("mark");
+    assert!(marked.unread);
+    assert_eq!(marked.last_activity, seen.last_activity);
+    let events_stored = || async {
+        let journal = &manager.inner.journal;
+        journal.read_domain(&thread_id).await.expect("domain").len()
+    };
+    let before = events_stored().await;
+    manager.mark_thread_unread(&thread_id).await.expect("again");
+    assert_eq!(events_stored().await, before, "a repeat writes nothing");
+    assert!(
+        !manager
+            .visit_thread(&thread_id)
+            .await
+            .expect("visit")
+            .unread
+    );
+    manager.shutdown().await;
+}
+
 /// A journal written before ADR-056 replays and migrates once.
 #[tokio::test]
 async fn a_legacy_journal_migrates_to_stored_settlement_once() {

@@ -44,6 +44,9 @@ vi.mock("@/features/threads/groups", async () => {
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(app.state),
   connectedMachines: (state: typeof app.state) => state.connected,
+  // Computers whose figures are not known: only their warnings count here.
+  clientFor: () => null,
+  sliceFor: () => ({ connection: { status: "online" } }),
   chatPlaces: (state: typeof app.state) => state.chatPlaces,
   openNewThreadOn: app.openNewThreadOn,
 }));
@@ -90,6 +93,12 @@ vi.mock("@/components/thread/CompactPicker", () => ({
   ),
 }));
 
+import {
+  reloadAutoMachineForTests,
+  setAutomaticMachine,
+  setMachinePreference,
+} from "@/features/autoMachine/settings";
+import { resetHostLoadsForTests, setHostLoad } from "@/features/hostLoad/hostLoadStore";
 import { DraftMachineChip } from "./DraftMachineChip";
 
 await ensureNamespaces(["dialogs"]);
@@ -109,6 +118,9 @@ beforeEach(() => {
   app.state.connected = ["local", STUDIO, "machine:box"];
   app.state.chatPlaces = [];
   app.openNewThreadOn.mockClear();
+  window.localStorage.clear();
+  reloadAutoMachineForTests();
+  resetHostLoadsForTests();
 });
 
 afterEach(cleanup);
@@ -163,5 +175,45 @@ describe("DraftMachineChip", () => {
       { machine: "machine:box", host: "host_box" },
       { places: app.state.chatPlaces },
     );
+  });
+
+  it("offers no automatic choice while the setting is off", () => {
+    render(<DraftMachineChip preset={projectDraft} text="" fallback={null} />);
+    expect(screen.queryByRole("button", { name: "Most free computer" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Studio" }).title).toBe("");
+  });
+
+  it("moves to the computer with room when asked, and says what each one has", () => {
+    setAutomaticMachine(true);
+    setMachinePreference("machine:box", "manual");
+    setHostLoad("local", {
+      memory: "severe",
+      disk: "none",
+      cpu: "none",
+      since: {},
+      agents: [],
+      agents_by: "memory",
+    });
+    render(<DraftMachineChip preset={projectDraft} text="fix it" fallback={null} />);
+    // Being short of memory moves nothing by itself.
+    expect(app.openNewThreadOn).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Studio" }).title).toBe("Load not known");
+    fireEvent.click(screen.getByRole("button", { name: "Most free computer" }));
+    expect(app.openNewThreadOn).toHaveBeenCalledWith(
+      { machine: STUDIO, host: "host_studio", workspace: "/home/me/src/api" },
+      { places: projectDraft.places, project: projectDraft.project, carry: "fix it" },
+    );
+  });
+
+  it("still lets the person choose a computer the automatic choice leaves alone", () => {
+    setAutomaticMachine(true);
+    setMachinePreference(STUDIO, "manual");
+    render(<DraftMachineChip preset={projectDraft} text="" fallback={null} />);
+    const studio = screen.getByRole("button", { name: "Studio" });
+    expect(studio.title).toBe("Only when you choose it");
+    fireEvent.click(screen.getByRole("button", { name: "Most free computer" }));
+    expect(app.openNewThreadOn).not.toHaveBeenCalled();
+    fireEvent.click(studio);
+    expect(app.openNewThreadOn).toHaveBeenCalledOnce();
   });
 });

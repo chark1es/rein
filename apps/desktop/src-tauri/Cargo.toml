@@ -32,6 +32,8 @@ rein-port-forward = { path = "../../../crates/rein-port-forward" }
 rein-shell-env = { path = "../../../crates/rein-shell-env" }
 # The size-capped log file, shared with reind (ADR-127).
 rein-log-file = { path = "../../../crates/rein-log-file" }
+# The administrator's policy file, shared with reind.
+rein-managed-policy = { path = "../../../crates/rein-managed-policy" }
 # The update download streams to a file (the updater plugin's own download
 # keeps the whole bundle in memory). Already in the tree through the plugin,
 # whose TLS features it shares.
@@ -160,11 +162,13 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSString",
     "NSUserDefaults",
 ] }
-# Browser tab screenshots (ADR-148).
+# Browser tab screenshots (ADR-148), and an agent's page's dialogs (ADR-251).
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",
     "objc2-app-kit",
+    "WKFrameInfo",
     "WKSnapshotConfiguration",
+    "WKUIDelegate",
     "WKWebView",
 ] }

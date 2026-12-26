@@ -3,6 +3,12 @@ import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next";
 
 import { Tip } from "@/components/ui/tooltip";
+import {
+  getLocalSpeech,
+  hostCanTranscribe,
+  useLocalSpeech,
+  useLocalSpeechData,
+} from "@/features/localSpeech/store";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { titleWithShortcut } from "@/lib/keybindings";
 import { navigate, pushToast } from "@/lib/store/appStore";
@@ -12,6 +18,7 @@ import { cn } from "@/lib/utils";
 import {
   dropFailedRecording,
   failedRecordingScope,
+  getHostDictationState,
   hostDictationReady,
   keepFailedRecording,
   setFailedRecordingToast,
@@ -29,6 +36,8 @@ import {
   useDictationPreference,
 } from "./engine";
 import { insertTranscript } from "./insert";
+import { type PolishCallbacks, polishDictation } from "./polish";
+import { stopReadAloud } from "./readAloud";
 import {
   type DictationFailure,
   type DictationPhase,
@@ -36,6 +45,7 @@ import {
   retryTranscription,
   startDictation,
 } from "./session";
+import type { DictationProject } from "./voiceWords";
 
 /** The window event the dictation shortcut raises; the active composer listens. */
 export const DICTATE_EVENT = "rein:dictate";
@@ -43,14 +53,23 @@ export const DICTATE_EVENT = "rein:dictate";
 /** The engine dictation would use on this device for the connected host. */
 export function useDictationChoice(): DictationChoice {
   useHostDictationData();
+  useLocalSpeechData();
+  const localSpeech = useLocalSpeech((state) => state.view);
   const preference = useDictationPreference();
   const broken = useBrowserSpeechBroken();
   const hostSettings = useHostDictation((state) => state.settings);
   return chooseDictationEngine(preference, {
     browserSpeech: !broken && speechRecognitionCtor() !== null,
     recorder: canRecord(),
-    hostReady: hostDictationReady(hostSettings),
+    hostReady: hostCanTranscribe(localSpeech, hostDictationReady(hostSettings)),
   });
+}
+
+/** The language the host was told is spoken; `null` while its model detects it. */
+function hostLanguage(): string | null {
+  const local = getLocalSpeech().view;
+  if (local?.selected) return local.language;
+  return getHostDictationState().settings?.language ?? null;
 }
 
 function openVoiceSettings(): void {
@@ -95,6 +114,17 @@ function reportFailure(failure: DictationFailure, retry?: () => void): ToastId |
   });
 }
 
+/** The transcript went in as heard: the cleanup model did not answer. */
+function reportCleanupFailure(message: string | null): void {
+  const t = i18n.getFixedT(null, "composer", "dictation");
+  pushToast({
+    variant: "info",
+    title: t("notCleaned"),
+    description: message ?? t("notCleanedOffline"),
+    action: { label: t("openSettings"), onClick: openVoiceSettings },
+  });
+}
+
 function elapsedLabel(ms: number): string {
   const seconds = Math.floor(ms / 1000);
   const minutes = Math.floor(seconds / 60);
@@ -123,6 +153,7 @@ function elapsedLabel(ms: number): string {
  */
 export function DictationButton({
   scope,
+  project = null,
   target,
   onChange,
   disabled,
@@ -136,6 +167,8 @@ export function DictationButton({
    * recording started for the old one.
    */
   scope: string;
+  /** Where the words are for: its host's and project's spellings apply (ADR-276). */
+  project?: DictationProject | null;
   /** The text box the transcript goes into. */
   target: RefObject<HTMLTextAreaElement | null>;
   /** Saves the new draft text; the button puts the cursor back after it. */
@@ -164,6 +197,8 @@ export function DictationButton({
   // effect that discards it still sees the new scope and drops its text.
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
+  const projectRef = useRef(project);
+  projectRef.current = project;
 
   const end = useCallback(() => {
     session.current = null;
@@ -195,9 +230,10 @@ export function DictationButton({
 
   /** The callbacks every session of this button reports to. */
   const sessionCallbacks = useCallback(
-    (startedScope: string) => ({
+    (startedScope: string): PolishCallbacks => ({
       onPhase: setPhase,
       onText: insert,
+      onCleanupFailed: reportCleanupFailure,
       onFailure: (failure: DictationFailure) => {
         end();
         const recording =
@@ -229,7 +265,12 @@ export function DictationButton({
       if (!recording) return;
       sessionScope.current = retryScope;
       setPhase("transcribing");
-      session.current = retryTranscription(recording, sessionCallbacks(retryScope));
+      const words = projectRef.current;
+      session.current = polishDictation(
+        (callbacks) => retryTranscription(recording, callbacks, words?.path),
+        { language: hostLanguage(), project: words },
+        sessionCallbacks(retryScope),
+      );
     },
     [sessionCallbacks],
   );
@@ -267,7 +308,15 @@ export function DictationButton({
     sessionScope.current = scope;
     // A new recording replaces one kept for another draft.
     dropFailedRecording();
-    session.current = startDictation(choice.engine, language, sessionCallbacks(scope));
+    // The microphone would hear a reply being read aloud.
+    stopReadAloud();
+    const engine = choice.engine;
+    const words = projectRef.current;
+    session.current = polishDictation(
+      (callbacks) => startDictation(engine, language, callbacks, words?.path),
+      { language: engine === "browser" ? language : hostLanguage(), project: words },
+      sessionCallbacks(scope),
+    );
   }, [
     choice.engine,
     choice.reason,

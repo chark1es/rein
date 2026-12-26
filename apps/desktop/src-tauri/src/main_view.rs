@@ -9,7 +9,9 @@
 //! [`only_main`] wraps the shell's command handler so a command answers the
 //! main view and nothing else: a browser tab is another webview in the same
 //! window, and Tauri's own rule for app commands looks at a page's origin,
-//! not at which webview asked.
+//! not at which webview asked. The one exception is a window that shows a
+//! single conversation: it runs the app's own page and may use the few
+//! commands `conversation_windows` lists.
 
 use tauri::ipc::Invoke;
 use tauri::{Manager, Runtime, Webview, Window};
@@ -52,13 +54,14 @@ pub fn allowed(label: &str) -> bool {
     label == MAIN
 }
 
-/// Answers commands from the main view only; any other webview's command is
-/// refused before it runs.
+/// Answers commands from the main view, and the listed ones from a
+/// conversation window; any other webview's command is refused before it runs.
 pub fn only_main<R: Runtime>(
     handler: impl Fn(Invoke<R>) -> bool + Send + Sync + 'static,
 ) -> impl Fn(Invoke<R>) -> bool + Send + Sync + 'static {
     move |invoke: Invoke<R>| {
-        if allowed(invoke.message.webview_ref().label()) {
+        let label = invoke.message.webview_ref().label();
+        if allowed(label) || crate::conversation_windows::may_run(label, invoke.message.command()) {
             handler(invoke)
         } else {
             invoke

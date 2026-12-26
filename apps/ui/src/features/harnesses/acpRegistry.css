@@ -1,0 +1,106 @@
+/* The ACP registry dialog: the list, and what an install would do. */
+.q-acpr-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.q-acpr-search:focus-within {
+  border-color: var(--accent);
+}
+.q-acpr-search > input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+.q-acpr-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.q-acpr-agent {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.q-acpr-about {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.q-acpr-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+.q-acpr-desc {
+  color: var(--fg-2);
+}
+.q-acpr-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.q-acpr-warning {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 18px;
+}
+.q-acpr-warning > .q-icon {
+  flex: none;
+  margin-top: 2px;
+}
+.q-acpr-plan {
+  margin: 0;
+  font-size: 12px;
+}
+.q-acpr-plan > div {
+  display: grid;
+  grid-template-columns: 128px minmax(0, 1fr);
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+.q-acpr-plan dt {
+  color: var(--fg-2);
+}
+.q-acpr-plan dd {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* Everything a person confirms is readable in full: nothing here is cut off. */
+.q-acpr-plan code,
+.q-acpr-plan .q-btn {
+  height: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+@media (max-width: 639px) {
+  .q-acpr-plan > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .q-acpr-agent .q-btn {
+    min-height: 44px;
+  }
+}

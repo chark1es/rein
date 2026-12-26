@@ -11,11 +11,12 @@ use std::collections::HashMap;
 use rein_protocol::{
     ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssueLinkedPr,
     ForgeIssuePage, ForgeIssuePerson, ForgeIssueState, ForgeIssueSummary, ForgeIssueUpdate,
-    ForgeLabel, ForgeRepoRef,
+    ForgeLabel, ForgeRepoRef, NewIssue,
 };
 use serde_json::{Value, json};
 use url::form_urlencoded;
 
+use super::{filing_error, prepared};
 use crate::common::{optional_text, parse_datetime, parse_optional_datetime, text, validate_repo};
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, encode_path_segment};
@@ -470,6 +471,57 @@ pub(crate) async fn comment(
         &value
     };
     map_comment(comment).ok_or_else(|| ForgeError::Parse("Azure DevOps returned no comment".into()))
+}
+
+/// Files a work item: an `Issue` where the process has that type, or a `Bug`.
+pub(crate) async fn create(
+    http: &ForgeHttp,
+    api: &str,
+    repo: &ForgeRepoRef,
+    issue: &NewIssue,
+) -> Result<ForgeIssue> {
+    validate_repo(repo)?;
+    let issue = prepared(issue)?;
+    if issue.assignees.len() > 1 {
+        return Err(ForgeError::Unsupported(
+            "Azure Boards work items have one assignee".into(),
+        ));
+    }
+    let states = type_states(http, api, repo).await?;
+    let kind = ISSUE_TYPES
+        .iter()
+        .find_map(|known| states.order.iter().find(|kind| kind == known))
+        .or_else(|| states.order.first())
+        .ok_or_else(|| {
+            ForgeError::Unsupported("this Azure Boards process has no issue type".into())
+        })?;
+    let mut patch =
+        vec![json!({"op": "add", "path": "/fields/System.Title", "value": issue.title})];
+    if !issue.body.is_empty() {
+        patch.push(json!({"op": "add", "path": "/fields/System.Description", "value": issue.body}));
+    }
+    if !issue.labels.is_empty() {
+        patch.push(json!({
+            "op": "add",
+            "path": "/fields/System.Tags",
+            "value": issue.labels.join("; "),
+        }));
+    }
+    if let Some(assignee) = issue.assignees.first() {
+        patch.push(json!({"op": "add", "path": "/fields/System.AssignedTo", "value": assignee}));
+    }
+    let url = format!(
+        "{}/_apis/wit/workitems/${}?api-version=7.1",
+        project_api(api, repo),
+        encode_path_segment(kind)
+    );
+    let value = http
+        .post_json_patch(&url, &Value::Array(patch))
+        .await
+        .map_err(filing_error)?;
+    map_issue(http, api, repo, &value, &states)
+        .await
+        .map_err(filing_error)
 }
 
 /// Applies a partial update through a JSON Patch document.

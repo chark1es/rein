@@ -2,7 +2,8 @@
   "loading": "デバイスを探しています…",
   "picker": {
     "label": "デバイスを選択",
-    "lost": "{{name}} はこのコンピューターにもうありません。表示するデバイスを選択してください。"
+    "lost": "{{name}} はこのコンピューターにもうありません。表示するデバイスを選択してください。",
+    "closed": "エージェントが {{name}} を閉じました。表示するデバイスを選択してください。"
   },
   "kind": {
     "emulator": "エミュレータ",
@@ -43,7 +44,7 @@
     "label": "{{name}} の画面。{{hint}}",
     "hint": "クリックでタップ、ドラッグでスワイプ。画面にフォーカスがあるときは入力できます。",
     "hintPhone": "画面をタップまたはドラッグしてデバイスを操作します。",
-    "viewOnly": "表示のみ。タップや入力はその Mac の Simulator アプリで行ってください。",
+    "viewOnly": "表示のみ。タップや入力をするには、その Mac で npm install -g serve-sim を実行してください。",
     "viewOnlyAndroid": "表示のみ。このデバイスは rein からの入力を受け付けません。"
   },
   "tools": {
@@ -67,7 +68,21 @@
       "name": "Xcode Simulator (simctl)",
       "install": "iOS シミュレータを使うには Xcode をインストールしてください。",
       "unsupported": "iOS シミュレータには Mac が必要です。"
+    },
+    "serve_sim": {
+      "name": "serve-sim",
+      "install": "iOS シミュレータでタップや入力をするには、npm install -g serve-sim を実行してください。",
+      "unsupported": "iOS シミュレータには Mac が必要です。"
+    },
+    "agent_device": {
+      "name": "agent-device",
+      "install": "エージェントがアプリやリンクを開き、画面を読み取れるように、npm install -g agent-device を実行してください。",
+      "unsupported": "このコンピュータでは使えません。"
     }
+  },
+  "hosts": {
+    "unreachable": "{{name}} に接続できません: {{message}}",
+    "connecting": "{{names}} に接続しています…"
   },
   "setup": {
     "title": "デバイスを設定",
@@ -88,6 +103,15 @@
     "open": "Labs を開く",
     "device": "{{name}} はオフです。"
   },
+  "billed": {
+    "title": "{{name}} を起動しますか？",
+    "body_other": "このクラウドデバイスは、停止するまで最長 {{count, number}} 分間、Expo アカウントに課金されます。",
+    "idle_other": "操作がないまま {{count, number}} 分たった場合も停止します。",
+    "price": "rein はプランの料金を把握していません。このタブを閉じても停止しません。",
+    "confirm": "起動して支払う"
+  },
+  "bootingLease": "{{name}} を起動しています。先に順番待ちになることがあります。「停止」で取り消せます。",
+  "lease_other": "{{count, number}} 分後に終了",
   "booting": "{{name}} を起動しています。1 分ほどかかることがあります。",
   "unauthorized": "スマートフォンで USB デバッグを許可すると、ここに表示されます。",
   "offline": "adb はこのデバイスを認識していますが、通信できません。再接続してから、もう一度確認してください。",

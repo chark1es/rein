@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 pub mod account_limits;
 pub mod acp;
 mod acp_agent;
+pub mod acp_providers;
 mod admission;
 pub mod agent_process;
 mod antigravity;
@@ -39,19 +40,23 @@ pub mod commands;
 mod context;
 pub use context::is_context_overflow;
 mod controls;
+pub mod extra_dirs;
 mod fake;
 mod goals;
 mod homes;
 pub mod instruction_channel;
+mod managed_program;
 pub mod models;
 pub mod native_transcript;
 mod opencode;
+mod pi_rpc;
 pub use rein_resources as resources;
 pub use rein_resources::process_job;
 mod progress;
 pub use progress::PROGRESS_INTERVAL;
 pub mod prompt_suggestions;
 pub mod registry;
+pub mod sdk;
 pub mod setup;
 pub mod stats;
 #[cfg(test)]
@@ -91,14 +96,15 @@ pub use codex::{
 };
 pub use fake::{
     ApprovalFailures, EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness,
-    FakeModels, FakeSession, Gate, HistoryFailure, InterruptCount, McpInjection, NativeHistory,
-    RewindSpecs, SendCount, SentPrompts, SessionCount, SessionEfforts, SessionInstructions,
-    SessionMcp, SessionModels, SessionSettings, SessionStarts, SettingChange,
+    FakeModels, FakeSession, FakeWorkflows, Gate, HistoryFailure, InterruptCount, McpInjection,
+    NativeHistory, RewindSpecs, SendCount, SentPrompts, SessionCount, SessionEfforts,
+    SessionInstructions, SessionMcp, SessionModels, SessionSettings, SessionStarts, SettingChange,
     StableInstructionsLog, StartSpec, SteerCount, SuggestionGates, test_spec,
 };
 pub use goals::NativeGoalReport;
 pub use homes::{HomeError, harness_home, home_variable, resolve_directory, resolve_home};
 pub use instruction_channel::{InstructionChannelKind, instruction_channel_kind};
+pub use managed_program::{HarnessProgram, HiddenValues, ManagedPrograms};
 pub use opencode::{
     ENV_CLIPROXY_API_KEY, ENV_CLIPROXY_BASE_URL, ENV_OPENCODE_API_KEY, ENV_OPENCODE_BASE_URL,
     ENV_OPENCODE_MODELS, ENV_OPENCODE_PACKAGE, ENV_OPENCODE_PROVIDER, MINIMUM_OPENCODE_VERSION,
@@ -106,7 +112,7 @@ pub use opencode::{
     provider_config,
 };
 pub use prompt_suggestions::{PromptSuggestionPolicy, PromptSuggestions};
-pub use registry::{HarnessRegistry, builtin_adapters};
+pub use registry::{HarnessRegistry, builtin_adapters, builtin_adapters_with};
 
 /// The focus of a `/compact` prompt (ADR-245): `Some("")` for a bare
 /// `/compact`, `Some(focus)` with one, and `None` for any other text. Codex
@@ -723,6 +729,21 @@ pub struct NativeBackgroundTask {
     pub label: Option<String>,
 }
 
+/// One workflow a harness runs for a session: a coordinator with agents of
+/// its own (Claude Code's `Workflow` tool).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeWorkflow {
+    /// The harness's id for the workflow's coordinator task.
+    pub task_id: String,
+    /// The tool call that launched it, when the harness named one.
+    pub tool_call_id: Option<String>,
+    /// The harness's description, when it gave one.
+    pub label: Option<String>,
+    /// Where it is in its life. A final status stays, so a stop can be
+    /// confirmed.
+    pub status: rein_protocol::NativeSubagentStatus,
+}
+
 /// One scheduled job a harness keeps inside its live process (ADR-228).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeCron {
@@ -1285,6 +1306,15 @@ pub trait HarnessSession: Send {
         })
     }
 
+    /// The workflows this session's process reported, ended ones included, or
+    /// `None` when the harness runs none. A running one is stopped with
+    /// [`Self::stop_native_subagent`] and its
+    /// [`task_id`](NativeWorkflow::task_id); it has stopped once its status
+    /// here says so, not when that request is accepted.
+    fn native_workflows(&self) -> Option<Vec<NativeWorkflow>> {
+        None
+    }
+
     /// Returns the normalized event stream.
     ///
     /// The stream ends when the session ends. Calling this twice returns an
@@ -1523,6 +1553,13 @@ pub trait Harness: Send + Sync {
     fn detect_install(&self) -> Detection {
         self.detect()
             .map_or(Detection::Missing, Detection::Installed)
+    }
+
+    /// The program an administrator pinned for this harness, when there is
+    /// one. [`Self::detect`] then only ever answers that program, and rein
+    /// must not install or update it.
+    fn managed_program(&self) -> Option<&HarnessProgram> {
+        None
     }
 
     /// Lists the models this harness can run on this host, asking the CLI.

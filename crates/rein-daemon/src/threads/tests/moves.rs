@@ -295,6 +295,27 @@ async fn thread_move_exports_conversation_but_keeps_command_history_local() {
     assert_eq!(local.len(), 3);
     assert!(local[1].text.contains("local command output"));
     let exported = serde_json::to_value(conversation).unwrap();
+    assert_eq!(exported["person_started"], true);
+    // Retain the restriction on the destination without copying any
+    // machine-local start id. Old peers cannot attest to origin either.
+    manager
+        .inner
+        .handle(&id)
+        .await
+        .unwrap()
+        .lock()
+        .await
+        .meta
+        .start_id = Some(format!("{AGENT_LAUNCH_PREFIX}workflow:step"));
+    let (_, automated) = manager.export_move(&id).await.unwrap();
+    let mut wire = serde_json::to_value(automated).unwrap();
+    assert_eq!(wire["person_started"], false);
+    wire.as_object_mut().unwrap().remove("person_started");
+    let legacy: super::super::moves::Conversation = serde_json::from_value(wire).unwrap();
+    assert_eq!(
+        serde_json::to_value(legacy).unwrap()["person_started"],
+        false
+    );
     let messages = exported["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0]["text"], "Run the tests");
@@ -327,7 +348,13 @@ async fn thread_move_unconfirmed_harness_never_claims_the_thread() {
         let (_, conversation) = source.export_move(&id).await.unwrap();
         let snapshot = Default::default();
         let result = dest
-            .accept_move("move:laptop:failed", "/project", snapshot, conversation)
+            .accept_move(
+                "move:laptop:failed",
+                "/project",
+                snapshot,
+                conversation,
+                Default::default(),
+            )
             .await;
         assert_eq!(result, Err(reason));
         assert!(
@@ -347,4 +374,60 @@ async fn thread_move_unconfirmed_harness_never_claims_the_thread() {
         .await
         .unwrap();
     source.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_move_work_commits_with_the_thread_and_is_read_back_from_it() {
+    use crate::threads::moves::carried::tests::{child, collect, native};
+    let workspace = tempfile::tempdir().unwrap();
+    let host = HostId::new("studio");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.unwrap());
+    let manager =
+        open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal.clone()).await;
+    let mut events = manager.subscribe();
+    let plain = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "start"))
+        .await
+        .unwrap()
+        .thread_id;
+    next_turn_status(&mut events).await;
+    // The row a move writes: this thread's settings under a new id.
+    let mut meta = manager.thread_meta(&plain).await.unwrap();
+    let moved = ThreadId::new_uuid_v7();
+    meta.thread_id = moved.clone();
+    meta.resume_id = None;
+    meta.moves.project = Some("/project".into());
+    let work = collect(
+        vec![child("sa_1", "the report")],
+        vec![native(
+            "agent_1",
+            rein_protocol::NativeSubagentStatus::Completed,
+        )],
+    );
+    assert!(
+        manager
+            .commit_history(
+                meta,
+                Vec::new(),
+                Utc::now(),
+                "move:laptop:1".into(),
+                String::new(),
+                false,
+                work,
+            )
+            .await
+            .unwrap()
+    );
+    manager.shutdown().await;
+    let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+    let carried = manager.carried_subagents(&moved).await.unwrap().unwrap();
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].parent_thread_id, moved);
+    assert_eq!(carried[0].result.as_ref().unwrap().text, "the report");
+    assert_eq!(manager.native_subagents(&moved).await.unwrap().len(), 1);
+    // A thread that never moved here, and one that does not exist.
+    assert!(manager.carried_subagents(&plain).await.unwrap().is_none());
+    let missing = ThreadId::new("th_missing");
+    assert!(manager.carried_subagents(&missing).await.unwrap().is_none());
+    manager.shutdown().await;
 }

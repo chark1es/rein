@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use rein_protocol::{HostLoad, LoadKind, LoadLevel, LoadMeasure};
+use rein_protocol::{HostLoad, LoadKind, LoadLevel, LoadMeasure, MachineCapacity};
 use tokio::sync::broadcast;
 
 use self::agents::{CpuMemory, Proc, Root};
@@ -116,6 +116,8 @@ impl VolumeSource for ProjectVolumes {
 /// The current load state and the task that keeps it current.
 pub struct HostLoadService {
     current: Mutex<HostLoad>,
+    /// The machine's room for work at the last sample, and when that was.
+    capacity: Mutex<Option<(MachineCapacity, Instant)>>,
     changes: broadcast::Sender<HostLoad>,
     /// Whether the sampling loop is alive: set as it starts, cleared when its
     /// task ends or is aborted.
@@ -142,6 +144,7 @@ impl HostLoadService {
     pub fn new() -> Self {
         Self {
             current: Mutex::new(HostLoad::default()),
+            capacity: Mutex::new(None),
             changes: broadcast::channel(16).0,
             sampling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -153,6 +156,35 @@ impl HostLoadService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// The state as a client is told it: also that this daemon answers
+    /// `GetMachineCapacity`.
+    pub(crate) fn told(load: HostLoad) -> HostLoad {
+        HostLoad {
+            answers_capacity: true,
+            ..load
+        }
+    }
+
+    /// The machine's room for work at the last sample, with its age now;
+    /// `None` before the first one. Reads nothing.
+    pub fn capacity(&self) -> Option<MachineCapacity> {
+        let (capacity, at) = (*self
+            .capacity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))?;
+        Some(MachineCapacity {
+            age_ms: u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ..capacity
+        })
+    }
+
+    fn note_capacity(&self, read: Option<(MachineCapacity, Instant)>) {
+        *self
+            .capacity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = read;
     }
 
     /// Whether the sampler runs now.
@@ -193,7 +225,10 @@ impl HostLoadService {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticks.tick().await;
-            if let Some(load) = sampler.tick().await {
+            let load = sampler.tick().await;
+            // A skipped sample keeps the last one, whose age then says so.
+            self.note_capacity(sampler.capacity);
+            if let Some(load) = load {
                 self.publish(load);
             }
         }
@@ -213,6 +248,27 @@ impl HostLoadService {
     }
 }
 
+/// `sample` as the machine's room for work, with the levels the warnings
+/// have. Whole-machine figures only.
+fn capacity_of(
+    sample: &Sample,
+    memory: LoadLevel,
+    disk: LoadLevel,
+    cpu: LoadLevel,
+) -> MachineCapacity {
+    MachineCapacity {
+        age_ms: 0,
+        memory,
+        disk,
+        cpu,
+        memory_available_bytes: sample.memory_available,
+        memory_total_bytes: sample.memory_total,
+        cpu_cores: sample.cores.map(|cores| cores as f32),
+        cpu_load_per_core: sample.load_per_core.map(|load| load as f32),
+        cpu_idle: sample.cpu_idle.map(|idle| idle as f32),
+    }
+}
+
 /// One machine's sampling state from tick to tick.
 pub(crate) struct Sampler {
     probe: Arc<dyn Probe>,
@@ -221,6 +277,8 @@ pub(crate) struct Sampler {
     paths: Vec<PathBuf>,
     paths_at: Option<Instant>,
     grader: Grader,
+    /// The machine's room for work at the last sample.
+    capacity: Option<(MachineCapacity, Instant)>,
     cpu: Arc<Mutex<CpuMemory>>,
     /// What was last published, and when.
     published: HostLoad,
@@ -244,6 +302,7 @@ impl Sampler {
             paths: Vec::new(),
             paths_at: None,
             grader: Grader::default(),
+            capacity: None,
             cpu: Arc::new(Mutex::new(CpuMemory::default())),
             published: HostLoad::default(),
             published_at: None,
@@ -273,6 +332,7 @@ impl Sampler {
         let memory = self.grader.level(LoadKind::Memory);
         let cpu = self.grader.level(LoadKind::Cpu);
         let disk = self.grader.level(LoadKind::Disk);
+        self.capacity = Some((capacity_of(&sample, memory, disk, cpu), Instant::now()));
         let (agents, agents_by) = if memory > LoadLevel::None || cpu > LoadLevel::None {
             self.heaviest(cpu > memory).await
         } else {
@@ -298,6 +358,7 @@ impl Sampler {
                 .map(|volume| agents::round_down_coarsely(volume.free)),
             agents,
             agents_by,
+            answers_capacity: false,
         };
         self.decide(load)
     }
@@ -547,6 +608,34 @@ mod tests {
         let (agents, by) = sampler.heaviest(false).await;
         assert_eq!(by, LoadMeasure::Memory);
         assert_eq!(agents[0].thread_id.as_str(), "t_big");
+    }
+
+    #[tokio::test]
+    async fn each_sample_says_how_much_room_there_is_even_on_a_calm_machine() {
+        let probe = fake(Sample {
+            cores: Some(8.0),
+            load_per_core: Some(0.5),
+            cpu_idle: Some(0.75),
+            ..memory(8 * GIB)
+        });
+        let mut sampler = sampler(&probe);
+        assert_eq!(sampler.tick().await, None, "no warning to publish");
+        let (capacity, _) = sampler.capacity.expect("a reading");
+        assert_eq!(capacity.memory_available_bytes, Some(8 * GIB));
+        assert_eq!(capacity.free_cores(), Some(4.0));
+        assert_eq!(capacity.worst(), LoadLevel::None);
+        // Whole-machine totals: nothing in it can name an agent or process.
+        assert_eq!(*probe.table_reads.lock().unwrap(), 0);
+
+        let service = HostLoadService::new();
+        assert_eq!(service.capacity(), None, "nothing read yet");
+        service.note_capacity(Some((
+            capacity,
+            Instant::now() - Duration::from_millis(1_500),
+        )));
+        let told = service.capacity().expect("a reading");
+        assert!(told.age_ms >= 1_500, "{}", told.age_ms);
+        assert_eq!(told.memory_available_bytes, Some(8 * GIB));
     }
 
     #[tokio::test]

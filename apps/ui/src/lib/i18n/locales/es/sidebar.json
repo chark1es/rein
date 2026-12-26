@@ -277,6 +277,8 @@
     "unpin": "Desfijar el hilo",
     "settle": "Resolver el hilo",
     "unsettle": "Reabrir el hilo",
+    "archive": "Archivar el hilo",
+    "unarchive": "Restaurar del archivo",
     "snooze": "Posponer",
     "wake": "Reactivar el hilo",
     "autoSettle": "Resolución automática",
@@ -561,6 +563,7 @@
     "not_root": "Esta carpeta no está en la raíz de un árbol de trabajo de Git. Inicia un hilo en la raíz del repositorio.",
     "git_timeout": "Git tardó demasiado. Reduce los cambios y vuelve a intentarlo.",
     "harness_missing": "{{harness}} no está instalado en {{computer}}. Instálalo allí y vuelve a intentarlo.",
+    "secondary_checkout": "Revisa los demás árboles de trabajo de este hilo. Termina las operaciones de Git pendientes y luego confirma y sube los cambios locales antes de moverlo. Solo se mueve la copia principal.",
     "harness_timeout": "No se pudo verificar {{harness}} en {{computer}} a tiempo. Vuelve a intentarlo.",
     "unknown": "{{computer}} rechazó el traslado. Puedes continuar aquí."
   }

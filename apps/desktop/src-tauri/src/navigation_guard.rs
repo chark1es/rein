@@ -29,6 +29,10 @@
 //!   the view. The structural fix is binding app commands to the app's
 //!   origin (Tauri capability `remote` / AppManifest scopes), a follow-up.
 //!
+//! A window that shows one conversation runs the app's page too, with the
+//! keychain among its commands, so the same rule holds there; a foreign page
+//! that still commits closes that window instead of returning it.
+//!
 //! Browser tabs are separate webviews with their own policy (ADR-148); this
 //! guard ignores them.
 
@@ -39,7 +43,7 @@ use tauri::plugin::{Builder, TauriPlugin};
 use tauri::webview::PageLoadEvent;
 use tauri::{Runtime, Url};
 
-use crate::{diagnostics, main_view};
+use crate::{conversation_windows, diagnostics, main_view};
 
 /// Whether the platform's navigation hook also asks about frames.
 /// WebView2's `NavigationStarting` is top-level only.
@@ -200,19 +204,33 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
     let state: Arc<Mutex<GuardState>> = Arc::default();
     Builder::new("rein-navigation-guard")
         .on_navigation(|webview, url| {
-            if webview.label() != main_view::MAIN {
+            let conversation = conversation_windows::is_conversation(webview.label());
+            if webview.label() != main_view::MAIN && !conversation {
                 return true;
             }
             let ok = allowed(url, dev_origin(webview).as_ref(), HOOK_SEES_FRAMES);
             if !ok {
                 diagnostics::warn(&format!(
-                    "the main view refused to navigate to {}",
+                    "the {} view refused to navigate to {}",
+                    if conversation { "conversation" } else { "main" },
                     origin_label(url)
                 ));
             }
             ok
         })
         .on_page_load(move |webview, payload| {
+            if conversation_windows::is_conversation(webview.label()) {
+                if payload.event() == PageLoadEvent::Started
+                    && !stays(payload.url(), dev_origin(webview).as_ref())
+                {
+                    diagnostics::warn(&format!(
+                        "a conversation window started loading {}; closing it",
+                        origin_label(payload.url())
+                    ));
+                    let _ = webview.window().destroy();
+                }
+                return;
+            }
             if webview.label() != main_view::MAIN || payload.event() != PageLoadEvent::Started {
                 return;
             }

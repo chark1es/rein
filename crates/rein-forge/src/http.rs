@@ -28,6 +28,8 @@ use serde_json::Value;
 
 use crate::error::{ForgeError, Result};
 
+mod download;
+
 /// Default local request budget per account, requests per minute.
 pub const DEFAULT_REQUESTS_PER_MINUTE: u32 = 120;
 
@@ -579,6 +581,21 @@ impl ForgeHttp {
         self.json(response)
     }
 
+    /// POSTs a JSON Patch document and maps the response. Azure Boards files
+    /// a work item this way.
+    pub async fn post_json_patch(&self, url: &str, body: &Value) -> Result<Value> {
+        let response = self
+            .request_with_content_type(
+                Method::POST,
+                url,
+                Some(body),
+                false,
+                Some("application/json-patch+json"),
+            )
+            .await?;
+        self.json(response)
+    }
+
     /// Maps a raw response to JSON, turning status failures into the right
     /// error class.
     pub fn json(&self, response: HttpResponse) -> Result<Value> {
@@ -716,7 +733,7 @@ impl ForgeHttp {
     /// value this client generated need not agree on hex case. The
     /// pattern-based [`redact`] pass stays as a second layer for credentials
     /// that do not belong to this account (a proxy or a shared error page).
-    fn sanitize(&self, value: &str) -> String {
+    pub(crate) fn sanitize(&self, value: &str) -> String {
         let mut output = value.to_owned();
         for secret in &self.secrets {
             output = redact_secret(&output, secret);
@@ -1226,6 +1243,96 @@ impl ForgeHttp {
             _ => "core",
         }
     }
+
+    /// [`Self::status_error`], with the reasons a `422` lists.
+    ///
+    /// GitHub's `message` for a refused review is only "Unprocessable
+    /// Entity"; which line or rule was wrong is in `errors`.
+    pub(crate) fn validation_error(&self, response: &HttpResponse) -> ForgeError {
+        let error = self.status_error(response);
+        let ForgeError::Conflict(message) = error else {
+            return error;
+        };
+        let reasons: Vec<String> = serde_json::from_str::<Value>(&response.body)
+            .ok()
+            .and_then(|body| body["errors"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|error| error.as_str().or_else(|| error["message"].as_str()))
+            .map(|reason| self.sanitize(reason))
+            .collect();
+        ForgeError::Conflict(if reasons.is_empty() {
+            message
+        } else {
+            format!("{message}: {}", reasons.join("; "))
+        })
+    }
+
+    /// Reads the end of a file the forge redirected to, such as a CI log in
+    /// its log storage, and whether earlier text was left out.
+    ///
+    /// `location` is a signed link on another host. It is fetched without the
+    /// account's credential, and never appears in an error: whoever has it
+    /// can read the file.
+    pub(crate) async fn download_tail(
+        &self,
+        location: &str,
+        max_bytes: usize,
+    ) -> Result<(String, bool)> {
+        let url = url::Url::parse(location)
+            .map_err(|_| ForgeError::Parse("the forge named an invalid download address".into()))?;
+        // Plain HTTP only for a forge that is itself configured with it.
+        let secure = url.scheme() == "https"
+            || (url.scheme() == "http" && self.base_url.starts_with("http://"));
+        if !secure || !url.username().is_empty() || url.password().is_some() {
+            return Err(ForgeError::InvalidRequest(
+                "rein refused the forge's download address: it is not a plain HTTPS link".into(),
+            ));
+        }
+        let network = |error: reqwest::Error| {
+            ForgeError::Network(self.sanitize(&error.without_url().to_string()))
+        };
+        let mut response = self.client.get(url).send().await.map_err(network)?;
+        if !response.status().is_success() {
+            return Err(ForgeError::Http {
+                status: response.status().as_u16(),
+                message: "the forge's file storage refused the download".into(),
+            });
+        }
+        let mut read = 0;
+        let mut dropped = false;
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(network)? {
+            read += chunk.len();
+            if read > MAX_DOWNLOAD_BYTES {
+                return Err(self.too_large(MAX_DOWNLOAD_BYTES));
+            }
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > max_bytes.saturating_mul(2) {
+                bytes.drain(..bytes.len() - max_bytes);
+                dropped = true;
+            }
+        }
+        Ok(text_tail(bytes, max_bytes, dropped))
+    }
+}
+
+/// The largest file [`ForgeHttp::download_tail`] reads through.
+const MAX_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+/// The last `max_bytes` of `bytes` as text, starting at a whole line, and
+/// whether anything before it was left out (`dropped`: some already was).
+pub(crate) fn text_tail(mut bytes: Vec<u8>, max_bytes: usize, dropped: bool) -> (String, bool) {
+    let cut = bytes.len().saturating_sub(max_bytes);
+    let truncated = dropped || cut > 0;
+    if truncated {
+        let line = bytes[cut..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(cut, |at| cut + at + 1);
+        bytes.drain(..line);
+    }
+    (String::from_utf8_lossy(&bytes).into_owned(), truncated)
 }
 
 /// A local token bucket plus each of the forge's documented windows.

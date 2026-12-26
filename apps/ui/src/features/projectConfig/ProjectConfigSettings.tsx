@@ -20,6 +20,7 @@ import type {
 import type { ReinClient } from "@/lib/client/client";
 import { tildePath } from "@/lib/format";
 import { getClient, sliceFor } from "@/lib/store/appStore";
+import { ProjectFoldersSettings } from "../projectFolders/ProjectFoldersSettings";
 import { useProjects } from "../projects/store";
 import {
   configKeyParts,
@@ -30,6 +31,7 @@ import {
   putView,
   revokeProjectConfig,
   useProjectConfig,
+  worktreeCommandsPending,
 } from "./store";
 
 /** Replaces the project's overrides on its computer. */
@@ -112,6 +114,8 @@ function TrustStatus({ view }: { view: ProjectConfigView }) {
     );
   if (view.error)
     return <span className="q-pc-status danger">{t("projectConfig.status.unreadable")}</span>;
+  if (view.trust === "trusted" && worktreeCommandsPending(view))
+    return <span className="q-pc-status warn">{t("projectConfig.status.worktreeCommands")}</span>;
   if (view.trust === "trusted")
     return (
       <span className="q-pc-status">
@@ -127,8 +131,11 @@ function ProjectGroup({
   project,
   client,
   computer,
+  projects,
 }: {
   project: Project;
+  /** Every project of the computer, for adding one as a folder (ADR-261). */
+  projects: readonly Project[];
   client: ReinClient;
   /** The section's computer, named in the review the Review button opens. */
   computer: string;
@@ -337,6 +344,9 @@ function ProjectGroup({
             ) : null}
           </>
         )}
+        {mounted ? (
+          <ProjectFoldersSettings project={project} client={client} projects={projects} />
+        ) : null}
       </div>
     </div>
   );
@@ -423,6 +433,7 @@ function ComputerProjects({ part }: { part: SettingsComputer }) {
         <ProjectGroup
           key={project.id}
           project={project}
+          projects={projects}
           client={part.client}
           computer={part.computer.name}
         />

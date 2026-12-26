@@ -17,8 +17,14 @@ pub struct AdbDevice {
 impl AdbDevice {
     /// Whether it is an emulator rather than a phone.
     pub fn is_emulator(&self) -> bool {
-        self.serial.starts_with("emulator-")
+        is_emulator_serial(&self.serial)
     }
+}
+
+/// Whether `serial` is an emulator's: its console port, which the next
+/// emulator to start can take.
+pub fn is_emulator_serial(serial: &str) -> bool {
+    serial.starts_with("emulator-")
 }
 
 /// Whether `value` is safe to pass as an `adb -s` serial or a Simulator id:
@@ -167,6 +173,8 @@ pub fn simctl_devices(json: &str) -> Result<Vec<DeviceSummary>, String> {
                 os_version: Some(version.clone()),
                 accepts_input: false,
                 avd: None,
+                host: None,
+                lease: None,
             });
         }
     }

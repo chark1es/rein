@@ -9,8 +9,8 @@
 
 use rein_forge::{Forge, ForgeError, GitHubClient, GitLabClient, GiteaClient};
 use rein_protocol::{ForgeCheckStatus, ForgeKind, ForgeRepoRef};
-use serde_json::Value;
-use wiremock::matchers::{method, path, path_regex};
+use serde_json::{Value, json};
+use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn fixture(raw: &str) -> Value {
@@ -168,6 +168,103 @@ async fn github_rerun_with_nothing_failed_is_a_conflict() {
     assert!(matches!(error, ForgeError::Conflict(_)), "{error:?}");
 }
 
+/// The head every guarded re-run below was decided from.
+const HEAD: &str = "9f2c1d0e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d";
+/// The commit someone pushes meanwhile.
+const PUSHED: &str = "1111111111111111111111111111111111111111";
+
+/// Answers a PR or MR read with `first` once and with `then` from there on.
+async fn moving(server: &MockServer, route: &str, first: Value, then: Value) {
+    Mock::given(method("GET"))
+        .and(path_regex(route))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(route))
+        .respond_with(ResponseTemplate::new(200).set_body_json(then))
+        .with_priority(2)
+        .mount(server)
+        .await;
+}
+
+async fn writes(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .expect("requests")
+        .iter()
+        .filter(|request| request.method.as_str() != "GET")
+        .count()
+}
+
+#[tokio::test]
+async fn github_guarded_rerun_stops_when_a_push_lands_between_its_reads() {
+    let server = github_server(ok(GH_PROTECTION), ok(GH_RULES)).await;
+    let mut pushed = fixture(GH_PR);
+    pushed["head"]["sha"] = json!(PUSHED);
+    moving(&server, r"/pulls/42$", fixture(GH_PR), pushed).await;
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let repo = repo(ForgeKind::GitHub, &server.uri());
+
+    // The head matches at first, and its failed runs are read.
+    let error = client
+        .rerun_failed_checks_at(&repo, 42, HEAD)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ForgeError::Conflict(_)), "{error:?}");
+    assert!(error.to_string().contains(PUSHED), "{error}");
+    // The new head's checks are never looked at, let alone re-run.
+    let requests = server.received_requests().await.expect("requests");
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.url.path().contains(HEAD))
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.url.path().contains(PUSHED))
+    );
+    assert_eq!(writes(&server).await, 0);
+}
+
+#[tokio::test]
+async fn github_guarded_rerun_finds_a_failure_past_the_first_hundred_runs() {
+    let server = github_server(ok(GH_PROTECTION), ok(GH_RULES)).await;
+    let run = |id: u64, conclusion: &str, suite: u64| {
+        json!({"id": id, "name": format!("job-{id}"), "status": "completed",
+               "conclusion": conclusion, "check_suite": {"id": suite}})
+    };
+    let first: Vec<Value> = (0..100).map(|id| run(id, "success", 11)).collect();
+    for (page, runs) in [("1", first), ("2", vec![run(100, "failure", 99)])] {
+        Mock::given(method("GET"))
+            .and(path_regex(r"/check-runs$"))
+            .and(query_param("page", page))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"total_count": 101, "check_runs": runs})),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/v3/repos/acme/widget/check-suites/99/rerequest"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let requested = client
+        .rerun_failed_checks_at(&repo(ForgeKind::GitHub, &server.uri()), 42, HEAD)
+        .await
+        .unwrap();
+    assert_eq!(requested, 1);
+}
+
 #[tokio::test]
 async fn github_lists_commits_oldest_first_with_title_and_body() {
     let server = MockServer::start().await;
@@ -260,6 +357,125 @@ async fn gitlab_rerun_retries_the_head_pipeline() {
     // Only `test` failed the pipeline: the allow-failure `lint` passed it
     // "with warnings", so it is not counted (the retry re-queues it anyway).
     assert_eq!(requested, 1);
+}
+
+/// MR !7 at `head`, naming this pipeline as its head pipeline.
+fn gitlab_mr(head: &str, pipeline: Value) -> Value {
+    let mut mr = fixture(GL_MR);
+    mr["sha"] = json!(head);
+    mr["head_pipeline"] = pipeline;
+    mr
+}
+
+/// Accepts a retry of pipeline 77 and of no other.
+async fn gitlab_retry(server: &MockServer, times: u64) {
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/v4/projects/[^/]+/pipelines/77/retry$"))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(json!({"id": 77, "status": "running"})),
+        )
+        .expect(times)
+        .mount(server)
+        .await;
+}
+
+const GL_MR_ROUTE: &str = r"^/api/v4/projects/[^/]+/merge_requests/7$";
+
+#[tokio::test]
+async fn gitlab_guarded_rerun_stops_when_a_push_lands_between_its_reads() {
+    let server = gitlab_server().await;
+    moving(
+        &server,
+        GL_MR_ROUTE,
+        gitlab_mr(HEAD, json!({"id": 77, "status": "failed", "sha": HEAD})),
+        gitlab_mr(
+            PUSHED,
+            json!({"id": 78, "status": "running", "sha": PUSHED}),
+        ),
+    )
+    .await;
+    let client = GitLabClient::new(&server.uri(), "glpat-test", 120).unwrap();
+    let error = client
+        .rerun_failed_checks_at(&repo(ForgeKind::GitLab, &server.uri()), 7, HEAD)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ForgeError::Conflict(_)), "{error:?}");
+    assert!(error.to_string().contains(PUSHED), "{error}");
+    assert_eq!(writes(&server).await, 0);
+}
+
+#[tokio::test]
+async fn gitlab_guarded_rerun_skips_the_previous_commits_pipeline() {
+    let server = gitlab_server().await;
+    // GitLab has not moved `head_pipeline` to the new head yet.
+    let mr = gitlab_mr(
+        HEAD,
+        json!({"id": 76, "status": "failed", "sha": PUSHED, "ref": "alice/fix"}),
+    );
+    moving(&server, GL_MR_ROUTE, mr.clone(), mr).await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/api/v4/projects/[^/]+/pipelines$"))
+        .and(query_param("sha", HEAD))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"id": 77, "status": "failed", "sha": HEAD}])),
+        )
+        .mount(&server)
+        .await;
+    gitlab_retry(&server, 1).await;
+    let client = GitLabClient::new(&server.uri(), "glpat-test", 120).unwrap();
+    let requested = client
+        .rerun_failed_checks_at(&repo(ForgeKind::GitLab, &server.uri()), 7, HEAD)
+        .await
+        .unwrap();
+    assert_eq!(requested, 1);
+}
+
+#[tokio::test]
+async fn gitlab_guarded_rerun_checks_what_a_merged_results_pipeline_merged() {
+    const MERGE: &str = "2222222222222222222222222222222222222222";
+    const TARGET: &str = "3333333333333333333333333333333333333333";
+    for (source, retried) in [(HEAD, true), (PUSHED, false)] {
+        let server = gitlab_server().await;
+        let mr = gitlab_mr(
+            HEAD,
+            json!({"id": 77, "status": "failed", "sha": MERGE,
+                   "ref": "refs/merge-requests/7/merge"}),
+        );
+        moving(&server, GL_MR_ROUTE, mr.clone(), mr).await;
+        Mock::given(method("GET"))
+            .and(path_regex(format!(
+                r"^/api/v4/projects/[^/]+/repository/commits/{MERGE}$"
+            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": MERGE, "parent_ids": [TARGET, source]})),
+            )
+            .mount(&server)
+            .await;
+        gitlab_retry(&server, u64::from(retried)).await;
+        let client = GitLabClient::new(&server.uri(), "glpat-test", 120).unwrap();
+        let checks = client
+            .list_checks(&repo(ForgeKind::GitLab, &server.uri()), 7)
+            .await
+            .unwrap();
+        assert_eq!(checks.head_sha, HEAD);
+        assert_eq!(checks.total > 0, retried, "only the tested head has jobs");
+        if !retried {
+            let unpinned = client
+                .rerun_failed_checks(&repo(ForgeKind::GitLab, &server.uri()), 7)
+                .await;
+            assert!(matches!(unpinned, Err(ForgeError::Conflict(_))));
+        }
+        let result = client
+            .rerun_failed_checks_at(&repo(ForgeKind::GitLab, &server.uri()), 7, HEAD)
+            .await;
+        if retried {
+            assert_eq!(result.unwrap(), 1);
+        } else {
+            assert!(matches!(result, Err(ForgeError::Conflict(_))), "{result:?}");
+        }
+    }
 }
 
 #[tokio::test]

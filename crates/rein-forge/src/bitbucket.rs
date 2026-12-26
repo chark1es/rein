@@ -16,8 +16,9 @@
 //! API redirects to the repository diff) parsed by [`crate::diff`]. Pagination
 //! is applied locally, like Gitea and Forgejo.
 //!
-//! Bitbucket Server and Data Center are not supported; they use a different
-//! API (`/rest/api/1.0`) and are rejected before this client is built.
+//! Bitbucket Data Center uses a different API and has its own client
+//! ([`crate::BitbucketDataCenterClient`]); its URLs are rejected before this
+//! one is built.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -784,6 +785,14 @@ impl Forge for BitbucketClient {
         _number: u32,
         _body: &str,
     ) -> Result<ForgeIssueComment> {
+        Err(crate::issues::unavailable(ForgeKind::Bitbucket))
+    }
+
+    async fn create_issue(
+        &self,
+        _repo: &ForgeRepoRef,
+        _issue: &rein_protocol::NewIssue,
+    ) -> Result<ForgeIssue> {
         Err(crate::issues::unavailable(ForgeKind::Bitbucket))
     }
 

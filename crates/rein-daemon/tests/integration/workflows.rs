@@ -166,6 +166,9 @@ async fn a_webhook_starts_a_run_only_while_workflows_are_on() {
         .workflow(WorkflowRequest::Start {
             workflow: "hook".into(),
             payload: Default::default(),
+            tags: Vec::new(),
+            subject: None,
+            idempotency_key: None,
         })
         .await
         .expect_err("off");
@@ -225,6 +228,8 @@ async fn a_webhook_starts_a_run_only_while_workflows_are_on() {
             .workflow(WorkflowRequest::Runs {
                 workflow: Some("hook".into()),
                 limit: None,
+                tags: Vec::new(),
+                subject: None,
             })
             .await
             .expect("runs")
@@ -237,6 +242,87 @@ async fn a_webhook_starts_a_run_only_while_workflows_are_on() {
         {
             assert_eq!(run.trigger, WorkflowTrigger::Webhook);
             assert_eq!(run.detail.as_deref(), Some("got opened"));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run finished: {runs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = daemon.shutdown.send(());
+    let _ = daemon.task.await;
+}
+
+/// Tags, a typed signal and a repeated start over the real socket.
+#[tokio::test]
+async fn a_tagged_run_waits_for_its_signal_over_the_socket() {
+    let daemon = boot().await;
+    let mut socket = Socket::open(&daemon).await;
+    std::fs::write(
+        daemon.dir.path().join("workflows").join("ship.toml"),
+        "version = 1\ntags = [\"app\"]\n[[steps]]\nid = \"up\"\nkind = \"signal\"\nsignal = \"deployed\"\nfields = { url = \"string\" }\n[[steps]]\nkind = \"stop\"\nreason = \"at {{steps.up.payload.url}}\"\n",
+    )
+    .expect("write definition");
+    socket
+        .workflow(WorkflowRequest::SetSettings {
+            settings: WorkflowSettings { enabled: true },
+        })
+        .await
+        .expect("turn on");
+    let start = || WorkflowRequest::Start {
+        workflow: "ship".into(),
+        payload: Default::default(),
+        tags: vec!["v1".into()],
+        subject: Some("app@v1".into()),
+        idempotency_key: Some("one".into()),
+    };
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        match socket.workflow(start()).await.expect("start") {
+            ResponseBody::WorkflowRuns { runs } => ids.push(runs[0].run_id.clone()),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert_eq!(ids[0], ids[1], "the same key is the same run");
+    let run_id = ids.remove(0);
+
+    let signal = |payload: serde_json::Value| WorkflowRequest::Signal {
+        run_id: run_id.clone(),
+        name: "deployed".into(),
+        payload: payload.as_object().cloned().expect("an object"),
+        signal_id: None,
+    };
+    let refused = socket
+        .workflow(signal(serde_json::json!({ "url": 3 })))
+        .await
+        .expect_err("a number is not text");
+    assert_eq!(refused.code, ProtoErrorCode::InvalidRequest);
+    socket
+        .workflow(signal(serde_json::json!({ "url": "https://x.test" })))
+        .await
+        .expect("signal");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let runs = match socket
+            .workflow(WorkflowRequest::Runs {
+                workflow: None,
+                limit: None,
+                tags: vec!["app".into(), "v1".into()],
+                subject: Some("app@v1".into()),
+            })
+            .await
+            .expect("runs")
+        {
+            ResponseBody::WorkflowRuns { runs } => runs,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(runs.len(), 1);
+        if runs[0].status == WorkflowRunStatus::Stopped {
+            assert_eq!(runs[0].detail.as_deref(), Some("at https://x.test"));
+            assert_eq!(runs[0].tags, ["app", "v1"]);
             break;
         }
         assert!(

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rein_forge::ForgeError;
+use rein_forge::{ForgeError, PrWatchSignals};
 use rein_protocol::{
     ForgeAccount, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeCommentPage, ForgeMergeable,
     ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReviewState, PrLinkedThread,
@@ -33,6 +33,11 @@ use crate::forge::ForgeServiceError;
 use crate::journal::{Journal, JournalError};
 use crate::mcp_server::OAuthStore;
 use crate::threads::ThreadManager;
+
+mod remarks;
+mod watch_memory;
+
+use watch_memory::WatchMemory;
 
 /// A row's view of one link (ADR-112): its number and repository, and the
 /// state `read` gave when there is one.
@@ -56,6 +61,8 @@ pub const WATCH_POLL_SECS: u64 = 120;
 const MAX_COMMENT_ONLY_WAKES: u32 = 10;
 /// Consecutive failed reads before a watch ends.
 const MAX_FAILED_READS: u32 = 8;
+/// How often one watch read starts over because a push landed inside it.
+const MAX_HEAD_READS: u32 = 3;
 /// Consecutive wakes the daemon could not deliver before a watch ends.
 const MAX_FAILED_WAKES: u32 = 8;
 /// Shortest pause applied when a forge reports a rate limit without a reset.
@@ -319,6 +326,18 @@ pub trait PrSource: Send + Sync {
         repo: &ForgeRepoRef,
         number: u32,
     ) -> Result<ForgeChecks, PrSourceError>;
+
+    /// Reads held approvals, whether the branch is behind, and removal from a
+    /// merge queue. A source that cannot tell keeps the default, which knows
+    /// nothing.
+    async fn watch_signals(
+        &self,
+        _account_id: &str,
+        _repo: &ForgeRepoRef,
+        _number: u32,
+    ) -> Result<PrWatchSignals, PrSourceError> {
+        Ok(PrWatchSignals::default())
+    }
 }
 
 /// One watcher as the journal keeps it across restarts.
@@ -512,10 +531,10 @@ impl PrWakeSink for ThreadWakeSink {
             grant_for_turn = Some(grant.work_grant());
         }
         self.manager
-            .send_automatic_message(
+            .send_wake(
                 thread_id,
+                crate::threads::workflow_turns::WakeKind::PullRequest,
                 message,
-                Vec::new(),
                 grant_for_turn.as_ref().and_then(|grant| grant.ceiling),
                 grant_for_turn,
             )
@@ -1400,7 +1419,8 @@ impl PrLinkService {
                     None => {}
                 }
             }
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
+                snapshot.memory = WatchMemory::start(&snapshot, Utc::now());
                 let mut watches = self.lock_watches();
                 let WatchRegistry {
                     prs,
@@ -1425,6 +1445,11 @@ impl PrLinkService {
                     watch.failure_seen = snapshot.checks.pending > 0 && snapshot.checks.failed > 0;
                     watch.comment_only_wakes = 0;
                     watch.failed_reads = 0;
+                    if let Some(earlier) = &watch.baseline
+                        && earlier.summary.head_sha == snapshot.summary.head_sha
+                    {
+                        snapshot.memory.resume(&earlier.memory);
+                    }
                     watch.baseline = Some(snapshot);
                     watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1568,25 +1593,82 @@ impl PrLinkService {
     /// body the cache returns. A separate "did it change?" probe would answer
     /// for whoever last read the PR, not for this watch's snapshot, and could
     /// report a merge or close late or not at all.
+    ///
+    /// Every part names the head commit it was read for. A push between two
+    /// of them would put one commit's checks or approvals next to another's
+    /// head, so the read starts over, and fails when the head keeps moving.
     async fn read_full(
         &self,
         account_id: &str,
         repo: &ForgeRepoRef,
         number: u32,
     ) -> Result<PrSnapshot, PrSourceError> {
+        for _ in 0..MAX_HEAD_READS {
+            if let Some(snapshot) = self.read_one_head(account_id, repo, number).await? {
+                return Ok(snapshot);
+            }
+            tracing::debug!(
+                repo = %repo.full_name(),
+                pr = number,
+                "the head commit moved during a PR watch read"
+            );
+        }
+        Err(PrSourceError::Other(
+            "the pull request's head commit kept changing while it was read".into(),
+        ))
+    }
+
+    /// One pass of [`Self::read_full`], or `None` when its parts are about
+    /// different head commits.
+    async fn read_one_head(
+        &self,
+        account_id: &str,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<Option<PrSnapshot>, PrSourceError> {
         let pr = self.source.get_pr(account_id, repo, number).await?;
+        let head = pr.summary.head_sha.as_deref();
         let comments = self.source.list_comments(account_id, repo, number).await?;
         let checks = self.source.list_checks(account_id, repo, number).await?;
-        Ok(PrSnapshot {
+        if !same_head(head, Some(&checks.head_sha)) {
+            return Ok(None);
+        }
+        // These only add to the snapshot. Losing them must not cost the watch
+        // the read it has, so only a rate limit (which pauses it) is an error.
+        let signals = match self.source.watch_signals(account_id, repo, number).await {
+            Ok(signals) => signals,
+            Err(error @ PrSourceError::RateLimited { .. }) => return Err(error),
+            Err(error) => {
+                tracing::debug!(
+                    repo = %repo.full_name(),
+                    pr = number,
+                    error = %error.message(),
+                    "PR watch signals could not be read"
+                );
+                PrWatchSignals::default()
+            }
+        };
+        if !same_head(head, signals.head_sha.as_deref()) {
+            return Ok(None);
+        }
+        Ok(Some(PrSnapshot {
             summary: pr.summary,
             mergeable: pr.mergeable,
             checks,
             comments,
-        })
+            signals,
+            memory: WatchMemory::default(),
+        }))
     }
 
     /// One poll of every watched PR, shared by all its threads.
     pub async fn poll_once(&self) {
+        self.poll_at(Utc::now()).await;
+    }
+
+    /// [`Self::poll_once`] at a given time, so a test need not wait for the
+    /// events that depend on the clock.
+    async fn poll_at(&self, now: DateTime<Utc>) {
         let keys: Vec<PrKey> = {
             let watches = self.lock_watches();
             watches
@@ -1688,7 +1770,13 @@ impl PrLinkService {
                 if watched.watchers.is_empty() {
                     continue;
                 }
-                watched.observe(snapshot, viewer.as_deref(), &generations, next_generation)
+                watched.observe(
+                    snapshot,
+                    viewer.as_deref(),
+                    &generations,
+                    next_generation,
+                    now,
+                )
             };
 
             for wake in wakes {
@@ -1909,6 +1997,18 @@ impl PrLinkService {
     }
 }
 
+/// Whether two reads are about one head commit. A read that names none (the
+/// forge has no such field, or the part could not be read) contradicts
+/// nothing.
+fn same_head(pr: Option<&str>, part: Option<&str>) -> bool {
+    match (pr, part) {
+        (Some(pr), Some(part)) if !pr.is_empty() && !part.is_empty() => {
+            pr.eq_ignore_ascii_case(part)
+        }
+        _ => true,
+    }
+}
+
 fn source_error(error: PrSourceError) -> PrLinkError {
     PrLinkError::Forge(error.message())
 }
@@ -2025,6 +2125,7 @@ impl WatchedPr {
         viewer: Option<&str>,
         generations: &HashMap<String, u64>,
         next_generation: &AtomicU64,
+        now: DateTime<Utc>,
     ) -> Vec<Wake> {
         let terminal = matches!(
             snapshot.summary.state,
@@ -2054,7 +2155,9 @@ impl WatchedPr {
                 // This watcher started while the read was in flight. It
                 // begins here: nothing before this moment is its news.
                 watch.failure_seen = failure_now;
-                watch.baseline = Some(snapshot.clone());
+                let mut baseline = snapshot.clone();
+                baseline.memory = WatchMemory::start(&baseline, now);
+                watch.baseline = Some(baseline);
                 if terminal {
                     ended.push(thread.clone());
                 }
@@ -2082,7 +2185,21 @@ impl WatchedPr {
                 seen.checks = previous.checks.clone();
                 failure_now = previous_failure_seen;
             }
-            let events = events_between(&previous, &seen, viewer, prior_failure);
+            let mut events = events_between(&previous, &seen, prior_failure);
+            let mut memory = previous.memory.clone();
+            let url = pr_url(&seen);
+            let more = memory.advance(&seen, &url, new_head, viewer, now);
+            seen.memory = memory;
+            if more
+                .iter()
+                .any(|event| matches!(event, WatchEvent::ObservedChecksPassed { .. }))
+            {
+                // "3 passed, 0 failed" would only say the same again.
+                events.retain(|event| {
+                    !matches!(event, WatchEvent::ChecksFinishedAfterFailure { .. })
+                });
+            }
+            events.extend(more);
             let message = (!events.is_empty()).then(|| wake_message(&events, &seen));
             watch.failure_seen = failure_now;
             watch.baseline = Some(seen);
@@ -2135,6 +2252,10 @@ struct PrSnapshot {
     mergeable: ForgeMergeable,
     checks: ForgeChecks,
     comments: ForgeCommentPage,
+    signals: PrWatchSignals,
+    /// What the watcher holding this snapshot knows besides it. Empty in a
+    /// snapshot that was just read.
+    memory: WatchMemory,
 }
 
 /// What changed between two snapshots that is worth waking the agent for.
@@ -2145,6 +2266,24 @@ enum WatchEvent {
         url: String,
     },
     RequiredChecksPassed {
+        url: String,
+    },
+    /// Everything that reported passed, and nothing is marked required.
+    ObservedChecksPassed {
+        count: usize,
+        /// The forge says that none of them is required. Otherwise it cannot
+        /// say whether one is.
+        none_required: bool,
+        url: String,
+    },
+    AwaitingApproval {
+        names: Vec<String>,
+        url: String,
+    },
+    NoChecks {
+        minutes: i64,
+        /// Required checks the branch rules name.
+        expected: Vec<String>,
         url: String,
     },
     ChecksFinishedAfterFailure {
@@ -2162,7 +2301,25 @@ enum WatchEvent {
         state: ForgeReviewState,
         url: String,
     },
+    CommentEdited {
+        author: String,
+        excerpt: String,
+        url: String,
+    },
+    ReviewEdited {
+        author: String,
+        excerpt: String,
+        url: String,
+    },
     Conflict {
+        url: String,
+    },
+    NeedsRebase {
+        base: String,
+        url: String,
+    },
+    LeftMergeQueue {
+        reason: Option<String>,
         url: String,
     },
     Merged {
@@ -2175,7 +2332,13 @@ enum WatchEvent {
 
 impl WatchEvent {
     fn is_comment_only(&self) -> bool {
-        matches!(self, Self::Comment { .. } | Self::Review { .. })
+        matches!(
+            self,
+            Self::Comment { .. }
+                | Self::Review { .. }
+                | Self::CommentEdited { .. }
+                | Self::ReviewEdited { .. }
+        )
     }
 }
 
@@ -2187,18 +2350,23 @@ fn has_reported_checks(checks: &ForgeChecks) -> bool {
         .any(|check| check.expected != Some(true))
 }
 
+fn pr_url(snapshot: &PrSnapshot) -> String {
+    if snapshot.summary.web_url.is_empty() {
+        snapshot.summary.repo.pr_web_url(snapshot.summary.number)
+    } else {
+        snapshot.summary.web_url.clone()
+    }
+}
+
+/// What the difference between two reads shows on its own. The rest needs
+/// [`WatchMemory`].
 fn events_between(
     previous: &PrSnapshot,
     next: &PrSnapshot,
-    viewer: Option<&str>,
     prior_failure: bool,
 ) -> Vec<WatchEvent> {
     let mut events = Vec::new();
-    let url = if next.summary.web_url.is_empty() {
-        next.summary.repo.pr_web_url(next.summary.number)
-    } else {
-        next.summary.web_url.clone()
-    };
+    let url = pr_url(next);
 
     match (previous.summary.state, next.summary.state) {
         (ForgePrState::Merged | ForgePrState::Closed, _) => {}
@@ -2257,70 +2425,7 @@ fn events_between(
         });
     }
 
-    // Comments and reviews are compared by id (plus author, so a provider
-    // that reuses ids cannot hide one). Only someone other than the account
-    // wakes the agent. An account with no known login cannot make that
-    // distinction, so this watch skips both triggers rather than treating
-    // every author as someone else and waking the agent for its own words.
-    if let Some(viewer) = viewer {
-        let known_comments = comment_keys(&previous.comments);
-        for comment in &next.comments.comments {
-            let key = format!("{}:{}", comment.comment_id, comment.author);
-            if known_comments.contains(&key) || same_login(&comment.author, viewer) {
-                continue;
-            }
-            events.push(WatchEvent::Comment {
-                author: comment.author.clone(),
-                excerpt: excerpt(&comment.body),
-                url: comment.web_url.clone().unwrap_or_else(|| url.clone()),
-            });
-        }
-        for thread in &next.comments.threads {
-            for comment in &thread.comments {
-                let key = format!("{}:{}", comment.comment_id, comment.author);
-                if known_comments.contains(&key) || same_login(&comment.author, viewer) {
-                    continue;
-                }
-                events.push(WatchEvent::Comment {
-                    author: comment.author.clone(),
-                    excerpt: excerpt(&comment.body),
-                    url: comment.web_url.clone().unwrap_or_else(|| url.clone()),
-                });
-            }
-        }
-
-        let known_reviews = review_keys(&previous.comments);
-        for review in &next.comments.reviews {
-            let key = review_key(review);
-            if known_reviews.contains(&key) || same_login(&review.author, viewer) {
-                continue;
-            }
-            events.push(WatchEvent::Review {
-                author: review.author.clone(),
-                state: review.state,
-                url: url.clone(),
-            });
-        }
-    }
-
     events
-}
-
-fn comment_keys(page: &ForgeCommentPage) -> HashSet<String> {
-    let mut keys = HashSet::new();
-    for comment in &page.comments {
-        keys.insert(format!("{}:{}", comment.comment_id, comment.author));
-    }
-    for thread in &page.threads {
-        for comment in &thread.comments {
-            keys.insert(format!("{}:{}", comment.comment_id, comment.author));
-        }
-    }
-    keys
-}
-
-fn review_keys(page: &ForgeCommentPage) -> HashSet<String> {
-    page.reviews.iter().map(review_key).collect()
 }
 
 fn review_key(review: &rein_protocol::ForgeReview) -> String {
@@ -2383,13 +2488,20 @@ fn same_login(author: &str, viewer: &str) -> bool {
     !viewer.is_empty() && author.eq_ignore_ascii_case(viewer)
 }
 
-fn excerpt(body: &str) -> String {
-    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() > 160 {
-        format!("{}…", flat.chars().take(160).collect::<String>())
-    } else {
-        flat
+/// The most names one line of a wake message lists.
+const LISTED_NAMES: usize = 10;
+
+fn name_list(names: &[String]) -> String {
+    let mut list = names
+        .iter()
+        .take(LISTED_NAMES)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > LISTED_NAMES {
+        list.push_str(&format!(" and {} more", names.len() - LISTED_NAMES));
     }
+    list
 }
 
 /// A plain-language message that names what changed, with links.
@@ -2406,6 +2518,43 @@ fn wake_message(events: &[WatchEvent], snapshot: &PrSnapshot) -> String {
             WatchEvent::RequiredChecksPassed { url } => format!(
                 "The required checks passed on PR #{number} “{title}”. {url}"
             ),
+            WatchEvent::ObservedChecksPassed {
+                count,
+                none_required,
+                url,
+            } => {
+                let passed = match count {
+                    1 => "The only check reported so far passed".to_owned(),
+                    count => format!("All {count} checks reported so far passed"),
+                };
+                let required = if *none_required {
+                    "The forge marks none of them as required."
+                } else {
+                    "The forge does not say which checks are required, so whether the \
+                     requirements to merge are met is unknown."
+                };
+                format!("{passed} on PR #{number} “{title}”. {required} {url}")
+            }
+            WatchEvent::AwaitingApproval { names, url } => format!(
+                "Checks on PR #{number} “{title}” are waiting for someone to approve or start \
+                 them: {}. They do not continue on their own. {url}",
+                name_list(names)
+            ),
+            WatchEvent::NoChecks {
+                minutes,
+                expected,
+                url,
+            } => {
+                let hint = if expected.is_empty() {
+                    "None may be set up to run for this change.".to_owned()
+                } else {
+                    format!("The branch rules require: {}.", name_list(expected))
+                };
+                format!(
+                    "No checks have reported on the newest commit of PR #{number} “{title}” \
+                     after {minutes} minutes. {hint} {url}"
+                )
+            }
             WatchEvent::ChecksFinishedAfterFailure {
                 passed,
                 failed,
@@ -2425,6 +2574,31 @@ fn wake_message(events: &[WatchEvent], snapshot: &PrSnapshot) -> String {
             } => format!(
                 "{author} left a review on PR #{number} “{title}” ({}). {url}",
                 review_label(*state)
+            ),
+            WatchEvent::CommentEdited {
+                author,
+                excerpt,
+                url,
+            } => format!(
+                "{author} edited their comment on PR #{number} “{title}”: “{excerpt}”. {url}"
+            ),
+            WatchEvent::ReviewEdited {
+                author,
+                excerpt,
+                url,
+            } => format!(
+                "{author} edited their review on PR #{number} “{title}”: “{excerpt}”. {url}"
+            ),
+            WatchEvent::NeedsRebase { base, url } => format!(
+                "The branch of PR #{number} “{title}” is behind {base} and must be rebased or \
+                 updated before it can merge. This is not a merge conflict. {url}"
+            ),
+            WatchEvent::LeftMergeQueue { reason, url } => format!(
+                "PR #{number} “{title}” was removed from the merge queue without merging. {} {url}",
+                match reason {
+                    Some(reason) => format!("Reason: {reason}."),
+                    None => "The forge gave no reason.".to_owned(),
+                }
             ),
             WatchEvent::Conflict { url } => {
                 format!("PR #{number} “{title}” now has merge conflicts. {url}")
@@ -2520,6 +2694,18 @@ impl PrSource for ForgePrSource {
             .await
             .map_err(PrSourceError::from)
     }
+
+    async fn watch_signals(
+        &self,
+        account_id: &str,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<PrWatchSignals, PrSourceError> {
+        self.forge
+            .watch_signals_quiet(Some(account_id), repo, number)
+            .await
+            .map_err(PrSourceError::from)
+    }
 }
 
 /// Settling a thread stops its pull-request watches (ADR-056): a settled
@@ -2589,6 +2775,8 @@ impl crate::threads::LinkFactsSource for PrLinkService {
 
 #[cfg(test)]
 mod tests {
+    mod signals;
+
     use std::collections::{HashMap, HashSet, VecDeque};
 
     use chrono::TimeZone;
@@ -2747,6 +2935,8 @@ mod tests {
         comments: ForgeCommentPage,
         error: Option<PrSourceError>,
         checks_error: Option<PrSourceError>,
+        signals: PrWatchSignals,
+        signals_error: Option<PrSourceError>,
         get_pr_calls: usize,
         /// The account and number of every `get_pr` call, in order.
         get_pr_reads: Vec<(String, u32)>,
@@ -2786,6 +2976,8 @@ mod tests {
                     comments: comments(Vec::new(), Vec::new()),
                     error: None,
                     checks_error: None,
+                    signals: PrWatchSignals::default(),
+                    signals_error: None,
                     get_pr_calls: 0,
                     get_pr_reads: Vec::new(),
                     check_calls: 0,
@@ -2930,6 +3122,19 @@ mod tests {
                 return Err(error.clone());
             }
             Ok(state.checks.clone())
+        }
+
+        async fn watch_signals(
+            &self,
+            _account_id: &str,
+            _repo: &ForgeRepoRef,
+            _number: u32,
+        ) -> Result<PrWatchSignals, PrSourceError> {
+            let state = self.state();
+            match &state.signals_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(state.signals.clone()),
+            }
         }
     }
 
@@ -3531,7 +3736,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn required_checks_are_skipped_when_the_forge_cannot_say() {
+    async fn passing_checks_leave_required_unknown_when_the_forge_cannot_say() {
         let (service, source, sink) = service().await;
         let thread_id = thread("th_required_unknown");
         watched(&service, &sink, &thread_id).await;
@@ -3543,7 +3748,17 @@ mod tests {
             );
         });
         service.poll_once().await;
-        assert!(sink.wakes().is_empty());
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].1.contains("The only check reported so far passed"));
+        assert!(wakes[0].1.contains("is unknown"), "{wakes:?}");
+        assert!(
+            !wakes[0].1.contains("required checks passed"),
+            "an unknown requirement must not read as met: {wakes:?}"
+        );
+
+        service.poll_once().await;
+        assert_eq!(sink.wakes().len(), 1);
     }
 
     #[tokio::test]

@@ -37,6 +37,7 @@ export const NAMESPACES = [
   "library",
   "mcpApps",
   "memory",
+  "navigation",
   "pairing",
   "preview",
   "pullRequests",

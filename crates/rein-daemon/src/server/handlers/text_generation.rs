@@ -8,7 +8,7 @@
 //! transcription is the owner's action (`approve`) and, like a Test, runs off
 //! the connection's request loop.
 
-use rein_protocol::{ClientRequest, ProtoError, ResponseBody};
+use rein_protocol::{ClientRequest, ProtoError, ResponseBody, VoiceWordsRequest};
 use tokio::task::JoinHandle;
 
 use crate::server::{AppState, Connection, SessionOrigin};
@@ -204,6 +204,9 @@ pub(crate) fn runs_off_loop(request: &ClientRequest) -> bool {
         ClientRequest::TestTextGenerator { .. }
             | ClientRequest::TranscribeAudio { .. }
             | ClientRequest::EnhancePrompt { .. }
+            | ClientRequest::VoiceWords {
+                request: VoiceWordsRequest::Clean { .. }
+            }
     )
 }
 
@@ -223,6 +226,7 @@ pub(crate) async fn off_loop(
             model,
         } => run_test(state, origin, generator_id, model).await,
         ClientRequest::EnhancePrompt {
+            review_guide,
             prompt,
             instructions,
             harness,
@@ -231,7 +235,8 @@ pub(crate) async fn off_loop(
         } => {
             let text = state
                 .text_generation
-                .enhance_prompt(
+                .transform_record(
+                    review_guide.unwrap_or(false),
                     &prompt,
                     &instructions,
                     harness,
@@ -242,7 +247,12 @@ pub(crate) async fn off_loop(
                 .await?;
             Ok(ResponseBody::PromptEnhanced { text })
         }
-        ClientRequest::TranscribeAudio { blob } => transcribe(state, origin, blob).await,
+        ClientRequest::TranscribeAudio { blob, path } => {
+            transcribe(state, origin, blob, path).await
+        }
+        ClientRequest::VoiceWords {
+            request: VoiceWordsRequest::Clean { path, text },
+        } => super::voice_words::clean(state, origin, path, text).await,
         other => Err(crate::server::not_implemented(&other)),
     }
 }
@@ -254,9 +264,20 @@ async fn transcribe(
     state: &AppState,
     origin: &SessionOrigin,
     blob: rein_protocol::AttachmentId,
+    path: Option<String>,
 ) -> Result<ResponseBody, ProtoError> {
     use crate::blobs::BlobError;
     use crate::text_generation::{DictationError, MAX_RECORDING_BYTES};
+
+    // The project's spellings are words to expect. A folder this daemon does
+    // not serve has none, and never fails the transcription.
+    let hint = match path {
+        Some(path) => match super::voice_words::project_key(state, path).await {
+            Ok(project) => state.text_generation.transcription_hint(&project).await,
+            Err(_) => None,
+        },
+        None => None,
+    };
 
     // The recorded size is checked first: an oversized blob is never read
     // into memory.
@@ -265,11 +286,21 @@ async fn transcribe(
         .read_at_most(&blob, MAX_RECORDING_BYTES as u64)
         .await
     {
+        // A speech model picked on this computer transcribes here, and only
+        // here: when it cannot, nothing goes to the text generator instead.
+        Ok((info, bytes)) if state.local_speech.is_selected() => (
+            info.size,
+            state
+                .local_speech
+                .transcribe(&bytes)
+                .await
+                .map_err(ProtoError::from),
+        ),
         Ok((info, bytes)) => (
             info.size,
             state
                 .text_generation
-                .transcribe(&bytes, &info.mime)
+                .transcribe_hinted(&bytes, &info.mime, hint.as_deref())
                 .await
                 .map_err(ProtoError::from),
         ),

@@ -37,6 +37,9 @@ fn capabilities(read: bool) -> ForgeCapabilities {
         graphql: false,
         rerun_checks: false,
         conditional_poll: false,
+        pull_request_actions: false,
+        pull_request_review: false,
+        pull_request_artifacts: false,
         issues: ForgeIssueCapabilities {
             read,
             ..ForgeIssueCapabilities::default()

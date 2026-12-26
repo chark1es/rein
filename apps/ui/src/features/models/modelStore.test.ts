@@ -45,6 +45,7 @@ vi.mock("@/lib/store/appStore", () => ({
 import {
   catalogKey,
   getModelState,
+  listProgress,
   loadModels,
   modelsFor,
   refreshModels,
@@ -117,6 +118,35 @@ describe("harness model store", () => {
     // revisions.
     await vi.waitFor(() => expect(getModelState().catalogs.codex).toBeDefined());
     expect(getModelState().catalogs.claude_code).toBeUndefined();
+  });
+
+  it("calls a list settled only once this connection's detection is over", async () => {
+    request.mockResolvedValue({
+      type: "harness_models",
+      catalogs: [catalog({ refreshing: true })],
+    });
+    app.setStatus("online");
+    startModelWatch();
+    expect(listProgress("claude_code")).toBe("waiting");
+    await vi.waitFor(() => expect(getModelState().loaded).toBe(true));
+    // A saved list that is being read again may still gain a model.
+    expect(listProgress("claude_code")).toBe("detecting");
+    // The daemon's answer left this one out: it is not coming.
+    expect(listProgress("codex")).toBe("absent");
+    emitHarnessModelsFrame(SOURCE, catalog({ revision: 11 }));
+    expect(listProgress("claude_code")).toBe("settled");
+
+    // Another computer comes to the front: the lists held are the last one's.
+    request.mockRejectedValue(new Error("offline"));
+    app.changeClient();
+    expect(getModelState().loaded).toBe(true);
+    expect(listProgress("claude_code")).toBe("waiting");
+    expect(listProgress("codex")).toBe("waiting");
+    // A read that failed is an end too, never an endless wait.
+    await vi.waitFor(() => expect(getModelState().error).not.toBeNull());
+    // The previous computer's catalogue is still cached but cannot fill this link.
+    expect(getModelState().catalogs.claude_code).toBeDefined();
+    expect(listProgress("claude_code")).toBe("absent");
   });
 
   it("follows catalogue events from the daemon", () => {

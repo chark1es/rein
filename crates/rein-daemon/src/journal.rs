@@ -965,6 +965,9 @@ pub struct JournaledMessage {
     pub seq: u64,
     /// Owning thread.
     pub thread_id: ThreadId,
+    /// The turn it belongs to, which a rewind may have removed since
+    /// ([`Journal::removed_turns`]).
+    pub turn_id: TurnId,
     /// Who wrote it.
     pub role: rein_protocol::MessageRole,
     /// The message text.
@@ -1367,6 +1370,17 @@ pub trait Journal: Send + Sync {
 
     /// All thread metadata, oldest first.
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError>;
+
+    /// Provider transcripts already owned by rein, including retired sessions
+    /// when the journal keeps their history.
+    async fn owned_sessions(&self) -> Result<Vec<(HarnessKind, String)>, JournalError> {
+        Ok(self
+            .list_threads()
+            .await?
+            .into_iter()
+            .filter_map(|meta| Some((meta.harness, meta.resume_id?)))
+            .collect())
+    }
 
     /// Appends domain events plus their projected wire events in one call.
     ///
@@ -1906,6 +1920,9 @@ pub trait Journal: Send + Sync {
     /// newest first, at most `limit` of them: one page of thread search
     /// (ADR-110). The SQL journal walks a partial index; a journal without SQL
     /// reads the whole log.
+    ///
+    /// Messages of turns a rewind removed are included: the caller leaves them
+    /// out with [`Self::removed_turns`].
     async fn messages_before(
         &self,
         before: Option<u64>,
@@ -1918,11 +1935,13 @@ pub trait Journal: Send + Sync {
             .filter(|entry| before.is_none_or(|before| entry.seq < before))
             .filter_map(|entry| match entry.event {
                 Event::ItemCompleted {
+                    turn_id,
                     item: Item::Message { role, text, .. },
                     ..
                 } => Some(JournaledMessage {
                     seq: entry.seq,
                     thread_id: entry.thread_id,
+                    turn_id,
                     role,
                     text,
                 }),
@@ -1932,6 +1951,20 @@ pub trait Journal: Send + Sync {
         messages.sort_by_key(|message| std::cmp::Reverse(message.seq));
         messages.truncate(limit as usize);
         Ok(messages)
+    }
+
+    /// Every turn of a thread that a rewind removed, with or without a prompt
+    /// of its own. Their rows stay in the journal, but nothing may show them
+    /// again: the text the person edited away may be a secret.
+    ///
+    /// The SQL journal answers a thread that was never rewound with one index
+    /// lookup; a journal without SQL reads the thread's whole log.
+    async fn removed_turns(&self, thread_id: &ThreadId) -> Result<HashSet<TurnId>, JournalError> {
+        let mut cuts = crate::rewind::TurnCuts::default();
+        for wire in self.read_wire_since(thread_id, 0).await? {
+            cuts.apply(&wire.event);
+        }
+        Ok(cuts.into_removed())
     }
 
     /// Replaces every persisted PR watch with `watches`.
@@ -2580,6 +2613,17 @@ impl SqliteJournal {
         .execute(&self.pool)
         .await?;
 
+        // Search leaves out the turns a rewind removed. Few threads have a
+        // rewind, so this index says at once that a thread has none and its
+        // log need not be read.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_rewinds
+             ON daemon_wire_events (thread_id, seq)
+             WHERE json_extract(event_json, '$.type') = 'thread_rewound'",
+        )
+        .execute(&self.pool)
+        .await?;
+
         // A person's message is journaled before a provider accepts it. The
         // queue lives in memory across turns but not across a restart, so the
         // ids of messages no provider has accepted are kept durably. A later
@@ -2785,6 +2829,32 @@ impl SqliteJournal {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_daemon_schedule_runs_task
              ON daemon_schedule_runs (task_id, run_id)",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // A worktree move, rewind or harness switch can clear or replace the
+        // resume id. Remember the old pair in the *same* transaction, even
+        // when an older daemon writes the row. Only the two importable
+        // harnesses need this history. No transcript content is stored here.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS daemon_retired_sessions (
+                harness   TEXT NOT NULL,
+                resume_id TEXT NOT NULL,
+                PRIMARY KEY (harness, resume_id)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TRIGGER IF NOT EXISTS daemon_retire_session
+             AFTER UPDATE OF harness, resume_id ON daemon_threads
+             WHEN OLD.resume_id IS NOT NULL AND OLD.harness IN ('claude_code', 'codex')
+               AND (OLD.harness IS NOT NEW.harness OR OLD.resume_id IS NOT NEW.resume_id)
+             BEGIN
+               INSERT INTO daemon_retired_sessions (harness, resume_id)
+               VALUES (OLD.harness, OLD.resume_id) ON CONFLICT DO NOTHING;
+             END",
         )
         .execute(&self.pool)
         .await?;
@@ -4052,6 +4122,20 @@ impl Journal for SqliteJournal {
         };
         self.settle_row(&mut written, &meta.thread_id, plan.print, previous, outcome);
         result.map(|_| ())
+    }
+
+    async fn owned_sessions(&self) -> Result<Vec<(HarnessKind, String)>, JournalError> {
+        // One statement sees both sides of a concurrent switch consistently.
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT harness, resume_id FROM daemon_threads
+             WHERE resume_id IS NOT NULL AND harness IN ('claude_code', 'codex')
+             UNION SELECT harness, resume_id FROM daemon_retired_sessions",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(kind, id)| Ok((decode_enum(&kind, "session harness")?, id)))
+            .collect()
     }
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
@@ -5449,6 +5533,7 @@ impl Journal for SqliteJournal {
         // which is what lets SQLite walk `idx_daemon_wire_events_messages`.
         let rows = sqlx::query(
             "SELECT seq, thread_id,
+                    json_extract(event_json, '$.turn_id') AS turn_id,
                     json_extract(event_json, '$.item.role') AS role,
                     json_extract(event_json, '$.item.text') AS text
              FROM daemon_wire_events
@@ -5466,6 +5551,7 @@ impl Journal for SqliteJournal {
         for row in rows {
             let seq: i64 = row.try_get("seq")?;
             let thread_id: String = row.try_get("thread_id")?;
+            let turn_id: Option<String> = row.try_get("turn_id")?;
             let role: Option<String> = row.try_get("role")?;
             let text: Option<String> = row.try_get("text")?;
             let role = match role.as_deref() {
@@ -5477,11 +5563,61 @@ impl Journal for SqliteJournal {
             messages.push(JournaledMessage {
                 seq: seq as u64,
                 thread_id: ThreadId::new(thread_id),
+                turn_id: TurnId::new(turn_id.unwrap_or_default()),
                 role,
                 text: text.unwrap_or_default(),
             });
         }
         Ok(messages)
+    }
+
+    async fn removed_turns(&self, thread_id: &ThreadId) -> Result<HashSet<TurnId>, JournalError> {
+        let last: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(seq)
+             FROM daemon_wire_events INDEXED BY idx_daemon_wire_events_rewinds
+             WHERE thread_id = ?
+               AND json_extract(event_json, '$.type') = 'thread_rewound'",
+        )
+        .bind(thread_id.as_str())
+        .fetch_one(&self.reader)
+        .await?;
+        let Some(last) = last else {
+            return Ok(HashSet::new());
+        };
+        // Nothing after the last rewind can remove a turn. Only the ids are
+        // read, not the messages' text.
+        let rows = sqlx::query(
+            "SELECT json_extract(event_json, '$.turn_id') AS turn_id,
+                    CASE WHEN json_extract(event_json, '$.item.kind') = 'message'
+                          AND json_extract(event_json, '$.item.role') = 'user'
+                         THEN json_extract(event_json, '$.item.item_id') END AS prompt,
+                    json_extract(event_json, '$.before_item_id') AS rewound
+             FROM daemon_wire_events
+             WHERE thread_id = ? AND seq <= ?
+               AND json_extract(event_json, '$.type')
+                 IN ('turn_started', 'item_completed', 'thread_rewound')
+             ORDER BY seq",
+        )
+        .bind(thread_id.as_str())
+        .bind(last)
+        .fetch_all(&self.reader)
+        .await?;
+        let mut cuts = crate::rewind::TurnCuts::default();
+        for row in rows {
+            if let Some(before_item_id) = row.try_get::<Option<String>, _>("rewound")? {
+                cuts.rewound(&before_item_id);
+                continue;
+            }
+            let Some(turn_id) = row.try_get::<Option<String>, _>("turn_id")? else {
+                continue;
+            };
+            let turn_id = TurnId::new(turn_id);
+            cuts.turn(&turn_id);
+            if let Some(item_id) = row.try_get::<Option<String>, _>("prompt")? {
+                cuts.prompt(&item_id, &turn_id);
+            }
+        }
+        Ok(cuts.into_removed())
     }
 
     async fn replace_pr_watches(&self, watches: &[StoredPrWatch]) -> Result<(), JournalError> {
@@ -6663,6 +6799,10 @@ fn issue_scope_parts(scope: &rein_protocol::IssueScope) -> (&'static str, String
             ),
         ),
         rein_protocol::IssueScope::Linear { team_id } => ("linear", team_id.clone()),
+        rein_protocol::IssueScope::Jira {
+            site,
+            jira_project_id,
+        } => ("jira", format!("{site}|{jira_project_id}")),
     }
 }
 
@@ -6778,6 +6918,25 @@ mod tests {
     static PAGE_VM_STEPS: AtomicUsize = AtomicUsize::new(0);
     /// Serialises measurements: the progress handler is process-wide here.
     static PAGE_VM_STEPS_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn import_excludes_sessions_after_a_move_or_harness_change() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let mut thread = meta("thread_owned");
+        thread.resume_id = Some("first".into());
+        journal.upsert_thread(&thread).await.unwrap();
+        thread.resume_id = None;
+        journal.upsert_thread(&thread).await.unwrap();
+        thread.resume_id = Some("second".into());
+        journal.upsert_thread(&thread).await.unwrap();
+        thread.harness = HarnessKind::Codex;
+        journal.upsert_thread(&thread).await.unwrap();
+        let owned = journal.owned_sessions().await.unwrap();
+        assert_eq!(owned.len(), 3);
+        assert!(owned.contains(&(HarnessKind::ClaudeCode, "first".into())));
+        assert!(owned.contains(&(HarnessKind::ClaudeCode, "second".into())));
+        assert!(owned.contains(&(HarnessKind::Codex, "second".into())));
+    }
 
     fn meta(thread_id: &str) -> ThreadMeta {
         ThreadMeta {
@@ -10261,6 +10420,7 @@ mod tests {
             result: None,
             remote: None,
             nested: None,
+            launch: Default::default(),
         }
     }
 

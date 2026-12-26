@@ -474,6 +474,7 @@ export function createHarnessStore(
     loadHarnessVersions,
     useHarnessVersions,
     useAcpAgents,
+    agentsClient,
     loadAcpAgents,
     addAcpAgent,
     updateAcpAgent,
@@ -592,6 +593,7 @@ export const frontHarnessStore: HarnessStore = {
     agentsWanted = true;
     return stores.front().loadAcpAgents();
   },
+  agentsClient: () => stores.front().agentsClient(),
   addAcpAgent: (agent) => stores.front().addAcpAgent(agent),
   updateAcpAgent: (id, agent) => stores.front().updateAcpAgent(id, agent),
   removeAcpAgent: (id) => stores.front().removeAcpAgent(id),

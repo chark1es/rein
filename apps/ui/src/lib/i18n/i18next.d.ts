@@ -12,6 +12,7 @@ import type enIssues from "./locales/en/issues.json";
 import type enLibrary from "./locales/en/library.json";
 import type enMcpApps from "./locales/en/mcpApps.json";
 import type enMemory from "./locales/en/memory.json";
+import type enNavigation from "./locales/en/navigation.json";
 import type enPairing from "./locales/en/pairing.json";
 import type enPreview from "./locales/en/preview.json";
 import type enPullRequests from "./locales/en/pullRequests.json";
@@ -44,6 +45,7 @@ declare module "i18next" {
       library: typeof enLibrary;
       mcpApps: typeof enMcpApps;
       memory: typeof enMemory;
+      navigation: typeof enNavigation;
       pairing: typeof enPairing;
       preview: typeof enPreview;
       pullRequests: typeof enPullRequests;

@@ -41,8 +41,21 @@ struct Entry {
     /// The approved contents' SHA-256s, hex, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     trusted_hashes: Vec<String>,
+    /// The approved contents whose `worktree.create` and `worktree.remove`
+    /// the person was shown and approved too, newest first (ADR-262). A hash
+    /// approved before rein knew those fields, or from an app that does not
+    /// show them, is in `trusted_hashes` alone, and they do not run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    worktree_command_hashes: Vec<String>,
     #[serde(default)]
     overrides: ProjectConfigOverrides,
+}
+
+/// Puts `hash` first in `kept`, at most [`KEEP_APPROVED`] long.
+fn keep_newest(kept: &mut Vec<String>, hash: &str) {
+    kept.retain(|other| other != hash);
+    kept.insert(0, hash.to_owned());
+    kept.truncate(KEEP_APPROVED);
 }
 
 impl Entry {
@@ -220,6 +233,18 @@ impl ProjectConfigStore {
     /// now (it changed after the person was shown it) is refused, so an
     /// approval can only ever name what the person saw.
     pub fn set_trust(&self, folder: &Path, hash: Option<&str>) -> Result<(), RunRefusal> {
+        self.set_trust_covering(folder, hash, false)
+    }
+
+    /// [`Self::set_trust`]; with `worktree_commands` the person was also
+    /// shown the file's worktree commands, and the approval covers them.
+    /// Without, an earlier approval of them for the same content stands.
+    pub fn set_trust_covering(
+        &self,
+        folder: &Path,
+        hash: Option<&str>,
+        worktree_commands: bool,
+    ) -> Result<(), RunRefusal> {
         let current = read_folder(folder);
         if let Some(hash) = hash {
             let usable = matches!(current.parsed, Some(Ok(_)));
@@ -233,11 +258,15 @@ impl ProjectConfigStore {
             let entry = state.projects.entry(key(&current.project)).or_default();
             match hash {
                 Some(hash) => {
-                    entry.trusted_hashes.retain(|kept| kept != hash);
-                    entry.trusted_hashes.insert(0, hash.to_owned());
-                    entry.trusted_hashes.truncate(KEEP_APPROVED);
+                    keep_newest(&mut entry.trusted_hashes, hash);
+                    if worktree_commands {
+                        keep_newest(&mut entry.worktree_command_hashes, hash);
+                    }
                 }
-                None => entry.trusted_hashes.clear(),
+                None => {
+                    entry.trusted_hashes.clear();
+                    entry.worktree_command_hashes.clear();
+                }
             }
             if *entry == Entry::default() {
                 state.projects.remove(&key(&current.project));
@@ -324,6 +353,13 @@ impl ProjectConfigStore {
         Ok(parsed.config.actions.clone())
     }
 
+    /// Whether `hash` is approved for `project` with its worktree commands.
+    pub fn worktree_commands_approved(&self, project: &Path, hash: &str) -> bool {
+        let entry = self.entry(project);
+        let has = |hashes: &[String]| hashes.iter().any(|kept| kept == hash);
+        has(&entry.trusted_hashes) && has(&entry.worktree_command_hashes)
+    }
+
     /// Everything a client shows about `folder`.
     pub fn view(&self, host: &HostId, folder: &FolderConfig) -> ProjectConfigView {
         let entry = self.entry(&folder.project);
@@ -352,6 +388,10 @@ impl ProjectConfigStore {
             warnings,
             trust,
             has_approvals: !entry.trusted_hashes.is_empty(),
+            worktree_commands_approved: folder
+                .hash
+                .as_deref()
+                .is_some_and(|hash| self.worktree_commands_approved(&folder.project, hash)),
             overrides: entry.overrides,
             defaults: self.defaults(),
             resolved: self.resolve(folder),

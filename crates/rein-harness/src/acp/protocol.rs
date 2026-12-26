@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+use super::permissions::AcpPermissions;
 use crate::tool_summary::{input_summary, one_line};
 
 /// The ACP protocol revision this client offers.
@@ -224,6 +225,8 @@ pub struct AcpSessionInfo {
     /// Whether a legacy `models`/`modes` object wins over `configOptions`,
     /// kept so a later config refresh is read under the same precedence.
     legacy_first: bool,
+    /// Where the agent's permission level is, kept for the same reason.
+    pub(crate) permissions: AcpPermissions,
 }
 
 impl AcpSessionInfo {
@@ -235,7 +238,7 @@ impl AcpSessionInfo {
     /// is the complete account catalogue. An adapter that must prefer the v1
     /// `configOptions` calls [`Self::prefer_config_options`].
     pub fn from_value(result: &Value, fallback_id: &str) -> Self {
-        Self::parse(result, fallback_id, true)
+        Self::parse(result, fallback_id, true, AcpPermissions::Advertised)
     }
 
     /// Re-reads this reply with the v1 `configOptions` taking precedence.
@@ -246,11 +249,28 @@ impl AcpSessionInfo {
     pub fn prefer_config_options(self) -> Self {
         Self {
             config_seq: self.config_seq,
-            ..Self::parse(&self.raw, &self.session_id, false)
+            ..Self::parse(&self.raw, &self.session_id, false, self.permissions)
         }
     }
 
-    fn parse(result: &Value, fallback_id: &str, legacy_first: bool) -> Self {
+    /// Re-reads this reply with `permissions` as the agent's permission
+    /// control: [`Self::modes`] becomes the levels that control offers.
+    pub(crate) fn with_permissions(self, permissions: AcpPermissions) -> Self {
+        if self.permissions == permissions {
+            return self;
+        }
+        Self {
+            config_seq: self.config_seq,
+            ..Self::parse(&self.raw, &self.session_id, self.legacy_first, permissions)
+        }
+    }
+
+    fn parse(
+        result: &Value,
+        fallback_id: &str,
+        legacy_first: bool,
+        permissions: AcpPermissions,
+    ) -> Self {
         let models = field(result, &["models"]);
         let modes = field(result, &["modes"]);
         let config_options = field(result, &["configOptions", "config_options"])
@@ -261,11 +281,17 @@ impl AcpSessionInfo {
         // ACP v1 moved model and mode selection into `configOptions`. Many
         // agents still advertise the legacy `models`/`modes` objects too; which
         // one wins is adapter policy, so both are parsed here.
+        // An agent can put more than one option in the model category (fx lists
+        // its provider first); the one called `model` is the model.
         let model_option = config_array.and_then(|options| {
-            options.iter().find(|option| {
+            let mut selects = options.iter().filter(|option| {
                 string_field(option, &["category"]).as_deref() == Some("model")
                     && string_field(option, &["type"]).as_deref() == Some("select")
-            })
+            });
+            selects
+                .clone()
+                .find(|option| string_field(option, &["id"]).as_deref() == Some("model"))
+                .or_else(|| selects.next())
         });
         let mode_option = config_array.and_then(|options| {
             options.iter().find(|option| {
@@ -336,7 +362,7 @@ impl AcpSessionInfo {
         let from_config_modes = mode_option.map(parse_config_modes).unwrap_or_default();
         let use_config_modes =
             !from_config_modes.is_empty() && (!legacy_first || available_modes.is_empty());
-        let mode_config_id = if use_config_modes {
+        let mut mode_config_id = if use_config_modes {
             available_modes = from_config_modes;
             mode_option.and_then(|option| string_field(option, &["id"]))
         } else {
@@ -346,11 +372,17 @@ impl AcpSessionInfo {
             modes.and_then(|value| string_field(value, &["currentModeId", "current_mode_id"]));
         let config_current_mode =
             mode_option.and_then(|option| string_field(option, &["currentValue", "current_value"]));
-        let current_mode_id = if use_config_modes {
+        let mut current_mode_id = if use_config_modes {
             config_current_mode.or(legacy_current_mode)
         } else {
             legacy_current_mode.or(config_current_mode)
         };
+        permissions.normalize(
+            &config_options,
+            &mut available_modes,
+            &mut current_mode_id,
+            &mut mode_config_id,
+        );
 
         // Trimmed for display and matching; the agent's exact value is kept to
         // send back.
@@ -389,6 +421,7 @@ impl AcpSessionInfo {
             raw: result.clone(),
             config_seq: 0,
             legacy_first,
+            permissions,
         }
     }
 
@@ -454,7 +487,7 @@ impl AcpSessionInfo {
             modes.insert("currentModeId".into(), Value::String(current.clone()));
         }
         let raw = Value::Object(raw);
-        let parsed = Self::parse(&raw, &self.session_id, self.legacy_first);
+        let parsed = Self::parse(&raw, &self.session_id, self.legacy_first, self.permissions);
         self.models = parsed.models;
         self.current_model_id = parsed.current_model_id.or(self.current_model_id.take());
         self.model_config_id = parsed.model_config_id;
@@ -543,7 +576,7 @@ fn parse_mode(value: &Value) -> AcpMode {
 }
 
 /// Flattens one ACP v1 select option's choices, including grouped choices.
-fn config_choices(option: &Value) -> Vec<&Value> {
+pub(super) fn config_choices(option: &Value) -> Vec<&Value> {
     let mut choices = Vec::new();
     let Some(options) = field(option, &["options"]).and_then(Value::as_array) else {
         return choices;

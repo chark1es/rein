@@ -475,6 +475,8 @@ pub struct FakeHarness {
     session_count: Option<SessionCount>,
     /// The settings each session started with, and every live switch applied.
     session_settings: Option<SessionSettings>,
+    /// The workflows each session runs, when a test asked for some.
+    workflows: Option<FakeWorkflows>,
     /// The MCP endpoint and bearer token each session was started with.
     session_mcp: Option<SessionMcp>,
     /// Model ids the fake session advertises, when a test asks for a catalogue.
@@ -942,6 +944,35 @@ impl SessionSettings {
     }
 }
 
+#[derive(Debug, Default)]
+struct FakeWorkflowState {
+    workflows: Vec<crate::NativeWorkflow>,
+    stops: Vec<String>,
+    unconfirmed: bool,
+}
+
+/// The workflows a fake session runs, and the stops it was asked for.
+#[derive(Clone, Debug, Default)]
+pub struct FakeWorkflows(Arc<Mutex<FakeWorkflowState>>);
+
+impl FakeWorkflows {
+    /// The task ids the session was asked to stop, in order.
+    pub fn stops(&self) -> Vec<String> {
+        self.lock().stops.clone()
+    }
+
+    /// Accepts later stops without ever reporting the workflow ended.
+    pub fn leave_stops_unconfirmed(&self) {
+        self.lock().unconfirmed = true;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FakeWorkflowState> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// One session's MCP injection, as the adapter received it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpInjection {
@@ -1116,6 +1147,7 @@ impl Default for FakeHarness {
             sent_prompts: None,
             native_history: None,
             session_settings: None,
+            workflows: None,
             session_mcp: None,
             advertised_models: None,
             restored_model: None,
@@ -1775,6 +1807,18 @@ impl FakeHarness {
         let settings = SessionSettings::default();
         self.session_settings = Some(settings.clone());
         (self, settings)
+    }
+
+    /// Runs `workflows` in every session, as Claude Code's `Workflow` tool
+    /// does, and lets a test read which were stopped.
+    pub fn with_native_workflows(
+        mut self,
+        workflows: Vec<crate::NativeWorkflow>,
+    ) -> (Self, FakeWorkflows) {
+        let handle = FakeWorkflows::default();
+        handle.lock().workflows = workflows;
+        self.workflows = Some(handle.clone());
+        (self, handle)
     }
 
     /// Records the MCP endpoint and token every session is started with.
@@ -2731,6 +2775,7 @@ impl Harness for FakeHarness {
             script: self.script.clone(),
             session_scripts,
             settings: self.session_settings.clone(),
+            workflows: self.workflows.clone(),
             advertised_models: self.advertised_models.clone(),
             restored_model: self.restored_model.clone(),
             default_models: self.default_models.clone(),
@@ -2836,6 +2881,8 @@ pub struct FakeSession {
     session_scripts: Option<Arc<SessionScripts>>,
     /// Where setting changes are recorded, when a test asked for them.
     settings: Option<SessionSettings>,
+    /// The workflows this session runs, when a test asked for some.
+    workflows: Option<FakeWorkflows>,
     /// Model ids this session advertises, when a test asked for a catalogue.
     advertised_models: Option<Vec<String>>,
     /// The model the agent restored on resume, when a test asked for one.
@@ -3030,6 +3077,31 @@ impl HarnessSession for FakeSession {
 
     fn system_prompt_snapshot_off(&self) -> bool {
         self.snapshot_off
+    }
+
+    async fn stop_native_subagent(&mut self, task_id: &str) -> Result<(), HarnessError> {
+        let Some(workflows) = &self.workflows else {
+            return Err(HarnessError::Unsupported {
+                harness: self.kind,
+                feature: "stopping one of the harness's own subagents".into(),
+            });
+        };
+        let mut state = workflows.lock();
+        state.stops.push(task_id.to_owned());
+        if !state.unconfirmed {
+            for workflow in &mut state.workflows {
+                if workflow.task_id == task_id {
+                    workflow.status = rein_protocol::NativeSubagentStatus::Stopped;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn native_workflows(&self) -> Option<Vec<crate::NativeWorkflow>> {
+        self.workflows
+            .as_ref()
+            .map(|workflows| workflows.lock().workflows.clone())
     }
 
     fn compacts_on_overflow(&self) -> bool {

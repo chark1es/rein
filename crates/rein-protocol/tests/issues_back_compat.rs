@@ -90,3 +90,23 @@ fn an_older_issue_update_defaults_every_new_field() {
     assert!(update.is_empty());
     assert_eq!(update.duplicate_issue_id, None);
 }
+
+#[test]
+fn a_filter_saved_without_an_id_or_search_text_is_a_new_one() {
+    let body = request(
+        r#"{"id":1,"body":{"type":"save_issue_filter","name":"Mine","filter":"assigned"}}"#,
+    );
+    match body {
+        ClientRequest::SaveIssueFilter {
+            filter_id,
+            name,
+            query,
+            ..
+        } => {
+            assert_eq!(filter_id, None);
+            assert_eq!(name, "Mine");
+            assert_eq!(query, None);
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+}

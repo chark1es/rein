@@ -13,8 +13,9 @@ use rein_forge::ForgeError;
 use rein_forge::issues::{LINEAR_ENDPOINT, LinearClient};
 use rein_protocol::ForgeCapabilities;
 use rein_protocol::issues::{
-    ForgeIssueCapabilities, ForgeIssueFilter, LinearAccount, LinearIssue, LinearIssueComment,
-    LinearIssuePage, LinearProjectTeam, LinearTeam,
+    ForgeIssueCapabilities, ForgeIssueCloseReason, ForgeIssueFilter, ForgeIssueState,
+    LinearAccount, LinearIssue, LinearIssueComment, LinearIssuePage, LinearIssueSummary,
+    LinearProjectTeam, LinearTeam, NewIssue,
 };
 
 /// What Linear's issue tracker can do, reported as one capability row so the
@@ -32,10 +33,13 @@ pub fn capabilities() -> ForgeCapabilities {
         graphql: true,
         rerun_checks: false,
         conditional_poll: false,
+        pull_request_actions: false,
+        pull_request_review: false,
+        pull_request_artifacts: false,
         issues: ForgeIssueCapabilities {
             read: true,
-            // Linear comments are writable here; titles, bodies, labels,
-            // assignees and state changes are not.
+            // New issues and comments can be written here; the page does not
+            // edit an existing issue's fields or state.
             write: false,
             comments: true,
             labels: false,
@@ -46,6 +50,7 @@ pub fn capabilities() -> ForgeCapabilities {
             created_filter: true,
             mentioning_filter: false,
             linked_pull_requests: true,
+            create: true,
         },
     }
 }
@@ -280,6 +285,51 @@ impl LinearService {
     ) -> Result<LinearIssueComment, ForgeServiceError> {
         let client = self.client(account_id)?;
         Ok(client.create_comment(issue_id, body).await?)
+    }
+
+    /// Files an issue in the team attached to a project.
+    pub async fn create_issue(
+        &self,
+        project_id: &str,
+        issue: &NewIssue,
+    ) -> Result<LinearIssue, ForgeServiceError> {
+        let mapping = self.mapping(project_id)?;
+        let client = self.client(&mapping.account_id)?;
+        Ok(client.create_issue(&mapping.team_id, issue).await?)
+    }
+
+    /// Closes or reopens an issue through its team's workflow states. `false`
+    /// says it already was in that state.
+    pub async fn set_state(
+        &self,
+        account_id: &str,
+        issue_id: &str,
+        state: ForgeIssueState,
+        reason: Option<ForgeIssueCloseReason>,
+    ) -> Result<(LinearIssueSummary, bool), ForgeServiceError> {
+        let client = self.client(account_id)?;
+        Ok(client.set_state(issue_id, state, reason).await?)
+    }
+
+    /// Whether a team is attached to one of these projects.
+    ///
+    /// One team can be attached to several projects, so every matching choice
+    /// counts: removing the first project must not take write access away
+    /// while another one still uses the team.
+    pub fn team_owned(
+        &self,
+        projects: &[rein_protocol::Project],
+        account_id: &str,
+        team_id: &str,
+    ) -> bool {
+        self.project_teams()
+            .iter()
+            .filter(|mapping| mapping.account_id == account_id && mapping.team_id == team_id)
+            .any(|mapping| {
+                projects
+                    .iter()
+                    .any(|project| project.id == mapping.project_id)
+            })
     }
 
     fn mapping(&self, project_id: &str) -> Result<LinearProjectTeam, ForgeServiceError> {

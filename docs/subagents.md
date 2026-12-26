@@ -3,8 +3,8 @@
 A subagent is a **child thread**: an ordinary rein conversation with a
 `parent_thread_id`. It gets its own harness session, journal, usage accounting,
 approvals and resume id, and can run on any harness this daemon can launch —
-Claude Code, Codex, OpenCode or Antigravity — regardless of the parent's
-harness. The design is recorded in
+Claude Code, Codex, OpenCode, Antigravity or an ACP agent you configured —
+regardless of the parent's harness. The design is recorded in
 [ADR-038](decisions.md#adr-038-a-subagent-is-a-child-thread-not-a-second-session-type)
 and
 [ADR-039](decisions.md#adr-039-delegation-policy-is-enforced-by-the-daemon-not-the-parent).
@@ -26,7 +26,7 @@ with T3 Code's orchestrator, the parent decides what to spawn: it reads
 
 | Tool | Purpose |
 | --- | --- |
-| `subagent_capabilities` | List this computer and the account's other computers, their harnesses, and each harness's models with effort levels and fast tier, from the harnesses' own lists. |
+| `subagent_capabilities` | List this computer and the account's other computers, their harnesses and configured ACP agents, the permission modes each can run in, and its models with effort levels and fast tier, from the harnesses' own lists. |
 | `spawn_subagent` | Create the child on the chosen harness, model, effort and computer, start its first turn, return its id immediately. |
 | `get_subagent_status` | Read state, budget counters and the current activity. |
 | `get_subagent_result` | Wait up to `wait_secs` (default 30, max 45) and return the handoff; a timed-out wait says `wait_timed_out` and the child keeps running. A long result comes in 24 KiB pages: pass the `next_offset` it returns as `offset` to read on. |
@@ -42,6 +42,10 @@ Spawn arguments:
   "harness": "codex",
   "model": "gpt-5-codex",
   "effort": "high",
+  "title": "Retry loop",
+  "role": "implementer",
+  "mode": "auto_accept_edits",
+  "request_id": "0b8f6c1e-7a51-4c1f-9f0e-5d2f7f0f6a11",
   "isolation": "worktree",
   "context": {"kind": "files", "paths": ["src/retry.rs"], "summary": "See the failing test"},
   "budget": {"max_turns": 12, "max_wall_time_secs": 600, "max_tokens": 20000}
@@ -59,8 +63,7 @@ and fast unless you choose them. `"default"` runs the harness's own default
 model, as it does for a thread. A model, effort or fast
 tier you name that the target harness does not list is refused with what it
 does list (inherited settings are not checked)
-(models come from `subagent_capabilities`, never a fixed list). There is no
-permission field: the child runs in the parent's mode. `isolation` is `shared`
+(models come from `subagent_capabilities`, never a fixed list). `isolation` is `shared`
 (default) or `worktree`. `host` names
 another computer of the account (by its name, host id or rein-connect machine
 id; the tool's description lists them) and `workspace` a project there; both
@@ -74,6 +77,44 @@ are optional, see [On another computer](#on-another-computer). Context is one of
 The child does **not** see the parent conversation. The parent must put
 everything the child needs into `task` or `context`.
 
+These arguments shape the child further. All are optional.
+
+| Argument | Effect |
+| --- | --- |
+| `title` | Names the child's thread. One line, at most 200 characters. Without it the thread is named after the task. |
+| `role` | What the child is for, such as `security reviewer`. It is added to the child's first prompt. |
+| `mode` | The most the child may do: `approval_required`, `auto_accept_edits` or `full_access`. A mode wider than the calling turn's is refused. |
+| `plan` | `true` runs the child in its harness's plan mode. Refused where there is none (Codex and OpenCode). |
+| `agent` | The id of a configured ACP agent, which runs the child. It implies `harness: "acp"`. |
+| `request_id` | Makes a retry safe (see below). |
+
+**Limits stay.** `mode` and `plan` hold for the child's follow-ups too, and for
+the subagents it starts itself. A follow-up takes the stricter of the parent's
+mode now and the child's own limit. You can still change the child thread's mode
+yourself; the next follow-up puts the limit back.
+
+**Plan mode.** The child reads and plans, and changes nothing. Its plan asks for
+approval on the parent's card, as any plan does. If you approve it, Claude goes on
+in its supervised mode, whatever `mode` says. To have a plan carried out with more
+access, start another child for it.
+
+**ACP agents.** `agent` picks one of the agents configured in Settings on the
+computer that runs the child. Its model, effort and mode are checked against what
+that agent advertised; one rein has not checked before is started once to ask it.
+An agent that names no modes can only run a child with
+`mode: "approval_required"`, and one with a fixed folder cannot take a worktree.
+A parent that runs on an ACP agent passes it on to its children on the same
+computer. The built-in harnesses have one configuration each, so there is no
+second Claude or Codex account to choose, and a CLIProxyAPI key is still chosen per
+harness in Settings, not per child.
+
+**Retries.** Send the same `request_id` and arguments again after an unclear
+failure and you get the child that already started, in its current state. A
+resend that arrives while the first is starting waits for it. The id belongs to
+the parent thread and is kept with the subagent's record, so it survives a
+restart. A request that started nothing leaves the id free. The same id with
+other arguments is refused.
+
 ### From the app
 
 The subagents panel on a thread uses the same daemon operations through the
@@ -82,12 +123,43 @@ protocol envelope `ClientRequest::Subagent`:
 - `ListSubagents { parent_thread, include_finished }`
 - `GetSubagent { subagent_id }`
 - `CancelSubagent { subagent_id }`
-- `SpawnSubagent { request }` — the Delegate button
+- `SpawnSubagent { request }` — the Delegate button. `request.launch`
+  (`SubagentLaunch`) carries the choices below
 - `StopNativeSubagent { thread_id, task_id }` — stop one of the harness's own
 - `GetNativeSubagentTranscript { thread_id, task_id, … }` — read one's transcript
 - `FollowUpSubagent { subagent_id, message }` — continue a finished child
 - `StopNestedSubagent { subagent_id, nested_id }` — stop a subagent a child on
   another computer runs itself
+
+The **Delegate** dialog offers what `spawn_subagent` takes for the child's shape:
+
+- **Title** and **Role**, both optional. The Subagents tab, the timeline and
+  approval cards then call the child by its title, and its details show the role.
+- **Permissions** starts on this thread's own mode. The list adds only stricter
+  modes and **Plan**, and disables one the chosen harness or agent does not have.
+  A choice the new harness rules out is replaced by a stricter one or left
+  open, never by a wider one.
+- **Harness** also lists the ACP agents configured on the chosen computer. One
+  whose command is missing is shown but cannot be picked, and one with a fixed
+  folder runs shared. A thread on an ACP agent starts the dialog on that agent.
+  Picking one on this computer starts it once to read its models and modes, as
+  New thread does. Another computer's agents are listed from their last check
+  there.
+- **A retry is safe.** Each delegation carries a request id. If it fails and you
+  press **Delegate** again with nothing changed, the same id goes out, so a child
+  that did start is found rather than started twice. Any edit makes it a new
+  request. The app keeps the id until it is answered or the app reloads.
+
+The dialog has no control for effort or the fast tier; an agent can set both
+through `spawn_subagent`.
+
+**Older daemons.** `hello.subagent_launch` says the daemon reads these choices. An
+older daemon would ignore them and run the child with everything its parent may
+do. So the dialog hides them and says to update that computer, and the client
+refuses to send them. A plain delegation still works there. When only the *other*
+computer is older, the mode and role still hold, because the parent's daemon
+applies them before it sends the child; its ACP agents are not offered, and the
+child's thread there is named after the task.
 
 Live progress arrives as `SubagentUpdated`; the parent's journal receives a
 durable `Delegated` item when the child is created and `SubagentFinished` when
@@ -215,6 +287,28 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
   - *One run only:* the sign-in covers the run it was sent with. A resume
     after a usage limit, or a restart of that computer, does not continue it
     there. The run ends as failed saying why; continue it with a follow-up.
+- **Reading a computer's load.** `machine_load` takes nothing and answers how much
+  memory and CPU the other computer has free, which `environment_read {machine}` and
+  `machines_list {include_load}` use.
+  - *Both computers must allow it:* **Manage this computer and MCP servers** (Settings →
+    Sharing & access) is off by default and checked on each computer for every request.
+  - *What is sent:* the system and architecture, the number of running threads, and
+    whole-machine totals with their age. No process, thread, folder or address.
+  - A computer that does not answer in 8 seconds is reported as unreachable.
+- **Listing threads.** The same link carries one request that is about no
+  subagent: `threads_list`, which `threads_list {machine}` uses to list another
+  computer's top-level threads.
+  - *Both computers must allow it:* thread coordination (Settings → Sharing &
+    access) is off by default and checked on each computer for every request.
+    Turning it off on either one ends it.
+  - *What is sent:* at most 50 summaries a page (title, state, harness, model,
+    folder, branch, linked pull request, last activity, queue length) and the
+    first 30 registered projects, redacted there before they leave.
+  - *Which threads:* the ones that computer's own agents could reach. Subagents,
+    side chats and threads working under an outside sign-in are left out.
+  - *Read only:* no message travels, and a listed thread cannot be read,
+    messaged or stopped from another computer. A computer on an older rein
+    refuses the request and says to update rein there.
 - **Secrets.** A value an agent got from a secret card or 1Password is masked
   everywhere a subagent's work is shown: the thread, a harness subagent's
   transcript, and the approvals and questions another computer shows. Claude's
@@ -409,7 +503,8 @@ new run:
   (the tokens already spent are kept as a base);
 - its result is that run's only: the text and usage after the follow-up
   began, an empty answer included when the run only used tools;
-- it runs in the parent's mode as it is now, not the mode an earlier run had;
+- it runs in the parent's mode as it is now, not the mode an earlier run had,
+  and never above the `mode` or `plan` it was started with;
 - a worktree child's worktree is checked out again on its kept branch, and
   removed again when it settles; a child that was stopped or went over budget
   lost its branch, so it is refused. rein reuses or removes the folder only
@@ -476,12 +571,13 @@ The daemon, not the parent model, enforces:
   enforces this policy there (see [On another computer](#on-another-computer));
   any other host is refused with the list of computers.
 - **Permissions** — every subagent runs in its parent's permission mode, full
-  access included, on this computer or another, and so do the harness's own
-  subagents, which share the parent's session. The mode is read when the child
+  access included, or in the stricter one its spawn asked for, on this computer or
+  another. The harness's own subagents always run in their parent's mode:
+  they share its session. The mode is read when the child
   starts: changing the parent's mode applies to the subagents it starts next,
-  not to running ones (as in T3 Code). The Delegate dialog shows it as
-  inherited rather than offering a choice.
-- **Approvals** — the child inherits the parent's runtime mode. A child's
+  not to running ones (as in T3 Code). The Delegate dialog starts on the
+  inherited mode and offers only stricter ones.
+- **Approvals** — a child's
   approval is mirrored onto the parent thread as `sa:<approval id>` with a
   `[Subagent]` prompt prefix and the child's `SubagentId`. Answering either the
   child's id or the parent's namespaced id reaches the same harness session and
@@ -520,8 +616,8 @@ parent's own turns.
 | `cancelled` | The user or parent cancelled it. |
 | `budget_exceeded` | A turn, token or wall-time cap was hit. |
 
-`spawn_subagent` validates the task, harness, budget and isolation before it
-creates anything. A worktree spawn on a non-repository workspace fails with a
+`spawn_subagent` validates the task, harness or agent, mode, budget and
+isolation before it creates anything. A worktree spawn on a non-repository workspace fails with a
 hint instead of silently running shared. The repository probes (is the
 workspace a repository, which repository is it) and `git worktree add` all
 shell out and block, so a worktree spawn runs them on a blocking thread
@@ -1158,7 +1254,9 @@ git's removal backstop can see it (the forced `core.trustctime=true` and
 `crates/rein-daemon/tests/integration/e2e_subagents.rs` drives the real `/mcp` endpoint with
 a token minted for the parent thread and covers spawn, status, result, cancel,
 approval mirroring/cleanup, worktree create/remove and wall-time enforcement
-using `FakeHarness`. The ignored
+using `FakeHarness`. The unit tests in `src/subagents/launch.rs` and
+`src/subagents/agents.rs` cover the limits, plan mode, titles, retries and
+configured agents. The ignored
 `real_claude_delegates_to_codex` test runs a real Claude Code parent delegating
 "Reply with exactly: pong" to a real Codex child.
 
@@ -1173,8 +1271,8 @@ the UI tests in `apps/ui/src/features/subagents/`.
 each other as peers and drives the real `/secure-mcp` route: spawning through
 the MCP tool by computer name, the child thread on the other computer, the
 result handoff, answering a remote approval from the parent's card, stopping,
-resyncing after either daemon restarts, and a computer that no longer lists the
-caller refusing it.
+resyncing after either daemon restarts, listing the other computer's threads only
+while both allow it, and a computer that no longer lists the caller refusing it.
 
 `crates/rein-daemon/tests/integration/e2e_worktrees.rs` lists and clears a settled subagent
 worktree over the wire, and the unit tests in `crates/rein-daemon/src/worktrees/`

@@ -90,6 +90,8 @@ pub enum MoveFailure {
     Repository,
     /// Destination has local edits.
     Dirty,
+    /// Another checkout belonging to this thread still has local work.
+    SecondaryCheckout,
     /// Source has no branch.
     Detached,
     /// No upstream or remote tracking base.
@@ -541,7 +543,8 @@ impl RuntimeMode {
 ///
 /// `true` asks the daemon to generate a branch name, while a string names the
 /// branch explicitly. Serialised untagged so the wire value is a bare JSON
-/// boolean or string.
+/// boolean or string. An object also names the project's other folders that
+/// take part.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(untagged)]
 pub enum WorktreeRequest {
@@ -549,6 +552,10 @@ pub enum WorktreeRequest {
     Generated(bool),
     /// Create a worktree checked out from this branch name.
     Named(String),
+    /// Create a worktree of the project and of each named project folder.
+    /// The daemon settles it into one of the forms above before it stores
+    /// the thread, so no journal holds it.
+    Folders(crate::project_folders::WorktreeFolders),
 }
 
 impl WorktreeRequest {
@@ -557,6 +564,7 @@ impl WorktreeRequest {
         match self {
             Self::Generated(_) => None,
             Self::Named(branch) => Some(branch),
+            Self::Folders(chosen) => chosen.branch.as_deref(),
         }
     }
 
@@ -564,7 +572,7 @@ impl WorktreeRequest {
     pub fn is_requested(&self) -> bool {
         match self {
             Self::Generated(requested) => *requested,
-            Self::Named(_) => true,
+            Self::Named(_) | Self::Folders(_) => true,
         }
     }
 }
@@ -1470,6 +1478,14 @@ pub struct ThreadLifecycleView {
     #[serde(default)]
     #[ts(optional)]
     pub unsettled_at: Option<DateTime<Utc>>,
+    /// When the thread was archived; absent while it is not.
+    ///
+    /// Its `section` stays Settled, so a client that predates the archive
+    /// lists it there. Every other client leaves it out of its lists and
+    /// counts. A thread that is only settled never has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub archived_at: Option<DateTime<Utc>>,
     /// When the thread was pinned.
     #[serde(default)]
     #[ts(optional)]
@@ -2023,6 +2039,7 @@ mod tests {
             created_at: Some(at),
             settled_override: Some(SettledOverride::Settled),
             settled_at: Some(at),
+            archived_at: Some(at),
             pin_order_key: Some("m".into()),
             working: true,
             last_visited_at: Some(at),
@@ -2032,6 +2049,7 @@ mod tests {
         // Flattened: the new fields sit beside `tab`, not in a nested object.
         assert_eq!(value["settled_override"], "settled");
         assert_eq!(value["section"], "settled");
+        assert!(value["archived_at"].is_string());
         assert!(value.get("lifecycle").is_none());
         let decoded: ThreadSummary = serde_json::from_value(value).expect("parse the summary");
         assert_eq!(decoded, summary);

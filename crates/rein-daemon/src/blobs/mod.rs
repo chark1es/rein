@@ -9,6 +9,7 @@
 mod store;
 pub mod upload;
 
+pub(crate) use store::new_send_holder;
 pub use store::{
     AttachmentResolver, BlobError, BlobStore, DOWNLOAD_CHUNK_SIZE, sanitize_name, spawn_gc,
 };

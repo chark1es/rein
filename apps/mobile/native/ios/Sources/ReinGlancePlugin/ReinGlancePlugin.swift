@@ -10,7 +10,13 @@ class GlanceSyncArgs: Decodable {
   let liveActivity: Bool
 }
 
-/// The app's side of the iPhone's widget and Live Activity (ADR-118).
+class HomeWidgetsSyncArgs: Decodable {
+  /// The widgets as JSON text, checked for shape and size by the Rust shell.
+  let snapshot: String
+}
+
+/// The app's side of the iPhone's widget and Live Activity (ADR-118), and of
+/// the widgets agents keep (ADR-260).
 ///
 /// `glanceSync` writes the snapshot into the App Group the widget reads and
 /// asks WidgetKit to redraw, then starts, updates or ends the one Live
@@ -41,6 +47,26 @@ class ReinGlancePlugin: Plugin {
     }
     invoke.resolve()
   }
+
+  @objc public func homeWidgetsStatus(_ invoke: Invoke) {
+    var payload: JsonObject = [:]
+    payload["available"] = GlanceSupport.homeWidgets
+    invoke.resolve(payload)
+  }
+
+  @objc public func homeWidgetsSync(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(HomeWidgetsSyncArgs.self)
+    guard HomeWidgets.decode(args.snapshot) != nil else {
+      invoke.reject("the phone widgets could not be read")
+      return
+    }
+    if GlanceSupport.homeWidgets, let defaults = GlanceStore.sharedDefaults() {
+      GlanceStore.writeHomeWidgets(args.snapshot, to: defaults)
+      // The kind `CustomWidget` in the extension registers.
+      WidgetCenter.shared.reloadTimelines(ofKind: "dev.spwnd.rein.custom")
+    }
+    invoke.resolve()
+  }
 }
 
 enum GlanceSupport {
@@ -56,6 +82,12 @@ enum GlanceSupport {
   /// entitlement), so the widget can read what the app writes.
   static var widgets: Bool {
     extensionPresent && GlanceStore.sharedDefaults() != nil
+  }
+
+  /// Picking which of the agents' widgets to show needs iOS 17 (ADR-260).
+  static var homeWidgets: Bool {
+    guard #available(iOS 17.0, *) else { return false }
+    return widgets
   }
 
   /// iOS 16.2 or later, with the extension that draws the activity and the

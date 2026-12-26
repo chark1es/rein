@@ -1,6 +1,8 @@
 //! Move a thread to a registered project on another account computer (ADR-176).
 use super::*;
 
+pub(crate) mod carried;
+
 impl ThreadManager {
     pub(crate) async fn thread_moves_enabled(&self) -> bool {
         self.thread_lifecycle_settings().await.thread_moves == Some(true)
@@ -20,7 +22,6 @@ impl ThreadManager {
             .lifecycle_settings_store()
             .set_thread_moves(enabled)
             .await
-            .map_err(ManagerError::InvalidRequest)
     }
 }
 
@@ -40,7 +41,22 @@ pub(crate) struct Conversation {
     fast: bool,
     group: Option<rein_protocol::ThreadGroupRef>,
     pinned: bool,
+    // Older peers do not attest to origin. Keep their imported threads
+    // out of privileged agent tools rather than granting new capabilities.
+    #[serde(default)]
+    person_started: bool,
     messages: Vec<crate::journal::ImportedMessage>,
+}
+
+impl Conversation {
+    /// Adds rein's own note at the end, for the agent and the person there.
+    pub(crate) fn push_note(&mut self, text: String) {
+        self.messages.push(crate::journal::ImportedMessage {
+            role: MessageRole::System,
+            text,
+            at: Utc::now(),
+        });
+    }
 }
 
 impl ThreadRecord {
@@ -281,6 +297,10 @@ impl ThreadManager {
                 fast: meta.fast,
                 group: meta.group.clone(),
                 pinned: record.state.pinned(),
+                person_started: !meta
+                    .start_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(AGENT_LAUNCH_PREFIX)),
                 messages,
             },
         ))
@@ -368,6 +388,7 @@ impl ThreadManager {
         project: &str,
         snapshot: crate::thread_move_git::Snapshot,
         conversation: Conversation,
+        work: carried::Work,
     ) -> Result<ThreadId, MoveFailure> {
         use crate::worktrees::create::WorktreeBase;
         if !self.thread_moves_enabled().await {
@@ -438,7 +459,8 @@ impl ThreadManager {
             handoff_pending: true,
             switch_generation: 0,
             chat: false,
-            start_id: None,
+            start_id: (!conversation.person_started)
+                .then(|| format!("{AGENT_LAUNCH_PREFIX}move:{thread_id}")),
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             restart: Default::default(),
@@ -462,6 +484,7 @@ impl ThreadManager {
                 key.to_owned(),
                 String::new(),
                 conversation.pinned,
+                work,
             )
             .await
             .map_err(|_| MoveFailure::Interrupted)?

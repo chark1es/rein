@@ -6,6 +6,9 @@ Services, normalises their answers into the types in `rein-protocol::forge`, and
 keeps credentials and writes inside the daemon. The UI never sees a token and
 never speaks a forge API directly.
 
+Bitbucket Data Center, GitCafe, Cursor Origin and TanStack Source are described
+in [additional-forges.md](additional-forges.md).
+
 ## Supported forges
 
 | Forge | Public host | Self-hosted | API root |
@@ -14,7 +17,7 @@ never speaks a forge API directly.
 | GitLab | `gitlab.com` | GitLab CE/EE | `https://<host>/api/v4` |
 | Gitea | `gitea.com` | any Gitea 1.18+ | `https://<host>/api/v1` |
 | Forgejo | `codeberg.org` | any Forgejo | `https://<host>/api/v1` |
-| Bitbucket Cloud | `bitbucket.org` | no (Server/Data Center unsupported) | `https://api.bitbucket.org/2.0` |
+| Bitbucket Cloud | `bitbucket.org` | no (Data Center is [a forge of its own](additional-forges.md#bitbucket-data-center)) | `https://api.bitbucket.org/2.0` |
 | Azure DevOps Services | `dev.azure.com`, `<org>.visualstudio.com` | no (Azure DevOps Server unsupported) | `https://dev.azure.com/<org>/<project>/_apis/git/repositories/<repo>` |
 
 GitHub uses REST for lists, detail, diffs, comments and checks, and GraphQL only
@@ -162,9 +165,9 @@ unknown instead of “+0 −0”. A file diff's totals count every added or remo
 line inside a hunk, including content that itself begins `+++` or `---`; only
 the file header before the first hunk is a marker.
 
-Bitbucket Server / Data Center and Azure DevOps Server are not supported: they
-use different APIs and hosts, and this build only detects and speaks the cloud
-services.
+Azure DevOps Server is not supported: it uses a different API and hosts, and this
+build only detects and speaks the cloud service. Bitbucket Data Center has its
+own client and accounts; see [additional-forges.md](additional-forges.md).
 
 Diffs for Gitea/Forgejo are fetched as the raw unified patch (`pull/<n>.diff`)
 and parsed locally, which works across versions and does not depend on a newer
@@ -228,10 +231,11 @@ token to the wrong server. Declare custom hosts in
 `base_url` is required and is the public web URL without a trailing slash. An
 Azure DevOps base URL may include one organization or `DefaultCollection`
 segment (`https://dev.azure.com/acme`,
-`https://acme.visualstudio.com/DefaultCollection`). A Bitbucket or Azure host
-may only be declared
-for the cloud services; Server/Data Center and Azure DevOps Server are rejected
-when the host file is read because their APIs differ. The well-known hosts
+`https://acme.visualstudio.com/DefaultCollection`). A `bitbucket` or
+`azure_devops` host may only be declared for the cloud services; Azure DevOps
+Server is rejected when the host file is read because its API differs, and a
+Bitbucket server is declared as
+[`bitbucket_data_center`](additional-forges.md#bitbucket-data-center). The well-known hosts
 `github.com`, `gitlab.com`, `codeberg.org`, `gitea.com`, `bitbucket.org`,
 `ssh.bitbucket.org`, `dev.azure.com` and `ssh.dev.azure.com` are preloaded and
 can be overridden, and every `<org>.visualstudio.com` host is recognised as
@@ -281,6 +285,9 @@ read-only.
 | Bitbucket Cloud (access token) | `read:repository:bitbucket`, `read:pullrequest:bitbucket`, `write:pullrequest:bitbucket` |
 | Azure DevOps | Code: read & write (PAT) |
 
+The Artifacts tab also needs **Actions: read** on a fine-grained GitHub token.
+The other scopes in the table cover it on a classic token and on GitLab.
+
 Grant the fine-grained token access to the repository. If one of the three
 read permissions is missing, the Checks tab and badge show an error. On a
 classic token, `repo` covers check runs and commit statuses.
@@ -297,8 +304,7 @@ which scheme validated (`bitbucket_api_token` or `bitbucket_access_token`) so
 a restart keeps the same credential type. App passwords were retired by
 Atlassian in July 2026 and are not accepted by the form or the docs. A
 Bitbucket Cloud base URL must be the plain `https://bitbucket.org` origin: no
-credentials, path, query or fragment, and no Bitbucket Server/Data Center
-host. An Azure DevOps base URL must be plain `https://` with one optional
+credentials, path, query or fragment, and no Bitbucket Data Center host. An Azure DevOps base URL must be plain `https://` with one optional
 path segment: the organization (`https://dev.azure.com/acme`) or the legacy
 collection (`https://acme.visualstudio.com/DefaultCollection`), and no
 credentials, query or fragment; Azure DevOps Server hosts are rejected. Both
@@ -375,7 +381,9 @@ read the flags instead of assuming all forges behave alike. The list only ever
 names forges; Linear is not one, so its capabilities travel in the response's
 optional `linear` field. A client built before that field existed keeps reading
 the forge list unchanged, and an older daemon's response (with no `linear`)
-means Linear is simply not offered.
+means Linear is simply not offered. Jira's capabilities travel in its own
+`JiraAccounts` answer; a daemon without Jira refuses `JiraListAccounts`, and the
+Issues page then offers no Jira.
 
 | Capability | GitHub | GitLab | Gitea | Forgejo | Bitbucket Cloud | Azure DevOps |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -387,11 +395,15 @@ means Linear is simply not offered.
 | Checks / statuses | yes | yes (pipelines/jobs) | yes | yes | yes (build statuses) | yes (statuses + policies) |
 | Pipeline view | no | yes | no | no | no | no |
 | Server-side diff pagination | yes | yes | no | no | no | no |
-| GraphQL used | yes | no | no | no | no | no |
+| GraphQL used | yes | discussion changes only | no | no | no | no |
 | Re-run failed checks | yes (check suites) | yes (pipeline retry) | no | no | no | no |
 | Conditional PR poll | yes | no | no | no | no | no |
+| Pull request actions | yes | yes | yes | yes | no | no |
+| Pull request discussion changes | yes | yes | yes, except resolving | yes, except resolving | no | no |
+| CI artifacts | yes | yes (job artifacts) | no | no | no | no |
 | Issues read | yes | yes | yes | yes | no | yes (Issue/Bug work items) |
 | Issues write | yes | yes | yes | yes | no | yes |
+| New issues | yes | yes | yes | yes | no | yes |
 | Issue labels | yes | yes | yes | yes | no | yes (tags) |
 | Issue assignees | yes | yes | yes | yes | no | yes (one) |
 | Issue close reason | yes | no | no | no | no | no |
@@ -433,7 +445,7 @@ more** reads the next page. A page that fails leaves its continuation alone,
 so **Load more** can try the same page again; hiding a project or changing an
 account starts a new listing, and a page that arrives late for the old one is
 dropped instead of adding rows from a project that is no longer shown. The
-listing is identified by its accounts and, for Linear, its teams as well, so
+listing is identified by its accounts and its Linear teams or Jira projects, so
 switching an account cannot page the old account's rows. A
 project whose repository no connected account serves is named in the page
 ("No GitHub account matches this repository") rather than silently missing;
@@ -518,8 +530,60 @@ issue read through a repository no registered project checks out is marked
 read-only and every write is refused. Ownership runs off the async runtime;
 reads may reuse a brief cache, but every write scans the checkouts again, so
 removing a project or repointing `origin` stops the next write immediately.
-Requests that read are a paired device's `view` scope; comments, edits and
-links need `approve`; connecting Linear needs `admin`.
+Requests that read are a paired device's `view` scope; comments, edits, new
+issues, saved filters and links need `approve`; connecting Linear or Jira needs `admin`.
+
+### New issues
+
+**New issue** files one on the tracker with a title, description, labels and
+assignees (`ForgeCreateIssue`, `LinearCreateIssue`, `JiraCreateIssue`). It offers each visible
+project's own repository, its Linear team and its Jira project, and the same ownership rule as
+every other write applies. The button needs the tracker's `create` capability,
+which an older daemon does not send. The draft stays when the tracker refuses it.
+
+| Tracker | How it is filed |
+|---|---|
+| GitHub | `POST /repos/{owner}/{repo}/issues`. Without push access GitHub files the issue and drops its labels and assignees, so rein names what was left out. |
+| GitLab | Labels by name; assignees are resolved to project member ids first. |
+| Gitea / Forgejo | Labels are resolved to ids first, as for an edit. |
+| Azure DevOps | A JSON Patch to `workitems/$Issue`, or `$Bug` when the process has no `Issue`. One assignee. |
+| Linear | `issueCreate` in the project's team. Labels come from the team, then the workspace. One assignee, by display name, full name or email. |
+| Jira | `POST /rest/api/3/issue` with the type you pick (`Task`, else the first, when none is named). Labels are created as needed and cannot contain spaces. One assignee, by display name, or by email when they do not hide it. |
+
+Names are resolved before the request that files the issue, so an unknown one
+leaves nothing behind. A dropped connection or a server error after that request
+does not say whether the issue exists. rein never retries it, and the message asks
+you to look on the tracker before filing it again.
+
+### Saved filters
+
+**Saved filters** keeps the filter and search text the page shows under a name.
+It stores no project or account, so one filter works in any project. The daemon
+keeps up to 50 in `<data-dir>/issue-filters.json`, so every device that uses the
+computer sees the same ones (`ListIssueFilters`, `SaveIssueFilter`,
+`DeleteIssueFilter`). Names are unique without regard to case; saving under a
+taken name replaces that filter. A file that cannot be read is left alone: saving
+fails instead of overwriting it.
+
+### Issue tools for agents
+
+Agents can use issues through rein's MCP server when you allow it
+([mcp.md](mcp.md#optional-tools-for-full-access-turns)). They use the connected
+accounts and never a tracker CLI. A tool reaches the workspace's remotes, the
+Linear team and Jira project of the thread's project, and issues already linked to the thread. An
+issue is named by its web address, `owner/name#12`, a number when the workspace
+has one remote, or `ENG-123` (Linear or Jira). With more than one tracker, listing
+and filing need `tracker`, so an issue is never filed in the wrong place by a guess.
+
+Writes keep the page's ownership rule: a fork's `upstream` can be read, not
+written to. GitHub's issue endpoints also accept pull request numbers, so each
+write reads the issue first and refuses a pull request. Closing a Linear issue
+moves it to the team's first `completed` state, or `canceled` for not planned, and
+reopening picks the first `unstarted` one. An issue already open or closed as asked
+keeps its state.
+
+When two accounts serve the same host, the tools cannot choose between them for
+an issue that is not linked to the thread yet; they say so instead of guessing.
 
 ### Linear
 
@@ -530,7 +594,7 @@ the OS keychain or the encrypted secret file, and never returns it;
 project there; the Issues page lists that team's issues beside the project's
 forge issues (GraphQL `issues` / `searchIssues`, cursor paging, workflow
 state families), shows their comments and lets you comment
-(`commentCreate`). The search document passes the team through
+(`commentCreate`) or file a new issue (`issueCreate`). The search document passes the team through
 `searchIssues`'s own `teamId` argument (typed `String`), while the list keeps
 it in the team filter (typed `ID`). Linear's `duplicate` workflow state is a
 closed family, like completed and canceled. Linear issues can be linked to
@@ -550,10 +614,48 @@ Source control keeps a failed account or team load on the page and names the
 reason, the way the forge settings do, rather than showing it as "no workspace
 connected".
 
+### Jira Cloud
+
+Settings → Source control & issues connects a Jira Cloud site with an Atlassian
+email and a classic API token (one without scopes; a scoped token only works
+through another address, which rein does not use). The daemon checks it against
+`/rest/api/3/myself`, stores it in the OS keychain or the encrypted secret file,
+and never returns it. Only `https://<name>.atlassian.net` is accepted, and
+redirects are not followed, so the token reaches no other host. Jira Data Center
+is not supported. Connecting the same site and email again replaces the token.
+
+Choose a Jira project per rein project there. The Issues page lists its issues
+beside the project's others, and lets you read, search, file, edit, move, comment
+on and link them. An issue whose Jira project is not attached to a project on this
+computer is read-only.
+
+- **Comments in Jira Service Management are internal or public, and you choose.**
+  In a service project, a public comment goes to the customer. The page starts with
+  neither chosen and asks again for each comment; an agent must pass `visibility`.
+  Each comment shown says which it is.
+- **A refusal is final.** Such a comment goes only through
+  `POST /rest/servicedeskapi/request/{id}/comment`, which always carries `public`.
+  Jira's ordinary comment endpoint would make it public, so rein never falls back to
+  it: not when the request is refused, not when the issue is no customer request, and
+  not when Jira does not say what kind of project the issue is in. rein also checks
+  the audience Jira stored and says so if it is not the one you chose. After a dropped
+  connection the message asks you to look in Jira before posting again.
+- **Everywhere else a comment has one audience**, and a `visibility` is refused, so
+  nobody believes a comment is private when it is not.
+- **Status.** Jira's workflow decides the moves. The page lists them. An agent's
+  `issue_set_state` takes the only move that opens or closes the issue; with several
+  (Resolved, Declined) it must name one in `status`. A move whose screen has required
+  fields is refused by Jira with their names.
+- **Text.** Jira stores documents, not Markdown. rein converts both ways. A description
+  with something Markdown cannot hold (an image, a table, a mention) is shown but not
+  editable, so an edit never removes it. Service desk replies are sent as wiki markup.
+- **Search** takes words, not JQL. **Linked pull requests** are the ones linked to the
+  issue by address; Jira's development panel has no public API.
+
 ### Thread links
 
 `LinkIssue` stores the tracker scope and provider issue id in the journal, so
-a link survives a restart. A Linear link also stores the issue's human
+a link survives a restart. A Linear or Jira link also stores the issue's human
 identifier (`ENG-123`) and its title at link time, so a failed refresh still
 names the issue instead of falling back to Linear's internal id, whether
 Linear is unreachable or reports the issue missing (a 404, a `NOT_FOUND`
@@ -647,6 +749,11 @@ failure fails the check list: a one-poll outage that brought a dropped
 cancellation back would otherwise look like a new failure to a watch each time
 it happened. Required checks and runs of other events are never dropped.
 
+A re-run with an expected head picks its check suites or pipeline from that
+commit and is refused when the PR has moved on, also when the push lands while
+the runs are being read. On GitLab the pipeline must have run on that commit or,
+for merged results, on a merge of it.
+
 `ForgeRerunChecks` re-runs the failed checks and returns the refreshed checks.
 GitHub re-requests each check suite that has a failed run
 (`POST /check-suites/{id}/rerequest`); GitLab retries the head pipeline
@@ -660,6 +767,344 @@ and says so.
 
 `ForgeListPrCommits` lists a PR's commits oldest first (title, body, author,
 date, link) for the Commits tab; forges that answer newest first are reversed.
+
+## Pull request actions
+
+`ForgeGetPrLifecycle` answers what the account can do to one pull request now,
+and `ForgeActOnPr` does it. Neither says anything about a forge in general: the
+answer depends on the account, the repository's settings and the pull request's
+state, so it is read from the forge each time and never cached by the daemon.
+
+`ForgePrLifecycle.actions` names every action that works now and no other, and
+the PR page draws only those. When the account may merge but the pull request is
+not ready, `merge_blocked` says why and the page shows a merge button that
+explains it instead of one that fails.
+
+| Action | GitHub | GitLab | Gitea / Forgejo |
+| --- | --- | --- | --- |
+| Merge, with the allowed methods | yes | yes (merge or fast-forward by project, squash by choice) | yes |
+| Auto-merge on / off | yes | yes, while a pipeline runs | yes, while a check runs |
+| Join / leave the merge queue | yes | yes (merge trains) | no |
+| Draft on / off | yes | yes (`Draft:` title) | yes (`WIP:` title) |
+| Close / reopen | yes | yes | yes |
+| Update the branch | merge or rebase | rebase | merge, and rebase where allowed |
+| Delete the source branch | yes | yes | yes |
+| Revert | opens a pull request | opens a merge request | no |
+| Approve held workflow runs | yes (runs of a fork) | no | no |
+
+The `pull_request_actions` capability says whether a forge has any of this; a
+client does not send either request without it, so an older daemon shows no
+controls. Bitbucket Cloud and Azure DevOps answer `unsupported`. Bitbucket's merge takes no expected commit, so rein could not
+promise to merge only what was reviewed.
+
+An action always starts with a fresh read:
+
+- An action the read no longer offers is refused, and so is a merge or update
+  method the repository does not allow.
+- Merge, auto-merge, joining the queue, updating or deleting the branch, and
+  approving workflows act on code. They are refused once the head is no longer
+  the commit the page showed, and the commit also goes along with the request
+  where the forge accepts one. The GitLab rebase, the Gitea update and both of
+  their branch deletions accept none, so a push in the moment between the read
+  and the request is not caught there.
+- A GitHub merge is the same guarded merge an agent's `pull_request_merge`
+  uses. An administrator's token does not get past the branch rules on GitHub,
+  and rein never sends Gitea's `force_merge`.
+- A source branch is deleted only once the pull request is merged or closed,
+  while the branch still ends at the pull request's own head, and when no other
+  open pull request merges into it.
+- Approving workflows covers only runs of a fork that wait for a maintainer. A
+  run held by a deployment environment is not included, because allowing it
+  deploys.
+- A merge whose answer was lost is looked up before it is reported as failed.
+
+GitLab reverts on a new branch, `revert-<commit>`, and removes that branch again
+when it cannot revert. A fast-forward merge of several commits has no single
+commit to revert, so revert is not offered for it. GitLab rebases in the
+background: the outcome says `in_progress` and the page asks again until it is
+done.
+
+On GitHub the read is one GraphQL request, whose `viewerCan…` fields are GitHub's
+own answer about permissions. It needs github.com or GitHub Enterprise Server
+3.12. A fine-grained token needs Pull requests and Contents: read & write, and
+Actions: read & write to approve workflows.
+
+Reading is `view`; acting is `approve`. Every action is written to
+`forge-audit.jsonl` with the account, the head and the options, and a refused one
+is not.
+
+## Changing the discussion
+
+The pull request page edits the title, the description and comments, adds
+reactions, requests reviewers, sets labels, submits reviews and resolves review
+threads. `ForgeGetPrReviewTools` answers what the account can do to one pull
+request and each of its comments now, and the page draws only that.
+`ForgeListPrChoices` lists possible reviewers or labels for a picker, and
+`ForgeWritePr` makes one change.
+
+| Change | GitHub | GitLab | Gitea / Forgejo |
+| --- | --- | --- | --- |
+| Title and description | yes | yes | yes |
+| Edit a comment or review comment | yes | yes | yes |
+| Reactions | yes | yes | yes, on the 20 newest comments |
+| Request and remove reviewers | people and teams | people | people and teams |
+| Labels | yes | yes | yes |
+| Review with line comments: comment, approve, request changes | yes | yes | yes |
+| Resolve and reopen a thread | yes | yes | no |
+
+Bitbucket Cloud and Azure DevOps answer `unsupported`, and their pages show no
+such controls.
+
+Each change carries what the person saw, and nothing is sent when that is out of
+date:
+
+- An edit names the text it started from. When the forge has another one by then,
+  the edit is refused with `conflict`; the page keeps what was typed, shows the
+  newer text, and replaces it only on a second save.
+- A review names the full head commit it is of and is refused once the pull
+  request has another head. Reviewing the new commit is a new decision.
+- Reviewers and labels are sent as what to add and what to remove, so a change
+  someone else made meanwhile stays. A label must exist; a typo does not create
+  one.
+- A comment is looked up on this pull request first, so the number of another
+  one's comment changes nothing.
+
+Line comments are drafts in this device's local storage until the review is
+submitted, and the forge learns nothing of them before that. Each remembers what
+its line said. After a push, one whose line reads differently has to be removed or
+written again before the review can be submitted.
+
+A review whose answer was lost is reported as unconfirmed and never sent again by
+rein, because a second one could publish every comment twice. When only part of a
+change went through, the outcome's `problem` says what is missing.
+
+Per forge:
+
+- **GitHub** answers permissions and reactions through GraphQL (`viewerCan…`),
+  with the same version limit as the pull request actions. Listing teams needs
+  `read:org`, or Members: read on a fine-grained token; without it the picker says
+  that teams are missing. Edits, reviews and resolving use the same guarded
+  writes as an agent's `pull_request_*` tools.
+- **GitLab** has no single request for a review. rein writes the summary and line
+  comments as draft notes and publishes them together; if one cannot be written,
+  the others are deleted again. An approval follows with the reviewed `sha`. A
+  request for changes is sent as the reviewer state, and rein checks that GitLab
+  recorded it, because older servers ignore it.
+- **Gitea and Forgejo** take the whole review in one request. Their API does not
+  name permissions, so rein offers editing to a comment's author and to
+  administrators. Forgejo cannot resolve a thread through its API; Gitea resolves
+  single comments, which does not fit the one thread rein shows per review.
+
+GitLab, Gitea and Forgejo publish every pending draft of the account with a
+review. When you already started one on the forge's website, rein refuses to submit
+instead of publishing it along.
+
+Reading is `view`; changing is `approve`. The audit file records who changed what
+and which comment, never the text.
+
+## Reviewing from the Pull requests page
+
+Viewed files, guides and saved views are kept in this device's local storage, not by the daemon or
+the forge. They do not follow you to another device, and GitHub's own "Viewed" marks are separate.
+
+**Viewed files.** Each file on the Files tab has a **Viewed** box. A viewed file folds away and is
+still marked after a reload (`rein.pr-viewed.v1`, up to 4,000 files, least recently used pull
+requests dropped first). The mark holds a digest of the file's diff, not the commit: a push that
+leaves the diff alone keeps it, and any other shows **Changed since viewed**. A binary, omitted or
+truncated patch can hide a change, so those marks also hold the head commit and end with every push.
+The count covers the files loaded so far, and says so while there are more.
+
+**Guide.** **Write guide** asks a model to put the files in reading order, in steps that say what
+changes and what to check. Nothing is sent before you press it. The page names the model first: the
+one chosen for rewriting prompts in **Settings → Chat**, else the agent thread's own. The request
+reuses `EnhancePrompt`, so it carries that request's limits and isolation
+([text-generation.md](text-generation.md)):
+
+- It sends the title, branches, description, file list and patches, up to 15,500 characters. Small
+  patches go in whole and large ones share the rest. The guide says when the model saw only part.
+- At most ten diff pages are read. The head commit is read before and after them, and a push in
+  between stops the request before anything is sent.
+- The model names files by number. Numbers that match no file are dropped, and changed files no
+  step mentions are listed as not covered.
+
+The 20 newest guides are kept (`rein.pr-guides.v1`) with their commit, the step you were on and each
+file's digest. The Guide tab and the bar above the diff say when the commit or a loaded file has
+changed since. **Previous step** and **Next step** open that step's first file, loading more of the
+diff when needed. A failed attempt leaves the guide before it in place.
+
+Each guide belongs to the computer and [account](#choosing-the-account) that read the diff.
+Other computers and accounts can write their own guides independently. If Rein cannot confirm
+the account, refresh the pull request list before opening or writing a guide. Guides saved
+without both identifiers stay hidden and age out as you write new ones.
+
+**Filters and saved views.** Search and the checks, review and draft filters narrow the rows already
+loaded. The forge is not asked, so **Load more** can bring further matches. A saved view keeps the
+list, search and filters under a name, without a repository (`rein.pr-views.v1`, up to 50).
+
+**Row actions.** Rows offer **Close** and a menu (ready, draft, reopen, close) where the daemon
+announces `pull_request_actions`. Drag from a row's Close button to pick a run of rows, or hold
+Shift and press the arrow keys on it; Escape cancels. A dialog lists every pull request before any
+closes. They then close one at a time through `ForgeActOnPr` with the account the page uses. A
+refusal stays on its own row and the rest continue. When a close reports an error, the pull request
+is read again, and one that is closed counts as done.
+
+## Pull request stacks
+
+A pull request that merges into another one's branch depends on it. `ForgeGetPrStack` reads the open
+ones around a pull request, and the page shows **Stack 2 of 3** in its header with every layer to
+open. Nothing is shown for a pull request on its own. Only GitHub has stacks; the other forges
+answer `unsupported`.
+
+A layer has to be a branch of the repository itself, so pull requests from a fork are left out. So
+is a branch other work is collected on: the default branch, one whose rules refuse force pushes, or
+one with two or more recently merged pull requests into it. rein reads up to 1000 open pull requests
+and 50 layers. Beyond the first limit a stack is shown but not changed.
+
+Both changes send `pins`: each layer's number, full head commit and base branch as the dialog listed
+them. The daemon reads the stack again and refuses everything when one no longer matches. One change
+runs in a repository at a time.
+
+**Restack** (`ForgeRestackPrs`) rebases every layer onto the one below it, and the bottom one onto
+the stack's base branch.
+
+- It needs a project on the computer whose first remote is the repository, and git 2.40. It uses that
+  checkout's objects and git credentials, and changes no worktree, index or local branch. Reset your
+  own copy of a branch afterwards.
+- All branches go out in one atomic push. Each carries the commit it must still have on the forge
+  (`--force-with-lease`), so someone else's push in between stops the whole restack.
+- Commits of a pull request that was squashed into the base recently are left out. When the bottom
+  layer still points at that one's branch, it is moved onto the base branch.
+- Refused, with nothing changed: a conflict (the message names the layer, commit and files), a merge
+  commit in a layer, a layer that would have nothing left, a shallow checkout, more than 500 commits.
+- Authors, dates and messages stay. The committer is you, and signatures are lost. The checkout's
+  `pre-push` hook runs as for any push.
+
+**Merge from the bottom** (`ForgeMergePrStack`) merges the layers up to the one you choose, one after
+the other. Each is the same guarded merge as [above](#pull-request-actions).
+
+- Before the first merge it checks every chosen layer for new commits, drafts, conflicts and a merge
+  queue. A queue takes one pull request at a time, so a stack does not merge through one here.
+- Before each later merge it points that layer at the base branch, waits for GitHub to work out
+  whether it can merge there, and checks its commit and base again. It never rebases a layer, so
+  only commits you saw are merged.
+- Several layers can use a merge commit or a squash. A rebase merge would add the lower layer's
+  commits twice, so it is offered for one layer only.
+- It stops at the first layer that does not merge. A layer whose required checks or review have to
+  run for the new base stops it too; merge the rest once they are done.
+- The layers left on top of a merged one are pointed at the base branch. After a squash, restack them.
+
+`ForgeStackOutcome` lists each layer as done, unchanged, failed, unconfirmed or not started, with the
+reason. Unconfirmed means the change was sent and its answer was lost, so look at the pull request
+before trying again. A change that was refused before it did anything is an error instead. Closing
+the dialog or the app does not stop a change that is running.
+
+Reading is `view`; both changes are `approve`. `forge-audit.jsonl` gets `stack.restacked` with the
+old and new commit of every layer, `pr.retargeted`, and `pr.merged` for each merge. A token needs
+what [pull request actions](#pull-request-actions) need.
+
+## Choosing the account
+
+When several accounts on one computer serve the repository, such as a personal and a work login on
+github.com, the list's header has an **Account for owner/repo** menu. As on the Issues page, the first
+match is used until you pick another. The pull request and its comment box then say whose account it
+is.
+
+- **One account for everything.** The list, the pull request, its comments, checks, commits, diff,
+  artifacts and guide, and every change made from the page name that account's id. The daemon refuses
+  an id it does not know or that is for another host. Requests wait for account discovery. If it
+  fails or finds no match, rein keeps any saved account id. Without a saved id, the daemon can
+  resolve a single match and refuses ambiguous requests.
+- **Kept per repository and computer** on this device (`rein.pr-accounts.v1`). An open page keeps
+  its account when another window picks a different one.
+- **A chosen account that is gone is not replaced.** When other accounts match, the page asks
+  which one to use and sends nothing until you choose.
+- **Switching starts afresh.** The rows and page reached belong to the account that read them, and an
+  answer that arrives late for the one before is dropped. A write already sent stays with the account
+  that sent it. The same write as another account is refused while it is on its way. A question
+  about closing rows is answered with the account it was asked for.
+- **Pushed checks** do not say which account read them. With several accounts the page takes an
+  update as a sign to read the checks again with its own.
+
+Viewed marks and a started review stay with the pull request, not the account. A review is sent with
+the account the page shows when you submit it.
+
+`ForgeOpenPr` has no account field, so **Open PR** is disabled on this page while several accounts on
+the computer in front match. **Link pull request…** and the thread's git actions do not name one
+either, and the daemon refuses them there.
+
+## Through another computer
+
+The Pull requests page can read and act on a repository through another connected computer, for when
+the one in front has no account for it. The **Computer** menu in the page's header lists the
+connected computers with their matching account. It appears once another one has access. When the
+one in front has no matching account and its list fails, the page offers the computers that do.
+
+- **You choose.** Acting through a computer means acting as its account, so rein offers a computer
+  and never switches to one. The choice is kept per repository on this device (`rein.pr-routes.v1`).
+  Choosing the computer in front removes it. A routed pull request names the computer and account.
+- **Tokens stay put.** Each request goes over this device's own connection to that computer, whose
+  daemon uses its own account. `ForgeListAccounts` returns names and capabilities, never a token.
+  Only pull request reads, comments, replies, check re-runs and lifecycle actions can be routed.
+- **Its permissions apply.** That daemon checks this device's scopes there (`view` to read,
+  `approve` to act) and writes its own audit entry. A refusal is shown and nothing else is tried.
+- **Offline is an error.** A request waits up to three seconds for a reconnect, then names the
+  computer. A write also needs the connection to be online when it is sent. The page reads again
+  when the computer is back.
+- **Writes are sent once.** Repeating a pending write on the same connection and account shares
+  its result. Another connection or account must wait for it to finish. After a lost answer the
+  page says the change may have been made and reads the comments again after a comment or reply.
+  rein does not send it a second time.
+
+Work that belongs to a thread stays on the thread's computer: opening a pull request, linked
+threads, watching and handing to an agent. Handing over needs an account on the computer in front,
+because its daemon reads the pull request for the agent. If several there match, pick one for the
+repository on that computer first. A guide's diff is read through the chosen
+computer and written by the model of the computer in front.
+
+The code is in `apps/ui/src/features/forge/route/`.
+
+## CI artifacts
+
+The PR page's **Artifacts** tab lists the files CI made for one commit of the
+pull request, the head unless another commit is picked, and opens an HTML page
+in one, such as a test or coverage report. GitHub lists them per Actions run
+(up to 30 runs of a commit), GitLab per job of the merge request's own pipelines
+(up to 5 of a commit, a fork's and merged results included). A list that leaves
+something out says so. The `pull_request_artifacts` capability says whether a
+forge has this; the other forges answer `unsupported`. All three requests need
+only a paired device's `view` scope.
+
+Everything in an artifact was written by whoever opened the pull request, so
+each step has its own limit:
+
+- **Which artifact.** `revision` must be one of the pull request's commits, and
+  the artifact must come from that commit. An id of anything else in the
+  repository is refused.
+- **Download.** The account's token goes only to the forge. GitHub, and GitLab
+  with object storage, answer with a signed link on another host; it is followed
+  without the token, over HTTPS (plain HTTP only for a forge configured with it),
+  and so is every redirect after it, even one back to the forge. The link never
+  appears in an error. An archive over 64 MiB is refused, by its stated size
+  where there is one and otherwise while it downloads.
+- **Unpacking.** The archive stays in memory and nothing is written to disk. Its
+  own numbers are not trusted: at most 20,000 files, and a file stops unpacking
+  at 8 MiB whatever size it claims. Links, encrypted files and paths that leave
+  the archive are left out. The daemon keeps the two archives opened last, until
+  nobody has read them for five minutes.
+- **Showing.** The page is prepared like a workspace preview
+  ([html-preview.md](html-preview.md)), with files from the artifact inlined up to
+  10 MiB, in the same `sandbox="allow-scripts"` frame with an opaque origin. A
+  second policy ahead of the page takes away all network access: no CDN scripts,
+  images, fonts or requests. A link asks before it opens in the browser.
+
+A content policy does not stop a page's script from navigating its own frame. In
+the desktop and phone apps and the hosted web app, the app's `frame-src` blocks
+that; a development build in a plain browser does not. The frame stays sandboxed
+either way.
+
+A page cannot link to another page of the same artifact; pick it in the file
+list. An artifact that is not a ZIP archive, or uses a compression other than
+Deflate, has to be downloaded on the forge.
 
 ## Requests and events
 
@@ -679,11 +1124,28 @@ daemon:
 - `ForgeListPrComments { repo, number }` — general comments, review threads
   (path/line/side/resolved) and reviews
 - `ForgeListChecks { repo, number }`
+- `ForgeGetPrLifecycle { repo, number }` and
+  `ForgeActOnPr { repo, number, expected_head, action }`; see
+  [Pull request actions](#pull-request-actions)
+- `ForgeGetPrReviewTools { repo, number }`,
+  `ForgeListPrChoices { repo, number, kind, query }` and
+  `ForgeWritePr { repo, number, write }`; see
+  [Changing the discussion](#changing-the-discussion)
+- `ForgeGetPrStack { repo, number }`,
+  `ForgeRestackPrs { repo, number, base_branch, pins }` and
+  `ForgeMergePrStack { repo, base_branch, pins, method }`; see
+  [Pull request stacks](#pull-request-stacks)
+- `ForgeListPrArtifacts { repo, number, revision }`,
+  `ForgeOpenPrArtifact { repo, number, revision, artifact_id }` and
+  `ForgeReadPrArtifact { …, path, offset }`; see [CI artifacts](#ci-artifacts)
 - `ForgeReply { repo, number, thread_id, comment_id, body }`
 - `ForgeComment { repo, number, body }`
 - `ForgeOpenPr { thread_id, title, body, base }` — the daemon detects the
   workspace remote, pushes the thread branch when the remote does not have it,
-  then opens the PR
+  then opens the PR. With `draft`, read `summary.draft` on the answer: a forge
+  that opens and drafts in two steps can finish only the first. The PR exists
+  then, so it is a success, linked and audited as the open PR it is; never send
+  the request again
 - `ForgeHandPrToAgent { repo, number, thread_id?, target? }`
 
 The thread header's git button (see [git-actions.md](git-actions.md)) uses
@@ -700,8 +1162,8 @@ stats, then either appends it to an existing thread and starts a turn, or
 creates a new thread when `target` is supplied. Bodies and thread counts are
 truncated so a huge PR cannot blow up the prompt.
 
-Writes (`reply`, `comment`, `open_pr`, and follow-up messages from
-`hand_pr_to_agent`) are appended to `<data-dir>/forge-audit.jsonl` with time,
+Writes (`reply`, `comment`, `open_pr`, pull request actions and discussion changes, and follow-up
+messages from `hand_pr_to_agent`) are appended to `<data-dir>/forge-audit.jsonl` with time,
 action, account, forge, repository, PR number and non-secret metadata. The file
 is local and append-only.
 
@@ -776,11 +1238,52 @@ that starts a turn, naming what changed and linking to the PR or comment:
 - every required check passes (skipped when the forge cannot say which checks
   are required — GitHub without branch-rule access, a Gitea token that is not
   an administrator);
+- every check reported so far passes and none is marked required. The message
+  says whether the forge marks none as required or cannot say, and never claims
+  that the requirements to merge are met. A re-run that passes again is not
+  news; a check that joins later, or passing after a failure, is;
+- a check or a workflow run waits for someone to approve or start it;
+- no check has reported on the newest commit for 15 minutes. Where nothing
+  suggests that checks are coming (no required check is named, and none ran
+  while the watch did), this is said once per watch rather than after each push;
 - the remaining checks finish after a failure was reported;
 - someone other than the linked account comments or reviews (including inline
-  review comments);
+  review comments), or changes the text of such a comment or review;
 - the branch starts to conflict;
+- the branch is behind its base and the forge refuses to merge it until it is
+  rebased or updated. While it also conflicts, only the conflict is reported;
+- the merge queue (GitHub) or merge train (GitLab) drops the PR without merging
+  it, with the forge's reason;
 - the PR merges or closes, which also ends that watch. A PR that is already merged or closed has nothing left to watch, so the panel offers no Watch for it and a watch request ends at once.
+
+Approvals, the outdated branch and the merge queue come from one extra read,
+`Forge::watch_signals`, which only the watch makes. Each part can be unknown, and
+an unknown part changes nothing: the watcher keeps what it knew. A failure of
+this read is not a failed read of the PR; a rate limit still pauses the watch.
+
+| | Approvals | Behind its base | Merge queue removal |
+| --- | --- | --- | --- |
+| GitHub | runs with `action_required` (a fork's workflow) or `waiting` (a deployment environment, named when `pending_deployments` is readable; one that only waits for its timer is left out) | `mergeable_state` `behind`; when it is `blocked` or `draft`, a rule that wants branches up to date plus `behind_by` | GraphQL `RemovedFromMergeQueueEvent` |
+| GitLab | blocking manual jobs | `need_rebase`; behind another blocker, a fast-forward or semi-linear project plus `diverged_commits_count` | the "removed … from the merge train" system note, in the newest 100 notes |
+| Gitea, Forgejo, Bitbucket, Azure DevOps | not reported | not reported | not reported |
+
+The first poll reports outstanding approvals and required base updates even
+when they predate the watch. Watching again on the same commit does not
+repeat them. The 15 minutes
+start with the watch's first read of a commit, wait while an approval is
+pending, and start over when the daemon restarts.
+
+An edit counts when the text a reader sees changed; HTML comments, spacing and
+ticked task boxes do not. Edits by a `[bot]` account to its own general comment
+are a status display and are ignored, except from the two review bots below.
+
+Codex and CodeRabbit messages that only report progress do not wake the agent:
+Codex's summary while it is running with no findings, and CodeRabbit's "Review
+triggered", "Currently processing" and review-limit notices. They are matched by
+the exact markers the bots write, so a message in any other shape is reported.
+The result that replaces a notice is compared with what the agent last saw, and
+failed pre-merge checks listed under a notice are reported the first time.
+Inline comments and reviews are never filtered.
 
 Each event is reported once per watch, and re-watching starts a fresh baseline
 so old news is not repeated. Every watcher keeps its own snapshot and
@@ -813,6 +1316,11 @@ archived. A tenth comment-only wake that cannot be delivered is retried like a
 terminal one rather than dropped. A rate limit only pauses the watch until the
 forge's `retry-after` (or two minutes when it does not say); it is not a failed
 read.
+
+The PR, its checks and the extra signals are separate requests that each name
+the head commit they saw. When a push lands between them, the watch reads all of
+them again, up to three times, and then counts one failed read, so one commit's
+checks are never reported for another.
 
 A failed check read (see "Checks, logs, re-run and commits") is a failed read:
 the watcher keeps its baseline, so a partial list can neither wake "the

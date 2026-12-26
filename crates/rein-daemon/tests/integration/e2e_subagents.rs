@@ -680,6 +680,103 @@ async fn the_parent_chooses_the_target_and_the_child_inherits_its_permissions() 
     daemon.stop().await;
 }
 
+/// Title, role, a stricter mode, plan mode and a request id, as the agent
+/// sends them.
+#[tokio::test]
+async fn the_parent_shapes_and_limits_a_child_through_the_mcp_hub() {
+    let repo = git_repo();
+    let daemon = boot().await;
+    let parent = create_parent_with(
+        &daemon,
+        repo.path(),
+        "parent thread",
+        RuntimeMode::FullAccess,
+    )
+    .await;
+    let hub = HubClient::new(&daemon, &parent);
+
+    let arguments = json!({
+        "task": "reply with pong",
+        "harness": "codex",
+        "title": "Pong check",
+        "role": "echo tester",
+        "mode": "auto_accept_edits",
+        "request_id": "7b1c4f0e-pong"
+    });
+    let spawned = hub.spawn(arguments.clone()).await;
+    assert_eq!(spawned["launch"]["title"], "Pong check", "{spawned}");
+    assert_eq!(spawned["launch"]["mode"], "auto_accept_edits", "{spawned}");
+    let child = ThreadId::new(spawned["child_thread_id"].as_str().expect("child thread"));
+    let meta = daemon.manager.thread_meta(&child).await.expect("child");
+    assert_eq!(meta.runtime_mode, RuntimeMode::AutoAcceptEdits);
+    assert_eq!(meta.title, "Pong check");
+    let result = hub
+        .call(
+            "rein__get_subagent_result",
+            json!({"subagent_id": spawned["subagent_id"], "wait_secs": 10}),
+        )
+        .await;
+    assert!(
+        result["structuredContent"]["result"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("echo tester")),
+        "the child was told its role: {result}"
+    );
+
+    // Sent again, it is the same child; for another task it is refused.
+    let again = hub.spawn(arguments.clone()).await;
+    assert_eq!(again["subagent_id"], spawned["subagent_id"]);
+    let refused = |arguments: Value| {
+        let hub = &hub;
+        async move {
+            hub.rpc(
+                "tools/call",
+                json!({"name": "rein__spawn_subagent", "arguments": arguments}),
+            )
+            .await
+            .to_string()
+        }
+    };
+    let mut other = arguments;
+    other["task"] = json!("something else");
+    let conflict = refused(other).await;
+    assert!(conflict.contains("other arguments"), "{conflict}");
+
+    // Plan mode is its own switch, and only where the harness has one.
+    let planner = hub
+        .spawn(json!({"task": "plan it", "harness": "claude-code", "plan": true}))
+        .await;
+    let child = ThreadId::new(planner["child_thread_id"].as_str().expect("child thread"));
+    let meta = daemon.manager.thread_meta(&child).await.expect("child");
+    assert_eq!(meta.runtime_mode, RuntimeMode::Plan);
+    let no_plan = refused(json!({"task": "plan it", "harness": "codex", "plan": true})).await;
+    assert!(no_plan.contains("no plan mode"), "{no_plan}");
+
+    // An agent nobody configured, and more than the parent may do.
+    let agent = refused(json!({"task": "x", "agent": "deepseek"})).await;
+    assert!(agent.contains("no ACP agent"), "{agent}");
+    let supervised = create_parent(&daemon, repo.path()).await;
+    let hub = HubClient::new(&daemon, &supervised);
+    let wider = hub
+        .rpc(
+            "tools/call",
+            json!({"name": "rein__spawn_subagent", "arguments": {
+                "task": "x", "mode": "full_access"
+            }}),
+        )
+        .await
+        .to_string();
+    assert!(wider.contains("approval_required"), "{wider}");
+    assert!(
+        daemon
+            .subagents
+            .list(Some(&supervised), true)
+            .await
+            .is_empty()
+    );
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn a_finished_subagent_takes_a_follow_up_through_the_mcp_hub() {
     let repo = git_repo();
@@ -937,6 +1034,7 @@ async fn a_background_tasks_hand_outlives_its_childs_answer() {
             isolation: rein_protocol::SubagentIsolation::Shared,
             context: Default::default(),
             budget: Default::default(),
+            launch: Default::default(),
         })
         .await
         .expect("spawn");
@@ -1024,6 +1122,7 @@ async fn a_grandchild_nests_under_its_child_and_asks_on_the_root() {
         isolation: rein_protocol::SubagentIsolation::Shared,
         context: Default::default(),
         budget: Default::default(),
+        launch: Default::default(),
     };
     let child = daemon
         .subagents
@@ -1094,6 +1193,7 @@ async fn a_root_following_along_sees_the_last_grandchild_finish() {
         isolation: rein_protocol::SubagentIsolation::Shared,
         context: Default::default(),
         budget: Default::default(),
+        launch: Default::default(),
     };
     let child = daemon
         .subagents

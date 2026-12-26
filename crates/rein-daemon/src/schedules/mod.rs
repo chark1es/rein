@@ -1422,7 +1422,7 @@ impl ScheduleService {
             worktree: None,
             start_from_origin: false,
             chat: false,
-            start_id: None,
+            start_id: Some(format!("{}schedule:{}", crate::threads::AGENT_LAUNCH_PREFIX, rein_protocol::ThreadId::new_uuid_v7())),
         };
         let created = |outcome: crate::threads::CreatedThread| Ok(Some(outcome.thread_id));
         match task.destination {
@@ -1436,17 +1436,26 @@ impl ScheduleService {
             ScheduleDestination::ContinueThread => {
                 if let Some(thread_id) = &task.thread_id {
                     self.reconcile_thread(thread_id, task).await?;
-                    self.inner
-                        .manager
-                        .send_automatic_message(
-                            thread_id,
-                            prompt,
-                            Vec::new(),
-                            Some(task.runtime_mode),
-                            None,
-                        )
-                        .await
-                        .map(|accepted| Some(accepted.thread_id))
+                    let manager = &self.inner.manager;
+                    let ceiling = Some(task.runtime_mode);
+                    // A one-time task is a wake-up the thread waited for; a
+                    // workflow step can wait for it too (ADR-152).
+                    let sent = if matches!(task.schedule, ScheduleSpec::Once { .. }) {
+                        manager
+                            .send_wake(
+                                thread_id,
+                                crate::threads::workflow_turns::WakeKind::Background,
+                                prompt,
+                                ceiling,
+                                None,
+                            )
+                            .await
+                    } else {
+                        manager
+                            .send_automatic_message(thread_id, prompt, Vec::new(), ceiling, None)
+                            .await
+                    };
+                    sent.map(|accepted| Some(accepted.thread_id))
                         .map_err(|error| error.to_string())
                 } else {
                     self.inner

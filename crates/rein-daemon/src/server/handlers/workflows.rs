@@ -1,7 +1,7 @@
 //! Workflow requests and the transient change stream (ADR-152).
 //!
 //! Reads answer while Settings → Labs → Workflows is off, so the page can show
-//! what is in the folder; starting, answering and retrying are refused with
+//! what is in the folder; starting, answering, signalling and retrying are refused with
 //! the "workflows are off" error. Changes travel as transient
 //! `WorkflowChanged` frames on [`Topic::Workflows`]; a client that reconnects
 //! re-reads what it shows.
@@ -17,7 +17,7 @@ use crate::server::Connection;
 use crate::server::forward::{
     ForwardConfig, ForwardContext, ForwardFrame, FullPolicy, LagPolicy, forward_loop,
 };
-use crate::workflows::WorkflowEvent;
+use crate::workflows::{RunFilter, SignalRequest, StartRequest, WorkflowEvent};
 
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
@@ -64,8 +64,20 @@ pub(super) async fn handle(
             .list()
             .await
             .map(|definitions| ResponseBody::WorkflowDefinitions { definitions }),
-        WorkflowRequest::Runs { workflow, limit } => workflows
-            .runs(workflow.as_deref(), limit)
+        WorkflowRequest::Runs {
+            workflow,
+            limit,
+            tags,
+            subject,
+        } => workflows
+            .find_runs(
+                &RunFilter {
+                    workflow,
+                    tags,
+                    subject,
+                },
+                limit,
+            )
             .await
             .map(|runs| ResponseBody::WorkflowRuns { runs }),
         WorkflowRequest::Run { run_id } => workflows
@@ -76,8 +88,21 @@ pub(super) async fn handle(
             .asks()
             .await
             .map(|asks| ResponseBody::WorkflowAsks { asks }),
-        WorkflowRequest::Start { workflow, payload } => workflows
-            .start_run(&workflow, payload)
+        WorkflowRequest::Start {
+            workflow,
+            payload,
+            tags,
+            subject,
+            idempotency_key,
+        } => workflows
+            .start_with(StartRequest {
+                workflow,
+                values: payload,
+                tags,
+                subject,
+                idempotency_key,
+                ..StartRequest::default()
+            })
             .await
             .map(|run| ResponseBody::WorkflowRuns { runs: vec![run] }),
         WorkflowRequest::Answer {
@@ -91,6 +116,27 @@ pub(super) async fn handle(
                 .map(|run| ResponseBody::WorkflowRun { run }),
             Err(error) => Err(error),
         },
+        WorkflowRequest::Signal {
+            run_id,
+            name,
+            payload,
+            signal_id,
+        } => {
+            let signal = SignalRequest {
+                run_id: run_id.clone(),
+                name,
+                payload,
+                signal_id,
+                untrusted: false,
+            };
+            match workflows.signal(signal).await {
+                Ok(()) => workflows
+                    .run(&run_id)
+                    .await
+                    .map(|run| ResponseBody::WorkflowRun { run }),
+                Err(error) => Err(error),
+            }
+        }
         WorkflowRequest::Cancel { run_id } => match workflows.cancel(&run_id).await {
             Ok(()) => workflows
                 .run(&run_id)

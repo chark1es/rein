@@ -455,6 +455,16 @@ on the desktop, the phone and the web app, and through the relay
   messages get a JSON-RPC error. Full screen, `ui/update-model-context` and downloads are not
   offered.
 
+### Pages from rein's own tools
+
+`rein__html_render` shows a page the agent wrote in the same frame
+([html-preview.md](html-preview.md#pages-an-agent-shows-in-the-thread), ADR-270). There is a new page
+per call, so the tool names it in its *result* (`_meta.ui.resourceUri`), not in its definition. The
+hub accepts that from built-in tools only, takes it out before the harness sees the result, and
+records the call like an app's, with `server_id` `rein`. The document comes from the provider that
+keeps it, always without origins or device features. Every other app request for it is refused, since
+it has no server.
+
 ### Turning apps off
 
 Each expanded server row has an **Apps** switch (**Show its apps in threads**). It is
@@ -476,7 +486,7 @@ switches. An older daemon sends no switch, and the page hides it.
 `ListServers`, `Upsert`, `Create`, `Update`, `Remove`, `SetEnabled`, `Import`, `ApplyImport`,
 `ResolveConflict`,
 `Share`, `Unshare`, `PendingApprovals`, `RespondApproval`, `ListTools`, `TestCall`,
-`ListOutsideAgents`, `RevokeOutsideAgent`, `AgentTools`, `SetAgentToolsEnabled`, and for MCP Apps
+`ListOutsideAgents`, `RevokeOutsideAgent`, `AgentTools`, `SetAgentToolsEnabled`, `SetAgentCapability`, and for MCP Apps
 `SetAppsEnabled`, `ReadAppDocument`, `GetAppTool`, `CallAppTool` and `ReadAppResource` (the last
 four name a thread and a tool call; its harness's scope applies. `ReadAppDocument` and `GetAppTool`
 need `view`; `CallAppTool` and `ReadAppResource` need `approve`).
@@ -514,11 +524,154 @@ The thread-scoped PR tools and `thread_status` are the `AgentToolsProvider` in
 harness's rein-tools switch is on and memory is not off for the thread or its project
 ([memory.md](memory.md), ADR-088, ADR-240). `memory_list`, `memory_context` and
 `memory_feedback` are no longer offered to harnesses. The browser tools (`rein__browser_open`,
-`_navigate`, `_snapshot`, `_screenshot`, `_click`, `_type`, `_close`) are the
-`BrowserToolsProvider` in `crates/rein-daemon/src/browser_agent.rs`, listed only while Settings →
+`_navigate`, `_snapshot`, `_screenshot`, `_click`, `_type`, `_close` and the others in
+[browser.md](browser.md#agents-in-the-browser-labs)) are the `BrowserToolsProvider` in `crates/rein-daemon/src/browser_agent.rs`, listed only while Settings →
 Labs → Agent browser access is on and the harness's rein-tools switch is on; each call goes to a
-desktop app that hosts the browser ([browser.md](browser.md), ADR-148). Outside agents use the same `/mcp` route with
+desktop app that hosts the browser (ADR-148, ADR-251), or to the computer's own when that is on
+(`crates/rein-daemon/src/server_browser`, ADR-280). `rein__browser_record_stop` answers with a video attached to the thread. `rein__browser_evaluate` is listed only with
+the second switch, **Agents can run JavaScript**. `rein__html_preview` and `rein__html_render` are the
+`HtmlToolsProvider` in `crates/rein-daemon/src/html_tools/`, listed while the harness's rein-tools
+switch is on (ADR-270). Outside agents use the same `/mcp` route with
 an OAuth token and a smaller tool set; see [outside-agents.md](outside-agents.md).
+
+### Optional tools for full-access turns
+
+Under Settings → Access, enable rein tools for the harness and then choose the additional
+permissions it needs. These switches start off. Only a local top-level thread you started can
+use these tools during a full-access turn. Each call checks the active turn and current settings.
+An agent cannot delegate this permission by launching another thread or creating a fork.
+
+**Act on pull requests and CI** allows changes without a second confirmation. A pull request
+must belong to a remote of the thread's workspace or already be linked to the thread.
+The names below omit the `rein__` prefix.
+
+| Tools | What they do |
+| --- | --- |
+| `pull_request_read`, `pull_request_create`, `pull_request_update` | Read a revision, push and open a PR, or edit its title and body. |
+| `pull_request_respond`, `pull_request_review`, `pull_request_merge` | Discuss and resolve threads, submit a review, or merge. Approval and merge require the expected head SHA. |
+| `ci_logs`, `ci_rerun` | Inspect a bounded log excerpt or rerun check suites with failures. |
+| `link_pull_requests`, `unlink_pull_requests` | Link or unlink up to 20 PRs, reporting results individually. |
+
+`pull_request_create` succeeds once the PR exists. `draft_error` says that it was
+created but is not the draft asked for, and `link_error` that it is not linked to the
+thread; neither is a reason to create it again.
+
+GitHub supports the full set. Other forges may decline a write or log request that their
+client does not support.
+
+**Work with issues** allows reading, filing, commenting on, closing and linking tracker
+issues without a second confirmation. The tools reach the workspace's repositories, the
+project's Linear team and Jira project, and issues already linked to the thread. They
+refuse pull request numbers ([forges.md](forges.md#issue-tools-for-agents)).
+
+| Tools | What they do |
+| --- | --- |
+| `list_issues`, `issue_read` | List or search a tracker, or read an issue with its assignees, linked PRs and comments. |
+| `issue_create`, `issue_comment`, `issue_set_state` | File an issue and link it to the thread, comment, or close and reopen. A comment on a Jira Service Management issue must say `internal` or `public`. |
+| `link_issue`, `unlink_issue`, `list_thread_issues` | Manage the issues linked to the thread. |
+| `list_issue_filters` | List your saved issue filters, which `list_issues` accepts by name. |
+
+**Work with other threads** allows an agent to reach other top-level threads across projects.
+Two linked computers with this switch on can list each other's redacted thread summaries
+and project names and paths. History and control stay on the local computer.
+
+| Tools | What they do |
+| --- | --- |
+| `threads_list`, `threads_search`, `threads_read` | Find conversations and inspect their history. Use `machine` with `threads_list` to list a linked computer. |
+| `threads_launch`, `threads_launch_many` | Start a thread or share a checkout among several new threads. |
+| `threads_send`, `threads_wait`, `threads_interrupt` | Send work, follow a run or interrupt it. |
+| `thread_rename`, `thread_organize`, `thread_groups`, `thread_group_update` | Name and organize conversations. |
+| `thread_queue`, `thread_queue_update`, `thread_questions`, `thread_question_answer` | Manage waiting messages or answer a supported question. Permission prompts still require human approval. |
+| `thread_settings`, `thread_configure` | Read or change thread options within the existing access limit. |
+| `thread_fork_points`, `thread_fork`, `thread_transfer_status`, `thread_merge_back` | Fork at a completed turn or send the fork's new text back as a prompt in its source thread. |
+| `attachment_upload_begin`, `attachment_upload_chunk`, `attachment_send`, `attachment_discard` | Upload and send files as chunks. No local path is accepted. Pending uploads expire after one hour or a daemon restart. |
+
+**Manage this computer and MCP servers** also lets an agent choose where to run work:
+
+| Tools | What they do |
+| --- | --- |
+| `machines_list` | List your computers. With `include_load`, each online one also reports its free memory, CPU and running threads, or `load_unavailable` with the reason. |
+| `environment_read` | Read this computer's system, load and preferences. With `machine`, read another computer's system and load; its preferences are read only there. |
+
+Another computer answers only while this switch is on there too
+([subagents.md](subagents.md)). A reading more than a minute old gives no level (`stale`),
+so it is never mistaken for a free computer. No tool lists processes or returns a credential.
+
+Agent messages, file sends and fork merges identify the sending agent. A Stop
+continues to block these messages until the person sends a message or explicitly
+asks the agent to continue. In the latter case the agent can pass `after_stop: true`.
+An upload refused because of a Stop stays available until it expires.
+
+### Project, environment and conversation tools
+
+- **Manage projects** enables `projects_list`, `projects_read`, `projects_create`,
+  `projects_update`, `projects_remove` and the `projects_clone` operations.
+  Removing a registration leaves its directory in place.
+- **Manage this computer and MCP servers** enables `machines_list`,
+  `machine_pair_request`, `machine_unlink`, `environment_read`, `environment_update`,
+  `mcp_servers_list` and `mcp_server_update`. The person approves pairing,
+  unlinking and server changes in the app. Only the person handles pairing codes.
+- **Move and import threads** enables checkout inspection, worktree moves,
+  handoff and conversation import. A move of another thread also needs thread
+  coordination. Use `conversation_import_scan` to select a saved session, then
+  `conversation_import` to import just that session. Repeating an import with
+  a prompt sends that prompt again.
+- **Work with issues** enables reading and filing issues, changing their state,
+  posting comments and linking or unlinking them in the current project.
+
+### Appearance tools
+
+`appearance_read` and `appearance_update` read and change the theme and the sidebar of a connected
+rein app, for a full-access turn of a top-level thread. They take fixed choices, switches and
+`#rrggbb` colours, never CSS ([appearance.md](appearance.md#agents-changing-how-rein-looks)).
+
+### Phone widget tools
+
+**Manage home screen widgets** (Settings → Sharing & access, off by default) lets a full-access turn of a
+top-level thread keep small widgets for your phone's home screen (ADR-260,
+[mobile-notifications.md](mobile-notifications.md#widgets-your-agents-keep)).
+
+| Tool | What it does |
+| --- | --- |
+| `phone_widgets_list` | Lists this computer's widgets: content, last change and whether this thread keeps each. |
+| `phone_widget_create {title, value?, detail?, progress?, rows?}` | Makes a widget after you approve it on a card that shows its whole content. |
+| `phone_widget_update {widget_id, …}` | Changes the fields it names; `null` clears one. |
+| `phone_widget_remove {widget_id}` | Removes it. |
+
+The thread that keeps a widget changes and removes it without asking again. Any other thread waits
+for your approval, and an approved change hands the widget over to it. A computer keeps at most 12.
+A widget is single lines of text: 40 characters for the title and the value, 120 for the detail, a
+percentage, and five rows of 32 characters a side. There is no field for a URL, script, image or
+action. Text that looks like a credential or hides characters is refused.
+
+### Workflow tools (Labs)
+
+**Manage workflows** (Settings → Sharing & access, off by default) lets a full-access turn of a
+top-level thread work with this computer's durable workflows ([workflows.md](workflows.md)). The
+tools also need Settings → Labs → Workflows; while either is off they are not listed and a call is
+refused, reads included. A thread that a workflow step started cannot use them.
+
+| Tool | What it does |
+| --- | --- |
+| `workflows_list {workflow?}` | Lists the workflows with their start form, schedule and file errors. With `workflow`, one of them with its steps. |
+| `workflow_start {workflow, payload?, tags?, subject?, idempotency_key?}` | Starts a run. Repeating a key with the same payload returns the run it already started. |
+| `workflow_runs {workflow?, tags?, subject?, active?, limit?}` | Lists every active run and the latest finished ones (20, at most 50), newest first. An answer holds at most 100 runs. |
+| `workflow_run_read {run_id, step_id?, offset?}` | Reads a run and its steps, with the last 2,000 characters of each output. With `step_id`, the step's saved output in pages of 12,000 characters. |
+| `workflow_signal {run_id, signal, payload?, signal_id?}` | Sends a signal. Its fields are checked against the run's own definition. |
+| `workflow_resume {run_id}` | Runs a failed run's failed step again, like **Retry step**. |
+| `workflow_withdraw {run_id, step_id, reason?}` | Takes back a question the run is asking you. |
+| `workflow_cancel {run_id}` | Cancels a run and the runs it started. |
+| `workflow_values_list`, `workflow_value_read`, `workflow_value_set`, `workflow_value_delete` | Work with the text values kept for one workflow: at most 1,000 of 64 KiB each. |
+
+- **Agents cannot answer a run's question.** A withdrawn question ends as its time limit would end
+  it, with no choice recorded: the run fails there, or goes on when the step says
+  `on_timeout = "continue"`. Give a question that must be answered no `on_timeout`.
+- Every value call names its workflow and reaches only that workflow's values.
+- A value that looks like a credential is refused. Everything returned is masked for credentials
+  before it is cut to size, and `workflow_value_read` says when something was hidden.
+- What an agent puts in a start, a signal or a reason is treated like a webhook's text: later agent
+  steps get it wrapped as untrusted data.
+- No tool sends or edits a definition, shows a webhook path or changes the Labs switch.
 
 ### Recall tools (Labs)
 
@@ -531,6 +684,41 @@ of their context ([compaction.md](compaction.md), ADR-245, ADR-246). All act on 
 | `checkpoint_get {id?}` | rein's checkpoint of a compaction: the latest when `id` is omitted. Of a fork's source, only what the fork inherited. Every string is masked for credentials. |
 | `thread_search {query, kind?, limit?}` | Searches the thread's own history: messages and finished tool calls (name, summary, path, the last 4 KB of output), masked for credentials (the redactor, `detect` and the live-secret check) before it is indexed and again in every snippet. `kind` is `message`, `tool`, `error` or `file`; `limit` 1–20 (default 10). Returns `{hits: [{entry, role, kind, snippet, why}]}`, ranked by BM25 with hits matching every word first. |
 | `thread_read {entries: [N…]}` | Exactly those entries (at most 20), numbered as `thread_read` pages and checkpoint items `[#N]` number them; a tool call comes back with its output tail. Not combined with `start`, `count` or `offset`; numbers the history does not have are listed under `missing`. The `entries` argument is only in the schema while the switch is on. |
+
+### Stopping a Claude workflow
+
+`claude_workflow_stop {task_id, thread_id?}` stops one workflow Claude Code runs by itself (its
+`Workflow` tool) and the agents it coordinates. The conversation goes on: rein sends Claude's
+`stop_task` control request, never an interrupt. `task_id` is the coordinator's task id, or the id of
+the tool call that launched it; `thread_id` defaults to the calling thread. Only a workflow the
+thread's live session reported can be named. An unknown id sends nothing and the error lists the
+running ones, because Claude answers `success` even for an id it never had (checked against 2.1.358).
+It is offered only while the machine's thread coordination capability is on, to a full-access turn
+of a top-level thread.
+
+| `status` | Meaning |
+| --- | --- |
+| `stopped` | Claude reported the workflow stopped. |
+| `stop_requested` | Claude took the request but did not report the end within five seconds. |
+| `completed`, `failed` | It ended by itself. `already_ended` says it had before the call. |
+
+### Placing threads
+
+`thread_organize {action, thread_id?, until?, minutes?}` places one thread; `thread_id` defaults to
+the calling thread. It is offered under the same rule as the other thread tools, and every other
+thread it names is checked the same way.
+
+| `action` | What it does |
+| --- | --- |
+| `pin`, `unpin` | Adds or removes the pin. |
+| `snooze`, `wake` | Hides the thread `until` a time or for `minutes`, or ends that. |
+| `settle`, `reopen` | Puts a finished thread away in Settled, or brings it back. |
+| `archive`, `unarchive` | Takes the thread out of the sidebar with its history kept, or restores it (ADR-250). |
+| `mark_unread` | Shows the last finished turn as not seen until the person opens the thread. Refused when no turn has finished. |
+
+A thread that is running or waiting for the person cannot be settled or archived, so an agent
+cannot archive its own thread during a turn. `threads_list` leaves archived threads out unless
+`include_archived` is true. `threads_search` finds them, and each carries `archived_at`.
 
 ### Waiting tools
 

@@ -653,6 +653,11 @@ impl ClaudeStreamParser {
         events
     }
 
+    /// The workflows this process reported, by task id, ended ones included.
+    pub fn workflows(&self) -> &std::collections::BTreeMap<String, crate::NativeWorkflow> {
+        self.background.workflows()
+    }
+
     /// How many prompts rein wrote that Claude has not taken up yet.
     pub fn queued_prompts(&self) -> u32 {
         self.background.queued_prompts()
