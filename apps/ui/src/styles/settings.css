@@ -120,8 +120,6 @@
   width: 100%;
   height: auto;
   margin-top: 8px;
-  padding: 6px 10px;
-  line-height: 18px;
   resize: vertical;
 }
 /* A block row's control sits under its label, across the card. */
@@ -135,8 +133,17 @@
   flex: none;
   width: 100%;
   height: auto;
-  padding: 8px 10px;
-  line-height: 18px;
+}
+/* A phone keeps phone.css's padding and line height for its 16 px text. */
+@media (min-width: 640px) {
+  .q-form .q-block-head + textarea.q-input {
+    padding: 6px 10px;
+    line-height: 18px;
+  }
+  .q-form .q-field.q-field-block > .ctl > textarea.q-input {
+    padding: 8px 10px;
+    line-height: 18px;
+  }
 }
 /* A field's own problem, said under its label. */
 .q-form .q-field .lab .s.q-danger {

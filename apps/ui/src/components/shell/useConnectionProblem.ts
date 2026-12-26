@@ -5,6 +5,7 @@ import {
   type ConnectionProblem,
   diagnoseConnection,
   problemDelayMs,
+  problemNeedsPerson,
   type RemoteConnectionFacts,
 } from "@/lib/client/connectionStatus";
 import type { ConnectionSnapshot } from "@/lib/client/types";
@@ -153,6 +154,58 @@ export function useConnectionProblem(options: { effects?: boolean } = {}): {
     problem: problem && !waiting ? problem : null,
     name: remote.name ?? localName,
   };
+}
+
+/** How long rein reconnects on its own before the app says that it can't. */
+export const RECONNECT_GRACE_MS = 10_000;
+
+/** Whether time has reached `at`; re-renders when it does. Null is never due. */
+export function useDeadline(at: number | null): boolean {
+  const [tick, setTick] = useState(0);
+  const due = at !== null && Date.now() >= at;
+  // `tick` re-arms a timer that fired a moment early.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: tick re-runs it on purpose
+  useEffect(() => {
+    if (at === null || due) return;
+    const timer = setTimeout(() => setTick((each) => each + 1), Math.max(0, at - Date.now()));
+    return () => clearTimeout(timer);
+  }, [at, due, tick]);
+  return due;
+}
+
+/**
+ * When `active` began: when it was first seen, or `datedAt` if that is
+ * earlier. A first dial that fails gets its date only then, and that does not
+ * start the wait over; a date that changes is another outage and does.
+ */
+export function useSince(active: boolean, datedAt: number | null): number | null {
+  const began = useRef<{ at: number; datedAt: number | null } | null>(null);
+  const last = began.current;
+  if (!active) {
+    began.current = null;
+  } else if (last === null || (last.datedAt !== null && last.datedAt !== datedAt)) {
+    began.current = { at: datedAt ?? Date.now(), datedAt };
+  } else if (last.datedAt === null && datedAt !== null) {
+    began.current = { at: Math.min(last.at, datedAt), datedAt };
+  }
+  return began.current?.at ?? null;
+}
+
+/** A problem rein is working on right now, so it reads as loading rather than as an error. */
+export function isReconnecting(problem: ConnectionProblem | null): boolean {
+  return problem !== null && problem.reason !== "network" && !problemNeedsPerson(problem);
+}
+
+/**
+ * Whether the desktop still treats this problem as loading: rein has been
+ * reconnecting for less than `RECONNECT_GRACE_MS`. The loading toast speaks
+ * while this is true and the banner once it is not, so never both.
+ */
+export function useReconnectGrace(problem: ConnectionProblem | null): boolean {
+  const reconnecting = isReconnecting(problem);
+  const since = useSince(reconnecting, problem?.downSince ?? null);
+  const over = useDeadline(since === null ? null : since + RECONNECT_GRACE_MS);
+  return reconnecting && !over;
 }
 
 /**

@@ -3647,7 +3647,6 @@ dl.q-tool-io-in {
   background: var(--bg-raised);
   box-shadow: inset 0 0 0 1px var(--line-2);
   padding: 12px 10px 8px 16px;
-  transition: box-shadow var(--duration-micro) var(--ease-enter);
 }
 .q-composer textarea {
   width: 100%;
@@ -3664,6 +3663,9 @@ dl.q-tool-io-in {
 .q-composer textarea::placeholder {
   color: var(--fg-3);
 }
+/* A message box does not light up while someone types in it: the caret shows
+   where the focus is. The buttons in it keep their own focus rings, and a
+   Windows contrast theme still outlines the box (see the end of this file). */
 .q-composer textarea:focus-visible {
   outline: none;
 }
@@ -3752,11 +3754,6 @@ dl.q-tool-io-in {
 }
 .q-comp-menu .q-comp-menu-item .q-mono {
   font-size: 12px;
-}
-.q-composer:focus-within {
-  box-shadow:
-    inset 0 0 0 1px var(--focus),
-    0 0 0 3px color-mix(in oklch, var(--focus) 18%, transparent);
 }
 .q-comp-f {
   display: flex;
@@ -5554,11 +5551,6 @@ dl.q-tool-io-in {
   background: var(--bg-raised);
   box-shadow:
     inset 0 0 0 1px var(--composer-line),
-    var(--composer-shadow);
-}
-.q-composer.q-draft-comp:focus-within {
-  box-shadow:
-    inset 0 0 0 1px var(--line-strong),
     var(--composer-shadow);
 }
 .q-draft-comp .q-comp-in {
@@ -9832,6 +9824,10 @@ html.q-scanning #root {
   resize: vertical;
   line-height: 18px;
 }
+/* A message box, so quiet while typing like the composer. */
+.q-input.q-sub-follow-in:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--input);
+}
 .q-sub-note {
   margin: 12px 0 0;
   font-size: 12px;
@@ -11412,9 +11408,14 @@ button.q-upd-notes {
   width: 100%;
   height: auto;
   margin-top: 8px;
-  padding: 6px 10px;
-  line-height: 18px;
   resize: vertical;
+}
+/* A phone keeps phone.css's padding and line height for its 16 px text. */
+@media (min-width: 640px) {
+  .q-form label.q-field-block > textarea.q-input {
+    padding: 6px 10px;
+    line-height: 18px;
+  }
 }
 /* A segmented control never pushes past its row: in a language whose labels
    are longer than the row, it scrolls sideways inside its own track. */
@@ -12114,31 +12115,6 @@ button.q-upd-notes {
 }
 .q-home-status-sub {
   color: var(--fg-2);
-}
-/* A passing status in the nav bar's middle ("Connecting to atlas" over
-   "showing saved threads from 13:58"): quiet, two short lines inside the
-   bar's fixed 44 px. */
-.q-ph-nav .q-nav-status {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  font-size: 13px;
-  line-height: 16px;
-  font-weight: 500;
-}
-.q-nav-status .q-home-status-head {
-  color: var(--fg-2);
-}
-.q-nav-status .q-home-status-head,
-.q-nav-status .q-home-status-sub {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.q-nav-status .q-home-status-sub {
-  color: var(--fg-3);
-  font-size: 12px;
-  font-weight: 400;
 }
 .q-home-status-acts {
   display: flex;
@@ -13163,7 +13139,7 @@ button.q-upd-notes {
     color: HighlightText;
   }
   .q-input:focus-visible,
-  :is(.q-side-search, .q-composer, .q-filter, .q-chip-field):focus-within {
+  :is(.q-side-search, .q-composer, .q-ph-pill, .q-filter, .q-chip-field):focus-within {
     outline: 2px solid Highlight;
     outline-offset: 1px;
   }

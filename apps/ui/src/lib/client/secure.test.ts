@@ -1262,13 +1262,13 @@ describe("secure transport on resume (ADR-113)", () => {
     });
   });
 
-  it("dials nothing more when the socket answers within 150 ms (140 ms)", async () => {
+  it("dials nothing more when the socket answers within 40 ms (30 ms)", async () => {
     await withSockets(async () => {
       try {
-        const { transport, core, old } = await established("test.resume.140");
+        const { transport, core, old } = await established("test.resume.30");
         transport.resume();
         expect(core.calls.some(([name]) => name === "redial_now")).toBe(true);
-        await vi.advanceTimersByTimeAsync(140);
+        await vi.advanceTimersByTimeAsync(30);
         answer(old);
         await vi.advanceTimersByTimeAsync(500);
         expect(added(core)).toEqual([]);
@@ -1280,12 +1280,12 @@ describe("secure transport on resume (ADR-113)", () => {
     });
   });
 
-  it("dials a replacement at 150 ms and withdraws the old socket once the replacement carries the session", async () => {
+  it("dials a replacement at 40 ms on the local network and withdraws the old socket once the replacement carries the session", async () => {
     await withSockets(async () => {
       try {
         const { transport, core, old, frames } = await established("test.resume.dead");
         transport.resume();
-        await vi.advanceTimersByTimeAsync(149);
+        await vi.advanceTimersByTimeAsync(39);
         expect(added(core)).toEqual([]);
         await vi.advanceTimersByTimeAsync(1);
         expect(added(core)).toEqual([["add_path", "direct", lan.endpoint]]);

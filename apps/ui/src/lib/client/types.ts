@@ -225,8 +225,8 @@ export interface Transport {
   /**
    * Like `redialNow`, for an app back from the background, where the socket
    * in use may have died without a close: when it has not answered within
-   * 150 ms a replacement is dialed beside it on the same route, and
-   * whichever answers first carries the session (ADR-113).
+   * 150 ms (40 ms on the local network) a replacement is dialed beside it on
+   * the same route, and whichever answers first carries the session (ADR-113).
    */
   resume?: () => void;
 }
@@ -261,7 +261,7 @@ export type ClientOptions = {
   topics?: Topic[];
   reconnect?: {
     /**
-     * The wait before the first retry after a drop. Defaults to 250 ms, or
+     * The wait before the first retry after a drop. Defaults to 25 ms, or
      * `baseMs` when that is shorter.
      */
     firstMs?: number;

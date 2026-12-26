@@ -50,6 +50,9 @@ import {
 
 const NO_TURNS: StreamTurn[] = [];
 
+/** Like the composer, a side chat's box does not light up while typing. */
+const QUIET_FOCUS = "focus-visible:border-input focus-visible:ring-0";
+
 /**
  * The right panel's Side chat tab: the thread's side chats, the selected
  * one's question and answers, and a field to ask another (ADR-112).
@@ -158,6 +161,7 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
         aria-label={t("sideChat.ask")}
         placeholder={t("sideChat.placeholder")}
         value={question}
+        className={QUIET_FOCUS}
         disabled={reason !== null || busy}
         onChange={(event) => written.type({ text: event.currentTarget.value })}
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -283,7 +287,7 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
           aria-label={t("sideChat.followUp")}
           placeholder={t("sideChat.followUp")}
           value={reply}
-          className="min-h-10"
+          className={`min-h-10 ${QUIET_FOCUS}`}
           onChange={(event) => written.type({ text: event.currentTarget.value })}
           onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
             // The composer's Enter rules: an IME's confirming Enter (Safari

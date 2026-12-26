@@ -55,8 +55,8 @@ function connection(next: Partial<ConnectionSnapshot>): void {
     lastEventAt: null,
     latencyMs: null,
     error: null,
-    // Down long enough to be past the one-second grace.
-    downSince: Date.now() - 5_000,
+    // Down long enough that reconnecting is no longer just loading.
+    downSince: Date.now() - 60_000,
     nextRetryAt: null,
     lastClose: null,
     ...next,
@@ -127,24 +127,24 @@ describe("connection banner (ADR-092)", () => {
     expect(mock.reconnectNow).toHaveBeenCalled();
   });
 
-  it("waits a second before showing a drop, so a blip never flashes", async () => {
+  it("leaves the first ten seconds of reconnecting to the loading toast", async () => {
     vi.useFakeTimers();
     connection({ downSince: Date.now() });
     render(<OfflineBanner />);
     expect(screen.queryByRole("status")).toBeNull();
-    await act(() => vi.advanceTimersByTimeAsync(900));
+    await act(() => vi.advanceTimersByTimeAsync(9_900));
     expect(screen.queryByRole("status")).toBeNull();
     await act(() => vi.advanceTimersByTimeAsync(200));
     expect(text()).toBe("Can't reach atlas · retrying");
   });
 
-  it("gives a relay restart a few seconds and keeps it quiet", async () => {
+  it("names a relay restart only once it takes too long", async () => {
     vi.useFakeTimers();
     connection({ downSince: Date.now(), lastClose: { code: 1012, reason: "relay_restarting" } });
     render(<OfflineBanner />);
-    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    await act(() => vi.advanceTimersByTimeAsync(9_900));
     expect(screen.queryByRole("status")).toBeNull();
-    await act(() => vi.advanceTimersByTimeAsync(1_100));
+    await act(() => vi.advanceTimersByTimeAsync(200));
     expect(text()).toBe("Reconnecting to atlas · retrying");
   });
 
@@ -169,15 +169,14 @@ describe("connection banner (ADR-092)", () => {
     expect(details).not.toContain("Last error");
   });
 
-  it("says quietly that saved threads are on screen until a daemon reconciles them", () => {
+  it("dates the saved threads after a problem, and leaves a first connect to the toast", () => {
     const savedAt = new Date(2026, 11, 6, 13, 58).getTime();
     mock.state.ui.layout.sidebarOpen = false;
     mock.state.savedData = { savedAt, hostKey: "host" };
     // A first connect: nothing is wrong yet, but the list is the saved copy.
     connection({ status: "connecting", attempt: 0, downSince: null });
     const { rerender } = render(<OfflineBanner beside="threads" />);
-    expect(text()).toBe("Showing saved threads from 13:58");
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
 
     // A problem says it after its headline, instead of the last sync time.
     onLine = false;

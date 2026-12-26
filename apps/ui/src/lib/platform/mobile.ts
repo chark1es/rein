@@ -35,6 +35,7 @@ import {
   forgetDirectPairing,
   hasStoredSecurity,
 } from "@/lib/client/secure";
+import { loadTransportWasm } from "@/lib/client/wasm";
 import { clearHighlightCache } from "@/lib/highlightCache";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
@@ -652,7 +653,14 @@ async function boot(): Promise<void> {
  * consumes a cold-start pairing/deep link and repaints the safe-area CSS.
  */
 export async function preparePlatform(): Promise<void> {
+  // The first encrypted dial needs the transport module: it loads beside the
+  // secrets and the first render, not after them. One that fails to load
+  // here is fetched again by the dial.
+  const warmTransport = () => void loadTransportWasm().catch(() => undefined);
+  const remote = !isDemoMode() && readActiveRemote() !== null;
+  if (remote) warmTransport();
   await prepareSecrets();
+  if (!remote && !isDemoMode() && hasStoredSecurity()) warmTransport();
   if (isMobileShell) recordAnsweredLaunchLinks();
   await offerBootPairing();
   await offerBootDaemonLink();

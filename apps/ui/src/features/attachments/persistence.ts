@@ -89,6 +89,17 @@ export function isNewThreadTrayKey(key: string): boolean {
   return key.startsWith(NEW_THREAD_TRAY_PREFIX);
 }
 
+/** The host and slot of a new-thread draft's tray; null for any other tray. */
+export function parseNewThreadTrayKey(key: string): { host: string; target: string } | null {
+  if (!isNewThreadTrayKey(key)) return null;
+  const separator = key.indexOf(TRAY_SEPARATOR);
+  if (separator < 0) return null;
+  return {
+    host: key.slice(NEW_THREAD_TRAY_PREFIX.length, separator),
+    target: key.slice(separator + TRAY_SEPARATOR.length),
+  };
+}
+
 /** An optimistic thread's tray stays in memory: its temporary id may be reused. */
 export function isPersistentTrayKey(key: string): boolean {
   if (!key.startsWith(THREAD_TRAY_PREFIX)) return true;
@@ -237,6 +248,81 @@ export function readBrowserStorage(): DraftStorage | null {
   }
 }
 
+function attachmentKeys(storage: DraftStorage | null): string[] {
+  if (!storage) return [];
+  try {
+    const keys: string[] = [];
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index);
+      if (key?.startsWith(ATTACHMENT_KEY_PREFIX)) keys.push(key);
+    }
+    return keys;
+  } catch {
+    return [];
+  }
+}
+
+/** A file in a tray this session holds. */
+export type LiveTrayFile = {
+  key: string;
+  name: string;
+  /** Storage had it when this tab last loaded or wrote the tray. */
+  stored: boolean;
+};
+
+/** The trays in memory, where a file too large to store is only. */
+export type LiveTrays = {
+  keys: () => Iterable<string>;
+  files: (trayKey: string) => readonly LiveTrayFile[];
+};
+
+let liveTrays: LiveTrays | null = null;
+
+/**
+ * `use-attachments.ts` says what it holds once it is loaded. A list of drafts
+ * asks here, so it does not load the uploads itself.
+ */
+export function provideLiveTrays(trays: LiveTrays): void {
+  liveTrays = trays;
+}
+
+/** The new-thread slots of `hosts` with a tray, stored or in this session. Reads keys only. */
+export function newThreadTraySlots(hosts: ReadonlySet<string>): { host: string; target: string }[] {
+  const stored = attachmentKeys(readBrowserStorage()).map(parseAttachmentStorageKey);
+  const keys = new Set([...stored, ...(liveTrays?.keys() ?? [])]);
+  return [...keys].flatMap((key) => {
+    const slot = key === null ? null : parseNewThreadTrayKey(key);
+    return slot && hosts.has(slot.host) ? [slot] : [];
+  });
+}
+
+/**
+ * The names of the files a box that opens on the tray now would show, and when
+ * it was stored. Reads only: no file is decoded, no upload is made, and
+ * nothing is removed from storage.
+ */
+export function peekTray(trayKey: string): { files: { name: string }[]; updatedAt: number } | null {
+  let raw: string | null = null;
+  try {
+    raw = readBrowserStorage()?.getItem(attachmentStorageKey(trayKey)) ?? null;
+  } catch {
+    // Storage blocked: only what this session holds.
+  }
+  const tray = parseStoredTray(raw);
+  const stored = tray && tray.updatedAt >= Date.now() - DRAFT_MAX_AGE_MS ? tray : null;
+  const storedKeys = new Set(stored?.items.map((item) => item.key));
+  const live = liveTrays?.files(trayKey) ?? [];
+  const liveKeys = new Set(live.map((file) => file.key));
+  const files = [
+    // One that was stored and is not now was sent or removed in another window.
+    ...live.filter((file) => !file.stored || storedKeys.has(file.key)),
+    ...(stored?.items ?? []).filter((item) => !item.key || !liveKeys.has(item.key)),
+  ].map(({ name }) => ({ name }));
+  if (files.length === 0) return null;
+  // Not stored yet: from this session, so as new as any.
+  return { files, updatedAt: stored?.updatedAt ?? Date.now() };
+}
+
 export type AttachmentStore = ReturnType<typeof createAttachmentStore>;
 
 export function createAttachmentStore(
@@ -248,19 +334,7 @@ export function createAttachmentStore(
   const maxTrays = options.maxTrays ?? MAX_STORED_TRAYS;
   let swept = false;
 
-  function storedKeys(): string[] {
-    if (!storage) return [];
-    try {
-      const keys: string[] = [];
-      for (let index = 0; index < storage.length; index += 1) {
-        const key = storage.key(index);
-        if (key?.startsWith(ATTACHMENT_KEY_PREFIX)) keys.push(key);
-      }
-      return keys;
-    } catch {
-      return [];
-    }
-  }
+  const storedKeys = () => attachmentKeys(storage);
 
   function removeKey(key: string): void {
     try {

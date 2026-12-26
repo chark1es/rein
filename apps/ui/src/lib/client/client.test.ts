@@ -1905,7 +1905,8 @@ describe("ReinClient", () => {
       expect(events).toHaveLength(1);
       transport.drop();
       await vi.advanceTimersByTimeAsync(20);
-      expect(client.getSnapshot().status).toBe("online");
+      // Hello alone is not a session: the subscribe is still open.
+      expect(client.getSnapshot().status).toBe("degraded");
       expect(answerSubscribe).not.toBeNull();
 
       // The person's device was away while this approval happened. The resume
@@ -3412,6 +3413,236 @@ describe("recovery (ADR-092)", () => {
     }
   });
 
+  it("dials a first connect again when the network changes under it", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    try {
+      let opened = 0;
+      const { client, transports } = harness(() =>
+        opened++ === 0 ? new PendingTransport() : new FakeTransport(),
+      );
+      client.start();
+
+      // A fresh attempt is left alone, and focus alone says nothing about
+      // the network.
+      windowStub.dispatchEvent(new Event(NETWORK_CHANGED_EVENT));
+      await vi.advanceTimersByTimeAsync(1_100);
+      windowStub.dispatchEvent(new Event("focus"));
+      expect(transports.length).toBe(1);
+
+      const statuses: string[] = [];
+      client.onStatus((snapshot) => statuses.push(snapshot.status));
+      windowStub.dispatchEvent(new Event(NETWORK_CHANGED_EVENT));
+      expect(transports[0]?.closed).toBe(true);
+      expect(transports.length).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.getSnapshot().status).toBe("online");
+      expect(statuses).not.toContain("degraded");
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("replaces a socket whose hello went unanswered while the app was away", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    try {
+      let opened = 0;
+      const { client, transports } = harness(() =>
+        opened++ === 0 ? new FakeTransport(() => true) : new FakeTransport(),
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1_100);
+      windowStub.dispatchEvent(new Event(APP_RESUMED_EVENT));
+      expect(transports[0]?.closed).toBe(true);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(transports.length).toBe(2);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not finish a handshake whose socket was replaced during the subscribe", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    try {
+      let opened = 0;
+      const { client, transports } = harness(() => {
+        const transport = new FakeTransport();
+        opened += 1;
+        // The first hello is answered but not its subscribe; the second
+        // socket's hello waits until the test answers it.
+        if (opened === 1) transport.answerAll = false;
+        else transport.replyHello = false;
+        return transport;
+      });
+      const ready: ReadyInfo[] = [];
+      client.onReady((info) => ready.push(info));
+      const ended = vi.fn();
+      client.onSessionEnd(ended);
+      client.start();
+      let answered = false;
+      const hosts = client.request({ type: "list_hosts" }).then(() => {
+        answered = true;
+      });
+
+      // An attempt under a second old is left alone.
+      await vi.advanceTimersByTimeAsync(500);
+      windowStub.dispatchEvent(new Event(NETWORK_CHANGED_EVENT));
+      expect(transports[0]?.closed).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(600);
+      windowStub.dispatchEvent(new Event(NETWORK_CHANGED_EVENT));
+      expect(transports[0]?.closed).toBe(true);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(transports.length).toBe(2);
+      expect(ready).toHaveLength(0);
+      expect(answered).toBe(false);
+      expect(ended).not.toHaveBeenCalled();
+
+      const second = transports[1];
+      const hello = second?.sent.find((frame) => frame.body.type === "hello");
+      if (!second || !hello) throw new Error("the second socket sent no hello");
+      second.reply(hello.id, {
+        type: "hello",
+        protocol_version: 1,
+        server_version: "test",
+        device_id: "dev_test",
+        daemon_machine_id: null,
+        local_host: "host_test",
+        hosts: [],
+        daemon_timezone: "Europe/Berlin",
+      });
+      await hosts;
+      expect(ready).toHaveLength(1);
+      // No ready came before it, so nothing was reconnected.
+      expect(ready[0]?.reconnected).toBe(false);
+      expect(probes(transports[0])).toBe(0);
+      expect(probes(second)).toBe(1);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a saved cursor for the next socket when one drops while waiting for it", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => {
+        const transport = new FakeTransport();
+        transport.hello = { journal_id: "jrn_1" };
+        return transport;
+      });
+      let resolveSeed: (seed: { journalId: string; seq: number }) => void = () => undefined;
+      client.seedCursor(
+        new Promise((resolve) => {
+          resolveSeed = resolve;
+        }),
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      resolveSeed({ journalId: "jrn_1", seq: 42 });
+      await vi.advanceTimersByTimeAsync(50);
+
+      const subscribes = (transport: FakeTransport | undefined) =>
+        transport?.sent.filter((frame) => frame.body.type === "subscribe") ?? [];
+      expect(subscribes(transports[0])).toHaveLength(0);
+      expect(subscribes(transports[1])[0]?.body).toMatchObject({ since_seq: 42 });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still reports a changed journal when the socket that found it drops before its ready", async () => {
+    vi.useFakeTimers();
+    try {
+      let opened = 0;
+      const { client, transports } = harness(() => {
+        const transport = new FakeTransport();
+        opened += 1;
+        transport.hello = { journal_id: opened === 1 ? "jrn_old" : "jrn_new" };
+        if (opened === 2) transport.answerAll = false;
+        return transport;
+      });
+      const ready: ReadyInfo[] = [];
+      client.onReady((info) => ready.push(info));
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ready).toHaveLength(1);
+
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(transports.length).toBe(2);
+      transports[1]?.drop();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(transports.length).toBe(3);
+      expect(ready).toHaveLength(2);
+      expect(ready[1]).toMatchObject({
+        reconnected: true,
+        journalId: "jrn_new",
+        snapshotRequired: true,
+        resumedFrom: null,
+      });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still reports a skipped gap when the socket that skipped it drops before its ready", async () => {
+    vi.useFakeTimers();
+    try {
+      let opened = 0;
+      const replies: Reply[] = [];
+      const { client, transports } = harness(() => {
+        opened += 1;
+        const nth = opened;
+        const transport = new FakeTransport((frame, reply) => {
+          if (nth === 1 || frame.body.type !== "subscribe") return false;
+          if (nth === 2) replies.push(reply);
+          else reply({ type: "subscribed", replay_through: 3000 });
+          return true;
+        });
+        transport.hello = { journal_id: "jrn_1" };
+        return transport;
+      });
+      const ready: ReadyInfo[] = [];
+      client.onReady((info) => ready.push(info));
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.emit(42, approvalEvent("seen"));
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(replies).toHaveLength(1);
+
+      replies[0]?.({ type: "subscribed", replay_through: 3000, snapshot_required: true });
+      transports[1]?.drop();
+      await vi.advanceTimersByTimeAsync(50);
+      const resumed = transports[2]?.sent.find((frame) => frame.body.type === "subscribe");
+      expect(resumed?.body).toMatchObject({ since_seq: 3000 });
+      expect(ready).toHaveLength(2);
+      expect(ready[1]).toMatchObject({ snapshotRequired: true, resumedFrom: null });
+
+      // That ready consumed it: the next one resumes normally.
+      transports[2]?.drop();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(ready).toHaveLength(3);
+      expect(ready[2]).toMatchObject({ snapshotRequired: false, resumedFrom: 3000 });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("asks an open socket on wake, and replaces it when nothing answers in 3 s", async () => {
     vi.useFakeTimers();
     const windowStub = stubWindow();
@@ -3877,6 +4108,32 @@ describe("a failed hello (council r1)", () => {
     client.stop();
   });
 
+  it("stays offline when the socket closes right behind a refused hello", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(
+        () =>
+          new FakeTransport((frame) => {
+            if (frame.body.type !== "hello") return false;
+            transports[0]?.fail(frame.id, "unsupported");
+            transports[0]?.drop();
+            return true;
+          }),
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(transports.length).toBe(1);
+      expect(client.getSnapshot()).toMatchObject({
+        status: "offline",
+        error: { code: "unsupported" },
+        nextRetryAt: null,
+      });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reconnects after a hello that never answers", async () => {
     vi.useFakeTimers();
     try {
@@ -4059,7 +4316,7 @@ describe("a network handoff without an online event (council r1)", () => {
   it("re-dials and probes when navigator.connection changes", async () => {
     vi.useFakeTimers();
     const windowStub = new EventTarget();
-    const connection = new EventTarget();
+    const connection = Object.assign(new EventTarget(), { type: "wifi" });
     Object.defineProperty(globalThis, "window", { value: windowStub, configurable: true });
     Object.defineProperty(globalThis.navigator, "connection", {
       value: connection,
@@ -4073,6 +4330,7 @@ describe("a network handoff without an online event (council r1)", () => {
       client.start();
       await vi.advanceTimersByTimeAsync(2_000);
       const first = transports[0] as RedialTransport;
+      connection.type = "cellular";
       connection.dispatchEvent(new Event("change"));
       expect(first.redialNow).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(1);
@@ -4080,6 +4338,7 @@ describe("a network handoff without an online event (council r1)", () => {
 
       // Stopping stops listening.
       client.stop();
+      connection.type = "wifi";
       connection.dispatchEvent(new Event("change"));
       expect(first.redialNow).toHaveBeenCalledTimes(1);
     } finally {
@@ -4088,6 +4347,39 @@ describe("a network handoff without an online event (council r1)", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(["wifi", undefined])(
+    "leaves a slow first dial alone when only the speed estimate changes (type=%s)",
+    async (type) => {
+      vi.useFakeTimers();
+      const windowStub = new EventTarget();
+      const connection = Object.assign(new EventTarget(), { type });
+      Object.defineProperty(globalThis, "window", { value: windowStub, configurable: true });
+      Object.defineProperty(globalThis.navigator, "connection", {
+        value: connection,
+        configurable: true,
+      });
+      try {
+        const { client, transports } = harness(() => new PendingTransport());
+        client.start();
+        await vi.advanceTimersByTimeAsync(2_000);
+        connection.dispatchEvent(new Event("change"));
+        expect(transports).toHaveLength(1);
+        expect(transports[0]?.closed).toBe(false);
+
+        // Another network still dials again.
+        connection.type = "cellular";
+        connection.dispatchEvent(new Event("change"));
+        expect(transports).toHaveLength(2);
+        expect(transports[0]?.closed).toBe(true);
+        client.stop();
+      } finally {
+        Reflect.deleteProperty(globalThis.navigator, "connection");
+        Reflect.deleteProperty(globalThis, "window");
+        vi.useRealTimers();
+      }
+    },
+  );
 });
 
 describe("the newest evidence wins (ADR-092, council r2)", () => {

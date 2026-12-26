@@ -201,6 +201,7 @@
     "pulls": "PRs"
   },
   "sections": {
+    "drafts": "Drafts",
     "pinned": "Pinned",
     "active": "Active",
     "working": "Working",

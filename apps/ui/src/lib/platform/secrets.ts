@@ -420,19 +420,41 @@ async function loadAll(): Promise<void> {
     await loadWebSecrets();
     await migrateLegacyWebSecrets();
   } else {
-    for (const key of KNOWN_KEYS) {
-      const current = await tryReadSlot(currentSlot(key));
-      // Not absent, only out of reach for now: never carried over from 1.x
-      // over it, and asked again when it is needed (`getSecretStrict`).
-      if (current === undefined) continue;
-      const value = current ?? (await readCarryingOver(key));
-      if (value !== null) memory.set(key, value);
-    }
+    await loadNativeSecrets(shell);
   }
   await migrateLegacyBrowserStorage();
   if (shell === "desktop") await migrateLegacyKeychain();
   if (shell === "web" && typeof window !== "undefined") await dropUnreachableHostedTargets();
   await ingestBootSecrets();
+}
+
+/**
+ * Loads the known keys from a native store. Each read is a round trip through
+ * the shell, and nothing connects before the last one, so they run together.
+ *
+ * A desktop keychain may first have to ask the person to unlock it. One read
+ * goes ahead alone there, so a locked keychain asks once and not once per
+ * key; if it goes unanswered, the others follow one at a time.
+ */
+async function loadNativeSecrets(shell: SecretShell): Promise<void> {
+  /** False when the store could not answer for `key`. */
+  const load = async (key: string): Promise<boolean> => {
+    const since = generation(key);
+    const current = await tryReadSlot(currentSlot(key));
+    // Not absent, only out of reach for now: never carried over from 1.x
+    // over it, and asked again when it is needed (`getSecretStrict`).
+    if (current === undefined) return false;
+    const value = current ?? (await readCarryingOver(key));
+    // A write or delete made during the read is newer than what was read.
+    if (value !== null && generation(key) === since) memory.set(key, value);
+    return true;
+  };
+  const [first, ...rest] = KNOWN_KEYS;
+  if (shell === "desktop" && !(await load(first))) {
+    for (const key of rest) await load(key);
+    return;
+  }
+  await Promise.all((shell === "desktop" ? rest : KNOWN_KEYS).map(load));
 }
 
 /**

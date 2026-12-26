@@ -44,7 +44,7 @@ import {
 import { OfflineBanner } from "@/components/shell/OfflineBanner";
 import { PhoneNav } from "@/components/shell/PhoneNav";
 import { QuitQuestion } from "@/components/shell/QuitQuestion";
-import { PhoneReconnectToast } from "@/components/shell/ReconnectToast";
+import { DesktopReconnectToast, PhoneReconnectToast } from "@/components/shell/ReconnectToast";
 import { ShellSplit } from "@/components/shell/ShellSplit";
 import { Sidebar, SidebarRail } from "@/components/shell/Sidebar";
 import { WindowControls } from "@/components/shell/WindowControls";
@@ -345,7 +345,7 @@ function ShellLayout() {
           <>
             <DemoBanner />
             {surface ? <OfflineBanner needsPersonOnly /> : null}
-            {noComputer ? null : <PhoneReconnectToast />}
+            {noComputer ? null : <PhoneReconnectToast threadsOnScreen={!surface && !drafting} />}
           </>,
         )}
         {guard("app-update", updating, <AppUpdateRestartDialog />, () =>
@@ -462,6 +462,7 @@ function ShellLayout() {
           <>
             <DemoBanner />
             <OfflineBanner beside={surface ? "surface" : "threads"} />
+            {noComputer ? null : <DesktopReconnectToast threadsOnScreen={!surface} />}
           </>,
         )}
         {guard("app-update", updating, <AppUpdateRestartDialog />, () =>

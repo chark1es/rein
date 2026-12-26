@@ -19,6 +19,8 @@
 
 use std::net::SocketAddr;
 
+use axum::serve::ListenerExt;
+
 pub mod account_limits;
 pub mod alerts;
 pub mod api;
@@ -76,6 +78,10 @@ pub async fn serve_until(
     let relay = state.relay.clone();
     let (accepting, mut stop_accepting) = tokio::sync::watch::channel(false);
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    // Nagle's algorithm would hold a small frame until the last one is acked.
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     let mut server = tokio::spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {

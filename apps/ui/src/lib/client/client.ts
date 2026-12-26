@@ -1172,12 +1172,15 @@ export function withAvailableVersion(
   return pushed.version ? { ...rest, available_version: pushed.version } : rest;
 }
 
+/** `type` (wifi, cellular, …) is missing in desktop browsers. */
+type NetworkInfo = EventTarget & { readonly type?: string };
+
 /** The Network Information API's object, where the browser has one. */
-function networkInformation(): EventTarget | null {
+function networkInformation(): NetworkInfo | null {
   if (typeof navigator === "undefined") return null;
   const connection = (navigator as Navigator & { connection?: unknown }).connection;
   return connection && typeof (connection as EventTarget).addEventListener === "function"
-    ? (connection as EventTarget)
+    ? (connection as NetworkInfo)
     : null;
 }
 
@@ -1309,15 +1312,30 @@ export class ReinClient {
   private latencyAt = 0;
   /** The transport reports its own round trip, so no request is spent on it. */
   private transportRtt = false;
-  /** When the current socket finished its hello, for the backoff reset. */
+  /** When the current socket finished its handshake, for the backoff reset. */
   private onlineAt: number | null = null;
-  /** Failed attempts before the current socket's hello; restored on a quick drop. */
+  /** Failed attempts before the current handshake; restored on a quick drop. */
   private attemptBeforeOnline = 0;
   /** Retry as soon as the browser says the network or the app is back. */
   private wakeListenersInstalled = false;
   private readonly onWake = (): void => this.wake();
   /** A network change: the paths may be gone, re-dial them. */
   private readonly onNetworkWake = (): void => this.wake({ redial: true });
+  /**
+   * `navigator.connection` also fires for new speed estimates (`rtt`,
+   * `downlink`), often while a slow dial is still under way. Only another
+   * `type` is a network change. Anything else at most probes a finished
+   * session, which re-dials if nothing answers, and leaves a dial alone.
+   */
+  private readonly onNetworkInfoChange = (): void => {
+    const type = this.networkInfo?.type;
+    if (type !== this.networkType) {
+      this.networkType = type;
+      this.onNetworkWake();
+    } else if (this.handshaken) {
+      this.wake();
+    }
+  };
   /**
    * The phone app came back to the foreground (ADR-113). A short trip (the
    * photo picker, a permission dialog, the sign-in browser) only probes, as
@@ -1340,7 +1358,9 @@ export class ReinClient {
   /** The socket whose report the recorded error is, for the close rule. */
   private errorSeq = 0;
   /** `navigator.connection`, while the client listens to its changes. */
-  private networkInfo: EventTarget | null = null;
+  private networkInfo: NetworkInfo | null = null;
+  /** Its last seen `type`, to tell a handoff from a new speed estimate. */
+  private networkType: string | undefined;
   /** The transport reported `degraded`: it is re-dialing within its grace. */
   private transportDegraded = false;
   private readonly onVisibilityChange = (): void => {
@@ -1367,6 +1387,8 @@ export class ReinClient {
   private socketOpen = false;
   /** True once hello and the subscribe replay finished on this socket. */
   private handshaken = false;
+  /** Numbers each hello, so one that was replaced stops where it is. */
+  private helloSeq = 0;
   private helloSent = false;
   private holdingSubscribeFinish = false;
   private deferredSubscribeResult: Extract<ServerFrame, { kind: "response" }>["result"] | null =
@@ -1383,6 +1405,14 @@ export class ReinClient {
     timer: ReturnType<typeof setTimeout>;
   }>();
   private everReady = false;
+  /** Whether a ready was emitted; a hello cut off before its own does not count. */
+  private readySent = false;
+  /**
+   * The journal changed or the daemon skipped a gap, and no ready has said so
+   * yet. Kept across attempts: the cursors already moved past what was lost,
+   * so the next socket's subscribe resumes as if nothing were missing.
+   */
+  private snapshotPending = false;
   /**
    * Whether the daemon answers the account-limit requests (`hello.account_limits`).
    * An older daemon cannot parse them and replies with an error the client
@@ -2490,6 +2520,9 @@ export class ReinClient {
     this.helloSent = false;
     this.holdingSubscribeFinish = false;
     this.deferredSubscribeResult = null;
+    this.holdingAvailable = false;
+    this.heldAvailable = undefined;
+    this.heldAppearance = undefined;
     this.transportDegraded = false;
     this.transportRtt = false;
     this.relayOnly = false;
@@ -2559,8 +2592,13 @@ export class ReinClient {
   }
 
   private async performHello(): Promise<void> {
-    // The socket this hello runs on; a later attempt may replace it.
+    // The socket this hello runs on. It can close, or another hello can take
+    // over, during any wait below; from then on this one changes nothing.
     const transport = this.transport;
+    this.helloSeq += 1;
+    const helloSeq = this.helloSeq;
+    const live = () =>
+      this.helloSeq === helloSeq && this.transport === transport && this.socketOpen;
     try {
       const helloSentAt = Date.now();
       const helloPromise = this.request(
@@ -2595,7 +2633,7 @@ export class ReinClient {
       const canPipelineSubscribe =
         existingCursor > 0 || this.cursorSeed === null || this.cursorSeedState.settled;
 
-      if (canPipelineSubscribe && this.transport === transport && this.socketOpen) {
+      if (canPipelineSubscribe && live()) {
         const sinceSeq =
           existingCursor > 0
             ? existingCursor
@@ -2626,13 +2664,14 @@ export class ReinClient {
         };
       }
 
-      if (this.transport === transport && this.socketOpen) {
+      if (live()) {
         this.helloSent = true;
         this.settleHelloSentWaiters(null);
         emit([...this.helloSentListeners], undefined);
       }
 
       const hello = await helloPromise;
+      if (!live()) return;
 
       if (hello.type !== "hello") {
         throw new ReinRequestError(clientProto("internal", "helloUnexpected"));
@@ -2694,7 +2733,6 @@ export class ReinClient {
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;
 
-      const reconnected = this.everReady;
       this.everReady = true;
       // Sequence numbers only mean something inside one journal. A daemon
       // whose journal changed (a wiped or replaced data directory) starts
@@ -2706,6 +2744,7 @@ export class ReinClient {
         this.lastSeq = 0;
         this.ackSeq = 0;
         journalChanged = true;
+        this.snapshotPending = true;
       }
       if (journalId !== null) this.journalId = journalId;
       // The cursor the daemon accepted and replayed from on this socket; null
@@ -2714,20 +2753,10 @@ export class ReinClient {
       let followedThreads: string[] | null = null;
       this.relayOffline = false;
       this.firstRelayRefusalAt = null;
-      this.attemptBeforeOnline = this.attempt;
-      this.onlineAt = Date.now();
-      this.attempt = 0;
+      // Lists pipelined behind the hello can arrive before the subscribe ends,
+      // and count as read on this connection.
+      const connectedAt = Date.now();
       this.stopLiveness();
-      this.setSnapshot({
-        status: "online",
-        attempt: 0,
-        lastConnectedAt: Date.now(),
-        error: null,
-        downSince: null,
-        nextRetryAt: null,
-        lastClose: null,
-        transportDetail: null,
-      });
 
       // Check whether the pipelined subscribe's journal and `thread_watch`
       // filter still match what `hello` reported.
@@ -2751,7 +2780,7 @@ export class ReinClient {
       // (including old approval requests) to live notifications.
       if (pipelinedSubscribe && !pipelinedMatches) {
         const superseded = await pipelinedSubscribe.promise.catch(() => null);
-        if (this.transport !== transport || !this.socketOpen) return;
+        if (!live()) return;
         if (this.subscribeId !== null) {
           this.abandonTransport(transport, 1000, "superseded subscribe timed out");
           return;
@@ -2779,11 +2808,11 @@ export class ReinClient {
         // arrive before this answer and must not be mistaken for history.
         let resumeFrom = Math.max(this.lastSeq, this.ackSeq);
         const seed = this.cursorSeed;
-        this.cursorSeed = null;
 
         this.holdingSubscribeFinish = false;
         let answer: ResponseOf<"subscribe">;
         if (pipelinedSubscribe && pipelinedMatches) {
+          this.cursorSeed = null;
           if (
             pipelinedSubscribe.seedJournalId !== null &&
             pipelinedSubscribe.sinceSeq !== null &&
@@ -2806,15 +2835,18 @@ export class ReinClient {
           this.deferredSubscribeResult = null;
           // A first connect may resume from a cursor an earlier run saved with
           // its threads, so only the gap since then is sent (ADR-094). It is
-          // used once, and only on the journal it was saved from.
+          // used once, and only on the journal it was saved from. A socket
+          // lost during the wait leaves it for the next attempt.
           if (resumeFrom === 0 && seed !== null && journalId !== null) {
             const saved = await withDeadline(seed, CURSOR_SEED_WAIT_MS);
+            if (!live()) return;
             if (saved && saved.journalId === journalId && saved.seq > 0) {
               this.lastSeq = saved.seq;
               this.ackSeq = saved.seq;
               resumeFrom = saved.seq;
             }
           }
+          this.cursorSeed = null;
           // The set goes with the subscribe, so the replay of the gap is
           // filtered like the live stream (ADR-114); the daemon applies it
           // before replaying, whatever happens to the answer.
@@ -2846,14 +2878,50 @@ export class ReinClient {
         // held frames buffered: `handleMessage` flushes them with the answer's
         // boundary, and a dropped socket discards them so the next subscribe
         // replays the same range. Reads and lists still work meanwhile.
-      } finally {
-        this.handshaken = true;
-        this.sessionLive = true;
-        this.settleHandshakeWaiters(null);
-        this.lastInboundAt = Date.now();
-        this.scheduleLiveness();
       }
+      // The subscribe also ends when its socket closes. Then there is no
+      // session: waiting requests stay for the next socket's handshake.
+      if (!live()) return;
+      this.handshaken = true;
+      this.lastInboundAt = Date.now();
+      // Only now is the link back: a daemon that answers hello and drops during
+      // the subscribe must keep its backoff and the time the outage began.
+      this.attemptBeforeOnline = this.attempt;
+      this.onlineAt = Date.now();
+      this.attempt = 0;
+      if (this.transportDegraded) {
+        // Its paths went down meanwhile; `handleTransportStatus` says when
+        // one returns.
+        this.setSnapshot({
+          status: "degraded",
+          attempt: 0,
+          lastConnectedAt: connectedAt,
+          latencyMs: null,
+          downSince: this.snapshot.downSince ?? Date.now(),
+          nextRetryAt: null,
+        });
+      } else {
+        this.setSnapshot({
+          status: "online",
+          attempt: 0,
+          lastConnectedAt: connectedAt,
+          error: null,
+          downSince: null,
+          nextRetryAt: null,
+          lastClose: null,
+          transportDetail: null,
+        });
+      }
+      // A status listener may have stopped or restarted the client.
+      if (!live()) return;
+      this.sessionLive = true;
+      this.settleHandshakeWaiters(null);
+      this.scheduleLiveness();
 
+      const snapshotPending = this.snapshotPending;
+      this.snapshotPending = false;
+      const reconnected = this.readySent;
+      this.readySent = true;
       const ready: ReadyInfo = {
         reconnected,
         hosts: hello.hosts,
@@ -2877,8 +2945,8 @@ export class ReinClient {
         // daemon has no machine to name.
         daemonMachineId: hello.daemon_machine_id ?? null,
         journalId,
-        snapshotRequired: this.snapshotRequired || journalChanged,
-        resumedFrom: journalChanged ? null : resumedFrom,
+        snapshotRequired: snapshotPending,
+        resumedFrom: snapshotPending ? null : resumedFrom,
         followedThreads,
         daemonBootId: hello.daemon_boot_id ?? null,
         // An older daemon keeps no colour, and cannot be given one.
@@ -2890,20 +2958,23 @@ export class ReinClient {
       this.heldAppearance = undefined;
       emit([...this.readyListeners], ready);
     } catch (error) {
-      this.holdingAvailable = false;
-      this.heldAvailable = undefined;
-      this.heldAppearance = undefined;
-      this.holdingSubscribeFinish = false;
-      this.deferredSubscribeResult = null;
       const proto = error instanceof ReinRequestError ? error.proto : null;
+      // The daemon's refusal still counts when the socket closed right behind
+      // it, but not once the client stopped or a newer attempt took over.
+      const latest =
+        this.helloSeq === helloSeq &&
+        !this.stopped &&
+        (this.transport === transport || this.transport === null);
       // A refused credential or a daemon that does not speak this protocol
       // will refuse again: wait for the person instead of retrying.
       if (
-        proto?.code === "unauthorized" ||
-        proto?.code === "forbidden" ||
-        (proto?.code === "unsupported" && !clientSource(proto))
+        latest &&
+        (proto?.code === "unauthorized" ||
+          proto?.code === "forbidden" ||
+          (proto?.code === "unsupported" && !clientSource(proto)))
       ) {
         this.fatal = true;
+        this.clearReconnect();
         this.settleHandshakeWaiters(new ReinRequestError(proto));
         // Through the close path, so the next Retry opens a new socket
         // instead of saying hello again on this closed one.
@@ -2911,8 +2982,14 @@ export class ReinClient {
         this.setSnapshot({ status: "offline", error: proto, nextRetryAt: null });
         return;
       }
-      // An older socket's hello must not overwrite what a newer one reports.
-      if (this.transport !== transport) return;
+      // An older hello must not overwrite what a newer one reports, and a
+      // socket that already closed has said why.
+      if (!live()) return;
+      this.holdingAvailable = false;
+      this.heldAvailable = undefined;
+      this.heldAppearance = undefined;
+      this.holdingSubscribeFinish = false;
+      this.deferredSubscribeResult = null;
       this.errorSeq = this.socketSeq;
       this.patchSnapshot({
         error: proto ?? clientProto("internal", "helloFailed"),
@@ -3367,6 +3444,7 @@ export class ReinClient {
           this.ackSeq = head;
           this.subscribeSince = null;
           this.snapshotRequired = true;
+          this.snapshotPending = true;
         }
         this.finishSubscribe(answer.replay_through ?? null, true);
       } else if (answer.type === "ack") {
@@ -3416,7 +3494,7 @@ export class ReinClient {
     this.transport = null;
     this.stopLiveness();
     this.handshaken = false;
-    // A connection that dropped soon after its hello keeps the backoff it
+    // A connection that dropped soon after its handshake keeps the backoff it
     // had, so a flapping link slows down instead of retrying every 250 ms.
     if (
       wasOnline &&
@@ -3523,14 +3601,22 @@ export class ReinClient {
    * client believes is open may have died while the device slept, so it is
    * asked something cheap; no answer within 3 s and it is replaced. After a
    * resume from the background (`resume`), the transport also dials a
-   * replacement beside the socket when it has not answered within 150 ms,
-   * keeping the session, so a dead socket costs one connect rather than
-   * a probe timeout first (ADR-113).
+   * replacement beside the socket when it has not answered within 150 ms
+   * (40 ms on the local network), keeping the session, so a dead socket
+   * costs one connect rather than a probe timeout first (ADR-113).
+   *
+   * An attempt still under way when the network changed, or the app was
+   * away, may be dialing through a network that is gone. Its transport
+   * re-dials when it can; otherwise the attempt starts again, rather than
+   * waiting out its open or hello timeout.
    */
   wake(options: { redial?: boolean; resume?: boolean } = {}): void {
     if (this.stopped || this.fatal) return;
     if (this.socketOpen) {
-      if (!this.handshaken) return;
+      if (!this.handshaken) {
+        this.wakeHello(options);
+        return;
+      }
       // A network change or an app resume re-dials even on a fresh socket:
       // the paths it used may belong to the network that just went away.
       if (options.resume && this.transport?.resume) this.transport.resume();
@@ -3539,7 +3625,28 @@ export class ReinClient {
       this.probeLink(WAKE_PROBE_MS, false, options.redial === true || options.resume === true);
       return;
     }
-    this.retryImmediately();
+    this.retryImmediately(options.redial === true || options.resume === true);
+  }
+
+  /**
+   * A wake before the handshake finished; see {@link wake}. A plain socket
+   * cannot re-dial, so it is replaced, unless it is new or the daemon was
+   * heard from just now (a long replay still arriving).
+   */
+  private wakeHello(options: { redial?: boolean; resume?: boolean }): void {
+    if (!options.redial && !options.resume) return;
+    if (options.resume && this.transport?.resume) {
+      this.transport.resume();
+    } else if (this.transport?.redialNow) {
+      this.transport.redialNow();
+    } else if (
+      Date.now() - this.attemptStartedAt >= WAKE_MIN_ATTEMPT_MS &&
+      Date.now() - this.lastInboundAt >= WAKE_FRESH_MS
+    ) {
+      // The next dial starts the backoff over, as after any wake.
+      this.attempt = 0;
+      this.abandonTransport(this.transport, 4000, "no answer", { kind: "noAnswer" });
+    }
   }
 
   /** Only a retry waiting on a computer known to be offline can skip its
@@ -3578,14 +3685,21 @@ export class ReinClient {
     this.scheduleReconnect();
   }
 
-  /** Retries now and resets the backoff after a browser wake signal. */
-  private retryImmediately(): void {
+  /**
+   * Retries now and resets the backoff after a browser wake signal.
+   * `pathsSuspect`: the network changed or the app was away, so even a first
+   * connect may be dialing through a network that is gone.
+   */
+  private retryImmediately(pathsSuspect = false): void {
     if (this.stopped || this.fatal || this.suspended || this.socketOpen) return;
     // A wake during the very first connect is not a retry: nothing has failed
     // yet, and turning `connecting` into `degraded` would flash the reconnect
     // banner while the first socket is still opening. Once the client has
-    // been ready, or a retry is already under way, wakes retry at once.
-    if (!this.everReady && this.snapshot.status === "connecting") return;
+    // been ready, or a retry is already under way, wakes retry at once. When
+    // its paths are suspect the first connect dials again too, still shown
+    // as `connecting`.
+    const firstConnect = !this.everReady && this.snapshot.status === "connecting";
+    if (firstConnect && !pathsSuspect) return;
     // A fresh attempt is still opening: wakes arrive in bursts (online, then
     // focus, then visibility) and each one must not restart the same attempt.
     if (this.transport && Date.now() - this.attemptStartedAt < WAKE_MIN_ATTEMPT_MS) return;
@@ -3600,7 +3714,7 @@ export class ReinClient {
     this.attempt = 0;
     // Stay in the cached `degraded` phase rather than flashing the skeleton.
     // Keep the last reason until a hello clears it (see `reconnectNow`).
-    this.setSnapshot({ status: "degraded", attempt: 0 });
+    if (!firstConnect) this.setSnapshot({ status: "degraded", attempt: 0 });
     this.openSocket();
   }
 
@@ -3622,9 +3736,10 @@ export class ReinClient {
     }
     // A handoff between networks (Wi-Fi to cellular) often fires no
     // `online` event; the Network Information API's change does, where the
-    // browser has it.
+    // browser has it. See `onNetworkInfoChange` for the noise it also sends.
     this.networkInfo = networkInformation();
-    this.networkInfo?.addEventListener("change", this.onNetworkWake);
+    this.networkType = this.networkInfo?.type;
+    this.networkInfo?.addEventListener("change", this.onNetworkInfoChange);
   }
 
   private removeWakeListeners(): void {
@@ -3640,7 +3755,7 @@ export class ReinClient {
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
     }
-    this.networkInfo?.removeEventListener("change", this.onNetworkWake);
+    this.networkInfo?.removeEventListener("change", this.onNetworkInfoChange);
     this.networkInfo = null;
   }
 
@@ -3687,7 +3802,7 @@ export class ReinClient {
   }
 
   /**
-   * The wait before attempt `this.attempt`: about 250 ms for the first, then
+   * The wait before attempt `this.attempt`: about 25 ms for the first, then
    * fast exponential attempts from `baseMs`, then the cap for as long as it
    * takes. The client only stops for a fatal close or an explicit stop.
    */

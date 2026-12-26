@@ -437,15 +437,15 @@ describe("notification runtime wiring", () => {
       h.runtime.start();
       if (before) h.emit(turnCompleted(THREAD));
       h.updateState({ connection: connection("degraded") });
-      h.updateState({ connection: connection("online") });
       if (!before) h.emit(turnCompleted(THREAD), true);
       const done = threadUpserted(threadSummary(THREAD, { tab: "done", agent_state: "done" }));
       h.emit(done, true);
+      h.updateState({ connection: connection("online") });
       await vi.advanceTimersByTimeAsync(1_000);
       expect(h.shown.map((message) => message.body)).toEqual(["Finished: the turn is done."]);
       h.updateState({ connection: connection("degraded") });
-      h.updateState({ connection: connection("online") });
       h.emit(done, true);
+      h.updateState({ connection: connection("online") });
       await vi.advanceTimersByTimeAsync(1_000);
       expect(h.shown).toHaveLength(1);
     }
@@ -536,15 +536,15 @@ describe("notification runtime wiring", () => {
     const h = harness({});
     h.runtime.start();
     h.updateState({ connection: connection("degraded") });
-    h.updateState({ connection: connection("online") });
     h.emit(approvalRequested(THREAD), true);
     h.emit(approvalRequested("other"), true);
     h.emit(approvalResolved("other"), true);
+    h.updateState({ connection: connection("online") });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(h.shown.map((message) => message.body)).toEqual(["Wants to run: npm test"]);
     h.updateState({ connection: connection("degraded") });
-    h.updateState({ connection: connection("online") });
     h.emit(approvalRequested(THREAD), true);
+    h.updateState({ connection: connection("online") });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(h.shown).toHaveLength(1);
   });
@@ -744,10 +744,11 @@ describe("notification runtime wiring", () => {
     const h = harness({ connected: false });
     h.runtime.start();
     for (const journalId of ["one", "two"]) {
-      h.updateState({ connection: connection("online"), journalId });
+      h.updateState({ journalId });
       h.emit(approvalRequested(THREAD), true);
       h.emit(turnCompleted(THREAD), true);
       h.emit(threadUpserted(threadSummary(THREAD, { tab: "done", agent_state: "done" })), true);
+      h.updateState({ connection: connection("online") });
       await vi.advanceTimersByTimeAsync(1_000);
       expect(h.shown).toEqual([]);
       h.updateState({ connection: connection("degraded") });

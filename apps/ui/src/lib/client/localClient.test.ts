@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createLocalClient, isLoopbackConnector, readBootConfig } from "./config";
+import { WS_OPEN_TIMEOUT_MS } from "./ws";
 
 const sockets: Socket[] = [];
 class Socket {
@@ -60,6 +61,18 @@ describe("the desktop's connection to its own daemon (ADR-261)", () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(sockets).toHaveLength(0);
     expect(invoke.mock.calls.length).toBeGreaterThan(1);
+    client.stop();
+  });
+
+  it("gives up on a socket that never opens, and dials again", async () => {
+    invoke.mockResolvedValue({ wsUrl: "ws://127.0.0.1:47800/ws", token: "tok_own" });
+    const client = createLocalClient({ ...readBootConfig(), ...booted });
+    client.start();
+    await vi.advanceTimersByTimeAsync(WS_OPEN_TIMEOUT_MS - 1);
+    expect(sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sockets[0]?.close).toHaveBeenCalled();
+    expect(sockets).toHaveLength(2);
     client.stop();
   });
 

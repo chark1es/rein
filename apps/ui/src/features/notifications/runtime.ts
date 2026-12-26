@@ -474,9 +474,18 @@ export class NotificationRuntime {
 
     // Only this watcher's own gap is news. The client has already removed
     // sequences seen before the drop. A saved cursor on first load is history.
-    if (envelope.replayed && "thread_id" in event && event.thread_id) {
-      const session = this.sessions.get(splitThreadId(event.thread_id).machine);
-      if (session?.resumed) envelope = { seq: envelope.seq, event };
+    if ("thread_id" in event && event.thread_id) {
+      const { machine } = splitThreadId(event.thread_id);
+      const session = this.sessions.get(machine);
+      if (session && !session.online) {
+        // Events can precede online. A changed journal must reset before them.
+        for (const { key, journalId } of this.deps.sources()) {
+          if (key !== machine || journalId === session.journalId) continue;
+          this.resetBaseline(key);
+          Object.assign(session, { journalId, resumed: false, awaitingList: "seed" });
+        }
+      }
+      if (envelope.replayed && session?.resumed) envelope = { seq: envelope.seq, event };
     }
     if (event.type === "error") {
       this.memory.rememberError(event.thread_id, event.message, this.now());
@@ -750,7 +759,7 @@ export class NotificationRuntime {
     }
   }
 
-  /** The hello publishes online before this computer's replay is delivered. */
+  /** The replay arrives before online, so the drop itself marks the gap as news. */
   private updateSessions(starting = false): void {
     const gone = new Set(this.sessions.keys());
     for (const source of this.deps.sources()) {
@@ -758,7 +767,10 @@ export class NotificationRuntime {
       gone.delete(key);
       const session = this.sessions.get(key);
       if (status !== "online") {
-        if (session) session.online = false;
+        if (session?.online) {
+          session.online = false;
+          session.resumed = true;
+        }
         continue;
       }
       if (!session || session.journalId !== journalId) {
@@ -775,7 +787,6 @@ export class NotificationRuntime {
       }
       if (!session.online) {
         session.online = true;
-        session.resumed = true;
         session.awaitingList ??= "resume";
       }
       if (

@@ -2,6 +2,13 @@ import { clientProto, ReinRequestError } from "./errors";
 import type { Transport, TransportHandlers } from "./types";
 
 /**
+ * How long a socket may stay `CONNECTING`. A browser can leave one to an
+ * address that never answers connecting for minutes, with no event, and the
+ * client's retry only starts once this attempt ends.
+ */
+export const WS_OPEN_TIMEOUT_MS = 8_000;
+
+/**
  * One browser WebSocket attempt.
  *
  * Auth is offered as subprotocols (`rein.v1`, `bearer`, `<token>`) because a
@@ -13,6 +20,7 @@ export class WebSocketTransport implements Transport {
   readonly kind = "websocket" as const;
   private socket: WebSocket | null = null;
   private closedByUs = false;
+  private openTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly url: string,
@@ -53,7 +61,18 @@ export class WebSocketTransport implements Transport {
     this.socket = socket;
     socket.binaryType = "arraybuffer";
 
+    this.openTimer = setTimeout(() => {
+      this.openTimer = null;
+      if (this.closedByUs || this.socket !== socket) return;
+      // Reported here: `close()` silences the socket's own events.
+      this.close();
+      handlers.onError({ kind: "noAnswer" });
+      handlers.onClose({ code: 1006, reason: "", wasClean: false });
+    }, WS_OPEN_TIMEOUT_MS);
+
     socket.onopen = () => {
+      if (this.closedByUs) return;
+      this.clearOpenTimer();
       handlers.onOpen();
     };
     socket.onmessage = (message) => {
@@ -66,9 +85,11 @@ export class WebSocketTransport implements Transport {
       }
     };
     socket.onerror = () => {
+      if (this.closedByUs) return;
       handlers.onError({ kind: "noAnswer" });
     };
     socket.onclose = (event) => {
+      this.clearOpenTimer();
       if (this.closedByUs) return;
       handlers.onClose({
         code: event.code,
@@ -87,10 +108,16 @@ export class WebSocketTransport implements Transport {
 
   close(): void {
     this.closedByUs = true;
+    this.clearOpenTimer();
     if (this.socket && this.socket.readyState <= WebSocket.OPEN) {
       this.socket.close(1000, "client closed");
     }
     this.socket = null;
+  }
+
+  private clearOpenTimer(): void {
+    if (this.openTimer !== null) clearTimeout(this.openTimer);
+    this.openTimer = null;
   }
 }
 

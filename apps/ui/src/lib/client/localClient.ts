@@ -8,6 +8,13 @@ import { WebSocketTransport } from "./ws";
 const LOOPBACK_WS = /^ws:\/\/127\.0\.0\.1:\d+\/ws$/;
 
 /**
+ * Retries for the daemon on this computer. A refused loopback dial costs
+ * next to nothing, so a daemon that restarts is found again within seconds
+ * rather than after the 15 s a network client may wait.
+ */
+const LOCAL_RECONNECT = { baseMs: 100, maxMs: 3_000 } satisfies ClientOptions["reconnect"];
+
+/**
  * One connection to the desktop's own daemon, at the address the shell
  * verified for it (ADR-261). A shell that cannot name one is a daemon that
  * does not answer, and the client tries again as after any failed dial.
@@ -60,6 +67,7 @@ export function createVerifiedLocalClient(
 ): ReinClient {
   return new ReinClient({
     ...options,
+    reconnect: options.reconnect ?? LOCAL_RECONNECT,
     url,
     token: null,
     transportLabel: "direct",

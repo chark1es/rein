@@ -8,17 +8,14 @@ import { useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { MachineMark } from "@/components/common/MachineMark";
 import { NoComputer } from "@/components/inbox/NoComputer";
+import { SavedDrafts } from "@/components/inbox/SavedDrafts";
 import { ThreadRows, ThreadSections } from "@/components/inbox/ThreadSections";
 import {
   actionLabel,
   ConnectionDetails,
   runConnectionAction,
 } from "@/components/shell/ConnectionDetails";
-import {
-  connectionHeadline,
-  connectionSecondary,
-  savedThreadsLine,
-} from "@/components/shell/connectionCopy";
+import { connectionHeadline, connectionSecondary } from "@/components/shell/connectionCopy";
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { useConnectionProblem, useSavedAt } from "@/components/shell/useConnectionProblem";
 import { LoadingState } from "@/components/ui/skeleton";
@@ -47,29 +44,6 @@ import { inboxForState, needsAttention, routeThreadId, shelfRows } from "@/lib/i
 import { openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
 import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
-
-/**
- * When the threads on screen are this phone's saved copy (ADR-094), in the
- * nav bar's middle, whose height is fixed, so the list does not jump when it
- * goes away. Connecting says nothing here: a connection rein is still
- * bringing up, or reconnecting on its own, is quiet on the phone, and a toast
- * says when it can't reconnect (ADR-160).
- */
-function HomeSaved() {
-  const { t: shell } = useTranslation("shell");
-  const status = useApp((state) => state.connection.status);
-  const { problem } = useConnectionProblem({ effects: false });
-  const savedAt = useSavedAt();
-  // A problem the bar under the title names says when its threads were saved.
-  if (status === "online" || savedAt === null || (problem && problemNeedsPerson(problem))) {
-    return null;
-  }
-  return (
-    <span className="q-nav-status" role="status">
-      <span className="q-home-status-sub">{savedThreadsLine(savedAt, shell)}</span>
-    </span>
-  );
-}
 
 /**
  * A problem the person must fix (ADR-092), under the title: the problem in
@@ -207,11 +181,11 @@ export function PhoneInbox() {
             </button>
           )
         }
-        status={noComputer ? null : <HomeSaved />}
       >
         {noComputer ? null : <HomeProblem />}
       </PhoneLargeTitle>
       <div className="q-ph-body">
+        {noComputer ? null : <SavedDrafts projectNames={projectNames} />}
         {noComputer ? (
           <NoComputer />
         ) : (loading || (projectsLoading && !anyProject)) && all.length === 0 ? (
