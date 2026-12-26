@@ -127,12 +127,6 @@
       "module": "src/features/attachments/upload.ts",
       "namespaces": ["composer"],
       "reason": "Side-chat message attachments use formatBytes only; upload errors only show from the composer"
-    },
-    {
-      "loader": "newThreadView",
-      "module": "src/features/harnesses/acpForm.ts",
-      "namespaces": ["settings"],
-      "reason": "The draft uses the acp*Choices helpers only; validation and picker labels belong to Settings"
     }
   ]
 }

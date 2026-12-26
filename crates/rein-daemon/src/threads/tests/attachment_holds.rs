@@ -147,7 +147,7 @@ impl Setup {
     }
 
     /// Sends the file as the agent of another thread.
-    async fn from_agent(&self, after_stop: bool) -> Result<AcceptedMessage, ManagerError> {
+    async fn send_from_agent(&self, after_stop: bool) -> Result<AcceptedMessage, ManagerError> {
         self.manager
             .deliver_agent_message(
                 &self.created.thread_id,
@@ -173,20 +173,23 @@ async fn a_stop_while_files_are_taken_leaves_none_and_a_retry_keeps_them() {
     next_turn_status(&mut setup.events).await;
 
     setup.stop_during_next_resolve().await;
-    let refused = setup.from_agent(false).await;
+    let refused = setup.send_from_agent(false).await;
     assert!(
         matches!(refused, Err(ManagerError::Refused { .. })),
         "the Stop refuses the message, got {refused:?}"
     );
     assert_eq!(setup.kept().await, (0, 0), "the refused message left files");
 
-    setup.from_agent(true).await.expect("the retry is accepted");
+    setup
+        .send_from_agent(true)
+        .await
+        .expect("the retry is accepted");
     assert_eq!(setup.kept().await, (1, 1));
     next_turn_status(&mut setup.events).await;
 
     // The file now belongs to a message; another refusal must not take it.
     setup.stop_during_next_resolve().await;
-    let refused = setup.from_agent(false).await;
+    let refused = setup.send_from_agent(false).await;
     assert!(matches!(refused, Err(ManagerError::Refused { .. })));
     assert_eq!(setup.kept().await, (1, 1), "the accepted message lost it");
     setup.manager.shutdown().await;

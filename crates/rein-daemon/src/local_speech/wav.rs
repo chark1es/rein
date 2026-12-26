@@ -59,7 +59,7 @@ pub(super) fn prepare(wav: &[u8]) -> Result<Vec<u8>, LocalSpeechError> {
         )
     })?;
     let mut tail = TAIL_SAMPLES;
-    if (data.len() / 2 + tail).is_multiple_of(DETECTOR_WINDOW) {
+    if (data.len() / 2 + tail) % DETECTOR_WINDOW == 0 {
         tail += DETECTOR_WINDOW / 2;
     }
     let length = data.len() + tail * 2;

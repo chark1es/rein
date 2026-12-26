@@ -313,8 +313,8 @@ fn encode_histogram(
             let buckets = histogram.buckets.iter().map(u64::to_string);
             json!({
                 "attributes": attributes(&[
-                    (key, Value::Text(*what)),
-                    ("rein.outcome", Value::Text(*outcome)),
+                    (key, Value::Text(what)),
+                    ("rein.outcome", Value::Text(outcome)),
                 ]),
                 "startTimeUnixNano": nanos(readings.started),
                 "timeUnixNano": nanos(readings.now),

@@ -2402,6 +2402,8 @@ pub(crate) fn unverified_refusal(reason: &str) -> String {
 pub(crate) const ROLLBACK_RESTART_SKIP: &str =
     "binary restored; restart reind when the turn finishes (`reind service restart`)";
 
+pub(crate) type CheckKept = dyn Fn(&Path) -> Result<()>;
+
 /// Replaces the installed binary; injectable so a test can fail the rename.
 pub(crate) type ReplaceBinary = dyn Fn(&Path, &[u8]) -> Result<()>;
 
@@ -2431,7 +2433,7 @@ pub(crate) struct UpdateDeps {
     pub prepare_stops_legacy: Box<dyn Fn() -> bool>,
     /// Refuses a `--rollback` the policy does not allow. It may run the kept
     /// binary, so it is called with the installation lock held.
-    pub check_kept: Box<dyn Fn(&Path) -> Result<()>>,
+    pub check_kept: Box<CheckKept>,
     /// Replaces the installed binary.
     pub replace: Box<ReplaceBinary>,
 }

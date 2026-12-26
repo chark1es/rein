@@ -16,7 +16,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { acpEffortChoices, acpModeChoices, acpModelChoices } from "@/features/harnesses/acpForm";
+import { acpEffortChoices, acpModeChoices, acpModelChoices } from "@/features/harnesses/acpChoices";
 import {
   probeAcpAgent,
   useAcpAgents,

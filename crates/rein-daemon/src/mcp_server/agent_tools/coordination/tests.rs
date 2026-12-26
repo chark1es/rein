@@ -276,7 +276,11 @@ async fn threads_are_listed_searched_and_read_across_the_projects() {
         json!({"query": "login", "project": setup.folder}),
     ] {
         let hits = setup.ok("threads_search", args.clone()).await;
-        assert_eq!(ids(&hits, "threads"), [target.clone()], "{args}");
+        assert_eq!(
+            ids(&hits, "threads"),
+            std::slice::from_ref(&target),
+            "{args}"
+        );
     }
     assert!(
         setup

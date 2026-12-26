@@ -57,7 +57,7 @@ import {
   takeDraft,
   takeSent,
 } from "@/features/drafts/slot";
-import { acpEffortChoices, acpModeChoices, acpModelChoices } from "@/features/harnesses/acpForm";
+import { acpEffortChoices, acpModeChoices, acpModelChoices } from "@/features/harnesses/acpChoices";
 import {
   probeAcpAgent,
   useAcpAgents,

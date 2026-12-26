@@ -39,13 +39,15 @@ async fn service(dir: &Path, program: Option<PathBuf>) -> Arc<ServerBrowserServi
     service
 }
 
+type HeldAnswers = (&'static str, Vec<Value>);
+
 /// The commands a browser got, and the way to say something as it.
 #[derive(Clone)]
 struct Played {
     heard: Arc<Mutex<Vec<Value>>>,
     say: mpsc::UnboundedSender<Value>,
     /// A method whose answers wait for [`Played::release`], and those answers.
-    held: Arc<Mutex<Option<(&'static str, Vec<Value>)>>>,
+    held: Arc<Mutex<Option<HeldAnswers>>>,
 }
 
 impl Played {

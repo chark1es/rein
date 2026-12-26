@@ -669,10 +669,7 @@ fn child_line(view: &SubagentView) -> String {
     }
     push_report(
         &mut line,
-        result.and_then(|result| match result.error.as_deref() {
-            Some(error) => Some(error),
-            None => Some(result.text.as_str()),
-        }),
+        result.map(|result| result.error.as_deref().unwrap_or(result.text.as_str())),
     );
     line
 }

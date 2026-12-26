@@ -674,10 +674,7 @@ impl Controls<'_> {
     }
 
     async fn groups(&self, threads: &[ThreadSummary]) -> CallToolResult {
-        let mut groups: std::collections::BTreeMap<
-            &str,
-            (&ThreadGroupRef, Vec<(DateTime<Utc>, Value)>),
-        > = std::collections::BTreeMap::new();
+        let mut groups = std::collections::BTreeMap::new();
         for summary in threads {
             let Some(group) = summary.group.as_deref() else {
                 continue;

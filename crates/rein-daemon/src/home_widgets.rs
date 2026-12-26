@@ -326,7 +326,7 @@ mod tests {
             .expect("create");
         assert_eq!(
             HomeWidgetStore::open(dir.path()).view().widgets,
-            [made.clone()]
+            std::slice::from_ref(&made)
         );
         assert!(store.remove(&made.id).expect("remove"));
         assert!(!store.remove(&made.id).expect("already gone"));

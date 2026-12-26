@@ -543,12 +543,11 @@ fn kind(source: &Source) -> AcpRegistryKind {
     }
 }
 
+type LaunchSpec = (Source, Vec<String>, BTreeMap<String, String>);
+
 /// The distribution this host uses, with its arguments and variables: the
 /// publisher's own program first, then npm, then Python.
-fn source(
-    entry: &Entry,
-    host: Host,
-) -> Result<(Source, Vec<String>, BTreeMap<String, String>), String> {
+fn source(entry: &Entry, host: Host) -> Result<LaunchSpec, String> {
     let mut reason = "it is not published for this kind of computer".to_owned();
     let target = host
         .targets()

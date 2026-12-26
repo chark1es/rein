@@ -558,7 +558,7 @@ async fn a_thread_forks_at_a_chosen_turn_or_its_latest_one() {
         .into_iter()
         .map(|turn| turn.id)
         .collect();
-    assert_eq!(ids, [first.clone()]);
+    assert_eq!(ids, std::slice::from_ref(&first));
 
     let named = value(
         &fork(

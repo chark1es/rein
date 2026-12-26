@@ -397,7 +397,7 @@ mod tests {
             recorded: None,
         }
         .keep();
-        assert_eq!(kept, [path.clone()]);
+        assert_eq!(kept, std::slice::from_ref(&path));
         fixture
             .creator
             .shutdown(&[path.display().to_string()])

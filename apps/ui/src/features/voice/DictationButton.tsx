@@ -99,8 +99,8 @@ function reportFailure(failure: DictationFailure, retry?: () => void): ToastId |
   if (failure.kind === "service") {
     return pushToast({ variant: "error", title: t("failed"), description: t("serviceDown") });
   }
-  if (failure.kind === "tooLarge") {
-    return pushToast({ variant: "error", title: t("failed"), description: t("tooLarge") });
+  if (failure.kind === "tooLarge" || failure.kind === "unreadable") {
+    return pushToast({ variant: "error", title: t("failed"), description: t(failure.kind) });
   }
   if (failure.kind === "interrupted") {
     return pushToast({

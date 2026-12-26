@@ -109,7 +109,7 @@ impl PageStore {
         }
         // Newest first; the page just saved counts first whatever its clock.
         let kept = self.file(newest);
-        pages.sort_by(|a, b| (b.2 == kept, b.0).cmp(&(a.2 == kept, a.0)));
+        pages.sort_by_key(|page| std::cmp::Reverse((page.2 == kept, page.0)));
         let mut bytes = 0;
         for (index, (_, size, path)) in pages.iter().enumerate() {
             bytes += size;

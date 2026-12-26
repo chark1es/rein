@@ -338,7 +338,7 @@ fn request_method(request: &ClientRequest) -> &'static str {
     let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
     let names = names.get_or_insert_with(HashSet::new);
     if let Some(known) = names.get(name.as_str()) {
-        return *known;
+        return known;
     }
     let name: &'static str = Box::leak(name.into_boxed_str());
     names.insert(name);

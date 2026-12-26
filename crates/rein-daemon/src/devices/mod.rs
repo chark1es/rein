@@ -522,6 +522,8 @@ impl Default for Timing {
     }
 }
 
+type DeviceListings = HashMap<(Option<String>, ListSource), Vec<DeviceSummary>>;
+
 /// The daemon-wide device hub.
 pub struct DeviceService {
     data_dir: PathBuf,
@@ -546,7 +548,7 @@ pub struct DeviceService {
     /// or times out for a moment (adb's server restarting, `simctl` while
     /// Xcode boots a Simulator) lists these again, beside its error, instead
     /// of emptying its platform and making input to a running device fail.
-    last_good: Mutex<HashMap<(Option<String>, ListSource), Vec<DeviceSummary>>>,
+    last_good: Mutex<DeviceListings>,
     /// Each device's input queue, so inputs run one at a time, in the order
     /// they arrived, from every client and agent. The number tells a queue
     /// that went idle whether the entry is still its own.

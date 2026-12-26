@@ -1,11 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 
+import { acpEffortChoices, acpModelChoices } from "./acpChoices";
 import {
   ACP_ID_PATTERN,
   acpAgentSpecFromForm,
-  acpEffortChoices,
-  acpModelChoices,
   acpPickerOptions,
   EMPTY_ACP_FORM,
   formFromAcpAgent,

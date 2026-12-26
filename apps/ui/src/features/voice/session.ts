@@ -1,6 +1,5 @@
 import type { ProtoError } from "@/gen";
 import { clientSource, toProtoError } from "@/lib/client/errors";
-import { i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
 
 import { AttachmentUploader, describeUploadFailure } from "../attachments/upload";
@@ -65,6 +64,7 @@ export type DictationFailure =
   | { kind: "host"; message: string; hint: string | null; recording: Blob | null }
   /** The recording is larger than the host transcribes; nothing is kept. */
   | { kind: "tooLarge" }
+  | { kind: "unreadable" }
   /**
    * The connection went away while a finished recording was on its way to
    * the host: it is kept so it can be sent again once the host is back.
@@ -305,12 +305,7 @@ async function transcribeOnHost(
     try {
       audio = await toSpeechWav(recording);
     } catch {
-      out.fail({
-        kind: "host",
-        message: i18n.t("composer:dictation.unreadable"),
-        hint: null,
-        recording: null,
-      });
+      out.fail({ kind: "unreadable" });
       return;
     }
     if (out.over) return;
