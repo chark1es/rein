@@ -89,6 +89,7 @@ struct RingInner {
 
 impl StderrRing {
     /// Creates an empty ring.
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }

@@ -2407,17 +2407,14 @@ mod tests {
         let program = dir.path().join("opencode");
         let script = format!("#!/bin/sh\nenv > '{}'\nexit 1\n", log.display());
         crate::test_scripts::write_script(&program, &script);
-        let install = HarnessInstall {
-            path: program,
-            version: MINIMUM_OPENCODE_VERSION.into(),
-        };
+        let program = HarnessProgram::new(program);
         for foreign in [false, true] {
             for resume in [None, Some("ses_1")] {
                 let mut spec = spec();
                 spec.workspace = dir.path().to_path_buf();
                 spec.resume_id = resume.map(str::to_owned);
                 spec.foreign = foreign;
-                assert!(launch(&install, &spec).await.is_err(), "it only logs");
+                assert!(launch(&program, &spec).await.is_err(), "it only logs");
                 let env = std::fs::read_to_string(&log).expect("env");
                 for (name, value) in NO_PROJECT_CONFIG {
                     let set = env.lines().any(|line| line == format!("{name}={value}"));

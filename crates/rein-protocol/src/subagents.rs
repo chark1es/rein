@@ -610,7 +610,7 @@ pub enum SubagentRequest {
     /// Spawn a child thread (the UI Delegate button and the MCP tool).
     SpawnSubagent {
         /// Fields of the new child.
-        request: SpawnSubagentRequest,
+        request: Box<SpawnSubagentRequest>,
     },
     /// Stop a subagent the thread's harness runs by itself (ADR-155).
     StopNativeSubagent {

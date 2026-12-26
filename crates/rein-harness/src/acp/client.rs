@@ -2276,7 +2276,7 @@ async fn handle_notification(shared: &Arc<Shared>, seq: u64, method: &str, param
             // prompt runs is tagged 0 and dropped by the bridge.
             let generation = shared.prompt_generation.load(Ordering::SeqCst);
             if shared.config.vendor == super::AcpVendor::Fx
-                && let (AcpUpdate::ToolCall { tool_call } | AcpUpdate::ToolCallUpdate { tool_call }) =
+                && let AcpUpdate::ToolCall { tool_call } | AcpUpdate::ToolCallUpdate { tool_call } =
                     &update
                 && super::fx::launches_subagent(tool_call)
             {
