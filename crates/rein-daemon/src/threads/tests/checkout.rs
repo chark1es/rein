@@ -1739,14 +1739,149 @@ async fn another_threads_cut_short_restore_is_never_accepted() {
         );
         assert_eq!(now, before, "{step}");
 
-        // The choice is still there, and once it is made both can go on.
+        // The choice is still there, and once it is made both can go on, the first one
+        // only when git's index says that the files are all there.
         fixture.thread_id = other.thread_id.clone();
         assert_eq!(fixture.interrupted().await, Some(left.clone()), "{step}");
         fixture.use_as_it_is(&left.identity).await.expect("used");
         fixture.thread_id = first;
+        if step != "checked out" {
+            let reason = fixture.blocked().await;
+            assert!(reason.contains("are not complete"), "{step}: {reason}");
+            assert_eq!(fixture.send().await, TurnStatus::Failed, "{step}");
+            git(&fixture.path, &["reset", "-q", "--hard"]);
+        }
         assert_eq!(fixture.send().await, TurnStatus::Completed, "{step}");
         fixture.manager.shutdown().await;
     }
+}
+
+/// When the thread whose restore was cut short moves away, the decision stays with the
+/// other one that had the same branch at the same path, also after a restart: no agent
+/// starts there, and it has the choice. So it is for a checkout git finished and the
+/// project's hook did not. A move never comes between the steps of a running restore.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cut_short_restore_outlives_the_move_of_its_thread() {
+    use std::os::unix::fs::PermissionsExt;
+    for hook_failed in [false, true] {
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = async || {
+            let journal = SqliteJournal::connect(dir.path().join("events.db")).await;
+            Arc::new(journal.expect("journal")) as Arc<dyn Journal>
+        };
+        let data = tempfile::tempdir().expect("data");
+        let root = crate::worktrees::git::norm(data.path());
+        let mut fixture = Fixture::with_journal(data, root, journal().await).await;
+        let first = fixture.thread_id.clone();
+        fixture.clear();
+        let mut request = new_thread(HostId::new("host_test"), fixture.repo.path(), "theirs");
+        request.worktree = Some(rein_protocol::WorktreeRequest::Named("feat/x".into()));
+        let other = fixture.manager.create_thread(request).await.expect("other");
+        let done = next_turn_status(&mut fixture.events).await;
+        assert_eq!(done, TurnStatus::Completed);
+        fixture.clear();
+        fixture.thread_id = other.thread_id.clone();
+        if hook_failed {
+            let hook = fixture.repo.path().join(".git/hooks/post-checkout");
+            std::fs::create_dir_all(hook.parent().expect("hooks")).expect("folder");
+            std::fs::write(&hook, "#!/bin/sh\necho made > made.txt\nexit 1\n").expect("hook");
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            assert_eq!(fixture.send().await, TurnStatus::Failed);
+        } else {
+            fixture.cut_short_at("marked").await;
+        }
+        let left = fixture.interrupted().await.expect("cut short");
+        let admin = crate::worktrees::git::checkout_at(&fixture.path).expect("left");
+        assert_eq!(
+            crate::worktrees::ownership::has_index(&admin.admin),
+            hook_failed
+        );
+
+        let project = fixture.repo.path().display().to_string();
+        let running = fixture.creator.hold_folder(&fixture.path).await;
+        let moved = fixture
+            .manager
+            .move_thread_to_project(&other.thread_id, &project)
+            .await;
+        let refused = moved.expect_err("a restore runs").to_string();
+        assert!(refused.contains("is being checked out"), "{refused}");
+        drop(running);
+        assert!(fixture.meta(&first).await.worktree_identity.is_some());
+        fixture
+            .manager
+            .move_thread_to_project(&other.thread_id, &project)
+            .await
+            .expect("move");
+        assert_eq!(fixture.meta(&other.thread_id).await.checkout, None);
+
+        // Only the file is left of the daemon.
+        fixture.manager.shutdown().await;
+        let (harness, starts) = FakeHarness::new().with_session_starts();
+        let host = HostId::new("host_test");
+        fixture.manager = open_test_manager_with_journal(harness, host, journal().await).await;
+        fixture
+            .manager
+            .set_worktree_creator(Arc::clone(&fixture.creator));
+        fixture.events = fixture.manager.subscribe();
+        fixture.starts = starts;
+        fixture.thread_id = first;
+        assert_eq!(fixture.interrupted().await, Some(left.clone()));
+        assert_eq!(fixture.send().await, TurnStatus::Failed, "{hook_failed}");
+        assert_eq!(fixture.starts.get().len(), 0, "{hook_failed}");
+        assert_eq!(fixture.interrupted().await, Some(left.clone()));
+        fixture.use_as_it_is(&left.identity).await.expect("used");
+        assert_eq!(fixture.send().await, TurnStatus::Completed, "{hook_failed}");
+        // Its earlier turns were in another checkout.
+        let identity = fixture.meta(&fixture.thread_id).await.worktree_identity;
+        assert_eq!(identity, None, "nothing is rewound in it");
+        fixture.manager.shutdown().await;
+    }
+}
+
+/// A fork that moves away leaves its source what that had: the restore was of its own
+/// checkout, in which it can still rewind files.
+#[tokio::test]
+async fn a_fork_that_moves_away_leaves_its_source_the_rewinds() {
+    let mut fixture = Fixture::new().await;
+    let forked = fixture
+        .manager
+        .fork_thread_as(&fixture.thread_id, &fixture.turn_id, None)
+        .await;
+    let fork = forked.expect("fork").summary.thread_id;
+    fixture.clear();
+    fixture.cut_short_at("marked").await;
+    let left = fixture.interrupted().await.expect("cut short");
+    let project = fixture.repo.path().display().to_string();
+    let moved = fixture.manager.move_thread_to_project(&fork, &project);
+    moved.await.expect("move");
+    fixture.use_as_it_is(&left.identity).await.expect("used");
+    let meta = fixture.meta(&fixture.thread_id).await;
+    let now = crate::worktrees::git::linked_identity(&fixture.path);
+    assert!(now.is_some());
+    assert_eq!(meta.worktree_identity, now);
+    fixture.manager.shutdown().await;
+}
+
+/// A checkout at the thread's path that no thread knows anything of is not gone on in
+/// before git wrote its index: some of its files are not there.
+#[tokio::test]
+async fn a_checkout_without_an_index_is_never_accepted() {
+    let mut fixture = Fixture::new().await;
+    fixture.clear();
+    let at = fixture.path.to_str().expect("path");
+    let add = ["worktree", "add", "-q", "--no-checkout", at, "feat/x"];
+    git(fixture.repo.path(), &add);
+    let before = fixture.meta(&fixture.thread_id).await.checkout;
+    let started = fixture.starts.get().len();
+    let reason = fixture.blocked().await;
+    assert!(reason.contains("are not complete"), "{reason}");
+    assert_eq!(fixture.send().await, TurnStatus::Failed);
+    assert_eq!(fixture.starts.get().len(), started);
+    assert_eq!(fixture.meta(&fixture.thread_id).await.checkout, before);
+    git(&fixture.path, &["reset", "-q", "--hard"]);
+    assert_eq!(fixture.send().await, TurnStatus::Completed);
+    fixture.manager.shutdown().await;
 }
 
 /// A fork that missed the end of one restore knows that it is done, and still does not

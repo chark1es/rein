@@ -10,7 +10,7 @@ use rein_protocol::MissingWorktree;
 
 use super::*;
 pub use crate::worktrees::create::restore::RestoreChoice;
-use crate::worktrees::create::restore::{Look, RestoreError, Restored, Target, proven};
+use crate::worktrees::create::restore::{FolderHold, Look, RestoreError, Restored, Target, proven};
 use crate::worktrees::create::{WorktreeCreator, was_made_by_rein};
 use crate::worktrees::git;
 use crate::worktrees::ownership::{Minted, minted};
@@ -428,6 +428,54 @@ impl Inner {
         target
     }
 
+    /// Before the thread moves away: what its restore left that was cut short is from
+    /// then on for the other threads to decide about that have the same path and
+    /// branch. Nobody restores it while the answer is held, and a move does not wait
+    /// for a restore that runs the project's hooks.
+    pub(super) async fn pass_on_restore(
+        &self,
+        handle: &ThreadHandle,
+    ) -> Result<Option<FolderHold>, ManagerError> {
+        let path = std::path::PathBuf::from(&handle.lock().await.meta.workspace_path);
+        let Some(creator) = self.worktrees.get() else {
+            return Ok(None);
+        };
+        let folder = tokio::time::timeout(Duration::from_secs(2), creator.hold_folder(&path));
+        let folder = folder.await.map_err(|_| ManagerError::Refused {
+            message:
+                "This thread's worktree is being checked out. Move the thread once that is done."
+                    .into(),
+            hint: None,
+        })?;
+        let Some(leaving) = Target::of(&handle.lock().await.meta) else {
+            return Ok(Some(folder));
+        };
+        let leaving = self.known(leaving).await;
+        let left = leaving.clone();
+        let left = tokio::task::spawn_blocking(move || left.interrupted().is_some()).await;
+        if !left.map_err(|error| ManagerError::Internal(error.to_string()))? {
+            return Ok(Some(folder));
+        }
+        let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
+        for handle in handles {
+            let mut record = handle.lock().await;
+            let other = Target::of(&record.meta).filter(|_| !record.closed);
+            let Some(checkout) = other.and_then(|other| other.taking_over(&leaving)) else {
+                continue;
+            };
+            let meta = &mut record.meta;
+            let before = (
+                meta.checkout.replace(checkout),
+                meta.worktree_identity.take(),
+            );
+            if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                (record.meta.checkout, record.meta.worktree_identity) = before;
+                return Err(ManagerError::Internal(error.to_string()));
+            }
+        }
+        Ok(Some(folder))
+    }
+
     /// Whether the thread's worktree is there, for one that has any.
     pub(super) async fn worktree_is_there(&self, handle: &ThreadHandle) -> bool {
         let Some(target) = Target::of(&handle.lock().await.meta) else {
@@ -670,6 +718,7 @@ impl Inner {
             }
             Look::Begin(checkout) => checkout,
         };
+        self.set_rewinds_aside(path, &thread_id).await?;
         // Before anything changes: a daemon killed from here on still knows
         // the branch, which git's registration alone may have named, and that
         // what is there was cut short. So a record that cannot be written stops
@@ -827,6 +876,48 @@ impl Inner {
             }
         }
         foreign
+    }
+
+    /// Before the removed worktree at `path` is checked out again: a file rewind that
+    /// was interrupted in the old one is never put back in the new one. The thread it
+    /// was for says where its journal is.
+    async fn set_rewinds_aside(
+        &self,
+        path: &Path,
+        thread_id: &ThreadId,
+    ) -> Result<(), RestoreError> {
+        let Some(store) = self.snapshots.get().cloned() else {
+            return Ok(());
+        };
+        let (at, first) = (path.to_owned(), thread_id.clone());
+        let aside =
+            tokio::task::spawn_blocking(move || crate::rewind::set_aside(&store, &at, &first))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+                .map_err(|error| {
+                    RestoreError::early(format!(
+                        "the journal of an interrupted file rewind could not be set aside: {error}"
+                    ))
+                })?;
+        for (thread_id, kept) in aside {
+            let Ok(handle) = self.handle(&thread_id).await else {
+                continue;
+            };
+            let said = Event::Error {
+                thread_id: Some(thread_id.clone()),
+                message: format!(
+                    "a file rewind was interrupted in this thread's worktree before that was removed, and is not applied to the new checkout; its journal is kept at {}",
+                    kept.display()
+                ),
+                hint: None,
+                retryable: false,
+            };
+            let mut record = handle.lock().await;
+            if let Err(error) = self.emit(&mut record, Vec::new(), vec![said]).await {
+                tracing::warn!(%thread_id, %error, "could not say where an interrupted rewind's journal is");
+            }
+        }
+        Ok(())
     }
 
     /// Runs the project's setup in the thread's worktree, unless something else

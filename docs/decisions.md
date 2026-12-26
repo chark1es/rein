@@ -20002,7 +20002,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
     recorded branch: checked out again by hand, or by another thread. The thread can go on there. Its files
     are not the ones the thread left, so earlier turns cannot be rewound in it. It gets a token if it has
     none, after that is recorded. While it is what another thread's restore left that was cut short (below),
-    it is not accepted: the turn fails and names that thread, where the choice is;
+    it is not accepted: the turn fails and names that thread, where the choice is. Nor is one without git's
+    index, which git writes last, whoever made it: its files are not complete, and the turn fails saying so;
   - **a row that asked for a worktree but kept no repository**, since git did not answer in time (2.9.1), is
     no ordinary folder. The claim and the time prove its checkout while that is there. Otherwise its turn
     fails and names **Move to project…**, and so does its fork's. A new create needs no answer from git
@@ -20030,8 +20031,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   linked one with hooks of its own. A restore has only the repository, and looks from its main checkout. It goes
   through a git alias, which every version has and which finds the shell on Windows. `git hook run` sets
   `GIT_DIR`, so it only runs the hooks from the config, which nothing else can. Git's version says whether it knows
-  those, or, when that cannot be read, whether it can list them; never the output of a hook, whose failure always
-  fails the add. Threads, restores and subagents
+  those, or, when that cannot be read, git is asked to list them, and no answer fails the add; never the output of a
+  hook, whose failure always fails it. Threads, restores and subagents
   share it. Leaving the hooks to `git worktree add` itself would need none of this, but the token could then be
   written only once a hook may have run, so a folder swapped by then could get it, and a daemon killed
   before that would leave a whole checkout that nothing says is rein's.
@@ -20159,7 +20160,9 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   anything, a restore records the branch and commit it will check out, and the token it will write
   (`ThreadCheckout::restoring`), on every thread that shares the folder. Until then only git's registration, which
   it then drops, may have named a branch that was switched in a terminal. So a record that cannot be written ends
-  the restore there, with nothing changed on disk or in memory. The token is cleared once the files, the hook and
+  the restore there, with nothing changed on disk or in memory. A file rewind that was interrupted in the
+  old checkout is set aside before that, so that no later start puts its files into the new one ([rewind.md](rewind.md)). If
+  that fails, the restore ends as well. The token is cleared once the files, the hook and
   the submodules are all done. A thread that shares the folder and has the token for its own recorded that end, so a
   daemon killed between the records of two threads leaves no open one. A checkout that still has it was cut short,
   whatever it looks like, and **is the person's to decide about, always**. No agent starts there, and rein changes
@@ -20177,8 +20180,12 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   The first two name the checkout they were shown for (`InterruptedWorktree.identity`), and another one there by
   then is left alone, also one that the thread could go on in. One killed before git's registration got the token is
   known by the claim of its folder, and only in the thread's repository, at its path and on its branch. The worktree
-  is in Settings from the moment the restore begins, so what is left stays listed when its thread moves on. From
-  then on it is a checkout like any other there: no thread records that it was cut short.
+  is in Settings from the moment the restore begins, so what is left stays listed when its thread moves on. A
+  thread that moves to a project passes the unfinished restore on, before it leaves and under the folder's hold, to
+  every other thread with that path and branch, which then has the same three choices and, since its files are not
+  the ones it left, can no longer rewind files there. The index alone would not do:
+  it is there when git was done and the hook failed. A move is refused while the restore runs. A thread that gets
+  such a path and branch only later has nothing to go by but the index.
 
   A fork's code stays a fork's on each of these ways. What starts over is held before its first file is there, and
   **Use it as it is** marks a checkout that was cut short before that. Only **Run setup** lets it go (ADR-266).
@@ -20837,8 +20844,9 @@ not in the app, which trusted only the system's authorities.
   what is stored with what should be (`isDraftStored`). A start and its refusal, the stash, a move, **Work on this PR**
   and a share all go through them. A mode picked for a draft of files or chips is kept, too.
 - **Two windows with the same draft.** Its parts are stored apart, as before: words, mode and pull request in one record,
-  chips and files under a key each. So drafts of an older rein need no migration. A window shows a new-thread draft whole, as it was when its box opened, and takes nothing
-  over from another window while the box is open: no words, no chips, no files. In particular it never starts the upload
+  chips and files under a key each. So drafts of an older rein need no migration. A window shows a new-thread draft
+  whole, as it was when its box opened, and takes nothing over from another window while the box is open: no words,
+  no chips, no files. In particular it never starts the upload
   of a file that it did not load for a box on screen, since the computer in front may be another one. Opening the
   box again shows what is stored.
   - *Each window knows what it last loaded or wrote* (`lib/asLoaded.ts`). One rule holds for every step that takes or

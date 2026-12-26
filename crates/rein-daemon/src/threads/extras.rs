@@ -274,6 +274,7 @@ impl ThreadManager {
             }
         }
 
+        let folder = self.inner.pass_on_restore(&handle).await?;
         let (summary, mut ended) = {
             let mut record = handle.lock().await;
             self.inner.apply_move(&mut record, project_path).await?
@@ -294,6 +295,7 @@ impl ThreadManager {
                 }
             }
         }
+        drop(folder);
         tracing::info!(%thread_id, children = family.len(), at = %now, "thread moved to another project");
         // Every gate is held through these shutdowns, so no next session can
         // start beside one being ended.

@@ -494,3 +494,23 @@ fn a_new_worktree_is_the_threads_when_git_does_not_answer() {
         }
     );
 }
+
+/// What a restore of a fork's code left is a fork's for whoever takes it over.
+#[test]
+fn a_restore_that_is_passed_on_stays_held() {
+    let own = Fixture::new().target;
+    let mut leaving = own.clone();
+    leaving.restoring = Some(new_token());
+    for (leaves, takes) in [(false, false), (true, false), (false, true)] {
+        leaving.foreign = leaves;
+        let other = Target {
+            foreign: takes,
+            ..own.clone()
+        };
+        let record = other
+            .taking_over(&leaving)
+            .expect("the same path and branch");
+        assert_eq!(record.restoring, leaving.restoring);
+        assert_eq!(record.foreign, Some(leaves || takes));
+    }
+}

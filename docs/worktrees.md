@@ -477,8 +477,8 @@ rein only takes what is free. Otherwise the turn fails and the strip says why:
   name that a link leads to. The folder that holds your worktrees may be a link, or
   move to another disk behind one, and you may move the repository: run
   `git worktree repair` there and the thread goes on. If you check the thread's branch out again at
-  that path yourself, the thread goes on there; only the files of its earlier turns
-  can no longer be rewound.
+  that path yourself, the thread goes on there, once git has written all of its files; only the
+  files of its earlier turns can no longer be rewound.
 - **Git has another worktree registered there** whose folder is missing too. rein
   drops only its own record. The message has the command that removes the other one,
   if it is gone for good.
@@ -510,7 +510,8 @@ own is left as it was, and a subagent's checkout is its supervisor's
 rein checks a worktree out in one go: its files, your checkout hook and its submodules. If that
 is cut short because the daemon was killed, rein never continues it, and never removes it
 either: it leaves all of it alone and starts no agent there, also not for another thread that had the
-same branch at that path: its message says which thread to go to. The same goes for what is left when a
+same branch at that path: its message says which thread to go to. If you move that one to a project,
+the other thread has the choice instead. The same goes for what is left when a
 step failed and rein's own cleanup found more than git wrote, such as a file your hook made or a
 submodule. The strip says what is in it, and you choose:
 

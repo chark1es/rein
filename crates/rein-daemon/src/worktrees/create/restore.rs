@@ -115,11 +115,14 @@ impl Target {
     }
 
     /// The checkout at the thread's path, when it is the thread's and no restore
-    /// was cut short in it: not its own, and in another one not anybody's.
+    /// was cut short in it: not its own, and in another one not anybody's. Git writes
+    /// the index last, so another one without it has not all of its files.
     fn present(&self) -> Option<(Standing, git::CheckoutAt)> {
         self.claimant().present().filter(|(standing, found)| {
             !self.began(&found.admin, found.in_place)
-                && (*standing == Standing::Own || self.restorer(&found.admin).is_none())
+                && (*standing == Standing::Own
+                    || (ownership::has_index(&found.admin)
+                        && self.restorer(&found.admin).is_none()))
         })
     }
 
@@ -161,8 +164,24 @@ impl Target {
         self.unfinished = threads;
     }
 
+    /// The record of a thread that takes over what a restore of `leaving` left that
+    /// was cut short, when it could otherwise take that for its own: it has the same
+    /// path and branch. The files there are not the ones it left, and a stranger's
+    /// code stays one (ADR-266).
+    pub(crate) fn taking_over(&self, leaving: &Self) -> Option<ThreadCheckout> {
+        let same = self.path == leaving.path
+            && self.common_dir == leaving.common_dir
+            && self.branch == leaving.branch;
+        (same && self.restoring != leaving.restoring).then(|| ThreadCheckout {
+            restoring: leaving.restoring.clone(),
+            foreign: Some(self.foreign || leaving.foreign),
+            ..self.record()
+        })
+    }
+
     /// What a restore that was cut short left at the path.
-    fn interrupted(&self) -> Option<git::CheckoutAt> {
+    pub(crate) fn interrupted(&self) -> Option<git::CheckoutAt> {
+        self.restoring.as_ref()?;
         git::checkout_at(&self.path).filter(|found| self.began(&found.admin, found.in_place))
     }
 
@@ -334,6 +353,14 @@ impl Target {
         if let Some(title) = found.as_ref().and_then(|it| self.restorer(&it.admin)) {
             return format!(
                 "checking out the worktree at {at} was cut short in another thread, \"{title}\"; choose there what becomes of it"
+            );
+        }
+        if found.as_ref().is_some_and(|it| {
+            !ownership::has_index(&it.admin)
+                && self.claimant().standing(&it.admin, it.in_place).is_some()
+        }) {
+            return format!(
+                "the files of the worktree at {at} are not complete: git did not finish checking it out. To start over, remove it in Settings → Worktrees"
             );
         }
         let known = match (&self.owner, &self.branch, found) {
@@ -599,7 +626,7 @@ pub(crate) enum RestoreError {
 
 impl RestoreError {
     /// A failure before anything changed.
-    fn early(error: String) -> Self {
+    pub(crate) fn early(error: String) -> Self {
         Self::Failed {
             error,
             branch: None,
