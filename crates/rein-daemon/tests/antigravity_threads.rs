@@ -5,6 +5,9 @@
 //! thing the daemon-level fake cannot model, because only a real transport
 //! reports its own death through the adapter.
 
+// The fixture's ways to die need a Unix shell and signals.
+#![cfg(unix)]
+
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;

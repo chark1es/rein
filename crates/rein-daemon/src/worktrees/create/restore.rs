@@ -5,15 +5,13 @@
 //! back at the path the thread recorded, on the branch it recorded, and
 //! through the same claim, recovery record and rollback as a new worktree.
 //!
-//! A daemon can be killed at any step. So [`WorktreeCreator::look`] says what
-//! will be checked out and under which token, the thread records that, and only
-//! then does [`WorktreeCreator::restore`] change anything. The next look clears
-//! a checkout whose files are not whole, if nobody put anything into it since,
-//! and starts over. One whose files are whole stays, and only the steps that
-//! were never done in it are done: the hook, or the setup if no agent was let
-//! into it. Submodules that git did not finish are for the person to finish: rein
-//! says how, and lets nobody work there until they are
-//! ([`Target::verify_submodules`]).
+//! It is one step: [`WorktreeCreator::look`] says what will be checked out and
+//! under which token, the thread records that, and only then does
+//! [`WorktreeCreator::restore`] make all of it in one go. A daemon can be killed
+//! meanwhile, and what is there then is **never continued**: nobody can tell what
+//! git, a hook or a person did in it. If rein may delete it, it does, and starts
+//! over. Otherwise no agent is let in until the person chose to use it as it is,
+//! in which rein runs nothing more, or to give it up ([`Target::cut_short`]).
 //!
 //! Nothing is taken from anyone: a path that exists is never written to, a
 //! branch checked out elsewhere stays there, and a registration that still
@@ -21,13 +19,11 @@
 //! says what is in the way. Whose a checkout is, and whether one may go, is for
 //! [`crate::worktrees::ownership`] to say.
 
-use rein_protocol::{MissingWorktree, WorktreeRestore, WorktreeSubmodules};
+use rein_protocol::{InterruptedWorktree, MissingWorktree, WorktreeRestore, WorktreeSubmodules};
 
-use super::super::ownership::{
-    Claimant, Minted, Standing, Unfinished, made_at, minted, unfinished_submodules,
-};
+use super::super::ownership::{Claimant, Delete, Minted, Standing, Whose, made_at, minted};
 use super::super::{
-    OPERATION_STATE, branch_in_progress, branch_tip, own_admin_dirs, verify_missing_registration,
+    branch_in_progress, branch_tip, own_admin_dirs, verify_missing_registration,
     verify_no_operation, verify_nothing_staged,
 };
 use super::*;
@@ -46,8 +42,6 @@ pub(crate) struct Target {
     owner: Option<String>,
     /// The token of a restore that began and is not finished.
     restoring: Option<String>,
-    /// Whether that restore owes only the project's setup.
-    pub(crate) whole: bool,
     /// What stands in for the token in a row without it.
     minted: Option<Minted>,
 }
@@ -69,7 +63,6 @@ impl Target {
                 head: checkout.head.clone(),
                 owner: checkout.owner.clone(),
                 restoring: checkout.restoring.clone(),
-                whole: checkout.whole,
                 minted: checkout.minted,
             });
         }
@@ -90,7 +83,6 @@ impl Target {
             head: None,
             owner: None,
             restoring: None,
-            whole: false,
             // A thread that moved here got its id right after its worktree. For
             // any other, `worktrees.db` knows (`ThreadManager::note_minted`).
             minted: meta.moves.project.as_ref().and_then(|_| {
@@ -108,30 +100,32 @@ impl Target {
             common_dir: &self.common_dir,
             branch: self.branch.as_deref(),
             token: self.owner.as_deref(),
-            restoring: self.restoring.as_deref(),
             minted: self.minted,
         }
     }
 
-    /// The checkout at the thread's path, when it is the thread's and its files
-    /// are whole.
+    /// The checkout at the thread's path, when it is the thread's and no restore
+    /// was cut short in it.
     fn present(&self) -> Option<(Standing, git::CheckoutAt)> {
         self.claimant()
             .present()
-            .filter(|(_, found)| !self.is_half_made(&found.admin))
+            .filter(|(_, found)| !self.began(&found.admin))
     }
 
-    /// Whether `admin` is what the unfinished restore registered before it was
-    /// killed, and its files were never written to the end. Killed between
-    /// git's registration and the token, only the folder's claim has that.
-    fn is_half_made(&self, admin: &Path) -> bool {
+    /// Whether the unfinished restore registered `admin`. Killed between git's
+    /// registration and the token, only the folder's claim has that.
+    fn began(&self, admin: &Path) -> bool {
         self.restoring.as_ref().is_some_and(|restoring| {
-            !ownership::has_index(admin)
-                && ownership::token_of(admin).map_or_else(
-                    || claim_names_owner(&self.path, restoring),
-                    |token| token == *restoring,
-                )
+            ownership::token_of(admin).map_or_else(
+                || !ownership::has_index(admin) && claim_names_owner(&self.path, restoring),
+                |token| token == *restoring,
+            )
         })
+    }
+
+    /// What a restore that was cut short left at the path.
+    fn interrupted(&self) -> Option<git::CheckoutAt> {
+        git::checkout_at(&self.path).filter(|found| self.began(&found.admin))
     }
 
     /// Whether the thread has no checkout at its path. Another folder there,
@@ -185,7 +179,6 @@ impl Target {
             head: self.head.clone(),
             owner: self.owner.clone(),
             restoring: self.restoring.clone(),
-            whole: self.whole,
             minted: self.minted,
         }
     }
@@ -198,109 +191,89 @@ impl Target {
             head: record.head.clone(),
             owner: record.owner.clone(),
             restoring: record.restoring.clone(),
-            whole: record.whole,
             minted: record.minted,
             ..self
         }
     }
 
-    fn blocked(&self, reason: String) -> MissingWorktree {
-        MissingWorktree {
-            path: self.path.display().to_string(),
-            branch: self.branch.clone(),
-            restore: WorktreeRestore::Blocked { reason },
-        }
+    /// Why rein does not delete `found`, which a restore left that was cut short.
+    /// Changes nothing.
+    fn keeps(&self, found: &git::CheckoutAt) -> Option<Refusal> {
+        let token = self.restoring.as_deref()?;
+        ownership::may_delete(&Delete {
+            admin: &found.admin,
+            path: &self.path,
+            folder: &self.path,
+            whose: Whose::Token {
+                token,
+                claimed: claim_names_owner(&self.path, token),
+            },
+            content: Content::Unfinished { ignored: true },
+            running: &|| ownership::in_use(&self.path),
+            own_lock: false,
+        })
+        .err()
     }
 
-    /// Whether the checkout there is one that the restore `restoring` made and
-    /// did not finish.
-    fn is_unfinished(&self) -> bool {
-        self.restoring.is_some()
-            && self
-                .present()
-                .is_some_and(|(_, found)| ownership::token_of(&found.admin) == self.restoring)
-    }
-
-    /// Refuses a checkout whose restore was cut short before its submodules were
-    /// done: an agent would find empty folders that look like real ones. What a
-    /// killed git leaves of one cannot be told from what somebody does there
-    /// since, so rein changes nothing, and the error has the way on. `mode` says
-    /// how the project in a folder has its submodules checked out.
-    fn verify_submodules(
-        &self,
-        mode: impl FnOnce(&Path) -> WorktreeSubmodules,
-    ) -> Result<(), String> {
-        if self.whole || !self.is_unfinished() || !self.path.join(".gitmodules").is_file() {
-            return Ok(());
-        }
-        let mode = mode(&project_folder(&self.common_dir));
-        if mode == WorktreeSubmodules::None {
-            return Ok(());
-        }
-        let nested = mode == WorktreeSubmodules::Recursive;
-        let unfinished = unfinished_submodules(&self.path, nested)?;
-        if unfinished.is_empty() {
-            return Ok(());
-        }
-        Err(format!(
-            "that was cut short before its submodules were done, and rein leaves what is at {at} as it is. To finish it, {steps}. To start over, choose Remove anyway for it in Settings → Worktrees, which deletes everything in it",
-            at = self.path.display(),
-            steps = finishing(&unfinished, mode),
-        ))
-    }
-
-    /// Removes what the restore `token` left when it was killed before its
-    /// files were whole, unless somebody put something into it since. An error
-    /// says what is in the way, and how to go on.
-    fn clear_half_made(&self, token: &str) -> Result<(), String> {
-        let dest = &self.path;
-        let empty = std::fs::read_dir(dest).is_ok_and(|mut entries| entries.next().is_none());
-        let half = git::checkout_at(dest).is_some_and(|found| self.is_half_made(&found.admin));
-        if !empty && !half {
-            return Ok(());
-        }
-        let Some((_, location, project)) = folders_of(dest) else {
-            return Ok(());
-        };
-        let claim = ClaimLock::acquire(location, project, dest)?;
-        if empty {
-            // Made last thing before it was killed. Its registration, if there
-            // is one, is dropped where the plan finds it.
-            return match std::fs::remove_dir(dest) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    Err(format!("could not remove {}: {error}", dest.display()))
-                }
-                _ => Ok(()),
-            };
-        }
+    /// Removes what the restore `token` left when it was cut short, if rein may.
+    fn remove_interrupted(&self, token: &str) -> Result<(), Refusal> {
+        let path = &self.path;
+        let claim = folders_of(path)
+            .ok_or_else(|| "it is not in a folder rein puts worktrees in".to_owned())
+            .and_then(|(_, location, project)| ClaimLock::acquire(location, project, path))
+            .map_err(Refusal::Failed)?;
         ownership::remove(&Removal {
-            path: dest,
+            path,
             common_dir: &self.common_dir,
             token,
             claimed: claim.names(token),
             content: Content::Unfinished { ignored: true },
-            running: &|| ownership::in_use(dest),
+            running: &|| ownership::in_use(path),
             before: &|_| Ok(()),
         })
-        .map_err(|refusal| self.half_made_stays(&refusal))
     }
 
-    /// Why a checkout that was cut short is neither cleared nor worked in, and
-    /// what the person can do.
-    fn half_made_stays(&self, refusal: &Refusal) -> String {
-        let at = self.path.display();
-        let then = match refusal {
-            Refusal::Locked => {
-                format!("Run `git worktree unlock {at}` in the repository if nothing needs it")
-            }
-            Refusal::InUse => "Close what has it open".to_owned(),
-            _ => format!(
-                "Move out what you need, then run `git worktree remove --force {at}` in the repository"
-            ),
-        };
-        format!(
-            "checking it out again was cut short, and what is at {at} was left: {refusal}. {then}"
-        )
+    /// What the person has to decide about `found`, which a restore left that was
+    /// cut short and which rein does not delete.
+    fn cut_short(&self, found: &git::CheckoutAt, refusal: &Refusal) -> MissingWorktree {
+        MissingWorktree {
+            // As Settings lists it, for a request to remove it.
+            path: git::norm_listed(&self.path).display().to_string(),
+            branch: self.branch.clone(),
+            // For an app that does not know the choice.
+            restore: WorktreeRestore::Blocked {
+                reason: format!(
+                    "checking it out again was cut short, and rein left what is at {} as it is: {refusal}. To start over, remove it in Settings → Worktrees, which deletes everything in it. To use it as it is, update this app",
+                    self.path.display()
+                ),
+            },
+            interrupted: ownership::identity(&found.admin).map(|identity| InterruptedWorktree {
+                identity,
+                reason: refusal.to_string(),
+            }),
+        }
+    }
+
+    /// Takes `found`, which a restore left that was cut short, for the thread's
+    /// checkout as it is, if it is the one the person was `shown`. Nothing is run
+    /// in it.
+    fn use_as_it_is(&self, found: &git::CheckoutAt, shown: &str) -> Result<Found, String> {
+        let token = self.restoring.as_deref().unwrap_or_default();
+        if ownership::identity(&found.admin).as_deref() != Some(shown) {
+            return Err(NOT_AS_SHOWN.to_owned());
+        }
+        if ownership::token_of(&found.admin).is_none() {
+            ownership::mark(&found.admin, token);
+        }
+        let (checkout, _) = accepted(&self.path, token, self.record())?;
+        Ok(Found {
+            admin: found.admin.clone(),
+            own: true,
+            checkout: ThreadCheckout {
+                restoring: None,
+                ..checkout
+            },
+        })
     }
 
     /// The record of the checkout at the thread's path, where that says more
@@ -310,7 +283,11 @@ impl Target {
     fn found(&self) -> Option<Found> {
         let (standing, found) = self.present()?;
         let own = standing == Standing::Own;
-        if own && self.owner.is_some() && found.common == git::norm(&self.common_dir) {
+        if own
+            && self.owner.is_some()
+            && self.restoring.is_none()
+            && found.common == git::norm(&self.common_dir)
+        {
             return None;
         }
         Some(Found {
@@ -319,8 +296,7 @@ impl Target {
             checkout: ThreadCheckout {
                 common_dir: found.common.display().to_string(),
                 owner: Some(ownership::token_of(&found.admin).unwrap_or_else(new_token)),
-                restoring: self.restoring.clone().filter(|_| own),
-                whole: self.whole && own,
+                restoring: None,
                 minted: None,
                 ..self.record()
             },
@@ -345,7 +321,7 @@ impl Target {
 
     /// Whether the registration `admin` is the thread's to drop.
     fn is_theirs(&self, admin: &Path, in_place: bool) -> bool {
-        self.claimant().standing(admin, in_place).is_some() || self.is_half_made(admin)
+        self.claimant().standing(admin, in_place).is_some() || self.began(admin)
     }
 
     /// The registration that outlived the thread's folder at `listed`, if any.
@@ -377,66 +353,16 @@ impl Target {
             Some(branch) => format!(" on branch `{branch}`"),
             None => String::new(),
         };
-        let at = listed.display();
         Err(format!(
-            "git has another worktree{on} registered at {at}, and its folder is missing too. If it is gone for good, run `git worktree remove {at}` in the repository"
+            "git has another worktree{on} registered at {at}, and its folder is missing too. If it is gone for good, run `git worktree remove {word}` in the repository",
+            at = listed.display(),
+            word = git::shell_word(listed),
         ))
     }
 }
 
-/// What a person does to finish `unfinished` submodules. A plain update is enough
-/// once nothing is in git's way: with its `.git` there, git takes a submodule for
-/// made, and a lock or a repository that a killed git left stops the next one.
-fn finishing(unfinished: &[Unfinished], mode: WorktreeSubmodules) -> String {
-    let mut steps = String::new();
-    let in_the_way: Vec<String> = unfinished
-        .iter()
-        .flat_map(|submodule| &submodule.in_the_way)
-        .map(|path| quoted(&path.display().to_string()))
-        .collect();
-    if !in_the_way.is_empty() {
-        steps = format!(
-            "move out what you need from {all} and delete {what}, then ",
-            all = in_the_way.join(", "),
-            what = if in_the_way.len() == 1 { "it" } else { "them" },
-        );
-    }
-    // One in another that was made is made from there: from further out, git
-    // would put the outer one back on the commit it is pinned to.
-    let commands: Vec<String> = unfinished
-        .chunk_by(|one, next| one.within == next.within)
-        .map(|together| {
-            let within = &together[0].within;
-            let mut command = format!("git -C {}", quoted(&within.display().to_string()));
-            for arg in submodule_args(within, mode) {
-                command = format!("{command} {arg}");
-            }
-            command.push_str(" --");
-            for submodule in together {
-                let name = submodule.name.display().to_string();
-                // In a pattern, `lib[1]` is `lib1` as well.
-                let literal = name.starts_with(':') || name.contains(['*', '?', '[', '\\']);
-                let magic = if literal { ":(literal)" } else { "" };
-                command = format!("{command} {}", quoted(&format!("{magic}{name}")));
-            }
-            format!("`{command}`")
-        })
-        .collect();
-    format!("{steps}run {}", commands.join(" and "))
-}
-
-/// `text` as one word of a command that a person copies into a shell.
-fn quoted(text: &str) -> String {
-    let plain =
-        |c: char| c.is_alphanumeric() || "/._-+=:,@%".contains(c) || (cfg!(windows) && c == '\\');
-    if !text.is_empty() && text.chars().all(plain) {
-        text.to_owned()
-    } else if cfg!(windows) {
-        format!("\"{text}\"")
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
-    }
-}
+/// The refusal of a choice about a checkout that is another one by now, or gone.
+const NOT_AS_SHOWN: &str = "what is there may not be the checkout you were shown; look at it again";
 
 /// Which worktree is at `path` now, for whoever writes a thread's files back
 /// only while it is the one the thread recorded. `None` when it is not
@@ -543,7 +469,6 @@ pub(crate) fn proven(path: &Path, made: Minted) -> Option<ThreadCheckout> {
         common_dir: Path::new(&checkout.common_dir),
         branch: None,
         token: None,
-        restoring: None,
         minted: Some(made),
     };
     let (Standing::Own, found) = claimant.present()? else {
@@ -584,6 +509,17 @@ impl Found {
     }
 }
 
+/// What a person decided about a worktree that is not just checked out again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreChoice {
+    /// The commit to make the deleted branch at again, if it is still the one
+    /// that was offered.
+    pub commit: Option<String>,
+    /// Use what a restore left that was cut short as it is: the
+    /// [`InterruptedWorktree::identity`] they were shown.
+    pub as_it_is: Option<String>,
+}
+
 /// What [`WorktreeCreator::look`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Look {
@@ -591,8 +527,8 @@ pub(crate) enum Look {
     There,
     /// The thread's checkout is there, and is to be recorded first.
     Found(Found),
-    /// There is something to restore, or to finish. The thread records this
-    /// before [`WorktreeCreator::restore`] does it.
+    /// There is something to restore. The thread records this before
+    /// [`WorktreeCreator::restore`] does it.
     Begin(ThreadCheckout),
 }
 
@@ -608,14 +544,16 @@ pub(crate) struct Restored {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RestoreError {
     /// It cannot, as things are. Nothing was changed.
-    Refused(MissingWorktree),
-    /// Checking it out failed. Nothing was kept.
+    Refused(Box<MissingWorktree>),
+    /// Checking it out failed.
     Failed {
         /// Why.
         error: String,
         /// The branch to try again, once the registration that named it was
         /// dropped: the thread's own record may be older.
         branch: Option<String>,
+        /// Whether something of it stays that the person has to decide about.
+        left: bool,
     },
 }
 
@@ -625,6 +563,7 @@ impl RestoreError {
         Self::Failed {
             error,
             branch: None,
+            left: false,
         }
     }
 
@@ -636,17 +575,32 @@ impl RestoreError {
     /// What happened, and what the person can do about it.
     pub(crate) fn explain(&self) -> (String, String) {
         const MOVE: &str = "move the thread to its project to go on there";
+        const CHOOSE: &str = "Choose one above the message box. Use it as it is: rein runs nothing more in it, so its submodules, what the checkout hook makes and the project's setup may be missing; run `git submodule update --init` and the setup there yourself. Remove anyway: everything in it is deleted, and your next message checks the branch out afresh. Move to project: go on there.";
         let missing = match self {
             Self::Refused(missing) => missing,
-            Self::Failed { error, .. } => {
+            Self::Failed { error, left, .. } => {
                 return (
                     format!(
                         "This thread's worktree was removed and could not be checked out again: {error}"
                     ),
-                    "Send the message again to retry.".to_owned(),
+                    if *left {
+                        CHOOSE
+                    } else {
+                        "Send the message again to retry."
+                    }
+                    .to_owned(),
                 );
             }
         };
+        if let Some(interrupted) = &missing.interrupted {
+            return (
+                format!(
+                    "Checking this thread's worktree out again was cut short, and rein left what is at {} as it is: {}",
+                    missing.path, interrupted.reason
+                ),
+                CHOOSE.to_owned(),
+            );
+        }
         let branch = missing.branch.as_deref().unwrap_or("?");
         match &missing.restore {
             WorktreeRestore::Ready => (
@@ -725,78 +679,78 @@ impl WorktreeCreator {
         self.restoring.hold(path).await
     }
 
-    /// How the project in a folder has its submodules checked out.
-    fn submodules(&self) -> impl Fn(&Path) -> WorktreeSubmodules + Send + use<> {
-        let project_config = self.project_config.clone();
-        move |project| {
-            project_config
-                .as_ref()
-                .map(|store| ProjectWorktreeOptions::resolve(store, project).submodules)
-                .unwrap_or_default()
-        }
-    }
-
     /// How `target` can come back; `None` while its checkout is there and can be
     /// worked in.
     pub(crate) async fn missing(&self, target: Target) -> Option<MissingWorktree> {
         let path = target.path.clone();
+        // A restore under way has made the folder but not yet registered it, or has
+        // not finished it.
+        let under_way = || path.exists() && self.restoring.held(&path);
+        if under_way() {
+            return None;
+        }
         let data_dir = self.data_dir.clone();
-        let submodules = self.submodules();
         let missing = tokio::task::spawn_blocking(move || {
-            if target.is_missing() {
-                return Some(plan(&target, &data_dir).describe(&target));
+            if let Some(found) = target.interrupted() {
+                return Some(match target.keeps(&found) {
+                    Some(refusal) => target.cut_short(&found, &refusal),
+                    // The next message removes it and starts over.
+                    None => MissingWorktree {
+                        path: target.path.display().to_string(),
+                        branch: target.branch.clone(),
+                        restore: WorktreeRestore::Ready,
+                        interrupted: None,
+                    },
+                });
             }
-            let unfinished = target.verify_submodules(submodules).err()?;
-            Some(target.blocked(unfinished))
+            target
+                .is_missing()
+                .then(|| plan(&target, &data_dir).describe(&target))
         })
         .await
         .ok()??;
-        // A restore under way has made the folder but not yet registered it.
-        if path.exists() && self.restoring.held(&path) {
-            return None;
-        }
-        Some(missing)
+        (!under_way()).then_some(missing)
     }
 
     /// What a thread that goes on in `target` has to do first. Changes nothing
-    /// but what an earlier restore left half done.
+    /// but that it removes what an earlier restore left that was cut short.
     ///
     /// `target` is read under the hold on its path ([`Self::hold_folder`]),
     /// which is kept until the outcome is recorded: a thread that shares the
     /// folder then knows the new registration for its own.
     ///
-    /// With `commit`, a branch that was deleted is made again at it, if that
-    /// is still the commit [`Self::missing`] offers.
+    /// `choice` is what the person decided about what [`Self::missing`] offers.
     pub(crate) async fn look(
         &self,
         target: Target,
-        commit: Option<String>,
+        choice: RestoreChoice,
     ) -> Result<Look, RestoreError> {
         let data_dir = self.data_dir.clone();
-        let submodules = self.submodules();
-        // This daemon finished the checkout, and runs the setup now.
-        let setting_up = target
-            .restoring
-            .as_ref()
-            .is_some_and(|token| lock(&self.setting_up).contains(token));
         tokio::task::spawn_blocking(move || {
-            if let Some(token) = target.restoring.as_ref().filter(|_| !setting_up) {
-                if !target.whole {
-                    target
-                        .clear_half_made(token)
-                        .and_then(|()| target.verify_submodules(submodules))
-                        .map_err(|reason| RestoreError::Refused(target.blocked(reason)))?;
-                }
-                if target.is_unfinished() {
-                    return Ok(Look::Begin(target.record()));
-                }
+            let commit = choice.commit.as_deref();
+            let interrupted = target.interrupted();
+            if let Some(shown) = &choice.as_it_is
+                && target.is_missing()
+            {
+                return interrupted
+                    .ok_or_else(|| NOT_AS_SHOWN.to_owned())
+                    .and_then(|found| target.use_as_it_is(&found, shown))
+                    .map(Look::Found)
+                    .map_err(RestoreError::early);
+            }
+            if let Some(found) = interrupted
+                && let Some(token) = &target.restoring
+            {
+                target.remove_interrupted(token).map_err(|refusal| {
+                    RestoreError::Refused(target.cut_short(&found, &refusal).into())
+                })?;
             }
             if !target.is_missing() {
                 return Ok(target.found().map_or(Look::There, Look::Found));
             }
             let plan = plan(&target, &data_dir);
-            if !plan.comes_back(commit.as_deref()) {
-                return Err(RestoreError::Refused(plan.describe(&target)));
+            if !plan.comes_back(commit) {
+                return Err(RestoreError::Refused(plan.describe(&target).into()));
             }
             Ok(Look::Begin(ThreadCheckout {
                 head: match &plan.restore {
@@ -806,7 +760,6 @@ impl WorktreeCreator {
                 branch: plan.branch,
                 owner: plan.token.or_else(|| target.owner.clone()),
                 restoring: Some(new_token()),
-                whole: false,
                 ..target.record()
             }))
         })
@@ -826,53 +779,61 @@ impl WorktreeCreator {
         let running = self.pending.running();
         let cancel = running.cancel.clone();
         let data_dir = self.data_dir.clone();
-        let submodules = self.submodules();
+        let project_config = self.project_config.clone();
+        // How the project in a folder has its submodules checked out.
+        let submodules = move |project: &Path| {
+            project_config
+                .as_ref()
+                .map(|store| ProjectWorktreeOptions::resolve(store, project).submodules)
+                .unwrap_or_default()
+        };
         let restored = tokio::task::spawn_blocking(move || {
             // Held to the end even when nobody waits for the answer any more:
             // a shutdown and the next restore wait for the rollback.
             let (folder, _admission) = (folder, admission);
-            let created = if target.is_unfinished() {
-                finish_blocking(&target, &cancel)?;
-                None
-            } else {
-                let created =
-                    restore_blocking(&target, commit.as_deref(), &data_dir, submodules, &cancel)?;
-                if cancel.is_cancelled() {
-                    let left = created.rollback_and_say();
-                    return Err(RestoreError::Failed {
-                        error: format!("the checkout was cancelled{left}"),
-                        branch: Some(created.branch),
-                    });
-                }
-                Some(created)
+            let left = || {
+                let found = target.interrupted();
+                found.is_some_and(|found| target.keeps(&found).is_some())
             };
-            let branch = match &created {
-                Some(created) => Some(created.branch.clone()),
-                None => target.branch.clone(),
-            };
-            let token = created.as_ref().and_then(CreatedWorktree::owner);
-            let token = token.or_else(|| target.restoring.clone());
+            let created =
+                restore_blocking(&target, commit.as_deref(), &data_dir, submodules, &cancel)
+                    .map_err(|error| match error {
+                        RestoreError::Failed { error, branch, .. } => RestoreError::Failed {
+                            error,
+                            branch,
+                            left: left(),
+                        },
+                        refused => refused,
+                    })?;
+            let branch = Some(created.branch.clone());
+            if cancel.is_cancelled() {
+                let why = created.rollback_and_say();
+                return Err(RestoreError::Failed {
+                    error: format!("the checkout was cancelled{why}"),
+                    branch,
+                    left: left(),
+                });
+            }
             let known = ThreadCheckout {
                 branch: branch.clone(),
                 ..target.record()
             };
             // Whatever is there by now: only what this restore made is the
             // thread's, and goes into its record.
-            let accepted = accepted(&target.path, &token.unwrap_or_default(), known);
-            let (checkout, identity) = accepted.map_err(|error| {
-                if let Some(created) = &created {
-                    created.rollback();
+            let token = created.owner().unwrap_or_default();
+            let (checkout, identity) = accepted(&target.path, &token, known).map_err(|error| {
+                created.rollback();
+                RestoreError::Failed {
+                    error,
+                    branch,
+                    left: false,
                 }
-                RestoreError::Failed { error, branch }
             })?;
-            if let Some(created) = created {
-                // The thread has owned this path all along.
-                created.keep();
-            }
+            // The thread has owned this path all along.
+            created.keep();
             let restored = Restored {
                 checkout: ThreadCheckout {
-                    restoring: target.restoring.clone(),
-                    whole: true,
+                    restoring: None,
                     ..checkout
                 },
                 identity,
@@ -884,18 +845,6 @@ impl WorktreeCreator {
         .map_err(|error| RestoreError::early(format!("the checkout task failed: {error}")))??;
         drop(running);
         Ok(restored)
-    }
-
-    /// The restore `token` is done but for the project's setup, which this
-    /// daemon runs now: nobody else has to finish it.
-    pub(crate) fn runs_setup(&self, token: String) {
-        lock(&self.setting_up).insert(token);
-    }
-
-    /// Forgets the setups this daemon runs, as one that was killed does.
-    #[cfg(test)]
-    pub(crate) fn forget_setups(&self) {
-        lock(&self.setting_up).clear();
     }
 }
 
@@ -914,38 +863,6 @@ fn folders_of(dest: &Path) -> Option<(&Path, &Path, &str)> {
 /// The folder whose settings say how `common`'s submodules are checked out.
 fn project_folder(common: &Path) -> PathBuf {
     git::repo_of(common).unwrap_or_else(|| common.to_path_buf())
-}
-
-/// Does what a restore that was killed after its files were written still
-/// owed: the checkout hook, which may have been cut short. Nothing that somebody
-/// may have used since is touched: no agent was let in, but a person may have
-/// worked there. So the hook is left out on another branch or in the middle of a
-/// merge, which are theirs.
-fn finish_blocking(
-    target: &Target,
-    cancel: &crate::process_tree::Cancel,
-) -> Result<(), RestoreError> {
-    if target.whole {
-        return Ok(());
-    }
-    let dest = &target.path;
-    tracing::info!(path = %dest.display(), "finishing a restore that was cut short");
-    if let Some((_, found)) = target.present()
-        && let Some(branch) = &target.branch
-        && git::read_head(&found.admin.join("HEAD")) == git::Head::Branch(branch.clone())
-        && OPERATION_STATE
-            .iter()
-            .all(|name| found.admin.join(name).symlink_metadata().is_err())
-    {
-        git::run_new_worktree_hook(&target.common_dir, dest, cancel, LONG_WRITE)
-            .map_err(|error| RestoreError::early(long_step_error(CHECKOUT_STEP, error)))?;
-    }
-    #[cfg(test)]
-    test_hooks::killed(dest, "hook repeated").map_err(RestoreError::early)?;
-    // A hook takes its time, and somebody can put another checkout there meanwhile.
-    made_at(dest, target.restoring.as_deref().unwrap_or_default()).map_err(RestoreError::early)?;
-    git::refresh_new_checkout(dest, CREATE_TIMEOUT);
-    Ok(())
 }
 
 /// What git says about a removed worktree.
@@ -975,6 +892,7 @@ impl Plan {
             path: target.path.display().to_string(),
             branch: self.branch,
             restore: self.restore,
+            interrupted: None,
         }
     }
 }
@@ -1004,15 +922,7 @@ fn read(target: &Target, data_dir: &Path, plan: &mut Plan) -> Result<WorktreeRes
             if target.restoring.is_some()
                 && meta.is_dir()
                 && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none()) => {}
-        Ok(_) => {
-            // What a restore left half made is cleared before anything else.
-            if let Some(found) = git::checkout_at(path)
-                && target.is_half_made(&found.admin)
-            {
-                return Ok(WorktreeRestore::Ready);
-            }
-            return Err(target.something_else());
-        }
+        Ok(_) => return Err(target.something_else()),
         Err(error) => return Err(format!("could not look at {}: {error}", path.display())),
     }
     // Clearing leaves the folder that held the checkout. Without it, a drive
@@ -1044,7 +954,7 @@ fn read(target: &Target, data_dir: &Path, plan: &mut Plan) -> Result<WorktreeRes
         if own.locked {
             return Err(format!(
                 "git has it locked, so its files may only be somewhere else for now. If they are gone, run `git worktree unlock {}` in the repository",
-                path.display()
+                git::shell_word(path)
             ));
         }
         verify_no_operation(&snapshot, &listed)
@@ -1096,7 +1006,7 @@ fn read(target: &Target, data_dir: &Path, plan: &mut Plan) -> Result<WorktreeRes
 fn holds_work(path: &Path, reason: &str) -> String {
     format!(
         "git still keeps work from it ({reason}). To give that up, remove it in Settings → Worktrees, or run `git worktree remove --force {}` in the repository",
-        path.display()
+        git::shell_word(path)
     )
 }
 
@@ -1126,7 +1036,7 @@ fn restore_blocking(
     submodules: impl FnOnce(&Path) -> WorktreeSubmodules,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<CreatedWorktree, RestoreError> {
-    let refused = |plan: Plan| RestoreError::Refused(plan.describe(target));
+    let refused = |plan: Plan| RestoreError::Refused(plan.describe(target).into());
     // Looked at before the claim, which makes folders of its own.
     let before = plan(target, data_dir);
     if !before.comes_back(commit) {
@@ -1179,6 +1089,7 @@ fn restore_blocking(
     let failed = |error| RestoreError::Failed {
         error,
         branch: Some(kept),
+        left: false,
     };
     #[cfg(test)]
     test_hooks::killed(&dest, "registration dropped").map_err(RestoreError::early)?;

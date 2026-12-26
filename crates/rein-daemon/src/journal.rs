@@ -128,16 +128,12 @@ pub struct ThreadCheckout {
     /// git gave the same name or path. `None` when it was not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    /// The token of a restore that began and is not finished: written before
-    /// it changes anything, and cleared once the project's setup ran, or an
-    /// agent was let into the checkout. A daemon that was killed meanwhile goes
-    /// on from it.
+    /// The token of a restore that began and did not end: written before it
+    /// changes anything, and cleared once the checkout is whole, or the person
+    /// chose to use what is there as it is. A daemon that was killed meanwhile
+    /// lets no agent into a checkout with this token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restoring: Option<String>,
-    /// How far that restore got: its files, the checkout hook and the
-    /// submodules are done, and only the project's setup is owed.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub whole: bool,
     /// When the worktree was made, in a row from before its token was
     /// recorded: it tells which token is this thread's. Gone once that is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8907,7 +8903,6 @@ mod tests {
             head: Some("abc".into()),
             owner: Some("019b5c1e7f007a1b8c2d3e4f5a6b7c8d".into()),
             restoring: Some("019b5c1e7f017a1b8c2d3e4f5a6b7c8d".into()),
-            whole: true,
             minted: Some(crate::worktrees::ownership::Minted { from: 1, by: 2 }),
         });
         journal.upsert_thread(&one).await.unwrap();

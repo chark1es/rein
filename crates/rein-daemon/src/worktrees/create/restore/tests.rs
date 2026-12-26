@@ -66,7 +66,6 @@ impl Fixture {
                 head: checkout.head,
                 owner: checkout.owner,
                 restoring: None,
-                whole: false,
                 minted: None,
             },
             repo,
@@ -127,13 +126,8 @@ fn a_cleared_worktree_comes_back_with_its_commits() {
     assert_eq!(fixture.plan().restore, WorktreeRestore::Ready);
     fixture.restore(None).expect("restore").keep();
     fixture.assert_back();
-    assert!(
-        std::fs::read_dir(pending_dir(fixture.data.path()))
-            .expect("records")
-            .next()
-            .is_none(),
-        "no recovery record is left for a sweep to act on"
-    );
+    let records = std::fs::read_dir(pending_dir(fixture.data.path())).expect("records");
+    assert_eq!(records.count(), 0, "the thread's own record knows it");
 }
 
 /// A folder deleted by hand leaves git's registration, whose `HEAD` is newer
@@ -326,34 +320,6 @@ fn a_cancelled_restore_keeps_the_branch_and_nothing_else() {
     fixture.assert_back();
 }
 
-/// The thread uses the path all along, so its use alone must not make the
-/// sweep keep a checkout that was killed before its files were written.
-#[test]
-fn a_restore_killed_before_its_checkout_is_swept() {
-    let fixture = Fixture::new();
-    fixture.clear();
-    let restored = fixture.restore(None).expect("restore");
-    let admin = restored.registration.clone().expect("registration");
-    let in_use = [fixture.target.path.display().to_string()];
-    std::fs::remove_file(admin.join("index")).expect("as before the checkout");
-    assert_eq!(
-        sweep_pending(fixture.data.path(), &in_use),
-        std::slice::from_ref(&fixture.target.path)
-    );
-    assert!(fixture.target.is_missing());
-    assert!(branch_exists(fixture.repo.path(), "feat/x"));
-
-    // One whose files are there is the thread's, whatever its record says, and
-    // whether or not the thread is still there.
-    for in_use in [&in_use[..], &[]] {
-        let whole = fixture.restore(None).expect("again");
-        assert!(whole.record.is_some());
-        assert!(sweep_pending(fixture.data.path(), in_use).is_empty());
-        fixture.assert_back();
-        fixture.clear();
-    }
-}
-
 /// A restore that fails after its files were written goes only as far as it is
 /// rein's: what a person saved there meanwhile stays, and the error says where.
 #[cfg(unix)]
@@ -436,57 +402,6 @@ impl Fixture {
     fn admin(&self) -> PathBuf {
         git::checkout_at(&self.target.path).expect("checkout").admin
     }
-
-    /// The thread's worktree as a restore leaves it that was killed after the
-    /// files were written.
-    fn cut_short(&self) -> Target {
-        Target {
-            restoring: self.target.owner.clone(),
-            ..self.target.clone()
-        }
-    }
-
-    fn unfinished(&self, mode: WorktreeSubmodules) -> Result<(), String> {
-        self.cut_short().verify_submodules(|_| mode)
-    }
-}
-
-/// Every file and folder below `dir`, with what is in it.
-fn everything(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
-    let mut found = std::collections::BTreeMap::new();
-    let mut folders = vec![dir.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(&folder).expect("read").flatten() {
-            let path = entry.path();
-            if entry.file_type().expect("type").is_dir() {
-                folders.push(path.clone());
-                found.insert(path, Vec::new());
-            } else {
-                let content = std::fs::read(&path).unwrap_or_default();
-                found.insert(path, content);
-            }
-        }
-    }
-    found
-}
-
-/// Does what the message `says`, to the letter, as a person in a shell.
-#[cfg(unix)]
-fn do_as_told(says: &str) {
-    let sh = |command: &str| {
-        let mut shell = std::process::Command::new("sh");
-        git::sanitize(&mut shell);
-        let output = shell.args(["-ec", command]).output().expect("sh");
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{command}: {error}");
-    };
-    if let Some((_, rest)) = says.split_once("move out what you need from ") {
-        let (paths, _) = rest.split_once(" and delete ").expect("what to delete");
-        sh(&format!("rm -r {}", paths.replace(", ", " ")));
-    }
-    let commands: Vec<&str> = says.split('`').skip(1).step_by(2).collect();
-    assert!(!commands.is_empty(), "{says}");
-    commands.into_iter().for_each(sh);
 }
 
 /// A commit in a submodule is only in the repository git keeps for it with the
@@ -515,7 +430,7 @@ fn a_registration_that_keeps_a_submodules_commit_is_left_alone() {
 
     let reason = fixture.blocked();
     assert!(reason.contains("contains submodules"), "{reason}");
-    let command = format!("git worktree remove --force {}", path.display());
+    let command = format!("git worktree remove --force {}", git::shell_word(path));
     assert!(reason.contains(&command), "{reason}");
     fixture.restore(None).expect_err("it is kept");
     // Its own record names the folder that is gone.
@@ -527,99 +442,6 @@ fn a_registration_that_keeps_a_submodules_commit_is_left_alone() {
 
     fixture.clear();
     assert_eq!(fixture.plan().restore, WorktreeRestore::Ready);
-}
-
-/// Whatever a killed git left of a submodule, rein changes nothing in it and lets
-/// nobody work there. What the message says finishes it, whatever pattern the name
-/// makes, and leaves one that was made with what somebody did in it.
-#[cfg(unix)]
-#[test]
-fn unfinished_submodules_are_left_and_the_message_says_what_finishes_them() {
-    const UNMADE: &str = "lib[1]";
-    let library = Fixture::new();
-    for left in [
-        "nothing",
-        "a clone cut short",
-        "a clone cut short, its folder gone",
-        "a clone that never began",
-        "no files",
-        "some files and a lock",
-    ] {
-        let fixture = Fixture::new();
-        fixture.add_submodules(library.repo.path(), &[UNMADE, "lib1"]);
-        let path = &fixture.target.path;
-        let (unmade, made) = (path.join(UNMADE), path.join("lib1"));
-        run(&made, &["config", "user.email", "restore@example.invalid"]);
-        run(&made, &["config", "user.name", "restore test"]);
-        run(&made, &["commit", "-q", "--allow-empty", "-m", "mine"]);
-        std::fs::write(made.join("a.txt"), "mine\n").expect("edit");
-        let head = read(&made, &["rev-parse", "HEAD"]);
-        fixture
-            .unfinished(WorktreeSubmodules::Recursive)
-            .expect("made");
-
-        let repository = fixture.admin().join("modules").join(UNMADE);
-        let file = unmade.join("a.txt");
-        match left {
-            "nothing" => {
-                std::fs::remove_dir_all(&repository).expect("never cloned");
-                std::fs::remove_dir_all(&unmade).expect("remove");
-                std::fs::create_dir(&unmade).expect("as git leaves it");
-            }
-            "no files" => {
-                std::fs::remove_file(repository.join("index")).expect("never written");
-                std::fs::remove_file(&file).expect("remove");
-            }
-            "some files and a lock" => {
-                let lock = repository.join("index.lock");
-                std::fs::rename(repository.join("index"), lock).expect("killed");
-            }
-            // As git 2.56 leaves it, killed while it fetches, or right before.
-            _ => {
-                let config = std::fs::read(repository.join("config")).expect("config");
-                std::fs::remove_dir_all(&repository).expect("remove");
-                let half = tempfile::tempdir().expect("half");
-                run(half.path(), &["init", "-q", "--bare", "."]);
-                std::fs::write(half.path().join("HEAD"), "ref: refs/heads/.invalid\n")
-                    .expect("HEAD");
-                if left != "a clone that never began" {
-                    std::fs::write(half.path().join("config"), config).expect("config");
-                }
-                std::fs::rename(half.path(), &repository).expect("half cloned");
-                std::fs::remove_file(&file).expect("no files yet");
-                if left.ends_with("gone") {
-                    std::fs::remove_dir_all(&unmade).expect("remove");
-                }
-            }
-        }
-        let all = || {
-            (
-                everything(path),
-                everything(&fixture.admin().join("modules")),
-            )
-        };
-        let before = all();
-        let error = fixture
-            .unfinished(WorktreeSubmodules::Recursive)
-            .expect_err(left);
-        assert!(error.contains("Remove anyway"), "{left}: {error}");
-        assert!(!error.contains("--force"), "{left}: {error}");
-        assert!(
-            !error.contains(&made.display().to_string()),
-            "{left}: {error}"
-        );
-        assert!(all() == before, "{left}: something changed");
-
-        do_as_told(&error);
-        fixture
-            .unfinished(WorktreeSubmodules::Recursive)
-            .unwrap_or_else(|error| panic!("{left}: {error}"));
-        assert!(file.is_file(), "{left}");
-        assert_eq!(read(&unmade, &["status", "--porcelain"]), "", "{left}");
-        let edited = std::fs::read_to_string(made.join("a.txt")).expect("read");
-        assert_eq!(edited, "mine\n", "{left}");
-        assert_eq!(read(&made, &["rev-parse", "HEAD"]), head, "{left}");
-    }
 }
 
 /// A ref that only the worktree has goes with git's record of it, so a message
@@ -646,83 +468,6 @@ fn a_registration_with_a_ref_of_its_own_is_left_alone() {
     run(fixture.repo.path(), &[kept[0], "update-ref", "-d", kept[2]]);
     fixture.restore(None).expect("nothing is left in it").keep();
     fixture.assert_back();
-}
-
-/// A submodule in one that was made is finished from there, so the outer one stays
-/// on the commit somebody put it on. With only the repository's own submodules to
-/// check out, the ones inside them are nobody's business.
-#[cfg(unix)]
-#[test]
-fn a_submodule_inside_another_is_finished_without_the_outer_one() {
-    let inner = Fixture::new();
-    let library = Fixture::new();
-    library.add_submodules(inner.repo.path(), &["inner"]);
-    let fixture = Fixture::new();
-    fixture.add_submodules(&library.target.path, &["made"]);
-    let made = fixture.target.path.join("made");
-    run(&made, &["config", "user.email", "restore@example.invalid"]);
-    run(&made, &["config", "user.name", "restore test"]);
-    run(&made, &["commit", "-q", "--allow-empty", "-m", "mine"]);
-    let head = read(&made, &["rev-parse", "HEAD"]);
-
-    fixture
-        .unfinished(WorktreeSubmodules::TopLevel)
-        .expect("made");
-    let error = fixture
-        .unfinished(WorktreeSubmodules::Recursive)
-        .expect_err("the inner one is not");
-    do_as_told(&error);
-    fixture
-        .unfinished(WorktreeSubmodules::Recursive)
-        .expect("finished");
-    assert!(made.join("inner/a.txt").is_file());
-    assert_eq!(read(&made, &["rev-parse", "HEAD"]), head);
-}
-
-/// One that git leaves out of an update, as the project or this computer has it,
-/// is not waited for: no command would ever make it.
-#[test]
-fn a_submodule_git_leaves_out_is_not_missed() {
-    let library = Fixture::new();
-    let fixture = Fixture::new();
-    fixture.add_submodules(library.repo.path(), &["one", "two"]);
-    let path = &fixture.target.path;
-    for name in ["one", "two"] {
-        std::fs::remove_dir_all(fixture.admin().join("modules").join(name)).expect("remove");
-        std::fs::remove_dir_all(path.join(name)).expect("remove");
-    }
-    let named = |name: &str| match fixture.unfinished(WorktreeSubmodules::Recursive) {
-        Ok(()) => false,
-        Err(error) => {
-            let (_, names) = error.split_once(" -- ").expect("a command");
-            let (names, _) = names.split_once('`').expect("its end");
-            names.split(' ').any(|named| named == name)
-        }
-    };
-    assert!(named("one") && named("two"));
-    // `git submodule add` wrote these, and they win.
-    for own in ["submodule.one.active", "submodule.two.active"] {
-        run(path, &["config", "--unset", own]);
-    }
-    run(path, &["config", "submodule.active", "tw*"]);
-    assert!(!named("one") && named("two"));
-    run(path, &["config", "submodule.one.active", "true"]);
-    assert!(named("one") && named("two"));
-    let none = ["config", "--file", ".gitmodules", "submodule.two.update"];
-    run(path, &[&none[..], &["none"]].concat());
-    assert!(named("one") && !named("two"));
-    run(path, &["config", "submodule.one.update", "none"]);
-    fixture
-        .unfinished(WorktreeSubmodules::Recursive)
-        .expect("git makes neither");
-}
-
-/// A path is one word of a command, whatever is in it.
-#[cfg(not(windows))]
-#[test]
-fn a_path_in_a_command_is_quoted_when_a_shell_would_split_it() {
-    assert_eq!(quoted("/a/b-c_1.d"), "/a/b-c_1.d");
-    assert_eq!(quoted("/My Files/it's"), r"'/My Files/it'\''s'");
 }
 
 /// Whose a new worktree is does not depend on git's answer in time, only on what

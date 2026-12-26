@@ -38,6 +38,7 @@ import {
   settledWorktrees,
   shouldReloadWorktrees,
   splitMiddlePath,
+  UNSEEN_REASON,
   worktreeClientCurrent,
   worktreeOutcomeForClient,
   worktreePage,
@@ -477,6 +478,7 @@ describe("forceCanFix", () => {
     expect(forceCanFix("checkout is no longer on rein/sa-x")).toBe(true);
     expect(forceCanFix("detached HEAD has commits on no branch")).toBe(true);
     expect(forceCanFix("could not check for nested checkouts")).toBe(true);
+    expect(forceCanFix(UNSEEN_REASON, "one")).toBe(true);
     expect(forceCanFix("could not read the refs it has of its own")).toBe(true);
     expect(forceCanFix("could not read every worktree registration")).toBe(true);
     expect(forceCanFix("has a ref of its own: refs/worktree/keep")).toBe(true);
@@ -575,6 +577,11 @@ describe("forceRemoveDescription", () => {
     expect(text).toContain("including other repositories and worktrees inside them");
     expect(text).toContain("This can't be undone.");
     expect(forceRemoveDescription(" Note.").endsWith("undone. Note.")).toBe(true);
+  });
+
+  it("says first that rein could not look through all of it", () => {
+    expect(forceRemoveDescription("")).not.toContain("could not look");
+    expect(forceRemoveDescription("", true).startsWith(`${UNSEEN_REASON}. `)).toBe(true);
   });
 });
 

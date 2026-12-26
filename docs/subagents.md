@@ -456,7 +456,9 @@ new run:
   only the child's own; anything else at that path is refused and left as it is;
 - a child on another computer is followed up there (`follow_up` on the peer
   route), by that computer's daemon and policy; while the computer is out of
-  reach the follow-up is refused and the record reads as before;
+  reach the follow-up is refused and the record reads as before. When no answer
+  comes, rein asks that computer again: only an answer to a question asked after the
+  follow-up can end it;
 - a subagent that is still working is refused: wait for it, or cancel it.
 
 The parent agent's follow-up inherits its calling turn's authority, as a spawn

@@ -691,7 +691,7 @@ impl Drop for WorktreeRollback {
 pub(crate) mod action_ledger;
 mod bundle;
 mod checkout;
-pub use checkout::WorktreeRestored;
+pub use checkout::{RestoreChoice, WorktreeRestored};
 mod checkpoints;
 pub use checkpoints::CheckpointView;
 mod context;

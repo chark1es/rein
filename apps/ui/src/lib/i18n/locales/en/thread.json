@@ -637,7 +637,13 @@
     "restore": "Restore now",
     "recreate": "Recreate branch",
     "restoring": "Restoring…",
-    "move": "Move to project…"
+    "move": "Move to project…",
+    "interruptedTitle": "This thread’s worktree isn’t finished.",
+    "interrupted": "Checking it out again was cut short, and rein left what is there alone: {{reason}}. If you use it as it is, rein runs nothing more in it. Submodules, what the checkout hook makes and the project’s setup may be missing: run git submodule update --init and the setup there yourself.",
+    "useAsItIs": "Use it as it is",
+    "removeAnyway": "Remove anyway",
+    "removeTitle": "Remove this worktree anyway?",
+    "removeDescription": "Everything in {{path}} is deleted, ignored files, submodules and commits on no branch included. Its branch stays, and your next message checks it out afresh. This can't be undone."
   },
   "message": {
     "copy": "Copy message",

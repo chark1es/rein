@@ -2249,6 +2249,12 @@ pub enum ClientRequest {
         #[serde(default)]
         #[ts(optional)]
         commit: Option<String>,
+        /// Use what a checkout that was cut short left as it is, and run nothing
+        /// more in it: the `InterruptedWorktree::identity` the person was shown.
+        /// Sent only to a daemon that named one.
+        #[serde(default)]
+        #[ts(optional)]
+        use_as_it_is: Option<String>,
     },
     /// Write a commit message from the staged diff and recent subjects.
     ///

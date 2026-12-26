@@ -1147,6 +1147,7 @@
       "button": "仍然移除",
       "title_other": "仍然移除 {{count}} 个 worktree？",
       "description": "这些 worktree 中未提交的更改和未合并的提交将会丢失。正在进行的 rebase、merge、cherry-pick 或 bisect（包括其 autostash）以及暂存的更改都会丢失。这些文件夹中的所有内容都会被删除，包括其中的其他仓库和 worktree。此操作无法撤消。",
+      "unseen": "rein 无法查看其中的全部内容；如果里面有其他仓库的 worktree，也会随之丢失。",
       "threadNote_other": "其中 {{count}} 个是由其他工具或你创建的对话工作区。"
     },
     "clearAll": {

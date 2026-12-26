@@ -36,11 +36,11 @@ fn token(dest: &Path) -> Result<&str, String> {
 }
 
 /// Adds the worktree at `dest` as `args` say, marks it as the child's, and then
-/// checks `branch` out in it. A failure leaves nothing of it, or what it says.
+/// checks it out. A failure leaves nothing of it, or what it says.
 ///
 /// Marked first: the checkout runs the project's hook, and what is at `dest` after
 /// that may be somebody else's. The child does not start in it then.
-fn add(repo: &Path, dest: &Path, branch: &str, args: &[&OsStr]) -> Result<(), String> {
+fn add(repo: &Path, dest: &Path, args: &[&OsStr]) -> Result<(), String> {
     use crate::worktrees::git;
     let args = [OsStr::new("--no-checkout")]
         .into_iter()
@@ -65,7 +65,7 @@ fn add(repo: &Path, dest: &Path, branch: &str, args: &[&OsStr]) -> Result<(), St
             .map_err(str::to_owned)
     };
     let cancel = crate::process_tree::Cancel::new();
-    let made = git::populate_worktree(repo, dest, branch, &still_there, &cancel, CREATE_TIMEOUT);
+    let made = git::populate_worktree(repo, dest, &still_there, &cancel, CREATE_TIMEOUT);
     still_there()?;
     made.map_err(|error| {
         let _ = token(dest).map_err(Refusal::NotTheirs).and_then(|token| {
@@ -110,14 +110,15 @@ fn note_left(repo: &Path, dest: &Path, branch: &str, head: Option<&str>) {
 pub fn create(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
     use crate::worktrees::{create, git};
     make_parent(dest)?;
-    // One that is there already is somebody's.
-    let start = (!create::branch_exists(repo, branch))
+    // One that is there already, for all git can say, is somebody's.
+    let start = matches!(crate::worktrees::branch_tip(repo, branch), Ok(None))
         .then(|| git::run_with_timeout(repo, ["rev-parse", "HEAD"], GIT_TIMEOUT).ok())
         .flatten();
     let new = ["-b".as_ref(), branch.as_ref(), dest.as_os_str()];
-    add(repo, dest, branch, &new).map_err(|error| {
+    add(repo, dest, &new).map_err(|error| {
         let ours = git::checkout_at(dest)
             .is_some_and(|found| ownership::token_of(&found.admin).as_deref() == token(dest).ok());
+        let start = start.filter(|_| !create::branch_was_there(&error));
         if ours {
             note_left(repo, dest, branch, start.as_deref());
         } else {
@@ -140,11 +141,12 @@ pub fn reattach(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
     let theirs = |admin: &Path, in_place: bool| child.standing(admin, in_place).is_some();
     ownership::forget(&common, dest, &theirs, Content::Clean, &|_| Ok(())).map_err(|refusal| {
         format!(
-            "git's record of the subagent's removed checkout {at} was not dropped: {refusal}. If it is gone for good, run `git worktree remove --force {at}` in the repository",
-            at = dest.display()
+            "git's record of the subagent's removed checkout {at} was not dropped: {refusal}. If it is gone for good, run `git worktree remove --force {word}` in the repository",
+            at = dest.display(),
+            word = crate::worktrees::git::shell_word(dest),
         )
     })?;
-    add(repo, dest, branch, &[dest.as_os_str(), branch.as_ref()]).map_err(|error| {
+    add(repo, dest, &[dest.as_os_str(), branch.as_ref()]).map_err(|error| {
         format!(
             "could not check out the subagent's branch {branch} again at {}: {error}",
             dest.display()
@@ -168,7 +170,6 @@ fn claimant<'a>(
         common_dir: common,
         branch,
         token: Some(token(dest)?),
-        restoring: None,
         minted: None,
     })
 }
@@ -242,6 +243,10 @@ pub(crate) fn remove(
     running: &dyn Fn() -> bool,
 ) -> Result<(), Refusal> {
     contained(&data_dir.join("subagents"), dest).map_err(Refusal::NotTheirs)?;
+    // The work that is given up: what somebody adds after this stays.
+    let tip = discard
+        .then(|| crate::worktrees::branch_tip(repo, branch).ok().flatten())
+        .flatten();
     let removed = ownership::remove(&Removal {
         path: dest,
         common_dir: repo,
@@ -256,15 +261,13 @@ pub(crate) fn remove(
         before: &|_| Ok(()),
     });
     match &removed {
-        // Git refuses a branch that is checked out anywhere.
-        Ok(()) if discard => {
-            let _ = crate::worktrees::git::run_with_timeout(
-                repo,
-                ["branch", "-D", branch],
-                GIT_TIMEOUT,
-            );
+        Ok(()) => {
+            if let Some(tip) = tip
+                && let Err(why) = crate::worktrees::delete_branch_at(repo, branch, &tip)
+            {
+                tracing::warn!(%branch, "left a discarded subagent's branch: {why}");
+            }
         }
-        Ok(()) => {}
         Err(refusal) => {
             tracing::warn!(path = %dest.display(), "left a subagent's folder in place: {refusal}");
         }
@@ -276,11 +279,12 @@ pub(crate) fn remove(
 /// folder yet, so the programs in it are looked for. With `discard` nothing
 /// remembers the child either, so what stays is noted for Settings.
 pub(crate) fn abandon(data_dir: &Path, repo: &Path, dest: &Path, branch: &str, discard: bool) {
+    let tip = crate::worktrees::branch_tip(repo, branch).ok().flatten();
     let removed = remove(data_dir, repo, dest, branch, discard, &|| {
         ownership::in_use(dest)
     });
     if discard && !matches!(removed, Ok(()) | Err(Refusal::NotTheirs(_))) {
-        note_left(repo, dest, branch, None);
+        note_left(repo, dest, branch, tip.as_deref());
     }
 }
 
@@ -1096,6 +1100,25 @@ mod tests {
             .expect("remove");
         }
 
+        // Its thread never started, and a file keeps the checkout: the same.
+        post_checkout_hook(repo.path(), "exit 0");
+        create(repo.path(), &dest, branch).expect("create");
+        std::fs::write(dest.join("notes.md"), "mine").expect("save");
+        git(
+            repo.path(),
+            &["worktree", "lock", dest.to_str().expect("path")],
+        );
+        abandon(data.path(), repo.path(), &dest, branch, true);
+        assert!(branch_exists(repo.path(), branch));
+        git(
+            repo.path(),
+            &["worktree", "unlock", dest.to_str().expect("path")],
+        );
+        std::fs::remove_file(dest.join("notes.md")).expect("moved out");
+        assert_eq!(sweep_pending(data.path(), &[]), std::slice::from_ref(&dest));
+        assert!(!dest.exists() && !branch_exists(repo.path(), branch));
+
+        post_checkout_hook(repo.path(), "echo mine > notes.md; exit 1");
         git(repo.path(), &["branch", branch]);
         reattach(repo.path(), &dest, branch).expect_err("the hook fails");
         assert!(dest.join("notes.md").is_file());

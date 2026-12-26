@@ -614,7 +614,13 @@
     "restore": "立即恢复",
     "recreate": "重新创建分支",
     "restoring": "正在恢复…",
-    "move": "移动到项目…"
+    "move": "移动到项目…",
+    "interruptedTitle": "此线程的 worktree 尚未完成。",
+    "interrupted": "重新检出时中断了，rein 没有改动那里的内容：{{reason}}。如果按现状使用，rein 不会再在其中运行任何操作。子模块、检出钩子生成的内容和项目的设置步骤可能缺失：请自行在其中运行 git submodule update --init 和设置步骤。",
+    "useAsItIs": "按现状使用",
+    "removeAnyway": "仍然移除",
+    "removeTitle": "仍然移除此 worktree？",
+    "removeDescription": "{{path}} 中的所有内容都会被删除，包括被忽略的文件、子模块以及不在任何分支上的提交。它的分支会保留，下一条消息会重新检出一份全新的副本。此操作无法撤消。"
   },
   "message": {
     "copy": "复制消息",

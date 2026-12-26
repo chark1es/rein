@@ -16,7 +16,7 @@
 //!    a sign points at is safe elsewhere. A look that fails is a sign too.
 //!    Whatever does not pass stays, with the reason.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use super::{
@@ -154,8 +154,6 @@ pub(crate) struct Claimant<'a> {
     pub(crate) branch: Option<&'a str>,
     /// The token of their registration.
     pub(crate) token: Option<&'a str>,
-    /// The token of a restore that began and is not finished.
-    pub(crate) restoring: Option<&'a str>,
     /// What stands in for the token in a row from before it was recorded.
     pub(crate) minted: Option<Minted>,
 }
@@ -181,7 +179,7 @@ impl Claimant<'_> {
     /// A few small reads and no git, so a status can ask.
     pub(crate) fn standing(&self, admin: &Path, in_place: bool) -> Option<Standing> {
         if let Some(token) = token_of(admin) {
-            let recorded = [self.token, self.restoring].contains(&Some(token.as_str()));
+            let recorded = self.token == Some(token.as_str());
             let made_for_them = || {
                 self.token.is_none()
                     && self.minted.is_some_and(|made| made.holds(&token))
@@ -843,117 +841,6 @@ fn holds_nothing(admin: &Path, folder: &Path, unfinished: Option<bool>) -> Resul
         return Err(holds("detached HEAD has commits on no branch"));
     }
     Ok(index.is_none() && !missing)
-}
-
-/// A submodule that git did not finish checking out.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Unfinished {
-    /// The checkout it is directly in.
-    pub(crate) within: PathBuf,
-    /// Its folder in there.
-    pub(crate) name: PathBuf,
-    /// What keeps the next `git submodule update` from making it: whatever is in
-    /// its folder, since git takes one with a `.git` for made, and what a git that
-    /// was killed left in its repository. For a person to delete, never for rein.
-    pub(crate) in_the_way: Vec<PathBuf>,
-}
-
-/// The submodules of the checkout at `folder` that git did not finish, with
-/// `nested` also those inside others. One that has an index was made, whatever
-/// commit it is on by now. Changes nothing.
-pub(crate) fn unfinished_submodules(
-    folder: &Path,
-    nested: bool,
-) -> Result<Vec<Unfinished>, String> {
-    let out = git::run_bytes_with_timeout(folder, ["ls-files", "-s", "-z"], LIMIT)?;
-    let mut unfinished = Vec::new();
-    for (name, _) in git::pinned_submodules(&out) {
-        let inside = folder.join(&name);
-        let link = inside.join(".git");
-        let repository = if link.is_dir() {
-            Some(link)
-        } else {
-            git::gitfile_target(&link)
-        };
-        if repository.as_deref().is_some_and(has_index) {
-            if nested {
-                unfinished.extend(unfinished_submodules(&inside, true)?);
-            }
-            continue;
-        }
-        if is_left_out(folder, &name)? {
-            continue;
-        }
-        let mut in_the_way = Vec::new();
-        match std::fs::read_dir(&inside) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("could not read {}: {error}", inside.display())),
-            Ok(mut entries) => in_the_way.extend(entries.next().map(|_| inside)),
-        }
-        if let Some(repository) = repository.filter(|repository| !is_gone(repository)) {
-            // Killed before it wrote where to fetch from: no git goes on with that.
-            let config = std::fs::read_to_string(repository.join("config")).unwrap_or_default();
-            if config.contains("[remote ") {
-                let entries = std::fs::read_dir(&repository).into_iter().flatten();
-                let files = entries.flatten().map(|entry| entry.path());
-                in_the_way.extend(files.filter(|file| file.extension() == Some("lock".as_ref())));
-            } else {
-                in_the_way.push(repository);
-            }
-        }
-        unfinished.push(Unfinished {
-            within: folder.to_path_buf(),
-            name,
-            in_the_way,
-        });
-    }
-    Ok(unfinished)
-}
-
-/// Whether git leaves the submodule at `path` of the checkout `folder` out when it
-/// makes them all, since the project or this computer has it so: `update = none`,
-/// or not among the `submodule.active` ones.
-fn is_left_out(folder: &Path, path: &Path) -> Result<bool, String> {
-    // Git fails for a setting that is not there.
-    let read = |args: &[&str]| match git::run_bytes_with_timeout(folder, args, LIMIT) {
-        Err(error) if git::timed_out(&error) => Err(error),
-        answer => Ok(answer.ok()),
-    };
-    let paths = r"^submodule\..*\.path$";
-    let module = ["config", "-z", "--file", ".gitmodules"];
-    let listed = read(&[&module[..], &["--get-regexp", paths]].concat())?.unwrap_or_default();
-    let name = listed.split(|byte| *byte == 0).find_map(|record| {
-        // `submodule.<name>.path\n<path>`
-        let end = record.iter().position(|byte| *byte == b'\n')?;
-        (git::path_from_bytes(&record[end + 1..]) == path).then_some(())?;
-        let key = std::str::from_utf8(&record[..end]).ok()?;
-        key.strip_suffix(".path")
-    });
-    let Some(name) = name else {
-        return Ok(false);
-    };
-    let update = format!("{name}.update");
-    let update = match read(&["config", "-z", "--get", &update])? {
-        Some(own) => Some(own),
-        None => read(&[&module[..], &["--get", &update]].concat())?,
-    };
-    if update.is_some_and(|update| update == b"none\0") {
-        return Ok(true);
-    }
-    let Some(active) = read(&["config", "-z", "--get-all", "submodule.active"])? else {
-        return Ok(false);
-    };
-    let own = format!("{name}.active");
-    if let Some(own) = read(&["config", "-z", "--bool", "--get", &own])? {
-        return Ok(own != b"true\0");
-    }
-    let active = String::from_utf8_lossy(&active);
-    let mut args = vec!["ls-files", "-s", "-z", "--"];
-    args.extend(active.split_terminator('\0'));
-    let matched = git::run_bytes_with_timeout(folder, args, LIMIT)?;
-    Ok(!git::pinned_submodules(&matched)
-        .iter()
-        .any(|(name, _)| name == path))
 }
 
 #[cfg(test)]

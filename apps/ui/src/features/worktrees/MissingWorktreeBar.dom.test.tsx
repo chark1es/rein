@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { GitActionsApi } from "@/features/git-actions/store";
@@ -15,6 +15,7 @@ vi.mock("@/features/threads/extras", () => ({
 
 import { MissingWorktreeBar } from "./MissingWorktreeBar";
 import { noteMissingWorktree } from "./missingWorktree";
+import { UNSEEN_REASON } from "./worktreeStore";
 
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 
@@ -26,15 +27,15 @@ function status(missing?: MissingWorktree): GitThreadStatus {
   return { missing_worktree: missing } as unknown as GitThreadStatus;
 }
 
-function api(patch: Partial<Record<"status" | "restoreWorktree", unknown>> = {}) {
+type Calls = "status" | "restoreWorktree" | "removeWorktreeAnyway";
+
+function api(patch: Partial<Record<Calls, unknown>> = {}) {
   return {
     status: vi.fn(async () => status()),
     restoreWorktree: vi.fn(async () => status()),
+    removeWorktreeAnyway: vi.fn(async () => null),
     ...patch,
-  } as unknown as GitActionsApi & {
-    status: ReturnType<typeof vi.fn>;
-    restoreWorktree: ReturnType<typeof vi.fn>;
-  };
+  } as unknown as GitActionsApi & Record<Calls, ReturnType<typeof vi.fn>>;
 }
 
 function show(git: GitActionsApi, patch: Record<string, unknown> = {}, readStatus = false) {
@@ -142,6 +143,80 @@ describe("MissingWorktreeBar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Restore now" }));
     expect(await screen.findByText(/checked out at \/code\/api/)).toBeTruthy();
     expect(screen.getByRole("alert").textContent).toBe("the branch is in use");
+  });
+
+  describe("a checkout that was cut short", () => {
+    const left: MissingWorktree = {
+      ...gone({ state: "blocked", reason: "for an older app" }),
+      interrupted: { identity: "one", reason: "has uncommitted changes (.env)" },
+    };
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    const confirm = async () => {
+      const dialog = await screen.findByRole("alertdialog");
+      const words = dialog.textContent;
+      fireEvent.click(within(dialog).getByRole("button", { name: "Remove anyway" }));
+      return words;
+    };
+
+    it("says so, with what may be missing, and offers three ways on", () => {
+      noteMissingWorktree("th", left);
+      const { container } = show(api());
+      expect(screen.getByText(/isn’t finished/)).toBeTruthy();
+      expect(container.textContent).toContain("has uncommitted changes (.env)");
+      expect(container.textContent).toContain("git submodule update --init");
+      expect(container.textContent).toContain("setup");
+      expect(container.textContent).not.toMatch(/was removed|older app/);
+      const names = screen.getAllByRole("button").map((button) => button.textContent);
+      expect(names).toEqual(["Move to project…", "Remove anyway", "Use it as it is"]);
+      click("Move to project…");
+      expect(moved.ids).toEqual(["th"]);
+    });
+
+    it("uses the one that was shown as it is", async () => {
+      noteMissingWorktree("th", left);
+      const git = api();
+      const { container } = show(git);
+      click("Use it as it is");
+      await waitFor(() => expect(container.textContent).toBe(""));
+      expect(git.restoreWorktree).toHaveBeenCalledWith("th", null, "one");
+      expect(git.removeWorktreeAnyway).not.toHaveBeenCalled();
+    });
+
+    it("removes it only once that is confirmed, and then offers to restore", async () => {
+      noteMissingWorktree("th", left);
+      const git = api({ status: vi.fn(async () => status(gone({ state: "ready" }))) });
+      show(git);
+      click("Remove anyway");
+      expect(git.removeWorktreeAnyway).not.toHaveBeenCalled();
+      expect(await confirm()).toContain("Everything in /w/feat-x is deleted");
+      expect(await screen.findByRole("button", { name: "Restore now" })).toBeTruthy();
+      expect(git.removeWorktreeAnyway).toHaveBeenCalledExactlyOnceWith("/w/feat-x", "one");
+      expect(git.restoreWorktree).not.toHaveBeenCalled();
+    });
+
+    it("asks again, in its own words, when rein could not look through all of it", async () => {
+      noteMissingWorktree("th", left);
+      const git = api({
+        status: vi.fn(async () => status(left)),
+        removeWorktreeAnyway: vi
+          .fn()
+          .mockResolvedValueOnce({ path: "/w/feat-x", reason: UNSEEN_REASON, identity: "read" })
+          .mockResolvedValueOnce({ path: "/w/feat-x", reason: "is locked; unlock it first" }),
+      });
+      show(git);
+      click("Remove anyway");
+      expect(await confirm()).not.toContain("could not look");
+      await waitFor(() => expect(git.status).toHaveBeenCalledTimes(1));
+      await waitFor(async () =>
+        expect((await screen.findByRole("alertdialog")).textContent).toContain(UNSEEN_REASON),
+      );
+      await confirm();
+      expect((await screen.findByRole("alert")).textContent).toBe("is locked; unlock it first");
+      expect(git.removeWorktreeAnyway.mock.calls).toEqual([
+        ["/w/feat-x", "one"],
+        ["/w/feat-x", "read"],
+      ]);
+    });
   });
 
   it("reads the status itself on a phone, never for a chat", async () => {

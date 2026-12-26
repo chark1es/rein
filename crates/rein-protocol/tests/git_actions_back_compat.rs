@@ -3,9 +3,9 @@
 //! working.
 
 use rein_protocol::{
-    ClientFrame, ClientRequest, GitPushResult, GitThreadStatus, SourceControlModelMode,
-    SourceControlModelSetting, TextGenerationSettings, TextGenerationSettingsUpdate,
-    TitleModelMode, TitleModelSetting, WorktreeRestore,
+    ClientFrame, ClientRequest, GitPushResult, GitThreadStatus, MissingWorktree,
+    SourceControlModelMode, SourceControlModelSetting, TextGenerationSettings,
+    TextGenerationSettingsUpdate, TitleModelMode, TitleModelSetting, WorktreeRestore,
 };
 
 fn request(json: &str) -> ClientRequest {
@@ -250,7 +250,11 @@ fn a_pull_and_a_new_branch_need_no_pinned_target() {
 #[test]
 fn a_missing_worktree_says_how_it_can_come_back() {
     match request(r#"{"id":1,"body":{"type":"restore_worktree","thread_id":"th_1"}}"#) {
-        ClientRequest::RestoreWorktree { commit, .. } => assert_eq!(commit, None),
+        ClientRequest::RestoreWorktree {
+            commit,
+            use_as_it_is,
+            ..
+        } => assert_eq!((commit, use_as_it_is), (None, None)),
         other => panic!("unexpected request: {other:?}"),
     }
     for (restore, wire) in [
@@ -270,4 +274,9 @@ fn a_missing_worktree_says_how_it_can_come_back() {
         let read: WorktreeRestore = serde_json::from_str(wire).expect("parse");
         assert_eq!(read, restore);
     }
+    // An older daemon says nothing of a checkout that was cut short.
+    let wire = r#"{"path":"/p","branch":null,"restore":{"state":"ready"}}"#;
+    let read: MissingWorktree = serde_json::from_str(wire).expect("parse");
+    assert_eq!(read.interrupted, None);
+    assert_eq!(serde_json::to_string(&read).expect("serialize"), wire);
 }

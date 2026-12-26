@@ -73,9 +73,9 @@ All notable changes to rein are recorded here. The format follows
 - **A thread goes on after its worktree was removed.** The next message checks the same branch out in the
   same folder, with its submodules and the project's setup actions. A strip above the composer says the
   worktree is gone and offers **Restore now**. When the branch was deleted but its last commit is still in
-  the repository, it offers **Recreate branch**. rein never takes another worktree for the thread's, and a
-  restore that a crash interrupts is finished by the next message, without touching what you or an agent did
-  there since. If its submodules were not done, the message has the command that finishes them. Threads from
+  the repository, it offers **Recreate branch**. rein never takes another worktree for the thread's. If a
+  crash cuts a restore short, the next message starts over. When the folder holds files git did not write, rein
+  touches nothing in it, and you choose: **Use it as it is**, **Remove anyway** or **Move to project**. Threads from
   older versions go on in their worktrees, also after you moved the repository and ran `git worktree repair`,
   and so do their forks and side chats.
 
@@ -314,7 +314,8 @@ All notable changes to rein are recorded here. The format follows
 - **Remove anyway removes the worktree you were shown,** never another one that took its place while the
   dialog was open, and a subagent's branch only at the commit you saw. It now also works for a worktree with
   another repository or worktree inside, such as the clones Swift Package Manager and CMake make. A worktree
-  that belongs to another repository is named instead, so you can remove it there first. After this
+  that belongs to another repository is named instead, so you can remove it there first, and rein asks once
+  more when it could not look through all of a folder. After this
   update, reload an app that is still open before you use it.
 - **A worktree's record in git is not dropped while it holds a submodule's repository or a ref of its own,**
   whose commits may be nowhere else. A thread whose worktree folder you deleted by hand says so and how to go
