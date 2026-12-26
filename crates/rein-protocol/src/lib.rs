@@ -251,13 +251,14 @@ pub use local_servers::{
 };
 pub use managed_policy::{ManagedPolicySummary, ManagedUpdateMode};
 pub use mcp::{
-    AgentToolSettings, McpAppCsp, McpAppDocument, McpAppPermissions, McpAppRef, McpAppToolInfo,
-    McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle, McpImportCandidate,
-    McpImportConflict, McpImportNotes, McpImportPreview, McpImportSkipped, McpMachineToggle,
-    McpRequest, McpSecretInput, McpServerExpected, McpServerInput, McpServerPatch,
-    McpServerStatusKind, McpServerView, McpShareApproval, McpSharePolicy, McpShareView, McpSignIn,
-    McpSignInState, McpTestCallResult, McpToolInfo, McpTransportInput, McpTransportView,
-    OutsideAgentLevel, OutsideAgentSettings, OutsideAgentSignIn, OutsideAgentView,
+    AgentToolSettings, CouncilReviewer, CouncilSettings, McpAppCsp, McpAppDocument,
+    McpAppPermissions, McpAppRef, McpAppToolInfo, McpCaller, McpConflictResolution,
+    McpEnabledMatrix, McpHarnessToggle, McpImportCandidate, McpImportConflict, McpImportNotes,
+    McpImportPreview, McpImportSkipped, McpMachineToggle, McpRequest, McpSecretInput,
+    McpServerExpected, McpServerInput, McpServerPatch, McpServerStatusKind, McpServerView,
+    McpShareApproval, McpSharePolicy, McpShareView, McpSignIn, McpSignInState, McpTestCallResult,
+    McpToolInfo, McpTransportInput, McpTransportView, OutsideAgentLevel, OutsideAgentSettings,
+    OutsideAgentSignIn, OutsideAgentView,
 };
 pub use mcp_sync::{
     McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,

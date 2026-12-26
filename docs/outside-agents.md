@@ -76,6 +76,7 @@ computer.
 | Manage home screen widgets | Publish, change and remove phone widgets. Anyone looking at your home screen may see them. |
 | Work with issues | Read, file, comment on, link and change the state of [issues](forges.md#issue-tools-for-agents). |
 | Manage workflows | Start, inspect, signal, resume, withdraw and cancel [workflows](workflows.md). Read and edit workflow storage. Turn on Workflows in Labs first. |
+| Council review | Send work to the [panel you choose](mcp.md#council-review) and get a verdict with each reviewer's score and feedback. |
 
 **Coordinating work.** Start with `threads_list` or `threads_search`. For another computer to
 share summaries, it must enable the same switch. An agent can answer a local question using

@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rein_managed_policy::{ManagedPolicy, Section};
-use rein_protocol::mcp::AgentCapability;
+use rein_protocol::mcp::{AgentCapability, CouncilReviewer, CouncilSettings};
 use rein_protocol::{AgentToolSettings, HarnessKind, HostId, McpEnabledMatrix};
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::managed_policy::ManagedSettings;
 
@@ -40,10 +41,63 @@ struct SettingsFile {
     issue_actions: bool,
     #[serde(default)]
     workflow_actions: bool,
+    /// [`CouncilSettings::enabled`], at the top level so a policy can name it.
+    #[serde(default, deserialize_with = "or_default")]
+    council_review: bool,
+    #[serde(default, deserialize_with = "or_default")]
+    council: CouncilChoices,
+}
+
+/// The rest of [`CouncilSettings`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct CouncilChoices {
+    threshold: u8,
+    reviewers: Vec<CouncilReviewer>,
+}
+
+impl Default for CouncilChoices {
+    fn default() -> Self {
+        CouncilSettings::default().into()
+    }
+}
+
+impl From<CouncilSettings> for CouncilChoices {
+    fn from(council: CouncilSettings) -> Self {
+        Self {
+            threshold: council.threshold,
+            reviewers: council.reviewers,
+        }
+    }
+}
+
+/// Reads a council value this version does not understand as its default. An
+/// error would drop the whole file, and with it every tool a person turned off.
+fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_else(|_| {
+        tracing::warn!("the saved council review settings are unreadable; using the defaults");
+        T::default()
+    }))
+}
+
+impl SettingsFile {
+    fn council(&self) -> CouncilSettings {
+        CouncilSettings {
+            enabled: self.council_review,
+            threshold: self.council.threshold,
+            reviewers: self.council.reviewers.clone(),
+        }
+    }
 }
 
 impl From<&AgentToolSettings> for SettingsFile {
     fn from(settings: &AgentToolSettings) -> Self {
+        let council = settings.council.clone().unwrap_or_default();
         Self {
             enabled: settings.enabled.clone(),
             forge_actions: settings.forge_actions.unwrap_or(false),
@@ -55,6 +109,8 @@ impl From<&AgentToolSettings> for SettingsFile {
             home_widgets: settings.home_widgets.unwrap_or(false),
             issue_actions: settings.issue_actions.unwrap_or(false),
             workflow_actions: settings.workflow_actions.unwrap_or(false),
+            council_review: council.enabled,
+            council: council.into(),
         }
     }
 }
@@ -88,9 +144,12 @@ impl AgentToolSettingsStore {
                 None
             })
             .unwrap_or_default();
+        // Preserve an explicit opt-in even if the panel needs repair. The
+        // tool validates it before dispatch so the caller gets the fix.
         // Policy needs the original keys to distinguish omissions from defaults.
         let stored = std::fs::read(&path);
         let file = managed.effective(stored.as_deref().ok(), file)?;
+        let council = file.council();
         Ok(Self {
             path,
             host,
@@ -106,6 +165,7 @@ impl AgentToolSettingsStore {
                 home_widgets: Some(file.home_widgets),
                 issue_actions: Some(file.issue_actions),
                 workflow_actions: Some(file.workflow_actions),
+                council: Some(council),
             }),
         })
     }
@@ -156,11 +216,38 @@ impl AgentToolSettingsStore {
         })
     }
 
+    /// Stores the council review settings. One that is on must be able to run.
+    pub fn set_council(
+        &self,
+        council: CouncilSettings,
+        opt_in: bool,
+    ) -> std::io::Result<AgentToolSettings> {
+        council
+            .validate()
+            .map_err(|problem| std::io::Error::new(std::io::ErrorKind::InvalidInput, problem))?;
+        let mut current = self.lock();
+        // A pending panel edit cannot undo a disable from another device.
+        if council.enabled && !opt_in && !current.council.as_ref().is_some_and(|c| c.enabled) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Council review was turned off elsewhere. Cancel this edit and turn it on again to enable it.",
+            ));
+        }
+        self.update_locked(&mut current, |candidate| candidate.council = Some(council))
+    }
+
     fn update(
         &self,
         change: impl FnOnce(&mut AgentToolSettings),
     ) -> std::io::Result<AgentToolSettings> {
-        let mut current = self.lock();
+        self.update_locked(&mut self.lock(), change)
+    }
+
+    fn update_locked(
+        &self,
+        current: &mut AgentToolSettings,
+        change: impl FnOnce(&mut AgentToolSettings),
+    ) -> std::io::Result<AgentToolSettings> {
         // Build the candidate, put it on disk, and only then make it the value
         // the daemon answers with. A setting the file does not hold must not be
         // reported as on: it would look saved until the next restart.
@@ -217,6 +304,95 @@ mod tests {
         assert_eq!(store.settings().thread_coordination, Some(true));
         assert_eq!(store.settings().forge_actions, Some(false));
         assert!(!store.is_enabled(HarnessKind::Codex));
+    }
+
+    fn council() -> CouncilSettings {
+        CouncilSettings {
+            enabled: true,
+            threshold: 7,
+            reviewers: vec![
+                CouncilReviewer::Generator {
+                    generator_id: "tg_1".into(),
+                },
+                CouncilReviewer::Harness {
+                    harness: HarnessKind::Acp,
+                    model: "m".into(),
+                    agent_id: Some("agent".into()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn the_council_is_off_until_saved_and_outlives_other_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE), r#"{"forge_actions":true}"#).unwrap();
+        let open = || AgentToolSettingsStore::open(dir.path(), HostId::new("host_test"));
+        let store = open();
+        assert_eq!(store.settings().council, Some(CouncilSettings::default()));
+
+        let saved = store.set_council(council(), true).unwrap();
+        assert_eq!(saved.council, Some(council()));
+        assert_eq!(saved.forge_actions, Some(true));
+        store.set_harness(HarnessKind::Codex, false).unwrap();
+        store
+            .set_capability(AgentCapability::ForgeActions, false)
+            .unwrap();
+        assert_eq!(store.settings().council, Some(council()));
+        assert_eq!(open().settings().council, Some(council()));
+
+        let empty = CouncilSettings {
+            reviewers: Vec::new(),
+            ..council()
+        };
+        let refused = store.set_council(empty.clone(), false).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(open().settings().council, Some(council()));
+
+        let off = CouncilSettings {
+            enabled: false,
+            ..empty
+        };
+        store.set_council(off.clone(), false).unwrap();
+        let stale = store.set_council(council(), false).unwrap_err();
+        assert!(stale.to_string().contains("turned off elsewhere"));
+        assert_eq!(open().settings().council, Some(off));
+    }
+
+    #[test]
+    fn an_unusable_council_keeps_the_opt_in_and_other_tool_settings() {
+        for (review, choices, kept) in [
+            ("true", r#"{"threshold":"high"}"#, 0),
+            (
+                "true",
+                r#"{"reviewers":[{"kind":"harness","harness":"newer","model":"m"}]}"#,
+                0,
+            ),
+            ("true", "null", 0),
+            (
+                "\"yes\"",
+                r#"{"reviewers":[{"kind":"generator","generator_id":"tg_1"}]}"#,
+                1,
+            ),
+            (
+                "true",
+                r#"{"threshold":0,"reviewers":[{"kind":"generator","generator_id":"tg_1"}]}"#,
+                1,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = format!(
+                r#"{{"enabled":{{"by_harness":[{{"harness":"codex","enabled":false}}],"by_machine":[]}},"council_review":{review},"council":{choices}}}"#
+            );
+            std::fs::write(dir.path().join(FILE), &file).unwrap();
+            let store = AgentToolSettingsStore::open(dir.path(), HostId::new("host_test"));
+            assert!(!store.is_enabled(HarnessKind::Codex), "{file}");
+            let read = store.settings().council.unwrap();
+            assert_eq!(read.enabled, review == "true", "{file}");
+            assert_eq!(read.validate().is_err(), read.enabled, "{file}");
+            assert_eq!(read.reviewers.len(), kept, "{file}");
+            store.set_council(council(), true).unwrap();
+        }
     }
 
     /// A switch the file cannot hold must not look saved in memory.

@@ -27,6 +27,7 @@ use serde_json::Value;
 
 use crate::common::HarnessKind;
 use crate::ids::{HostId, ThreadId};
+use crate::text_generation::TextGeneratorId;
 
 /// How a configured MCP server is reached.
 ///
@@ -727,6 +728,154 @@ pub struct AgentToolSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workflow_actions: Option<bool>,
+    /// The council that reviews an agent's work; absent on a host without the feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub council: Option<CouncilSettings>,
+}
+
+/// The score a council review must reach unless the person picks another.
+pub const DEFAULT_COUNCIL_THRESHOLD: u8 = 9;
+
+/// Most seats one council may have.
+pub const MAX_COUNCIL_REVIEWERS: usize = 8;
+
+/// Longest generator, agent or model id a council seat accepts.
+pub const MAX_COUNCIL_FIELD_CHARS: usize = 200;
+
+fn default_council_threshold() -> u8 {
+    DEFAULT_COUNCIL_THRESHOLD
+}
+
+/// The opt-in council review: which models score an agent's work, and the
+/// score it has to reach. Off until the person turns it on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CouncilSettings {
+    /// Whether agents may ask the council for a review.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Lowest passing score, 1 to 10.
+    #[serde(default = "default_council_threshold")]
+    pub threshold: u8,
+    /// The seats, 1 to 8 different ones while the council is on.
+    #[serde(default)]
+    pub reviewers: Vec<CouncilReviewer>,
+}
+
+impl Default for CouncilSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold: DEFAULT_COUNCIL_THRESHOLD,
+            reviewers: Vec::new(),
+        }
+    }
+}
+
+/// One seat on the council.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CouncilReviewer {
+    /// A stored text generator, with the model it is set to.
+    Generator {
+        /// Which generator.
+        generator_id: TextGeneratorId,
+    },
+    /// An installed coding agent.
+    Harness {
+        /// Which coding agent.
+        harness: HarnessKind,
+        /// Model id, as that agent names it.
+        model: String,
+        /// The configured agent; required for `acp` and absent for the others.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        agent_id: Option<String>,
+    },
+}
+
+impl CouncilSettings {
+    /// Whether the council can run as configured; the error says what to fix.
+    ///
+    /// A council that is off is always valid, so it can be turned off
+    /// whatever its seats hold. This reads only the settings: whether a
+    /// generator or agent still exists and is signed in is for the caller.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(1..=10).contains(&self.threshold) {
+            return Err("Set the council's passing score between 1 and 10.".to_owned());
+        }
+        if self.reviewers.is_empty() {
+            return Err("Add at least one reviewer before turning the council on.".to_owned());
+        }
+        if self.reviewers.len() > MAX_COUNCIL_REVIEWERS {
+            return Err(format!(
+                "The council has {} reviewers; remove some so at most {MAX_COUNCIL_REVIEWERS} are left.",
+                self.reviewers.len()
+            ));
+        }
+        for (index, reviewer) in self.reviewers.iter().enumerate() {
+            let seat = index + 1;
+            reviewer
+                .validate()
+                .map_err(|problem| format!("Reviewer {seat}: {problem}"))?;
+            if let Some(first) = self.reviewers[..index]
+                .iter()
+                .position(|other| other == reviewer)
+            {
+                return Err(format!(
+                    "Reviewer {seat} is the same as reviewer {}; remove it or pick another model.",
+                    first + 1
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl CouncilReviewer {
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Generator { generator_id } => {
+                council_field("text generator", generator_id.as_str())
+            }
+            Self::Harness {
+                harness,
+                model,
+                agent_id,
+            } => {
+                council_field("model", model)?;
+                match (harness, agent_id) {
+                    (HarnessKind::Acp, Some(agent_id)) => council_field("ACP agent", agent_id),
+                    (HarnessKind::Acp, None) => Err("choose which ACP agent to use.".to_owned()),
+                    (_, Some(_)) => Err(
+                        "only an ACP reviewer names an agent; choose this one again.".to_owned(),
+                    ),
+                    (_, None) => Ok(()),
+                }
+            }
+        }
+    }
+}
+
+/// Checks one id of a council seat. The message never repeats the value.
+fn council_field(name: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("choose the {name}."));
+    }
+    if value.chars().count() > MAX_COUNCIL_FIELD_CHARS {
+        return Err(format!(
+            "the {name} id is longer than {MAX_COUNCIL_FIELD_CHARS} characters; choose it again."
+        ));
+    }
+    if value.trim() != value || value.chars().any(char::is_control) {
+        return Err(format!(
+            "the {name} id has spaces around it or control characters; choose it again."
+        ));
+    }
+    Ok(())
 }
 
 /// Separate grants for tools that act beyond an individual conversation.
@@ -919,6 +1068,13 @@ pub enum McpRequest {
         capability: AgentCapability,
         /// Both groups are off by default.
         enabled: bool,
+    },
+    /// Replace the council review settings, answered like [`Self::AgentTools`].
+    SetCouncilSettings {
+        /// True only when the person explicitly turns the council on.
+        opt_in: bool,
+        /// The whole new value; refused when the council is on but cannot run.
+        settings: CouncilSettings,
     },
     /// List outside-agent sign-ins waiting for the person's decision.
     ///
@@ -1236,5 +1392,139 @@ mod tests {
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(json["env_keys"][0], "GITHUB_TOKEN");
         assert!(!json.to_string().contains("ghp_secret"));
+    }
+
+    fn harness_seat(harness: HarnessKind, model: &str, agent_id: Option<&str>) -> CouncilReviewer {
+        CouncilReviewer::Harness {
+            harness,
+            model: model.into(),
+            agent_id: agent_id.map(Into::into),
+        }
+    }
+
+    fn generator_seat(id: &str) -> CouncilReviewer {
+        CouncilReviewer::Generator {
+            generator_id: id.into(),
+        }
+    }
+
+    fn council(reviewers: Vec<CouncilReviewer>) -> CouncilSettings {
+        CouncilSettings {
+            enabled: true,
+            reviewers,
+            ..CouncilSettings::default()
+        }
+    }
+
+    #[test]
+    fn council_settings_default_to_off_and_keep_their_wire_shape() {
+        let empty: CouncilSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty, CouncilSettings::default());
+        assert!(!empty.enabled);
+        assert_eq!(empty.threshold, 9);
+        // An older host sends no council at all.
+        let old: AgentToolSettings =
+            serde_json::from_value(serde_json::json!({"enabled": McpEnabledMatrix::default()}))
+                .unwrap();
+        assert_eq!(old.council, None);
+        assert!(serde_json::to_value(&old).unwrap().get("council").is_none());
+
+        let request = McpRequest::SetCouncilSettings {
+            opt_in: true,
+            settings: council(vec![
+                generator_seat("tg_1"),
+                harness_seat(HarnessKind::Codex, "gpt", None),
+                harness_seat(HarnessKind::Acp, "m", Some("agent")),
+            ]),
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "set_council_settings",
+                "opt_in": true,
+                "settings": {
+                    "enabled": true,
+                    "threshold": 9,
+                    "reviewers": [
+                        {"kind": "generator", "generator_id": "tg_1"},
+                        {"kind": "harness", "harness": "codex", "model": "gpt"},
+                        {"kind": "harness", "harness": "acp", "model": "m", "agent_id": "agent"},
+                    ],
+                },
+            })
+        );
+        assert_eq!(serde_json::from_value::<McpRequest>(json).unwrap(), request);
+    }
+
+    #[test]
+    fn a_council_that_is_on_needs_distinct_complete_seats() {
+        let codex = |model: &str| harness_seat(HarnessKind::Codex, model, None);
+        let seats = |count: usize| -> Vec<CouncilReviewer> {
+            (0..count).map(|n| codex(&format!("m{n}"))).collect()
+        };
+        for reviewers in [
+            seats(1),
+            seats(MAX_COUNCIL_REVIEWERS),
+            vec![
+                harness_seat(HarnessKind::Acp, "m", Some("one")),
+                harness_seat(HarnessKind::Acp, "m", Some("two")),
+                harness_seat(HarnessKind::Codex, "m", None),
+                generator_seat("m"),
+            ],
+            vec![codex(&"é".repeat(MAX_COUNCIL_FIELD_CHARS))],
+        ] {
+            assert_eq!(council(reviewers).validate(), Ok(()));
+        }
+        for (reviewers, problem) in [
+            (vec![], "at least one"),
+            (seats(MAX_COUNCIL_REVIEWERS + 1), "at most 8"),
+            (
+                vec![codex("m"), codex("n"), codex("m")],
+                "same as reviewer 1",
+            ),
+            (
+                vec![generator_seat("a"), generator_seat("a")],
+                "same as reviewer 1",
+            ),
+            (vec![generator_seat(" ")], "choose the text generator"),
+            (vec![codex("m"), codex("")], "Reviewer 2: choose the model"),
+            (vec![codex(" m")], "spaces around it"),
+            (vec![codex("a\nb")], "control characters"),
+            (
+                vec![codex(&"m".repeat(MAX_COUNCIL_FIELD_CHARS + 1))],
+                "longer than 200",
+            ),
+            (
+                vec![harness_seat(HarnessKind::Acp, "m", None)],
+                "which ACP agent",
+            ),
+            (
+                vec![harness_seat(HarnessKind::Acp, "m", Some(""))],
+                "choose the ACP agent",
+            ),
+            (
+                vec![harness_seat(HarnessKind::Codex, "m", Some("x"))],
+                "only an ACP",
+            ),
+        ] {
+            let error = council(reviewers).validate().unwrap_err();
+            assert!(error.contains(problem), "{problem}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_council_checks_its_score_and_can_always_be_turned_off() {
+        for (threshold, valid) in [(0, false), (1, true), (10, true), (11, false)] {
+            let mut settings = council(vec![generator_seat("tg_1")]);
+            settings.threshold = threshold;
+            assert_eq!(settings.validate().is_ok(), valid, "{threshold}");
+        }
+        let stale = CouncilSettings {
+            enabled: false,
+            threshold: 0,
+            reviewers: vec![generator_seat(""), generator_seat("")],
+        };
+        assert_eq!(stale.validate(), Ok(()));
     }
 }

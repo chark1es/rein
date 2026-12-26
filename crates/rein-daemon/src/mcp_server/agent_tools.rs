@@ -16,6 +16,7 @@ mod checkout;
 mod claude_workflow;
 mod controls;
 mod coordination;
+mod council;
 mod environment;
 mod issues;
 mod projects;
@@ -95,6 +96,8 @@ pub struct AgentToolsProvider {
     worktrees: Option<Arc<crate::worktrees::WorktreeTracker>>,
     projects: Option<Arc<crate::projects::ProjectService>>,
     subagents: Option<Arc<crate::subagents::SubagentManager>>,
+    /// The model APIs a council's text generator seats use.
+    text_generation: Option<Arc<crate::text_generation::TextGenerationService>>,
     transfers: transfer::TransferState,
     workflows: Option<Arc<crate::workflows::WorkflowService>>,
     appearance: Option<Arc<crate::app_appearance::AppAppearanceService>>,
@@ -117,7 +120,12 @@ struct PrivilegedGroup {
     enabled: bool,
     names: &'static [&'static str],
     definitions: fn() -> Vec<ToolDefinition>,
-    call: for<'a> fn(&'a AgentToolsProvider, &'a McpScope, &'a str, &'a Value) -> ToolFuture<'a>,
+    call: for<'a> fn(
+        &'a AgentToolsProvider,
+        &'a ToolCallContext,
+        &'a str,
+        &'a Value,
+    ) -> ToolFuture<'a>,
 }
 
 type ToolFuture<'a> = std::pin::Pin<
@@ -130,7 +138,9 @@ macro_rules! tool_group {
             enabled: $enabled,
             names: $module::NAMES,
             definitions: $module::definitions,
-            call: |provider, scope, name, args| Box::pin(provider.$call(scope, name, args)),
+            call: |provider, context, name, args| {
+                Box::pin(provider.$call(&context.scope, name, args))
+            },
         }
     };
 }
@@ -139,7 +149,7 @@ impl AgentToolsProvider {
     fn privileged_groups(
         &self,
         settings: &rein_protocol::AgentToolSettings,
-    ) -> [PrivilegedGroup; 12] {
+    ) -> [PrivilegedGroup; 13] {
         let coordinate = settings.thread_coordination == Some(true);
         [
             tool_group!(settings.forge_actions == Some(true), pull_requests, call_pr),
@@ -183,6 +193,17 @@ impl AgentToolsProvider {
                 checkout,
                 call_checkout
             ),
+            // Its reviewers stop with the call, so it takes the whole context.
+            PrivilegedGroup {
+                enabled: settings
+                    .council
+                    .as_ref()
+                    .is_some_and(|council| council.enabled)
+                    && self.text_generation.is_some(),
+                names: council::NAMES,
+                definitions: council::definitions,
+                call: |provider, context, _, args| Box::pin(provider.call_council(context, args)),
+            },
         ]
     }
 }
@@ -208,6 +229,7 @@ impl AgentToolsProvider {
             worktrees: None,
             projects: None,
             subagents: None,
+            text_generation: None,
             transfers: transfer::TransferState::default(),
             workflows: None,
             appearance: None,
@@ -262,6 +284,15 @@ impl AgentToolsProvider {
         self.worktrees = Some(worktrees);
         self.projects = Some(projects);
         self.subagents = Some(subagents);
+        self
+    }
+
+    /// Adds `council_review`, once the person turns the council on.
+    pub(crate) fn with_council(
+        mut self,
+        text_generation: Arc<crate::text_generation::TextGenerationService>,
+    ) -> Self {
+        self.text_generation = Some(text_generation);
         self
     }
 
@@ -854,7 +885,7 @@ impl ToolProvider for AgentToolsProvider {
                     }
                 }
             }
-            return (group.call)(self, &context.scope, tool, &arguments).await;
+            return (group.call)(self, context, tool, &arguments).await;
         }
         match tool {
             "link_pull_request" => {
@@ -2319,6 +2350,7 @@ mod tests {
             (controls::NAMES, controls::definitions()),
             (transfer::NAMES, transfer::definitions()),
             (claude_workflow::NAMES, claude_workflow::definitions()),
+            (council::NAMES, council::definitions()),
         ] {
             assert_eq!(names.len(), definitions.len());
             for definition in definitions {

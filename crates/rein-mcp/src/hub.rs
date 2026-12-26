@@ -3044,7 +3044,8 @@ impl McpHub {
             | McpRequest::SetOutsideAgentSettingsEnabled { .. }
             | McpRequest::AgentTools
             | McpRequest::SetAgentToolsEnabled { .. }
-            | McpRequest::SetAgentCapability { .. } => Err(HubError::Invalid(
+            | McpRequest::SetAgentCapability { .. }
+            | McpRequest::SetCouncilSettings { .. } => Err(HubError::Invalid(
                 "outside-agent grants are held by the daemon".into(),
             )),
             McpRequest::TestCall {

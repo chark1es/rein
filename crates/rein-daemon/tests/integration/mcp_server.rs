@@ -5822,3 +5822,110 @@ async fn agent_started_and_restricted_turns_do_not_receive_privileged_tools() {
         daemon.stop().await;
     }
 }
+
+/// A council call runs its configured reviewer as a supervised child thread and
+/// returns that reviewer's own answer. Switching the council off withdraws it.
+#[tokio::test]
+async fn council_review_returns_the_harness_review_and_hides_when_disabled() {
+    use rein_harness::HarnessEvent;
+    use rein_protocol::mcp::{CouncilReviewer, CouncilSettings};
+
+    const TOOL: &str = "rein__council_review";
+    let feedback = "The boundary case is covered.";
+    // The calling turn stays open; the next session is the reviewer.
+    let fake = FakeHarness::with_session_scripts(vec![
+        Vec::new(),
+        vec![
+            HarnessEvent::TextDelta {
+                text: json!({"score": 9, "feedback": feedback}).to_string(),
+            },
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                usage: Usage::default(),
+            },
+        ],
+    ]);
+    let daemon = boot_with(fake, None, None).await;
+    let repo = git_repo_with_remote();
+    daemon
+        .manager
+        .create_thread(NewThread {
+            runtime_mode: RuntimeMode::FullAccess,
+            ..new_thread(&daemon.host, repo.path(), "build it")
+        })
+        .await
+        .expect("start");
+    let injections = wait_for_injection(&daemon.mcp, 1).await;
+    let token = injections[0].token.as_deref().expect("harness token");
+    let client = http();
+    let url = daemon.mcp_url();
+    let configure = |enabled| {
+        daemon.mcp_service.handle(McpRequest::SetCouncilSettings {
+            opt_in: enabled,
+            settings: CouncilSettings {
+                enabled,
+                threshold: 9,
+                reviewers: vec![CouncilReviewer::Harness {
+                    harness: HarnessKind::ClaudeCode,
+                    model: "default".into(),
+                    agent_id: None,
+                }],
+            },
+        })
+    };
+    let listed = || async {
+        list_tools(&client, &url, token)
+            .await
+            .iter()
+            .any(|tool| tool == TOOL)
+    };
+    let review = || {
+        call_tool(
+            &client,
+            &url,
+            token,
+            TOOL,
+            json!({"work": "Goal: accept exactly 10 MiB. Diff: use > for the limit."}),
+        )
+    };
+
+    assert!(!listed().await, "the council starts off");
+    let refused = daemon
+        .mcp_service
+        .handle(McpRequest::SetCouncilSettings {
+            opt_in: true,
+            settings: CouncilSettings {
+                enabled: true,
+                ..Default::default()
+            },
+        })
+        .await
+        .expect_err("a council without reviewers");
+    assert_eq!(refused.code, rein_protocol::ProtoErrorCode::InvalidRequest);
+    configure(true).await.expect("enable the council");
+    assert!(listed().await);
+    let answer = review().await;
+    let result = &answer["result"]["structuredContent"];
+    let reviews = result["reviews"].as_array().expect("reviews");
+    assert_eq!(reviews.len(), 1, "{answer}");
+    assert_eq!(reviews[0]["score"], 9, "{answer}");
+    assert_eq!(reviews[0]["feedback"], feedback, "{answer}");
+    assert_eq!(result["passed"], true, "{answer}");
+    assert_eq!(result["verdict"], "passed", "{answer}");
+    assert_eq!(result["threshold"], 9, "{answer}");
+    assert_eq!(
+        started_modes(&daemon.settings),
+        [RuntimeMode::FullAccess, RuntimeMode::ApprovalRequired],
+        "the review came from one supervised child"
+    );
+
+    configure(false).await.expect("disable the council");
+    assert!(!listed().await);
+    let refused = review().await;
+    assert!(
+        refused["error"].is_object() || refused["result"]["isError"] == true,
+        "{refused}"
+    );
+    assert_eq!(started_modes(&daemon.settings).len(), 2);
+    daemon.stop().await;
+}

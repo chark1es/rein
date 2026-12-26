@@ -112,7 +112,8 @@ in the [root README](../README.md).
   Cloud and Azure DevOps.
 - [additional-forges.md](additional-forges.md): Bitbucket Data Center, GitCafe, Cursor Origin and
   the TanStack Source beta: how each connects, and what rein does not do there.
-- [mcp.md](mcp.md): the MCP hub every harness session gets, and sharing servers across machines.
+- [mcp.md](mcp.md) covers the MCP hub, sharing servers across machines and
+  [setting up a review council](mcp.md#council-review).
 - [skills.md](skills.md): the skill registry and how each harness receives skills.
 - [cliproxyapi.md](cliproxyapi.md): putting CLIProxyAPI in front of harnesses.
 - [acp.md](acp.md): running any Agent Client Protocol command as a harness.

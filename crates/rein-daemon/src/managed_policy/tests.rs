@@ -186,6 +186,38 @@ fn git_and_agent_tool_switches_hold_to_a_lock() {
 }
 
 #[test]
+fn a_locked_council_switch_still_lets_a_person_choose_seats() {
+    use rein_protocol::{CouncilReviewer, CouncilSettings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = HostId::new("host_test");
+    let council = |enabled| CouncilSettings {
+        enabled,
+        reviewers: vec![CouncilReviewer::Generator {
+            generator_id: "tg_1".into(),
+        }],
+        ..CouncilSettings::default()
+    };
+    let open = |locked: bool| {
+        let policy = setting("agentTools.councilReview", json!(locked), true);
+        AgentToolSettingsStore::open_managed(dir.path(), host.clone(), &policy).unwrap()
+    };
+    let store = open(false);
+    let refused = store.set_council(council(true), true).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+    store.set_council(council(false), false).unwrap();
+    assert_eq!(store.settings().council, Some(council(false)));
+
+    let store = open(true);
+    assert_eq!(store.settings().council, Some(council(true)));
+    assert!(store.set_council(council(false), false).is_err());
+    store.set_council(council(true), false).unwrap();
+    // The administrator's value is not written as the person's.
+    let own = AgentToolSettingsStore::open(dir.path(), host.clone());
+    assert_eq!(own.settings().council, Some(council(false)));
+}
+
+#[test]
 fn network_access_follows_the_lock_then_the_person_then_the_default() {
     let choice = |enabled, locked| NetworkAccessChoice { enabled, locked };
     let none = ManagedPolicy::default();

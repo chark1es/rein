@@ -26,6 +26,7 @@ import { absoluteDateTime } from "@/lib/format";
 import { formatRelativeTime } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { visibleInterval } from "@/lib/visibleInterval";
+import { CouncilReviewSettings } from "./CouncilSettings";
 import {
   type AccessStore,
   AGENT_CAPABILITIES,
@@ -190,7 +191,7 @@ function SignInCard({ signIn, store }: { signIn: OutsideAgentSignIn; store: Acce
  * Settings → Sharing & access (ADR-159). Which harnesses get rein's tools and
  * whether dev servers can be opened from other devices are settings every
  * computer has, edited together under All computers; each computer's own
- * outside agents and sign-ins are listed in its own section.
+ * council review, outside agents and sign-ins are in its own section.
  */
 export function AccessSettings() {
   const { t } = useTranslation(["settings", "common"]);
@@ -201,7 +202,14 @@ export function AccessSettings() {
       <ToolsSetting />
       <AgentCapabilitySettings />
       <PreviewTunnelSetting />
-      <EachComputer>{(part) => <ComputerOutsideAgents part={part} />}</EachComputer>
+      <EachComputer>
+        {(part) => (
+          <>
+            <CouncilReviewSettings computer={part.computer} />
+            <ComputerOutsideAgents part={part} />
+          </>
+        )}
+      </EachComputer>
     </div>
   );
 }

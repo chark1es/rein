@@ -106,6 +106,8 @@ export type * from "./ConnectSessionTokens";
 export type * from "./ConnectSignInConflict";
 export type * from "./ConnectSignInOutcome";
 export type * from "./ConnectUser";
+export type * from "./CouncilReviewer";
+export type * from "./CouncilSettings";
 export type * from "./DeviceApproval";
 export type * from "./DeviceGrantApproveRequest";
 export type * from "./DeviceGrantApproveResponse";

@@ -510,7 +510,8 @@ impl McpService {
                 })
             }
             request @ (McpRequest::SetAgentToolsEnabled { .. }
-            | McpRequest::SetAgentCapability { .. }) => {
+            | McpRequest::SetAgentCapability { .. }
+            | McpRequest::SetCouncilSettings { .. }) => {
                 let settings = self.agent_tools.get().ok_or_else(|| {
                     ProtoError::plain(
                         rein_protocol::ProtoErrorCode::Unsupported,
@@ -525,9 +526,19 @@ impl McpService {
                         capability,
                         enabled,
                     } => settings.set_capability(capability, enabled),
+                    McpRequest::SetCouncilSettings {
+                        settings: council,
+                        opt_in,
+                    } => settings.set_council(council, opt_in),
                     _ => unreachable!(),
                 }
                 .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::InvalidInput {
+                        return ProtoError::plain(
+                            rein_protocol::ProtoErrorCode::InvalidRequest,
+                            error.to_string(),
+                        );
+                    }
                     ProtoError::plain(
                         if error.kind() == std::io::ErrorKind::PermissionDenied {
                             rein_protocol::ProtoErrorCode::Forbidden
