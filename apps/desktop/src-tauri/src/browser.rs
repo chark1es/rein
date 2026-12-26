@@ -305,6 +305,7 @@ pub enum TabEvent {
     },
     /// How many matches the text of `browser_find` has, and which one the page
     /// shows, counted from 1 (Windows).
+    #[cfg(windows)]
     Found {
         tab: String,
         current: Option<u32>,
