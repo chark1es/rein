@@ -43,9 +43,6 @@ CI builds and tests the code, but nobody has used these on a real device or serv
 
 ## 2. Known bugs that can wait
 
-**Being fixed:** live updates without a journal position (subagents, skills, memory, MCP, PR checks) are
-dropped by an app that is up to date; `isTransientEvent` in `apps/ui/src/lib/client/client.ts`, in a separate pull request.
-
 ### Subagents on another computer
 
 These need a follow-up to a finished subagent that takes long to start there, for example because its
