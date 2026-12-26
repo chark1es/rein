@@ -456,9 +456,11 @@ new run:
   only the child's own; anything else at that path is refused and left as it is;
 - a child on another computer is followed up there (`follow_up` on the peer
   route), by that computer's daemon and policy; while the computer is out of
-  reach the follow-up is refused and the record reads as before. When no answer
-  comes, rein asks that computer again: only an answer to a question asked after the
-  follow-up can end it;
+  reach the follow-up is refused and the record reads as before. Checking the
+  child's worktree out again may take minutes there. The caller waits 30 seconds;
+  the record then reads as starting until that computer answers, and a refusal ends
+  it with the reason. Only when the link drops first does rein ask how the child is
+  doing on the next one;
 - a subagent that is still working is refused: wait for it, or cancel it.
 
 The parent agent's follow-up inherits its calling turn's authority, as a spawn

@@ -10,6 +10,6 @@ export type InterruptedWorktree = {
  */
 identity: string, 
 /**
- * Why rein does not delete it, as the end of a sentence without its full stop.
+ * What a look found in it, as the end of a sentence without its full stop.
  */
 reason: string, };

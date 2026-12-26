@@ -508,16 +508,17 @@ own is left as it was, and a subagent's checkout is its supervisor's
 ([subagents.md](subagents.md)).
 
 rein checks a worktree out in one go: its files, your checkout hook and its submodules. If that
-is cut short, because the daemon was killed or a step failed, rein never continues it. When
-nothing is in the folder but what git wrote, the next message removes it and starts over. When
-there is anything else, such as a file your hook or you made, a submodule or a lock, rein leaves
-all of it alone and starts no agent there. The strip says what it found, and you choose:
+is cut short because the daemon was killed, rein never continues it, and never removes it
+either: it leaves all of it alone and starts no agent there. The same goes for what is left when a
+step failed and rein's own cleanup found more than git wrote, such as a file your hook made or a
+submodule. The strip says what is in it, and you choose:
 
-- **Use it as it is.** The thread goes on there, and rein runs nothing more in it. Submodules,
-  what your checkout hook makes and the project's setup actions may be missing. Run
-  `git submodule update --init` and the setup there yourself if you need them.
+- **Use it as it is.** The thread goes on there, and rein runs nothing more in it. Some of the
+  project's own files, submodules, what your checkout hook makes and the project's setup actions
+  may be missing. Look there with `git status` before you send: a file it calls deleted was never
+  written, and a commit of everything would delete it on the branch.
 - **Remove anyway.** Everything in the folder is deleted, and the next message checks the branch
-  out afresh. Unlock the worktree first if git has it locked.
+  that the strip names out afresh. Unlock the worktree first if git has it locked.
 - **Move to project…** The thread goes on in a project's own folder.
 
 [Code from a fork](#code-from-a-fork) stays held whichever you choose: what starts over runs nothing either, and

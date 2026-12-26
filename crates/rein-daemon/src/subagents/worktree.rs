@@ -80,7 +80,6 @@ fn add(repo: &Path, dest: &Path, args: &[&OsStr], foreign: bool) -> Result<(), S
                 path: dest,
                 common_dir: repo,
                 token,
-                claimed: false,
                 content: Content::Unfinished { ignored: false },
                 running: &|| ownership::in_use(dest),
                 before: &|_| Ok(()),
@@ -262,7 +261,6 @@ pub(crate) fn remove(
         path: dest,
         common_dir: repo,
         token: token(dest).map_err(Refusal::NotTheirs)?,
-        claimed: false,
         content: if discard {
             Content::Discarded
         } else {

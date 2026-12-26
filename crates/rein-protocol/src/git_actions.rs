@@ -160,7 +160,7 @@ pub struct InterruptedWorktree {
     /// Which checkout this is about, for `RestoreWorktree` to use it as it is and
     /// for `ClearWorktrees` to remove it. Opaque.
     pub identity: String,
-    /// Why rein does not delete it, as the end of a sentence without its full stop.
+    /// What a look found in it, as the end of a sentence without its full stop.
     pub reason: String,
 }
 

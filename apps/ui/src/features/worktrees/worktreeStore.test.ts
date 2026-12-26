@@ -22,6 +22,7 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
+import { UNSEEN_REASON } from "./unseenReason";
 import {
   captureClear,
   clearAllDescription,
@@ -38,7 +39,6 @@ import {
   settledWorktrees,
   shouldReloadWorktrees,
   splitMiddlePath,
-  UNSEEN_REASON,
   worktreeClientCurrent,
   worktreeOutcomeForClient,
   worktreePage,

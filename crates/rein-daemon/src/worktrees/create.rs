@@ -884,15 +884,16 @@ impl CreatedWorktree {
             );
             return Cleanup::NONE;
         };
-        // The token this create wrote into the claim before `git worktree add`
-        // covers a kill before the one in the registration.
+        // The folder this create made before git ran goes while it is empty.
         let claimed = claim.names(owner);
+        if claimed {
+            let _ = std::fs::remove_dir(&self.path);
+        }
         let removing = std::cell::Cell::new(false);
         let removed = ownership::remove(&Removal {
             path: &self.path,
             common_dir: &self.repo,
             token: owner,
-            claimed,
             content: match &self.written {
                 Some(written) => Content::Moved(written),
                 None => Content::Unfinished {
@@ -929,7 +930,8 @@ impl CreatedWorktree {
                 path = %self.path.display(),
                 "left an unfinished worktree in place: {refusal}"
             );
-            if !matches!(refusal, Refusal::NotTheirs(_)) {
+            // One that was killed before its mark is listed as well.
+            if !matches!(refusal, Refusal::NotTheirs(_)) || registered(&self.repo, &self.path) {
                 self.save_left();
             }
             return Cleanup {
@@ -1458,7 +1460,8 @@ pub(crate) fn branch_exists(repo: &Path, branch: &str) -> bool {
 /// Whether `git worktree add -b` failed because the branch is there already, so
 /// that it is not one this add made.
 pub(crate) fn branch_was_there(error: &str) -> bool {
-    error.contains("a branch named ")
+    // Older versions begin the sentence with it.
+    error.to_ascii_lowercase().contains("a branch named ")
 }
 
 /// Deletes a branch this call created after a failed add or a rollback, while it
@@ -2132,12 +2135,24 @@ fn add_claimed(
     // it started from. The claim is held throughout, so no other create can claim
     // the folder until this cleanup is done.
     let give_up = |claim: Claim, made_branch: bool| {
+        let mut record = record.clone();
+        if let Some(record) = record.as_mut().filter(|_| !made_branch) {
+            // Before anything else: a later start must not take the branch that
+            // somebody else made for this one's.
+            record.data.created_branch = false;
+            record.data.branch_removed = true;
+            if let Err(error) = write_pending_record(&record.path, &record.data) {
+                tracing::warn!(%error, path = %dest.display(), "could not note whose a branch is");
+            }
+        }
         let made = made_branch.then_some(branch.as_str());
-        let cleaned = clean_failed_add(&repo, &dest, &claim, made, head.as_deref(), &owner);
-        if let Some(record) = &record {
-            if cleaned {
+        let (removed, branch_gone) =
+            clean_failed_add(&repo, &dest, &claim, made, head.as_deref(), &owner);
+        if let Some(record) = &mut record {
+            if removed && branch_gone {
                 let _ = std::fs::remove_file(&record.path);
             } else {
+                record.data.branch_removed |= branch_gone;
                 record.save_left();
             }
         }
@@ -2145,10 +2160,9 @@ fn add_claimed(
     #[cfg(test)]
     test_hooks::killed(&dest, "intent recorded")?;
     let dest_text = dest.to_string_lossy().into_owned();
-    // The owner token goes into the claim, which exists before the add, so a
-    // kill between `git worktree add` and the marker below still leaves proof
-    // this create made the checkout. Failing to write it only loses that
-    // recovery window; the marker still covers every later crash.
+    // The owner token goes into the claim, which exists before the add: it says
+    // which create the folder was last made by. It lets nobody delete anything
+    // but that folder while it is empty.
     claim.record_owner(&owner);
     // `--no-checkout` splits registration from checkout: the owner marker is
     // written while the registration exists, and only then does the checkout
@@ -2314,12 +2328,12 @@ pub(crate) fn still_listed(dest: &Path) -> &'static str {
 ///
 /// A failed add can leave a registration, a branch (`-b` ran before the
 /// checkout failed), or neither. The claim held here names this attempt, and
-/// [`ownership::remove`] takes only what is its own and has no file in it. There
-/// is deliberately no repository-wide prune: an unrelated user worktree that is
-/// temporarily moved must keep its registration.
+/// [`ownership::remove`] takes only what has its token; the folder goes while it
+/// is empty. There is deliberately no repository-wide prune: an unrelated user
+/// worktree that is temporarily moved must keep its registration.
 ///
-/// Returns whether every owned piece is gone; a failure leaves the recovery
-/// record for the next startup.
+/// Returns whether the checkout is gone, and whether the branch is, or was never
+/// this call's; a failure leaves the recovery record for the next startup.
 fn clean_failed_add(
     repo: &Path,
     dest: &Path,
@@ -2327,12 +2341,12 @@ fn clean_failed_add(
     created_branch: Option<&str>,
     head: Option<&str>,
     owner: &str,
-) -> bool {
+) -> (bool, bool) {
+    claim.remove_folder();
     let removed = ownership::remove(&Removal {
         path: dest,
         common_dir: repo,
         token: owner,
-        claimed: claim.names(owner),
         content: Content::Unfinished { ignored: true },
         running: &|| ownership::in_use(dest),
         before: &|_| {
@@ -2346,7 +2360,7 @@ fn clean_failed_add(
     }
     let branch_gone =
         created_branch.is_none_or(|branch| delete_created_branch(repo, dest, branch, head));
-    removed.is_ok() && branch_gone
+    (removed.is_ok(), branch_gone)
 }
 
 /// Checks out `dest`'s submodules as a network git ([`git::network_command`]).
@@ -2621,16 +2635,9 @@ impl Claim {
         }
     }
 
-    /// Whether the claim names `owner`; see [`ClaimLock::names`].
-    fn names(&self, owner: &str) -> bool {
-        self._lock.names(owner)
-    }
-
     /// Remembers `owner` in the claim file, before `git worktree add` runs.
     ///
-    /// A kill between the add and the owner marker leaves a registration this
-    /// create made but cannot prove from the admin dir; the token written here
-    /// is the durable fact the next start matches instead (see
+    /// It says which create the folder was last made by (see
     /// [`claim_names_owner`]).
     fn record_owner(&self, owner: &str) -> bool {
         self._lock.record_owner(owner)
@@ -3880,6 +3887,90 @@ exec git "$@"
         );
         assert!(!dest.exists());
         assert!(left_behind(data.path()).is_empty());
+    }
+
+    /// Killed between git's registration and the mark, a create leaves a worktree
+    /// that nothing proves to be rein's. No start removes it: Settings lists it, and
+    /// once a person removed it, the branch goes too.
+    #[test]
+    fn a_create_killed_before_its_mark_is_left_and_listed() {
+        for saved in [false, true] {
+            let repo = repo();
+            let data = tempfile::tempdir().expect("data");
+            let dest = checkout_path(
+                &data.path().join("worktrees"),
+                &project_name(repo.path()),
+                "unmarked",
+            );
+            let create = || {
+                create_blocking(
+                    repo.path(),
+                    &WorktreeRequest::Named("unmarked".into()),
+                    "",
+                    &settings(None),
+                    data.path(),
+                    None,
+                )
+            };
+            test_hooks::kill_at(dest.clone(), "registered");
+            create().expect_err("killed");
+            if saved {
+                std::fs::write(dest.join("mine.txt"), "mine").expect("file");
+            }
+            assert!(sweep_pending(data.path(), &[]).is_empty(), "{saved}");
+            assert!(dest.join(".git").is_file(), "{saved}");
+            assert_eq!(dest.join("mine.txt").is_file(), saved);
+            let left = left_behind(data.path());
+            assert_eq!(left.len(), 1, "{saved}: {left:?}");
+            assert_eq!(left[0].branch.as_deref(), Some("unmarked"));
+
+            let at = dest.to_str().expect("path");
+            run(repo.path(), &["worktree", "remove", "--force", at]);
+            sweep_pending(data.path(), &[]);
+            assert!(left_behind(data.path()).is_empty(), "{saved}");
+            assert!(!branch_exists(repo.path(), "unmarked"), "{saved}");
+        }
+    }
+
+    /// Git refuses a branch that somebody made since rein looked. It is theirs from
+    /// then on, also when a file in the folder puts the cleanup off to a later
+    /// start, and also at the very commit rein would have started from.
+    #[test]
+    fn a_branch_somebody_else_made_first_outlives_a_put_off_cleanup() {
+        let repo = repo();
+        let data = tempfile::tempdir().expect("data");
+        let dest = checkout_path(
+            &data.path().join("worktrees"),
+            &project_name(repo.path()),
+            "raced",
+        );
+        let race = {
+            let (repo, dest) = (repo.path().to_owned(), dest.clone());
+            move || {
+                run(&repo, &["branch", "raced"]);
+                std::fs::write(dest.join("mine.txt"), "mine").expect("file");
+            }
+        };
+        test_hooks::meanwhile(dest.clone(), "intent recorded", Box::new(race));
+        create_blocking(
+            repo.path(),
+            &WorktreeRequest::Named("raced".into()),
+            "",
+            &settings(None),
+            data.path(),
+            None,
+        )
+        .expect_err("the branch is taken");
+        assert!(dest.join("mine.txt").is_file());
+        std::fs::remove_file(dest.join("mine.txt")).expect("move out");
+        sweep_pending(data.path(), &[]);
+        assert!(!dest.exists(), "the empty folder was rein's");
+        assert!(branch_exists(repo.path(), "raced"), "the branch was not");
+        let pending = std::fs::read_dir(data.path().join("worktrees-pending"));
+        assert_eq!(pending.expect("pending dir").count(), 0);
+        for older in ["A branch named 'x' already exists.", "a branch named 'x'"] {
+            assert!(branch_was_there(older));
+        }
     }
 
     /// Somebody else's checkout, or a folder, that takes the place of a new
@@ -6422,86 +6513,6 @@ exec git "$@"
         );
     }
 
-    /// A kill right after `git worktree add`, before the owner marker, leaves
-    /// no marker to match. The token the create wrote into the destination's
-    /// claim before the add proves the checkout is its own, so the next start
-    /// removes it.
-    #[test]
-    fn a_create_killed_right_after_its_add_is_swept() {
-        let repo = repo();
-        let data = tempfile::tempdir().expect("data");
-        let location = data.path().join("worktrees");
-        let project = project_name(repo.path());
-        let dest = checkout_path(&location, &project, "killed/x");
-        std::fs::create_dir_all(dest.parent().expect("project folder")).expect("project folder");
-        run(
-            repo.path(),
-            &[
-                "worktree",
-                "add",
-                "--no-checkout",
-                "-b",
-                "killed/x",
-                dest.to_str().unwrap(),
-            ],
-        );
-        let head = git::run_with_timeout(repo.path(), ["rev-parse", "HEAD"], CREATE_TIMEOUT)
-            .expect("head");
-        let owner = "killed-create-owner";
-        let record = PendingRecord {
-            repo: repo.path().to_path_buf(),
-            path: dest.clone(),
-            branch: "killed/x".into(),
-            created_branch: true,
-            head: Some(head),
-            owner: owner.into(),
-            admin: None,
-            removing: false,
-            checkout_removed: false,
-            branch_removed: false,
-            left: false,
-            child: false,
-        };
-        let pending = data.path().join("worktrees-pending");
-        std::fs::create_dir_all(&pending).expect("pending dir");
-        write_pending_record(&pending.join("killed.json"), &record).expect("record");
-        let claim = claim_path(&location, &project, &dest);
-        std::fs::create_dir_all(claim.parent().expect("claims folder")).expect("claims folder");
-        std::fs::write(&claim, owner).expect("claim token");
-        assert!(
-            worktree_gitdir(&dest).is_some(),
-            "the add registered the checkout"
-        );
-        assert!(
-            ownership::token_of(&worktree_gitdir(&dest).expect("admin dir")).is_none(),
-            "the kill came before the owner marker"
-        );
-
-        let swept = sweep_pending(data.path(), &[]);
-        assert_eq!(swept, vec![dest.clone()], "the leftover checkout is swept");
-        assert!(!dest.exists(), "the checkout is gone");
-        assert!(
-            git::list_worktrees(repo.path()).expect("list").is_empty(),
-            "the registration is gone"
-        );
-        assert!(
-            git::run_with_timeout(
-                repo.path(),
-                ["rev-parse", "--verify", "refs/heads/killed/x"],
-                CREATE_TIMEOUT,
-            )
-            .is_err(),
-            "the branch this create made is gone"
-        );
-        assert!(
-            std::fs::read_dir(&pending)
-                .expect("pending dir")
-                .next()
-                .is_none(),
-            "the record is retired"
-        );
-    }
-
     /// A kill between `git worktree remove` and the progress write leaves a
     /// record that still says the checkout exists. The "removing" mark written
     /// before the removal is what lets the next start delete the branch
@@ -6649,8 +6660,8 @@ exec git "$@"
     }
 
     /// The owner token written into the destination's claim before
-    /// `git worktree add` is the proof a kill between the add and the
-    /// registration marker still has, so it must name the create's record.
+    /// `git worktree add` says which create used the folder last, so it must name
+    /// the create's record.
     #[test]
     fn a_create_writes_its_owner_into_the_destination_claim() {
         let repo = repo();

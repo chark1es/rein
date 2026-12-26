@@ -400,14 +400,17 @@ async fn only_the_threads_own_whole_worktree_goes() {
 
     run(&repo, &["worktree", "remove", "--force", &at]);
     super::super::create::test_hooks::kill_at(finished.path.clone(), "whole");
-    let restore = || {
-        finished
-            .threads
-            .restore_worktree(&finished.thread, Default::default())
-    };
-    restore().await.expect_err("killed");
+    let restore = |choice| finished.threads.restore_worktree(&finished.thread, choice);
+    restore(Default::default()).await.expect_err("killed");
     assert_eq!(finished.kept(10).await, WorktreeKept::NotRestorable);
-    restore().await.expect("finished");
+    // Until the person says what becomes of it.
+    let missing = finished.threads.missing_worktree(&finished.thread).await;
+    let left = missing.and_then(|missing| missing.interrupted);
+    let choice = crate::worktrees::create::restore::RestoreChoice {
+        as_it_is: Some(left.expect("the choice").identity),
+        ..Default::default()
+    };
+    restore(choice).await.expect("used as it is");
     assert_eq!(finished.check(12).await.removed.len(), 1);
 }
 

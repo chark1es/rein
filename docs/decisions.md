@@ -20021,13 +20021,15 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   one step, and the hook of the `git checkout` after it would see an ordinary one: the same commit twice, and
   `GIT_DIR` set. A hook that installs dependencies only for a new worktree then does nothing, and says nothing.
   So `git read-tree -m -u HEAD` writes the files, which runs no checkout hook, neither from a folder nor one named
-  in git's config (2.54), and refuses to replace a file somebody saved there. Then rein has git run the project's
+  in git's config (2.54), and refuses to replace a file somebody saved there, unless git ignores that one, as
+  `git checkout` does. Then rein has git run the project's
   `post-checkout` hooks (`git::populate_worktree`), each once: with the null ref, the commit and `1`, in the
   worktree. The one in the hooks folder is found as `git worktree add` finds it, where a relative
   `core.hooksPath` counts from the top of the checkout the worktree is added from: a subagent's parent may be a
   linked one with hooks of its own. A restore has only the repository, and looks from its main checkout. It goes
   through a git alias, which every version has and which finds the shell on Windows. `git hook run` sets
-  `GIT_DIR`, so it only runs the hooks from the config, which nothing else can. Threads, restores and subagents
+  `GIT_DIR`, so it only runs the hooks from the config, which nothing else can. Git's version says whether it knows
+  those, never the output of a hook, whose failure always fails the add. Threads, restores and subagents
   share it. Leaving the hooks to `git worktree add` itself would need none of this, but the token could then be
   written only once a hook may have run, so a folder swapped by then could get it, and a daemon killed
   before that would leave a whole checkout that nothing says is rein's.
@@ -20035,9 +20037,9 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   before every checkout that goes (`ownership::may_delete`): a finished or cancelled subagent's, a create,
   restore or move that failed, what a killed daemon left, and a clear. All of this holds:
   - it is still the one that was looked at: git's record has the token of whoever it is deleted for, or, for
-    a checkout a person picked in Settings, the identity that they were shown (below). A create or restore
-    killed between git's registration and the token is known by the claim, but only while there is no file in
-    it: after that a person's own checkout would look the same;
+    a checkout a person picked in Settings, the identity that they were shown (below). One without a token is
+    nobody's, whatever the folder's claim says: a create killed between git's registration and the token leaves
+    it, and Settings lists it. Somebody can have put another worktree, also another repository's, at the path;
   - git holds no lock on it, and no program is seen to work in it. A process table, or a folder's programs,
     that cannot be read counts as one. What the system hides of another user's process is not seen, and
     Windows tells of no program by its folder, only that the folder is held;
@@ -20096,12 +20098,12 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   - A registration whose folder is gone has one way out as well (`ownership::forget`), under the same rule:
     exactly the one at the path, for its owner. All of that but git's own reads is asked once more at the last
     moment, and that the folder is still gone. One that is back keeps it, for a forced clear too.
-  - An empty folder is removed with a call that fails on any other.
+  - An empty folder that a create or restore made is removed with a call that fails on any other.
   - **A branch rein made goes only at the commit it gives up** (`delete_branch_at`): after a create or a
     subagent's start that failed, and with a subagent that was cancelled before it answered. Git compares the commit
     in the same step, and the looks at who uses the branch are the ones a clear makes. A branch counts as rein's
     only when git said for sure that there was none before; a look that failed, or an add that found it there,
-    keeps it.
+    keeps it. What a failed create notes for a later start says so before anything else is cleaned up.
   - The start's sweep of what a killed or failed create left runs once the threads are read, and before anything
     can start a turn, a subagent's run or a create. So a checkout that is in use, or about to be, is the
     workspace of a known thread, and stays; for a subagent's as well. A subagent that has a record gets no
@@ -20109,7 +20111,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
 - **Remove anyway gives up the checkout the person saw, whatever it holds, and no other.** The confirmation says
   that everything in the folder goes, other repositories and worktrees too. Only a worktree of a repository that
   is not in the folder stops it: that one would keep a record without a folder, and a lock there counts as much as
-  one here. The look for those takes 30 seconds at most. When it could not read everything by then, the removal
+  one here. The look for those takes 30 seconds at most. When it could not read everything by then, a nested
+  `.git` file or the record it names included, the removal
   stops with that as its own reason, forced or not: "rein could not look through all of it; a worktree of another
   repository inside would be lost with it". The confirmation says exactly this, and the identity that comes with
   the reason carries that it was read, so only that answer goes ahead: there is no other way to remove such a
@@ -20154,23 +20157,33 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   (`ThreadCheckout::restoring`), on every thread that shares the folder. Until then only git's registration, which
   it then drops, may have named a branch that was switched in a terminal. So a record that cannot be written ends
   the restore there, with nothing changed on disk or in memory. The token is cleared once the files, the hook and
-  the submodules are all done. A checkout that still has it was cut short, whatever it looks like:
-  - **if the delete rule above lets it go**, with files that git ignores counted, the next message removes it and
-    starts over;
-  - **otherwise it is the person's to decide about**. No agent starts there, and rein changes nothing in it. The
-    turn's error and the strip say why it stayed, and offer three ways on. **Use it as it is**: the checkout becomes
-    the thread's after the same look at its token, and rein runs nothing more in it, no hook, no submodules, no
-    setup; the text says that these may be missing, and names `git submodule update --init`. **Remove anyway**:
-    the request Settings sends, with the same confirmation, and the next message starts over. **Move to
-    project…**. The first two name the checkout they were shown for (`InterruptedWorktree.identity`), and another
-    one there by then is left alone.
+  the submodules are all done. A thread that shares the folder and has the token for its own recorded that end, so a
+  daemon killed between the records of two threads leaves no open one. A checkout that still has it was cut short,
+  whatever it looks like, and **is the person's to decide about, always**. No agent starts there, and rein changes
+  nothing in it, not even to start over in one that holds nothing: that took a rule of its own for what a claim or
+  another thread's record proves, and it was wrong twice. The turn's error and the strip say what is in it, and offer
+  three ways on:
+  - **Use it as it is**: the checkout becomes the thread's after the same look at its token, and rein runs nothing
+    more in it, no hook, no submodules, no setup. The text says that these, and files of the project itself, may be
+    missing, and names `git status`: git writes the index last, so a commit of everything would delete what is not
+    there yet;
+  - **Remove anyway**: the request Settings sends, with the same confirmation, and the next message starts over on
+    the branch it names;
+  - **Move to project…**
+
+  The first two name the checkout they were shown for (`InterruptedWorktree.identity`), and another one there by
+  then is left alone, also one that the thread could go on in. One killed before git's registration got the token is
+  known by the claim of its folder, and only in the thread's repository, at its path and on its branch. The worktree
+  is in Settings from the moment the restore begins, so what is left stays listed when its thread moves on.
 
   A fork's code stays a fork's on each of these ways. What starts over is held before its first file is there, and
   **Use it as it is** marks a checkout that was cut short before that. Only **Run setup** lets it go (ADR-266).
 
-  A create has no thread yet to ask: the next start removes what it left under the same rule, or lists it in
-  Settings. The project's setup is not part of the step. It runs once the checkout is the thread's, and one that a
-  restart cut short is not run again, as for a new worktree.
+  A step that fails while the daemon runs is rolled back under the delete rule above, with files that git ignores
+  counted; what that rule keeps is the person's to decide about as well. A create has no thread yet to ask: the next
+  start removes what it left under the same rule, or lists it in Settings. The project's setup is not part of the
+  step. It runs once the checkout is the thread's, and one that a restart cut short is not run again, as for a new
+  worktree.
 
   Five reviews in a row found a state in which going on harmed somebody's files. An earlier version finished
   submodules by force, then with commands it put together for the person, and ran the hook again: a hook that
@@ -20214,7 +20227,7 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   | --- | --- |
   | A row from an older version whose claim or `worktrees.db` is gone (deleted, or restored from a backup), and whose worktree is on another branch than the recorded one or behind a link | Check out the thread's branch there; the refusal names it. Behind a link, or when the branch was never recorded, move the thread |
   | A thread whose folder another worktree has by now | Remove that one, or go on in the thread it belongs to |
-  | A restore was killed, and what it left holds a file git did not write (the hook's or a person's), a submodule's repository or a lock | Choose above the message box: **Use it as it is**, **Remove anyway** (a lock is to be unlocked first), or move the thread |
+  | A restore was killed after git registered the worktree | Choose above the message box: **Use it as it is**, **Remove anyway** (a lock is to be unlocked first), or move the thread |
   | A worktree with submodules or refs of its own, whose folder was deleted by hand | Their commits may be only in git's record of it. If nothing is needed, remove it in **Settings → Worktrees**, or with the command the refusal names, and send again |
   | A fork or side chat from an older version whose source has left the worktree, with something else in the folder since | Move the fork to its project |
   | A thread from 2.9.1 whose worktree git did not name in time, with something else in the folder since | Move it to its project |
@@ -20226,7 +20239,8 @@ thread's row never held it, and the clear deletes the row in `worktrees.db`.
   | A subagent leaves a clone, or a checked out submodule, in its worktree | The worktree stays, and the result says why. Remove it in **Settings → Worktrees** |
   | Something else is put in a worktree's place while its hook runs | The create or the turn fails. Move it away and send again |
 
-**Rejected.** Continuing what was cut short, in any form (above): finishing submodules with `git submodule
+**Rejected.** Removing what a killed restore left and starting over by itself, however little it holds (above);
+continuing what was cut short, in any form (above): finishing submodules with `git submodule
 update --force` or after clearing what a killed git left, telling the person which folders to delete and which
 command to run, recording that the hook had ended and running only the rest; running the checkout hook with
 `git hook run` alone (not in Ubuntu 22.04's git, and `GIT_DIR` is set); `git checkout` with hooks off for the

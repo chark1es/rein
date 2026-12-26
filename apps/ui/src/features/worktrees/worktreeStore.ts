@@ -12,6 +12,7 @@ import { toProtoError } from "@/lib/client/errors";
 import { formatList, i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { getClient } from "@/lib/store/appStore";
+import { UNSEEN_REASON } from "./unseenReason";
 
 /**
  * What the last clear did; the page words it under the Settled group. `bulk`
@@ -115,14 +116,6 @@ export function clearableWorktrees(rows: TrackedWorktree[]): TrackedWorktree[] {
     (row) => row.origin !== "thread" || row.accessed_by.length === 0,
   );
 }
-
-/**
- * The daemon could not look for another repository's worktree everywhere in the
- * folder. Its identity says that a person read this, so it is confirmed in its own
- * words.
- */
-export const UNSEEN_REASON =
-  "rein could not look through all of it; a worktree of another repository inside would be lost with it";
 
 /**
  * The daemon's skip reasons, grouped by whether "Remove anyway" can act on

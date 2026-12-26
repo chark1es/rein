@@ -22,12 +22,13 @@ pub(super) const HELD_CODE_HINT: &str = "Pick another agent for this thread, or,
 #[derive(Debug)]
 pub(super) struct FolderBusy;
 
-/// Told that a thread's worktree is back at a path, so what forgot the folder
-/// (the IDE roots, Settings → Worktrees) learns it again. Must not wait.
-pub type WorktreeRestored = Arc<dyn Fn(ThreadId, std::path::PathBuf) + Send + Sync>;
+/// Told that a thread's worktree is being checked out at its path again, and that
+/// it is back, so what forgot the folder (the IDE roots, Settings → Worktrees)
+/// learns it again. Must not wait.
+pub type WorktreeRestored = Arc<dyn Fn(ThreadId, crate::journal::ThreadCheckout) + Send + Sync>;
 
 impl ThreadManager {
-    /// Installs what is told when a removed worktree is back; later calls are
+    /// Installs what is told when a removed worktree comes back; later calls are
     /// ignored.
     pub fn set_worktree_restored(&self, told: WorktreeRestored) {
         let _ = self.inner.worktree_restored.set(told);
@@ -156,7 +157,7 @@ impl ThreadManager {
         let creator = self.inner.worktrees.get()?;
         let handle = self.inner.handle(thread_id).await.ok()?;
         let target = Target::of(&handle.lock().await.meta)?;
-        creator.missing(target).await
+        creator.missing(self.inner.known(target).await).await
     }
 
     /// Checks the thread's removed worktree out again, for a person who asked, or
@@ -415,11 +416,26 @@ impl Inner {
         }
     }
 
+    /// `target` with what the threads that share it know of its restore.
+    async fn known(&self, mut target: Target) -> Target {
+        if !target.is_unfinished() {
+            return target;
+        }
+        let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
+        for handle in handles {
+            if let Some(other) = Target::of(&handle.lock().await.meta) {
+                target.finished_by(&other);
+            }
+        }
+        target
+    }
+
     /// Whether the thread's worktree is there, for one that has any.
     pub(super) async fn worktree_is_there(&self, handle: &ThreadHandle) -> bool {
         let Some(target) = Target::of(&handle.lock().await.meta) else {
             return true;
         };
+        let target = self.known(target).await;
         tokio::task::spawn_blocking(move || !target.is_missing())
             .await
             .unwrap_or(false)
@@ -631,7 +647,8 @@ impl Inner {
         };
         let commit = choice.commit.clone();
         let as_it_is = choice.as_it_is.is_some();
-        let begun = match creator.look(target.clone(), choice).await? {
+        let known = self.known(target.clone()).await;
+        let begun = match creator.look(known, choice).await? {
             Look::There => return Ok(()),
             Look::Found(found) => {
                 // Otherwise the files there are not the ones the thread left.
@@ -647,10 +664,10 @@ impl Inner {
                     record.meta.checkout = Some(found.checkout.clone());
                 })
                 .await?;
-                found.mark().await;
                 if as_it_is && let Some(told) = self.worktree_restored.get() {
-                    told(thread_id, path.to_path_buf());
+                    told(thread_id, found.checkout.clone());
                 }
+                found.mark().await;
                 return Ok(());
             }
             Look::Begin(checkout) => checkout,
@@ -665,6 +682,10 @@ impl Inner {
         .await?;
         if let Err(error) = self.journal.sync().await {
             tracing::warn!(%thread_id, %error, "a worktree's restore may be forgotten if this computer loses power");
+        }
+        // Settings lists what is left of it, whatever becomes of it and the thread.
+        if let Some(told) = self.worktree_restored.get() {
+            told(thread_id.clone(), begun.clone());
         }
         let target = target.recorded(&begun);
         let (restored, _folder) = match creator.restore(folder, target.clone(), commit).await {
@@ -697,11 +718,7 @@ impl Inner {
             }
         };
         tracing::info!(%thread_id, path = %path.display(), "checked a thread's removed worktree out again");
-        let Restored {
-            path,
-            checkout,
-            identity,
-        } = restored;
+        let Restored { checkout, identity } = restored;
         self.update_checkouts(&thread_id, &target, |record| {
             record.linked_worktree = true;
             record.branch = checkout.branch.clone();
@@ -713,7 +730,7 @@ impl Inner {
         })
         .await?;
         if let Some(told) = self.worktree_restored.get() {
-            told(thread_id.clone(), path.clone());
+            told(thread_id.clone(), checkout.clone());
         }
         if let Some(hook) = self
             .worktree_hook

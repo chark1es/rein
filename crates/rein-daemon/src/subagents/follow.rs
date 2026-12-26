@@ -48,9 +48,6 @@ const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a stop or an answer waits.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the answer to a `watch` may take. A link that drops ends it sooner,
-/// and the next one asks again.
-const WATCH_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How long a link rides out a dropped path before it gives the session up
 /// and dials again. The transport's own default (two minutes) suits a phone;
 /// a computer that restarted comes back on a new session anyway.
@@ -76,8 +73,9 @@ pub struct RemoteDial {
 pub(super) struct Followers {
     dial: OnceLock<RemoteDial>,
     links: std::sync::Mutex<HashMap<HostId, Link>>,
-    /// Spawns waiting for their answer. A `watch` must not ask for them: the
-    /// other computer has no record yet and would report them missing.
+    /// Spawns and follow-ups waiting for their answer. A `watch` must not ask for
+    /// them: the other computer has no record yet and would report them missing,
+    /// or still has the earlier run's.
     starting: std::sync::Mutex<std::collections::HashSet<SubagentId>>,
 }
 
@@ -99,6 +97,12 @@ impl Followers {
         for link in links {
             link.task.abort();
         }
+    }
+
+    fn starting(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<SubagentId>> {
+        self.starting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub(super) fn peers(&self) -> Vec<Peer> {
@@ -272,8 +276,9 @@ impl Record {
 
     /// Whether an answer to what was `asked` then can say how the child is doing:
     /// not one that was asked before the follow-up, which is about the run it
-    /// replaced. The answer to a later question is that computer's word, also when
-    /// it names the earlier run: the follow-up never arrived there.
+    /// replaced. A later question is only asked on a new link, after the follow-up's
+    /// ended. Its answer is that computer's word, also when it names the earlier run:
+    /// the follow-up never started there.
     fn hears(&mut self, asked: Instant) -> bool {
         if self.followed_up.is_some_and(|sent| asked < sent) {
             return false;
@@ -421,12 +426,7 @@ impl Inner {
         let records = self.records.lock().await;
         let mut watch = Vec::new();
         let mut owed = Vec::new();
-        let starting = self
-            .followers
-            .starting
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let starting = self.followers.starting().clone();
         for record in records.values() {
             if &record.view.host != host
                 || !needs_following(record)
@@ -624,17 +624,9 @@ impl Inner {
         };
         let params = serde_json::to_value(&spawn)
             .map_err(|error| SubagentError::Internal(error.to_string()))?;
-        self.followers
-            .starting
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(subagent_id.clone());
+        self.followers.starting().insert(subagent_id.clone());
         let outcome = self.call(&peer.host, "spawn", params, SPAWN_TIMEOUT).await;
-        self.followers
-            .starting
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&subagent_id);
+        self.followers.starting().remove(&subagent_id);
         match outcome {
             Ok(value) => {
                 let state: RemoteState = serde_json::from_value(value).map_err(|error| {
@@ -813,6 +805,7 @@ impl Inner {
             let previous = record.clone();
             // A rollback below puts the earlier record back, flags and all.
             record.replace_remote_run(authority.grant.as_ref());
+            self.followers.starting().insert(id.clone());
             (record.view.host.clone(), name, previous)
         };
         // As for a spawn: a revoke now is seen here, or when that computer
@@ -822,13 +815,9 @@ impl Inner {
                 .lock()
                 .await
                 .insert(id.as_str().to_owned(), previous);
+            self.followers.starting().remove(id);
             return Err(SubagentError::Conflict(super::REVOKED_GRANT.into()));
         }
-        self.followers
-            .starting
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(id.clone());
         let params = serde_json::to_value(RemoteFollowUp {
             subagent_id: id.clone(),
             message,
@@ -836,20 +825,42 @@ impl Inner {
             grant: remote_grant(authority.grant.as_ref()),
         })
         .map_err(|error| SubagentError::Internal(error.to_string()))?;
-        let outcome = self.call(&host, "follow_up", params, CALL_TIMEOUT).await;
-        self.followers
-            .starting
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(id);
-        let restore = |previous: Record| async move {
-            self.records
-                .lock()
-                .await
-                .insert(id.as_str().to_owned(), previous);
-            self.persist_id(id.as_str()).await;
-        };
-        match outcome {
+        // The answer counts however late it comes, until the link ends: the child's
+        // worktree may have to be checked out again first.
+        let (inner, child, computer) = (Arc::clone(self), id.clone(), name.clone());
+        let (tell, told) = oneshot::channel();
+        tokio::spawn(async move {
+            let outcome = inner.call(&host, "follow_up", params, Duration::MAX).await;
+            let late = tell.is_closed();
+            let taken = inner.followed_up(&child, &computer, outcome, previous, late);
+            let _ = tell.send(taken.await);
+        });
+        match tokio::time::timeout(CALL_TIMEOUT, told).await {
+            Ok(taken) => taken.unwrap_or_else(|_| {
+                Err(SubagentError::Internal("the follow-up was dropped".into()))
+            }),
+            Err(_) => {
+                self.persist_id(id.as_str()).await;
+                Err(SubagentError::Conflict(format!(
+                    "{name} has not answered the follow-up yet; get_subagent_status says whether \
+                     it continued"
+                )))
+            }
+        }
+    }
+
+    /// Takes the answer to a follow-up. `late` says that nobody waits for it any
+    /// more, so a follow-up that never started ends the record with the reason.
+    async fn followed_up(
+        &self,
+        id: &SubagentId,
+        name: &str,
+        outcome: Result<Value, CallError>,
+        previous: Record,
+        late: bool,
+    ) -> Result<SubagentView, SubagentError> {
+        self.followers.starting().remove(id);
+        let refused = match outcome {
             Ok(value) => {
                 let state: RemoteState = serde_json::from_value(value).map_err(|error| {
                     SubagentError::Internal(format!(
@@ -889,44 +900,33 @@ impl Inner {
                 {
                     tracing::warn!(%error, "could not record the remote follow-up on its parent");
                 }
-                Ok(view)
+                return Ok(view);
             }
-            Err(CallError::Refused(error)) => {
-                restore(previous).await;
-                Err(error.into_error(&name))
-            }
+            Err(CallError::Refused(error)) => error.into_error(name),
             Err(CallError::NotSent(reason)) => {
-                restore(previous).await;
-                Err(SubagentError::Conflict(format!(
-                    "can't reach {name}: {reason}"
-                )))
+                SubagentError::Conflict(format!("can't reach {name}: {reason}"))
             }
             Err(CallError::Lost(reason)) => {
-                // It may have reached that computer, which only an answer to a new
-                // question says.
-                self.ask_again(host, id.clone());
+                // It may have reached that computer; the next `watch` says.
                 self.persist_id(id.as_str()).await;
-                Err(SubagentError::Conflict(format!(
+                return Err(SubagentError::Conflict(format!(
                     "lost the link to {name} while it took the follow-up ({reason}); \
                      get_subagent_status says whether it continued"
-                )))
+                )));
             }
+        };
+        if late {
+            let reason = format!("the follow-up did not start: {refused}");
+            self.end_here(id, SubagentState::Failed, reason, false)
+                .await;
+        } else {
+            self.records
+                .lock()
+                .await
+                .insert(id.as_str().to_owned(), previous);
+            self.persist_id(id.as_str()).await;
         }
-    }
-
-    /// Asks `host` how `id` is doing, beside whatever was asked before.
-    fn ask_again(self: &Arc<Self>, host: HostId, id: SubagentId) {
-        let inner = Arc::clone(self);
-        tokio::spawn(async move {
-            let asked = Instant::now();
-            let params = json!(RemoteWatch {
-                subagent_ids: vec![id],
-            });
-            // A link that dropped asks for everything again once it is back.
-            if let Ok(answer) = inner.call(&host, "watch", params, WATCH_TIMEOUT).await {
-                inner.apply_watched(answer, asked).await;
-            }
-        });
+        Err(refused)
     }
 
     /// Takes the answer to a `watch` that was `asked` then.
@@ -2079,6 +2079,135 @@ mod tests {
                 inner.apply_watched(answer(ended()), Instant::now()).await;
                 assert_eq!(state().await, SubagentState::Failed);
             }
+        }
+    }
+
+    /// Studio may have to check the child's worktree out before it takes a follow-up,
+    /// for longer than anybody waits. The call stays open on the live link: nothing
+    /// asks for the child beside it, no report of the earlier run ends it, and what it
+    /// brings at last counts. Only the link's own end leaves that to a new question.
+    #[tokio::test]
+    async fn a_follow_up_whose_answer_is_slow_is_neither_lost_nor_ended() {
+        for answer in ["took it", "refused it", "the link ended"] {
+            let manager = parent_computer(&Arc::new(Grants::default())).await;
+            let inner = &manager.inner;
+            let (calls, mut link) = mpsc::unbounded_channel();
+            let task = tokio::spawn(std::future::pending());
+            let studios = Link { calls, task };
+            inner
+                .followers
+                .links
+                .lock()
+                .expect("links")
+                .insert(studio(), studios);
+            let id = sent(&manager, "family-a").await;
+            let running = manager.get(&id).await.expect("view");
+            let first = Utc::now();
+            let report = |started_at, state, output: &str| RemoteState {
+                view: SubagentView {
+                    started_at: Some(started_at),
+                    state,
+                    result: Some(rein_protocol::SubagentResult {
+                        text: output.into(),
+                        ..Default::default()
+                    }),
+                    ..running.clone()
+                },
+                approvals: Vec::new(),
+                nested: None,
+            };
+            let earlier = || report(first, SubagentState::Completed, "old");
+            inner.apply_remote_state(earlier()).await;
+            edit(&manager, &id, |record| record.wake_owed = false).await;
+
+            // Nobody answers within the time the caller waits.
+            tokio::time::pause();
+            let asked = tokio::spawn({
+                let (inner, id) = (Arc::clone(inner), id.clone());
+                async move {
+                    let authority = super::super::followup::RunAuthority {
+                        mode: rein_protocol::RuntimeMode::ApprovalRequired,
+                        grant: None,
+                        owns_grant: false,
+                        replaces_binding: false,
+                    };
+                    inner.follow_up_remote(&id, "go on".into(), authority).await
+                }
+            });
+            let call = link.recv().await.expect("the follow-up");
+            assert_eq!(call.method, "follow_up");
+            tokio::time::advance(CALL_TIMEOUT + Duration::from_secs(1)).await;
+            tokio::time::resume();
+            let error = asked.await.expect("task").expect_err("too slow");
+            assert!(error.to_string().contains("not answered"), "{error}");
+
+            // A path that comes back asks for every other child, not for this one.
+            assert!(link.try_recv().is_err(), "nothing else is asked");
+            assert!(inner.follow_ids(&studio()).await.0.is_empty());
+            inner.apply_remote_state(earlier()).await;
+            let view = manager.get(&id).await.expect("view");
+            assert_eq!(view.state, SubagentState::Starting, "{answer}");
+            let stored = inner.store.load().await.expect("stored");
+            let stored = stored.iter().find(|row| row.view.subagent_id == id);
+            let stored = stored.expect("row").view.state;
+            assert_eq!(stored, SubagentState::Starting, "a restart asks for it");
+
+            let second = first + chrono::Duration::seconds(60);
+            let outcome = match answer {
+                "took it" => {
+                    let state = report(second, SubagentState::Running, "");
+                    Ok(serde_json::to_value(state).expect("state"))
+                }
+                "refused it" => Err(CallError::Refused(WireError {
+                    kind: "conflict".into(),
+                    message: "the hook failed".into(),
+                })),
+                _ => Err(CallError::Lost("the link closed".into())),
+            };
+            call.reply.send(outcome).expect("still wanted");
+            for _ in 0..500 {
+                let waits = inner.followers.starting().contains(&id);
+                let state = manager.get(&id).await.expect("view").state;
+                if !waits && (answer == "the link ended" || state != SubagentState::Starting) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let owed = async || {
+                let records = inner.records.lock().await;
+                records.get(id.as_str()).expect("record").wake_owed
+            };
+            let view = manager.get(&id).await.expect("view");
+            match answer {
+                "took it" => {
+                    assert_eq!(view.state, SubagentState::Running);
+                    inner.apply_remote_state(earlier()).await;
+                    assert!(!owed().await, "the old answer wakes nobody");
+                    let done = report(second, SubagentState::Completed, "new");
+                    inner.apply_remote_state(done).await;
+                    let view = manager.get(&id).await.expect("view");
+                    assert_eq!(view.state, SubagentState::Completed);
+                    assert_eq!(view.result.expect("result").text, "new");
+                }
+                "refused it" => {
+                    assert_eq!(view.state, SubagentState::Failed);
+                    let error = view.result.and_then(|result| result.error);
+                    assert!(error.expect("why").contains("the hook failed"));
+                }
+                _ => {
+                    assert_eq!(view.state, SubagentState::Starting);
+                    let (watch, _) = inner.follow_ids(&studio()).await;
+                    assert_eq!(watch, std::slice::from_ref(&id), "the next link asks");
+                    let answer = json!(RemoteWatched {
+                        subagents: vec![earlier()],
+                        missing: Vec::new()
+                    });
+                    inner.apply_watched(answer, Instant::now()).await;
+                    let view = manager.get(&id).await.expect("view");
+                    assert_eq!(view.state, SubagentState::Completed, "it never started");
+                }
+            }
+            assert!(owed().await, "{answer}: the parent hears it");
         }
     }
 

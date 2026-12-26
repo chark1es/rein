@@ -7748,6 +7748,95 @@ async fn a_cleared_thread_worktree_is_recorded_on_its_thread() {
     assert!(path.join(".git").is_file() && !path.join("notes.md").exists());
 }
 
+/// The clear took the worktree off the list, and what a restore of it leaves that is
+/// cut short is on it again, whatever becomes of the thread.
+#[tokio::test]
+async fn a_checkout_that_is_being_made_again_is_listed_without_its_thread() {
+    let fixture = Fixture::new();
+    let (tracker, _threads, _subagents) = managers(&fixture, Vec::new()).await;
+    let path = fixture.add_worktree("wt-begun", "begun");
+    let common = git::common_dir(&fixture.repo, Duration::from_secs(30)).expect("common");
+    let checkout = crate::journal::ThreadCheckout {
+        path: path.to_string_lossy().into_owned(),
+        common_dir: common.to_string_lossy().into_owned(),
+        branch: Some("begun".into()),
+        restoring: Some("token".into()),
+        ..Default::default()
+    };
+    // Before git made anything of it, as the restore's first step has it.
+    let away = path.with_extension("away");
+    std::fs::rename(&path, &away).expect("not there yet");
+    let thread = ThreadId::new("th_moved_away");
+    tracker.record_checkout(&thread, &checkout).await;
+    std::fs::rename(&away, &path).expect("made");
+    tracker.invalidate_listing();
+    let rows = tracker.list().await;
+    let [row] = &rows[..] else {
+        panic!("{rows:?}");
+    };
+    assert_eq!(row.path, checkout.path);
+    assert_eq!(row.branch.as_deref(), Some("begun"));
+    let paths = Some(vec![row.path.clone()]);
+    let outcome = tracker.clear(paths, true, false, &shown(row)).await;
+    assert_eq!(outcome.removed, [row.path.as_str()], "{outcome:?}");
+}
+
+/// A nested `.git` file that cannot be read, or one that leads to a record that
+/// cannot, may be another repository's worktree: the look did not see all of it. A
+/// submodule, and a file whose record is gone, are no such thing.
+#[cfg(unix)]
+#[test]
+fn a_nested_gitfile_that_cannot_be_read_is_not_looked_through() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    ignore(&fixture, "build/");
+    let outer = fixture.add_worktree("wt-outer", "outer");
+    let other = git::norm(fixture.root.path()).join("other");
+    init_repo(&other);
+    std::fs::create_dir_all(outer.join("build")).expect("folder");
+    let inner = outer.join("build/inner");
+    let at = inner.to_str().expect("path");
+    run(&other, &["worktree", "add", "-q", "-b", "inner", at]);
+    run(&other, &["worktree", "lock", at]);
+    let admin = git::checkout_at(&inner).expect("checkout").admin;
+    let target = entry(&outer, &fixture.repo, Some("outer"), false);
+    for file in [
+        inner.join(".git"),
+        admin.join("commondir"),
+        admin.join("gitdir"),
+        admin.clone(),
+    ] {
+        let mode = |mode| {
+            let to = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&file, to).expect("chmod");
+        };
+        let before = file.metadata().expect("there").permissions().mode();
+        mode(0o000);
+        // Root reads it all the same.
+        let read = std::fs::read(&file).is_ok() || std::fs::read_dir(&file).is_ok();
+        let outcomes = [false, true].map(|force| clear_one(&target, force, &fixture.data_dir()));
+        mode(before);
+        for outcome in outcomes {
+            let refused = outcome.expect_err("kept");
+            assert_eq!(refused == UNSEEN, !read, "{}: {refused}", file.display());
+        }
+        assert!(inner.join(".git").is_file());
+    }
+
+    let common = git::common_dir(&fixture.repo, Duration::from_secs(30)).expect("common");
+    let look = || super::verify_no_foreign_worktree(&outer, &common, Duration::from_secs(30));
+    look().expect_err("locked there");
+    let modules = common.join("modules/lib");
+    std::fs::create_dir_all(&modules).expect("folder");
+    std::fs::remove_dir_all(&inner).expect("remove");
+    for names in [modules.clone(), modules.join("gone")] {
+        std::fs::create_dir_all(&inner).expect("folder");
+        let gitfile = format!("gitdir: {}\n", names.display());
+        std::fs::write(inner.join(".git"), gitfile).expect("gitfile");
+        assert_eq!(look(), Ok(true), "{}", names.display());
+    }
+}
+
 /// **Remove anyway** deletes the commits a person was shown on a branch, in the
 /// repository and under the name they saw. One that was moved to others since
 /// stays, whether that happened behind the dialog or during the clear. A checkout

@@ -20,6 +20,7 @@ import type { TrackedWorktree, WorktreeSettings as WorktreeSettingsValue } from 
 import type { ReinClient } from "@/lib/client/client";
 import { tildePath } from "@/lib/format";
 
+import { UNSEEN_REASON } from "./unseenReason";
 import { WorktreeCleanup } from "./WorktreeCleanup";
 import { MiddlePath } from "./WorktreePath";
 import {
@@ -32,7 +33,6 @@ import {
   inUseWorktrees,
   removeDescription,
   settledWorktrees,
-  UNSEEN_REASON,
   worktreePage,
   worktreeSettingsResource,
   worktreeSubline,

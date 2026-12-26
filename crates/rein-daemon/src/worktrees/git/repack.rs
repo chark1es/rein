@@ -206,15 +206,14 @@ fn parse_version(text: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-/// The installed git's version, asked once.
-fn git_version(dir: &Path) -> Option<(u32, u32)> {
-    static VERSION: OnceLock<Option<(u32, u32)>> = OnceLock::new();
-    *VERSION.get_or_init(|| {
-        run_with_timeout(dir, ["--version"], observation_timeout())
-            .ok()
-            .as_deref()
-            .and_then(parse_version)
-    })
+/// The installed git's version, asked until it answers once.
+pub(super) fn git_version(dir: &Path) -> Option<(u32, u32)> {
+    static VERSION: OnceLock<(u32, u32)> = OnceLock::new();
+    if let Some(version) = VERSION.get() {
+        return Some(*version);
+    }
+    let text = run_with_timeout(dir, ["--version"], observation_timeout()).ok()?;
+    parse_version(&text).map(|version| *VERSION.get_or_init(|| version))
 }
 
 /// Whether `repo` is a partial clone (objects a promisor remote may supply).
