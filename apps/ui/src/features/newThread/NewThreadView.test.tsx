@@ -303,6 +303,8 @@ import {
   readSlot,
   takeDraft,
 } from "@/features/drafts/slot";
+import { DefaultModelSettings } from "@/features/models/DefaultModelSettings";
+import { modelHostKey, setDefaultModel } from "@/features/models/defaults";
 import { applyCatalog, resetModelStoreForTests } from "@/features/models/modelStore";
 import { receiveShares, resetShareFlow } from "@/features/share/flow";
 import { savePromptInstructions, savePromptModel } from "@/features/text-generation/promptModel";
@@ -620,8 +622,12 @@ describe("NewThreadView drafts", () => {
     setDefaultPermissionMode("approval_required");
   });
 
+  const computer = modelHostKey("local", "host_a");
+
   afterEach(() => {
     cleanup();
+    setDefaultModel(computer, "primary", null);
+    setDefaultModel(computer, "project:prj_api", null);
   });
 
   it("uses the pinned generator for a draft without starting a thread", async () => {
@@ -2295,6 +2301,85 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
     expect(mock.createThread.mock.calls[0]?.[0]).not.toHaveProperty("startId");
     expect(readPendingDraftStart("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBeNull();
+  });
+
+  it("starts with the provider and model selected in Settings", async () => {
+    await ensureNamespaces(["settings"]);
+    mock.createThread.mockResolvedValue(true);
+    mock.state.hosts = {
+      host_a: { ...host("host_a", "atlas"), harnesses: ["claude_code", "codex"] },
+    };
+    mock.state.localHostId = "host_a";
+    const settings = render(<DefaultModelSettings />);
+    const button = screen.getByRole("button", { name: /Default model: Automatic/ });
+    fireEvent.pointerDown(button, { button: 0, pointerType: "mouse" });
+    fireEvent.click(button);
+    fireEvent.click(await screen.findByRole("option", { name: /model-d/ }));
+    await waitFor(() => expect(button.textContent).toContain("model-d"));
+    settings.unmount();
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(modelValue()).toBe("model-d"));
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+      harness: "codex",
+      model: "model-d",
+      reasoningEffort: null,
+    });
+  });
+
+  it("waits for the preferred catalog, falls back and respects a manual pick on refresh", async () => {
+    mock.state.hosts = {
+      host_a: { ...host("host_a", "atlas"), harnesses: ["claude_code", "codex"] },
+    };
+    mock.state.localHostId = "host_a";
+    setDefaultModel(computer, "primary", { provider: "codex", model: "model-d" });
+    setDefaultModel(computer, "fallback", { provider: "claude_code", model: "model-a" });
+    resetModelStoreForTests({
+      catalogs: {
+        claude_code: CLAUDE,
+        codex: { ...CODEX, models: [], status: "detecting", revision: 1 },
+      },
+      loaded: true,
+    });
+    render(<NewThreadView />);
+    fireEvent.change(textarea(), { target: { value: "work" } });
+    expect(modelValue()).toBe("");
+    expect(screen.getByRole("button", { name: "Start" }).hasAttribute("disabled")).toBe(true);
+    act(() => {
+      applyCatalog({ ...CODEX, models: [], status: "unavailable", revision: 2 });
+    });
+    await waitFor(() => expect(modelValue()).toBe("model-a"));
+    await chooseModel("model-r");
+    await closeModelPanel();
+    act(() => {
+      applyCatalog({ ...CODEX, revision: 3 });
+    });
+    expect(modelValue()).toBe("model-r");
+  });
+
+  it("saves a project override from the picker without changing other folders", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    const project = { host: "host_a", path: "/api", git: true, id: "prj_api", name: "api" };
+    mock.projects = [project];
+    mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/api" };
+    setDefaultModel(computer, "primary", { provider: "claude_code", model: "model-r" });
+    const draft = render(<NewThreadView />);
+    await waitFor(() => expect(modelValue()).toBe("model-r"));
+    await chooseModel("model-a");
+    await openModelPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Set as default for api" }));
+    await closeModelPanel();
+    draft.unmount();
+    const reopened = render(<NewThreadView />);
+    await waitFor(() => expect(modelValue()).toBe("model-a"));
+    reopened.unmount();
+    mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/other" };
+    render(<NewThreadView />);
+    await waitFor(() => expect(modelValue()).toBe("model-r"));
   });
 
   it("starts on the harness's own default model and lists what it detected", async () => {

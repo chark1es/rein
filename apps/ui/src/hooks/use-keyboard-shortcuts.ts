@@ -21,6 +21,7 @@ import {
   matchCommand,
 } from "@/lib/keybindings";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
+import { recentThreads } from "@/lib/recentThreads";
 import { isSettingsRoute } from "@/lib/router";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
 import {
@@ -51,6 +52,7 @@ import {
   toggleView,
   wakeThread,
 } from "@/lib/store/appStore";
+import { mergedRows } from "@/lib/store/machines";
 import { resetAppearance } from "@/lib/theme/appearance";
 import { moveClosed } from "@/lib/threadMenu";
 import { releaseUndoShortcut, undoClaimsShortcut, undoLatestThreadAction } from "@/lib/threadUndo";
@@ -152,6 +154,14 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
     case "nav.tools":
       navigate({ kind: "placeholder", surface: "library", path: "/library" });
       return true;
+    case "thread.recent": {
+      if (isConversationWindow()) return false;
+      const current = state.ui.route.kind === "ide" ? state.ui.selectedThreadId : openId;
+      const last = recentThreads(mergedRows(state).threads, current, state.focus).last;
+      if (!last) return false;
+      openThread(last.thread_id);
+      return true;
+    }
     case "thread.next":
     case "thread.previous":
       // A window for one conversation has no list to step through.

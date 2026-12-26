@@ -216,6 +216,7 @@ describe("in a window for one conversation", () => {
   it("Next and Previous thread stay on the conversation", () => {
     expect(runCommand("thread.next")).toBe(false);
     expect(runCommand("thread.previous")).toBe(false);
+    expect(runCommand("thread.recent")).toBe(false);
     expect(getState().ui.route).toEqual(conversation);
   });
 
@@ -303,6 +304,15 @@ describe("Next and Previous thread", () => {
     window.localStorage.clear();
     reloadThreadSettings();
     resetSettledTail();
+  });
+
+  it("switches back and forth by visit even when the sidebar order differs", () => {
+    navigate({ kind: "thread", threadId: "s05" });
+    navigate({ kind: "thread", threadId: "a1" });
+    expect(runCommand("thread.recent")).toBe(true);
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "s05" });
+    expect(runCommand("thread.recent")).toBe(true);
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "a1" });
   });
 
   it("skip a closed Settled shelf", () => {

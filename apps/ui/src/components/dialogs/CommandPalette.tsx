@@ -96,10 +96,11 @@ import { latestForkableTurn } from "@/lib/fork";
 import { hostEnabled } from "@/lib/host-switch";
 import { formatList, i18n } from "@/lib/i18n";
 import type enCommands from "@/lib/i18n/locales/en/commands.json";
-import { isArchived, isWorking } from "@/lib/inbox";
+import { isWorking } from "@/lib/inbox";
 import { commandName } from "@/lib/keybindingLabels";
 import type { CommandId } from "@/lib/keybindings";
 import { paletteScore } from "@/lib/palette";
+import { recentThreads } from "@/lib/recentThreads";
 import { threadUrl } from "@/lib/router";
 import { pickSnoozePreset, resolveSnoozePresets } from "@/lib/snooze";
 import {
@@ -131,6 +132,7 @@ import {
   useApp,
   wakeThread,
 } from "@/lib/store/appStore";
+import { mergedRows } from "@/lib/store/machines";
 import type { StreamTurn } from "@/lib/store/projection";
 import { moveClosed, settleRefused, threadMenuModel } from "@/lib/threadMenu";
 import {
@@ -277,8 +279,14 @@ export function rankGroups(groups: PaletteGroup[], query: string): PaletteGroup[
 export function CommandPalette() {
   const open = useApp((state) => state.ui.paletteOpen);
   const route = useWhileOpen((state) => state.ui.route);
-  const threads = useWhileOpen((state) => state.threads);
-  const hosts = useWhileOpen((state) => state.hosts);
+  const localThreads = useWhileOpen((state) => state.threads);
+  const localHosts = useWhileOpen((state) => state.hosts);
+  const elsewhere = useWhileOpen((state) => state.elsewhere);
+  const { threads, hosts } = useMemo(
+    () => mergedRows({ threads: localThreads, hosts: localHosts, elsewhere }),
+    [localThreads, localHosts, elsewhere],
+  );
+  const focus = useWhileOpen((state) => state.focus);
   const memoryOn = useMemoryOn();
   const connection = useWhileOpen((state) => state.connection.status);
   const sidebarOpen = useWhileOpen((state) => state.ui.layout.sidebarOpen);
@@ -295,6 +303,8 @@ export function CommandPalette() {
   const [controller] = useState(createCommandController);
 
   const currentId = route.kind === "thread" ? route.threadId : null;
+  const selectedId = useWhileOpen((state) => state.ui.selectedThreadId);
+  const excludeId = route.kind === "ide" ? selectedId : currentId;
   const current = currentId ? threads[currentId] : undefined;
   const currentTurns = useWhileOpen((state) =>
     currentId ? (state.logs[currentId]?.turns ?? NO_TURNS) : NO_TURNS,
@@ -332,25 +342,19 @@ export function CommandPalette() {
 
   const searching = query.trim().length > 0;
 
-  // At rest, the two most recently active threads. Searching, every thread
-  // whose title, branch, project, host or model matches (ADR-110), best
-  // first; the daemon adds threads whose messages or linked pull requests
-  // match.
+  // Jump back across computers by visit, even when background agents are busy.
+  const visits = useMemo(
+    () => (open ? recentThreads(threads, excludeId, focus) : undefined),
+    [threads, excludeId, focus, open],
+  );
+  const recent = visits?.last;
   const found = useMemo(() => {
-    // A side chat lives in its parent's panel, never as a thread of its own.
+    if (!visits) return [];
+    if (!searching) return visits.rows;
     const all = Object.values(threads).filter((thread) => thread.side_chat_of == null);
-    if (!searching) {
-      return all
-        .filter(
-          (thread) =>
-            thread.thread_id !== currentId && !thread.parent_thread_id && !isArchived(thread),
-        )
-        .sort((a, b) => Date.parse(b.last_activity) - Date.parse(a.last_activity))
-        .slice(0, 2);
-    }
     // A search lists the open thread too: leaving it out reads as "no match".
     return searchThreads(all, query, (thread) => hosts[thread.host]?.name).slice(0, THREAD_RESULTS);
-  }, [threads, hosts, currentId, searching, query]);
+  }, [threads, hosts, searching, query, visits]);
   const messages = useMessageSearch(query, open && searching);
   const messageHits = useMemo(() => {
     const listed = new Set(found.map((thread) => thread.thread_id));
@@ -382,6 +386,7 @@ export function CommandPalette() {
     value: `${thread.title} ${thread.host} ${harnessLabel(thread.harness)}`,
     preRanked: searching,
     label: thread.title,
+    command: !searching && recent === thread ? "thread.recent" : undefined,
     icon: (
       <AgentGlyph glyph={glyphForThread(thread, hosts[thread.host]?.online ?? false)} size={14} />
     ),
@@ -764,6 +769,18 @@ export function CommandPalette() {
     heading: t("palette.groups.threads"),
     rows: [
       ...found.map(threadRow),
+      ...(searching && recent
+        ? [
+            paletteRow({
+              key: "recent",
+              row: named("thread.recent"),
+              synonyms: "recent previous switch back last thread",
+              icon: <HistoryIcon aria-hidden />,
+              command: "thread.recent",
+              onSelect: () => close(() => openThread(recent.thread_id)),
+            }),
+          ]
+        : []),
       paletteRow({
         key: "new",
         row: named("thread.new"),
@@ -894,6 +911,13 @@ export function CommandPalette() {
               icon: <GitPullRequestIcon aria-hidden />,
               command: "nav.pulls",
               onSelect: () => go("/pulls", "pulls"),
+            }),
+            paletteRow({
+              key: "default-model",
+              row: item("defaultModel"),
+              synonyms: "settings default fallback model favorites provider preferences",
+              icon: <SettingsIcon aria-hidden />,
+              onSelect: () => go("/settings/threads", "settings"),
             }),
             paletteRow({
               key: "settings",

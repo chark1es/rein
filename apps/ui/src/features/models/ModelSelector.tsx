@@ -89,6 +89,7 @@ export function ModelSelector({
   selectedGroup,
   onPick,
   onBrowse,
+  defaultActions,
   efforts,
   effort,
   onEffort,
@@ -113,6 +114,7 @@ export function ModelSelector({
   onPick: (provider: string, model: string, group: string) => unknown;
   /** A provider's tab was opened (a configured agent may need probing). */
   onBrowse?: (provider: string) => void;
+  defaultActions?: ReactNode;
   /** The levels the chosen model offers. */
   efforts: readonly string[];
   /** The chosen level; `null` while none is (nothing is checked). */
@@ -578,6 +580,9 @@ export function ModelSelector({
           </div>
         </div>
 
+        {shownTab === provider || (shownTab === FAVORITES && isFavorite(starred, provider, value))
+          ? defaultActions
+          : null}
         {showFast ? (
           <div className="flex shrink-0 items-center gap-2 border-t border-border px-2 py-1.5">
             <SegmentedControl

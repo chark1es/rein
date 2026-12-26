@@ -32,6 +32,7 @@ export type CommandId =
   | "nav.tools"
   | "thread.next"
   | "thread.previous"
+  | "thread.recent"
   | "thread.reply"
   | "thread.permissions"
   | "approval.approve"
@@ -330,6 +331,12 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "thread.next",
     group: "Navigate",
     binding: "mod+alt+arrowdown",
+    inInputs: true,
+  },
+  {
+    id: "thread.recent",
+    group: "Navigate",
+    binding: "mod+alt+r",
     inInputs: true,
   },
   {

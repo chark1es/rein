@@ -7,6 +7,7 @@ import {
   GitPullRequestIcon,
   Layers2Icon,
   MessageSquareDashedIcon,
+  MonitorIcon,
   PaperclipIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -64,6 +65,14 @@ import {
   useHarnesses,
   useHarnessVersions,
 } from "@/features/harnesses/harnessStore";
+import {
+  defaultProviders,
+  BUILT_INS as HARNESSES,
+  modelHostKey,
+  resolveDefault,
+  setDefaultModel,
+  useDefaultModels,
+} from "@/features/models/defaults";
 import { useEffortChoice } from "@/features/models/effortChoice";
 import { ModelStatus, useModelStatus } from "@/features/models/ModelField";
 import { modelOptions } from "@/features/models/ModelPicker";
@@ -182,8 +191,6 @@ import {
   writeHomeTarget,
   writeStartFromOrigin,
 } from "./prefs";
-
-const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
 
 /** A draft has no thread yet, so `/` lists only the harness's own commands. */
 const NO_ACTIONS = [] as const;
@@ -418,25 +425,18 @@ export function NewThreadView() {
   const [host, setHost] = useState<HostId | "">("");
   /** The host the draft session is bound to; empty until one resolves. */
   const [boundHost, setBoundHost] = useState<HostId | "">("");
-  const [harness, setHarness] = useState<HarnessKind>("claude_code");
-  const [agentId, setAgentId] = useState<string | null>(null);
-  // The model starts on the one the harness reports as its default (else its
-  // first) and follows the detected list until the person picks one. A new
-  // open, host, harness or agent starts over; rein never names a model
-  // itself, and the picker offers no "Default" placeholder.
-  const modelTarget = (nextHarness: HarnessKind, nextAgent: string | null) =>
-    `${open ? "open" : "closed"}|${boundHost}|${nextHarness}|${nextAgent ?? ""}`;
-  const {
-    model,
-    picked: modelPicked,
-    pick: setModel,
-  } = useModelChoice(harness, harness === "acp" ? agentId : null, modelTarget(harness, agentId));
-  const catalogs = useModels((value) => value.catalogs);
-  const modelsLoaded = useModels((value) => value.loaded);
-  const modelsError = useModels((value) => value.error);
+  const [baseHarness, setHarness] = useState<HarnessKind>("claude_code");
+  const [baseAgent, setAgentId] = useState<string | null>(null);
+  // A manual pick (including a reviewed prompt link) wins as lists arrive
+  // and as the project changes. Another computer has its own catalogues.
+  const focus = useApp((state) => state.focus);
+  const modelHost = modelHostKey(focus, boundHost);
+  const [manualHost, setManualHost] = useState("");
+  if (manualHost && (!open || manualHost !== modelHost)) setManualHost("");
+  const modelState = useModels((value) => value);
+  const { catalogs, loaded: modelsLoaded, error: modelsError } = modelState;
   const isDetecting = (kind: HarnessKind, agent: string | null) =>
     listDetecting(catalogs[catalogKey(kind, agent)], { loaded: modelsLoaded, error: modelsError });
-  const detected = useHarnessModels(harness, harness === "acp" ? agentId : null);
   const [workspace, setWorkspace] = useState(DEFAULT_NEW_THREAD_WORKSPACE);
   const threadSettings = useThreadSettings();
   const [pickedMode, setPickedMode] = useState<RuntimeMode>();
@@ -728,11 +728,56 @@ export function NewThreadView() {
 
   const selectedHost = boundHost ? hosts[boundHost] : undefined;
   const hostDetecting = selectedHost?.harnesses_detecting === true;
-  const harnessChoices = detectedHarnesses(
-    HARNESSES,
-    hostDetecting ? null : installed,
-    selectedHost?.harnesses,
+  const harnessChoices = useMemo(
+    () => detectedHarnesses(HARNESSES, hostDetecting ? null : installed, selectedHost?.harnesses),
+    [installed, hostDetecting, selectedHost?.harnesses],
   );
+  const projects = useProjects((value) => value.projects);
+  const hostHome = useProjects((value) => value.home);
+  const draftFolder = folderKey(expandHome(workspace, hostHome));
+  const draftProject = chat
+    ? undefined
+    : projects.find((p) => p.host === boundHost && folderKey(p.path) === draftFolder);
+  const defaults = useDefaultModels(modelHost);
+  const projectsLoading = useProjects((state) => state.loaded === false && !state.failed);
+  const pendingProject =
+    !manualHost &&
+    !chat &&
+    projectsLoading &&
+    !draftProject &&
+    defaults.some((row) => row.scope.startsWith("project:"));
+  const available = useMemo(
+    () => defaultProviders(harnessChoices, modelState, { agents, probes, probeErrors }),
+    [harnessChoices, modelState, agents, probes, probeErrors],
+  );
+  const agentsLoading = useHarnesses((state) => state.agentsLoading);
+  const preference =
+    manualHost || !open
+      ? null
+      : resolveDefault(defaults, draftProject?.id, available, (key) => {
+          if (key.startsWith("acp:")) {
+            const id = key.slice(4);
+            if (probingAgents[id] || agentsLoading) return true;
+          } else if (hostDetecting || installed === null) return true;
+          return false;
+        });
+  const harness = preference?.provider?.harness ?? baseHarness;
+  const agentId = preference?.provider ? preference.provider.agentId : baseAgent;
+  const modelTarget = (nextHarness: HarnessKind, nextAgent: string | null) =>
+    `${open ? "open" : "closed"}|${modelHost}|${nextHarness}|${nextAgent ?? ""}`;
+  const choice = useModelChoice(harness, agentId, modelTarget(harness, agentId));
+  const detected = useHarnessModels(harness, agentId);
+  const pendingDefault = pendingProject || preference?.pending;
+  const model = pendingDefault ? "" : (preference?.applied?.model ?? choice.model);
+  // A saved default must be sent by id just like a pick. Only Auto lets a
+  // native CLI resolve its project configuration at launch.
+  const modelPicked = choice.picked || !!preference?.applied;
+  function chooseModel(next: string, kind = harness, agent = agentId) {
+    setManualHost(modelHost);
+    setHarness(kind);
+    setAgentId(agent);
+    choice.pick(next.trim(), modelTarget(kind, agent));
+  }
   const selectedAgent = agentId ? agents.find((agent) => agent.id === agentId) : undefined;
   const probe = agentId ? probes[agentId] : undefined;
   const probeError = agentId ? probeErrors[agentId] : undefined;
@@ -903,8 +948,7 @@ export function NewThreadView() {
   const effectiveWorkspace = fixedWorkspace ?? workspace;
   // A worktree needs a repository, so it is offered only for a registered git
   // project on this host. The daemon still checks again.
-  const projects = useProjects((value) => value.projects);
-  const hostHome = useProjects((value) => value.home);
+
   const workspacePath = expandHome(effectiveWorkspace, hostHome);
   const project = chat
     ? undefined
@@ -1081,13 +1125,14 @@ export function NewThreadView() {
     harnessesKnown: harnessRows !== null && !hostDetecting,
     harnessReady,
     setHarness: (next) => {
+      setManualHost(modelHost);
       setHarness(next);
       setAgentId(null);
     },
     models: linkModels === "settled" || linkModels === "detecting" ? detected : NO_LINK_MODELS,
     modelsKnown: linkModels === "settled" || linkModels === "absent",
-    pickedModel: modelPicked ? model : null,
-    setModel,
+    pickedModel: choice.picked ? model : null,
+    setModel: (next) => chooseModel(next),
   });
 
   // Leaving the draft (Back, navigating, Escape) keeps its attachments, like
@@ -1180,11 +1225,15 @@ export function NewThreadView() {
               : t("newThread.installHarnessFirst")
             : !preset
               ? t("newThread.chooseFirst")
-              : !model.trim() && !agentPicksModel
-                ? t("common:models.chooseFirst")
-                : !prompt.trim() && attachments.attachments.length === 0 && references.length === 0
-                  ? t("newThread.describeFirst")
-                  : null);
+              : pendingDefault
+                ? t("common:models.refreshing")
+                : !model.trim() && !agentPicksModel
+                  ? t("common:models.chooseFirst")
+                  : !prompt.trim() &&
+                      attachments.attachments.length === 0 &&
+                      references.length === 0
+                    ? t("newThread.describeFirst")
+                    : null);
   const canStart = !starting && disabledReason === null;
 
   /**
@@ -1276,7 +1325,7 @@ export function NewThreadView() {
     const session = draftSession();
     const draft = session.submission(target() || CHAT_DRAFT_SLOT);
     if (!draft || !hostEligible(draft.host)) return;
-    if (!model.trim() && !agentPicksModel) return;
+    if (pendingDefault || (!model.trim() && !agentPicksModel)) return;
     // Send what is on screen. A recalled prompt is shown without touching the
     // slot's draft (recall never writes it), so the slot keeps the person's
     // in-progress text and a successful start must not clear it.
@@ -1745,23 +1794,55 @@ export function NewThreadView() {
         provider={harnessValue}
         value={model}
         onPick={(key, next) => {
-          const picked = next.trim();
-          if (key === harnessValue) {
-            setModel(picked);
-            return;
-          }
-          if (key.startsWith("acp:")) {
-            const id = key.slice(4);
-            setHarness("acp");
-            setAgentId(id);
-            setModel(picked, modelTarget("acp", id));
-            return;
-          }
-          const kind = key as HarnessKind;
-          setHarness(kind);
-          setAgentId(null);
-          setModel(picked, modelTarget(kind, null));
+          if (key.startsWith("acp:")) chooseModel(next, "acp", key.slice(4));
+          else chooseModel(next, key as HarnessKind, null);
         }}
+        defaultActions={
+          available.some((p) => p.key === harnessValue && p.ids.includes(model)) &&
+          !isModelPlaceholder(model) &&
+          boundHost ? (
+            <div className="flex shrink-0 flex-wrap gap-1 border-t border-border p-1.5">
+              {(
+                [
+                  "primary",
+                  ...(draftProject?.id ? [`project:${draftProject.id}` as const] : []),
+                ] as const
+              ).map((scope) => {
+                const active = defaults.some(
+                  (row) =>
+                    row.scope === scope && row.provider === harnessValue && row.model === model,
+                );
+                const name =
+                  scope === "primary" ? (computerName ?? selectedHost?.name) : draftProject?.name;
+                const Icon = scope === "primary" ? MonitorIcon : FolderIcon;
+                return (
+                  <Button
+                    key={scope}
+                    size="sm"
+                    variant={active ? "secondary" : "ghost"}
+                    className="min-w-0 max-w-full"
+                    aria-pressed={active}
+                    onClick={() => {
+                      chooseModel(model);
+                      setDefaultModel(
+                        modelHost,
+                        scope,
+                        active ? null : { provider: harnessValue, model },
+                      );
+                    }}
+                  >
+                    <Icon aria-hidden className="size-3.5 shrink-0" />
+                    <span className="truncate">
+                      {t(active ? "composer:picker.clearDefault" : "composer:picker.setDefault", {
+                        name,
+                      })}
+                    </span>
+                  </Button>
+                );
+              })}
+            </div>
+          ) : null
+        }
         onBrowse={(key) => {
           // A configured agent names its models in its handshake: probe it
           // once when its tab opens, as choosing it would.
@@ -1789,6 +1870,20 @@ export function NewThreadView() {
   // Only a problem with the model list needs words here; the picker shows
   // the rest.
   const modelProblem = modelStatus.line?.tone === "error" ? modelStatus.line.text : null;
+  const defaultNotice =
+    preference &&
+    !preference.pending &&
+    preference.applied !== preference.wanted &&
+    !isDetecting(harness, agentId) &&
+    !hostDetecting &&
+    model &&
+    !savedStart
+      ? t("composer:picker.defaultUnavailable", {
+          wanted: preference.wanted.model,
+          model,
+          provider: selectedAgent?.name ?? HARNESS_LABELS[harness],
+        })
+      : null;
   const note = modelProblem
     ? modelProblem
     : harness === "acp" && !probing && (probe?.error || probeError)
@@ -1937,6 +2032,7 @@ export function NewThreadView() {
     skippedGroup ||
     (savedStart && !starting) ||
     note ||
+    defaultNotice ||
     modeNote ||
     starting ? (
       <div className="q-draft-notes">
@@ -2025,6 +2121,11 @@ export function NewThreadView() {
         {savedStart && !starting ? (
           <p role="status" className="m-0 px-2 text-xs text-fg-2">
             {t("newThread.savedStart", { prompt: savedStartPrompt(savedStart) })}
+          </p>
+        ) : null}
+        {defaultNotice ? (
+          <p role="status" className="m-0 px-2 text-xs text-fg-2">
+            {defaultNotice}
           </p>
         ) : null}
         {modeNote ? (

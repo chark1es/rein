@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { DefaultModelSettings } from "@/features/models/DefaultModelSettings";
 import {
   type FieldSpec,
   type ScopedSettings,
@@ -34,7 +35,7 @@ import { MODE_CHOICES } from "@/lib/threadControls";
 import { setThreadGroupsOn } from "./groups";
 
 /**
- * Settings → Threads → New threads: the permission mode a new thread starts
+ * Settings → Threads → New threads covers the model and permission mode a new thread starts
  * on, and the mode a thread must differ from to show its settings next to the
  * model.
  *
@@ -47,6 +48,7 @@ export function NewThreadDefaults() {
   return (
     <div className="q-group">
       <h2>{t("threads.newThreads")}</h2>
+      <DefaultModelSettings />
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("threads.permissions")}</div>

@@ -70,6 +70,7 @@ const APP_COMMANDS: ReadonlySet<CommandId> = new Set<CommandId>([
   "focus.previous",
   "thread.next",
   "thread.previous",
+  "thread.recent",
   "turn.interrupt",
   "panel.toggle",
   "panel.changes",
