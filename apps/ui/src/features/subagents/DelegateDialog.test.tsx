@@ -68,6 +68,16 @@ import { DelegateDialog } from "./DelegateDialog";
 
 await ensureNamespaces(["dialogs"]);
 
+const emptyUsage: ThreadSummary["usage"] = {
+  input_tokens: 0,
+  output_tokens: 0,
+  cached_input_tokens: 0,
+  cost_micros: 0,
+  duration_ms: 0,
+  generation_ms: 0,
+  tps: 0,
+};
+
 function thread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
   return {
     thread_id: "th_parent",
@@ -85,7 +95,7 @@ function thread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
     snoozed_until: null,
     last_activity: "2026-01-01T00:00:00.000Z",
     agent_state: "idle",
-    usage: {},
+    usage: emptyUsage,
     ttft_ms: null,
     context_window: null,
     context_fill_percent: null,
@@ -571,6 +581,19 @@ describe("DelegateDialog draft", () => {
   });
 
   it("says in the dialog why the subagent was refused, and keeps the draft", async () => {
+    resetHarnessStoreForTests({
+      loaded: true,
+      rows: [
+        {
+          harness: "claude_code",
+          installed: "1.0.0",
+          latest: null,
+          update_available: false,
+          method: { kind: "unavailable" },
+          path: null,
+        },
+      ],
+    });
     const refusal = "This thread has 2 subagents at work, and this computer allows 2 at once.";
     mock.spawnSubagent.mockImplementation(async () => {
       mock.subagents.error = refusal;
@@ -601,7 +624,7 @@ describe("DelegateDialog draft", () => {
           title: "Parent thread (renamed)",
           last_activity: "2026-01-01T00:05:00.000Z",
           agent_state: "thinking",
-          usage: { input_tokens: 120 },
+          usage: { ...emptyUsage, input_tokens: 120 },
         })}
       />,
     );

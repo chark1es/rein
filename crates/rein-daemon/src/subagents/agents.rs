@@ -361,6 +361,10 @@ mod tests {
             Arc::new(
                 FakeHarness::new()
                     .with_kind(HarnessKind::Acp)
+                    .with_model_efforts([
+                        ("chat".into(), vec!["low".into(), "high".into()]),
+                        ("coder".into(), vec!["low".into(), "high".into()]),
+                    ])
                     .with_instances(["deepseek".to_owned(), "careful".to_owned()]),
             ),
         ] {

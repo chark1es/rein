@@ -102,9 +102,9 @@ impl HubError {
                 message,
                 "Refresh the MCP server list",
             ),
-            Self::Conflict(message) => ProtoError::new(
+            error @ Self::Conflict(_) => ProtoError::new(
                 ProtoErrorCode::Conflict,
-                message,
+                error.to_string(),
                 "Choose a different name or remove the existing server first",
             ),
             error @ Self::Changed(_) => ProtoError::new(

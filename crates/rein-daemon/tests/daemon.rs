@@ -6772,7 +6772,7 @@ async fn opening_a_linear_issue_reads_it_once() {
             linear,
             ..
         } => {
-            assert_eq!(capabilities.len(), 6, "only the six forges are listed");
+            assert_eq!(capabilities, rein_forge::capability_entries(false));
             let linear = linear.expect("Linear's row is in its own field");
             assert!(linear.issues.read);
             assert!(!linear.issues.write);

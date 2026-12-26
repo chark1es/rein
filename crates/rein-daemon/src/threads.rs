@@ -10969,6 +10969,9 @@ impl ThreadManager {
             let role = match message.role {
                 MessageRole::User => "user",
                 MessageRole::Assistant => "assistant",
+                // The move's summary of completed work belongs in the next
+                // handoff. Ordinary system notices stay out of agent history.
+                MessageRole::System if meta.moves.project.is_some() => "move_note",
                 MessageRole::System => "system",
             };
             wire.push(Event::ItemCompleted {
@@ -21616,7 +21619,9 @@ impl Inner {
                     turn_id,
                     at,
                     ..
-                } if role != MessageRole::System && !pending.contains(&item_id) => {
+                } if (role != MessageRole::System || item_id.starts_with("item_move_note_"))
+                    && !pending.contains(&item_id) =>
+                {
                     if role == MessageRole::Assistant
                         && let Some(index) = streams.remove(&(turn_id.clone(), item_id.clone()))
                     {

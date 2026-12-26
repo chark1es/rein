@@ -1,6 +1,6 @@
 {
   "iid": 7, "state": "opened", "title": "Fix the widget",
-  "sha": "abc123",
+  "sha": "abc123", "updated_at": "2024-05-01T12:00:00Z",
   "source_branch": "alice/fix", "target_branch": "main",
   "head_pipeline": {"id": 77, "sha": "abc123", "status": "failed", "web_url": "https://gitlab.example.test/acme/widget/-/pipelines/77", "ref": "alice/fix"}
 }

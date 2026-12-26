@@ -38,8 +38,8 @@ const OPEN_WAIT: Duration = Duration::from_secs(45);
 pub const TOOL_NAMES: &[&str] = &[
     "device_list",
     "device_open",
-    "device_close",
     "device_start",
+    "device_close",
     "device_screenshot",
     "device_tap",
     "device_swipe",

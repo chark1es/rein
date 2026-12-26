@@ -290,6 +290,7 @@ fn only_a_snooze_takes_a_time_and_it_lies_ahead() {
         Some(now + Duration::minutes(30))
     );
     assert_eq!(until(json!({"action": "pin"})).expect("pin"), None);
+    assert_eq!(until(json!({"action": "archive"})).expect("archive"), None);
     for bad in [
         json!({"action": "snooze"}),
         json!({"action": "snooze", "minutes": 0}),
@@ -297,7 +298,7 @@ fn only_a_snooze_takes_a_time_and_it_lies_ahead() {
         json!({"action": "snooze", "until": "2020-01-01T00:00:00Z"}),
         json!({"action": "snooze", "until": "2999-01-01T00:00:00Z", "minutes": 5}),
         json!({"action": "pin", "minutes": 5}),
-        json!({"action": "archive"}),
+        json!({"action": "archive", "minutes": 5}),
     ] {
         assert!(until(bad.clone()).is_err(), "{bad}");
     }

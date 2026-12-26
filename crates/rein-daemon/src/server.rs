@@ -2498,7 +2498,9 @@ impl Connection {
 
     async fn handle_frame(&mut self, text: &str) -> Option<String> {
         let mut timer = crate::telemetry::RequestTimer::start();
-        let reply = self.answer_frame(text, &mut timer).await;
+        // Keep the full request dispatcher out of every caller's future,
+        // including connections that handle both ordinary and chunked frames.
+        let reply = Box::pin(self.answer_frame(text, &mut timer)).await;
         timer.finish(reply.is_some());
         reply
     }
@@ -6643,7 +6645,7 @@ mod tests {
     async fn a_resent_action_never_undoes_a_change_made_in_between() {
         use rein_protocol::RuntimeMode;
 
-        let (_data, state, thread) = replay_fixture().await;
+        let (_data, state, thread) = Box::pin(replay_fixture()).await;
         wait_for_turn_end(&state, &thread).await;
         let rename = |title: &str| ClientRequest::RenameThread {
             thread_id: thread.clone(),
@@ -6687,20 +6689,28 @@ mod tests {
         let summary = state.manager.thread_summary(&thread).await.expect("thread");
         assert_eq!(summary.runtime_mode, RuntimeMode::ApprovalRequired);
 
+        check_invalid_resends(&state, &thread, rename).await;
+    }
+
+    async fn check_invalid_resends(
+        state: &AppState,
+        thread: &rein_protocol::ThreadId,
+        rename: impl Fn(&str) -> ClientRequest,
+    ) {
         // The same id for another request is refused, never answered.
-        let reused = send_once(&state, 6, "act_mode", rename("Something else")).await;
+        let reused = send_once(state, 6, "act_mode", rename("Something else")).await;
         assert!(
             matches!(&reused, Err(error) if error.code == ProtoErrorCode::InvalidRequest),
             "{reused:?}"
         );
         // Only thread actions, a Stop and an approval answer run once.
-        let read = send_once(&state, 7, "act_read", ClientRequest::ListHosts).await;
+        let read = send_once(state, 7, "act_read", ClientRequest::ListHosts).await;
         assert!(
             matches!(&read, Err(error) if error.code == ProtoErrorCode::InvalidRequest),
             "{read:?}"
         );
         let nested = send_once(
-            &state,
+            state,
             8,
             "act_nested",
             ClientRequest::Once {
@@ -6713,7 +6723,7 @@ mod tests {
             matches!(&nested, Err(error) if error.code == ProtoErrorCode::InvalidRequest),
             "{nested:?}"
         );
-        let summary = state.manager.thread_summary(&thread).await.expect("thread");
+        let summary = state.manager.thread_summary(thread).await.expect("thread");
         assert_eq!(summary.title, "From the desktop");
     }
 

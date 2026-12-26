@@ -541,7 +541,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
               <label htmlFor="delegate-harness" className="text-xs text-muted-foreground">
                 {t("fields.harness")}
               </label>
-              {installed === null || hostDetecting ? (
+              {detecting ? (
                 <LoadingState label={t("newThread.detectingHarnesses")}>
                   <Skeleton shape="block" className="w-full" height={30} />
                 </LoadingState>

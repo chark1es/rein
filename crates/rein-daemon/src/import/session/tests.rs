@@ -44,6 +44,7 @@ impl Fixture {
             .await
             .expect("manager"),
         );
+        std::fs::create_dir_all(home.join("data")).expect("daemon data directory");
         let projects = Arc::new(
             ProjectService::open_with_home(&home.join("data"), host.clone(), home.clone())
                 .expect("projects"),

@@ -112,7 +112,7 @@ async fn a_phone_reads_follows_and_removes_what_an_agent_keeps() {
     })
     .await;
     assert!(pushed.revision > before.revision);
-    assert_eq!(pushed.widgets, [made.clone()]);
+    assert_eq!(pushed.widgets, std::slice::from_ref(&made));
 
     let remove = HomeWidgetsRequest::Remove { id: made.id };
     let after = widgets(&mut phone, 3, remove.clone()).await;

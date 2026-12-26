@@ -4428,7 +4428,7 @@ pub(crate) mod tests {
         };
         Mock::given(path_regex(r"/merge_requests/7$"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "sha": "sha-1", "head_pipeline": {"id": 77}
+                "sha": "sha-1", "head_pipeline": {"id": 77, "sha": "sha-1"}
             })))
             .mount(&server)
             .await;
@@ -5206,10 +5206,16 @@ pub(crate) mod tests {
             ),
         ] {
             let (service, source, sink) = service().await;
-            source.set(|state| state.pr = detail(ForgePrState::Open, "a", Mergeable));
+            source.set(|state| {
+                state.pr = detail(ForgePrState::Open, "a", Mergeable);
+                state.checks.head_sha = "a".into();
+            });
             watched(&service, &sink, &thread("th_known_conflict")).await;
             for (head, mergeable) in reads {
-                source.set(|state| state.pr = detail(ForgePrState::Open, head, mergeable));
+                source.set(|state| {
+                    state.pr = detail(ForgePrState::Open, head, mergeable);
+                    state.checks.head_sha = head.into();
+                });
                 service.poll_once().await;
             }
             let told = sink.wakes();

@@ -313,8 +313,9 @@ mod tests {
         );
         let day = parse_when("2026-12-01").unwrap().with_timezone(&Local);
         assert_eq!(day.format("%Y-%m-%d").to_string(), "2026-12-01");
-        let age = Utc::now() - parse_when("7d").unwrap();
-        assert_eq!(age.num_days(), 7);
+        let before = Utc::now();
+        let parsed = parse_when("7d").unwrap() + Duration::days(7);
+        assert!((before..=Utc::now()).contains(&parsed));
         for bad in ["", "7", "d", "-7d", "7é", "99999999999999d", "yesterday"] {
             assert!(parse_when(bad).is_err(), "{bad}");
         }
