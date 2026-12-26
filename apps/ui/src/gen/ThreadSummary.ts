@@ -417,6 +417,14 @@ settled_at?: string,
  */
 unsettled_at?: string, 
 /**
+ * When the thread was archived; absent while it is not.
+ *
+ * Its `section` stays Settled, so a client that predates the archive
+ * lists it there. Every other client leaves it out of its lists and
+ * counts. A thread that is only settled never has it.
+ */
+archived_at?: string, 
+/**
  * When the thread was pinned.
  */
 pinned_at?: string, 

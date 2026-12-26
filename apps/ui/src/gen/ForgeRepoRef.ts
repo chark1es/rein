@@ -9,6 +9,8 @@ import type { ForgeKind } from "./ForgeKind";
  * derives the API URL from the forge kind. Azure DevOps keeps the
  * organization in `base_url` (`https://dev.azure.com/acme`) and uses `owner`
  * for the project, so [`ForgeRepoRef::web_url`] inserts the `/_git/` segment.
+ * Bitbucket Data Center keeps the path its server is mounted below in
+ * `base_url`, and `owner` is a project key, or `~user` for a personal project.
  */
 export type ForgeRepoRef = { 
 /**
@@ -20,7 +22,8 @@ forge: ForgeKind,
  */
 base_url: string, 
 /**
- * Owner, GitLab namespace, or Azure DevOps project.
+ * Owner, GitLab namespace, or Azure DevOps or Bitbucket Data Center
+ * project.
  */
 owner: string, 
 /**

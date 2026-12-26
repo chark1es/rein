@@ -45,7 +45,7 @@ install_command?: string,
  */
 sign_in_command: string, 
 /**
- * The vendor's page about running it over ACP.
+ * Documentation for the agent's supported protocol.
  */
 docs_url: string, 
 /**

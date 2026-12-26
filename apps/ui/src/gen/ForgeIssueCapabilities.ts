@@ -47,4 +47,9 @@ mentioning_filter: boolean,
 /**
  * Detail reports linked pull requests.
  */
-linked_pull_requests: boolean, };
+linked_pull_requests: boolean, 
+/**
+ * New issues can be filed. A daemon older than the field cannot file
+ * one, which is what its absence reads as.
+ */
+create: boolean, };

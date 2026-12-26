@@ -40,7 +40,8 @@ program: string,
  */
 args: Array<string>, 
 /**
- * The variables it is started with, as `NAME=value`.
+ * The variables it is started with, as `NAME=value`, or just `NAME` for
+ * a saved variable an update keeps without disclosing its value.
  */
 env: Array<string>, 
 /**

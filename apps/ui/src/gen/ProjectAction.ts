@@ -34,4 +34,13 @@ stop_on_settle: boolean,
 /**
  * A page the action serves, such as `http://localhost:3000`.
  */
-preview_url?: string, };
+preview_url?: string, 
+/**
+ * With `run_on_worktree_create`: the thread's first turn waits for this
+ * action to end (`"async": false` in the file, ADR-280).
+ */
+blocks_first_turn?: boolean, 
+/**
+ * Launching the action opens `preview_url` (ADR-280).
+ */
+auto_open_preview?: boolean, };

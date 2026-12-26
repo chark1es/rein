@@ -25,6 +25,9 @@ import type { EffectiveInstructions } from "./EffectiveInstructions";
 import type { FailoverOptions } from "./FailoverOptions";
 import type { FileEntry } from "./FileEntry";
 import type { ForgeAccount } from "./ForgeAccount";
+import type { ForgeArtifactChunk } from "./ForgeArtifactChunk";
+import type { ForgeArtifactContents } from "./ForgeArtifactContents";
+import type { ForgeArtifacts } from "./ForgeArtifacts";
 import type { ForgeCapabilities } from "./ForgeCapabilities";
 import type { ForgeCapabilityEntry } from "./ForgeCapabilityEntry";
 import type { ForgeChecks } from "./ForgeChecks";
@@ -36,17 +39,25 @@ import type { ForgeDeviceFlowStatus } from "./ForgeDeviceFlowStatus";
 import type { ForgeDiffPage } from "./ForgeDiffPage";
 import type { ForgeHandoff } from "./ForgeHandoff";
 import type { ForgeIssue } from "./ForgeIssue";
+import type { ForgeIssueCapabilities } from "./ForgeIssueCapabilities";
 import type { ForgeIssueComment } from "./ForgeIssueComment";
 import type { ForgeIssueCommentPage } from "./ForgeIssueCommentPage";
 import type { ForgeIssueSummary } from "./ForgeIssueSummary";
+import type { ForgePrActionOutcome } from "./ForgePrActionOutcome";
 import type { ForgePrActions } from "./ForgePrActions";
+import type { ForgePrChoices } from "./ForgePrChoices";
+import type { ForgePrLifecycle } from "./ForgePrLifecycle";
 import type { ForgePrNotice } from "./ForgePrNotice";
+import type { ForgePrReviewTools } from "./ForgePrReviewTools";
+import type { ForgePrStack } from "./ForgePrStack";
 import type { ForgePrSummary } from "./ForgePrSummary";
+import type { ForgePrWritten } from "./ForgePrWritten";
 import type { ForgePullRequest } from "./ForgePullRequest";
 import type { ForgeRemote } from "./ForgeRemote";
 import type { ForgeRepoInfo } from "./ForgeRepoInfo";
 import type { ForgeRepoRef } from "./ForgeRepoRef";
 import type { ForgeReviewComment } from "./ForgeReviewComment";
+import type { ForgeStackOutcome } from "./ForgeStackOutcome";
 import type { FsBranchList } from "./FsBranchList";
 import type { FsDeleteResult } from "./FsDeleteResult";
 import type { FsDiff } from "./FsDiff";
@@ -67,6 +78,7 @@ import type { HarnessCommand } from "./HarnessCommand";
 import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessSetupInfo } from "./HarnessSetupInfo";
 import type { HarnessVersionInfo } from "./HarnessVersionInfo";
+import type { HomeWidgetsView } from "./HomeWidgetsView";
 import type { HostId } from "./HostId";
 import type { HostLoad } from "./HostLoad";
 import type { HostSummary } from "./HostSummary";
@@ -76,6 +88,13 @@ import type { ImportScan } from "./ImportScan";
 import type { InstructionLayer } from "./InstructionLayer";
 import type { InstructionPutOutcome } from "./InstructionPutOutcome";
 import type { InstructionRevision } from "./InstructionRevision";
+import type { JiraAccount } from "./JiraAccount";
+import type { JiraIssue } from "./JiraIssue";
+import type { JiraIssueComment } from "./JiraIssueComment";
+import type { JiraIssueSummary } from "./JiraIssueSummary";
+import type { JiraIssueType } from "./JiraIssueType";
+import type { JiraProject } from "./JiraProject";
+import type { JiraProjectBinding } from "./JiraProjectBinding";
 import type { JournalSpace } from "./JournalSpace";
 import type { LimitsReport } from "./LimitsReport";
 import type { LinearAccount } from "./LinearAccount";
@@ -85,7 +104,10 @@ import type { LinearIssueSummary } from "./LinearIssueSummary";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LinearTeam } from "./LinearTeam";
 import type { LocalServersView } from "./LocalServersView";
+import type { LocalSpeechView } from "./LocalSpeechView";
 import type { MachineAppearance } from "./MachineAppearance";
+import type { MachineCapacity } from "./MachineCapacity";
+import type { ManagedPolicySummary } from "./ManagedPolicySummary";
 import type { McpAppDocument } from "./McpAppDocument";
 import type { McpAppToolInfo } from "./McpAppToolInfo";
 import type { McpImportPreview } from "./McpImportPreview";
@@ -124,6 +146,7 @@ import type { ProjectActionRun } from "./ProjectActionRun";
 import type { ProjectClone } from "./ProjectClone";
 import type { ProjectConfigDefaults } from "./ProjectConfigDefaults";
 import type { ProjectConfigView } from "./ProjectConfigView";
+import type { ProjectFoldersView } from "./ProjectFoldersView";
 import type { ProjectSettings } from "./ProjectSettings";
 import type { ProviderCatalogEntry } from "./ProviderCatalogEntry";
 import type { ProxyFailoverChoice } from "./ProxyFailoverChoice";
@@ -139,6 +162,7 @@ import type { ResumeSchedule } from "./ResumeSchedule";
 import type { RewindPlan } from "./RewindPlan";
 import type { RewindSettings } from "./RewindSettings";
 import type { RewoundPrompt } from "./RewoundPrompt";
+import type { SavedIssueFilter } from "./SavedIssueFilter";
 import type { ScheduleRun } from "./ScheduleRun";
 import type { ScheduleTask } from "./ScheduleTask";
 import type { ScheduleTaskId } from "./ScheduleTaskId";
@@ -146,6 +170,8 @@ import type { SecretReferenceCheck } from "./SecretReferenceCheck";
 import type { SecretsStatus } from "./SecretsStatus";
 import type { SelfUpdate } from "./SelfUpdate";
 import type { SeqEvent } from "./SeqEvent";
+import type { ServerBrowserTab } from "./ServerBrowserTab";
+import type { ServerBrowserView } from "./ServerBrowserView";
 import type { SkillConflict } from "./SkillConflict";
 import type { SkillDetail } from "./SkillDetail";
 import type { SkillDiff } from "./SkillDiff";
@@ -178,6 +204,7 @@ import type { UsagePrices } from "./UsagePrices";
 import type { UsageReport } from "./UsageReport";
 import type { VaultDraft } from "./VaultDraft";
 import type { VaultStatus } from "./VaultStatus";
+import type { VoiceWordsView } from "./VoiceWordsView";
 import type { WorkflowAsk } from "./WorkflowAsk";
 import type { WorkflowDefinition } from "./WorkflowDefinition";
 import type { WorkflowRunDetail } from "./WorkflowRunDetail";
@@ -245,7 +272,9 @@ daemon_timezone: string,
  * `ThreadLifecycleSettings`. `4` settles threads from their linked
  * pull requests' merges and closes, honouring `settle_on_merge`.
  * `5` makes `CreateThread` idempotent by its `start_id` and echoes
- * the id on the new thread's summary (ADR-062).
+ * the id on the new thread's summary (ADR-062). `6` adds
+ * `ArchiveThread`, `UnarchiveThread` and `MarkThreadUnread`, and
+ * `archived_at` on the summary (ADR-274).
  */
 thread_lifecycle?: number, 
 /**
@@ -405,11 +434,49 @@ daemon_boot_id?: string,
  */
 local_servers?: boolean, 
 /**
+ * Whether the daemon answers `HomeWidgets` requests (ADR-276). An
+ * older daemon omits it (`false`) and has no widgets to show.
+ */
+home_widgets?: boolean, 
+/**
+ * Whether the daemon answers `LocalSpeech` requests: speech models
+ * it downloads and runs itself. An older daemon omits it (`false`).
+ */
+local_speech?: boolean, 
+/**
+ * Whether the daemon answers `ProjectFolders` and reads the object
+ * form of `CreateThread.worktree` (ADR-278). An older daemon omits
+ * it (`false`); a client then offers the project's own folder only.
+ */
+project_folders?: boolean, 
+/**
+ * Whether the daemon answers `VoiceWords` (ADR-282). An older daemon
+ * omits it (`false`); a client then dictates without a project's
+ * spellings and offers no transcript cleanup.
+ */
+voice_words?: boolean, 
+/**
  * Whether the daemon answers `Browser` requests: the agent browser
  * setting and hosting agents' tabs (ADR-148). An older daemon omits
  * it (`false`); a client then says the computer needs an update.
  */
 browser_agent?: boolean, 
+/**
+ * Whether the daemon answers `ServerBrowser` requests: a browser on
+ * the computer itself (ADR-283). An older daemon omits it (`false`).
+ */
+server_browser?: boolean, 
+/**
+ * Whether the daemon takes `AppAppearance` requests, so its agents
+ * can read and change this app's theme and sidebar. An older daemon
+ * omits it (`false`), and an app offers it nothing.
+ */
+app_appearance?: boolean, 
+/**
+ * The administrator's policy this computer runs under. Absent on an
+ * unmanaged computer and from an older daemon.
+ */
+managed_policy?: ManagedPolicySummary, 
 /**
  * This machine's Labs → **Devices** switch, from a daemon that
  * answers `Devices` requests and sends `device_frame` binary frames
@@ -534,6 +601,14 @@ thread_tail?: boolean,
  * them.
  */
 idempotent_actions?: boolean, 
+/**
+ * Whether the daemon reads `SpawnSubagentRequest::launch`: a child's
+ * title, role, stricter mode, plan mode, configured agent and
+ * request id. An older daemon omits it (`false`) and would ignore
+ * the field, so the child would run with more than was asked for; a
+ * client never sends those choices there.
+ */
+subagent_launch?: boolean, 
 /**
  * Whether the daemon answers `ForgePrActions`, `ForgeActOnPr` and
  * `StartOnPullRequest` (ADR-266). An older daemon omits it, and a
@@ -721,7 +796,28 @@ prompt: RewoundPrompt, } | { "type": "rewind_plan",
 /**
  * The planned method and whether file restore is available.
  */
-plan: RewindPlan, } | { "type": "machine_appearance", 
+plan: RewindPlan, } | { "type": "home_widgets", 
+/**
+ * The whole list.
+ */
+view: HomeWidgetsView, } | { "type": "local_speech", 
+/**
+ * The models, the choice and any download.
+ */
+view: LocalSpeechView, } | { "type": "project_folders", 
+/**
+ * The whole list.
+ */
+view: ProjectFoldersView, } | { "type": "voice_words", 
+/**
+ * The words as they are now.
+ */
+view: VoiceWordsView, } | { "type": "machine_capacity", 
+/**
+ * The last sample; absent until the first one, or while the machine
+ * cannot be read.
+ */
+capacity?: MachineCapacity, } | { "type": "machine_appearance", 
 /**
  * What is saved now.
  */
@@ -1027,7 +1123,47 @@ checks: ForgeChecks, } | { "type": "forge_commits",
 /**
  * The commits, oldest first.
  */
-commits: ForgeCommits, } | { "type": "forge_comment_posted", 
+commits: ForgeCommits, } | { "type": "forge_pr_lifecycle", 
+/**
+ * The actions and their options.
+ */
+lifecycle: ForgePrLifecycle, } | { "type": "forge_pr_lifecycle_applied", 
+/**
+ * What it did.
+ */
+outcome: ForgePrActionOutcome, } | { "type": "forge_pr_review_tools", 
+/**
+ * Permissions, reactions, reviewers and verdicts.
+ */
+tools: ForgePrReviewTools, } | { "type": "forge_pr_choices", 
+/**
+ * The list that was asked for; the other one is empty.
+ */
+choices: ForgePrChoices, } | { "type": "forge_pr_written", 
+/**
+ * What the change did.
+ */
+written: ForgePrWritten, } | { "type": "forge_pr_artifacts", 
+/**
+ * The artifacts and their commit.
+ */
+artifacts: ForgeArtifacts, } | { "type": "forge_pr_artifact_contents", 
+/**
+ * The files.
+ */
+contents: ForgeArtifactContents, } | { "type": "forge_pr_artifact_chunk", 
+/**
+ * The part.
+ */
+chunk: ForgeArtifactChunk, } | { "type": "forge_pr_stack", 
+/**
+ * The stack.
+ */
+stack: ForgePrStack, } | { "type": "forge_pr_stack_changed", 
+/**
+ * What happened to each layer.
+ */
+outcome: ForgeStackOutcome, } | { "type": "forge_comment_posted", 
 /**
  * The new comment.
  */
@@ -1083,7 +1219,11 @@ page: ForgeIssueCommentPage, } | { "type": "forge_issue_comment_posted",
 /**
  * The new comment.
  */
-comment: ForgeIssueComment, } | { "type": "linear_accounts", 
+comment: ForgeIssueComment, } | { "type": "issue_filters", 
+/**
+ * Filters.
+ */
+filters: Array<SavedIssueFilter>, } | { "type": "linear_accounts", 
 /**
  * Connections, oldest first.
  */
@@ -1119,7 +1259,56 @@ read_only: boolean, } | { "type": "linear_issue_comment_posted",
 /**
  * The new comment.
  */
-comment: LinearIssueComment, } | { "type": "thread_issues", 
+comment: LinearIssueComment, } | { "type": "jira_accounts", 
+/**
+ * Connections, oldest first.
+ */
+accounts: Array<JiraAccount>, 
+/**
+ * What Jira's tracker can do.
+ */
+capabilities: ForgeIssueCapabilities, } | { "type": "jira_projects", 
+/**
+ * Projects, by key.
+ */
+projects: Array<JiraProject>, 
+/**
+ * The site has more projects than were read.
+ */
+has_more: boolean, } | { "type": "jira_project_bindings", 
+/**
+ * Bindings.
+ */
+bindings: Array<JiraProjectBinding>, } | { "type": "jira_issue_types", 
+/**
+ * Types, in Jira's order.
+ */
+types: Array<JiraIssueType>, } | { "type": "jira_issues", 
+/**
+ * Matching issues.
+ */
+issues: Array<JiraIssueSummary>, 
+/**
+ * Cursor for the next page.
+ */
+next_cursor: string | null, 
+/**
+ * The project is no longer on this computer, so writes are off.
+ */
+read_only: boolean, } | { "type": "jira_issue", 
+/**
+ * Detail.
+ */
+issue: JiraIssue, 
+/**
+ * The issue's Jira project is not attached to a project here, so
+ * writes are off.
+ */
+read_only: boolean, } | { "type": "jira_issue_comment_posted", 
+/**
+ * The new comment, with the visibility Jira confirmed.
+ */
+comment: JiraIssueComment, } | { "type": "thread_issues", 
 /**
  * Thread the links belong to.
  */
@@ -1785,7 +1974,19 @@ settings: PreviewTunnelSettings,
 /**
  * Whether this connection may change it.
  */
-editable: boolean, } | { "type": "browser_settings", 
+editable: boolean, } | { "type": "server_browser", 
+/**
+ * The browser as this connection sees it.
+ */
+view: ServerBrowserView, } | { "type": "server_browser_tab", 
+/**
+ * The tab, whose page may still be loading.
+ */
+tab: ServerBrowserTab, } | { "type": "server_browser_watch", 
+/**
+ * The binary stream id for this watch, unique on the connection.
+ */
+stream_id: number, } | { "type": "browser_settings", 
 /**
  * The setting.
  */

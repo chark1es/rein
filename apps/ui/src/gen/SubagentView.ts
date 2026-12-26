@@ -7,6 +7,7 @@ import type { SubagentContext } from "./SubagentContext";
 import type { SubagentCredential } from "./SubagentCredential";
 import type { SubagentId } from "./SubagentId";
 import type { SubagentIsolation } from "./SubagentIsolation";
+import type { SubagentLaunch } from "./SubagentLaunch";
 import type { SubagentNested } from "./SubagentNested";
 import type { SubagentProgress } from "./SubagentProgress";
 import type { SubagentRemote } from "./SubagentRemote";
@@ -114,4 +115,9 @@ remote?: SubagentRemote,
  * only carries the child's own change (a client keeps what it had). A
  * child on another computer reports these in `remote`.
  */
-nested?: SubagentNested, };
+nested?: SubagentNested, 
+/**
+ * What the caller chose for the child: title, role, limits and agent.
+ * Absent on a record from before rein took any of it.
+ */
+launch?: SubagentLaunch, };

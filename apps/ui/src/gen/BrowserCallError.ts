@@ -3,4 +3,4 @@
 /**
  * Why a browser call failed.
  */
-export type BrowserCallError = "no_tab" | "person_has_control" | "refused" | "unreachable" | "stale_element" | "failed";
+export type BrowserCallError = "no_tab" | "person_has_control" | "refused" | "unreachable" | "stale_element" | "dialog_open" | "timed_out" | "not_allowed" | "failed";

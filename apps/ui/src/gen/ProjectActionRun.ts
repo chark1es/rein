@@ -59,6 +59,10 @@ skipped?: ProjectActionSkip,
  */
 preview_url?: string, 
 /**
+ * The action asks for `preview_url` to open when it launches.
+ */
+open_preview?: boolean, 
+/**
  * The project whose approval the run needed (its main checkout), so a
  * client can say once for many threads that one file is not approved.
  */

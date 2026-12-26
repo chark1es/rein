@@ -8,14 +8,24 @@ export type BrowserRequest = { "type": "get_settings" } | { "type": "set_agent_a
 /**
  * The new setting.
  */
+enabled: boolean, } | { "type": "set_agent_scripts", 
+/**
+ * The new setting.
+ */
 enabled: boolean, } | { "type": "host", 
 /**
  * Whether it hosts.
  */
 enabled: boolean, 
 /**
- * Whether it answers `wait_for`, `press` and `scroll` (ADR-259). An
- * older app omits it (`false`) and is never sent them.
+ * The [`BROWSER_HOST_VERSION`] the app was made for. An app that
+ * leaves it out does version 1's operations only.
+ */
+version?: number, 
+/**
+ * Whether it answers `wait_for`, `press` and `scroll` with a
+ * `direction` (ADR-259), whatever its version. An older app omits it
+ * (`false`).
  */
 page_actions?: boolean, } | { "type": "reply", 
 /**

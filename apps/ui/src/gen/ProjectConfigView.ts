@@ -60,6 +60,12 @@ trust?: ProjectConfigTrust,
  */
 has_approvals?: boolean, 
 /**
+ * Whether the file's `worktree.create` and `worktree.remove` may run.
+ * Kept apart from `trust`: an app that does not know these commands can
+ * approve the file without ever showing them (ADR-280).
+ */
+worktree_commands_approved?: boolean, 
+/**
  * The project's overrides on this computer.
  */
 overrides: ProjectConfigOverrides, 

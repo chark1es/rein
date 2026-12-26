@@ -46,8 +46,8 @@ diff_pagination: boolean,
 graphql: boolean, 
 /**
  * Failed checks can be re-run through the API (GitHub check suites, GitLab
- * pipelines). Gitea, Forgejo, Bitbucket Cloud and Azure DevOps expose no
- * equivalent for the PR surface.
+ * pipelines). The other forges expose no equivalent for the PR surface,
+ * or rein does not use it yet.
  */
 rerun_checks: boolean, 
 /**
@@ -56,6 +56,24 @@ rerun_checks: boolean,
  * to stay inside the rate limit.
  */
 conditional_poll: boolean, 
+/**
+ * Pull requests can be merged, closed and changed. What works for one
+ * pull request comes from `ForgeGetPrLifecycle`. A daemon built before
+ * that request omits this, and a client then never sends it.
+ */
+pull_request_actions?: boolean, 
+/**
+ * A pull request's text, comments, reactions, reviewers and labels can be
+ * changed and reviews submitted. What works for one pull request comes
+ * from `ForgeGetPrReviewTools`. A daemon built before that request omits
+ * this, and a client then never sends it.
+ */
+pull_request_review?: boolean, 
+/**
+ * CI artifacts of a pull request can be listed and opened. A daemon built
+ * before those requests omits this, and a client then never sends them.
+ */
+pull_request_artifacts?: boolean, 
 /**
  * What this forge's issue tracker can do. `read: false` hides Issues for
  * the account; the rest hides actions that would not work.

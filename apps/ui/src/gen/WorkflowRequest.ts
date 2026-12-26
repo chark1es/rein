@@ -17,7 +17,15 @@ workflow?: string | null,
 /**
  * At most this many finished runs, up to [`WORKFLOW_RUNS_PAGE_MAX`].
  */
-limit?: number | null, } | { "type": "run", 
+limit?: number | null, 
+/**
+ * Only runs that carry every one of these tags.
+ */
+tags?: Array<string>, 
+/**
+ * Only runs with exactly this subject.
+ */
+subject?: string | null, } | { "type": "run", 
 /**
  * The run.
  */
@@ -30,7 +38,20 @@ workflow: string,
  * Form values by field name. Values are data: they reach a shell
  * step only as environment variables or standard input.
  */
-payload: { [key in string]?: string }, } | { "type": "answer", 
+payload: { [key in string]?: string }, 
+/**
+ * Tags on top of the definition's, up to [`WORKFLOW_TAGS_MAX`].
+ */
+tags?: Array<string>, 
+/**
+ * What the run is about, in place of the definition's `subject`.
+ */
+subject?: string | null, 
+/**
+ * The sender's own key for this start. The same key for the same
+ * workflow answers with the run it already started.
+ */
+idempotency_key?: string | null, } | { "type": "answer", 
 /**
  * The run.
  */
@@ -42,7 +63,25 @@ step_id: string,
 /**
  * One of the step's choices.
  */
-choice: string, } | { "type": "cancel", 
+choice: string, } | { "type": "signal", 
+/**
+ * The run.
+ */
+run_id: WorkflowRunId, 
+/**
+ * The signal's name.
+ */
+name: string, 
+/**
+ * The signal's fields. They are checked against the types the
+ * definition gives.
+ */
+payload: Record<string, unknown>, 
+/**
+ * The sender's own id for this signal. Sending the same id again
+ * changes nothing.
+ */
+signal_id?: string | null, } | { "type": "cancel", 
 /**
  * The run.
  */

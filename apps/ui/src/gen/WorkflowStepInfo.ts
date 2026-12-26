@@ -21,4 +21,8 @@ summary: string,
 /**
  * Whether it carries an `if` condition.
  */
-conditional: boolean, };
+conditional: boolean, 
+/**
+ * How often the step may run in all, when it retries on its own.
+ */
+attempts?: number, };
