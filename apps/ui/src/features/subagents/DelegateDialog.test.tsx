@@ -14,6 +14,7 @@ const mock = vi.hoisted(() => {
   const subagents = {
     delegateOpen: true,
     spawning: false,
+    error: null as string | null,
   };
   const projects: { byMachine: Record<string, unknown> } = { byMachine: {} };
   const request = vi.fn();
@@ -95,6 +96,8 @@ describe("DelegateDialog draft", () => {
     mock.projects.byMachine = {};
     mock.subagents.delegateOpen = true;
     mock.subagents.spawning = false;
+    mock.subagents.error = null;
+    mock.closeDelegate.mockReset();
   });
 
   afterEach(() => {
@@ -414,6 +417,21 @@ describe("DelegateDialog draft", () => {
     const permissions = document.querySelector("[data-delegate-permissions]");
     expect(permissions?.textContent).toContain("Inherited from this thread · Auto-accept edits");
     expect(screen.queryByRole("combobox", { name: /Permissions/ })).toBeNull();
+  });
+
+  it("says in the dialog why the subagent was refused, and keeps the draft", async () => {
+    const refusal = "This thread has 2 subagents at work, and this computer allows 2 at once.";
+    mock.spawnSubagent.mockImplementation(async () => {
+      mock.subagents.error = refusal;
+      return false;
+    });
+    render(<DelegateDialog thread={thread()} />);
+    const task = await screen.findByRole("textbox", { name: "Task" });
+    fireEvent.change(task, { target: { value: "Review the diff" } });
+    fireEvent.keyDown(task, { key: "Enter", metaKey: true });
+    expect((await screen.findByRole("alert")).textContent).toBe(refusal);
+    expect((task as HTMLTextAreaElement).value).toBe("Review the diff");
+    expect(mock.closeDelegate).not.toHaveBeenCalled();
   });
 
   it("keeps the task, summary and budget when the parent summary refreshes", () => {

@@ -66,6 +66,14 @@ impl ToolProvider for SubagentProvider {
     }
 
     async fn list_tools(&self, scope: &McpScope) -> Vec<ToolDefinition> {
+        let at_once = match self.manager().inner.active_limit().await {
+            Some(limit) => format!(
+                " This computer limits how many subagents a thread may have at work at once: {limit} \
+                 when this list was made; subagent_capabilities says the limit now. At the limit, \
+                 wait for one with get_subagent_result before you start another."
+            ),
+            None => String::new(),
+        };
         // Delegation only makes sense for a thread-scoped harness session;
         // a CLI client testing tools can still see the definitions.
         let _ = scope;
@@ -106,13 +114,15 @@ impl ToolProvider for SubagentProvider {
             ),
             tool(
                 "spawn_subagent",
-                "Start one child agent with only `task`; it does not see this conversation. \
-                 Choose its harness, model, effort, fast tier, computer and isolation, or leave \
-                 them out for the defaults; call subagent_capabilities first for anything other \
-                 than your own harness and model. Separate checkout per child: \
-                 isolation 'worktree'. It runs in this thread's permission mode, and its \
-                 approvals appear on this thread. Returns at once with the subagent id; \
-                 get_subagent_result waits for its result.",
+                &format!(
+                    "Start one child agent with only `task`; it does not see this conversation. \
+                     Choose its harness, model, effort, fast tier, computer and isolation, or leave \
+                     them out for the defaults; call subagent_capabilities first for anything other \
+                     than your own harness and model. Separate checkout per child: \
+                     isolation 'worktree'. It runs in this thread's permission mode, and its \
+                     approvals appear on this thread. Returns at once with the subagent id; \
+                     get_subagent_result waits for its result.{at_once}"
+                ),
                 json!({
                     "type": "object",
                     "properties": {
@@ -288,7 +298,10 @@ impl ToolProvider for SubagentProvider {
                         "host": meta.host,
                     })
                 });
+                let (limit, active) = self.manager().inner.active_places(&parent).await;
                 let structured = json!({
+                    "max_active_subagents": limit,
+                    "active_subagents": active,
                     "parent": parent_json,
                     "runtime_mode": parent_meta.as_ref().map(|meta| meta.runtime_mode),
                     "computers": computers,
@@ -300,6 +313,13 @@ impl ToolProvider for SubagentProvider {
                         .map(|meta| format!("{:?}", meta.runtime_mode))
                         .unwrap_or_else(|| "unknown".into())
                 )];
+                if let Some(limit) = limit {
+                    lines.push(format!(
+                        "This thread may have {} at work at once, on all computers together; \
+                         {active} at work now.",
+                        super::limit::subagents(limit.into())
+                    ));
+                }
                 for computer in &computers {
                     let place = if computer.here {
                         "this computer".to_owned()
@@ -650,6 +670,14 @@ fn not_found(id: &SubagentId) -> ToolError {
 }
 
 fn to_tool_error(error: SubagentError) -> ToolError {
+    if let SubagentError::AtLimit { limit, active } = error {
+        return ToolError::invalid(format!(
+            "nothing was started: this thread has {} at work and this computer allows {limit} at \
+             once. Wait for one to finish with get_subagent_result (list_subagents lists them), \
+             then try again",
+            super::limit::subagents(active)
+        ));
+    }
     ToolError::invalid(format!("{error}; {}", error.hint()))
 }
 

@@ -562,8 +562,12 @@ impl Inner {
             }),
             nested: None,
         };
+        let limit = self.active_limit().await;
         {
             let mut records = self.records.lock().await;
+            // This computer decides how many its threads run at once, wherever
+            // they run (ADR-273). The record takes the place under this lock.
+            self.check_place(&records, &request.parent_thread, limit)?;
             records.insert(
                 subagent_id.as_str().to_owned(),
                 Record {
@@ -782,10 +786,11 @@ impl Inner {
         message: String,
         authority: super::followup::RunAuthority,
     ) -> Result<SubagentView, SubagentError> {
+        let limit = self.active_limit().await;
         let (host, name, previous) = {
             let mut records = self.records.lock().await;
             let record = records
-                .get_mut(id.as_str())
+                .get(id.as_str())
                 .ok_or_else(|| SubagentError::NotFound(format!("subagent {id} does not exist")))?;
             let name = record
                 .view
@@ -805,7 +810,11 @@ impl Inner {
                      back"
                 )));
             }
+            // The new run takes its place under this lock (ADR-273); a rollback
+            // below gives it back with the earlier record.
+            self.check_place(&records, &record.view.parent_thread_id, limit)?;
             let previous = record.clone();
+            let record = records.get_mut(id.as_str()).expect("read above");
             // A rollback below puts the earlier record back, flags and all.
             record.replace_remote_run(authority.grant.as_ref());
             self.followers.starting().insert(id.clone());

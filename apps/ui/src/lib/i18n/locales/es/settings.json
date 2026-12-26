@@ -394,6 +394,14 @@
       "done": "Listo. El archivo del historial ocupa ahora {{size}}.",
       "failed": "No ha funcionado, y el historial sigue igual: {{reason}}"
     },
+    "subagents": {
+      "title": "Subagentes",
+      "limit": "Limitar los subagentes por hilo",
+      "limitHint": "Al llegar al límite, un hilo no puede iniciar otro subagente hasta que termine uno. Los que se ejecutan en otro equipo también cuentan. Los subagentes que un agente ejecuta dentro de sí mismo, como la herramienta Task de Claude Code, no se limitan.",
+      "count": "Subagentes a la vez",
+      "countHint": "De 1 a {{max}} por hilo. Un subagente que inicia los suyos lleva su propia cuenta. Bajar el límite no detiene los que ya se ejecutan.",
+      "updateDaemon": "Actualiza rein en este equipo para limitar los subagentes."
+    },
     "suggestions": {
       "title": "Sugerencias",
       "suggest": "Sugerir la siguiente indicación",

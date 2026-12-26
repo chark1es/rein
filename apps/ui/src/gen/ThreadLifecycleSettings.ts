@@ -70,4 +70,13 @@ suggest_next_prompt?: boolean,
  * WSL), omits it, and a client then offers no switch. A save that leaves
  * it out keeps the stored value, like `suggest_next_prompt`.
  */
-keep_awake?: boolean, };
+keep_awake?: boolean, 
+/**
+ * The most subagents one thread may have at work at once (ADR-273), 1 to
+ * [`MAX_ACTIVE_SUBAGENTS`]; `0` is no limit, the default. It counts a
+ * thread's own direct children, on whatever computer they run.
+ * The daemon always answers with it; an older daemon omits it, and a
+ * client then offers no control. A save that leaves it out keeps the
+ * stored value, like `suggest_next_prompt`.
+ */
+max_active_subagents?: number, };

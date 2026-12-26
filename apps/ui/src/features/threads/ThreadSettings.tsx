@@ -9,8 +9,10 @@ import {
   AUTO_SETTLE_DEFAULT_DAYS,
   AUTO_SETTLE_MAX_DAYS,
   AUTO_SETTLE_MIN_DAYS,
-  clampAutoSettleDays,
   lifecycleResource,
+  SUBAGENT_LIMIT_DEFAULT,
+  SUBAGENT_LIMIT_MAX,
+  wholeWithin,
 } from "@/features/threads/lifecycleSettings";
 import {
   setConfirmUnpin,
@@ -68,30 +70,38 @@ export function NewThreadDefaults() {
   );
 }
 
-/** The 1–90 day field. It saves on Enter or when it loses focus, as T3's does. */
-function AutoSettleDays({
-  days,
+/** A whole-number field. It saves on Enter or when it loses focus, as T3's day count does. */
+function CountField({
+  value,
+  min,
+  max,
   mixed,
   disabled,
+  label,
+  unit,
   onCommit,
 }: {
-  days: number;
-  /** The computers in scope keep different day counts: the field starts empty. */
+  value: number;
+  min: number;
+  max: number;
+  /** The computers in scope keep different counts: the field starts empty. */
   mixed: boolean;
   disabled: boolean;
-  onCommit: (days: number) => void;
+  label: string;
+  /** The word after the field, for the count typed so far. */
+  unit?: (count: number) => string;
+  onCommit: (count: number) => void;
 }) {
-  const { t } = useTranslation("settings");
-  const shown = mixed ? "" : String(days);
+  const shown = mixed ? "" : String(value);
   const [text, setText] = useState(shown);
   useEffect(() => setText(shown), [shown]);
   const commit = () => {
-    const next = clampAutoSettleDays(Number(text));
+    const next = wholeWithin(Number(text), min, max);
     if (text === "" || next === null) {
       setText(shown);
       return;
     }
-    if (mixed || next !== days) onCommit(next);
+    if (mixed || next !== value) onCommit(next);
   };
   return (
     <>
@@ -100,12 +110,12 @@ function AutoSettleDays({
         className="q-input q-num q-input-num"
         type="number"
         inputMode="numeric"
-        min={AUTO_SETTLE_MIN_DAYS}
-        max={AUTO_SETTLE_MAX_DAYS}
+        min={min}
+        max={max}
         step={1}
         value={text}
         disabled={disabled}
-        aria-label={t("threads.autoSettle.days")}
+        aria-label={label}
         onChange={(event) => setText(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => {
@@ -115,9 +125,11 @@ function AutoSettleDays({
           }
         }}
       />
-      <span className="q-faint" style={{ fontSize: 12 }}>
-        {t("threads.autoSettle.daysUnit", { count: clampAutoSettleDays(Number(text)) ?? days })}
-      </span>
+      {unit ? (
+        <span className="q-faint" style={{ fontSize: 12 }}>
+          {unit(wholeWithin(Number(text), min, max) ?? value)}
+        </span>
+      ) : null}
     </>
   );
 }
@@ -137,6 +149,10 @@ const SUGGEST_FIELD: FieldSpec<ThreadLifecycleSettings> = {
 /** Keep awake: a daemon that can do it where it runs sends the value (ADR-262). */
 const AWAKE_FIELD: FieldSpec<ThreadLifecycleSettings> = {
   present: (value) => value.keep_awake !== undefined,
+};
+/** The subagent limit: a daemon that enforces it sends the value (ADR-273). */
+const SUBAGENTS_FIELD: FieldSpec<ThreadLifecycleSettings> = {
+  present: (value) => value.max_active_subagents !== undefined,
 };
 
 /**
@@ -221,8 +237,12 @@ export function AutoSettleSettings() {
               <div className="s">{t("threads.autoSettle.daysHint")}</div>
             </div>
             <div className="ctl">
-              <AutoSettleDays
-                days={days ?? AUTO_SETTLE_DEFAULT_DAYS}
+              <CountField
+                value={days ?? AUTO_SETTLE_DEFAULT_DAYS}
+                min={AUTO_SETTLE_MIN_DAYS}
+                max={AUTO_SETTLE_MAX_DAYS}
+                label={t("threads.autoSettle.days")}
+                unit={(count) => t("threads.autoSettle.daysUnit", { count })}
                 mixed={mixed((value) => value.auto_settle_after_days)}
                 disabled={saving}
                 onCommit={(next) => void save({ auto_settle_after_days: next })}
@@ -361,6 +381,73 @@ export function KeepAwakeSettings() {
           })}
         </p>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * Settings → Threads → Subagents (ADR-273): how many subagents each thread may
+ * have at work at once. The daemon refuses the start past it, so the limit is
+ * per computer; one that sends no value predates it and is named instead.
+ */
+export function SubagentLimitSettings() {
+  const { t } = useTranslation("settings");
+  const limited = useScopedSettings(lifecycleResource, SUBAGENTS_FIELD);
+  const { value: settings, saving, mixed, writable, targets, skipped } = limited;
+  if (writable.length === 0) return null;
+  if (targets.length === 0) {
+    return (
+      <div className="q-group">
+        <h2>{t("threads.subagents.title")}</h2>
+        <p className="q-field-note">{t("threads.subagents.updateDaemon")}</p>
+      </div>
+    );
+  }
+  // The auto-settle group above shows the loading and error states the groups share.
+  if (!settings) return null;
+  // 0 is no limit.
+  const limit = settings.max_active_subagents ?? 0;
+  const switchMixed = mixed((value) => (value.max_active_subagents ?? 0) > 0);
+  return (
+    <div className="q-group">
+      <h2>{t("threads.subagents.title")}</h2>
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("threads.subagents.limit")}</div>
+          <div className="s">{t("threads.subagents.limitHint")}</div>
+        </div>
+        <div className="ctl">
+          <ScopedSwitch
+            checked={limit > 0}
+            mixed={switchMixed}
+            label={t("threads.subagents.limit")}
+            disabled={saving}
+            onChange={(on) =>
+              void limited.save({ max_active_subagents: on ? limit || SUBAGENT_LIMIT_DEFAULT : 0 })
+            }
+          />
+        </div>
+      </div>
+      {limit > 0 || switchMixed ? (
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("threads.subagents.count")}</div>
+            <div className="s">{t("threads.subagents.countHint", { max: SUBAGENT_LIMIT_MAX })}</div>
+          </div>
+          <div className="ctl">
+            <CountField
+              value={limit || SUBAGENT_LIMIT_DEFAULT}
+              min={1}
+              max={SUBAGENT_LIMIT_MAX}
+              mixed={mixed((value) => value.max_active_subagents)}
+              disabled={saving}
+              label={t("threads.subagents.count")}
+              onCommit={(next) => void limited.save({ max_active_subagents: next })}
+            />
+          </div>
+        </div>
+      ) : null}
+      <OutdatedNote computers={skipped} />
     </div>
   );
 }

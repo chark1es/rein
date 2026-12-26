@@ -44,10 +44,7 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
-import {
-  clampAutoSettleDays,
-  resetLifecycleSettingsForTests,
-} from "@/features/threads/lifecycleSettings";
+import { resetLifecycleSettingsForTests, wholeWithin } from "@/features/threads/lifecycleSettings";
 import { coerceThreadSettings, getThreadSettings, setGroupByProject } from "./settings";
 import {
   AutoSettleSettings,
@@ -55,6 +52,7 @@ import {
   KeepAwakeSettings,
   RestartSettings,
   SidebarThreadSettings,
+  SubagentLimitSettings,
   SuggestionSettings,
 } from "./ThreadSettings";
 
@@ -260,10 +258,10 @@ describe("per-device thread settings", () => {
   });
 
   it("clamps typed day counts to whole days in range", () => {
-    expect(clampAutoSettleDays(0)).toBeNull();
-    expect(clampAutoSettleDays(91)).toBeNull();
-    expect(clampAutoSettleDays(2.4)).toBe(2);
-    expect(clampAutoSettleDays(Number.NaN)).toBeNull();
+    expect(wholeWithin(0, 1, 90)).toBeNull();
+    expect(wholeWithin(91, 1, 90)).toBeNull();
+    expect(wholeWithin(2.4, 1, 90)).toBe(2);
+    expect(wholeWithin(Number.NaN, 1, 90)).toBeNull();
   });
 });
 
@@ -321,6 +319,43 @@ describe("Settings → Threads → Sleep", () => {
     });
     await waitFor(() => expect(sent().at(-1)?.keep_awake).toBe(false));
     expect(toggle.getAttribute("aria-checked")).toBe("false");
+  });
+});
+
+describe("Settings → Threads → Subagents", () => {
+  it("offers no control where the daemon predates the limit", async () => {
+    render(<SubagentLimitSettings />);
+    expect(await screen.findByText(/^Update rein on this computer to limit/)).toBeTruthy();
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+  });
+
+  it("starts without a limit, saves one, and turns it off again", async () => {
+    stored = { ...stored, max_active_subagents: 0 };
+    render(<SubagentLimitSettings />);
+    const toggle = await screen.findByRole("switch", { name: "Limit subagents per thread" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    await waitFor(() => expect(sent().at(-1)?.max_active_subagents).toBe(4));
+
+    const count = await screen.findByRole("spinbutton", { name: "Subagents at once" });
+    fireEvent.change(count, { target: { value: "2" } });
+    await act(async () => {
+      fireEvent.blur(count);
+    });
+    await waitFor(() => expect(sent().at(-1)?.max_active_subagents).toBe(2));
+    // Outside the range nothing is saved, and the field goes back.
+    fireEvent.change(count, { target: { value: "51" } });
+    fireEvent.blur(count);
+    expect((count as HTMLInputElement).value).toBe("2");
+
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    await waitFor(() => expect(sent().at(-1)?.max_active_subagents).toBe(0));
   });
 });
 

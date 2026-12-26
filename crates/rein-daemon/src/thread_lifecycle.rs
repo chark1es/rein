@@ -122,8 +122,9 @@ impl ThreadLifecycleSettingsStore {
     ) -> Result<ThreadLifecycleSettings, String> {
         if !settings.is_valid() {
             return Err(
-                "auto-settle days must be between 1 and 90, or Never, and there may be at most \
-                 8 snooze options, each 1 minute to 30 days or a time from 00:00 to 23:59"
+                "auto-settle days must be between 1 and 90, or Never, there may be at most \
+                 8 snooze options, each 1 minute to 30 days or a time from 00:00 to 23:59, and \
+                 the subagent limit must be between 1 and 50, or 0 for none"
                     .into(),
             );
         }
@@ -250,7 +251,8 @@ fn salvage(bytes: &[u8]) -> ThreadLifecycleSettings {
 /// `settings` with what it left out filled in: its snooze options and
 /// **Suggest next prompt** are the ones it carries, else `previous`'s, else
 /// the defaults (T3's snooze options; suggestions on), and so is keeping the
-/// computer awake (ADR-262; on), and the Thread groups
+/// computer awake (ADR-262; on) and the subagent limit
+/// (ADR-273; none), and the Thread groups
 /// switch is its own, else `previous`'s, else off (ADR-145). A stored file
 /// from before any of them has none, and so does a save from an older client.
 fn with_stored_defaults(
@@ -273,6 +275,10 @@ fn with_stored_defaults(
     }
     if settings.keep_awake.is_none() {
         settings.keep_awake = Some(previous.is_none_or(ThreadLifecycleSettings::keeps_awake));
+    }
+    if settings.max_active_subagents.is_none() {
+        settings.max_active_subagents =
+            Some(previous.and_then(|s| s.max_active_subagents).unwrap_or(0));
     }
     if settings.thread_moves.is_none() {
         settings.thread_moves = Some(previous.and_then(|s| s.thread_moves) == Some(true));
@@ -910,6 +916,7 @@ mod tests {
             thread_moves: Some(false),
             suggest_next_prompt: Some(false),
             keep_awake: Some(false),
+            max_active_subagents: Some(3),
         };
         store.set(never.clone()).await.unwrap();
         assert!(
@@ -966,6 +973,34 @@ mod tests {
         assert_eq!(store.set(legacy).await.unwrap().keep_awake, Some(false));
         let reloaded = ThreadLifecycleSettingsStore::load(path).await;
         assert!(!reloaded.get().await.keeps_awake());
+    }
+
+    /// The subagent limit (ADR-273) is none until the person sets one, and a
+    /// client that predates it never takes it away.
+    #[tokio::test]
+    async fn an_older_save_keeps_the_subagent_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thread-lifecycle.json");
+        let older =
+            r#"{"auto_settle_after_days":14,"settle_on_merge":true,"keep_pull_requests":false}"#;
+        std::fs::write(&path, older).unwrap();
+        let store = ThreadLifecycleSettingsStore::load(path.clone()).await;
+        assert_eq!(store.get().await.max_active_subagents, Some(0));
+        assert_eq!(store.get().await.active_subagent_limit(), None);
+        let limited = |limit| ThreadLifecycleSettings {
+            max_active_subagents: Some(limit),
+            ..ThreadLifecycleSettings::default()
+        };
+        store.set(limited(2)).await.unwrap();
+        assert!(store.set(limited(51)).await.is_err());
+        let legacy: ThreadLifecycleSettings = serde_json::from_str(older).unwrap();
+        assert_eq!(legacy.max_active_subagents, None);
+        store.set(legacy).await.unwrap();
+        let reloaded = ThreadLifecycleSettingsStore::load(path).await;
+        assert_eq!(reloaded.get().await.active_subagent_limit(), Some(2));
+        // Only a save that says so ends it.
+        store.set(limited(0)).await.unwrap();
+        assert_eq!(store.get().await.active_subagent_limit(), None);
     }
 
     /// A save from a client that predates **Suggest next prompt** leaves it

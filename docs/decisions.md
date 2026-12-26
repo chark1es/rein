@@ -21036,3 +21036,48 @@ behind a sanitizer, as t3code does (ADR-128); drawing in the daemon (an older on
 is the device's); an error message above a block that failed (noise in the reply).
 
 **Follow-ups.** Opening a diagram in the image viewer, which today shows only files the daemon holds.
+
+## ADR-273: A computer can limit how many subagents a thread runs at once
+
+**Status:** Accepted (2026-12-26). Extends ADR-039 (delegation policy is the daemon's), ADR-157 (children on
+other computers) and ADR-250 (when a run ends).
+
+**Problem.** Depth and budgets bound each child, but nothing bounded how many run side by side. An agent
+that fans out can fill a computer's memory or a plan's usage limit in one turn.
+
+### Decision
+
+- **The setting is `ThreadLifecycleSettings::max_active_subagents`**, per computer, 1 to 50, and `0` for no
+  limit, the default. `0` and not a missing value, because a missing one already means "a client that
+  does not know this setting": such a save keeps the stored limit, and a daemon that sends none gets no
+  control in the app. It is in the settings file, so there is no migration.
+- **The supervisor's records are the count.** A thread's direct children whose run has not ended: starting,
+  running, awaiting approval, waiting for work (ADR-250), paused on a usage limit, and restored to go on
+  after a restart. No second counter exists that could drift from them. A child that runs here for another
+  computer is not counted here; that computer's record of it is.
+- **Check and reserve under the records' lock.** A child on another computer has its record, and so its
+  place, before anything is sent. A local start makes a checkout first, and a follow-up may check a branch
+  out again, so those hold a place in the meantime. It is given back when it is dropped, so no failure path
+  can forget it, and it passes to the record under the same lock.
+- **A start runs apart from the call that asked for it.** A tool call dropped midway (a Stop, a lost
+  connection) could leave a record that never starts, which would now hold a place. The start runs to its
+  end, and a new child nobody was told of is stopped.
+- **Every start goes through it:** the agent's tool, the Delegate dialog and follow-ups, local and remote.
+  A message to a child that works is not a start. A restored child is not one either, so it is counted and
+  never refused.
+- **Refuse, never queue.** The agent gets the limit, the count and the tool to wait with; it can plan better
+  than a queue it cannot see. `spawn_subagent`'s description names the limit, with a pointer to
+  `subagent_capabilities` for the value now, because harnesses keep the tool list of their session's start.
+- **The dialog says why.** A refused Delegate shows its reason beside the button. The toast stays for a
+  dialog that was closed meanwhile.
+
+### Consequences
+
+- Subagents a harness runs inside itself are out of reach. The setting's help text says so.
+- A turn a person starts by typing in a finished child's own thread is not a subagent run: its record stays
+  finished, so it is neither counted nor refused.
+- When a link drops while a child starts on another computer, its record holds the place until that computer
+  says whether it started.
+
+**Rejected.** A limit for the whole computer (one busy thread would starve the others); a queue at the
+limit; counting grandchildren (a parent cannot see or end them); a per-thread setting (nobody asked for one).

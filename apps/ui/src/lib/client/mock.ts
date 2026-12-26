@@ -93,6 +93,7 @@ import type {
   TerminalShell,
   TextGenerationSettings,
   ThreadGoal,
+  ThreadId,
   ThreadLifecycleSettings,
   ThreadOrderKey,
   ThreadSection,
@@ -2702,6 +2703,7 @@ class MockDaemon {
     keep_pull_requests: false,
     suggest_next_prompt: true,
     keep_awake: true,
+    max_active_subagents: 0,
     snooze_presets: [
       { kind: "after", minutes: 60 },
       { kind: "after", minutes: 180 },
@@ -3739,6 +3741,8 @@ class MockDaemon {
           suggest_next_prompt:
             body.settings.suggest_next_prompt ?? this.lifecycleSettings.suggest_next_prompt ?? true,
           keep_awake: body.settings.keep_awake ?? this.lifecycleSettings.keep_awake ?? true,
+          max_active_subagents:
+            body.settings.max_active_subagents ?? this.lifecycleSettings.max_active_subagents ?? 0,
         };
         this.ok(frame.id, { type: "thread_lifecycle_settings", settings: this.lifecycleSettings });
         // Turning suggestions off takes every offered one down (ADR-143).
@@ -4739,6 +4743,7 @@ class MockDaemon {
             this.err(frame.id, "conflict", "The subagent is still working.", null);
             return;
           }
+          if (this.refusedAtSubagentLimit(frame.id, current.parent_thread_id)) return;
           const next: SubagentView = {
             ...current,
             state: "starting",
@@ -4760,6 +4765,7 @@ class MockDaemon {
           this.advanceSubagent(next.subagent_id);
           return;
         }
+        if (this.refusedAtSubagentLimit(frame.id, request.request.parent_thread)) return;
         const parent = this.threads.get(request.request.parent_thread);
         const task = request.request.task.trim() || "Untitled delegation";
         const view = makeSubagent({
@@ -8395,6 +8401,24 @@ class MockDaemon {
         finished_at: iso(),
       });
     });
+  }
+
+  /** Refuses one more subagent of a thread at the limit (ADR-273), as the daemon does. */
+  private refusedAtSubagentLimit(id: number, parent: ThreadId): boolean {
+    const limit = this.lifecycleSettings.max_active_subagents ?? 0;
+    const active = [...this.subagents.values()].filter(
+      (view) =>
+        view.parent_thread_id === parent &&
+        !["completed", "failed", "cancelled", "budget_exceeded"].includes(view.state),
+    ).length;
+    if (limit === 0 || active < limit) return false;
+    this.err(
+      id,
+      "conflict",
+      `This thread has ${active} subagent${active === 1 ? "" : "s"} at work, and this computer allows ${limit} at once. Wait for one to finish or stop one, then try again. The limit is in Settings, under Threads.`,
+      "Wait for one to finish or stop one, then try again",
+    );
+    return true;
   }
 
   private err(id: number, code: ProtoError["code"], message: string, hint: string | null): void {

@@ -90,6 +90,7 @@ import {
   NewThreadDefaults,
   RestartSettings,
   SidebarThreadSettings,
+  SubagentLimitSettings,
   SuggestionSettings,
 } from "@/features/threads/ThreadSettings";
 import { AboutSettings } from "@/features/updates/AboutSettings";
@@ -1211,6 +1212,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
       <RestartSettings />
       <KeepAwakeSettings />
       <HistorySpaceSettings />
+      <SubagentLimitSettings />
       <SuggestionSettings />
       <SnoozeOptionsSettings />
       <SidebarThreadSettings />
