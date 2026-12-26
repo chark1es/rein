@@ -459,12 +459,15 @@ fn layer(marks: &Marks, index: usize) -> bool {
     }
 }
 
+/// Formats a marked run for the target syntax, given its nesting level and inner text.
+type WrapRun<'a> = dyn Fn(usize, &Marks, &str, &[Inline]) -> String + 'a;
+
 /// Writes a line with each run of a mark wrapped once, whatever its pieces.
 fn nested(
     inlines: &[Inline],
     index: usize,
     leaf: &dyn Fn(&Inline) -> String,
-    wrap: &dyn Fn(usize, &Marks, &str, &[Inline]) -> String,
+    wrap: &WrapRun<'_>,
 ) -> String {
     if index == LAYERS {
         return inlines.iter().map(leaf).collect();
