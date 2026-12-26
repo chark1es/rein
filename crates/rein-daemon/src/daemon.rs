@@ -559,6 +559,7 @@ impl DaemonBuilder {
         // What an older version left to tell whose a worktree is by. Interrupted
         // rewinds, watches, scheduled tasks and queued messages all ask.
         crate::worktrees::tell_older_threads(&manager, &self.config.data_dir).await;
+        crate::worktrees::sweep_unfinished_creates(&manager, &self.config.data_dir).await;
 
         // File restore is a Labs feature, off by default. The store owns the
         // machine-wide choice; the manager enforces it and advertises it in

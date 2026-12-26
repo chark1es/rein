@@ -45,7 +45,7 @@ impl WorktreeCreator {
         let admission = self.admit()?;
         let running = self.pending.running();
         let cancel = running.cancel.clone();
-        let project_config = self.project_config.clone();
+        let submodules = self.submodules();
         let done = tokio::task::spawn_blocking(move || {
             // Held to the end even when nobody waits for the answer any more.
             let (folder, _admission) = (folder, admission);
@@ -70,17 +70,13 @@ impl WorktreeCreator {
                         .to_owned(),
                 )
             };
-            let submodules = match project_config {
-                Some(store) => {
-                    let project = git::find_repo_of(&path, step_limit())?;
-                    let project = project.as_deref().unwrap_or(&path);
-                    ProjectWorktreeOptions::resolve(&store, project).submodules
-                }
-                None => Default::default(),
-            };
+            // A git that does not answer has not said that there is none.
+            let project = git::find_repo_of(&path, step_limit())?;
+            let project = project.unwrap_or_else(|| begun.common.clone());
+            let submodules = submodules(&project);
             // The mark goes last: a setup that fails, or is killed, leaves the
             // code held.
-            git::released(|| run_setup(&path, submodules, &still_there, &cancel))?;
+            git::released(|| run_setup(&project, &path, submodules, &still_there, &cancel))?;
             git::release(&begun.admin)?;
             Ok((true, folder))
         })
@@ -91,51 +87,25 @@ impl WorktreeCreator {
     }
 }
 
-/// Does the steps of [`WorktreeCreator::set_up`]. After each one `still_there` is
+/// Does the steps of [`WorktreeCreator::set_up`] in the worktree of `project` at
+/// `path`. The hook runs as for a new worktree, and by itself: a checkout, even
+/// of what is there, would end a merge in progress and forget its second
+/// parent. After each one `still_there` is
 /// asked whether `path` is that checkout yet: nothing is done in another one.
 fn run_setup(
+    project: &Path,
     path: &Path,
     submodules: rein_protocol::WorktreeSubmodules,
     still_there: &dyn Fn() -> Result<(), String>,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<(), String> {
-    run_checkout_hook(path, cancel)?;
+    git::run_new_worktree_hook(project, path, cancel, LONG_WRITE)
+        .map_err(|error| long_step_error("the project's checkout hook", error))?;
     still_there()?;
-    restore::init_unmade_submodules(path, submodules, still_there, cancel)?;
+    restore::init_left_out_submodules(path, submodules, still_there, cancel)?;
     still_there()?;
     fetch_lfs_files(path, cancel)?;
     still_there()
-}
-
-/// Runs the post-checkout hook as a checkout of `HEAD` would, without one: a
-/// checkout, even of what is there, ends a merge in progress and forgets its
-/// second parent.
-fn run_checkout_hook(path: &Path, cancel: &crate::process_tree::Cancel) -> Result<(), String> {
-    run_checkout_hook_with(git::has_hook_command(path), path, cancel)
-}
-
-/// Finds the hook and runs it, for a git older than 2.36, which has no `git
-/// hook`. As an alias, so git itself sets the hook's folder, environment and
-/// shell, on Windows too. It adds the arguments.
-const HOOK_ALIAS: &str = r#"alias.rein-post-checkout=!hook=$(git rev-parse --git-path hooks/post-checkout) || exit; [ -x "$hook" ] || exit 0; case $hook in */*) ;; *) hook=./$hook ;; esac; "$hook""#;
-
-fn run_checkout_hook_with(
-    has_hook_command: bool,
-    path: &Path,
-    cancel: &crate::process_tree::Cancel,
-) -> Result<(), String> {
-    let head = git::run_with_timeout(path, ["rev-parse", "HEAD"], step_limit())?;
-    let mut hook = git::command_in(path);
-    if has_hook_command {
-        hook.args(["hook", "run", "--ignore-missing", "post-checkout", "--"]);
-    } else {
-        hook.args(["-c", HOOK_ALIAS, "rein-post-checkout"]);
-    }
-    hook.args([&head, &head, "1"]);
-    git::run_long_write(&mut hook, cancel, LONG_WRITE)
-        .and_then(git::into_text)
-        .map(drop)
-        .map_err(|error| long_step_error("the project's checkout hook", error))
 }
 
 /// Fetches the Git LFS files, which are pointers so far, when the person's git
@@ -198,12 +168,15 @@ mod tests {
     }
 
     fn set_up(repo: &Path) -> Result<(), String> {
-        run_setup(
-            repo,
-            rein_protocol::WorktreeSubmodules::Recursive,
-            &|| Ok(()),
-            &crate::process_tree::Cancel::new(),
-        )
+        git::released(|| {
+            run_setup(
+                repo,
+                repo,
+                rein_protocol::WorktreeSubmodules::Recursive,
+                &|| Ok(()),
+                &crate::process_tree::Cancel::new(),
+            )
+        })
     }
 
     /// The hook runs, and the work in the checkout stays: its edits, its new
@@ -264,43 +237,34 @@ mod tests {
         assert_eq!(parents.split(' ').count(), 3, "a merge commit: {parents}");
     }
 
-    /// The hook runs the same way with a git that has no `git hook`: in the top
-    /// folder, with the same arguments and repository, wherever the hook is.
+    /// A held checkout runs the hook for a person who asks for the setup, and
+    /// for nobody else, whichever way it is reached.
     #[test]
-    fn the_hook_runs_with_an_older_git_too() {
+    fn only_the_setup_runs_the_hook_of_a_held_checkout() {
         let repo = repo();
-        let run = |args: &[&str]| git::run(repo.path(), args).expect("git");
-        let linked = tempfile::tempdir().expect("linked");
-        let linked = linked.path().join("a tree");
-        std::fs::write(
-            repo.path().join("hooks/post-checkout"),
-            "#!/bin/sh\n{ pwd; echo \"$@\"; echo \"$GIT_DIR\"; git rev-parse --absolute-git-dir; } > hook-ran\n",
-        )
-        .expect("hook");
-        run(&["commit", "-qam", "hook"]);
+        let dir = tempfile::tempdir().expect("dir");
+        let linked = dir.path().join("a tree");
         let at = linked.to_str().expect("path");
-        run(&["worktree", "add", "-q", "-b", "side", at]);
+        git::run(
+            repo.path(),
+            ["worktree", "add", "-q", "--no-checkout", "-b", "side", at],
+        )
+        .expect("add");
+        let admin = git::registration_of(&linked).expect("registration");
+        git::hold(&admin).expect("mark");
+        let ran = || std::fs::read_to_string(linked.join("hook-ran")).ok();
+        let _ = std::fs::remove_file(linked.join("hook-ran"));
         let cancel = crate::process_tree::Cancel::new();
-        let ran = |new: bool| {
-            let _ = std::fs::remove_file(linked.join("hook-ran"));
-            run_checkout_hook_with(new, &linked, &cancel).expect("hook");
-            std::fs::read_to_string(linked.join("hook-ran")).ok()
-        };
-        let old = ran(false);
-        assert!(
-            old.as_deref().is_some_and(|ran| ran.contains(" 1\n")),
-            "{old:?}"
-        );
-        if git::has_hook_command(repo.path()) {
-            assert_eq!(old, ran(true));
-        }
+        let there = || Ok(());
+        git::populate_worktree(repo.path(), &linked, "side", &there, &cancel, LONG_WRITE)
+            .expect("checkout");
+        assert!(linked.join("a.txt").is_file());
+        git::run_new_worktree_hook(repo.path(), &linked, &cancel, LONG_WRITE).expect("nothing");
+        assert_eq!(ran(), None);
 
-        run(&["config", "core.hooksPath", "my hooks"]);
-        assert_eq!(ran(false), None, "there is none");
-        std::fs::rename(linked.join("hooks"), linked.join("my hooks")).expect("move");
-        assert_eq!(ran(false), old);
-        std::fs::write(linked.join("my hooks/post-checkout"), "#!/bin/sh\nexit 3\n").expect("hook");
-        run_checkout_hook_with(false, &linked, &cancel).expect_err("it failed");
+        let mode = rein_protocol::WorktreeSubmodules::Recursive;
+        git::released(|| run_setup(repo.path(), &linked, mode, &there, &cancel)).expect("setup");
+        assert_eq!(ran().as_deref(), Some("1\n"));
     }
 
     /// `git lfs install --skip-smudge` leaves the pointers at a checkout.

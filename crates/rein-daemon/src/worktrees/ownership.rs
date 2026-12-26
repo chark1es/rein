@@ -855,171 +855,115 @@ fn holds_nothing(admin: &Path, folder: &Path, unfinished: Option<bool>) -> Resul
     Ok(index.is_none() && !missing)
 }
 
-/// The submodules of the checkout at `folder` that were never checked out: each
-/// with the checkout that it is directly in. One that was is not looked for,
-/// whatever commit it is on by now, only into, with `nested`. An error names
-/// one that was cut short with files in it.
-pub(crate) fn unmade_submodules(
+/// A submodule that git did not finish checking out.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unfinished {
+    /// The checkout it is directly in.
+    pub(crate) within: PathBuf,
+    /// Its folder in there.
+    pub(crate) name: PathBuf,
+    /// What keeps the next `git submodule update` from making it: whatever is in
+    /// its folder, since git takes one with a `.git` for made, and what a git that
+    /// was killed left in its repository. For a person to delete, never for rein.
+    pub(crate) in_the_way: Vec<PathBuf>,
+}
+
+/// The submodules of the checkout at `folder` that git did not finish, with
+/// `nested` also those inside others. One that has an index was made, whatever
+/// commit it is on by now. Changes nothing.
+pub(crate) fn unfinished_submodules(
     folder: &Path,
     nested: bool,
-) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+) -> Result<Vec<Unfinished>, String> {
     let out = git::run_bytes_with_timeout(folder, ["ls-files", "-s", "-z"], LIMIT)?;
-    let mut unmade = Vec::new();
+    let mut unfinished = Vec::new();
     for (name, _) in git::pinned_submodules(&out) {
         let inside = folder.join(&name);
-        let empty = match std::fs::read_dir(&inside) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => return Err(format!("could not read {}: {error}", inside.display())),
-            Ok(mut entries) => entries.next().is_none(),
+        let link = inside.join(".git");
+        let repository = if link.is_dir() {
+            Some(link)
+        } else {
+            git::gitfile_target(&link)
         };
-        let Some(admin) = git::gitfile_target(&inside.join(".git")) else {
-            // Files where git would put the submodule are somebody's.
-            if empty {
-                unmade.push((folder.to_path_buf(), name));
+        if repository.as_deref().is_some_and(has_index) {
+            if nested {
+                unfinished.extend(unfinished_submodules(&inside, true)?);
             }
             continue;
-        };
-        if has_index(&admin) {
-            if nested {
-                unmade.extend(unmade_submodules(&inside, true)?);
+        }
+        if is_left_out(folder, &name)? {
+            continue;
+        }
+        let mut in_the_way = Vec::new();
+        match std::fs::read_dir(&inside) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("could not read {}: {error}", inside.display())),
+            Ok(mut entries) => in_the_way.extend(entries.next().map(|_| inside)),
+        }
+        if let Some(repository) = repository.filter(|repository| !is_gone(repository)) {
+            // Killed before it wrote where to fetch from: no git goes on with that.
+            let config = std::fs::read_to_string(repository.join("config")).unwrap_or_default();
+            if config.contains("[remote ") {
+                let entries = std::fs::read_dir(&repository).into_iter().flatten();
+                let files = entries.flatten().map(|entry| entry.path());
+                in_the_way.extend(files.filter(|file| file.extension() == Some("lock".as_ref())));
+            } else {
+                in_the_way.push(repository);
             }
-        } else if only_gitfile(&inside) {
-            unmade.push((folder.to_path_buf(), name));
-        } else {
-            return Err(format!(
-                "the checkout of the submodule {at} was cut short, and it holds files. Move out what you need and remove the folder {at}",
-                at = inside.display()
-            ));
         }
+        unfinished.push(Unfinished {
+            within: folder.to_path_buf(),
+            name,
+            in_the_way,
+        });
     }
-    Ok(unmade)
+    Ok(unfinished)
 }
 
-/// Clears away what a git that was killed left of the submodule `name` of the
-/// checkout `folder`, one of the [`unmade_submodules`], so that the next git can
-/// make it: the lock on an index it never wrote, or a clone it never finished,
-/// which no git goes on with. `root` is the checkout all of it is in.
-///
-/// Nothing of any other submodule, and nothing while a git that runs may be at
-/// work there: nobody has the lock open, and nothing runs in `root`, where that
-/// git would.
-pub(crate) fn release_unmade(folder: &Path, name: &Path, root: &Path) -> Result<(), String> {
-    let inside = folder.join(name);
-    let gitfile = inside.join(".git");
-    let Some(own) = git::gitfile_target(&folder.join(".git")) else {
-        return Ok(());
-    };
-    let modules = git::norm(&own.join("modules"));
-    let linked = git::gitfile_target(&gitfile);
-    let repository = match &linked {
-        Some(repository) => Some(repository.clone()),
-        None => submodule_name(folder, name)?.map(|name| modules.join(name)),
-    };
-    // Only where git puts the ones of this checkout.
-    let Some(repository) =
-        repository.filter(|found| *found != modules && found.starts_with(&modules))
-    else {
-        return Ok(());
-    };
-    if is_gone(&repository) {
-        // The link alone keeps git from cloning it.
-        if linked.is_some() && only_gitfile(&inside) {
-            std::fs::remove_file(&gitfile)
-                .map_err(|error| format!("could not remove {}: {error}", gitfile.display()))?;
-        }
-        return Ok(());
-    }
-    if has_index(&repository) {
-        return Ok(());
-    }
-    let lock = repository.join("index.lock");
-    let cloned = is_cloned(&repository)?;
-    if cloned && is_gone(&lock) {
-        return Ok(());
-    }
-    if (!is_gone(&lock) && in_use(&lock)) || in_use(root) {
-        return Err(format!(
-            "git may still be at work on the submodule {}, and a program is open in {}. Close it",
-            inside.display(),
-            root.display()
-        ));
-    }
-    if cloned {
-        return std::fs::remove_file(&lock)
-            .map_err(|error| format!("could not remove {}: {error}", lock.display()));
-    }
-    // A clone makes refs only for what it fetched. Anything else is somebody's.
-    let (refs, warned) = git::run_capture_with_timeout(
-        &repository,
-        [
-            "--git-dir=.",
-            "--work-tree=.",
-            "for-each-ref",
-            "--format=%(refname)",
-        ],
-        LIMIT,
-    )?;
-    let fetched = |name: &str| name.starts_with("refs/remotes/") || name.starts_with("refs/tags/");
-    if !warned.is_empty() || !refs.lines().all(fetched) {
-        return Err(format!(
-            "the clone of the submodule {at} was cut short, and its repository has branches. Take what you need from {repository} and remove it, and the folder {at}",
-            at = inside.display(),
-            repository = repository.display()
-        ));
-    }
-    if linked.is_some() {
-        std::fs::remove_file(&gitfile)
-            .map_err(|error| format!("could not remove {}: {error}", gitfile.display()))?;
-    }
-    std::fs::remove_dir_all(&repository)
-        .map_err(|error| format!("could not remove {}: {error}", repository.display()))
-}
-
-/// Whether the clone that made `repository` came to its end: `HEAD` names no
-/// commit until then.
-fn is_cloned(repository: &Path) -> Result<bool, String> {
-    // Its own config names a folder that may be gone.
-    let git_dir = ["--git-dir=.", "--work-tree=."];
-    let args = git_dir
-        .into_iter()
-        .chain(["rev-parse", "--verify", "--quiet", "HEAD"]);
-    match git::run_with_timeout(repository, args, LIMIT) {
-        Ok(_) => Ok(true),
+/// Whether git leaves the submodule at `path` of the checkout `folder` out when it
+/// makes them all, since the project or this computer has it so: `update = none`,
+/// or not among the `submodule.active` ones.
+fn is_left_out(folder: &Path, path: &Path) -> Result<bool, String> {
+    // Git fails for a setting that is not there.
+    let read = |args: &[&str]| match git::run_bytes_with_timeout(folder, args, LIMIT) {
         Err(error) if git::timed_out(&error) => Err(error),
-        Err(_) => Ok(false),
-    }
-}
-
-/// The name `folder`'s `.gitmodules` gives the submodule at `path`, which is what
-/// git calls its repository. `None` when it names none, or not a plain one.
-fn submodule_name(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String> {
-    if is_gone(&folder.join(".gitmodules")) {
-        return Ok(None);
-    }
-    let args = [
-        "config",
-        "-z",
-        "--file",
-        ".gitmodules",
-        "--get-regexp",
-        r"^submodule\..*\.path$",
-    ];
-    let out = match git::run_bytes_with_timeout(folder, args, LIMIT) {
-        Ok(out) => out,
-        Err(error) if git::timed_out(&error) => return Err(error),
-        Err(_) => return Ok(None),
+        answer => Ok(answer.ok()),
     };
-    let name = out.split(|byte| *byte == 0).find_map(|record| {
+    let paths = r"^submodule\..*\.path$";
+    let module = ["config", "-z", "--file", ".gitmodules"];
+    let listed = read(&[&module[..], &["--get-regexp", paths]].concat())?.unwrap_or_default();
+    let name = listed.split(|byte| *byte == 0).find_map(|record| {
         // `submodule.<name>.path\n<path>`
         let end = record.iter().position(|byte| *byte == b'\n')?;
         (git::path_from_bytes(&record[end + 1..]) == path).then_some(())?;
-        let name = record[..end].strip_prefix(b"submodule.")?;
-        Some(git::path_from_bytes(name.strip_suffix(b".path")?))
+        let key = std::str::from_utf8(&record[..end]).ok()?;
+        key.strip_suffix(".path")
     });
-    Ok(name.filter(|name| {
-        name.components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
-    }))
+    let Some(name) = name else {
+        return Ok(false);
+    };
+    let update = format!("{name}.update");
+    let update = match read(&["config", "-z", "--get", &update])? {
+        Some(own) => Some(own),
+        None => read(&[&module[..], &["--get", &update]].concat())?,
+    };
+    if update.is_some_and(|update| update == b"none\0") {
+        return Ok(true);
+    }
+    let Some(active) = read(&["config", "-z", "--get-all", "submodule.active"])? else {
+        return Ok(false);
+    };
+    let own = format!("{name}.active");
+    if let Some(own) = read(&["config", "-z", "--bool", "--get", &own])? {
+        return Ok(own != b"true\0");
+    }
+    let active = String::from_utf8_lossy(&active);
+    let mut args = vec!["ls-files", "-s", "-z", "--"];
+    args.extend(active.split_terminator('\0'));
+    let matched = git::run_bytes_with_timeout(folder, args, LIMIT)?;
+    Ok(!git::pinned_submodules(&matched)
+        .iter()
+        .any(|(name, _)| name == path))
 }
 
 #[cfg(test)]

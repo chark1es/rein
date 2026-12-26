@@ -302,11 +302,14 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
   // Only the skips a forced removal can actually fix are offered again: an
   // in-use, untracked or vanished entry is skipped either way.
   const forceable = skipped.filter(
-    (item) => forceCanFix(item.reason) && settled.some((row) => row.path === item.path),
+    (item) =>
+      forceCanFix(item.reason, item.identity) && settled.some((row) => row.path === item.path),
   );
   // A thread workspace belongs to whoever made it, so a forced removal says so.
   const forceableThreads = forceable.filter((item) =>
-    settled.some((row) => row.path === item.path && row.origin === "thread"),
+    settled.some(
+      (row) => row.path === item.path && row.origin === "thread" && row.accessed_by.length > 0,
+    ),
   );
   const threadNote =
     forceableThreads.length === 0

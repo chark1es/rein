@@ -19,7 +19,10 @@ mod held;
 mod index_refresh;
 mod repack;
 
-pub(crate) use add::{CheckoutAt, add_worktree, add_worktree_of, checkout_at, common_of, names};
+pub(crate) use add::{
+    CheckoutAt, add_worktree, add_worktree_of, checkout_at, common_of, names, populate_worktree,
+    run_new_worktree_hook,
+};
 pub(crate) use held::{
     HeldEnvironment, environment as held_environment, hold, is_held, is_marked, registration_of,
     release, released,
@@ -30,7 +33,7 @@ pub(crate) use index_refresh::{
     IndexBackup, NO_HOOKS, ReadIndex, Restore, content_changes, refresh_new_checkout,
     refreshed_index,
 };
-pub(crate) use repack::{has_hook_command, repack_fetched_objects_when_due};
+pub(crate) use repack::repack_fetched_objects_when_due;
 
 /// Deadline for every git call the observation watcher makes.
 ///

@@ -266,6 +266,15 @@ impl Record {
         self.grant_recorded = true;
     }
 
+    /// Nobody knows whether the follow-up arrived, so a report of the earlier run
+    /// counts again. Unless the new run was reported meanwhile: then it did, and
+    /// that one stays replaced.
+    fn follow_up_unanswered(&mut self) {
+        if self.view.started_at == self.replaced_run {
+            self.replaced_run = None;
+        }
+    }
+
     /// Whether `reported` is late news of the run a follow-up replaced. After
     /// a path came back an ending is told twice, pushed and as the answer to
     /// `watch`, and a follow-up sent after the first meets the second. Each
@@ -888,7 +897,7 @@ impl Inner {
                 // It may have reached that computer; the next `watch` says, and
                 // when it did not, the earlier run is that computer's word.
                 if let Some(record) = self.records.lock().await.get_mut(id.as_str()) {
-                    record.replaced_run = None;
+                    record.follow_up_unanswered();
                 }
                 self.persist_id(id.as_str()).await;
                 Err(SubagentError::Conflict(format!(
@@ -1970,6 +1979,49 @@ mod tests {
         let view = manager.get(&id).await.unwrap();
         assert_eq!(view.state, SubagentState::Completed, "{view:?}");
         assert!(view.result.is_none(), "{view:?}");
+    }
+
+    /// Once Studio reported the follow-up's own run, an answer that never came does
+    /// not bring the earlier run's end back. Without such a report it does: the
+    /// follow-up may not have arrived.
+    #[tokio::test]
+    async fn a_lost_answer_does_not_undo_what_was_reported_of_the_new_run() {
+        for reported in [true, false] {
+            let grants = Arc::new(Grants::default());
+            grants.allow("family-a");
+            let manager = parent_computer(&grants).await;
+            let inner = &manager.inner;
+            let id = sent(&manager, "family-a").await;
+            let running = manager.get(&id).await.expect("view");
+            let first = Utc::now();
+            let report = |started_at, state| RemoteState {
+                view: SubagentView {
+                    started_at: Some(started_at),
+                    state,
+                    ..running.clone()
+                },
+                approvals: Vec::new(),
+                nested: None,
+            };
+            let ended = || report(first, SubagentState::Failed);
+            inner.apply_remote_state(ended()).await;
+            edit(&manager, &id, |record| record.replace_remote_run(None)).await;
+            if reported {
+                let second = first + chrono::Duration::seconds(1);
+                inner
+                    .apply_remote_state(report(second, SubagentState::Running))
+                    .await;
+            }
+            edit(&manager, &id, |record| record.follow_up_unanswered()).await;
+            // The answer to a `watch` from before the follow-up.
+            inner.apply_remote_state(ended()).await;
+            let expected = if reported {
+                SubagentState::Running
+            } else {
+                SubagentState::Failed
+            };
+            assert_eq!(manager.get(&id).await.unwrap().state, expected);
+        }
     }
 
     /// The `confirm_grant` request, as Studio sends it over the link, is

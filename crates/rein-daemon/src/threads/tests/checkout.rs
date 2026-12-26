@@ -982,6 +982,29 @@ async fn a_fork_without_proof_of_its_worktree_is_refused() {
     let known = fixture.meta(&forks[0]).await;
     assert_eq!(known.checkout.expect("proven").owner, owner);
     assert_eq!(fixture.meta(&forks[1]).await.checkout, None);
+
+    // Proven only as it leaves for another computer: what takes the folder while
+    // its files are read is seen all the same.
+    fixture.forget_checkout_of(&forks[0]).await;
+    let on = fixture.manager.set_thread_moves_enabled(true);
+    on.await.expect("on");
+    let attempt = rein_protocol::ComputerMove {
+        id: "move".into(),
+        computer: HostId::new("studio"),
+        name: "Studio".into(),
+        project_id: "project".into(),
+        phase: rein_protocol::MovePhase::Pending,
+    };
+    let begun = fixture.manager.begin_move(&forks[0], attempt);
+    begun.await.expect("begin");
+    let exported = fixture.manager.export_move(&forks[0]).await;
+    assert_eq!(exported.err(), None);
+    let checked = fixture.manager.check_moved_files(&forks[0]).await;
+    assert_eq!(checked, Ok(()));
+    git(fixture.repo.path(), &["worktree", "move", &at, &away]);
+    std::fs::create_dir(&fixture.path).expect("folder");
+    let checked = fixture.manager.check_moved_files(&forks[0]).await;
+    assert_eq!(checked, Err(rein_protocol::MoveFailure::Repository));
     fixture.manager.shutdown().await;
 }
 
@@ -1177,7 +1200,8 @@ impl WorktreeHook for Setups {
 
 /// A daemon killed at any step of a restore loses nothing: the next message
 /// has the branch git's dropped registration named, whole files with their
-/// submodules, and the setup, whether or not the startup sweep came first.
+/// submodules, and the setup, whether or not the startup sweep came first. Killed
+/// before the submodules, it waits for the person to finish them.
 #[tokio::test]
 async fn a_restore_killed_at_any_step_is_finished_by_the_next_message() {
     let library = worktree_repo();
@@ -1223,6 +1247,23 @@ async fn a_restore_killed_at_any_step_is_finished_by_the_next_message() {
                 );
             }
 
+            if step == "checked out" {
+                let reason = fixture.blocked().await;
+                let sessions = fixture.starts.get().len();
+                assert_eq!(fixture.send().await, TurnStatus::Failed, "{case}");
+                assert_eq!(fixture.starts.get().len(), sessions, "{case}");
+                assert_eq!(setups.count(), 0, "{case}");
+                assert!(!path.join("library/README.md").exists(), "{case}");
+                let command = format!(
+                    "`git -C {} -c {allow} submodule update --init --recursive -- library`",
+                    path.display()
+                );
+                assert!(reason.contains(&command), "{case}: {reason}");
+                let update = ["-c", allow, "submodule", "--quiet", "update", "--init"];
+                git(&path, &update);
+                let missing = fixture.manager.missing_worktree(&fixture.thread_id).await;
+                assert_eq!(missing, None, "{case}");
+            }
             assert_eq!(fixture.send().await, TurnStatus::Completed, "{case}");
             let head = crate::worktrees::git::run(&path, ["symbolic-ref", "HEAD"]);
             assert_eq!(head.expect("HEAD"), "refs/heads/feat/y", "{case}");
@@ -1686,10 +1727,14 @@ mod pull_request {
             clone(&upstream, &project);
 
             git(&upstream, &["checkout", "-q", "-b", "fix"]);
-            std::fs::create_dir(upstream.join("hooks")).expect("hooks");
-            let hook = upstream.join("hooks/post-checkout");
-            std::fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").expect("hook");
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            // A new worktree gets the hook of the project's own checkout.
+            for repo in [&upstream, &project] {
+                std::fs::create_dir(repo.join("hooks")).expect("hooks");
+                let hook = repo.join("hooks/post-checkout");
+                std::fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").expect("hook");
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+                    .expect("mode");
+            }
             let log = dir.path().join("git-ran");
             for name in OWN {
                 let hook = upstream.join("hooks").join(name);
@@ -2034,9 +2079,9 @@ mod pull_request {
         pull.manager.shutdown().await;
     }
 
-    /// Puts `script` in the place of the checkout's hook.
+    /// Puts `script` in the place of the project's hook.
     fn write_hook(pull: &Pull, script: &str) {
-        let hook = pull.path.join("hooks/post-checkout");
+        let hook = pull.project().join("hooks/post-checkout");
         std::fs::write(hook, format!("#!/bin/sh\n{script}\n")).expect("hook");
     }
 
@@ -2356,8 +2401,8 @@ if [ -e kept ]; then mv kept "$index"; else mv "$index" kept; echo junk > "$inde
             tokio::time::sleep(Duration::from_millis(50)).await;
             let path = PathBuf::from(&created.summary.workspace_path);
             assert_eq!(pull.foreign(&created.thread_id).await, foreign, "{what:?}");
-            // The project's own commit has neither the hook nor the submodule.
-            assert_eq!(pull.ran_in(&path), (false, false, !foreign), "{what:?}");
+            // The project's own commit has no submodule.
+            assert_eq!(pull.ran_in(&path), (!foreign, false, !foreign), "{what:?}");
         }
         pull.manager.shutdown().await;
     }

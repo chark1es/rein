@@ -403,10 +403,18 @@ impl Inner {
         .unwrap_or(Origin::Unproven)
     }
 
-    /// Records the worktree a fork shares ([`Self::origin_of`]).
-    async fn record_origin(&self, handle: &ThreadHandle, checkout: crate::journal::ThreadCheckout) {
+    /// Records the worktree a fork shares ([`Self::origin_of`]), unless it has a
+    /// record of its own.
+    pub(super) async fn record_origin(
+        &self,
+        handle: &ThreadHandle,
+        checkout: crate::journal::ThreadCheckout,
+    ) {
         let mut record = handle.lock().await;
-        if record.closed || record.meta.workspace_path != checkout.path {
+        if record.closed
+            || record.meta.workspace_path != checkout.path
+            || Target::of(&record.meta).is_some()
+        {
             return;
         }
         record.meta.checkout = Some(with_known_code(checkout, &record.meta));

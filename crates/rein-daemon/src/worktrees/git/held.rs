@@ -87,9 +87,14 @@ pub(crate) fn released<T>(setup: impl FnOnce() -> T) -> T {
     setup()
 }
 
+/// Whether what is in `dir` must not run: it is held, and no person asked.
+pub(super) fn holds_back(dir: &Path) -> bool {
+    !RELEASED.get() && is_held(dir)
+}
+
 /// Puts [`environment`] on a git that works in `dir`, when that is held.
 pub(super) fn guard(command: &mut Command, dir: &Path) {
-    if !RELEASED.get() && is_held(dir) {
+    if holds_back(dir) {
         guard_always(command, dir, None);
     }
 }
@@ -161,7 +166,7 @@ fn environment_through(dir: &Path, admin: Option<&Path>) -> Result<HeldEnvironme
     }
     // It wins over the setting.
     if let Some(ssh) = var("GIT_SSH_COMMAND") {
-        variables.push(("GIT_SSH_COMMAND".to_owned(), place.from_home(&ssh)));
+        variables.push(("GIT_SSH_COMMAND".to_owned(), place.at_home(&ssh)));
         if let Some(variant) = ssh_variant(&ssh)
             && var("GIT_SSH_VARIANT").is_none()
         {
@@ -303,7 +308,7 @@ fn overrides(entries: &[Entry], place: &Place) -> Overrides {
             ("core", "pager") | ("interactive", "difffilter") => set(key(), "cat"),
             // Commands that git gives to a shell, and that need nothing here.
             ("core", "sshcommand") if !value.is_empty() => {
-                set(key(), &place.from_home(value));
+                set(key(), &place.at_home(value));
                 // Git tells by the first word how to talk to it.
                 if let Some(variant) = ssh_variant(value)
                     && !entries.iter().any(|entry| is(entry, "ssh", "variant"))
@@ -316,7 +321,7 @@ fn overrides(entries: &[Entry], place: &Place) -> Overrides {
             | ("trailer", "cmd" | "command")
                 if !value.is_empty() =>
             {
-                set(key(), &place.from_home(value));
+                set(key(), &place.at_home(value));
             }
             // Git splits this one into words itself.
             ("gpg", "defaultkeycommand") if !value.is_empty() => {
@@ -497,7 +502,7 @@ impl Place<'_> {
 
     /// `command`, which git gives to a shell, from outside the checkout. What
     /// git adds to its end still reaches its last command.
-    fn from_home(&self, command: &str) -> String {
+    fn at_home(&self, command: &str) -> String {
         format!("cd {} || exit; {command}", quoted(&self.neutral()))
     }
 
@@ -512,7 +517,7 @@ impl Place<'_> {
             None if self.is_absolute(helper) => helper.to_owned(),
             None => format!("git credential-{helper}"),
         };
-        format!("!{}", self.from_home(&command))
+        format!("!{}", self.at_home(&command))
     }
 
     /// Whether a setting that is the name of one program, spaces and all, is
@@ -862,20 +867,20 @@ mod tests {
     #[test]
     fn commands_run_from_home_or_else_from_the_root() {
         let mut place = place(true);
-        assert_eq!(place.from_home("x"), "cd 'C:/Users/me' || exit; x");
+        assert_eq!(place.at_home("x"), "cd 'C:/Users/me' || exit; x");
         assert_eq!(
             place.helper(r"C:\tools\helper.exe"),
             r"!cd 'C:/Users/me' || exit; C:\tools\helper.exe"
         );
         place.home = Some(r"C:\work\fork\home".to_owned());
-        assert_eq!(place.from_home("x"), "cd '/' || exit; x");
+        assert_eq!(place.at_home("x"), "cd '/' || exit; x");
         place.home = None;
-        assert_eq!(place.from_home("x"), "cd '/' || exit; x");
+        assert_eq!(place.at_home("x"), "cd '/' || exit; x");
         let place = Place {
             home: Some("/home/o'neill".to_owned()),
             ..super::tests::place(false)
         };
-        assert_eq!(place.from_home("x"), r"cd '/home/o'\''neill' || exit; x");
+        assert_eq!(place.at_home("x"), r"cd '/home/o'\''neill' || exit; x");
     }
 
     #[test]

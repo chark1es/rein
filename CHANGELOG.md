@@ -111,8 +111,9 @@ All notable changes to rein are recorded here. The format follows
   worktree is gone and offers **Restore now**. When the branch was deleted but its last commit is still in
   the repository, it offers **Recreate branch**. rein never takes another worktree for the thread's, and a
   restore that a crash interrupts is finished by the next message, without touching what you or an agent did
-  there since. Threads from older versions go on in their worktrees, also after you moved the repository and
-  ran `git worktree repair`, and so do their forks and side chats.
+  there since. If its submodules were not done, the message has the command that finishes them. Threads from
+  older versions go on in their worktrees, also after you moved the repository and ran `git worktree repair`,
+  and so do their forks and side chats.
 - **Mute finished turns on your phone.** Turn off **Finished turns** in Settings → Notifications on the
   phone, and it only alerts for approvals, questions, failures and limits. Your other phones keep their
   own choice. On Android, a muted finish quietly removes the thread's live notification or answered
@@ -386,11 +387,16 @@ All notable changes to rein are recorded here. The format follows
   does not. The error says where it is, and **Settings → Worktrees** lists it so you can remove it.
 - **Remove anyway removes the worktree you were shown,** never another one that took its place while the
   dialog was open, and a subagent's branch only at the commit you saw. It now also works for a worktree with
-  another repository or worktree inside, such as the clones Swift Package Manager and CMake make. After this
+  another repository or worktree inside, such as the clones Swift Package Manager and CMake make. A worktree
+  that belongs to another repository is named instead, so you can remove it there first. After this
   update, reload an app that is still open before you use it.
 - **A worktree's record in git is not dropped while it holds a submodule's repository or a ref of its own,**
   whose commits may be nowhere else. A thread whose worktree folder you deleted by hand says so and how to go
   on.
+- **Your `post-checkout` hook sees that a thread's worktree is new,** as after `git worktree add`: its first
+  argument is all zeros. Hooks that install dependencies or copy `.env` only then now run for threads as well as
+  for subagents.
+- **A subagent whose worktree can't be set up leaves no branch behind.**
 - **A worktree that is swapped for another folder while its checkout hook runs is never taken for the
   thread's.** The thread says so instead of working there.
 - **"One thread, fresh session" tasks no longer end the last run's background work.** A slot that comes

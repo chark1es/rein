@@ -107,10 +107,13 @@ export function worktreeSubline(row: TrackedWorktree): string {
 
 /**
  * What "Clear all" removes. Thread workspaces belong to whoever made them and
- * their thread may resume there, so the daemon only removes one by path.
+ * their thread may resume there, so the daemon only removes one by path. What a
+ * failed start of a thread left is nobody's.
  */
 export function clearableWorktrees(rows: TrackedWorktree[]): TrackedWorktree[] {
-  return settledWorktrees(rows).filter((row) => row.origin !== "thread");
+  return settledWorktrees(rows).filter(
+    (row) => row.origin !== "thread" || row.accessed_by.length === 0,
+  );
 }
 
 /**
@@ -136,15 +139,17 @@ export const WORKTREE_SKIP_REASONS = {
   ],
   /**
    * `checkout is no longer on <branch>`: force removes it on the branch it is on
-   * now. The others name what is inside, which goes with it.
+   * now.
    */
-  forceablePrefixes: [
-    "checkout is no longer on",
+  forceablePrefixes: ["checkout is no longer on", "has a ref of its own:", "git timed out"],
+  /**
+   * What is inside, which goes with it. A daemon that refuses these with force as
+   * well does not say yet which checkout a reason is about.
+   */
+  forceableInside: [
     "contains a bare git repository at",
     "contains another worktree at",
     "contains another git checkout at",
-    "has a ref of its own:",
-    "git timed out",
   ],
   /**
    * `branch <name> has unmerged commits` and `branch <name> changed during the
@@ -157,6 +162,7 @@ export const WORKTREE_SKIP_REASONS = {
     "not tracked",
     "checkout removed, but branch",
     "contains a locked worktree at",
+    "contains a worktree of another repository at",
     "contains the repository itself at",
     "is the repository's main worktree",
     "is locked",
@@ -180,8 +186,11 @@ export const WORKTREE_SKIP_REASONS = {
   blockedSuffixes: ["is a symbolic ref", "was left in place"],
 } as const;
 
-/** Whether a forced clear could remove an entry the daemon skipped. */
-export function forceCanFix(reason: string): boolean {
+/**
+ * Whether a forced clear could remove an entry the daemon skipped. `identity` is
+ * the one that came with the reason.
+ */
+export function forceCanFix(reason: string, identity?: string): boolean {
   if (WORKTREE_SKIP_REASONS.blockedPrefixes.some((prefix) => reason.startsWith(prefix))) {
     return false;
   }
@@ -191,6 +200,9 @@ export function forceCanFix(reason: string): boolean {
   if ((WORKTREE_SKIP_REASONS.forceable as readonly string[]).includes(reason)) return true;
   if (WORKTREE_SKIP_REASONS.forceablePrefixes.some((prefix) => reason.startsWith(prefix))) {
     return true;
+  }
+  if (WORKTREE_SKIP_REASONS.forceableInside.some((prefix) => reason.startsWith(prefix))) {
+    return identity !== undefined;
   }
   return (
     reason.startsWith("branch ") &&
