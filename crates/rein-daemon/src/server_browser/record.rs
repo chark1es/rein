@@ -1,4 +1,4 @@
-//! Recording a tab of the computer's own browser (ADR-280).
+//! Recording a tab of the computer's own browser (ADR-283).
 //!
 //! The tab's stills go to `ffmpeg` at a steady rate, so the video runs as long
 //! as what it shows. While the person has control nothing is written: what

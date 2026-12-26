@@ -17,17 +17,31 @@ import { Kbd } from "@/components/ui/kbd";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
-import type { TerminalShell } from "@/gen";
+import type { TerminalInfo, TerminalShell } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { machineSeed } from "@/lib/entities";
-import { ariaKeyShortcut, bindingFor, chordText, useKeybindingsVersion } from "@/lib/keybindings";
+import {
+  ariaKeyShortcut,
+  bindingFor,
+  chordKeys,
+  chordText,
+  isApplePlatform,
+  useKeybindingsVersion,
+} from "@/lib/keybindings";
+import { useBackLayer } from "@/lib/platform/backStack";
 import { getClient, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
-import { hasQueuedTerminal, takeTerminalAttaches, useQueuedTerminalCount } from "./attachQueue";
+import { takeTerminalAttaches, useQueuedTerminalCount } from "./attachQueue";
 import { focusControlsHint, registerTerminalControls } from "./focus-controls";
 import { shellName, shortPath } from "./names";
-import { TerminalView } from "./TerminalView";
-import type { TerminalController, TerminalShellChoice } from "./terminal-controller";
+import { TerminalOffline, TerminalOpening, TerminalView } from "./TerminalView";
+import {
+  closeTerminal,
+  type TerminalController,
+  type TerminalFindResults,
+  type TerminalShellChoice,
+} from "./terminal-controller";
+import { TERMINAL_FIND_KEYS } from "./terminal-keys";
 import { useTerminalShells } from "./use-terminal-shells";
 
 type Tab = {
@@ -41,22 +55,47 @@ type Tab = {
   /** The program's own title (OSC), shown only as the tab's tooltip. */
   osc: string | null;
   failure: "closed" | "error" | null;
-  /** A terminal the daemon already opened (a project action), to attach to. */
-  attach?: string;
+  /** The daemon's id for the terminal, once known. */
+  terminal?: string;
+  /** The terminal was already running (left open, or a project action). */
+  attach?: boolean;
+  /**
+   * Found running and not looked at yet, so this device does not view it: a
+   * view of a hidden tab would size it for every other device.
+   */
+  unseen?: boolean;
 };
+
+const NEW_TAB = { name: null, shell: null, spawned: null, osc: null, failure: null } as const;
+
+/** The terminal each thread's panel showed last, to come back to. */
+const lastShown = new Map<string, string>();
+
+/** How long the daemon may take to say which terminals a thread has. */
+const LIST_TIMEOUT_MS = 5_000;
 
 /**
  * A tab's label is a shell's short name, never a path or the program's
  * title: the picked shell's name, else the host default's, else the
- * spawned executable's file name. A tab that failed to open with none of
+ * spawned executable's file name. A terminal that was already running goes
+ * by its own executable instead. A tab that failed to open with none of
  * those known reads `generic` ("Terminal"); one still opening reads "".
  */
-function tabLabel(tab: Tab, fallback: TerminalShell | undefined, generic: string): string {
+function tabLabel(tab: Tab, shells: TerminalShell[] | null, generic: string): string {
   if (tab.name) return tab.name;
+  if (tab.attach && tab.spawned) {
+    // Which shell was picked is not recorded; its executable tells, unless
+    // two entries share one (WSL's distributions).
+    const same = shells?.filter((shell) => shell.path === tab.spawned) ?? [];
+    return same.length === 1 && same[0] ? same[0].name : shellName(tab.spawned);
+  }
+  const fallback = shells?.find((shell) => shell.default);
   if (fallback) return fallback.name;
   if (tab.spawned) return shellName(tab.spawned);
   return tab.failure ? generic : "";
 }
+
+const findKeys = isApplePlatform ? TERMINAL_FIND_KEYS.apple : TERMINAL_FIND_KEYS.other;
 
 export function TerminalPanel({
   threadId,
@@ -75,20 +114,23 @@ export function TerminalPanel({
   const { t } = useTranslation("thread");
   const client = getClient();
   const isPhone = useIsPhone();
+  // On a phone the terminal covers the thread: Back closes it (ADR-260).
+  useBackLayer(isPhone && !hidden, onClose);
   const online = useApp((state) => state.connection.status === "online");
   const hostName = useApp((state) => state.hosts[host]?.name ?? host);
-  // A panel opened to show an action's output starts with that terminal
-  // alone, not an extra shell beside it.
-  const [tabs, setTabs] = useState<Tab[]>(() =>
-    hasQueuedTerminal(threadId)
-      ? []
-      : [{ key: "tab-1", name: null, shell: null, spawned: null, osc: null, failure: null }],
-  );
-  const [activeKey, setActiveKey] = useState<string>("tab-1");
+  // Filled from the terminals the thread already has, then, when there are
+  // none, with a new shell. A panel opened to show an action's output takes
+  // that terminal at once.
+  const [tabs, setTabs] = useState<Tab[]>([]);
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const [listed, setListed] = useState(false);
+  const [activeKey, setActiveKey] = useState<string>("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [found, setFound] = useState<TerminalFindResults | null>(null);
   const [dimensions, setDimensions] = useState({ cols: 0, rows: 0 });
-  const nextKey = useRef(1);
+  const nextKey = useRef(0);
   const controllers = useRef(new Map<string, TerminalController>());
   const sectionRef = useRef<HTMLElement>(null);
   useKeybindingsVersion();
@@ -103,6 +145,7 @@ export function TerminalPanel({
   const searchRef = useRef<HTMLInputElement>(null);
   const { shells, refresh: refreshShells } = useTerminalShells(client, host);
   const defaultShell = shells?.find((shell) => shell.default);
+  const labelOf = (tab: Tab) => tabLabel(tab, shells, t("terminal.title"));
   const others = shells?.filter((shell) => !shell.default) ?? [];
   const queued = useQueuedTerminalCount(threadId);
 
@@ -115,22 +158,110 @@ export function TerminalPanel({
     const added: Tab[] = attaches.map((attach) => {
       nextKey.current += 1;
       return {
+        ...NEW_TAB,
         key: `tab-${nextKey.current}`,
         name: attach.label,
-        shell: null,
-        spawned: null,
-        osc: null,
-        failure: null,
-        attach: attach.terminalId,
+        terminal: attach.terminalId,
+        attach: true,
       };
     });
     setTabs((current) => [
-      ...current.filter((tab) => !attaches.some((attach) => attach.terminalId === tab.attach)),
+      ...current.filter((tab) => !attaches.some((attach) => attach.terminalId === tab.terminal)),
       ...added,
     ]);
     const last = added.at(-1);
     if (last) setActiveKey(last.key);
   }, [threadId, queued]);
+
+  // The thread's terminals outlive this panel (ADR-258): what still runs
+  // comes back as tabs, on this device or another. Asked once per mount, and
+  // again only when the connection failed before the daemon answered.
+  useEffect(() => {
+    if (listed) return;
+    let stale = false;
+    let asking = false;
+    const restore = (terminals: TerminalInfo[]) => {
+      const open = tabsRef.current;
+      const added = terminals
+        .filter((info) => info.alive && !open.some((tab) => tab.terminal === info.terminal_id))
+        .map((info): Tab => {
+          nextKey.current += 1;
+          return {
+            ...NEW_TAB,
+            key: `tab-${nextKey.current}`,
+            spawned: info.shell,
+            terminal: info.terminal_id,
+            attach: true,
+            unseen: true,
+          };
+        });
+      if (added.length === 0 && open.length === 0) {
+        nextKey.current += 1;
+        added.push({ ...NEW_TAB, key: `tab-${nextKey.current}` });
+      }
+      setTabs((current) => [...added, ...current]);
+      const shown = lastShown.get(threadId);
+      const active = added.find((tab) => tab.terminal === shown) ?? added.at(-1);
+      if (open.length === 0 && active) setActiveKey(active.key);
+      setListed(true);
+      if (added.some((tab) => tab.attach)) nameActions().catch(() => undefined);
+    };
+    // A project action's terminal goes by the action's name (ADR-147). A
+    // daemon without actions refuses, and has none to name.
+    const nameActions = async () => {
+      const { runs } = await client.request({
+        type: "list_project_action_runs",
+        host,
+        thread_id: threadId,
+      });
+      const names = new Map(runs.map((run) => [run.terminal_id, run.action]));
+      setTabs((current) =>
+        current.map((tab) => {
+          // A skipped run has no terminal, and a tab still opening no id yet.
+          const name = tab.terminal ? names.get(tab.terminal) : undefined;
+          return name && !tab.name ? { ...tab, name } : tab;
+        }),
+      );
+    };
+    const ask = () => {
+      if (stale || asking || client.getSnapshot().status !== "online") return;
+      asking = true;
+      client
+        .request({ type: "terminal_list", thread_id: threadId }, { timeoutMs: LIST_TIMEOUT_MS })
+        .then(
+          ({ terminals }) => {
+            if (!stale) restore(terminals);
+          },
+          () => {
+            asking = false;
+            // Refused rather than cut off: a new shell says what is wrong.
+            if (!stale && client.getSnapshot().status === "online") restore([]);
+          },
+        );
+    };
+    ask();
+    const off = client.onStatus(ask);
+    return () => {
+      stale = true;
+      off();
+    };
+  }, [client, threadId, host, listed]);
+
+  // Showing a tab starts viewing it, and is what the next visit opens on.
+  const activeTab = tabs.find((tab) => tab.key === activeKey);
+  const activeTerminal = activeTab?.terminal;
+  const activeUnseen = activeTab?.unseen ?? false;
+  useEffect(() => {
+    if (activeTerminal) lastShown.set(threadId, activeTerminal);
+    if (!activeUnseen) return;
+    setTabs((current) =>
+      current.map((tab) => (tab.terminal === activeTerminal ? { ...tab, unseen: false } : tab)),
+    );
+  }, [threadId, activeTerminal, activeUnseen]);
+
+  // Another terminal's matches are not this one's.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `activeKey` is the trigger
+  useEffect(() => setFound(null), [activeKey]);
 
   useEffect(() => {
     if (searchOpen && !hidden) searchRef.current?.focus();
@@ -201,15 +332,8 @@ export function TerminalPanel({
     const key = `tab-${nextKey.current}`;
     const tab: Tab =
       shell && !shell.default
-        ? {
-            key,
-            name: shell.name,
-            shell: { path: shell.path, args: shell.args },
-            spawned: null,
-            osc: null,
-            failure: null,
-          }
-        : { key, name: null, shell: null, spawned: null, osc: null, failure: null };
+        ? { ...NEW_TAB, key, name: shell.name, shell: { path: shell.path, args: shell.args } }
+        : { ...NEW_TAB, key };
     setTabs((current) => [...current, tab]);
     setActiveKey(key);
   };
@@ -238,11 +362,11 @@ export function TerminalPanel({
   );
 
   const closeTab = (key: string) => {
-    // A borrowed terminal outlives its view, so closing its tab closes it.
-    const attached = tabs.find((tab) => tab.key === key)?.attach;
-    if (attached) {
-      void client.request({ type: "terminal_close", terminal_id: attached }).catch(() => undefined);
-    }
+    // A terminal outlives its view, so only this ends it.
+    const controller = controllers.current.get(key);
+    const terminal = tabs.find((tab) => tab.key === key)?.terminal;
+    if (controller) controller.close();
+    else if (terminal) closeTerminal(client, terminal);
     setTabs((current) => {
       const index = current.findIndex((tab) => tab.key === key);
       const next = current.filter((tab) => tab.key !== key);
@@ -262,6 +386,20 @@ export function TerminalPanel({
     if (!controller || !query) return;
     if (backwards) controller.findPrevious(query);
     else controller.findNext(query);
+  };
+
+  const openFind = () => {
+    setSearchOpen(true);
+    // Already open: the chord selects what is there, as the thread's find does.
+    searchRef.current?.focus();
+    searchRef.current?.select();
+  };
+
+  const closeFind = () => {
+    setSearchOpen(false);
+    setFound(null);
+    activeController()?.endFind();
+    activeController()?.focus();
   };
 
   /** "+" opens the host default; the chevron lists the other shells. */
@@ -406,13 +544,17 @@ export function TerminalPanel({
               <input
                 ref={searchRef}
                 value={query}
-                onChange={(event) => setQuery(event.target.value)}
+                onChange={(event) => {
+                  setQuery(event.target.value);
+                  activeController()?.findNext(event.target.value, true);
+                }}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") {
                     event.preventDefault();
                     runSearch(event.shiftKey);
                   } else if (event.key === "Escape") {
-                    setSearchOpen(false);
+                    event.preventDefault();
+                    closeFind();
                   }
                 }}
                 placeholder={t("terminal.find")}
@@ -421,13 +563,27 @@ export function TerminalPanel({
                 style={{ width: 144, height: 24, flex: "none" }}
               />
             ) : null}
-            <Tip label={t("terminal.find")}>
+            {searchOpen ? (
+              <span role="status" className="q-num q-faint" style={{ flex: "none", fontSize: 12 }}>
+                {!query || !found
+                  ? null
+                  : found.total === 0
+                    ? t("find.none")
+                    : t("find.count", {
+                        // Past the matches xterm counts, only the total is known.
+                        current: found.index < 0 ? "–" : found.index + 1,
+                        total: found.total,
+                      })}
+              </span>
+            ) : null}
+            <Tip label={t("terminal.find")} keys={chordKeys(findKeys).join(" ")}>
               <button
                 type="button"
                 aria-label={t("terminal.find")}
                 aria-pressed={searchOpen}
+                aria-keyshortcuts={ariaKeyShortcut(findKeys)}
                 className={cn("q-ibtn", searchOpen && "on")}
-                onClick={() => setSearchOpen((value) => !value)}
+                onClick={() => (searchOpen ? closeFind() : openFind())}
               >
                 <SearchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               </button>
@@ -468,7 +624,7 @@ export function TerminalPanel({
                 className="q-ttabs-v"
               >
                 {tabs.map((tab) => {
-                  const label = tabLabel(tab, defaultShell, t("terminal.title"));
+                  const label = labelOf(tab);
                   return (
                     <div
                       key={tab.key}
@@ -524,7 +680,15 @@ export function TerminalPanel({
           </div>
         )}
 
-        {tabs.length === 0 ? (
+        {tabs.length === 0 && !listed ? (
+          <div className="q-term-out" style={{ position: "relative", flex: 1, minHeight: 0 }}>
+            {online ? (
+              <TerminalOpening />
+            ) : (
+              <TerminalOffline onReconnect={() => client.reconnectNow()} />
+            )}
+          </div>
+        ) : tabs.length === 0 ? (
           <div
             className="q-term-out"
             style={{
@@ -568,6 +732,7 @@ export function TerminalPanel({
           >
             {tabs.map((tab) => {
               const active = tab.key === activeKey;
+              if (tab.unseen && !active) return null;
               return (
                 <div
                   key={tab.key}
@@ -584,7 +749,8 @@ export function TerminalPanel({
                     host={host}
                     cwd={cwd}
                     shell={tab.shell}
-                    attachTo={tab.attach ?? null}
+                    attachTo={(tab.attach && tab.terminal) || null}
+                    name={labelOf(tab)}
                     active={active && !hidden}
                     onDimensions={(next) => {
                       if (active) setDimensions(next);
@@ -596,6 +762,11 @@ export function TerminalPanel({
                       })
                     }
                     onTitle={(osc) => updateTab(tab.key, { osc })}
+                    onTerminal={(terminal) => updateTab(tab.key, { terminal })}
+                    onFind={isPhone ? undefined : openFind}
+                    onFindResults={(results) => {
+                      if (active) setFound(results);
+                    }}
                     onController={(controller) => {
                       if (controller) controllers.current.set(tab.key, controller);
                       else controllers.current.delete(tab.key);

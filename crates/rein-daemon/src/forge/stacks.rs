@@ -4,8 +4,8 @@
 //! Both writes read the stack again and compare it with the pins a person
 //! confirmed ([`check_pins`]) before anything happens. A merge is the same
 //! guarded action the PR page performs for one pull request
-//! ([`ForgeService::act_on_pr`]), once per layer, and it never rewrites a
-//! branch: what merges is the commit the person saw. A restack is
+//! ([`ForgeService::apply_pr_lifecycle`]), once per layer, and it never
+//! rewrites a branch: what merges is the commit the person saw. A restack is
 //! [`rebase::restack`].
 //!
 //! A change that stops half way is an answer, not an error: it names what each
@@ -19,9 +19,9 @@ use std::time::Duration;
 use rein_forge::ForgeError;
 use rein_forge::stacks::{StackRead, check_pins};
 use rein_protocol::{
-    ForgeMergeBlock, ForgeMergeMethod, ForgeMergeable, ForgePrAction, ForgePrStack, ForgePrState,
-    ForgeRepoRef, ForgeStackAction, ForgeStackOutcome, ForgeStackPin, ForgeStackStep,
-    ForgeStackStepStatus, Project,
+    ForgeLifecycleMergeMethod, ForgeMergeBlock, ForgeMergeable, ForgePrLifecycleAction,
+    ForgePrStack, ForgePrState, ForgeRepoRef, ForgeStackAction, ForgeStackOutcome, ForgeStackPin,
+    ForgeStackStep, ForgeStackStepStatus, Project,
 };
 use serde_json::json;
 
@@ -191,14 +191,14 @@ impl ForgeService {
         repo: &ForgeRepoRef,
         base_branch: &str,
         pins: &[ForgeStackPin],
-        method: ForgeMergeMethod,
+        method: ForgeLifecycleMergeMethod,
     ) -> Result<ForgeStackOutcome> {
         let Some(bottom) = pins.first() else {
             return Err(
                 ForgeError::InvalidRequest("name the pull requests to merge".into()).into(),
             );
         };
-        if method == ForgeMergeMethod::Rebase && pins.len() > 1 {
+        if method == ForgeLifecycleMergeMethod::Rebase && pins.len() > 1 {
             // The second layer still has the first one's old commits, and the
             // forge would add them to the base again.
             return Err(ForgeError::InvalidRequest(
@@ -236,12 +236,12 @@ impl ForgeService {
             let sent = ready.is_ok();
             let merged = match ready {
                 Ok(()) => {
-                    self.act_on_pr(
+                    self.apply_pr_lifecycle(
                         Some(&account),
                         repo,
                         pin.number,
                         &pin.head_sha,
-                        ForgePrAction::Merge { method },
+                        ForgePrLifecycleAction::Merge { method },
                     )
                     .await
                 }
@@ -299,7 +299,7 @@ impl ForgeService {
         account: &str,
         repo: &ForgeRepoRef,
         pins: &[ForgeStackPin],
-        method: ForgeMergeMethod,
+        method: ForgeLifecycleMergeMethod,
     ) -> Result<()> {
         for pin in pins {
             let now = self.pr_lifecycle(Some(account), repo, pin.number).await?;
@@ -512,7 +512,9 @@ fn not_retargeted(number: u32, base: &str, error: &ForgeServiceError) -> String 
 /// lost, or it was not one the forge gives when it refuses.
 fn may_have_happened(error: &ForgeServiceError) -> bool {
     match error {
-        ForgeServiceError::Forge(ForgeError::Network(_) | ForgeError::Parse(_)) => true,
+        ForgeServiceError::Forge(
+            ForgeError::Unanswered(_) | ForgeError::Network(_) | ForgeError::Parse(_),
+        ) => true,
         ForgeServiceError::Forge(ForgeError::Http { status, .. }) => *status >= 500,
         _ => false,
     }

@@ -480,7 +480,7 @@ fn files(
 }
 
 /// Whether a tool call ran a shell command (the handoff's own rule).
-fn is_command(call: &ToolCall) -> bool {
+pub(crate) fn is_command(call: &ToolCall) -> bool {
     call.is_command.unwrap_or_else(|| {
         matches!(
             call.name.to_ascii_lowercase().as_str(),

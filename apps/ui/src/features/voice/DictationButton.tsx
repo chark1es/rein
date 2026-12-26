@@ -39,6 +39,7 @@ import { insertTranscript } from "./insert";
 import { type PolishCallbacks, polishDictation } from "./polish";
 import { stopReadAloud } from "./readAloud";
 import {
+  type DictationCut,
   type DictationFailure,
   type DictationPhase,
   type DictationSession,
@@ -46,6 +47,7 @@ import {
   startDictation,
 } from "./session";
 import type { DictationProject } from "./voiceWords";
+import { keepScreenAwake } from "./wakeLock";
 
 /** The window event the dictation shortcut raises; the active composer listens. */
 export const DICTATE_EVENT = "rein:dictate";
@@ -91,14 +93,22 @@ function reportFailure(failure: DictationFailure, retry?: () => void): ToastId |
   if (failure.kind === "noMicrophone") {
     return pushToast({ variant: "error", title: t("failed"), description: t("noMicrophone") });
   }
-  if (failure.kind === "interrupted") {
-    return pushToast({ variant: "error", title: t("failed"), description: t("interrupted") });
+  if (failure.kind === "muted") {
+    return pushToast({ variant: "error", title: t("failed"), description: t("muted") });
   }
   if (failure.kind === "service") {
     return pushToast({ variant: "error", title: t("failed"), description: t("serviceDown") });
   }
   if (failure.kind === "tooLarge") {
     return pushToast({ variant: "error", title: t("failed"), description: t("tooLarge") });
+  }
+  if (failure.kind === "interrupted") {
+    return pushToast({
+      variant: "error",
+      title: t("failed"),
+      description: t(retry ? "interruptedKept" : "interrupted"),
+      ...(retry ? { action: { label: t("tryAgain"), onClick: retry } } : {}),
+    });
   }
   const description =
     failure.kind === "disconnected"
@@ -137,10 +147,12 @@ function elapsedLabel(ms: number): string {
  * never sent by itself. Hidden when this device has no engine; Settings →
  * Voice says why.
  *
- * Switching threads (a new `scope`), or the host going offline, discards a
- * recording in progress: the microphone is released, the host deletes any
- * upload, and a transcript never lands in a draft the person is not looking
- * at.
+ * Switching threads (a new `scope`) discards a recording in progress: the
+ * microphone is released, the host deletes any upload, and a transcript never
+ * lands in a draft the person is not looking at. The host going offline does
+ * not: the recording is made here and needs the host only once it is stopped;
+ * stopped while the host is still away, it is kept as below. The screen stays
+ * on while it listens.
  *
  * A recording the host failed to transcribe for a reason that may pass (a
  * relay blip, a provider error, a timeout, the connection dropping while it
@@ -167,7 +179,7 @@ export function DictationButton({
    * recording started for the old one.
    */
   scope: string;
-  /** Where the words are for: its host's and project's spellings apply (ADR-276). */
+  /** Where the words are for: its host's and project's spellings apply (ADR-282). */
   project?: DictationProject | null;
   /** The text box the transcript goes into. */
   target: RefObject<HTMLTextAreaElement | null>;
@@ -184,8 +196,6 @@ export function DictationButton({
   const hostPending = useHostDictation((state) => !state.loaded && !state.error);
   const kept = useKeptRecording(scope);
   const [phase, setPhase] = useState<DictationPhase | null>(null);
-  const phaseRef = useRef(phase);
-  phaseRef.current = phase;
   const [startedAt, setStartedAt] = useState(0);
   const [now, setNow] = useState(0);
   const session = useRef<DictationSession | null>(null);
@@ -216,8 +226,17 @@ export function DictationButton({
       const sameDraft = sessionScope.current === scopeRef.current;
       end();
       if (!sameDraft) return;
+      if (!text.trim()) {
+        // Silence, or the wrong microphone: say so instead of just stopping.
+        pushToast({
+          variant: "info",
+          title: i18n.t("composer:dictation.nothingHeard"),
+          description: i18n.t("composer:dictation.nothingHeardHint"),
+        });
+        return;
+      }
       const box = target.current;
-      if (!box || !text.trim()) return;
+      if (!box) return;
       const next = insertTranscript(box.value, box.selectionStart, box.selectionEnd, text);
       onChangeRef.current(next.value);
       requestAnimationFrame(() => {
@@ -234,10 +253,15 @@ export function DictationButton({
       onPhase: setPhase,
       onText: insert,
       onCleanupFailed: reportCleanupFailure,
+      onCut: (why: DictationCut) =>
+        pushToast({
+          variant: "info",
+          title: i18n.t(`composer:dictation.cut.${why}`),
+          description: i18n.t("composer:dictation.cut.hint"),
+        }),
       onFailure: (failure: DictationFailure) => {
         end();
-        const recording =
-          failure.kind === "disconnected" || failure.kind === "host" ? failure.recording : null;
+        const recording = "recording" in failure ? failure.recording : null;
         const id = recording ? keepFailedRecording(recording, startedScope) : null;
         if (id === null) {
           reportFailure(failure);
@@ -357,15 +381,17 @@ export function DictationButton({
     return () => window.clearInterval(timer);
   }, [phase]);
 
-  // Offline: a recording still being made stops and keeps nothing; one
-  // already finished and on its way to the host is kept for Try again
-  // (`suspend` fails it as `disconnected`), since that loss is the
-  // connection's, not the person's.
+  // Offline: a finished recording, on its way to the host or stopped while
+  // it is away, is kept for Try again (`suspend` fails it as `disconnected`).
+  // One still being made goes on.
   useEffect(() => {
-    if (!disabled || !session.current) return;
-    if (phaseRef.current === "transcribing") session.current.suspend();
-    else discard();
-  }, [disabled, discard]);
+    if (disabled && phase === "transcribing") session.current?.suspend();
+  }, [disabled, phase]);
+  const awake = phase === "starting" || phase === "listening";
+  useEffect(() => {
+    if (!awake) return;
+    return keepScreenAwake();
+  }, [awake]);
   const shownScope = useRef(scope);
   useEffect(() => {
     if (session.current && sessionScope.current !== scope) discard();

@@ -1,4 +1,4 @@
-//! Keys as the browser's input commands want them (ADR-280).
+//! Keys as the browser's input commands want them (ADR-283).
 
 use rein_protocol::{BrowserButton, BrowserModifier};
 use serde_json::{Value, json};

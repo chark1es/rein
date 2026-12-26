@@ -158,6 +158,63 @@ export function parseLocalRef(raw: string | undefined | null): LocalRef | null {
   };
 }
 
+/**
+ * {@link parseLocalRef}, and a path in the home folder (`~/notes.md`) as well.
+ * Whose home it is only the thread's computer knows, and a `~` path is never
+ * read (ADR-128): it counts as outside every workspace, so its path is copied.
+ */
+export function parseFileRef(raw: string | undefined | null): LocalRef | null {
+  const value = raw?.trim() ?? "";
+  if (!/^~[\\/]/.test(value)) return parseLocalRef(raw);
+  const ref = parseLocalRef(`/${value.slice(2)}`);
+  return ref && { ...ref, path: `~${ref.path}` };
+}
+
+/** What a path in a sentence does not hold, and a command, a glob or a template does. */
+const NOT_A_PATH = /[<>*${}|&"'`=,;\n]|\.{3}|…|^[-@#?!]/;
+/** `.ts`, `.mp3`, `.7z`, but not the `.5` of a number. */
+const EXTENSION = /\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,10}$/;
+/** Files known by name alone. */
+const KNOWN_FILES = new Set([
+  "Brewfile",
+  "Caddyfile",
+  "Dockerfile",
+  "Gemfile",
+  "Jenkinsfile",
+  "Justfile",
+  "Makefile",
+  "Procfile",
+  "Rakefile",
+  "Vagrantfile",
+]);
+/** Ends of a host name, whose `:443` is a port and not a line. */
+const HOST_SUFFIX =
+  /\.(?:com|org|net|io|dev|app|ai|co|me|gg|edu|gov|local|localhost|internal|lan)$/i;
+
+/**
+ * The file a span of inline code names (`src/a.ts:42`), or `null`.
+ *
+ * Code spans hold far more than paths, so this asks for more than a link
+ * does: a folder and an extension, a name like `Dockerfile`, or a file name
+ * with a line. Spaces are read only in an absolute path; `cat src/a.ts` is a
+ * command. Whether the file exists is not asked: opening it says so.
+ */
+export function parseInlineCodeRef(raw: string): LocalRef | null {
+  const text = raw.trim();
+  if (!text || text.length > 300 || NOT_A_PATH.test(text)) return null;
+  const bare = !/[\\/]/.test(text);
+  const ref = parseFileRef(bare ? `./${text}` : text);
+  if (!ref) return null;
+  const path = bare ? ref.path.slice(2) : ref.path;
+  if (/[\\/]$/.test(path) || (/\s/.test(path) && !ref.absolute)) return null;
+  const name = fileBasename(path);
+  if (!KNOWN_FILES.has(name)) {
+    if (!EXTENSION.test(name)) return null;
+    if (bare && (ref.line === undefined || HOST_SUFFIX.test(name))) return null;
+  }
+  return { ...ref, path };
+}
+
 /** Folds `.` and `..` segments, never above the root. */
 function collapse(segments: string[]): string[] {
   const out: string[] = [];
@@ -256,7 +313,14 @@ export function destinationForDaemon(url: string): string {
   return /^file:/i.test(url.trim()) ? url : safeDecode(url);
 }
 
-type MdastNode = { type: string; url?: string; position?: unknown };
+type MdastNode = {
+  type: string;
+  url?: string;
+  value?: string;
+  data?: { hProperties?: Record<string, unknown> };
+  children?: MdastNode[];
+  position?: unknown;
+};
 type CompileContext = {
   stack: MdastNode[];
   resume: () => string;
@@ -287,4 +351,26 @@ export function remarkKeepWindowsPaths(this: {
       definitionDestinationString: keepWindowsDestination,
     },
   });
+}
+
+/** The attribute {@link remarkInlineFileRefs} leaves on a code span. */
+export const CODE_REF_ATTRIBUTE = "data-file-ref";
+
+/**
+ * Marks the inline code that names a file, for the `code` component. Code
+ * inside a link is left alone: the link says where it goes, and a reference
+ * never nests in another.
+ */
+export function remarkInlineFileRefs() {
+  const mark = (node: MdastNode): void => {
+    if (node.type === "link" || node.type === "linkReference") return;
+    if (node.type === "inlineCode" && parseInlineCodeRef(node.value ?? "")) {
+      node.data = {
+        ...node.data,
+        hProperties: { ...node.data?.hProperties, [CODE_REF_ATTRIBUTE]: "" },
+      };
+    }
+    node.children?.forEach(mark);
+  };
+  return mark;
 }

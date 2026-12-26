@@ -9,10 +9,10 @@
  * bridge is `null` there.
  */
 
-import { useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { commandForBinding, eventKey, isApplePlatform } from "@/lib/keybindings";
 import { secretShell } from "@/lib/platform/secrets";
-import { tauriInternals } from "@/lib/platform/tauri";
+import { listenOnShell, tauriInternals } from "@/lib/platform/tauri";
 
 /**
  * Where closing the window puts it while rein keeps running: hidden to the
@@ -36,9 +36,20 @@ export type DesktopShellBridge = {
   setAutostart(enabled: boolean): Promise<void>;
   shellSettings(): Promise<ShellSettings>;
   setKeepInTray(enabled: boolean): Promise<ShellSettings>;
-  /** Quits rein: the shell stops the daemon it started, then exits. */
+  /**
+   * Quits rein: the shell stops the daemon it started, then exits. While
+   * agents run it asks first ({@link useQuitQuestion}).
+   */
   quit(): Promise<void>;
+  /** Answers the shell's question about running agents (ADR-261). */
+  answerQuit(answer: QuitAnswer): Promise<void>;
 };
+
+/**
+ * What the view tells the shell about its question: that it is on screen (a
+ * page that never says so cannot hold the quit), or the person's choice.
+ */
+export type QuitAnswer = "shown" | "keep" | "cancel" | "quit";
 
 /** The desktop shell bridge, or `null` in the browser and on mobile. */
 export function desktopShellBridge(): DesktopShellBridge | null {
@@ -54,6 +65,9 @@ export function desktopShellBridge(): DesktopShellBridge | null {
     setKeepInTray: (enabled) => shell.invoke<ShellSettings>("shell_set_keep_in_tray", { enabled }),
     quit: async () => {
       await shell.invoke("shell_quit");
+    },
+    answerQuit: async (answer) => {
+      await shell.invoke("shell_quit_answer", { answer });
     },
   };
 }
@@ -94,4 +108,43 @@ export function useDesktopQuitShortcut(): void {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+}
+
+/** The shell asks before a quit that would stop agents (`quit.rs`). */
+const EVENT_QUIT_QUESTION = "rein://quit-question";
+
+/**
+ * The shell's open question before a quit: how many turns it would stop, or
+ * null, and the way to answer it. Always null outside the desktop app.
+ */
+export function useQuitQuestion(): {
+  turns: number | null;
+  answer: (answer: QuitAnswer) => void;
+} {
+  const [turns, setTurns] = useState<number | null>(null);
+  useEffect(() => {
+    if (!desktopShellBridge()) return;
+    let stopped = false;
+    let unlisten: (() => void) | null = null;
+    void listenOnShell<{ turns: number }>(EVENT_QUIT_QUESTION, (question) => {
+      if (!stopped) setTurns(question.turns);
+    })
+      .then((stop) => {
+        if (stopped) stop();
+        else unlisten = stop;
+      })
+      // Without the event nothing asks, and the shell quits as it always did.
+      .catch(() => undefined);
+    return () => {
+      stopped = true;
+      unlisten?.();
+    };
+  }, []);
+  const answer = useCallback((next: QuitAnswer) => {
+    if (next !== "shown") setTurns(null);
+    void desktopShellBridge()
+      ?.answerQuit(next)
+      .catch(() => undefined);
+  }, []);
+  return { turns, answer };
 }

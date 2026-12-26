@@ -1,5 +1,5 @@
 /**
- * Recording an agent's tab in the desktop app (ADR-280): the shell's pictures
+ * Recording an agent's tab in the desktop app (ADR-283): the shell's pictures
  * of the page, drawn on a canvas the web view records. Nothing is installed or
  * run for it.
  *

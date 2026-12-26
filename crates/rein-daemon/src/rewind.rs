@@ -11,7 +11,9 @@
 //! and only then publishes the new in-memory state. A crash between the apply
 //! and the commit is rolled back from the journal at the next startup.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -267,6 +269,7 @@ pub(crate) fn removed_turns(prompts: &[LivePrompt], index: usize) -> Vec<TurnId>
 /// The order of turns decides, never a range of sequences: a prompt queued
 /// behind a running turn is journaled before that turn's reply, and the reply
 /// stays when the queued prompt is edited.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct TurnCuts {
     /// The turns still part of the thread, oldest first.
@@ -276,6 +279,7 @@ pub(crate) struct TurnCuts {
     removed: HashSet<TurnId>,
 }
 
+#[cfg(test)]
 impl TurnCuts {
     /// Reads one row. Only turn starts, completed items and rewinds matter.
     pub(crate) fn apply(&mut self, event: &Event) {
@@ -854,6 +858,36 @@ pub(crate) fn pending_journals(store: &SnapshotStore) -> Vec<PendingJournal> {
         .collect();
     journals.sort_by(|left, right| left.path.cmp(&right.path));
     journals
+}
+
+/// Sets every pending journal for the worktree at `workspace` aside, before that is
+/// checked out again for `thread`: it is about the files of the old checkout, and
+/// recovery would write them over what is in the new one. Renamed beside the others,
+/// it is never read again, and keeps the blobs it names from being pruned. Answers
+/// whose each was, and where it is.
+pub(crate) fn set_aside(
+    store: &SnapshotStore,
+    workspace: &Path,
+    thread: &ThreadId,
+) -> Result<Vec<(ThreadId, PathBuf)>, String> {
+    use crate::worktrees::git::norm_listed;
+    let workspace = norm_listed(workspace);
+    let mut aside = Vec::new();
+    for journal in pending_journals(store) {
+        let owner = match read_pending_journal(&journal) {
+            Ok(it) if norm_listed(it.workspace()) == workspace => it.thread_id().clone(),
+            Err(_) if journal.thread_id.as_ref() == Some(thread) => thread.clone(),
+            _ => continue,
+        };
+        let kept = journal.path.with_extension("json.aside");
+        fs::rename(&journal.path, &kept)
+            .map_err(|error| error.to_string())
+            .and_then(|()| sync_dir(&store.restores_dir()))
+            .map_err(|error| format!("{}: {error}", journal.path.display()))?;
+        tracing::warn!(thread_id = %owner, kept = %kept.display(), "an interrupted file restore was for a worktree that is checked out again; set its journal aside");
+        aside.push((owner, kept));
+    }
+    Ok(aside)
 }
 
 /// The ids of every restore journal still on disk, oldest first.

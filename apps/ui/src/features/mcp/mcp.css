@@ -65,6 +65,15 @@
   gap: 6px;
   margin: 2px 0 16px;
 }
+.mcp-sign-in {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 16px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--fill);
+}
 .mcp-field,
 .mcp-target {
   display: grid;

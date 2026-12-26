@@ -1,5 +1,5 @@
 //! One tab of the computer's own browser, and what can be done to its page
-//! (ADR-280).
+//! (ADR-283).
 //!
 //! Clicks, keys and drags are the browser's own input, not script events, so
 //! a page cannot tell them from a person's hand. What a page's dialog holds up
@@ -905,6 +905,7 @@ impl Tab {
             dx,
             dy,
             to,
+            direction,
             ..
         } = op
         else {
@@ -915,8 +916,8 @@ impl Tab {
             BrowserScrollTo::Top => "top",
             BrowserScrollTo::Bottom => "bottom",
         });
-        self.run("scroll", json!({"dx": dx, "dy": dy, "to": to}), node)
-            .await
+        let args = json!({"dx": dx, "dy": dy, "to": to, "direction": direction});
+        self.run("scroll", args, node).await
     }
 }
 

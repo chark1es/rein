@@ -1,4 +1,4 @@
-//! The phone's widget list over a real socket (ADR-260): read, pushed when an
+//! The phone's widget list over a real socket (ADR-276): read, pushed when an
 //! agent changes it, and removed by the person.
 
 use std::sync::Arc;

@@ -205,4 +205,62 @@ describe("file references (ADR-128)", () => {
     expect(container.querySelectorAll("a")).toHaveLength(2);
     expect(container.querySelector(".md-file-ref")).toBeNull();
   });
+
+  it("copies a path in the home folder and never navigates", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.assign(navigator, { clipboard: { writeText } });
+    const { container } = await show("[notes](~/notes.md) and [shot](~/shot.png)");
+    expect(container.querySelector("a")).toBeNull();
+    for (const ref of container.querySelectorAll(".md-file-ref")) fireEvent.click(ref);
+    expect(writeText.mock.calls).toEqual([["~/notes.md"], ["~/shot.png"]]);
+    expect(resolved.calls).toEqual([]);
+    expect(getState().ui.pendingIdePath).toBeNull();
+  });
+});
+
+describe("paths in inline code (ADR-256)", () => {
+  it("open the file at its line and still read as code", async () => {
+    const { container } = await show("Fixed in `src/a.ts:42`, not in `useState`.");
+    const refs = container.querySelectorAll(".md-file-ref");
+    expect(refs).toHaveLength(1);
+    expect(refs[0]?.querySelector("code")?.textContent).toBe("src/a.ts:42");
+    expect(container.querySelectorAll("code")).toHaveLength(2);
+    fireEvent.click(refs[0] as HTMLElement);
+    expect(getState().ui.pendingIdePath).toBe("src/a.ts");
+    expect(getState().ui.pendingIdeLine).toBe(42);
+  });
+
+  it("stay one reference inside a link, and plain in a code block", async () => {
+    const { container } = await show(
+      "[`src/a.ts`](/work/repo/src/b.ts) [`src/c.ts`](https://example.com)\n\n```\nsrc/d.ts\n```",
+    );
+    expect(container.querySelectorAll(".md-file-ref")).toHaveLength(1);
+    fireEvent.click(container.querySelector(".md-file-ref") as HTMLElement);
+    expect(getState().ui.pendingIdePath).toBe("src/b.ts");
+    expect(container.querySelectorAll("a")).toHaveLength(1);
+  });
+
+  it("do not ask the daemon for an image no message shows", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.assign(navigator, { clipboard: { writeText } });
+    const { container } = await show("Saved to `/tmp/shot.png`.");
+    fireEvent.click(container.querySelector(".md-file-ref") as HTMLElement);
+    expect(resolved.calls).toEqual([]);
+    expect(writeText).toHaveBeenCalledWith("/tmp/shot.png");
+  });
+
+  it("do not open while the text is being selected", async () => {
+    const { container } = await show("See `src/a.ts`.");
+    const ref = container.querySelector(".md-file-ref") as HTMLElement;
+    window.getSelection()?.selectAllChildren(ref);
+    fireEvent.click(ref);
+    expect(getState().ui.pendingIdePath).toBeNull();
+    window.getSelection()?.removeAllRanges();
+  });
+
+  it("are plain code outside a thread", () => {
+    const { container } = render(<Markdown text="See `src/a.ts:42`." />);
+    expect(container.querySelector(".md-file-ref")).toBeNull();
+    expect(container.querySelector("code")?.textContent).toBe("src/a.ts:42");
+  });
 });

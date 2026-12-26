@@ -412,46 +412,14 @@ struct StoreState {
 impl OAuthStore {
     /// Opens the store, treating a missing file as empty.
     ///
-    /// A file the daemon cannot read is quarantined instead of stopping the
-    /// daemon: every grant in it is lost, which is the safe direction, and the
-    /// person is told where the old file went.
+    /// A damaged file is quarantined instead of stopping the daemon: every
+    /// grant in it is lost, which is the safe direction, and the log says where
+    /// the old file went. One that a newer rein wrote waits for it (ADR-262).
     pub fn open(data_dir: &Path) -> std::io::Result<Self> {
         let path = data_dir.join(FILE);
-        let mut existed = true;
-        let file = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<StoreFile>(&bytes) {
-                Ok(file) => file,
-                Err(error) => {
-                    existed = false;
-                    let quarantine = quarantine_path(&path);
-                    // Never log the serde detail: a data error quotes the
-                    // unexpected value, and that value can be a credential.
-                    let kind = match error.classify() {
-                        serde_json::error::Category::Io => "a read failure",
-                        serde_json::error::Category::Syntax => "invalid JSON",
-                        serde_json::error::Category::Data => "an unexpected shape",
-                        serde_json::error::Category::Eof => "a truncated file",
-                    };
-                    tracing::warn!(
-                        kind,
-                        line = error.line(),
-                        column = error.column(),
-                        path = %path.display(),
-                        quarantined = %quarantine.display(),
-                        "the outside-agent grant file is unreadable; starting with no grants"
-                    );
-                    // A best-effort move: if it fails, the empty store still
-                    // starts and the unreadable file stays for inspection.
-                    let _ = std::fs::rename(&path, &quarantine);
-                    StoreFile::default()
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                existed = false;
-                StoreFile::default()
-            }
-            Err(error) => return Err(error),
-        };
+        let stored = crate::atomic_file::read_json::<StoreFile>(&path)?;
+        let existed = stored.is_some();
+        let file = stored.unwrap_or_default();
         let store = Self {
             path,
             state: Mutex::new(StoreState {
@@ -1825,12 +1793,6 @@ fn redirect_with(
     Ok(url.to_string())
 }
 
-/// Where an unreadable store is moved so the daemon can start empty.
-fn quarantine_path(path: &Path) -> PathBuf {
-    let stamp = Utc::now().format("%Y%m%dT%H%M%S");
-    path.with_extension(format!("corrupt-{stamp}.json"))
-}
-
 fn random_hex() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
@@ -2465,6 +2427,19 @@ mod tests {
             })
             .collect();
         assert_eq!(quarantined.len(), 1, "the bad file must be kept aside");
+    }
+
+    #[test]
+    fn a_newer_versions_store_waits_for_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(FILE);
+        let kept = crate::atomic_file::kept_path(&path);
+        std::fs::write(&path, br#"{"enabled":{"until":"noon"}}"#).expect("write");
+        assert!(!OAuthStore::open(dir.path()).expect("open").enabled());
+        assert!(kept.exists() && !path.exists());
+        std::fs::write(&kept, br#"{"enabled":true}"#).expect("readable");
+        assert!(OAuthStore::open(dir.path()).expect("open").enabled());
+        assert!(path.exists() && !kept.exists());
     }
 
     /// The code out of an approval redirect.

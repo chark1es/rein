@@ -160,6 +160,7 @@
 .q-bw-line .grow {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 .q-bw-line .q-btn {
   flex: none;
@@ -179,6 +180,35 @@
   flex: 0 1 200px;
   min-width: 80px;
   height: 24px;
+}
+
+/* Find on page: the line's field takes the room its buttons leave. */
+.q-bw-find {
+  gap: 2px;
+  padding-right: 8px;
+}
+.q-bw-find-in {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font-size: 12px;
+  outline: none;
+}
+.q-bw-find-in::placeholder {
+  color: var(--fg-3);
+}
+.q-bw-find-count {
+  flex: none;
+  padding: 0 6px;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+.q-bw-find .q-ibtn[aria-disabled="true"] {
+  opacity: 0.4;
 }
 
 .q-bw-body {
@@ -252,7 +282,7 @@
   font-feature-settings: "tnum";
 }
 
-/* A tab of the computer's own browser (ADR-280): its newest still. */
+/* A tab of the computer's own browser (ADR-283): its newest still. */
 .q-bw-live {
   position: relative;
   flex: 1;

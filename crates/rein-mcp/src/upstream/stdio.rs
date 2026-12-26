@@ -529,6 +529,7 @@ async fn read_stdout(
                         let _ = stdin.lock().await.write_all(line.as_bytes()).await;
                     }
                     Err(error) => {
+                        let error = stderr_line(error.to_string().as_bytes());
                         tracing::debug!(server = %name, %error, "ignoring malformed child message");
                     }
                 }

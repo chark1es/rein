@@ -434,6 +434,24 @@ describe("runGitChain", () => {
     });
   });
 
+  it("commits only the files the person chose", async () => {
+    const commit = vi.fn(async () => COMMITTED);
+    await runGitChain(deps({ commit }), {
+      threadId: "th_1",
+      action: "commit",
+      status: STATUS,
+      message: "x",
+      paths: ["a.ts"],
+    });
+    expect(commit).toHaveBeenCalledWith(
+      "th_1",
+      "x",
+      true,
+      { branch: "feature/widget", push_remote: null, push_url: null },
+      ["a.ts"],
+    );
+  });
+
   it("keeps an empty error as the no-message marker", async () => {
     const api = deps({
       commit: async () => {

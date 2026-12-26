@@ -217,7 +217,13 @@ where
 impl Endpoint {
     /// Reads where the daemon listens and the token for it.
     pub(super) fn load(config: &Config) -> Result<Self> {
-        let target = local_target(config)?;
+        // Follow the listener announced by this data directory, including
+        // an ephemeral port. Still require proof on the very same connection.
+        let target = if config.data_dir.join(crate::serving::SERVING_FILE).try_exists()? {
+            crate::serving::own_address(&config.data_dir)?
+        } else {
+            local_target(config)?
+        };
         let token = crate::auth::TokenStore::new(&config.data_dir)
             .load()
             .context("read the local access token")?

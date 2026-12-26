@@ -42,7 +42,7 @@ export const BinaryKind = {
   PtySnapshotPart: 10,
   /**
    * A JPEG still of a tab of the computer's own browser, daemon to client; the
-   * client answers with an empty one carrying the `seq` it drew (ADR-280).
+   * client answers with an empty one carrying the `seq` it drew (ADR-283).
    */
   BrowserFrame: 11,
 } as const;

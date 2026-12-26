@@ -11,4 +11,9 @@ path: string,
 /**
  * Human-readable reason.
  */
-reason: string, };
+reason: string, 
+/**
+ * The [`TrackedWorktree::identity`] of the checkout the reason is about,
+ * to be sent back with a request to remove it anyway.
+ */
+identity?: string, };

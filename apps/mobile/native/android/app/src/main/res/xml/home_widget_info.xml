@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The home screen only: never the lock screen (ADR-260). Android 16 and newer
+<!-- The home screen only: never the lock screen (ADR-276). Android 16 and newer
      read xml-v36, which also refuses a lock screen that takes any widget. -->
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:configure="dev.spwnd.rein.HomeWidgetChooser"

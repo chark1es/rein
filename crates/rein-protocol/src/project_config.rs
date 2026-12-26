@@ -72,11 +72,11 @@ pub struct ProjectAction {
     #[ts(optional)]
     pub preview_url: Option<String>,
     /// With `run_on_worktree_create`: the thread's first turn waits for this
-    /// action to end (`"async": false` in the file, ADR-262).
+    /// action to end (`"async": false` in the file, ADR-280).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<bool>")]
     pub blocks_first_turn: bool,
-    /// Launching the action opens `preview_url` (ADR-262).
+    /// Launching the action opens `preview_url` (ADR-280).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<bool>")]
     pub auto_open_preview: bool,
@@ -115,7 +115,7 @@ pub struct ProjectConfig {
     #[ts(optional)]
     pub submodules: Option<WorktreeSubmodules>,
     /// `worktree.create`: the command that makes a thread's worktree instead
-    /// of rein's `git worktree add` (ADR-262). Runs only with its own
+    /// of rein's `git worktree add` (ADR-280). Runs only with its own
     /// approval ([`ProjectConfigView::worktree_commands_approved`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -268,7 +268,7 @@ pub struct ProjectConfigView {
     pub has_approvals: bool,
     /// Whether the file's `worktree.create` and `worktree.remove` may run.
     /// Kept apart from `trust`: an app that does not know these commands can
-    /// approve the file without ever showing them (ADR-262).
+    /// approve the file without ever showing them (ADR-280).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<bool>")]
     pub worktree_commands_approved: bool,

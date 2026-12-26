@@ -1,7 +1,8 @@
 //! GitHub (github.com and GitHub Enterprise Server) client.
 //!
-//! REST handles listing, detail, diffs, comments and checks. GraphQL is used
-//! for review threads because REST exposes flat inline comments with no thread
+//! REST handles listing, detail, diffs, comments and checks. GraphQL adds the
+//! review and check state the REST PR lists leave out, and is used for review
+//! threads because REST exposes flat inline comments with no thread
 //! id and no resolved flag; the GraphQL `reviewThreads` connection has both.
 //! If GraphQL is unavailable (very old GHES), the client falls back to grouping
 //! REST comments by reply chain.
@@ -9,21 +10,24 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use rein_protocol::{
-    ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment, ForgeCommentPage,
-    ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus, ForgeIssue,
-    ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage, ForgeIssueUpdate,
-    ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr, ForgePrFilter, ForgePrState, ForgePrSummary,
+    ForgeActionBlock, ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment,
+    ForgeCommentPage, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus,
+    ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage,
+    ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeMethod, ForgeMergeable, ForgeNewPr,
+    ForgePrAction, ForgePrActions, ForgePrFilter, ForgePrNotice, ForgePrState, ForgePrSummary,
     ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment, ForgeReviewState,
-    ForgeReviewThread,
+    ForgeReviewThread, ForgeReviewVerdict,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
 use url::form_urlencoded;
 
+use crate::actions::{PrFacts, approved_head, refused, same_head};
 use crate::common::{
-    RequiredSyntax, duration_ms, end_times, finish_checks, github_check_status, lenient_datetime,
-    map_commit_gh_like, mark_required, optional_text, parse_datetime, parse_optional_datetime,
-    text, validate_repo,
+    RequiredSyntax, aggregate_review, duration_ms, end_times, finish_checks, fork_name,
+    github_check_status, latest_verdicts, lenient_datetime, map_commit_gh_like, mark_required,
+    optional_deadline, optional_read, optional_text, parse_datetime, parse_optional_datetime, text,
+    validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, auth_header, next_link};
@@ -127,9 +131,11 @@ impl GitHubClient {
             let response = self.http.request(Method::GET, &current, None, true).await?;
             let following = self.http.next_page(&response.headers, &current)?;
             let value = self.http.json(response)?;
-            let Some(array) = value.as_array() else {
-                break;
-            };
+            // Not the end of the list: a watch would take every row that is
+            // missing here for a new one on the next read.
+            let array = value
+                .as_array()
+                .ok_or_else(|| ForgeError::Parse("GitHub returned no list".into()))?;
             values.extend(array.iter().cloned());
             next = following;
         }
@@ -184,7 +190,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
               createdAt
               updatedAt
               url
-              author { login }
+              author { __typename login }
               replyTo { id }
             }
           }
@@ -262,6 +268,58 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
             cursor = Some(next);
         }
         Ok(Some((threads, truncated)))
+    }
+
+    /// Fills in what the REST lists leave out of a row: how its review and
+    /// its checks stand and, for a search result, its branches.
+    ///
+    /// Best effort. When GraphQL refuses, fails or takes too long, the rows
+    /// stay as REST gave them, with those facts unknown. GraphQL has a quota
+    /// of its own: a wait for it that does not fit is refused at once.
+    async fn fill_list_rows(&self, repo: &ForgeRepoRef, prs: &mut [ForgePrSummary]) {
+        if prs.is_empty() {
+            return;
+        }
+        let rows: String = prs
+            .iter()
+            .map(|pr| format!("p{0}: pullRequest(number: {0}) {{ ...row }}\n", pr.number))
+            .collect();
+        let query = format!(
+            r#"
+query($owner: String!, $repo: String!) {{
+  repository(owner: $owner, name: $repo) {{
+{rows}  }}
+}}
+fragment row on PullRequest {{
+  headRefName
+  headRefOid
+  baseRefName
+  reviewDecision
+  latestOpinionatedReviews(first: 20) {{ nodes {{ state }} }}
+  commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }}
+}}"#
+        );
+        let body = json!({
+            "query": query,
+            "variables": { "owner": repo.owner, "repo": repo.repo }
+        });
+        let value = match self
+            .http
+            .post_json_within(&self.graphql, &body, crate::common::OPTIONAL_READS)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::debug!(%error, "GitHub PR rows stay without review and check state");
+                return;
+            }
+        };
+        for pr in prs {
+            let row = &value["data"]["repository"][format!("p{}", pr.number)];
+            if row.is_object() {
+                fill_list_row(pr, row);
+            }
+        }
     }
 
     fn fallback_threads(comments: &[Value]) -> Vec<ForgeReviewThread> {
@@ -786,6 +844,48 @@ query($owner: String!, $repo: String!, $number: Int!) {
         Ok(Some(MergeQueueHistory { last_removal }))
     }
 
+    /// What the base branch's rules leave of `methods`, and whether only a
+    /// merge queue may merge. Rules the token cannot see change nothing: the
+    /// merge itself is still refused.
+    async fn merge_rules(
+        &self,
+        repo: &ForgeRepoRef,
+        base_ref: &str,
+        methods: &mut Vec<ForgeMergeMethod>,
+    ) -> Result<bool> {
+        let base = self.repo_url(repo);
+        let branch = encode_segment(base_ref);
+        let rules_url = format!("{base}/rules/branches/{branch}?per_page=100");
+        let classic_url = format!("{base}/branches/{branch}/protection");
+        let (rules, classic) = futures::try_join!(
+            self.linked_pages(&rules_url, None),
+            self.branch_rules(&classic_url),
+        )?;
+        let mut queue = false;
+        let mut linear = classic
+            .is_some_and(|value| value["required_linear_history"]["enabled"] == Value::Bool(true));
+        for rule in rules.unwrap_or_default() {
+            match rule["type"].as_str() {
+                Some("merge_queue") => queue = true,
+                Some("required_linear_history") => linear = true,
+                Some("pull_request") => {
+                    if let Some(allowed) = rule["parameters"]["allowed_merge_methods"].as_array() {
+                        methods.retain(|method| {
+                            allowed
+                                .iter()
+                                .any(|name| name.as_str() == Some(method_name(*method)))
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if linear {
+            methods.retain(|method| *method != ForgeMergeMethod::Merge);
+        }
+        Ok(queue)
+    }
+
     async fn head_sha(&self, repo: &ForgeRepoRef, number: u32) -> Result<String> {
         let pr = self.fetch_pr(repo, number).await?;
         pr["head"]["sha"]
@@ -926,7 +1026,7 @@ impl Forge for GitHubClient {
             }
         };
         let value = self.get_json(&url).await?;
-        if search {
+        let mut page = if search {
             let items = value["items"]
                 .as_array()
                 .ok_or_else(|| ForgeError::Parse("GitHub search returned no items".into()))?;
@@ -935,11 +1035,11 @@ impl Forge for GitHubClient {
                 .iter()
                 .filter_map(|item| map_search_item(repo, item))
                 .collect::<Vec<_>>();
-            Ok(PrPage {
+            PrPage {
                 has_more: total > u64::from(page) * 50,
                 prs,
                 page,
-            })
+            }
         } else {
             let items = value
                 .as_array()
@@ -948,19 +1048,25 @@ impl Forge for GitHubClient {
                 .iter()
                 .filter_map(|item| map_pr_summary(repo, item))
                 .collect::<Vec<_>>();
-            Ok(PrPage {
+            PrPage {
                 has_more: items.len() == 50,
                 prs,
                 page,
-            })
+            }
+        };
+        // A branch lookup only asks whether a PR exists.
+        if !matches!(filter, ForgePrFilter::ByBranch { .. }) {
+            self.fill_list_rows(repo, &mut page.prs).await;
         }
+        Ok(page)
     }
 
     async fn get_pr(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePullRequest> {
         validate_repo(repo)?;
         let value = self.fetch_pr(repo, number).await?;
         let mut pr = map_pr_detail(repo, &value)?;
-        pr.reviewers = self.fetch_reviews(repo, number).await.unwrap_or_default();
+        let reviews = optional_read(optional_deadline(), self.fetch_reviews(repo, number)).await;
+        pr.reviewers = latest_verdicts(reviews.and_then(Result::ok).unwrap_or_default());
         pr.summary.review = aggregate_review(&pr.reviewers);
         Ok(pr)
     }
@@ -1111,6 +1217,167 @@ impl Forge for GitHubClient {
         // A push while the runs were read makes them old news.
         check_head(&sha, &self.head_sha(repo, number).await?, "re-run")?;
         self.rerequest_suites(repo, &suites).await
+    }
+
+    async fn pr_actions(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePrActions> {
+        validate_repo(repo)?;
+        let repo_url = self.repo_url(repo);
+        let reviews_url = format!("{repo_url}/pulls/{number}/reviews?per_page=100");
+        let user_url = format!("{}/user", self.api);
+        let (pr, repository, reviews, viewer) = futures::try_join!(
+            self.fetch_pr(repo, number),
+            self.http.request(Method::GET, &repo_url, None, true),
+            self.get_all(&reviews_url, 3),
+            async { Ok::<_, ForgeError>(self.get_json(&user_url).await.ok()) },
+        )?;
+        let scopes = token_scopes(&repository.headers);
+        let repository = self.http.json(repository)?;
+        let head_sha = optional_text(&pr["head"], "sha").unwrap_or_default();
+        let login = viewer.and_then(|viewer| optional_text(&viewer, "login"));
+        let author = text(&pr["user"], "login");
+        let own = login
+            .as_deref()
+            .is_some_and(|login| login.eq_ignore_ascii_case(&author));
+
+        // GitHub names the allowed methods only to accounts that can push.
+        let mut merge_methods: Vec<_> = [
+            ("allow_merge_commit", ForgeMergeMethod::Merge),
+            ("allow_squash_merge", ForgeMergeMethod::Squash),
+            ("allow_rebase_merge", ForgeMergeMethod::Rebase),
+        ]
+        .into_iter()
+        .filter(|(key, _)| repository[key].as_bool() != Some(false))
+        .map(|(_, method)| method)
+        .collect();
+        let queue = self
+            .merge_rules(repo, &text(&pr["base"], "ref"), &mut merge_methods)
+            .await?;
+
+        let lacks_scope = scopes.is_some_and(|scopes| {
+            !scopes.iter().any(|scope| scope == "repo")
+                && (repository["private"].as_bool() == Some(true)
+                    || !scopes.iter().any(|scope| scope == "public_repo"))
+        });
+        let account = if lacks_scope {
+            Some(ForgeActionBlock::TokenScope)
+        } else if repository["archived"].as_bool() == Some(true) {
+            Some(ForgeActionBlock::NotPermitted)
+        } else {
+            None
+        };
+        // Permissions GitHub does not report are left to its own answer.
+        let may = |roles: &[&str]| {
+            let permissions = &repository["permissions"];
+            !permissions.is_object()
+                || roles
+                    .iter()
+                    .any(|role| permissions[role].as_bool() == Some(true))
+        };
+        let unless = |allowed: bool| (!allowed).then_some(ForgeActionBlock::NotPermitted);
+        let push = may(&["push", "maintain", "admin"]);
+        let manage = account.or(unless(own || push || may(&["triage"])));
+        let review = account.or(own.then_some(ForgeActionBlock::OwnPullRequest));
+        let merge = account.or(unless(push)).or(if queue {
+            Some(ForgeActionBlock::MergeQueue)
+        } else {
+            merge_block(&pr)
+        });
+        PrFacts {
+            repo,
+            number,
+            state: pr_state(&pr),
+            draft: pr["draft"].as_bool().unwrap_or(false),
+            head_repo: fork_name(repo, &pr["head"]["repo"]),
+            merge_methods,
+            merge,
+            approve: review.or(approved_head(&reviews, login.as_deref(), &head_sha)
+                .then_some(ForgeActionBlock::AlreadyApproved)),
+            request_changes: review,
+            manage,
+            resolve_threads: account.or(unless(own || push)),
+            head_sha: Some(head_sha),
+        }
+        .finish()
+    }
+
+    async fn act_on_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        head_sha: &str,
+        action: &ForgePrAction,
+    ) -> Result<Option<ForgePrNotice>> {
+        validate_repo(repo)?;
+        let pr = self.fetch_pr(repo, number).await?;
+        same_head(pr["head"]["sha"].as_str(), head_sha)?;
+        let url = format!("{}/pulls/{number}", self.repo_url(repo));
+        match action {
+            ForgePrAction::Merge { method } => {
+                self.http
+                    .put_json(
+                        &format!("{url}/merge"),
+                        &json!({"sha": head_sha, "merge_method": method_name(*method)}),
+                    )
+                    .await
+                    .map_err(refused)?;
+            }
+            ForgePrAction::Review { verdict, body } => {
+                let event = match verdict {
+                    ForgeReviewVerdict::Approve => "APPROVE",
+                    ForgeReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+                };
+                self.http
+                    .post_json(
+                        &format!("{url}/reviews"),
+                        &json!({"commit_id": head_sha, "event": event, "body": body.trim()}),
+                    )
+                    .await?;
+            }
+            ForgePrAction::Close => {
+                self.http
+                    .patch_json(&url, &json!({"state": "closed"}))
+                    .await?;
+            }
+            ForgePrAction::Reopen => {
+                self.http
+                    .patch_json(&url, &json!({"state": "open"}))
+                    .await?;
+            }
+            ForgePrAction::MarkReady => {
+                let id = optional_text(&pr, "node_id")
+                    .ok_or_else(|| ForgeError::Parse("the PR has no node id".into()))?;
+                self.action_data(
+                    "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { clientMutationId } }",
+                    json!({"id": id}),
+                )
+                .await?;
+            }
+            ForgePrAction::ResolveThread {
+                thread_id,
+                resolved,
+            } => {
+                // The mutation takes any thread the account can reach, so it
+                // must be one of this pull request.
+                let (threads, _) = self.review_threads(repo, number).await?.ok_or_else(|| {
+                    ForgeError::Unsupported(
+                        "this account cannot read GitHub's review threads, so it cannot resolve them"
+                            .into(),
+                    )
+                })?;
+                if !threads.iter().any(|thread| thread.thread_id == *thread_id) {
+                    return Err(ForgeError::NotFound(
+                        "that review thread is no longer on this pull request".into(),
+                    ));
+                }
+                let query = if *resolved {
+                    "mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { clientMutationId } }"
+                } else {
+                    "mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { clientMutationId } }"
+                };
+                self.action_data(query, json!({"id": thread_id})).await?;
+            }
+        }
+        Ok(None)
     }
 
     async fn reply(
@@ -1293,12 +1560,12 @@ impl Forge for GitHubClient {
         self.read_lifecycle(repo, number).await
     }
 
-    async fn act_on_pr(
+    async fn apply_pr_lifecycle(
         &self,
         repo: &ForgeRepoRef,
         number: u32,
         expected_head: &str,
-        action: rein_protocol::ForgePrAction,
+        action: rein_protocol::ForgePrLifecycleAction,
     ) -> Result<rein_protocol::ForgePrActionOutcome> {
         self.perform(repo, number, expected_head, action).await
     }
@@ -1411,6 +1678,46 @@ fn waits_only_for_time(deployment: &Value) -> bool {
             .is_none_or(|reviewers| reviewers.is_empty())
 }
 
+/// GitHub's name of a merge method, in a merge and in a ruleset.
+fn method_name(method: ForgeMergeMethod) -> &'static str {
+    match method {
+        ForgeMergeMethod::Squash => "squash",
+        ForgeMergeMethod::Rebase => "rebase",
+        // GitHub offers no other; a merge checks the method first.
+        ForgeMergeMethod::Merge | ForgeMergeMethod::RebaseMerge | ForgeMergeMethod::FastForward => {
+            "merge"
+        }
+    }
+}
+
+/// What GitHub says stands between an open PR and its merge.
+fn merge_block(pr: &Value) -> Option<ForgeActionBlock> {
+    match pr["mergeable_state"].as_str() {
+        _ if pr["mergeable"].as_bool() == Some(false) => Some(ForgeActionBlock::Conflicts),
+        Some("dirty") => Some(ForgeActionBlock::Conflicts),
+        Some("behind") => Some(ForgeActionBlock::Behind),
+        Some("blocked") => Some(ForgeActionBlock::Rules),
+        // Also `unstable` (an optional check failed) and `has_hooks`.
+        Some(state) if state != "unknown" && pr["mergeable"].as_bool() == Some(true) => None,
+        _ => Some(ForgeActionBlock::Checking),
+    }
+}
+
+/// The scopes of a classic or OAuth token. `None` for a token that reports
+/// none (a fine-grained or a GitHub App token), whose permissions GitHub does
+/// not tell.
+fn token_scopes(headers: &reqwest::header::HeaderMap) -> Option<Vec<String>> {
+    let scopes: Vec<String> = headers
+        .get("x-oauth-scopes")?
+        .to_str()
+        .ok()?
+        .split(',')
+        .map(|scope| scope.trim().to_owned())
+        .filter(|scope| !scope.is_empty())
+        .collect();
+    (!scopes.is_empty()).then_some(scopes)
+}
+
 fn graphql_url(base_url: &str) -> String {
     if base_url.eq_ignore_ascii_case("https://github.com") {
         "https://api.github.com/graphql".to_owned()
@@ -1433,10 +1740,11 @@ fn pr_state(value: &Value) -> ForgePrState {
         || value["state"].as_str() == Some("merged")
     {
         ForgePrState::Merged
+    } else if value["state"].as_str() == Some("closed") {
+        // Before the draft flag, which a closed draft keeps.
+        ForgePrState::Closed
     } else if value["draft"].as_bool().unwrap_or(false) {
         ForgePrState::Draft
-    } else if value["state"].as_str() == Some("closed") {
-        ForgePrState::Closed
     } else {
         ForgePrState::Open
     }
@@ -1486,10 +1794,11 @@ pub(crate) fn map_search_item(repo: &ForgeRepoRef, value: &Value) -> Option<Forg
     let pull_merged_at = lenient_datetime(pull, "merged_at");
     let state = if pull_merged_at.is_some() {
         ForgePrState::Merged
+    } else if value["state"].as_str() == Some("closed") {
+        // Before the draft flag, which a closed draft keeps.
+        ForgePrState::Closed
     } else if value["draft"].as_bool().unwrap_or(false) {
         ForgePrState::Draft
-    } else if value["state"].as_str() == Some("closed") {
-        ForgePrState::Closed
     } else {
         ForgePrState::Open
     };
@@ -1518,6 +1827,41 @@ pub(crate) fn map_search_item(repo: &ForgeRepoRef, value: &Value) -> Option<Forg
         review: ForgeReviewState::Pending,
         draft: value["draft"].as_bool().unwrap_or(false),
     })
+}
+
+/// Puts one PR's GraphQL answer on its list row.
+fn fill_list_row(pr: &mut ForgePrSummary, row: &Value) {
+    if pr.head_branch.is_empty() {
+        pr.head_branch = text(row, "headRefName");
+    }
+    if pr.base_branch.is_empty() {
+        pr.base_branch = text(row, "baseRefName");
+    }
+    if pr.head_sha.is_none() {
+        pr.head_sha = optional_text(row, "headRefOid");
+    }
+    pr.review = match row["reviewDecision"].as_str() {
+        Some("APPROVED") => ForgeReviewState::Approved,
+        Some("CHANGES_REQUESTED") => ForgeReviewState::ChangesRequested,
+        Some(_) => ForgeReviewState::Pending,
+        // GitHub decides nothing on a branch that needs no review; the
+        // reviewers' own verdicts still stand.
+        None => aggregate_review(
+            &row["latestOpinionatedReviews"]["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(map_review)
+                .collect::<Vec<_>>(),
+        ),
+    };
+    let rollup = &row["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
+    pr.checks = match rollup.as_str() {
+        Some("SUCCESS") => ForgeChecksState::Passing,
+        Some("FAILURE" | "ERROR") => ForgeChecksState::Failing,
+        Some("PENDING" | "EXPECTED") => ForgeChecksState::Pending,
+        _ => ForgeChecksState::Unknown,
+    };
 }
 
 fn map_pr_detail(repo: &ForgeRepoRef, value: &Value) -> Result<ForgePullRequest> {
@@ -1629,6 +1973,17 @@ fn map_review_comment(value: &Value) -> Option<ForgeReviewComment> {
     })
 }
 
+/// A GraphQL actor's login as REST spells it: GraphQL drops the `[bot]` that
+/// marks an app's account.
+fn graphql_login(actor: &Value) -> String {
+    let login = text(actor, "login");
+    if actor["__typename"] == "Bot" && !login.ends_with("[bot]") {
+        format!("{login}[bot]")
+    } else {
+        login
+    }
+}
+
 fn map_review_thread(value: &Value) -> Option<ForgeReviewThread> {
     let side = match value["diffSide"].as_str() {
         Some("LEFT") => ForgeDiffSide::Left,
@@ -1646,7 +2001,7 @@ fn map_review_thread(value: &Value) -> Option<ForgeReviewThread> {
             Some(ForgeReviewComment {
                 comment_id,
                 thread_id: optional_text(value, "id"),
-                author: text(&comment["author"], "login"),
+                author: graphql_login(&comment["author"]),
                 body: text(comment, "body"),
                 created_at: parse_datetime(&comment["createdAt"], "createdAt").ok()?,
                 updated_at: parse_optional_datetime(comment.get("updatedAt"), "updatedAt")
@@ -1699,27 +2054,6 @@ fn map_review(value: &Value) -> Option<ForgeReview> {
             .flatten(),
         body: optional_text(value, "body").filter(|body| !body.is_empty()),
     })
-}
-
-fn aggregate_review(reviews: &[ForgeReview]) -> ForgeReviewState {
-    if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::ChangesRequested)
-    {
-        ForgeReviewState::ChangesRequested
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Approved)
-    {
-        ForgeReviewState::Approved
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Commented)
-    {
-        ForgeReviewState::Commented
-    } else {
-        ForgeReviewState::Pending
-    }
 }
 
 fn map_check_run(value: &Value) -> ForgeCheck {

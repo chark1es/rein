@@ -125,6 +125,11 @@ export async function setGuestLinksEnabled(enabled: boolean): Promise<boolean> {
   }
 }
 
+/** An error for the dialog, while it still shows the thread that failed. */
+function errorFor(threadId: ThreadId, error: unknown): { error: ProtoError } | object {
+  return state.dialogThreadId === threadId ? { error: toProtoError(error) } : {};
+}
+
 /** Reads whether one thread already has a link. */
 export async function loadGuestSharing(threadId: ThreadId): Promise<void> {
   if (state.sharingLoading[threadId]) return;
@@ -145,7 +150,7 @@ export async function loadGuestSharing(threadId: ThreadId): Promise<void> {
   } catch (error) {
     update({
       sharingLoading: { ...state.sharingLoading, [threadId]: false },
-      error: toProtoError(error),
+      ...errorFor(threadId, error),
     });
   }
 }
@@ -193,7 +198,7 @@ export async function shareThreadWithGuest(threadId: ThreadId): Promise<GuestLin
   } catch (error) {
     update({
       creating: { ...state.creating, [threadId]: false },
-      error: toProtoError(error),
+      ...errorFor(threadId, error),
     });
     return null;
   }
@@ -219,7 +224,7 @@ export async function stopGuestSharing(threadId: ThreadId): Promise<boolean> {
   } catch (error) {
     update({
       stopping: { ...state.stopping, [threadId]: false },
-      error: toProtoError(error),
+      ...errorFor(threadId, error),
     });
     return false;
   }

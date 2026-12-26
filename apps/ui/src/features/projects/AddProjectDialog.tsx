@@ -186,6 +186,8 @@ function FolderBrowser({
           aria-label={t("addProject.folderPath")}
           value={draft}
           spellCheck={false}
+          autoCapitalize="none"
+          autoCorrect="off"
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter") {
@@ -635,6 +637,8 @@ export function AddProjectDialog() {
                   value={url}
                   placeholder={t("addProject.repoPlaceholder")}
                   spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
                   autoComplete="off"
                   onChange={(event) => setUrl(event.target.value)}
                   onKeyDown={(event) => {
@@ -668,6 +672,8 @@ export function AddProjectDialog() {
                       value={folderName}
                       placeholder={cloneFolderName(url) || "repo"}
                       spellCheck={false}
+                      autoCapitalize="none"
+                      autoCorrect="off"
                       autoComplete="off"
                       onChange={(event) => setFolderName(event.target.value)}
                     />
@@ -690,6 +696,8 @@ export function AddProjectDialog() {
                     value={name}
                     placeholder="my-project"
                     spellCheck={false}
+                    autoCapitalize="none"
+                    autoCorrect="off"
                     autoComplete="off"
                     onChange={(event) => setName(event.target.value)}
                     onKeyDown={(event) => {

@@ -155,6 +155,7 @@ impl ForgeHttp {
             body,
             content_type: None,
             from_cache: false,
+            to_write: false,
         })
     }
 }

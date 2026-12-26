@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import type { ForgePrAction, ForgePrLifecycle } from "@/gen";
+import type { ForgePrLifecycle, ForgePrLifecycleAction } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
-import { asksFirst, defaultMethod, hasNoActions, prActionPlan } from "./plan";
+import { asksFirst, defaultMethod, hasNoActions, PANEL_ACTIONS, prActionPlan } from "./plan";
 
 function lifecycle(change: Partial<ForgePrLifecycle>): ForgePrLifecycle {
   return {
@@ -72,6 +72,19 @@ describe("prActionPlan", () => {
       "disable_auto_merge",
     );
   });
+
+  it("leaves out what the side column does, and why its merge is blocked", () => {
+    const plan = prActionPlan(
+      lifecycle({ actions: ["merge", "enable_auto_merge", "convert_to_draft", "close"] }),
+      PANEL_ACTIONS,
+    );
+    expect(plan.primary?.kind).toBe("enable_auto_merge");
+    expect(ids(plan)).toEqual([["convert_to_draft"]]);
+    expect(prActionPlan(lifecycle({ merge_blocked: "reviews" }), PANEL_ACTIONS)).toEqual({
+      primary: null,
+      menu: [],
+    });
+  });
 });
 
 describe("merge choices", () => {
@@ -82,7 +95,7 @@ describe("merge choices", () => {
   });
 
   it("asks before what publishes, deletes or rewrites, and not before the rest", () => {
-    const asks: ForgePrAction[] = [
+    const asks: ForgePrLifecycleAction[] = [
       { type: "merge", method: "squash" },
       { type: "enable_auto_merge", method: null },
       { type: "join_merge_queue" },
@@ -91,7 +104,7 @@ describe("merge choices", () => {
       { type: "revert" },
       { type: "approve_workflows" },
     ];
-    const goes: ForgePrAction[] = [
+    const goes: ForgePrLifecycleAction[] = [
       { type: "update_branch", method: "merge" },
       { type: "close" },
       { type: "reopen" },

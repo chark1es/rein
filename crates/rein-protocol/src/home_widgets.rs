@@ -1,4 +1,4 @@
-//! Widgets agents make for the phone's home screen (ADR-260).
+//! Widgets agents make for the phone's home screen (ADR-276).
 //!
 //! A widget is a small, fixed set of text fields. It has no place for a
 //! script, an image, a URL or an action: the phone draws the fields itself,

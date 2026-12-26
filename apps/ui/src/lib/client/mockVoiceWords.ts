@@ -1,5 +1,5 @@
 /**
- * The mock daemon's words for dictation (ADR-276). It keeps spellings by
+ * The mock daemon's words for dictation (ADR-282). It keeps spellings by
  * folder; the demo has no text generator, so cleanup starts and stays off.
  */
 import type { PreferredSpelling, ResponseBody, VoiceWordsRequest } from "@/gen";

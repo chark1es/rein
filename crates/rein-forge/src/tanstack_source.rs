@@ -503,7 +503,7 @@ impl Forge for TanStackSourceClient {
         let detail = tokio::time::timeout(left, self.fetch_pr(repo, number as u32))
             .await
             .map_err(|_| {
-                ForgeError::Network("TanStack Source did not answer in time".into())
+                ForgeError::Unanswered("TanStack Source did not answer in time".into())
             })??;
         map_pr_detail(repo, &detail)
     }

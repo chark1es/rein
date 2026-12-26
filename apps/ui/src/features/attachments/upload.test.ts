@@ -3,8 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BlobInfo } from "@/gen";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { MAX_ATTACHMENT_BYTES } from "./chunker";
+import { decodeFrame } from "./frames";
 import {
-  type AttachmentUploader,
+  AttachmentUploader,
   createUploadSnapshot,
   describeUploadFailure,
   formatBytes,
@@ -249,6 +250,8 @@ describe("an upload holds off an automatic interface switch (WP39)", () => {
       releaseBegin = resolve;
     });
     const client = {
+      getSnapshot: () => ({ status: "online" }),
+      onStatus: () => () => undefined,
       onBinary: (listener: (data: ArrayBuffer) => void) => {
         listeners.add(listener);
         return () => listeners.delete(listener);
@@ -313,6 +316,124 @@ describe("an upload holds off an automatic interface switch (WP39)", () => {
     expect(await run).toBeNull();
     expect(uploader.getSnapshot().phase).toBe("failed");
     expect(isBusy()).toBe(false);
+  });
+});
+
+describe("an upload cut by a dropped connection", () => {
+  const CHUNK = 4;
+
+  /**
+   * A daemon that keeps what it was sent, behind a connection the test drops
+   * and brings back. `dropAt` cuts it as that chunk goes out, once.
+   */
+  function flakyDaemon(dropAt: number[]) {
+    const binary = new Set<(data: ArrayBuffer) => void>();
+    const statuses = new Set<(snapshot: { status: string }) => void>();
+    const drops = [...dropAt];
+    const chunks: number[] = [];
+    const requests: string[] = [];
+    let received = 0;
+    let snapshot = { status: "online", nextRetryAt: null as number | null };
+    const go = (status: string, nextRetryAt: number | null = null) => {
+      snapshot = { status, nextRetryAt };
+      for (const listener of [...statuses]) listener(snapshot);
+    };
+    const client = {
+      getSnapshot: () => snapshot,
+      onStatus: (listener: (snapshot: { status: string }) => void) => {
+        statuses.add(listener);
+        return () => statuses.delete(listener);
+      },
+      onBinary: (listener: (data: ArrayBuffer) => void) => {
+        binary.add(listener);
+        return () => binary.delete(listener);
+      },
+      sendBinary: (frame: Uint8Array) => {
+        const seq = decodeFrame(frame)?.seq ?? -1;
+        if (drops[0] === seq) {
+          drops.shift();
+          queueMicrotask(() => go("degraded", Date.now() + 1_000));
+          return;
+        }
+        chunks.push(seq);
+        received = Math.max(received, seq * CHUNK + frame.length - 16);
+        const ack = new Uint8Array(16);
+        ack.set(frame.subarray(0, 16));
+        ack[3] = 5;
+        queueMicrotask(() => {
+          for (const listener of [...binary]) listener(ack.buffer);
+        });
+      },
+      request: async (request: { type: string }) => {
+        requests.push(request.type);
+        const upload = { upload_id: "up_1", stream_id: 7, chunk_size: CHUNK };
+        if (request.type === "begin_upload") return { type: "upload_started", upload };
+        if (request.type === "query_upload") {
+          return { type: "upload_status", upload: { ...upload, received_bytes: received } };
+        }
+        if (request.type === "commit_upload") {
+          return { type: "upload_committed", blob: blob({ size: received }) };
+        }
+        return { type: "ack" };
+      },
+    } as unknown as ConstructorParameters<typeof AttachmentUploader>[0];
+    return { client, chunks, requests, go };
+  }
+
+  const file = () => new File(["abcdefghijkl"], "photo.jpg");
+
+  it("goes on from the daemon's byte count once the connection is back, with no Retry", async () => {
+    const daemon = flakyDaemon([1]);
+    const uploader = new AttachmentUploader(daemon.client, file());
+    const phases: string[] = [];
+    uploader.subscribe(() => phases.push(uploader.getSnapshot().phase));
+    const run = uploader.start();
+    await vi.waitFor(() => expect(phases.at(-1)).toBe("queued"));
+    // At once, not when an ack times out; and what was sent stays sent.
+    expect(uploader.getSnapshot()).toMatchObject({ uploadId: "up_1", sentBytes: 4 });
+    expect(daemon.requests).toEqual(["begin_upload"]);
+
+    daemon.go("online");
+    expect((await run)?.size).toBe(12);
+    expect(daemon.requests).toEqual(["begin_upload", "query_upload", "commit_upload"]);
+    expect(daemon.chunks).toEqual([0, 1, 2]);
+    expect(phases).not.toContain("failed");
+  });
+
+  it("fails after dropping again and again without a byte getting through", async () => {
+    const daemon = flakyDaemon([0, 0, 0, 0]);
+    const uploader = new AttachmentUploader(daemon.client, file());
+    const run = uploader.start();
+    for (let drop = 0; drop < 3; drop += 1) {
+      await vi.waitFor(() => expect(daemon.client.getSnapshot().status).toBe("degraded"));
+      await vi.waitFor(() => expect(uploader.getSnapshot().phase).toBe("queued"));
+      daemon.go("online");
+    }
+    expect(await run).toBeNull();
+    expect(uploader.getSnapshot().phase).toBe("failed");
+  });
+
+  it("fails when the connection will not come back by itself", async () => {
+    const daemon = flakyDaemon([1]);
+    const uploader = new AttachmentUploader(daemon.client, file());
+    const run = uploader.start();
+    await vi.waitFor(() => expect(uploader.getSnapshot().phase).toBe("queued"));
+    await vi.waitFor(() => expect(uploader.getSnapshot().uploadId).toBe("up_1"));
+    await vi.waitFor(() => expect(daemon.client.getSnapshot().status).toBe("degraded"));
+    daemon.go("offline");
+    expect(await run).toBeNull();
+    expect(uploader.getSnapshot().phase).toBe("failed");
+  });
+
+  it("stops waiting for the connection when it is removed", async () => {
+    const daemon = flakyDaemon([1]);
+    const uploader = new AttachmentUploader(daemon.client, file());
+    const run = uploader.start();
+    await vi.waitFor(() => expect(daemon.client.getSnapshot().status).toBe("degraded"));
+    await vi.waitFor(() => expect(uploader.getSnapshot().phase).toBe("queued"));
+    uploader.cancel();
+    expect(await run).toBeNull();
+    expect(uploader.getSnapshot().phase).toBe("cancelled");
   });
 });
 

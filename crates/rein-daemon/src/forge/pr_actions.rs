@@ -6,12 +6,12 @@
 //! commit. A GitHub merge goes through the same guarded merge an agent's does.
 
 use rein_protocol::{
-    ForgePrAction, ForgePrActionKind, ForgePrActionOutcome, ForgePrLifecycle, ForgePrState,
-    ForgeRepoRef,
+    ForgePrActionKind, ForgePrActionOutcome, ForgePrLifecycle, ForgePrLifecycleAction,
+    ForgePrState, ForgeRepoRef,
 };
 use serde_json::json;
 
-use super::{ForgeService, ForgeServiceError};
+use super::{ForgeError, ForgeService, ForgeServiceError, action_outcome};
 
 impl ForgeService {
     /// What this account can do to a PR now.
@@ -29,20 +29,39 @@ impl ForgeService {
         Ok(lifecycle)
     }
 
-    /// Performs one lifecycle action and records it in the audit file.
-    pub async fn act_on_pr(
+    /// Performs one lifecycle action and records it in the audit file. One
+    /// whose answer was lost is recorded too: it may have gone through.
+    pub async fn apply_pr_lifecycle(
         &self,
         account_id: Option<&str>,
         repo: &ForgeRepoRef,
         number: u32,
         expected_head: &str,
-        action: ForgePrAction,
+        action: ForgePrLifecycleAction,
     ) -> Result<ForgePrActionOutcome, ForgeServiceError> {
-        let (account, outcome) = self
-            .with_client(account_id, repo, |client| async move {
-                client.act_on_pr(repo, number, expected_head, action).await
+        let account = self.resolve_account_id(account_id, repo)?;
+        let result = self
+            .with_client(Some(&account), repo, |client| async move {
+                client
+                    .apply_pr_lifecycle(repo, number, expected_head, action)
+                    .await
             })
-            .await?;
+            .await
+            .map(|(_, outcome)| outcome);
+        if let Err(ForgeServiceError::Forge(ForgeError::Unanswered(_))) = &result {
+            self.audit.record(
+                audit_name(action.kind()),
+                &account,
+                repo,
+                number,
+                json!({
+                    "head": expected_head,
+                    "action": action,
+                    "outcome": action_outcome(&result),
+                }),
+            );
+        }
+        let outcome = result?;
         // The checks poller stops for an ended PR and resumes for a reopened
         // one, without waiting for the next read to tell it.
         match action.kind() {
@@ -189,17 +208,35 @@ mod tests {
         assert_eq!(now.actions, [ForgePrActionKind::Close]);
 
         service
-            .act_on_pr(Some("other"), &repo, 42, HEAD, ForgePrAction::Close)
+            .apply_pr_lifecycle(
+                Some("other"),
+                &repo,
+                42,
+                HEAD,
+                ForgePrLifecycleAction::Close,
+            )
             .await
             .expect_err("an unknown account");
         service
-            .act_on_pr(Some("acct"), &repo, 42, HEAD, ForgePrAction::Revert)
+            .apply_pr_lifecycle(
+                Some("acct"),
+                &repo,
+                42,
+                HEAD,
+                ForgePrLifecycleAction::Revert,
+            )
             .await
             .expect_err("an open PR has nothing to revert");
         assert!(audit(&data).is_empty(), "a refused action is no write");
 
         service
-            .act_on_pr(Some("acct"), &repo, 42, HEAD, ForgePrAction::Close)
+            .apply_pr_lifecycle(
+                Some("acct"),
+                &repo,
+                42,
+                HEAD,
+                ForgePrLifecycleAction::Close,
+            )
             .await
             .expect("closed");
         let entries = audit(&data);

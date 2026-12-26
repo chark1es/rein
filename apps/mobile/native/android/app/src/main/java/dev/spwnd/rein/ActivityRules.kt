@@ -17,6 +17,16 @@ object ActivityRules {
    */
   fun replaysOldIntent(flags: Int): Boolean = flags and FLAG_LAUNCHED_FROM_HISTORY != 0
 
+  /**
+   * Whether a share in the launch intent is a new one (ADR-270).
+   *
+   * An activity made again, after Android killed the app or for a changed font
+   * size, gets the intent that first opened it: that share was taken then. A
+   * new share to such an app comes through `onNewIntent`. A launch from
+   * Recents has lost its old intent already ([replaysOldIntent]).
+   */
+  fun takesLaunchShare(restored: Boolean): Boolean = !restored
+
   /** `ComponentCallbacks2.TRIM_MEMORY_*` levels. */
   const val TRIM_MEMORY_RUNNING_MODERATE = 5
   const val TRIM_MEMORY_RUNNING_LOW = 10

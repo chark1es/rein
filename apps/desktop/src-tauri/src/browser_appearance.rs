@@ -1,4 +1,4 @@
-//! The color scheme an agent's tab is told about (ADR-251).
+//! The color scheme an agent's tab is told about (ADR-275).
 //!
 //! On a Mac a web view's page follows the view's own appearance. On Windows
 //! the scheme belongs to the tab's profile, and an agent's tab has one of its

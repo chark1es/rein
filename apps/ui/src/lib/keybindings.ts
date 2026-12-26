@@ -612,11 +612,31 @@ const CODE_KEYS: Record<string, string> = {
 
 const MODIFIER_KEYS = new Set(["Control", "Meta", "Shift", "Alt", "AltGraph", "OS", "Hyper"]);
 
+type KeyPress = Pick<KeyboardEvent, "code" | "key"> &
+  Partial<Pick<KeyboardEvent, "altKey" | "shiftKey">>;
+
+/** The punctuation {@link CODE_KEYS} names, as a layout may put it anywhere. */
+const LAYOUT_PUNCTUATION = new Set(Object.values(CODE_KEYS).filter((key) => key.length === 1));
+
 /**
- * The physical key, so Shift and Option (which change `event.key` on most
- * layouts: ⌥B is "∫", ⇧/ is "?") never change which command matches.
+ * The key a shortcut means, as the person's layout names it: ⌘V is the key
+ * that types "v", which Dvorak has where QWERTY has "." (ADR-261).
+ *
+ * The physical key decides where the layout's own answer is no name for a
+ * shortcut: Shift and Option change it (⌥B is "∫", ⇧/ is "?"), a Cyrillic or
+ * Greek layout has no Latin letters, AZERTY types digits only with Shift, and
+ * a dead key types nothing yet.
  */
-export function eventKey(event: Pick<KeyboardEvent, "code" | "key">): string | null {
+export function eventKey(event: KeyPress): string | null {
+  const key = (event.key ?? "").toLowerCase();
+  if (/^[a-z]$/.test(key)) return key;
+  const digit = /^Digit[0-9]$/.test(event.code ?? "");
+  if (!digit && !event.shiftKey && !event.altKey && LAYOUT_PUNCTUATION.has(key)) return key;
+  return physicalKey(event);
+}
+
+/** The key by its place on a US keyboard, whatever the layout types with it. */
+export function physicalKey(event: KeyPress): string | null {
   if (MODIFIER_KEYS.has(event.key)) return null;
   const code = event.code ?? "";
   if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
@@ -631,8 +651,9 @@ export function eventKey(event: Pick<KeyboardEvent, "code" | "key">): string | n
 
 export function chordFromEvent(
   event: Pick<KeyboardEvent, "code" | "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey">,
+  keyOf: (event: KeyPress) => string | null = eventKey,
 ): Chord | null {
-  const key = eventKey(event);
+  const key = keyOf(event);
   if (!key) return null;
   // Option/Alt alone is only meaningful for a command that opted in; no other
   // command binds such a chord, so matching stays unambiguous.

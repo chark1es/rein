@@ -22,6 +22,7 @@ mod capabilities;
 mod follow;
 mod followup;
 mod launch;
+mod limit;
 mod listing;
 mod machine_load;
 mod moves;
@@ -40,7 +41,7 @@ pub use serve::PeerSubagents;
 use store::{StoredRecord, SubagentStore};
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -58,7 +59,7 @@ use tokio::task::JoinHandle;
 
 use crate::harnesses::HarnessCatalog;
 use crate::journal::WireEvent;
-use crate::threads::{ManagerError, NewThread, ThreadManager};
+use crate::threads::{ManagerError, NewThread, ThreadManager, ThreadSnapshot};
 
 /// Largest context block handed to a child, across every selected file.
 const MAX_CONTEXT_BYTES: usize = 128 * 1024;
@@ -75,6 +76,44 @@ const RESTART_CONTINUE_GRACE: Duration = Duration::from_secs(180);
 /// Why a subagent restored after a restart ended failed.
 const RESTARTED_NOT_CONTINUED: &str =
     "the daemon restarted while the subagent was running; the child thread kept its transcript";
+
+/// What a waiting child's activity reads (ADR-250).
+const WAITING_FOR_WORK: &str = "waiting for background work";
+
+/// How long a waiting child must owe nothing before its run ends (ADR-250). A
+/// harness reports its task finished a moment before it starts the turn that
+/// answers it, so ending at once would keep the interim answer.
+const WAIT_SETTLE: Duration = Duration::from_secs(5);
+
+/// Added to the answer of a run that ended while its work was still going.
+const INTERIM_NOTE: &str = "[rein] This run ended while work it had started was still going, so \
+     the answer above may be an interim one.";
+
+/// How long the work of a stopped run may take to end before its checkout is
+/// kept for it (ADR-250). Below the five seconds a cancel waits for the end.
+const STOPPED_WORK_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether anything may still run in a finished child's checkout. What a run
+/// that was `stopped` leaves gets [`STOPPED_WORK_GRACE`] to end: its harness is
+/// only just stopping it.
+async fn checkout_in_use(threads: &ThreadManager, checkout: &Path, stopped: bool) -> bool {
+    let deadline = Instant::now() + STOPPED_WORK_GRACE;
+    while threads.folder_in_use(checkout).await {
+        if !stopped || Instant::now() >= deadline {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    false
+}
+
+/// Added to the answer of a run that went over budget after it had answered.
+fn over_budget_note(reason: Option<&str>) -> String {
+    format!(
+        "[rein] This run went over its budget ({}), so the answer above may be an interim one.",
+        reason.unwrap_or("no detail")
+    )
+}
 
 /// Supervisor policy.
 #[derive(Clone, Debug)]
@@ -125,6 +164,16 @@ pub enum SubagentError {
     /// The request conflicts with current state.
     #[error("{0}")]
     Conflict(String),
+    /// The parent thread has as many subagents at work as this computer
+    /// allows (ADR-273). These are the words a person reads; an agent's name
+    /// its tools.
+    #[error("{}", limit::refusal(.limit, .active))]
+    AtLimit {
+        /// The most this computer allows one thread.
+        limit: u8,
+        /// How many the thread has.
+        active: usize,
+    },
     /// The daemon build or host cannot serve it.
     #[error("{0}")]
     Unsupported(String),
@@ -142,6 +191,7 @@ impl SubagentError {
             }
             Self::NotFound(_) => "List the parent's subagents and retry with a known id",
             Self::Conflict(_) => "Wait for the child to finish, or cancel it and spawn a new one",
+            Self::AtLimit { .. } => "Wait for one to finish or stop one, then try again",
             Self::Unsupported(_) => {
                 "Pick a harness registered on this host, or run the child on the host that has it"
             }
@@ -153,6 +203,9 @@ impl SubagentError {
     pub fn into_proto(self) -> ProtoError {
         let hint = self.hint().to_owned();
         match self {
+            Self::AtLimit { .. } => {
+                ProtoError::new(ProtoErrorCode::Conflict, self.to_string(), hint)
+            }
             Self::Invalid(message) => {
                 ProtoError::new(ProtoErrorCode::InvalidRequest, message, hint)
             }
@@ -199,6 +252,8 @@ struct Inner {
     store: SubagentStore,
     options: SubagentOptions,
     records: Mutex<HashMap<String, Record>>,
+    /// Places held by starts whose record does not count yet (ADR-273).
+    places: limit::Places,
     /// Serialises record writes. Without it a progress update that read the
     /// record before a terminal transition could land after the terminal
     /// write, and a restart would resurrect the child as still running.
@@ -307,6 +362,14 @@ struct Record {
     /// travels), so that computer's confirmation asks after this grant
     /// (ADR-157). Never stored: after a restart here, nothing is confirmed.
     sent_family: Option<String>,
+    /// On the parent's computer, when the run a follow-up replaced began, by
+    /// the other computer's clock: a report that names it is late news of
+    /// that run, never the new one's. Never stored: a restart opens a new
+    /// link, which asks for the state afresh.
+    replaced_run: Option<chrono::DateTime<Utc>>,
+    /// When that follow-up was sent. What was asked before it is about the
+    /// earlier run, however late the answer comes. Never stored.
+    followed_up: Option<Instant>,
     /// The child thread's last journal sequence before the current run,
     /// when a follow-up began it: the run's answer and usage come after it.
     run_from: Option<u64>,
@@ -316,7 +379,19 @@ struct Record {
     /// Restored running after a restart whose cut-short child turn rein
     /// continues (ADR-225): the continuation must start by then, or the
     /// record ends failed. Never stored: a second restart decides again.
+    ///
+    /// On a [`Self::waiting`] record it only says that a restart came during
+    /// the wait and no turn has started since; there is no deadline then.
     continuing_until: Option<Instant>,
+    /// The child's last turn completed, but work it started will start
+    /// another one: the run goes on until nothing is owed (ADR-250).
+    waiting: bool,
+    /// Since when a waiting child has owed nothing. Never stored.
+    unowed_since: Option<Instant>,
+    /// A turn of the child completed, in this run or an earlier one: its work
+    /// was handed over, so no later stop or overrun discards its checkout and
+    /// branch (ADR-250).
+    answered: bool,
     /// The outside grant the turn that started the current run carried, when
     /// one did (family and ceiling). The parent's wake runs under it, so it
     /// is never a way out from under a supervised grant, and is dropped once
@@ -367,6 +442,8 @@ impl Record {
             wake_grant: self.wake_grant.clone(),
             grant_recorded: self.grant_recorded,
             request_hash: self.request_hash.clone(),
+            waiting: self.waiting,
+            answered: self.answered,
         }
     }
 }
@@ -424,6 +501,7 @@ impl SubagentManager {
                 options,
                 moves: Default::default(),
                 records: Mutex::new(HashMap::new()),
+                places: Default::default(),
                 persist_lock: Mutex::new(()),
                 events,
                 watcher: std::sync::Mutex::new(None),
@@ -576,10 +654,28 @@ impl SubagentManager {
         admission: rein_mcp::provider::ToolAdmission,
     ) -> Result<SubagentView, SubagentError> {
         request.launch = launch::checked(request.launch)?;
-        match request.launch.request_id.clone() {
-            Some(id) => self.spawn_once(id, request, admission).await,
-            None => self.inner.spawn(request, admission).await,
+        // This start runs apart from its caller already, and one that goes
+        // away keeps its child: the same request id answers with it.
+        if let Some(id) = request.launch.request_id.clone() {
+            return self.spawn_once(id, request, admission).await;
         }
+        // Run apart from the caller: one that goes away midway (its turn was
+        // stopped, its connection dropped) must not leave a half-started
+        // record behind that holds a place for good (ADR-273). A child nobody
+        // was told of is stopped.
+        let manager = self.clone();
+        let (tell, told) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let spawned = manager.inner.spawn(request, admission).await;
+            if let Err(Ok(view)) = tell.send(spawned) {
+                let view: SubagentView = view;
+                if let Err(error) = manager.cancel(&view.subagent_id).await {
+                    tracing::warn!(%error, "could not stop a subagent whose caller went away");
+                }
+            }
+        });
+        told.await
+            .unwrap_or_else(|_| Err(SubagentError::Internal("the spawn was dropped".into())))
     }
 
     /// Lists subagents, optionally scoped to one parent.
@@ -603,7 +699,7 @@ impl SubagentManager {
             })
             .collect();
         drop(records);
-        // What a thread that moved here brought along (ADR-265).
+        // What a thread that moved here brought along (ADR-279).
         if include_finished && let Some(parent) = parent_thread {
             views.extend(self.inner.carried(parent).await.iter().cloned());
         }
@@ -661,7 +757,9 @@ impl SubagentManager {
         }
     }
 
-    /// Cancels a child, interrupting its turn and deleting its worktree branch.
+    /// Cancels a child, interrupting its turn. The worktree and branch of one
+    /// none of whose turns completed are deleted, unless something it started
+    /// still runs there (ADR-250).
     pub async fn cancel(&self, subagent_id: &SubagentId) -> Result<SubagentView, SubagentError> {
         let remote = {
             let records = self.inner.records.lock().await;
@@ -672,17 +770,20 @@ impl SubagentManager {
         if remote {
             return self.inner.cancel_remote(subagent_id).await;
         }
-        let (child, terminal) = {
+        let (child, terminal, waiting) = {
             let mut records = self.inner.records.lock().await;
             let record = records
                 .get_mut(subagent_id.as_str())
                 .ok_or_else(|| Self::not_found(subagent_id))?;
-            if record.view.is_terminal() {
-                (record.view.child_thread_id.clone(), true)
-            } else {
+            let terminal = record.view.is_terminal();
+            if !terminal {
                 record.cancel_requested = true;
-                (record.view.child_thread_id.clone(), false)
             }
+            (
+                record.view.child_thread_id.clone(),
+                terminal,
+                record.waiting,
+            )
         };
         self.inner.persist_id(subagent_id.as_str()).await;
         if terminal {
@@ -699,7 +800,12 @@ impl SubagentManager {
             if let Err(error) = self.inner.threads.discard_resume(&child).await {
                 tracing::warn!(%error, "could not drop a stopped child's resume");
             }
-            if self.inner.threads.stop_for_rein(&child).await.is_err() {
+            if waiting {
+                // Its harness's own subagents are what the run waits on.
+                self.inner.stop_native_work(&child).await;
+            }
+            // A waiting child has no turn whose end would settle the cancel.
+            if self.inner.threads.stop_for_rein(&child).await.is_err() || waiting {
                 self.inner
                     .finalize(subagent_id.as_str(), TurnStatus::Interrupted)
                     .await;
@@ -950,6 +1056,10 @@ impl Inner {
                 let age = (now_ms - ms).max(0) as u64;
                 now.checked_sub(Duration::from_millis(age))
             });
+            // A run an older daemon started did not note its completed turns.
+            let answered = stored.answered
+                || !stored.view.is_terminal()
+                    && (stored.turns_completed > 0 || stored.run_from_seq.is_some());
             let mut record = Record {
                 view: stored.view,
                 created,
@@ -969,9 +1079,14 @@ impl Inner {
                 run_since: stored.run_since_ms,
                 run_grant: None,
                 sent_family: None,
+                replaced_run: None,
+                followed_up: None,
                 run_from: stored.run_from_seq,
                 wake_owed: stored.wake_owed,
                 continuing_until: None,
+                waiting: stored.waiting,
+                unowed_since: None,
+                answered,
                 wake_grant: stored.wake_grant,
                 grant_recorded: stored.grant_recorded,
                 request_hash: stored.request_hash,
@@ -1035,6 +1150,13 @@ impl Inner {
                     record.view.agent_state = AgentState::Queued;
                     record.view.progress.current = Some("continuing after a restart".into());
                     record.continuing_until = Some(now + RESTART_CONTINUE_GRACE);
+                    record.waiting = false;
+                } else if record.waiting && !peer {
+                    // No turn was cut short: the child was waiting. What its
+                    // harness ran died with the session, but a subagent or a
+                    // scheduled wake-up may still wake it, so the first tick
+                    // decides whether the run goes on (ADR-250).
+                    record.continuing_until = Some(now);
                 } else {
                     // Not continued: nothing may continue it later behind
                     // the failed record's back either.
@@ -1060,6 +1182,7 @@ impl Inner {
                         // parked its prompt: both are dropped, never run.
                         self.discard_peer_resume(child).await;
                     }
+                    record.waiting = false;
                     record.view.state = SubagentState::Failed;
                     record.view.agent_state = AgentState::Error;
                     record.view.result = Some(result);
@@ -1246,6 +1369,11 @@ impl Inner {
         );
         let budget = resolve_budget(&request.budget, &self.options.default_budget);
 
+        // Its place among the parent's subagents (ADR-273): held while the
+        // checkout is made, then by the record. A return before that gives it
+        // back.
+        let place = self.take_place(&request.parent_thread).await?;
+
         let subagent_id = SubagentId::new_uuid_v7();
         let child_thread_id = ThreadId::new_uuid_v7();
 
@@ -1260,6 +1388,7 @@ impl Inner {
                 // they run off the async runtime.
                 let workspace_text = parent.workspace_path.clone();
                 let (create_branch, create_dest) = (branch.clone(), dest.clone());
+                let foreign = self.threads.holds_foreign_code(&workspace).await;
                 let repo = tokio::task::spawn_blocking(move || {
                     if !worktree::is_git_repo(&workspace) {
                         return Err(SubagentError::Invalid(format!(
@@ -1274,7 +1403,7 @@ impl Inner {
                     // branches from the parent's HEAD.
                     let repo = crate::worktrees::git::repo_of(&workspace)
                         .unwrap_or_else(|| workspace.clone());
-                    worktree::create(&workspace, &create_dest, &create_branch)
+                    worktree::create(&workspace, &create_dest, &create_branch, foreign)
                         .map_err(SubagentError::Internal)?;
                     Ok(repo)
                 })
@@ -1359,9 +1488,14 @@ impl Inner {
                     run_since: None,
                     run_grant: None,
                     sent_family: None,
+                    replaced_run: None,
+                    followed_up: None,
                     run_from: None,
                     wake_owed: false,
                     continuing_until: None,
+                    waiting: false,
+                    unowed_since: None,
+                    answered: false,
                     // Its end wakes the parent under the calling turn's
                     // authority, never more (ADR-225).
                     wake_grant: admission.grant.clone(),
@@ -1369,6 +1503,8 @@ impl Inner {
                     request_hash,
                 },
             );
+            // The record counts from here on, under the same lock.
+            drop(place);
         }
         self.persist_id(subagent_id.as_str()).await;
 
@@ -1425,7 +1561,7 @@ impl Inner {
                     // Shells out to git; keep it off the runtime.
                     let data_dir = self.data_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = worktree::remove(&data_dir, &repo, &worktree, &branch, true);
+                        worktree::abandon(&data_dir, &repo, &worktree, &branch, true);
                     })
                     .await;
                 }
@@ -1613,8 +1749,10 @@ impl Inner {
                         return;
                     }
                     // A restart's continuation is the cut-short turn going
-                    // on, already counted when it began (ADR-225).
-                    if record.continuing_until.take().is_none() {
+                    // on, already counted when it began (ADR-225). One that
+                    // ends a wait is a new turn (ADR-250).
+                    let waited = std::mem::take(&mut record.waiting);
+                    if record.continuing_until.take().is_none() || waited {
                         record.turns_started = record.turns_started.saturating_add(1);
                     }
                     record.view.progress.turns_started = record.turns_started;
@@ -1661,7 +1799,9 @@ impl Inner {
                         .budget
                         .max_tokens
                         .filter(|max| {
-                            record.view.progress.tokens > *max && record.budget_error.is_none()
+                            record.view.progress.tokens > *max
+                                && record.budget_error.is_none()
+                                && !record.waiting
                         })
                         .map(|max| format!("token budget of {max} tokens exceeded"));
                     (record.view.clone(), exceeded)
@@ -1753,6 +1893,7 @@ impl Inner {
                         Some(record) => {
                             record.turns_completed = record.turns_completed.saturating_add(1);
                             record.view.progress.turns_completed = record.turns_completed;
+                            record.answered |= status == TurnStatus::Completed;
                             record.run_grant.take()
                         }
                         None => None,
@@ -1796,10 +1937,175 @@ impl Inner {
                         .await;
                     return;
                 }
+                // A completed turn is not the end while work the child started
+                // will wake it again (ADR-250). A run another computer
+                // vouched for ends with its turn: its grant closed above.
+                if status == TurnStatus::Completed
+                    && !vouched
+                    && self.holds_open(&id, &thread_id).await
+                {
+                    self.begin_wait(&id).await;
+                    return;
+                }
                 self.persist_id(&id).await;
                 self.finalize(&id, status).await;
             }
             _ => {}
+        }
+    }
+
+    /// Whether the run of `id` goes on after a completed turn: `child` still
+    /// owes a turn, and nothing asked the run to end (ADR-250).
+    ///
+    /// A run under a sign-in another computer vouched for never waits: its
+    /// later turns are refused once that grant closes (ADR-157). Nor does a
+    /// child the person stopped, where rein starts nothing on its own.
+    async fn holds_open(&self, id: &str, child: &ThreadId) -> bool {
+        let may_wait = {
+            let records = self.records.lock().await;
+            records.get(id).is_some_and(|record| {
+                !record.view.is_terminal()
+                    && !record.finalizing
+                    && !record.cancel_requested
+                    && record.budget_error.is_none()
+                    && !is_peer_grant(record.wake_grant.as_ref())
+            })
+        };
+        may_wait && !self.threads.stopped_by_person(child).await && self.work_owed(child).await
+    }
+
+    /// Whether `child` will take another turn by itself: a subagent it
+    /// started is unfinished or its result is still to be delivered, or the
+    /// thread owes one ([`ThreadManager::owes_turn`]).
+    async fn work_owed(&self, child: &ThreadId) -> bool {
+        let subagents = {
+            let records = self.records.lock().await;
+            records.values().any(|record| {
+                &record.view.parent_thread_id == child
+                    && (!record.view.is_terminal() || record.wake_owed)
+            })
+        };
+        subagents || self.threads.owes_turn(child).await
+    }
+
+    /// Marks the run of `id` as waiting for work its child started.
+    async fn begin_wait(&self, id: &str) {
+        let view = {
+            let mut records = self.records.lock().await;
+            let Some(record) = records.get_mut(id) else {
+                return;
+            };
+            if record.view.is_terminal() || record.finalizing {
+                return;
+            }
+            record.waiting = true;
+            record.unowed_since = None;
+            record.view.state = SubagentState::Running;
+            record.view.progress.current = Some(WAITING_FOR_WORK.into());
+            record.view.clone()
+        };
+        self.persist_id(id).await;
+        self.broadcast(view);
+    }
+
+    /// Ends each waiting run whose child has owed no further turn for
+    /// [`WAIT_SETTLE`] (ADR-250): its work ended without waking it. A run that
+    /// was asked to end, or whose child the person stopped, ends at once.
+    async fn settle_waits(&self, now: Instant) {
+        let waiting: Vec<(String, ThreadId)> = {
+            let records = self.records.lock().await;
+            records
+                .iter()
+                .filter(|(_, record)| record.waiting && !record.view.is_terminal())
+                .filter_map(|(id, record)| {
+                    record
+                        .view
+                        .child_thread_id
+                        .clone()
+                        .map(|child| (id.clone(), child))
+                })
+                .collect()
+        };
+        for (id, child) in waiting {
+            let owed = self.holds_open(&id, &child).await;
+            let stopped = self.threads.stopped_by_person(&child).await;
+            let over = {
+                let mut records = self.records.lock().await;
+                let Some(record) = records.get_mut(&id) else {
+                    continue;
+                };
+                if owed {
+                    record.unowed_since = None;
+                    false
+                } else {
+                    let since = *record.unowed_since.get_or_insert(now);
+                    stopped
+                        || record.cancel_requested
+                        || record.budget_error.is_some()
+                        || now.saturating_duration_since(since) >= WAIT_SETTLE
+                }
+            };
+            if over {
+                self.end_wait(&id, &child).await;
+            }
+        }
+    }
+
+    /// Ends the waiting run of `id` as its child's latest turn ended. One that
+    /// a restart left waiting, with no turn since, ends failed: the work that
+    /// would have woken it is gone.
+    async fn end_wait(&self, id: &str, child: &ThreadId) {
+        let (restarted, run_from) = {
+            let mut records = self.records.lock().await;
+            let Some(record) = records.get_mut(id) else {
+                return;
+            };
+            let restarted = record.continuing_until.take().is_some();
+            if restarted {
+                record.last_error = Some(RESTARTED_NOT_CONTINUED.into());
+            }
+            (restarted, record.run_from)
+        };
+        let status = if restarted {
+            TurnStatus::Failed
+        } else {
+            // Read from the thread: this watcher may not have reached the
+            // latest turn's end yet.
+            self.threads
+                .get_thread(child, run_from.unwrap_or(0))
+                .await
+                .ok()
+                .and_then(|snapshot| {
+                    snapshot
+                        .events
+                        .iter()
+                        .rev()
+                        .find_map(|wire| match &wire.event {
+                            Event::TurnCompleted { status, .. } => Some(*status),
+                            _ => None,
+                        })
+                })
+                .unwrap_or(TurnStatus::Completed)
+        };
+        self.finalize(id, status).await;
+    }
+
+    /// Stops the subagents `child`'s own harness still runs.
+    async fn stop_native_work(&self, child: &ThreadId) {
+        for native in self
+            .threads
+            .native_subagents(child)
+            .await
+            .unwrap_or_default()
+        {
+            if !native.status.is_terminal()
+                && let Err(error) = self
+                    .threads
+                    .stop_native_subagent(child, &native.task_id)
+                    .await
+            {
+                tracing::debug!(%error, task = %native.task_id, "could not stop a cancelled child's own subagent");
+            }
         }
     }
 
@@ -1856,7 +2162,8 @@ impl Inner {
     /// The ledger is the source of truth for usage (ADR-024), so a budget is
     /// enforced against metered tokens rather than only the last harness
     /// report carried on the thread projection. Returns the overrun reason the
-    /// first time the budget is crossed.
+    /// first time the budget is crossed. A waiting child is left to
+    /// [`Self::tick`], which ends its wait instead.
     async fn refresh_tokens_for(&self, id: &str) -> Option<String> {
         let child = {
             let records = self.records.lock().await;
@@ -1869,7 +2176,9 @@ impl Inner {
         let tokens = tokens.saturating_sub(record.token_base);
         record.view.progress.tokens = record.view.progress.tokens.max(tokens);
         let max = record.view.budget.max_tokens?;
-        (record.view.progress.tokens > max && record.budget_error.is_none()).then(|| {
+        let over =
+            record.view.progress.tokens > max && record.budget_error.is_none() && !record.waiting;
+        over.then(|| {
             record.budget_error = Some(format!("token budget of {max} tokens exceeded"));
             format!("token budget of {max} tokens exceeded")
         })
@@ -1901,6 +2210,7 @@ impl Inner {
 
         let mut updates = Vec::new();
         let mut exceeded = Vec::new();
+        let mut waited_out = Vec::new();
         {
             let mut records = self.records.lock().await;
             for (id, tokens) in metered {
@@ -1913,14 +2223,6 @@ impl Inner {
                 if let Some(tokens) = tokens {
                     let tokens = tokens.saturating_sub(record.token_base);
                     record.view.progress.tokens = record.view.progress.tokens.max(tokens);
-                    if let Some(max) = record.view.budget.max_tokens
-                        && record.view.progress.tokens > max
-                        && record.budget_error.is_none()
-                    {
-                        let reason = format!("token budget of {max} tokens exceeded");
-                        record.budget_error = Some(reason.clone());
-                        exceeded.push((id.clone(), reason));
-                    }
                 }
                 if record.view.state == SubagentState::Scheduled {
                     record.paused_since.get_or_insert(now);
@@ -1931,13 +2233,31 @@ impl Inner {
                 }
                 let elapsed = record.elapsed(now);
                 record.view.progress.elapsed_ms = elapsed.as_millis() as u64;
-                if let Some(max) = record.view.budget.max_wall_time_secs
-                    && elapsed.as_secs() > max
+                let budget = &record.view.budget;
+                let over = budget
+                    .max_tokens
+                    .filter(|max| record.view.progress.tokens > *max)
+                    .map(|max| format!("token budget of {max} tokens exceeded"))
+                    .or_else(|| {
+                        budget
+                            .max_wall_time_secs
+                            .filter(|max| elapsed.as_secs() > *max)
+                            .map(|max| format!("wall-time budget of {max}s exceeded"))
+                    });
+                if let Some(reason) = over
                     && record.budget_error.is_none()
                 {
-                    let reason = format!("wall-time budget of {max}s exceeded");
-                    record.budget_error = Some(reason.clone());
-                    exceeded.push((id.clone(), reason));
+                    if record.waiting {
+                        // It has answered and only waits: the budget bounds
+                        // the wait, and the run ends with its answer rather
+                        // than as an overrun (ADR-250).
+                        if let Some(child) = &record.view.child_thread_id {
+                            waited_out.push((id.clone(), child.clone()));
+                        }
+                    } else {
+                        record.budget_error = Some(reason.clone());
+                        exceeded.push((id.clone(), reason));
+                    }
                 }
                 updates.push(record.view.clone());
             }
@@ -1951,8 +2271,16 @@ impl Inner {
         for (id, reason) in exceeded {
             self.exceed(&id, reason).await;
         }
+        for (id, child) in waited_out {
+            // A turn that just started ends the wait; the next tick holds it
+            // to the budget like any other.
+            if !self.threads.turn_in_flight(&child).await {
+                self.end_wait(&id, &child).await;
+            }
+        }
         self.expire_continuations(now).await;
         self.deliver_wakes().await;
+        self.settle_waits(now).await;
     }
 
     /// Ends failed each subagent restored running whose child's continuation
@@ -1970,6 +2298,7 @@ impl Inner {
                 .iter()
                 .filter(|(_, record)| {
                     !record.view.is_terminal()
+                        && !record.waiting
                         && record.continuing_until.is_some_and(|until| now >= until)
                 })
                 .map(|(id, record)| (id.clone(), record.view.child_thread_id.clone()))
@@ -2188,7 +2517,8 @@ impl Inner {
             return;
         }
 
-        let state = {
+        // Read after the wait: a stop or an overrun may have come meanwhile.
+        let (budget_error, cancelled, answered, waiting) = {
             let records = self.records.lock().await;
             // A cancelled peer launch may have rolled its record back
             // since we set finalizing. A retried start can reuse the id.
@@ -2198,61 +2528,138 @@ impl Inner {
             if record.view.child_thread_id != view.child_thread_id {
                 return;
             }
-            if record.budget_error.is_some() {
-                SubagentState::BudgetExceeded
-            } else if record.cancel_requested {
-                SubagentState::Cancelled
-            } else {
-                match status {
-                    TurnStatus::Completed => SubagentState::Completed,
-                    TurnStatus::Failed | TurnStatus::TokenLimit | TurnStatus::TurnLimit => {
-                        SubagentState::Failed
-                    }
-                    TurnStatus::Interrupted => SubagentState::Cancelled,
+            (
+                record.budget_error.clone(),
+                record.cancel_requested,
+                record.answered,
+                record.waiting,
+            )
+        };
+
+        let still_working = match &view.child_thread_id {
+            Some(child) => self.work_owed(child).await,
+            None => false,
+        };
+        // The person's Stop ended the wait, not the work it was for.
+        let wait_cut_short = match &view.child_thread_id {
+            Some(child) if waiting && !still_working => {
+                self.threads.stopped_by_person(child).await
+                    && self.threads.work_goes_on(child).await
+            }
+            _ => false,
+        };
+        let run = self
+            .run_snapshot(view.child_thread_id.as_ref(), run_from)
+            .await;
+        // Counted in the journal: this watcher may not have reached the
+        // child's latest turn yet.
+        let answers = run
+            .as_ref()
+            .map(|run| run.as_ref().map_or(0, completed_turns));
+        // A journal that cannot be read says nothing about lost work.
+        let answered = answered || answers.as_ref().map_or(true, |answers| *answers > 0);
+        // The run had answered before it went over budget, while it waited or
+        // in a turn its work woke: that answer stands (ADR-250). An overrun
+        // of the only turn, noticed as it completed, is a plain one.
+        let ended_as_it_answered = !still_working
+            && run
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .is_some_and(last_turn_completed);
+        let interim = budget_error.is_some()
+            && !cancelled
+            && answers.is_ok_and(|answers| answers > usize::from(ended_as_it_answered));
+        let state = if interim {
+            SubagentState::Completed
+        } else if budget_error.is_some() {
+            SubagentState::BudgetExceeded
+        } else if cancelled {
+            SubagentState::Cancelled
+        } else {
+            match status {
+                TurnStatus::Completed => SubagentState::Completed,
+                TurnStatus::Failed | TurnStatus::TokenLimit | TurnStatus::TurnLimit => {
+                    SubagentState::Failed
                 }
+                TurnStatus::Interrupted => SubagentState::Cancelled,
             }
         };
 
-        let mut result = self
-            .collect_result(view.child_thread_id.as_ref(), run_from)
-            .await;
+        let mut result = run_result(run.ok().flatten(), run_from, interim);
+        // What rein adds to the child's own words for the parent.
+        let mut notes = Vec::new();
+        if interim {
+            notes.push(over_budget_note(budget_error.as_deref()));
+        } else if (still_working || wait_cut_short) && state == SubagentState::Completed {
+            notes.push(INTERIM_NOTE.to_owned());
+        }
         if let Some(repo) = &repo
             && let Some(worktree) = &worktree
             && let Some(branch) = &view.branch
         {
-            let delete_branch = matches!(
-                state,
-                SubagentState::Cancelled | SubagentState::BudgetExceeded
-            );
+            // The work of a child stopped before any of its turns completed
+            // is not wanted. Any other checkout goes only once nothing in it
+            // can be lost, and its branch stays.
+            let discard = !answered
+                && matches!(
+                    state,
+                    SubagentState::Cancelled | SubagentState::BudgetExceeded
+                );
+            let threads = Arc::clone(&self.threads);
+            let folder = worktree.clone();
+            let stopped = state != SubagentState::Completed;
+            let runtime = tokio::runtime::Handle::current();
+            // Asked right before the checkout would go, from the thread that
+            // removes it.
+            let running = move || {
+                still_working || runtime.block_on(checkout_in_use(&threads, &folder, stopped))
+            };
+            let mut place = worktree.display().to_string();
             let (repo, worktree, branch) = (repo.clone(), worktree.clone(), branch.clone());
             let data_dir = self.data_dir.clone();
-            // Both shell out to git; keep them off the runtime. Only the
+            // It shells out to git; keep it off the runtime. Only the
             // child's own checkout is read and removed, on whatever branch
             // the child left it.
-            result.files_changed = tokio::task::spawn_blocking(move || {
-                let changes = if worktree::verify(&data_dir, &repo, &worktree).is_ok() {
-                    worktree::changes(&worktree)
-                } else {
-                    Vec::new()
-                };
-                if let Err(reason) =
-                    worktree::remove(&data_dir, &repo, &worktree, &branch, delete_branch)
-                {
-                    tracing::warn!(worktree = %worktree.display(), %reason, "left a subagent checkout in place");
-                }
-                changes
+            let settled = tokio::task::spawn_blocking(move || {
+                worktree::settle(&data_dir, &repo, &worktree, &branch, discard, &running)
             })
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "the subagent worktree cleanup task failed");
-                Vec::new()
+                worktree::Settled::default()
             });
+            result.files_changed = settled.changes;
+            if let Some(reason) = settled.kept {
+                if let Some(on) = settled.on {
+                    place.push_str(&format!(" ({on})"));
+                }
+                notes.push(format!(
+                    "[rein] The subagent's checkout was kept at {place}: {reason}."
+                ));
+            }
         }
         if state == SubagentState::Failed || state == SubagentState::BudgetExceeded {
             let records = self.records.lock().await;
             result.error = records
                 .get(id)
                 .and_then(|record| record.budget_error.clone().or(record.last_error.clone()));
+        }
+        if !notes.is_empty() {
+            // Said where the parent reads this end: the error of a failed or
+            // over-budget run, any other run's answer.
+            let said = match state {
+                SubagentState::Failed | SubagentState::BudgetExceeded => {
+                    result.error.get_or_insert_default()
+                }
+                _ => &mut result.text,
+            };
+            for note in notes {
+                if !said.is_empty() {
+                    said.push_str("\n\n");
+                }
+                said.push_str(&note);
+            }
         }
 
         let final_view = {
@@ -2264,6 +2671,9 @@ impl Inner {
                 return;
             }
             record.finalizing = false;
+            record.waiting = false;
+            record.continuing_until = None;
+            record.answered = answered;
             record.view.state = state;
             // Set with the terminal state, under the same lock a result read
             // clears it under, so a read and the wake never both deliver.
@@ -2315,38 +2725,106 @@ impl Inner {
         self.broadcast(final_view);
     }
 
-    /// The child's answer and usage for its current run: the whole thread's
-    /// for the first run, only what came after `run_from` for a follow-up's,
-    /// so a run that only used tools answers with nothing rather than the
-    /// run before's text.
+    /// The child's answer and usage for its current run (see [`run_result`]).
     async fn collect_result(
         &self,
         child: Option<&ThreadId>,
         run_from: Option<u64>,
     ) -> SubagentResult {
+        let run = self.run_snapshot(child, run_from).await;
+        run_result(run.ok().flatten(), run_from, false)
+    }
+
+    /// The child thread with the events of its current run: the whole
+    /// thread's for the first run, only what came after `run_from` for a
+    /// follow-up's. `Ok(None)` when the child has no thread.
+    async fn run_snapshot(
+        &self,
+        child: Option<&ThreadId>,
+        run_from: Option<u64>,
+    ) -> Result<Option<ThreadSnapshot>, ManagerError> {
         let Some(child) = child else {
-            return SubagentResult::default();
+            return Ok(None);
         };
-        let Ok(snapshot) = self.threads.get_thread(child, run_from.unwrap_or(0)).await else {
-            return SubagentResult::default();
-        };
-        let usage = match run_from {
-            None => snapshot.summary.usage.clone(),
-            Some(_) => {
-                let mut usage = rein_protocol::Usage::default();
-                for wire in &snapshot.events {
-                    if let Event::TurnCompleted { usage: turn, .. } = &wire.event {
-                        usage.merge(turn);
-                    }
-                }
-                usage
+        match self.threads.get_thread(child, run_from.unwrap_or(0)).await {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(ManagerError::NotFound(_)) => Ok(None),
+            Err(error) => {
+                tracing::warn!(%child, %error, "could not read a subagent's run");
+                Err(error)
             }
-        };
-        SubagentResult {
-            usage,
-            text: latest_reply(snapshot.events.into_iter().map(|event| event.event)),
-            ..SubagentResult::default()
         }
+    }
+}
+
+/// How many turns of `run` completed.
+fn completed_turns(run: &ThreadSnapshot) -> usize {
+    run.events
+        .iter()
+        .filter(|wire| completed_a_turn(&wire.event))
+        .count()
+}
+
+/// Whether the latest turn of `run` completed, rather than still running or
+/// ending another way.
+fn last_turn_completed(run: &ThreadSnapshot) -> bool {
+    run.events
+        .iter()
+        .rev()
+        .find_map(|wire| match &wire.event {
+            Event::TurnStarted { .. } => Some(false),
+            event @ Event::TurnCompleted { .. } => Some(completed_a_turn(event)),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+fn completed_a_turn(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::TurnCompleted {
+            status: TurnStatus::Completed,
+            ..
+        }
+    )
+}
+
+/// The answer and usage of the run whose events `run` holds. A run that only
+/// used tools answers with nothing rather than the run before's text. With
+/// `delivered`, the answer is that of the last turn that completed, not what a
+/// turn cut short after it had begun to say.
+fn run_result(
+    run: Option<ThreadSnapshot>,
+    run_from: Option<u64>,
+    delivered: bool,
+) -> SubagentResult {
+    let Some(mut run) = run else {
+        return SubagentResult::default();
+    };
+    let usage = match run_from {
+        None => run.summary.usage.clone(),
+        Some(_) => {
+            let mut usage = rein_protocol::Usage::default();
+            for wire in &run.events {
+                if let Event::TurnCompleted { usage: turn, .. } = &wire.event {
+                    usage.merge(turn);
+                }
+            }
+            usage
+        }
+    };
+    if delivered
+        && let Some(last) = run
+            .events
+            .iter()
+            .rposition(|wire| completed_a_turn(&wire.event))
+    {
+        run.events.truncate(last + 1);
+    }
+    SubagentResult {
+        usage,
+        text: latest_reply(run.events.into_iter().map(|event| event.event)),
+        ..SubagentResult::default()
     }
 }
 
@@ -3190,7 +3668,12 @@ mod tests {
         assert!(compose_prompt("Task", &SubagentContext::None, "/tmp").is_ok());
     }
 
-    fn finished(id: &str, state: SubagentState, text: &str, error: Option<&str>) -> SubagentView {
+    pub(super) fn finished(
+        id: &str,
+        state: SubagentState,
+        text: &str,
+        error: Option<&str>,
+    ) -> SubagentView {
         SubagentView {
             subagent_id: SubagentId::new(id),
             parent_thread_id: ThreadId::new("th_parent"),
@@ -3388,7 +3871,7 @@ mod tests {
         );
     }
 
-    fn test_record(view: SubagentView) -> Record {
+    pub(super) fn test_record(view: SubagentView) -> Record {
         Record {
             view,
             created: Instant::now(),
@@ -3408,12 +3891,231 @@ mod tests {
             run_since: None,
             run_grant: None,
             sent_family: None,
+            replaced_run: None,
+            followed_up: None,
             run_from: None,
             wake_owed: false,
             continuing_until: None,
+            waiting: false,
+            unowed_since: None,
+            answered: false,
             wake_grant: None,
             grant_recorded: true,
+            request_hash: None,
         }
+    }
+
+    /// A supervisor whose Codex is a fake one, with a parent thread in
+    /// `folder`.
+    pub(super) async fn supervisor_with_parent(
+        data: &std::path::Path,
+        folder: &std::path::Path,
+    ) -> (SubagentManager, ThreadId) {
+        let mut catalog = crate::harnesses::StaticHarnessCatalog::new();
+        catalog.register(Arc::new(
+            rein_harness::FakeHarness::new().with_kind(HarnessKind::Codex),
+        ));
+        let subagents = supervisor_of(data, Arc::new(catalog)).await;
+        let parent = subagents
+            .inner
+            .threads
+            .create_thread(NewThread {
+                thread_id: None,
+                parent_thread_id: None,
+                subagent_id: None,
+                host: rein_protocol::HostId::new("host_local"),
+                harness: HarnessKind::Codex,
+                agent_id: None,
+                workspace_path: folder.to_string_lossy().into_owned(),
+                model: "m".into(),
+                prompt: "parent".into(),
+                attachments: Vec::new(),
+                runtime_mode: rein_protocol::RuntimeMode::FullAccess,
+                reasoning_effort: None,
+                fast: false,
+                worktree: None,
+                start_from_origin: false,
+                chat: false,
+                start_id: None,
+            })
+            .await
+            .expect("parent")
+            .thread_id;
+        (subagents, parent)
+    }
+
+    pub(super) async fn supervisor(data: &std::path::Path) -> SubagentManager {
+        supervisor_of(
+            data,
+            Arc::new(crate::harnesses::StaticHarnessCatalog::new()),
+        )
+        .await
+    }
+
+    async fn supervisor_of(
+        data: &std::path::Path,
+        catalog: Arc<dyn HarnessCatalog>,
+    ) -> SubagentManager {
+        let threads = Arc::new(
+            ThreadManager::open(
+                Arc::new(
+                    crate::journal::SqliteJournal::in_memory()
+                        .await
+                        .expect("journal"),
+                ),
+                Arc::clone(&catalog),
+                rein_protocol::HostId::new("host_local"),
+                crate::threads::ThreadManagerOptions::default(),
+                None,
+            )
+            .await
+            .expect("threads"),
+        );
+        SubagentManager::in_memory(
+            threads,
+            catalog,
+            data.to_path_buf(),
+            SubagentOptions::default(),
+        )
+        .await
+        .expect("subagents")
+    }
+
+    /// `sa_1`, whose last turn completed, waiting for its own subagent
+    /// `sa_2`, which still runs.
+    async fn waiting_on_a_helper(subagents: &SubagentManager) {
+        let running = |id: &str| {
+            let mut view = finished(id, SubagentState::Running, "", None);
+            view.result = None;
+            view.finished_at = None;
+            view
+        };
+        let mut child = test_record(running("sa_1"));
+        child.waiting = true;
+        let mut helper = running("sa_2");
+        helper.parent_thread_id = child.view.child_thread_id.clone().expect("thread");
+        let mut records = subagents.inner.records.lock().await;
+        records.insert("sa_1".into(), child);
+        records.insert("sa_2".into(), test_record(helper));
+    }
+
+    /// Changes one record in place.
+    async fn with_record(subagents: &SubagentManager, id: &str, change: impl FnOnce(&mut Record)) {
+        change(
+            subagents
+                .inner
+                .records
+                .lock()
+                .await
+                .get_mut(id)
+                .expect("record"),
+        );
+    }
+
+    async fn state_of(subagents: &SubagentManager, id: &str) -> SubagentState {
+        subagents
+            .get(&SubagentId::new(id))
+            .await
+            .expect("view")
+            .state
+    }
+
+    /// t3code #34958/#36411: a child that ended its turn while its own
+    /// subagent works is not finished; it is once nothing is owed any more.
+    #[tokio::test]
+    async fn a_waiting_run_ends_only_once_nothing_is_owed() {
+        let data = tempfile::tempdir().expect("data");
+        let subagents = supervisor(data.path()).await;
+        waiting_on_a_helper(&subagents).await;
+        subagents.inner.tick().await;
+        assert_eq!(state_of(&subagents, "sa_1").await, SubagentState::Running);
+
+        // The helper was stopped, which wakes nobody. The child gets a moment
+        // in case a turn is about to start, then its run ends.
+        with_record(&subagents, "sa_2", |record| {
+            record.view.state = SubagentState::Cancelled;
+        })
+        .await;
+        subagents.inner.tick().await;
+        assert_eq!(state_of(&subagents, "sa_1").await, SubagentState::Running);
+        with_record(&subagents, "sa_1", |record| {
+            record.unowed_since = Instant::now().checked_sub(WAIT_SETTLE);
+            assert!(record.unowed_since.is_some());
+        })
+        .await;
+        subagents.inner.tick().await;
+        let view = subagents.get(&SubagentId::new("sa_1")).await.expect("view");
+        assert_eq!(view.state, SubagentState::Completed);
+        assert_eq!(view.result.expect("result").text, "");
+    }
+
+    /// The wall-time budget bounds the wait, but a child that only waits has
+    /// answered: it keeps that answer, marked as an interim one, instead of
+    /// ending over budget.
+    #[tokio::test]
+    async fn a_wait_that_outlasts_the_budget_keeps_the_answer() {
+        let data = tempfile::tempdir().expect("data");
+        let subagents = supervisor(data.path()).await;
+        waiting_on_a_helper(&subagents).await;
+        with_record(&subagents, "sa_1", |record| {
+            record.view.budget.max_wall_time_secs = Some(1);
+            record.created = Instant::now()
+                .checked_sub(Duration::from_secs(5))
+                .expect("an earlier instant");
+        })
+        .await;
+        subagents.inner.tick().await;
+        let view = subagents.get(&SubagentId::new("sa_1")).await.expect("view");
+        assert_eq!(view.state, SubagentState::Completed);
+        assert_eq!(view.result.expect("result").text, INTERIM_NOTE);
+    }
+
+    /// The token budget bounds a wait the same way: usage reported after the
+    /// turn ended is no overrun of a turn.
+    #[tokio::test]
+    async fn a_wait_over_the_token_budget_keeps_the_answer() {
+        let data = tempfile::tempdir().expect("data");
+        let subagents = supervisor(data.path()).await;
+        waiting_on_a_helper(&subagents).await;
+        with_record(&subagents, "sa_1", |record| {
+            record.view.budget.max_tokens = Some(5);
+            record.view.progress.tokens = 60;
+        })
+        .await;
+        subagents.inner.tick().await;
+        let view = subagents.get(&SubagentId::new("sa_1")).await.expect("view");
+        assert_eq!(view.state, SubagentState::Completed);
+        assert_eq!(view.result.expect("result").text, INTERIM_NOTE);
+    }
+
+    /// After a restart a waiting child goes on while something can still wake
+    /// it, and ends failed when nothing can: its answer was an interim one.
+    #[tokio::test]
+    async fn a_restart_ends_a_wait_nothing_can_wake() {
+        let data = tempfile::tempdir().expect("data");
+        let subagents = supervisor(data.path()).await;
+        waiting_on_a_helper(&subagents).await;
+        with_record(&subagents, "sa_1", |record| {
+            record.continuing_until = Some(Instant::now());
+        })
+        .await;
+        subagents.inner.tick().await;
+        assert_eq!(state_of(&subagents, "sa_1").await, SubagentState::Running);
+        with_record(&subagents, "sa_2", |record| {
+            record.view.state = SubagentState::Cancelled;
+        })
+        .await;
+        with_record(&subagents, "sa_1", |record| {
+            record.unowed_since = Instant::now().checked_sub(WAIT_SETTLE);
+        })
+        .await;
+        subagents.inner.tick().await;
+        let view = subagents.get(&SubagentId::new("sa_1")).await.expect("view");
+        assert_eq!(view.state, SubagentState::Failed);
+        assert_eq!(
+            view.result.and_then(|result| result.error).as_deref(),
+            Some(RESTARTED_NOT_CONTINUED)
+        );
     }
 
     /// An outside grant whose one family can be revoked.

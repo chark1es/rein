@@ -17,6 +17,7 @@ import type { ProtoError } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import { formatList, i18n } from "@/lib/i18n";
 import { sameIds, trimModelId } from "@/lib/model-id";
+import { fold } from "@/lib/palette";
 import { pushToast } from "@/lib/toast";
 import { changeMerges } from "./ModelControls";
 import { type ModelMerges, mergedRows, rowMembers, type SeenRows } from "./usageStore";
@@ -195,12 +196,12 @@ export function MergeModelsDialog({
     });
     setInvalid((current) => [...new Set([...current, ...stale])]);
   }, [open, target, saving, entries, checked]);
-  const needle = filter.trim().toLowerCase();
+  const needle = fold(filter.trim());
   const shown = needle
     ? entries.filter(
         (entry) =>
-          entry.name.toLowerCase().includes(needle) ||
-          entry.members.some((model) => model.toLowerCase().includes(needle)),
+          fold(entry.name).includes(needle) ||
+          entry.members.some((model) => fold(model).includes(needle)),
       )
     : entries;
   // Distinct models, not entries: one merged row already holds several.

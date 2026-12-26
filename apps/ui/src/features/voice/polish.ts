@@ -36,7 +36,7 @@ export function tidyTranscript(
 
 /**
  * Runs a dictation session and finishes its transcript before handing it on
- * (ADR-276), the same way for either engine: filler sounds go, the project's
+ * (ADR-282), the same way for either engine: filler sounds go, the project's
  * spellings apply, and then, only when the person picked a cleanup model on
  * the host, that model gets the text.
  *

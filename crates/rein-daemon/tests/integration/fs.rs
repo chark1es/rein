@@ -112,6 +112,82 @@ fn symlink_escape_is_rejected() {
     assert!(matches!(error, FsError::Forbidden(_)), "got {error:?}");
 }
 
+/// A download crosses the same boundary as a read.
+#[test]
+fn a_download_stays_inside_the_workspace() {
+    let fixture = Fixture::new();
+    fixture.write("notes.txt", "mine");
+    fixture.write("folder/a.txt", "a");
+    let open = |workspace: &str, path: &str| fixture.service.open_download(workspace, path);
+    assert_eq!(
+        open(fixture.workspace(), "notes.txt").expect("open").size,
+        4
+    );
+    for path in ["../data/x", "/etc/passwd"] {
+        assert!(
+            matches!(
+                open(fixture.workspace(), path),
+                Err(FsError::Forbidden(_) | FsError::NotFound(_))
+            ),
+            "{path:?} should not resolve"
+        );
+    }
+    assert!(matches!(
+        open(fixture.workspace(), "folder"),
+        Err(FsError::Invalid(_))
+    ));
+    // A folder no thread or project uses is nobody's workspace.
+    let elsewhere = fixture.data.to_str().expect("utf-8 path");
+    assert!(matches!(
+        open(elsewhere, "notes.txt"),
+        Err(FsError::Forbidden(_))
+    ));
+    #[cfg(unix)]
+    {
+        let outside = fixture.dir.path().join("secret.txt");
+        fs::write(&outside, "top secret").expect("outside file");
+        std::os::unix::fs::symlink(&outside, fixture.workspace.join("escape.txt"))
+            .expect("symlink");
+        assert!(matches!(
+            open(fixture.workspace(), "escape.txt"),
+            Err(FsError::Forbidden(_))
+        ));
+    }
+}
+
+#[test]
+fn a_file_over_the_download_cap_is_refused() {
+    let fixture = Fixture::new();
+    let file = fs::File::create(fixture.workspace.join("disk.img")).expect("create");
+    file.set_len(rein_daemon::fs::MAX_DOWNLOAD_BYTES + 1)
+        .expect("a sparse file");
+    assert!(matches!(
+        fixture
+            .service
+            .open_download(fixture.workspace(), "disk.img"),
+        Err(FsError::TooLarge(_))
+    ));
+}
+
+#[tokio::test]
+async fn files_are_found_by_name_only_in_an_authorised_workspace() {
+    let fixture = Fixture::new();
+    fixture.write("a/b/c/d/e/f/g/h/i/Invoice.java", "x");
+    fixture.write("readme.md", "x");
+    let workspace = fixture.workspace().to_owned();
+    let elsewhere = fixture.data.to_str().expect("utf-8 path").to_owned();
+    let service = std::sync::Arc::new(fixture.service);
+    let found = service
+        .find_files(workspace, "invoice".into(), 20)
+        .await
+        .expect("find");
+    assert_eq!(found.paths, vec!["a/b/c/d/e/f/g/h/i/Invoice.java"]);
+    assert!(matches!(
+        service.find_files(elsewhere, "x".into(), 20).await,
+        Err(FsError::Forbidden(_))
+    ));
+}
+
 #[test]
 fn read_returns_raw_bytes_only_when_asked() {
     let fixture = Fixture::new();

@@ -1226,8 +1226,8 @@ export class MockForge {
         });
         return true;
       }
-      case "forge_act_on_pr": {
-        const request = body as Extract<ClientRequest, { type: "forge_act_on_pr" }>;
+      case "forge_apply_pr_lifecycle": {
+        const request = body as Extract<ClientRequest, { type: "forge_apply_pr_lifecycle" }>;
         const summary = SUMMARIES.find((item) => item.number === request.number);
         const outcome = summary ? this.prActions.act(summary, request.action, now()) : null;
         if (!outcome) {
@@ -1235,7 +1235,7 @@ export class MockForge {
           return true;
         }
         this.stacks.acted(request.number, outcome.action, now());
-        hooks.ok({ type: "forge_pr_acted", outcome });
+        hooks.ok({ type: "forge_pr_lifecycle_applied", outcome });
         return true;
       }
       case "forge_get_pr_stack": {

@@ -14,7 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { Radio, RadioGroup } from "@/components/ui/radio-group";
 import type {
-  ForgeMergeMethod,
+  ForgeLifecycleMergeMethod,
   ForgePrLifecycle,
   ForgePrStack,
   ForgeStackLayer,
@@ -54,7 +54,7 @@ export function StackDialog({
   const api = usePrApi();
   const path = mergePath(stack, number);
   const [through, setThrough] = useState(number);
-  const [picked, setPicked] = useState<ForgeMergeMethod | null>(null);
+  const [picked, setPicked] = useState<ForgeLifecycleMergeMethod | null>(null);
   const [rules, setRules] = useState<ForgePrLifecycle | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -209,12 +209,12 @@ export function StackDialog({
               {methods.length > 0 && method ? (
                 <div className="q-pr-stack-method">
                   <ChipSelect
-                    label={t("actions.chooseMethod")}
+                    label={t("lifecycle.chooseMethod")}
                     value={method}
                     disabled={busy}
                     options={methods.map((item) => ({
                       value: item,
-                      label: t(`actions.method.${item}`),
+                      label: t(`lifecycle.method.${item}`),
                     }))}
                     onChange={setPicked}
                   />

@@ -1,5 +1,5 @@
 /**
- * Hands the widgets to the phone (ADR-260).
+ * Hands the widgets to the phone (ADR-276).
  *
  * The native widget runs outside the app, so it draws a copy the shell
  * stores: an App Group on iOS, the app's private files on Android. The copy

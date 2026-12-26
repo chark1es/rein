@@ -74,6 +74,16 @@ pub struct StoredRecord {
     /// request id: a resend must ask for the same.
     #[serde(default)]
     pub request_hash: Option<String>,
+    /// The child's last turn completed and the run waits for work it started
+    /// (ADR-250). An older daemon that reads the record ends it failed at its
+    /// next start, as it does any running child it does not continue.
+    #[serde(default)]
+    pub waiting: bool,
+    /// A turn of the child completed, in this run or an earlier one, so its
+    /// checkout and branch are never discarded (ADR-250). Older rows read
+    /// `false`; the restore fills it in for a run still going.
+    #[serde(default)]
+    pub answered: bool,
 }
 
 impl StoredRecord {
@@ -272,6 +282,8 @@ mod tests {
                 wake_grant: None,
                 grant_recorded: true,
                 request_hash: None,
+                waiting: true,
+                answered: true,
             })
             .await
             .expect("upsert");
@@ -283,6 +295,8 @@ mod tests {
             rein_protocol::SubagentState::Scheduled
         );
         assert!(loaded[0].grant_recorded);
+        assert!(loaded[0].waiting);
+        assert!(loaded[0].answered);
 
         // A record an older daemon wrote has no `grant_recorded`: it reads
         // `false`, so its run's wake is never sent (ADR-225).
@@ -292,7 +306,11 @@ mod tests {
         fields.remove("wake_grant");
         fields.remove("wake_owed");
         fields.remove("request_hash");
+        fields.remove("waiting");
+        fields.remove("answered");
         let legacy: StoredRecord = serde_json::from_value(legacy).expect("legacy record");
         assert!(!legacy.grant_recorded);
+        assert!(!legacy.waiting);
+        assert!(!legacy.answered);
     }
 }

@@ -756,6 +756,10 @@
       "move": "Couldn’t move the queued message.",
       "send": "Couldn’t send the queued message.",
       "steer": "Couldn’t steer the queued message."
+    },
+    "addedToDraft": {
+      "title": "Added to the thread’s draft",
+      "description": "It sends when you press Send in the composer."
     }
   },
   "homeWidget": {
@@ -853,10 +857,32 @@
   },
   "localDaemon": {
     "newerDataTitle": "rein can’t start on this computer",
-    "newerDataBody": "Its data was saved by a newer version of rein. Install that version or a newer one again, then reopen rein."
+    "newerDataBody": "Its data was saved by a newer version of rein. Install that version or a newer one again, then reopen rein.",
+    "damagedDataTitle": "rein can’t start on this computer",
+    "damagedDataBody": "The file with this computer’s threads is damaged. rein has left it as it is. Restore events.db from a backup, or move events.db, events.db-wal and events.db-shm out of rein’s data folder to start with no threads. Then reopen rein.",
+    "damagedDataBodyIn": "The file with this computer’s threads is damaged. rein has left it as it is. Restore events.db from a backup, or move events.db, events.db-wal and events.db-shm out of {{folder}} to start with no threads. Then reopen rein."
+  },
+  "quitQuestion": {
+    "title": "Quit rein?",
+    "body_one": "{{count, number}} agent is working on this computer. Quitting stops it.",
+    "body_other": "{{count, number}} agents are working on this computer. Quitting stops them.",
+    "keep": "Keep running",
+    "quit": "Quit"
   },
   "threadLink": {
     "otherComputer": "This thread isn’t on this device",
     "otherComputerDescription": "The alert came from a computer this phone isn’t connected to."
+  },
+  "shared": {
+    "pickProject": "Pick a project for what you shared",
+    "waiting": "What you shared is kept",
+    "waitingBody": "Connect to a computer to pick a project for it.",
+    "notAdded": "What you shared was not added",
+    "inDraft": "What you shared is in the draft of the project you picked",
+    "inStash": "What you shared is in the stash of the project you picked",
+    "choose": "Pick a project",
+    "leftOut_one": "{{count, number}} shared item was not added",
+    "leftOut_other": "{{count, number}} shared items were not added",
+    "leftOutBody": "rein takes up to {{max}} images, text files, PDFs or archives at once, each up to {{size}}."
   }
 }

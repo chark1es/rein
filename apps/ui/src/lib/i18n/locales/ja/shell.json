@@ -741,6 +741,10 @@
       "move": "キュー内のメッセージを移動できませんでした。",
       "send": "キュー内のメッセージを送信できませんでした。",
       "steer": "キュー内のメッセージをステアできませんでした。"
+    },
+    "addedToDraft": {
+      "title": "スレッドの下書きに追加しました",
+      "description": "コンポーザーで送信を押すと送信されます。"
     }
   },
   "homeWidget": {
@@ -827,10 +831,30 @@
   },
   "localDaemon": {
     "newerDataTitle": "このコンピュータで rein を起動できません",
-    "newerDataBody": "データは新しいバージョンの rein で保存されています。そのバージョン以降をもう一度インストールしてから、rein を開き直してください。"
+    "newerDataBody": "データは新しいバージョンの rein で保存されています。そのバージョン以降をもう一度インストールしてから、rein を開き直してください。",
+    "damagedDataTitle": "このコンピューターで rein を起動できません",
+    "damagedDataBody": "このコンピューターのスレッドを保存したファイルが壊れています。rein はファイルに手を加えていません。バックアップから events.db を復元するか、events.db、events.db-wal、events.db-shm を rein のデータフォルダーの外に移して、スレッドのない状態から始めてください。そのあと rein を開き直してください。",
+    "damagedDataBodyIn": "このコンピューターのスレッドを保存したファイルが壊れています。rein はファイルに手を加えていません。バックアップから events.db を復元するか、events.db、events.db-wal、events.db-shm を {{folder}} の外に移して、スレッドのない状態から始めてください。そのあと rein を開き直してください。"
+  },
+  "quitQuestion": {
+    "title": "rein を終了しますか？",
+    "body_other": "このコンピューターで {{count, number}} 件のエージェントが作業中です。終了すると停止します。",
+    "keep": "実行を続ける",
+    "quit": "終了"
   },
   "threadLink": {
     "otherComputer": "このスレッドはこのデバイスにありません",
     "otherComputerDescription": "この通知は、このスマートフォンが接続していないコンピュータから届きました。"
+  },
+  "shared": {
+    "pickProject": "共有した内容のプロジェクトを選んでください",
+    "waiting": "共有した内容は保存されています",
+    "waitingBody": "コンピュータに接続すると、プロジェクトを選べます。",
+    "notAdded": "共有した内容は追加されませんでした",
+    "inDraft": "共有した内容は、選んだプロジェクトの下書きにあります",
+    "inStash": "共有した内容は、選んだプロジェクトの退避先にあります",
+    "choose": "プロジェクトを選ぶ",
+    "leftOut_other": "共有した {{count, number}} 件を追加できませんでした",
+    "leftOutBody": "rein が一度に受け取れるのは、画像、テキストファイル、PDF、圧縮ファイルを合わせて {{max}} 件まで、1 件あたり {{size}} までです。"
   }
 }

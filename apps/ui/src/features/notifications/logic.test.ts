@@ -257,6 +257,16 @@ describe("finished-turn notifications", () => {
     expect(draft?.body).toBe("Stopped: the turn was interrupted.");
   });
 
+  it("stays quiet when a snoozed thread finishes, and still announces its failure", () => {
+    const until = (offset: number) => new Date(Date.now() + offset).toISOString();
+    const snoozed = summary(THREAD, { tab: "done", snoozed_until: until(3_600_000) });
+    expect(finished(snoozed)).toBeNull();
+    expect(finished(snoozed, { lastTurn: lastTurn("failed", "no route") })?.body).toBe(
+      "Failed: no route",
+    );
+    expect(finished(summary(THREAD, { tab: "done", snoozed_until: until(-1_000) }))).not.toBeNull();
+  });
+
   it("names the error when the turn failed", () => {
     const draft = finished(summary(THREAD, { tab: "done", agent_state: "error" }), {
       lastTurn: lastTurn("failed", "the provider rejected the model"),

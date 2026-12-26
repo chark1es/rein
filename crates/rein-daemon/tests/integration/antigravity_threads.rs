@@ -5,6 +5,9 @@
 //! thing the daemon-level fake cannot model, because only a real transport
 //! reports its own death through the adapter.
 
+// The fixture's ways to die need a Unix shell and signals.
+#![cfg(unix)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -498,6 +501,20 @@ async fn an_exit_report_after_the_stdout_eof_still_schedules_the_resume() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_limit_only_the_exit_report_carries_pauses_after_end_turn() {
+    a_limit_after_end_turn_pauses("please REIN_FIXTURE_LIMIT_EXIT_AFTER_TURN").await;
+}
+
+/// The same when the queued prompt's write finds the dead pipe before the
+/// agent has exited: the failed write carries the limit, not the pump.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limit_the_promoted_prompts_failed_write_carries_pauses_too() {
+    a_limit_after_end_turn_pauses("please REIN_FIXTURE_LIMIT_EXIT_AFTER_TURN REIN_FIXTURE_LINGER")
+        .await;
+}
+
+#[cfg(unix)]
+async fn a_limit_after_end_turn_pauses(prompt: &str) {
     let workspace = tempfile::tempdir().expect("tempdir");
     let Some(manager) = manager().await else {
         return skip_without_acp_fixture();
@@ -516,11 +533,7 @@ async fn a_limit_only_the_exit_report_carries_pauses_after_end_turn() {
     // the exit report that follows. The follow-up queues behind the turn.
     let thread_id: ThreadId = created.thread_id.clone();
     manager
-        .send_message(
-            &thread_id,
-            "please REIN_FIXTURE_LIMIT_EXIT_AFTER_TURN".into(),
-            Vec::new(),
-        )
+        .send_message(&thread_id, prompt.into(), Vec::new())
         .await
         .expect("send");
     let queued = manager

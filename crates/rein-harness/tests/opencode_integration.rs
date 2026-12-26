@@ -49,6 +49,7 @@ fn spec(workspace: &std::path::Path, resume_id: Option<String>) -> SessionSpec {
     }
 
     SessionSpec {
+        foreign: false,
         session_instructions: None,
         stable_instructions: None,
         prompt_suggestions: None,

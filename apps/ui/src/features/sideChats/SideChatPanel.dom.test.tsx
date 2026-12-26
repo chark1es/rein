@@ -3,8 +3,17 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
+import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { ensureNamespaces } from "@/lib/i18n";
-import { focusMachine, getState, navigate, store, visitThread } from "@/lib/store/appStore";
+import { approvalDrafts, formDrafts } from "@/lib/sideDrafts";
+import {
+  focusMachine,
+  getState,
+  navigate,
+  sendMessage,
+  store,
+  visitThread,
+} from "@/lib/store/appStore";
 import { createThreadLog, type StreamTurn, type TurnItem } from "@/lib/store/projection";
 import { setThreadToolCallMode } from "@/lib/toolCallMode";
 
@@ -27,6 +36,7 @@ vi.mock("@/lib/toast", async (importOriginal) => ({
 vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
   ensureThread: vi.fn(),
+  sendMessage: vi.fn(async () => "sent"),
   visitThread: vi.fn(),
   focusMachine: vi.fn(() => false),
 }));
@@ -139,6 +149,7 @@ afterEach(() => {
   store.setState(initial);
   selectSideChat("parent", null);
   setThreadToolCallMode("side_1", null);
+  writeThreadDraft("host_a", "parent", "");
 });
 
 describe("the Side chat tab", () => {
@@ -169,9 +180,9 @@ describe("the Side chat tab", () => {
     expect(screen.getByText("The lint step fails.")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Add to chat" }));
-    const restore = getState().ui.composerRestore;
-    expect(restore?.threadId).toBe("parent");
-    expect(restore?.prompt).toBe("> The lint step fails.\n\n");
+    // No composer shows the thread here, so the words are in its draft.
+    expect(readThreadDraft("host_a", "parent")).toBe("> The lint step fails.\n\n");
+    expect(getState().ui.composerRestores).toEqual([]);
   });
 
   it("follows the side chat's own tool-call mode, not a fixed Zen", () => {
@@ -230,6 +241,89 @@ describe("the Side chat tab", () => {
     fireEvent.keyDown(field, { key: "Enter" });
     expect(field.value).toBe("/btw deeper?");
     expect(toasts.pushToast).toHaveBeenCalled();
+  });
+
+  describe("the words typed in it (ADR-260)", () => {
+    const parent = summary();
+    const side = (thread_id: string) =>
+      summary({
+        thread_id,
+        title: thread_id,
+        side_chat_of: "parent",
+        forked_from: { thread_id: "parent", turn_id: "t1" },
+      });
+    const show = () => {
+      seed([parent, side("side_1"), side("side_2")], { parent: parentTurns, side_1: parentTurns });
+      act(() => selectSideChat("parent", "side_1"));
+      return render(<SideChatPanel thread={parent} />);
+    };
+    const field = () =>
+      screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Reply in the side chat" });
+
+    afterEach(() => {
+      for (const id of ["side_1", "side_2"]) formDrafts.write(["side-reply", "host_a", id], null);
+      formDrafts.write(["side-question", "host_a", "parent"], null);
+    });
+
+    it("stay with their side chat, and with the thread's question", () => {
+      const view = show();
+      fireEvent.change(field(), { target: { value: "for the first" } });
+      act(() => selectSideChat("parent", "side_2"));
+      expect(field().value).toBe("");
+      fireEvent.change(field(), { target: { value: "for the second" } });
+      act(() => selectSideChat("parent", "side_1"));
+      expect(field().value).toBe("for the first");
+
+      act(() => selectSideChat("parent", null));
+      const question = () => screen.getByRole<HTMLTextAreaElement>("textbox");
+      fireEvent.change(question(), { target: { value: "why though?" } });
+      // Another thread, then back.
+      view.rerender(<SideChatPanel thread={summary({ thread_id: "elsewhere" })} />);
+      expect(question().value).toBe("");
+      view.rerender(<SideChatPanel thread={parent} />);
+      expect(question().value).toBe("why though?");
+    });
+
+    it("come back in front of newer ones when the send fails in another side chat", async () => {
+      let fail: (result: "failed") => void = () => undefined;
+      vi.mocked(sendMessage).mockReturnValueOnce(
+        new Promise((resolve) => {
+          fail = resolve;
+        }),
+      );
+      show();
+      fireEvent.change(field(), { target: { value: "first words" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(field().value).toBe("");
+      fireEvent.change(field(), { target: { value: "typed since" } });
+      act(() => selectSideChat("parent", "side_2"));
+      await act(async () => fail("failed"));
+      expect(field().value).toBe("");
+      act(() => selectSideChat("parent", "side_1"));
+      expect(field().value).toBe("first words\n\ntyped since");
+    });
+
+    it("typed for a question that ended unanswered come back to the reply field", () => {
+      const key = ["host_a", "side_1", "q1"];
+      approvalDrafts.write(key, { answers: [{ picked: [], text: "dark green" }], feedback: "" });
+      show();
+      expect(field().value).toBe("");
+      fireEvent.change(field(), { target: { value: "half a reply" } });
+      const state = getState();
+      const log = state.logs.side_1;
+      if (!log) throw new Error("seeded log");
+      act(() =>
+        store.setState({
+          ...state,
+          logs: {
+            ...state.logs,
+            side_1: { ...log, approvals: { q1: { status: "resolved", withdrawn: true } } },
+          },
+        }),
+      );
+      expect(field().value).toBe("half a reply\ndark green");
+      expect(approvalDrafts.read(key)).toBeNull();
+    });
   });
 
   it("sends on Enter only from a hardware keyboard, never on an IME's or on-screen Enter", () => {

@@ -96,6 +96,8 @@
     "terminal": "Terminal",
     "terminalMatches": "Igual que el tema de la app",
     "terminalToggle": "La terminal usa el tema de la app",
+    "terminalScreenReader": "Texto de la terminal para lectores de pantalla",
+    "terminalScreenReaderHint": "Permite que un lector de pantalla lea lo que muestran las terminales en este dispositivo. Ralentiza un poco las salidas largas.",
     "math": "Matemáticas en las respuestas",
     "mathHint": "Compone las fórmulas de las respuestas y de las vistas previas de Markdown en este dispositivo. Desactivado, muestra el TeX tal cual.",
     "language": "Idioma",
@@ -243,6 +245,11 @@
     "agentAlertsPaired": "Cada aviso incluye el id del hilo, su título, el nombre del proyecto, el estado y la hora. Nunca el texto de los mensajes, la salida de las herramientas, rutas de archivos ni credenciales. La entrega pasa por Connect, no por una conexión directa.",
     "agentAlertsUnpaired": "Vincula esta máquina con Connect para enviar avisos a un teléfono.",
     "deviceNotifications": "Notificaciones del dispositivo",
+    "finishedAlerts": "Turnos terminados",
+    "finishedAlertsLabel": "Avisos de turnos terminados",
+    "finishedAlertsHint": "Desactívalo para silenciarlos en este teléfono. Las aprobaciones, preguntas, fallos y límites siguen avisando.",
+    "finishedAlertsRelayTooOld": "Este servidor de Connect aún no puede silenciar los turnos terminados, así que llegan todos los avisos. Su operador debe actualizarlo.",
+    "finishedAlertsLive": "Mientras los turnos terminados están silenciados, la notificación en vivo de un agente que ha terminado permanece hasta que vuelvas a abrir rein. Con la última versión de la app y del servidor de Connect desaparece sola.",
     "liveUpdates": "Mostrar los agentes en curso como notificaciones en vivo",
     "liveUpdatesHint": "Una notificación persistente indica el hilo y el proyecto mientras un agente trabaja, espera una aprobación o te pregunta algo. La reemplaza el aviso de terminado, fallido o de límite.",
     "liveUpdatesNeedDevice": "Activa Notificaciones del dispositivo para usar las notificaciones en vivo.",
@@ -420,6 +427,30 @@
       "more_many": "Mostrar {{count, number}} más",
       "more_other": "Mostrar {{count, number}} más"
     },
+    "sleep": {
+      "title": "Suspensión",
+      "keepAwake": "Mantener el equipo activo mientras trabajan los agentes",
+      "keepAwakeHint": "El equipo puede volver a suspenderse solo un minuto después de que pare el último agente, o mientras los agentes solo te esperan a ti. La pantalla se sigue apagando y bloqueando, y al cerrar la tapa de un portátil este se suspende igual.",
+      "unavailable": "rein no puede mantener activo {{computers}}: hay que actualizar rein allí, o se ejecuta en WSL, donde decide Windows."
+    },
+    "storage": {
+      "title": "Almacenamiento",
+      "history": "Historial de hilos",
+      "historyOn": "Historial de hilos en {{computer}}",
+      "hint": "El archivo del historial ocupa {{size}}, y {{free}} ya no se usan. rein puede reconstruir el archivo sin esa parte. No se borra ningún hilo ni mensaje. Los mensajes nuevos esperan hasta que termine, así que hazlo cuando no trabaje ningún agente.",
+      "reclaim": "Recuperar espacio",
+      "reclaiming": "Recuperando…",
+      "done": "Listo. El archivo del historial ocupa ahora {{size}}.",
+      "failed": "No ha funcionado, y el historial sigue igual: {{reason}}"
+    },
+    "subagents": {
+      "title": "Subagentes",
+      "limit": "Limitar los subagentes por hilo",
+      "limitHint": "Al llegar al límite, un hilo no puede iniciar otro subagente hasta que termine uno. Los que se ejecutan en otro equipo también cuentan. Los subagentes que un agente ejecuta dentro de sí mismo, como la herramienta Task de Claude Code, no se limitan.",
+      "count": "Subagentes a la vez",
+      "countHint": "De 1 a {{max}} por hilo. Un subagente que inicia los suyos lleva su propia cuenta. Bajar el límite no detiene los que ya se ejecutan.",
+      "updateDaemon": "Actualiza rein en este equipo para limitar los subagentes."
+    },
     "suggestions": {
       "title": "Sugerencias",
       "suggest": "Sugerir la siguiente indicación",
@@ -454,7 +485,7 @@
       },
       "continue_thread": {
         "label": "Un hilo, continuando",
-        "hint": "Las ejecuciones siguientes publican en la misma conversación."
+        "hint": "Las ejecuciones siguientes publican en la misma conversación. Si toca una mientras la usas, espera su turno."
       },
       "fresh_session": {
         "label": "Un hilo, sesión nueva",
@@ -492,6 +523,9 @@
       "workspace": "Espacio de trabajo",
       "workspaceLabel": "Ruta del espacio de trabajo",
       "harness": "Harness",
+      "effort": "Esfuerzo de razonamiento",
+      "effortUnset": "Sin definir",
+      "effortHint": "Sin definir: un hilo existente conserva su propio nivel y uno nuevo usa el predeterminado del modelo.",
       "prompt": "Prompt",
       "enabled": "Activada",
       "enabledHint": "Una tarea en pausa conserva su historial y su URL.",
@@ -514,6 +548,24 @@
       "placeholders": "Marcadores del prompt",
       "placeholdersHint": "Ningún valor queda vacío. Cada valor se envuelve como datos de petición no confiables.",
       "tunnel": "Una URL pública necesita un túnel hasta este daemon (el relay de Connect transporta el socket tipado, no HTTP simple). Apunta Tailscale Funnel, Cloudflare Tunnel u otro proxy inverso al puerto de loopback de este daemon y conserva la ruta."
+    },
+    "filters": {
+      "title": "Filtros",
+      "hint": "Solo las entregas que cumplen todos los filtros inician una ejecución. Nombra un valor como un marcador, sin las llaves.",
+      "path": "Valor del filtro {{row}}",
+      "test": "Condición del filtro {{row}}",
+      "value": "Texto del filtro {{row}}",
+      "remove": "Quitar el filtro {{row}}",
+      "add": "Añadir filtro",
+      "ops": {
+        "equals": "es",
+        "not_equals": "no es",
+        "contains": "contiene",
+        "exists": "existe"
+      },
+      "ignored_one": "{{count}} entrega no cumplió los filtros. Última {{when}}: {{path}}",
+      "ignored_many": "{{count}} de entregas no cumplieron los filtros. Última {{when}}: {{path}}",
+      "ignored_other": "{{count}} entregas no cumplieron los filtros. Última {{when}}: {{path}}"
     },
     "task": {
       "toggleFailed": "La tarea no cambió.",
@@ -575,7 +627,9 @@
       "dateTime": "Elige una fecha y una hora válidas.",
       "intervalRange": "Elige entre 1 y 10080 unidades.",
       "time": "Elige una hora del día válida.",
-      "weekday": "Elige al menos un día de la semana."
+      "weekday": "Elige al menos un día de la semana.",
+      "filterPath": "Filtro {{row}}: nombra un valor de body, headers o query, como body.action.",
+      "filterValue": "Filtro {{row}}: escribe el texto con el que comparar."
     },
     "cron": {
       "fiveFields": "Usa cinco campos: minuto hora día-del-mes mes día-de-la-semana.",
@@ -1302,14 +1356,15 @@
       "goneRegistration": "No queda ninguna copia en el disco; se quita su registro.",
       "skipsUnmerged": "Se omiten los cambios sin confirmar o el trabajo sin fusionar.",
       "skipsUncommitted": "Se omiten los cambios sin confirmar.",
-      "threadResume": "Su hilo aún podría reanudarse allí."
+      "threadResume": "Si rein lo creó para un hilo, el próximo mensaje en ese hilo vuelve a extraer la rama."
     },
     "force": {
       "button": "Quitar de todos modos",
       "title_one": "¿Quitar {{count}} worktree de todos modos?",
       "title_many": "¿Quitar {{count}} worktrees de todos modos?",
       "title_other": "¿Quitar {{count}} worktrees de todos modos?",
-      "description": "Se pierden los cambios sin confirmar y los commits sin fusionar de estos worktrees. Se pierde cualquier rebase, merge, cherry-pick o bisect en curso, incluido su autostash, y los cambios preparados. Se elimina cualquier copia que esté ahora en estas rutas. No se puede deshacer.",
+      "description": "Se pierden los cambios sin confirmar y los commits sin fusionar de estos worktrees. Se pierde cualquier rebase, merge, cherry-pick o bisect en curso, incluido su autostash, y los cambios preparados. Se elimina todo lo que hay en estas carpetas, incluidos otros repositorios y worktrees que contengan. No se puede deshacer.",
+      "unseen": "rein no pudo revisarlo todo; si dentro hay un worktree de otro repositorio, se perdería también.",
       "threadNote_one": "Uno de ellos es un espacio de trabajo de hilo que creaste tú u otra herramienta.",
       "threadNote_many": "{{count}} de ellos son espacios de trabajo de hilo que creaste tú u otra herramienta.",
       "threadNote_other": "{{count}} de ellos son espacios de trabajo de hilo que creaste tú u otra herramienta."
@@ -1327,7 +1382,43 @@
     "otherConnection": {
       "list": "Esta lista pertenece a otra conexión. Actualízala primero."
     },
-    "clearReconciled": "La limpieza tardó más de lo esperado. La lista muestra lo que queda ahora."
+    "clearReconciled": "La limpieza tardó más de lo esperado. La lista muestra lo que queda ahora.",
+    "cleanup": {
+      "title": "Limpiar los worktrees terminados",
+      "hint": "Una vez al día, quita la carpeta de un worktree que rein creó para un hilo cuando todos sus hilos llevan este tiempo resueltos y sin usar y su último commit está fusionado. La rama se conserva, y un mensaje nuevo en el hilo la vuelve a extraer.",
+      "ignoredLost": "Los archivos que Git ignora, como .env.local, node_modules y los resultados de compilación, se eliminan con la carpeta y no vuelven.",
+      "off": "Desactivado",
+      "after_one": "Tras {{count}} día",
+      "after_many": "Tras {{count}} días",
+      "after_other": "Tras {{count}} días",
+      "confirmTitle": "¿Limpiar los worktrees terminados en {{computer}}?",
+      "confirm_one": "Las carpetas de los worktrees fusionados cuyos hilos lleven {{count}} día resueltos y sin usar se eliminan sin preguntar. Los archivos que Git ignora, como .env.local, se pierden con ellas. Los cambios sin confirmar siempre conservan un worktree.",
+      "confirm_many": "Las carpetas de los worktrees fusionados cuyos hilos lleven {{count}} días resueltos y sin usar se eliminan sin preguntar. Los archivos que Git ignora, como .env.local, se pierden con ellas. Los cambios sin confirmar siempre conservan un worktree.",
+      "confirm_other": "Las carpetas de los worktrees fusionados cuyos hilos lleven {{count}} días resueltos y sin usar se eliminan sin preguntar. Los archivos que Git ignora, como .env.local, se pierden con ellas. Los cambios sin confirmar siempre conservan un worktree.",
+      "turnOn": "Limpiar",
+      "checked": "Última comprobación: {{when}}.",
+      "notChecked": "Aún no se ha comprobado. La primera comprobación empieza en unos minutos.",
+      "removed_one": "Quitados: {{count}} worktree",
+      "removed_many": "Quitados: {{count}} worktrees",
+      "removed_other": "Quitados: {{count}} worktrees",
+      "removedAt": "Se quitó {{when}}; la rama se conserva",
+      "kept_one": "Conservados: {{count}} worktree",
+      "kept_many": "Conservados: {{count}} worktrees",
+      "kept_other": "Conservados: {{count}} worktrees",
+      "reason": {
+        "notSettled": "Su hilo no está resuelto",
+        "pinned": "Su hilo está fijado",
+        "busy": "Su hilo está trabajando o esperando",
+        "scheduled": "Una tarea programada se ejecuta ahí",
+        "usedRecently": "Se usó hace muy poco",
+        "threadDeleted": "Su hilo se eliminó, así que nada podría recuperarlo",
+        "notRestorable": "rein no pudo asegurarse de poder recuperarlo",
+        "project": "Es, o contiene, uno de tus proyectos",
+        "notMerged": "No consta que su último commit esté fusionado",
+        "mergeUnknown": "No se pudo leer su pull request",
+        "refused": "Una comprobación previa lo impidió"
+      }
+    }
   },
   "proxy": {
     "lead": "Enruta los harnesses de {{host}} a través de un único endpoint con varias credenciales. Las claves se quedan en {{host}}; esta app solo ve si existen.",
@@ -1982,6 +2073,14 @@
     "confirmMachine_many": "{{name}} ({{count, number}} en curso)",
     "confirmMachine_other": "{{name}} ({{count, number}} en curso)",
     "confirmMachineUnknown": "{{name}}",
+    "confirmMachineTerminals": "{{name}} ({{terminals}})",
+    "confirmMachineBoth_one": "{{name}} ({{count, number}} en curso, {{terminals}})",
+    "confirmMachineBoth_many": "{{name}} ({{count, number}} en curso, {{terminals}})",
+    "confirmMachineBoth_other": "{{name}} ({{count, number}} en curso, {{terminals}})",
+    "confirmTerminals_one": "{{count, number}} terminal abierto",
+    "confirmTerminals_many": "{{count, number}} terminales abiertos",
+    "confirmTerminals_other": "{{count, number}} terminales abiertos",
+    "confirmBodyTerminals": "Al actualizar se reinicia rein en {{machines}}. Los turnos y las instalaciones de harnesses en curso allí se detienen, y sus terminales abiertos se cierran con lo que se ejecuta en ellos.",
     "confirmAction": "Actualizar y reiniciar",
     "confirmTitleContinue": "¿Actualizar y reiniciar?",
     "confirmBodyContinue": "Al actualizar se reinicia rein en {{machines}}. Los turnos en ejecución se pausan y las instalaciones de harnesses en curso se detienen. Cuando vuelva, la mayoría continúa sola; el resto espera a que pulses Continuar.",

@@ -150,7 +150,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "subagent broadcast",
             topic: Some(Topic::Threads),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |event: SubagentEvent, last: &AtomicU64| {

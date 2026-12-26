@@ -13,7 +13,8 @@
 //! - the child's own events (`session.step.*`, `session.tool.*`,
 //!   `session.text.*`, `session.usage.updated`, `session.execution.*`,
 //!   `permission.asked`) arrive on the same stream with the child's
-//!   `sessionID`.
+//!   `sessionID`. A question's `form.created` names it inside the form
+//!   (`data.form.sessionID`).
 //!
 //! The child's events are not the parent's turn: the parent's parser would
 //! add the child's reply to the parent's and end the parent's turn on the
@@ -26,6 +27,7 @@ use chrono::{DateTime, Utc};
 use rein_protocol::{HarnessKind, NativeSubagent, NativeSubagentStatus};
 use serde_json::Value;
 
+use super::forms::GLOBAL_OWNER;
 use crate::HarnessEvent;
 
 const MAX_AGENTS: usize = 256;
@@ -38,8 +40,8 @@ const LAUNCH_TOOLS: &[&str] = &["subagent", "task"];
 pub(crate) enum Route {
     /// The session's own: the parser reads it. Views it changed come along.
     Parent(Vec<HarnessEvent>),
-    /// A child session's; `asks` is set for a permission the child asks for,
-    /// which the parser still turns into the card.
+    /// A child session's; `asks` is set for a permission or a question the
+    /// child asks, which the parser still turns into the card.
     Child {
         events: Vec<HarnessEvent>,
         asks: bool,
@@ -60,6 +62,16 @@ struct Child {
     waiting: usize,
 }
 
+/// The session an event belongs to.
+pub(crate) fn event_session(value: &Value) -> Option<&str> {
+    let data = &value["data"];
+    if value["type"] == "form.created" {
+        data["form"]["sessionID"].as_str()
+    } else {
+        data["sessionID"].as_str()
+    }
+}
+
 /// OpenCode's subagents for one session.
 #[derive(Debug, Default)]
 pub(crate) struct OpenCodeSubagentTracker {
@@ -76,6 +88,17 @@ pub(crate) struct OpenCodeSubagentTracker {
     answering: HashSet<String>,
     /// Of those, the ones OpenCode confirmed while the reply was on its way.
     confirmed: HashSet<String>,
+    /// What the permission rules have to follow (`permissions`).
+    rules: RulesNews,
+}
+
+/// What happened that the sessions' permission rules depend on.
+#[derive(Debug, Default)]
+pub(crate) struct RulesNews {
+    /// OpenCode's agents, and so their rules, changed.
+    pub(crate) agents_changed: bool,
+    /// Subagents that started or were given another agent.
+    pub(crate) adopt: Vec<String>,
 }
 
 impl OpenCodeSubagentTracker {
@@ -92,20 +115,22 @@ impl OpenCodeSubagentTracker {
             .as_f64()
             .and_then(|ms| DateTime::<Utc>::from_timestamp_millis(ms as i64))
             .unwrap_or(now);
-        let session = data["sessionID"].as_str();
+        let session = event_session(value);
         // A child's announcement names its parent: it is how a subagent is
         // first seen.
         if kind == "session.created" && data["parentID"].is_string() {
             return Route::Parent(self.on_parent(kind, data, at));
         }
         let is_child = match (session, own) {
+            // Filed under no session: the thread's own (see `forms`).
+            (Some(GLOBAL_OWNER), _) => false,
             (Some(session), Some(own)) => session != own,
             (Some(session), None) => self.children.contains_key(session),
             _ => false,
         };
         if is_child {
             let session = session.unwrap_or_default().to_owned();
-            let asks = kind == "permission.asked";
+            let asks = matches!(kind, "permission.asked" | "form.created");
             return Route::Child {
                 events: self.on_child(&session, kind, data, at),
                 asks,
@@ -133,6 +158,23 @@ impl OpenCodeSubagentTracker {
             })
             .map(|(session, _)| session.clone())
             .collect()
+    }
+
+    /// Every subagent session, and whether it is still running or waiting.
+    /// A finished one can be written to again.
+    pub(crate) fn children(&self) -> Vec<(String, bool)> {
+        self.children
+            .iter()
+            .filter_map(|(session, child)| {
+                let view = child.view.as_ref()?;
+                Some((session.clone(), !view.status.is_terminal()))
+            })
+            .collect()
+    }
+
+    /// What the permission rules have to follow since the last call.
+    pub(crate) fn take_rules_news(&mut self) -> RulesNews {
+        std::mem::take(&mut self.rules)
     }
 
     /// The subagents' open approvals, as `(approval, session)`.
@@ -226,6 +268,10 @@ impl OpenCodeSubagentTracker {
                 Vec::new()
             }
             "experimental.job.updated" => self.on_job(&data["info"], at),
+            "agent.updated" => {
+                self.rules.agents_changed = true;
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -355,6 +401,10 @@ impl OpenCodeSubagentTracker {
     ) -> Vec<HarnessEvent> {
         let mut events = Vec::new();
         match kind {
+            // Continued as another agent, whose rules are not the same.
+            "session.agent.selected" if self.knows(session) => {
+                self.rules.adopt.push(session.to_owned());
+            }
             // A child's own subagents nest under it.
             "session.tool.called" => {
                 self.remember_launch(data);
@@ -424,9 +474,10 @@ impl OpenCodeSubagentTracker {
                     events.push(event(view));
                 }
             }
-            "permission.replied" => {
+            "permission.replied" | "form.replied" | "form.cancelled" => {
                 // Only the request that was answered: the child may have
-                // others still open. OpenCode names it (`requestID`); without
+                // others still open. OpenCode names it (`requestID`, a form's
+                // `id`); without
                 // that, the ones this session replied to.
                 let named = ["requestID", "permissionID", "id"]
                     .iter()
@@ -523,6 +574,7 @@ impl OpenCodeSubagentTracker {
             session_id,
         });
         let out = vec![event(view)];
+        self.rules.adopt.push(session.to_owned());
         if !known {
             self.order.push(session.to_owned());
             self.prune();
@@ -840,6 +892,34 @@ mod tests {
                 .collect();
             assert_eq!(withdrawn, ["per_2"], "{named}");
         }
+    }
+
+    /// A question names its session inside the form; one filed under no
+    /// session (an MCP server's) is the thread's own.
+    #[test]
+    fn a_childs_question_names_it() {
+        let mut tracker = OpenCodeSubagentTracker::default();
+        tracker.route(
+            Some(OWN),
+            &json!({"type":"session.created","data":{"sessionID":CHILD,"parentID":OWN}}),
+            at(),
+        );
+        let form = |session: &str| json!({"type":"form.created","data":{"form":{"id":"frm_1","sessionID":session,"title":"t","fields":[]}}});
+        let (_, asks) = child(tracker.route(Some(OWN), &form(CHILD), at()));
+        assert!(asks);
+        assert!(parent(tracker.route(Some(OWN), &form(OWN), at())).is_empty());
+        assert!(parent(tracker.route(Some(OWN), &form("global"), at())).is_empty());
+
+        // Settled in OpenCode itself: the card comes down.
+        tracker.note_asked(CHILD, "frm_1");
+        let cancelled = json!({"type":"form.cancelled","data":{"sessionID":CHILD,"id":"frm_1"}});
+        let Route::Child { events, .. } = tracker.route(Some(OWN), &cancelled, at()) else {
+            panic!("the child's event");
+        };
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HarnessEvent::ApprovalWithdrawn { approval_id } if approval_id == "frm_1"
+        )));
     }
 
     #[test]

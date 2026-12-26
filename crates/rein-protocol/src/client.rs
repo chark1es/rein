@@ -697,7 +697,7 @@ pub enum ClientRequest {
         /// Thread that was opened.
         thread_id: ThreadId,
     },
-    /// Archive a thread (ADR-250): it keeps its whole history and leaves
+    /// Archive a thread (ADR-274): it keeps its whole history and leaves
     /// every list until it is restored, or until a message, a pin or a
     /// question brings it back.
     ///
@@ -729,6 +729,18 @@ pub enum ClientRequest {
         /// New settings.
         settings: crate::ThreadLifecycleSettings,
     },
+    /// How much space this machine's thread history takes and how much of it
+    /// is free (ADR-263). Needs `hello.journal_space`.
+    GetJournalSpace,
+    /// Give the free space of this machine's thread history back to the disk
+    /// (ADR-263).
+    ///
+    /// The file is rebuilt in the background and no message can be recorded
+    /// meanwhile, so it is refused while an agent works and when the disk has
+    /// no room for the copy. Answered at once with
+    /// [`crate::ResponseBody::JournalSpace`]; ask `GetJournalSpace` for the
+    /// outcome. Needs `hello.journal_space`.
+    ReclaimJournalSpace,
     /// Subscribe to event topics after `Hello`.
     Subscribe {
         /// Topics to subscribe to.
@@ -975,6 +987,34 @@ pub enum ClientRequest {
         #[serde(default)]
         #[ts(optional, type = "number")]
         max_bytes: Option<u64>,
+    },
+    /// Find files by name, best match first (ADR-256).
+    ///
+    /// Sent only to a daemon whose hello reports `fs_find_files`. The daemon
+    /// looks at every file the repository does not ignore, however deep.
+    FsFindFiles {
+        /// Host that owns the filesystem.
+        host: HostId,
+        /// Canonical workspace root.
+        workspace: String,
+        /// Part of a path; its characters may be spread over it, in order.
+        /// Empty lists the shortest paths.
+        query: String,
+        /// Result cap; the daemon clamps it.
+        limit: u32,
+    },
+    /// Stream one file's bytes as binary `blob_chunk` frames (ADR-256).
+    ///
+    /// Sent only to a daemon whose hello reports `fs_download`. Unlike
+    /// [`Self::FsRead`], the file does not have to fit one frame; the daemon
+    /// refuses one past its own cap.
+    FsDownload {
+        /// Host that owns the filesystem.
+        host: HostId,
+        /// Canonical workspace root.
+        workspace: String,
+        /// Workspace-relative file path.
+        path: String,
     },
     /// Write one file, refusing to overwrite a version the client did not see.
     FsWrite {
@@ -1948,7 +1988,7 @@ pub enum ClientRequest {
     /// The daemon reads the PR's lifecycle again first and refuses an action
     /// it no longer offers. An action decided from the code is also refused
     /// once the head is no longer `expected_head`.
-    ForgeActOnPr {
+    ForgeApplyPrLifecycle {
         /// Account to use.
         account_id: Option<String>,
         /// Repository.
@@ -1958,7 +1998,7 @@ pub enum ClientRequest {
         /// `ForgePrLifecycle.head_sha` as the person saw it.
         expected_head: String,
         /// The action.
-        action: crate::pull_request_actions::ForgePrAction,
+        action: crate::pull_request_actions::ForgePrLifecycleAction,
     },
     /// Read what this account can do to a PR's discussion now: edit its text
     /// and comments, react, change reviewers and labels, review and resolve
@@ -2084,7 +2124,7 @@ pub enum ClientRequest {
         /// The layers to merge as the person saw them, bottom first.
         pins: Vec<crate::pull_request_stacks::ForgeStackPin>,
         /// How each of them merges.
-        method: crate::pull_request_actions::ForgeMergeMethod,
+        method: crate::pull_request_actions::ForgeLifecycleMergeMethod,
     },
     /// Reply in an existing review thread, or to a general comment.
     ///
@@ -2115,6 +2155,56 @@ pub enum ClientRequest {
         number: u32,
         /// Markdown body.
         body: String,
+    },
+    /// What the account can do on a pull request now, and why not
+    /// (ADR-266). Only a daemon whose `hello` reports `pr_actions`
+    /// understands this, `ForgeActOnPr` and `StartOnPullRequest`.
+    ForgePrActions {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+    },
+    /// Take one action on a pull request (ADR-266): merge, review, close,
+    /// reopen, mark ready, or resolve a thread.
+    ///
+    /// Pinned to the commit the person looked at: when the head has moved
+    /// since, the daemon sends nothing and answers `conflict`. Answered with
+    /// [`crate::ResponseBody::ForgePrActed`].
+    ForgeActOnPr {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+        /// The head commit the person saw.
+        head_sha: String,
+        /// What to do.
+        action: crate::forge::ForgePrAction,
+    },
+    /// Start a thread on an existing pull request, in its own worktree
+    /// (ADR-266).
+    ///
+    /// The worktree is on a new branch at the head commit the person saw; no
+    /// local branch is reset or reused. The pull request's context follows
+    /// the thread's prompt, and the pull request is linked to it. A request
+    /// of its own rather than a field of `CreateThread`: a daemon that does
+    /// not know it refuses it instead of starting in the project's checkout.
+    /// Answered with [`crate::ResponseBody::ThreadCreated`].
+    StartOnPullRequest {
+        /// Account to use.
+        account_id: Option<String>,
+        /// Repository.
+        repo: crate::forge::ForgeRepoRef,
+        /// PR number.
+        number: u32,
+        /// The head commit the person saw.
+        head_sha: String,
+        /// The `create_thread` to run; its worktree fields are ignored.
+        thread: Box<ClientRequest>,
     },
     /// Open a pull request from a thread's branch.
     ///
@@ -2444,9 +2534,11 @@ pub enum ClientRequest {
     /// Stage what was asked and commit it.
     ///
     /// Without `paths` the commit records the index. `include_unstaged` stages
-    /// tracked changes and new files first. With `paths`, only those paths are
+    /// tracked changes and new files first. With `paths`, only those files are
     /// committed (`git commit --only`): other staged work stays staged, and the
-    /// "nothing to commit" answer covers exactly the named paths. A detached
+    /// "nothing to commit" answer covers exactly the named paths. When git
+    /// would record any other file with them, the commit is refused; only what
+    /// a hook stages is added. A detached
     /// `HEAD`, an in-progress rebase, merge or cherry-pick, or an empty index is
     /// refused with a message that names the reason.
     GitCommit {
@@ -2457,7 +2549,8 @@ pub enum ClientRequest {
         /// Stage unstaged changes before committing.
         #[serde(default)]
         include_unstaged: bool,
-        /// Workspace-relative paths to stage; `None` stages everything.
+        /// Workspace-relative files to commit; `None` commits everything. A
+        /// folder's name chooses none of the files in it.
         #[serde(default)]
         paths: Option<Vec<String>>,
         /// The branch and remote the client decided from; the daemon refuses
@@ -2483,6 +2576,78 @@ pub enum ClientRequest {
         #[ts(optional)]
         expect: Option<crate::git_actions::GitTarget>,
     },
+    /// Fetch the branch the thread's branch is pushed to, and that remote's
+    /// default branch, so a status counts what the remote has now.
+    ///
+    /// Answered with `GitStatus`. The daemon fetches at most once a minute
+    /// for a branch and less often while the remote fails; a fetch that is
+    /// not due or fails still answers with the status. Sent only to a daemon
+    /// whose status says `can_pull`.
+    GitFetch {
+        /// Thread whose workspace is fetched.
+        thread_id: ThreadId,
+    },
+    /// Fast-forward the thread branch to the remote branch it is pushed to.
+    ///
+    /// Answered with `GitStatus`. Never merges, rebases or stashes: a branch
+    /// that diverged, local edits the new commits would overwrite, and a turn
+    /// running in the checkout are refused. Sent only to a daemon whose status
+    /// says `can_pull`.
+    GitPull {
+        /// Thread whose branch is pulled.
+        thread_id: ThreadId,
+        /// The branch and remote the client decided from, as for `GitPush`.
+        #[serde(default)]
+        #[ts(optional)]
+        expect: Option<crate::git_actions::GitTarget>,
+    },
+    /// Switch the thread workspace to a new branch at `HEAD`, keeping the
+    /// index and every file as they are.
+    ///
+    /// Answered with `GitStatus`. The branch that was checked out keeps its
+    /// commits. Refused while another thread's turn runs in the checkout. Sent
+    /// only to a daemon whose status names a `suggested_branch`.
+    GitCreateBranch {
+        /// Thread whose workspace is switched.
+        thread_id: ThreadId,
+        /// The new branch's name.
+        name: String,
+        /// The branch and remote the client decided from, as for `GitPush`.
+        #[serde(default)]
+        #[ts(optional)]
+        expect: Option<crate::git_actions::GitTarget>,
+    },
+    /// Check the thread's removed worktree out again, at the path and on the
+    /// branch it had (ADR-264).
+    ///
+    /// Answered with `GitStatus`. A path that exists is never written to, and
+    /// a branch checked out elsewhere stays there: both are refused. Sent only
+    /// to a daemon whose status has a `missing_worktree`.
+    RestoreWorktree {
+        /// Thread whose worktree is gone.
+        thread_id: ThreadId,
+        /// Make the deleted branch again at this commit, the one
+        /// `BranchGone` names.
+        #[serde(default)]
+        #[ts(optional)]
+        commit: Option<String>,
+        /// Use what a checkout that was cut short left as it is, and run nothing
+        /// more in it: the `InterruptedWorktree::identity` the person was shown.
+        /// Sent only to a daemon that named one.
+        #[serde(default)]
+        #[ts(optional)]
+        use_as_it_is: Option<String>,
+    },
+    /// Run the setup a fork's checkout was made without: its checkout hook,
+    /// its submodules and its `rein.json` setup (ADR-266).
+    ///
+    /// Answered with `GitStatus` once the hook and the submodules are done.
+    /// The worktree is like any other from then on. Sent only to a daemon
+    /// whose status says `setup_held`.
+    SetUpWorktree {
+        /// Thread whose worktree is set up.
+        thread_id: ThreadId,
+    },
     /// Write a commit message from the staged diff and recent subjects.
     ///
     /// The mode lives in Settings → Source control. Off returns an empty
@@ -2494,7 +2659,8 @@ pub enum ClientRequest {
         /// included. Does not stage anything.
         #[serde(default)]
         include_unstaged: bool,
-        /// Workspace-relative paths the commit would include.
+        /// Workspace-relative files the commit would include, as in
+        /// `GitCommit`.
         #[serde(default)]
         paths: Option<Vec<String>>,
         /// When no model can write the text (generation is off, the thread's
@@ -2541,6 +2707,11 @@ pub enum ClientRequest {
         thread_id: Option<ThreadId>,
         /// Creation target when `thread_id` is absent.
         target: Option<crate::forge::ForgeAgentTarget>,
+        /// Hand over only this review thread instead of the whole pull
+        /// request. An older daemon ignores it and hands over everything.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        review_thread_id: Option<String>,
     },
     /// Link a pull request to a thread.
     ///
@@ -2747,14 +2918,20 @@ pub enum ClientRequest {
     /// Install what `PrepareHostUpdate` prepared under the same id.
     ///
     /// The daemon then stops and comes back on the new version. Refused
-    /// after the preparation expired or was replaced, and while turns run
-    /// unless `stop_running_turns` says the person agreed to stop them.
+    /// after the preparation expired or was replaced, and while turns run or
+    /// terminals are open unless the person agreed to stop them.
     CommitHostUpdate {
         /// The id of the preparation.
         request_id: String,
         /// The person agreed to stop running turns on that machine.
         #[serde(default)]
         stop_running_turns: bool,
+        /// The person agreed to end its open terminals. Absent from a client
+        /// that does not know they are counted: `stop_running_turns` then
+        /// answers for them too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        stop_terminals: Option<bool>,
     },
     /// Cancel a preparation that has not been committed.
     CancelHostUpdate {
@@ -2875,6 +3052,12 @@ pub enum ClientRequest {
         /// thread workspace — to the given paths.
         #[serde(default)]
         bulk: bool,
+        /// The [`crate::TrackedWorktree::identity`] each path was shown with.
+        /// A path that another checkout has by now is skipped. With `force`, so
+        /// is one that is not named here.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        #[ts(optional, as = "Option<std::collections::BTreeMap<String, String>>")]
+        seen: std::collections::BTreeMap<String, String>,
     },
     /// This machine's settings for new thread worktrees.
     ///
@@ -2887,6 +3070,11 @@ pub enum ClientRequest {
         /// New settings for this machine.
         settings: crate::WorktreeSettings,
     },
+    /// What the automatic worktree cleanup removed and kept (ADR-267).
+    ///
+    /// Only for a daemon whose [`crate::WorktreeSettings`] carries `cleanup`.
+    /// Answered with [`crate::ResponseBody::WorktreeCleanup`].
+    GetWorktreeCleanup,
     // ------------------------------------------------------------------
     // Text generation: thread titles written by a model.
     // ------------------------------------------------------------------
@@ -2966,7 +3154,7 @@ pub enum ClientRequest {
         /// Content address of the uploaded recording.
         blob: AttachmentId,
         /// Folder it was dictated for: its project's preferred spellings go
-        /// along as words to expect (ADR-276). An older daemon ignores it.
+        /// along as words to expect (ADR-282). An older daemon ignores it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         path: Option<String>,
@@ -3282,7 +3470,7 @@ pub enum ClientRequest {
         #[serde(default)]
         hash: Option<String>,
         /// The person was also shown the file's `worktree.create` and
-        /// `worktree.remove`, and approved them (ADR-262). An app that does
+        /// `worktree.remove`, and approved them (ADR-280). An app that does
         /// not know them leaves this out, and they do not run.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(optional, as = "Option<bool>")]
@@ -3362,7 +3550,7 @@ pub enum ClientRequest {
         /// The operation.
         request: crate::browser::BrowserRequest,
     },
-    /// The browser on the computer itself (ADR-280). Only a daemon whose
+    /// The browser on the computer itself (ADR-283). Only a daemon whose
     /// `hello` reports `server_browser` understands it.
     ServerBrowser {
         /// The operation.
@@ -3380,7 +3568,7 @@ pub enum ClientRequest {
         /// The operation.
         request: crate::devices::DevicesRequest,
     },
-    /// Widgets agents made for the phone's home screen (ADR-260). Only a
+    /// Widgets agents made for the phone's home screen (ADR-276). Only a
     /// daemon whose `hello` reports `home_widgets` understands it.
     HomeWidgets {
         /// The operation.
@@ -3392,14 +3580,14 @@ pub enum ClientRequest {
         /// The operation.
         request: crate::local_speech::LocalSpeechRequest,
     },
-    /// A project's other repositories and folders (ADR-261). Only a daemon
+    /// A project's other repositories and folders (ADR-278). Only a daemon
     /// whose `hello` reports `project_folders` understands it.
     ProjectFolders {
         /// The operation.
         request: crate::project_folders::ProjectFoldersRequest,
     },
     /// A project's preferred spellings and the transcript cleanup model
-    /// (ADR-276). Only a daemon whose `hello` reports `voice_words`
+    /// (ADR-282). Only a daemon whose `hello` reports `voice_words`
     /// understands it.
     VoiceWords {
         /// The operation.
@@ -3508,6 +3696,7 @@ impl ClientRequest {
             | Self::GetThreadQueue { .. }
             | Self::ListWorktrees
             | Self::GetWorktreeSettings
+            | Self::GetWorktreeCleanup
             | Self::RewindPlan { .. }
             | Self::GetRewindSettings
             | Self::GetCompactionSettings
@@ -3528,6 +3717,7 @@ impl ClientRequest {
             | Self::ForgeOpenPrArtifact { .. }
             | Self::ForgeReadPrArtifact { .. }
             | Self::ForgeGetPrStack { .. }
+            | Self::ForgePrActions { .. }
             | Self::ListThreadPullRequests { .. }
             | Self::ListPrThreads { .. }
             | Self::ForgeListIssues { .. }
@@ -3565,6 +3755,7 @@ impl ClientRequest {
             | Self::GetGuestSettings
             | Self::GetAgentAlertSettings
             | Self::GetThreadLifecycleSettings
+            | Self::GetJournalSpace
             | Self::ListSchedules
             | Self::ListScheduleRuns { .. }
             | Self::GitStatus { .. }
@@ -3610,18 +3801,24 @@ impl ClientRequest {
             | Self::FailOver { .. }
             | Self::GitCommit { .. }
             | Self::GitPush { .. }
+            | Self::GitFetch { .. }
+            | Self::GitPull { .. }
+            | Self::GitCreateBranch { .. }
+            | Self::RestoreWorktree { .. }
             | Self::GenerateGitCommitMessage { .. }
             | Self::GeneratePullRequestText { .. }
             | Self::EnhancePrompt { .. }
             | Self::TranscribeAudio { .. }
             | Self::DiscardRecording { .. }
             | Self::ForgeRerunChecks { .. }
-            | Self::ForgeActOnPr { .. }
+            | Self::ForgeApplyPrLifecycle { .. }
             | Self::ForgeWritePr { .. }
             | Self::ForgeRestackPrs { .. }
             | Self::ForgeMergePrStack { .. }
             | Self::ForgeReply { .. }
             | Self::ForgeComment { .. }
+            | Self::ForgeActOnPr { .. }
+            | Self::StartOnPullRequest { .. }
             | Self::ForgeOpenPr { .. }
             | Self::ForgeHandPrToAgent { .. }
             | Self::LinkPullRequest { .. }
@@ -3670,9 +3867,12 @@ impl ClientRequest {
             | Self::TerminalAck { .. }
             | Self::TerminalClose { .. }
             | Self::TerminalDetach { .. }
-            | Self::RunProjectAction { .. } => Terminal,
+            | Self::RunProjectAction { .. }
+            | Self::SetUpWorktree { .. } => Terminal,
             Self::FsList { .. }
             | Self::FsRead { .. }
+            | Self::FsFindFiles { .. }
+            | Self::FsDownload { .. }
             | Self::FsWrite { .. }
             | Self::FsCreate { .. }
             | Self::FsRename { .. }
@@ -3773,6 +3973,7 @@ impl ClientRequest {
             | Self::SetGuestSettings { .. }
             | Self::SetAgentAlertSettings { .. }
             | Self::SetThreadLifecycleSettings { .. }
+            | Self::ReclaimJournalSpace
             | Self::SetThreadGroupsEnabled { .. }
             | Self::SetProjectSettings { .. }
             | Self::SetProjectConfigTrust { .. }
@@ -4138,12 +4339,12 @@ mod tests {
                 View,
             ),
             (
-                ClientRequest::ForgeActOnPr {
+                ClientRequest::ForgeApplyPrLifecycle {
                     account_id: None,
                     repo: repo(),
                     number: 1,
                     expected_head: "0".repeat(40),
-                    action: crate::ForgePrAction::Close,
+                    action: crate::ForgePrLifecycleAction::Close,
                 },
                 Approve,
             ),
@@ -4171,7 +4372,7 @@ mod tests {
                     repo: repo(),
                     base_branch: "main".into(),
                     pins: Vec::new(),
-                    method: crate::ForgeMergeMethod::Squash,
+                    method: crate::ForgeLifecycleMergeMethod::Squash,
                 },
                 Approve,
             ),
@@ -4234,6 +4435,36 @@ mod tests {
                         thread_id: "T1".into(),
                         resolved: true,
                     },
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::ForgePrActions {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                },
+                View,
+            ),
+            (
+                ClientRequest::ForgeActOnPr {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                    head_sha: "abc1234".into(),
+                    action: crate::forge::ForgePrAction::Merge {
+                        method: crate::forge::ForgeMergeMethod::Squash,
+                    },
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::StartOnPullRequest {
+                    account_id: None,
+                    repo: repo(),
+                    number: 1,
+                    head_sha: "abc1234".into(),
+                    thread: Box::new(ClientRequest::ListHosts),
                 },
                 Approve,
             ),
@@ -4468,6 +4699,23 @@ mod tests {
                     path: "a".into(),
                     base_etag: None,
                     revert: None,
+                },
+                Files,
+            ),
+            (
+                ClientRequest::FsFindFiles {
+                    host: HostId::new("h"),
+                    workspace: "/w".into(),
+                    query: "a".into(),
+                    limit: 10,
+                },
+                Files,
+            ),
+            (
+                ClientRequest::FsDownload {
+                    host: HostId::new("h"),
+                    workspace: "/w".into(),
+                    path: "a".into(),
                 },
                 Files,
             ),
@@ -4731,6 +4979,9 @@ mod tests {
                 Approve,
             ),
             (ClientRequest::GetThreadLifecycleSettings, View),
+            // Rebuilding the history holds every thread up meanwhile.
+            (ClientRequest::GetJournalSpace, View),
+            (ClientRequest::ReclaimJournalSpace, Admin),
             (
                 ClientRequest::SetThreadLifecycleSettings {
                     settings: crate::ThreadLifecycleSettings::default(),
@@ -4860,6 +5111,7 @@ mod tests {
                 ClientRequest::CommitHostUpdate {
                     request_id: "r1".into(),
                     stop_running_turns: false,
+                    stop_terminals: None,
                 },
                 Admin,
             ),
@@ -4885,11 +5137,13 @@ mod tests {
             // Clearing deletes checkouts from disk.
             (ClientRequest::ListWorktrees, View),
             (ClientRequest::GetWorktreeSettings, View),
+            (ClientRequest::GetWorktreeCleanup, View),
             (
                 ClientRequest::ClearWorktrees {
                     paths: None,
                     force: false,
                     bulk: false,
+                    seen: Default::default(),
                 },
                 Admin,
             ),

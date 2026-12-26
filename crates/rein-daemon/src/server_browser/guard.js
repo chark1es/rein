@@ -1,6 +1,6 @@
 /**
  * Runs an agent's script in a page with cookies and storage out of its reach
- * (ADR-251), and answers with what it returned as text. Like the desktop's it
+ * (ADR-275), and answers with what it returned as text. Like the desktop's it
  * is a rule, not a wall: the wall is the private tab, which has no session of
  * the person's, and scripts run in no other kind.
  */

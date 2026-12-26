@@ -1,7 +1,10 @@
-import { useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import { approvalPromptText } from "@/features/subagents/subagentStore";
 import type { ApprovalQuestion, ApprovalQuestionOption } from "@/gen";
+import { useLatest } from "@/hooks/use-latest";
+import { type ApprovalDraft, approvalDrafts, type QuestionAnswer } from "@/lib/sideDrafts";
+import { useApp } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 /**
@@ -38,16 +41,13 @@ export function optionKey(option: ApprovalQuestionOption): string {
   return option.id ?? option.label;
 }
 
-/** The suggestions picked (by {@link optionKey}) and the words typed. */
-type Answer = { picked: string[]; text: string };
-
 /** How Claude Code joins a multiple choice into one answer (not shown text). */
 const ANSWER_SEPARATOR = ", ";
 
 /** What the person has answered so far, and the answer the card sends. */
 export type QuestionDraft = {
   questions: ApprovalQuestion[];
-  answers: Answer[];
+  answers: QuestionAnswer[];
   /** Picks or unpicks the suggestion with this {@link optionKey}. */
   pick: (index: number, key: string) => void;
   write: (index: number, text: string) => void;
@@ -61,55 +61,85 @@ export type QuestionDraft = {
   optionId: (override?: { index: number; key: string }) => string | null;
   /** A lone single-choice question: a button answers it at once. */
   oneTap: boolean;
+  /** What to change in a plan before it is approved. */
+  feedback: string;
+  setFeedback: (text: string) => void;
+  /**
+   * The card is answered without what was typed (Skip, Approve plan). An
+   * answer that did not go, or may not have, leaves nothing behind: the words
+   * are handed back like any others.
+   */
+  leave: (answer: Promise<boolean>) => void;
 };
 
-function answerOf(question: ApprovalQuestion, answer: Answer): string | string[] | null {
+const NO_ANSWER: QuestionAnswer = { picked: [], text: "" };
+const EMPTY: ApprovalDraft = { answers: [], feedback: "" };
+
+function answerOf(question: ApprovalQuestion, answer: QuestionAnswer): string | string[] | null {
   const text = answer.text.trim();
   if (question.multi_select) {
     const all = text ? [...answer.picked, text] : answer.picked;
     return all.length > 0 ? all : null;
   }
-  if (text) return text;
-  return answer.picked[0] ?? null;
+  return answer.picked[0] ?? (text || null);
 }
 
-export function useQuestionDraft(approval: ApprovalItem): QuestionDraft {
+/**
+ * The answer being written for `approval`, on the card of `threadId`. It is
+ * kept on this device until the approval ends (`approvalDrafts`), so closing
+ * the phone's sheet, opening another thread or a reload loses nothing.
+ */
+export function useQuestionDraft(approval: ApprovalItem, threadId: string): QuestionDraft {
   const { questions, structured } = approvalQuestions(approval);
-  const [answers, setAnswers] = useState<Answer[]>(() =>
-    questions.map(() => ({ picked: [], text: "" })),
-  );
-  const at = (index: number): Answer => answers[index] ?? { picked: [], text: "" };
-  const pick = (index: number, key: string) => {
-    setAnswers((current) => {
-      const next = questions.map((_, i) => current[i] ?? { picked: [], text: "" });
-      const answer = next[index];
-      if (!answer) return current;
-      const multi = questions[index]?.multi_select ?? false;
-      const picked = multi
-        ? answer.picked.includes(key)
-          ? answer.picked.filter((value) => value !== key)
-          : [...answer.picked, key]
-        : answer.picked[0] === key
-          ? []
-          : [key];
-      // Picking a suggestion replaces typed words for a single choice.
-      next[index] = { picked, text: multi ? answer.text : "" };
-      return next;
+  const host = useApp((state) => state.threads[threadId]?.host ?? "");
+  const key = [host, threadId, approval.approvalId];
+  const saved =
+    useSyncExternalStore(
+      approvalDrafts.subscribe,
+      () => approvalDrafts.read(key),
+      () => null,
+    ) ?? EMPTY;
+  const save = (next: Omit<ApprovalDraft, "left">) => {
+    const empty =
+      next.feedback === "" &&
+      next.answers.every((answer) => answer.text === "" && answer.picked.length === 0);
+    approvalDrafts.write(key, empty ? null : next);
+  };
+  const change = (
+    index: number,
+    edit: (answer: QuestionAnswer, multi: boolean) => QuestionAnswer,
+  ) => {
+    // Read now, not at render: two changes can come before the next one.
+    const current = approvalDrafts.read(key) ?? EMPTY;
+    save({
+      answers: questions.map((question, i) => {
+        const answer = current.answers[i] ?? NO_ANSWER;
+        return i === index ? edit(answer, question.multi_select) : answer;
+      }),
+      feedback: current.feedback,
     });
   };
-  const write = (index: number, text: string) => {
-    setAnswers((current) => {
-      const next = questions.map((_, i) => current[i] ?? { picked: [], text: "" });
-      const answer = next[index];
-      if (!answer) return current;
-      const multi = questions[index]?.multi_select ?? false;
-      next[index] = { picked: multi ? answer.picked : [], text };
-      return next;
-    });
-  };
+  const pick = (index: number, option: string) =>
+    change(index, ({ picked, text }, multi) => ({
+      picked: picked.includes(option)
+        ? picked.filter((value) => value !== option)
+        : multi
+          ? [...picked, option]
+          : [option],
+      // Typed words wait under a single choice, and come back if it is unpicked.
+      text,
+    }));
+  const write = (index: number, text: string) =>
+    change(index, ({ picked }, multi) => ({ picked: multi ? picked : [], text }));
+  const answers = questions.map((question, index) => {
+    const answer = saved.answers[index] ?? NO_ANSWER;
+    return !question.multi_select && answer.picked.length > 0 ? { ...answer, text: "" } : answer;
+  });
   const resolved = (override?: { index: number; key: string }) =>
     questions.map((question, index) =>
-      override?.index === index ? override.key : answerOf(question, at(index)),
+      override?.index === index
+        ? override.key
+        : answerOf(question, saved.answers[index] ?? NO_ANSWER),
     );
   const complete = resolved().every((answer) => answer !== null);
   const optionId = (override?: { index: number; key: string }) => {
@@ -132,5 +162,50 @@ export function useQuestionDraft(approval: ApprovalItem): QuestionDraft {
     complete,
     optionId,
     oneTap: !!only && !only.multi_select && only.options.length > 0,
+    feedback: saved.feedback,
+    setFeedback: (feedback) =>
+      save({ answers: (approvalDrafts.read(key) ?? EMPTY).answers, feedback }),
+    leave: (answer) => {
+      const current = approvalDrafts.read(key);
+      if (!current) return;
+      approvalDrafts.write(key, { ...current, left: true });
+      void answer.then((taken) => {
+        const now = taken ? null : approvalDrafts.read(key);
+        if (now?.left) approvalDrafts.write(key, { answers: now.answers, feedback: now.feedback });
+      });
+    },
   };
+}
+
+/** The words a person typed for an approval, without the suggestions picked. */
+function typedWords(draft: ApprovalDraft): string {
+  return [...draft.answers.map((answer) => answer.text), draft.feedback]
+    .map((text) => text.trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * Forgets what was typed for `threadId`'s approvals once they are answered,
+ * here or on another device. One that ended with nobody answering it (its turn
+ * stopped, ADR-196) hands its words to `onWords` instead, as T3 Code does.
+ */
+export function useTypedAnswersBack(
+  host: string,
+  threadId: string,
+  onWords: (words: string) => void,
+): void {
+  const approvals = useApp((state) => state.logs[threadId]?.approvals);
+  const latest = useLatest(onWords);
+  useEffect(() => {
+    if (!approvals) return;
+    for (const { rest, value } of approvalDrafts.list([host, threadId])) {
+      const approvalId = rest[0] ?? "";
+      const state = approvals[approvalId];
+      if (state?.status !== "resolved") continue;
+      approvalDrafts.write([host, threadId, approvalId], null);
+      const words = typedWords(value);
+      if (state.withdrawn && !value.left && words) latest.current(words);
+    }
+  }, [approvals, host, threadId]);
 }

@@ -118,7 +118,7 @@ const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "list_project_action_runs",
 ]);
 
-/** The project's other folders, and a start that names some (`hello.project_folders`, ADR-261). */
+/** The project's other folders, and a start that names some (`hello.project_folders`, ADR-278). */
 function needsProjectFolders(body: ClientRequest): boolean {
   return (
     body.type === "project_folders" ||
@@ -209,7 +209,13 @@ type AnswerTypes = {
   forge_rerun_checks: "forge_checks";
   forge_list_pr_commits: "forge_commits";
   forge_get_pr_lifecycle: "forge_pr_lifecycle";
+  forge_apply_pr_lifecycle: "forge_pr_lifecycle_applied";
   forge_act_on_pr: "forge_pr_acted";
+  forge_pr_actions: "forge_pr_actions";
+  fs_find_files: "fs_files";
+  fs_download: "fs_download";
+  get_journal_space: "journal_space";
+  reclaim_journal_space: "journal_space";
   forge_get_pr_review_tools: "forge_pr_review_tools";
   forge_list_pr_choices: "forge_pr_choices";
   forge_write_pr: "forge_pr_written";
@@ -306,7 +312,7 @@ type ResponseOfOthers<T extends ClientRequest["type"]> = T extends "hello" | "li
                   ? Extract<ResponseBody, { type: "thread_search" }>
                   : T extends "get_thread"
                     ? Extract<ResponseBody, { type: "thread" }>
-                    : T extends "create_thread"
+                    : T extends "create_thread" | "start_on_pull_request"
                       ? Extract<ResponseBody, { type: "thread_created" }>
                       : T extends "fork_thread" | "start_side_chat"
                         ? Extract<ResponseBody, { type: "thread_forked" }>
@@ -735,65 +741,93 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                     ? Extract<ResponseBody, { type: "thread_switched" }>
                     : T extends "get_worktree_settings" | "set_worktree_settings"
                       ? Extract<ResponseBody, { type: "worktree_settings" }>
-                      : T extends "rewind_plan"
-                        ? Extract<ResponseBody, { type: "rewind_plan" }>
-                        : T extends "get_rewind_settings" | "set_rewind_settings_enabled"
-                          ? Extract<ResponseBody, { type: "rewind_settings" }>
-                          : T extends "get_git_settings" | "set_git_fork_prs_enabled"
-                            ? Extract<ResponseBody, { type: "git_settings" }>
-                            : T extends
-                                  | "get_account_limits_settings"
-                                  | "set_account_limits_settings"
-                              ? Extract<ResponseBody, { type: "account_limits_settings" }>
+                      : T extends "get_worktree_cleanup"
+                        ? Extract<ResponseBody, { type: "worktree_cleanup" }>
+                        : T extends "rewind_plan"
+                          ? Extract<ResponseBody, { type: "rewind_plan" }>
+                          : T extends "get_rewind_settings" | "set_rewind_settings_enabled"
+                            ? Extract<ResponseBody, { type: "rewind_settings" }>
+                            : T extends "get_git_settings" | "set_git_fork_prs_enabled"
+                              ? Extract<ResponseBody, { type: "git_settings" }>
                               : T extends
-                                    | "get_usage_prices"
-                                    | "set_usage_prices"
-                                    | "set_hidden_usage_models"
-                                ? Extract<ResponseBody, { type: "usage_prices" }>
-                                : T extends "set_usage_model_merges"
-                                  ? Extract<ResponseBody, { type: "usage_model_merges" }>
-                                  : T extends
-                                        | "get_agent_alert_settings"
-                                        | "set_agent_alert_settings"
-                                    ? Extract<ResponseBody, { type: "agent_alert_settings" }>
+                                    | "get_account_limits_settings"
+                                    | "set_account_limits_settings"
+                                ? Extract<ResponseBody, { type: "account_limits_settings" }>
+                                : T extends
+                                      | "get_usage_prices"
+                                      | "set_usage_prices"
+                                      | "set_hidden_usage_models"
+                                  ? Extract<ResponseBody, { type: "usage_prices" }>
+                                  : T extends "set_usage_model_merges"
+                                    ? Extract<ResponseBody, { type: "usage_model_merges" }>
                                     : T extends
-                                          | "get_thread_lifecycle_settings"
-                                          | "set_thread_lifecycle_settings"
-                                          | "set_thread_groups_enabled"
-                                      ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
-                                      : T extends "terminal_shells"
-                                        ? Extract<ResponseBody, { type: "terminal_shells" }>
-                                        : T extends "get_relay_status"
-                                          ? Extract<ResponseBody, { type: "relay_status" }>
-                                          : T extends "start_connect_sign_in"
-                                            ? Extract<ResponseBody, { type: "connect_sign_in" }>
-                                            : T extends
-                                                  | "prepare_host_update"
-                                                  | "commit_host_update"
-                                                  | "cancel_host_update"
-                                              ? Extract<ResponseBody, { type: "host_update" }>
-                                              : T extends "enhance_prompt"
-                                                ? Extract<ResponseBody, { type: "prompt_enhanced" }>
-                                                : T extends "set_computer_name"
-                                                  ? Extract<ResponseBody, { type: "computer_name" }>
-                                                  : ResponseOfAcpRegistry<T>;
+                                          | "get_agent_alert_settings"
+                                          | "set_agent_alert_settings"
+                                      ? Extract<ResponseBody, { type: "agent_alert_settings" }>
+                                      : T extends
+                                            | "get_thread_lifecycle_settings"
+                                            | "set_thread_lifecycle_settings"
+                                            | "set_thread_groups_enabled"
+                                        ? Extract<
+                                            ResponseBody,
+                                            { type: "thread_lifecycle_settings" }
+                                          >
+                                        : T extends "terminal_shells"
+                                          ? Extract<ResponseBody, { type: "terminal_shells" }>
+                                          : T extends "get_relay_status"
+                                            ? Extract<ResponseBody, { type: "relay_status" }>
+                                            : T extends "start_connect_sign_in"
+                                              ? Extract<ResponseBody, { type: "connect_sign_in" }>
+                                              : T extends
+                                                    | "prepare_host_update"
+                                                    | "commit_host_update"
+                                                    | "cancel_host_update"
+                                                ? Extract<ResponseBody, { type: "host_update" }>
+                                                : T extends "enhance_prompt"
+                                                  ? Extract<
+                                                      ResponseBody,
+                                                      { type: "prompt_enhanced" }
+                                                    >
+                                                  : T extends "set_computer_name"
+                                                    ? Extract<
+                                                        ResponseBody,
+                                                        { type: "computer_name" }
+                                                      >
+                                                    : ResponseOfAcpRegistry<T>;
 
 /**
- * Events that carry no durable position: `seq` is the daemon's current
- * watermark, not a new record, so they must not advance the client cursor or
- * be dropped by sequence deduplication.
+ * Every event the daemon sends without journaling it. Its `seq` is where the
+ * connection already stands, not a new record, so it must not advance a cursor
+ * or be dropped by sequence deduplication: an app that is up to date would
+ * ignore the change.
+ *
+ * `transientEvents.test.ts` compares this list with the daemon's source. An
+ * `error` is left out on purpose: the daemon journals a thread's errors.
  */
+export const TRANSIENT_EVENTS: ReadonlySet<Event["type"]> = new Set<Event["type"]>([
+  "forge_checks_updated",
+  "fs_changed",
+  "fs_changed_batch",
+  "fs_search_batch",
+  "hosts_changed",
+  "mcp_apps_changed",
+  "mcp_server_status",
+  "mcp_share_approval_requested",
+  "mcp_share_approval_resolved",
+  "mcp_sync_changed",
+  "mcp_tool_called",
+  "memory_changed",
+  "skill_folder_kept",
+  "skills_changed",
+  // Only this one: `subagent_spawned` and `subagent_finished` are journaled.
+  "subagent_updated",
+  "sync_status",
+  "workflow_changed",
+]);
+
+/** Whether an event carries no position of its own ({@link TRANSIENT_EVENTS}). */
 export function isTransientEvent(event: Event): boolean {
-  return (
-    event.type === "fs_changed" ||
-    event.type === "fs_changed_batch" ||
-    event.type === "fs_search_batch" ||
-    // A host switched on or off: the whole list, sent live (ADR-057).
-    event.type === "hosts_changed" ||
-    // A workflow, run or question changed (ADR-152): a hint to re-read, sent
-    // with the watermark. Dropping it would hide a new question.
-    event.type === "workflow_changed"
-  );
+  return TRANSIENT_EVENTS.has(event.type);
 }
 
 /** Live inputs to the notifier and rewind toast that a snapshot cannot reproduce. */
@@ -1393,23 +1427,23 @@ export class ReinClient {
   private threadExtrasSupported = false;
   /** Whether the daemon reads `rein.json` (`hello.project_config`, ADR-147). */
   private projectConfigSupported = false;
-  /** Whether the daemon keeps a project's other folders (`hello.project_folders`, ADR-261). */
+  /** Whether the daemon keeps a project's other folders (`hello.project_folders`, ADR-278). */
   private projectFoldersSupported = false;
   /** Whether the daemon reads a delegation's launch choices (`hello.subagent_launch`). */
   private subagentLaunchSupported = false;
   private promptEnhancementSupported = false;
-  /** Whether the daemon keeps spellings and a cleanup model for dictation (`hello.voice_words`, ADR-276). */
+  /** Whether the daemon keeps spellings and a cleanup model for dictation (`hello.voice_words`, ADR-282). */
   private voiceWordsSupported = false;
   /** Whether the daemon lists dev servers and tunnels to them (`hello.local_servers`). */
   private localServersSupported = false;
-  /** Whether the daemon keeps phone widgets (`hello.home_widgets`, ADR-260). */
+  /** Whether the daemon keeps phone widgets (`hello.home_widgets`, ADR-276). */
   private homeWidgetsSupported = false;
   /** Whether the daemon runs speech models itself (`hello.local_speech`). */
   private localSpeechSupported = false;
   private readonly homeWidgetsListeners = new Set<(view: HomeWidgetsView) => void>();
   /** Whether the daemon lets its agents use this app's browser (`hello.browser_agent`, ADR-148). */
   private browserAgentSupported = false;
-  /** Whether the computer can host a browser of its own (`hello.server_browser`, ADR-280). */
+  /** Whether the computer can host a browser of its own (`hello.server_browser`, ADR-283). */
   private serverBrowserSupported = false;
   private readonly serverBrowserListeners = new Set<() => void>();
   private readonly serverBrowserEndListeners = new Set<
@@ -1436,6 +1470,14 @@ export class ReinClient {
   private guardedRevertSupported = false;
   /** Whether the daemon answers `fs_search_cancel` (`hello.fs_search_cancel`, ADR-209). */
   private fsSearchCancelSupported = false;
+  private fsFindFilesSupported = false;
+  private fsDownloadSupported = false;
+  /** Whether a person can act on pull requests from here (`hello.pr_actions`, ADR-266). */
+  private prActionsSupported = false;
+  /** Whether the daemon says how much space its history takes (`hello.journal_space`, ADR-263). */
+  private journalSpaceSupported = false;
+  /** Whether a webhook task keeps its filters (`hello.schedule_filters`, ADR-268). */
+  private scheduleFiltersSupported = false;
   /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
   private mcpEditsSupported = false;
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
@@ -1862,7 +1904,7 @@ export class ReinClient {
 
   /**
    * Whether the daemon last reached keeps a project's other repositories and
-   * folders and lets a worktree start choose among them (ADR-261). `false`
+   * folders and lets a worktree start choose among them (ADR-278). `false`
    * before the first hello and for an older daemon.
    */
   get projectFolders(): boolean {
@@ -1871,7 +1913,7 @@ export class ReinClient {
 
   /**
    * Whether the daemon last reached keeps preferred spellings and a cleanup
-   * model for dictation (ADR-276). `false` before the first hello and for an
+   * model for dictation (ADR-282). `false` before the first hello and for an
    * older daemon, which must not be asked `voice_words`.
    */
   get voiceWords(): boolean {
@@ -1903,6 +1945,51 @@ export class ReinClient {
    */
   get threadTail(): boolean {
     return this.threadTailSupported;
+  }
+
+  /**
+   * Whether the daemon last reached finds files by name (`fs_find_files`,
+   * ADR-256). `false` before the first hello and for an older daemon, whose
+   * folders are listed one by one instead.
+   */
+  get fsFindFiles(): boolean {
+    return this.fsFindFilesSupported;
+  }
+
+  /**
+   * Whether the daemon last reached answers `get_journal_space` (ADR-263).
+   * `false` before the first hello and for an older daemon, which cannot
+   * parse it: nothing is offered there.
+   */
+  get journalSpace(): boolean {
+    return this.journalSpaceSupported;
+  }
+
+  /**
+   * Whether the daemon last reached keeps a webhook task's filters (ADR-268).
+   * `false` before the first hello and for an older daemon, which would drop
+   * them and run the task for every delivery: none are offered there.
+   */
+  get scheduleFilters(): boolean {
+    return this.scheduleFiltersSupported;
+  }
+
+  /**
+   * Whether the daemon last reached streams a workspace file (`fs_download`,
+   * ADR-256). `false` before the first hello and for an older daemon, which
+   * sends only files that fit one frame.
+   */
+  get fsDownload(): boolean {
+    return this.fsDownloadSupported;
+  }
+
+  /**
+   * Whether the daemon last reached merges, reviews and starts work on pull
+   * requests (ADR-266). `false` before the first hello and for an older
+   * daemon, which cannot parse the requests: nothing is offered there.
+   */
+  get prActions(): boolean {
+    return this.prActionsSupported;
   }
 
   /**
@@ -1952,12 +2039,12 @@ export class ReinClient {
     return () => this.appAppearanceListeners.delete(listener);
   }
 
-  /** Whether this computer answers `server_browser` requests (ADR-280). */
+  /** Whether this computer answers `server_browser` requests (ADR-283). */
   get serverBrowser(): boolean {
     return this.serverBrowserSupported;
   }
 
-  /** The computer's own browser changed: read it again to see what (ADR-280). */
+  /** The computer's own browser changed: read it again to see what (ADR-283). */
   onServerBrowserChanged(listener: () => void): () => void {
     this.serverBrowserListeners.add(listener);
     return () => this.serverBrowserListeners.delete(listener);
@@ -1982,7 +2069,7 @@ export class ReinClient {
   }
 
   /**
-   * The computer's home-screen widgets changed (ADR-260). Not replayed: a
+   * The computer's home-screen widgets changed (ADR-276). Not replayed: a
    * reconnecting client reads the list again.
    */
   onHomeWidgets(listener: (view: HomeWidgetsView) => void): () => void {
@@ -2596,6 +2683,11 @@ export class ReinClient {
       this.guardedDeleteSupported = hello.guarded_delete ?? false;
       this.guardedRevertSupported = hello.guarded_revert ?? false;
       this.fsSearchCancelSupported = hello.fs_search_cancel ?? false;
+      this.fsFindFilesSupported = hello.fs_find_files ?? false;
+      this.fsDownloadSupported = hello.fs_download ?? false;
+      this.prActionsSupported = hello.pr_actions ?? false;
+      this.journalSpaceSupported = hello.journal_space ?? false;
+      this.scheduleFiltersSupported = hello.schedule_filters ?? false;
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;
@@ -3139,7 +3231,7 @@ export class ReinClient {
       emit([...this.appAppearanceListeners], { callId: frame.call_id, op: frame.op });
       return;
     }
-    // The computer's own browser (ADR-280): only that it changed, and the end
+    // The computer's own browser (ADR-283): only that it changed, and the end
     // of a watch. Neither is replayed; a view reads it on every connection.
     if (frame.kind === "server_browser_changed") {
       emit([...this.serverBrowserListeners], undefined);
@@ -3173,8 +3265,10 @@ export class ReinClient {
 
     if (frame.kind === "event") {
       if (isTransientEvent(frame.event)) {
-        // File-watch hints and streamed search batches reuse the current
-        // watermark; deliver them live without moving `lastSeq`.
+        // These reuse the current watermark; deliver them live without moving
+        // `lastSeq`, also during a replay: a drop would lose a held one for
+        // good. A replayed `subagent_spawned` can then land on a newer state,
+        // so the subagent store reads its lists again after every handshake.
         emit(this.eventListeners, { seq: frame.seq, event: frame.event });
         return;
       }

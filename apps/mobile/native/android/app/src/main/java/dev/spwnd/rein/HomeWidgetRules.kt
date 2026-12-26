@@ -2,7 +2,7 @@ package dev.spwnd.rein
 
 import java.net.URI
 
-/** The widget decisions that need no Android, so the JVM tests cover them (ADR-260). */
+/** The widget decisions that need no Android, so the JVM tests cover them (ADR-276). */
 internal object HomeWidgetRules {
   /** `rein://thread/…`, the only link a widget opens, or null for any other text. */
   fun threadLink(text: String): String? {

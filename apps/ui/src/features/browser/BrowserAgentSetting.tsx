@@ -7,7 +7,7 @@
  * again after every reconnect.
  *
  * Under it, once it is on: whether those agents may also run JavaScript in
- * their tabs (ADR-251), off by default. A computer that does not know that
+ * their tabs (ADR-275), off by default. A computer that does not know that
  * setting leaves it out of its answer, and the switch is not shown.
  */
 

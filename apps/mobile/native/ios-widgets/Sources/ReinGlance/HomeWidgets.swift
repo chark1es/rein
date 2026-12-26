@@ -6,7 +6,7 @@ public struct HomeWidgetLine: Codable, Hashable, Sendable {
   public var value: String
 }
 
-/// One widget an agent keeps (ADR-260), as the app wrote it
+/// One widget an agent keeps (ADR-276), as the app wrote it
 /// (`apps/ui/src/features/homeWidgets/native.ts`). It is text of a fixed
 /// shape: nothing in it runs, loads or acts.
 public struct HomeWidgetCard: Codable, Hashable, Sendable, Identifiable {

@@ -1,4 +1,4 @@
-//! Home-screen widgets (ADR-260): the list agents write, read by every app
+//! Home-screen widgets (ADR-276): the list agents write, read by every app
 //! and pushed when it changes. An app can only remove one.
 
 use rein_protocol::{
@@ -57,7 +57,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             // Each frame carries the whole list, so the next one makes good a
             // missed one.
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |view, _last| {

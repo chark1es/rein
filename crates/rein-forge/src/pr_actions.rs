@@ -1,22 +1,25 @@
 //! Shared rules of the pull request lifecycle actions.
 //!
-//! Each client reads a [`ForgePrLifecycle`] and performs a [`ForgePrAction`].
-//! What they share is here: an action runs only while a fresh read still
-//! offers it, and one decided from the code only at the commit someone saw.
+//! Each client reads a [`ForgePrLifecycle`] and performs a
+//! [`ForgePrLifecycleAction`]. What they share is here: an action runs only
+//! while a fresh read still offers it, and one decided from the code only at
+//! the commit someone saw. The review page's own actions are in
+//! [`crate::actions`].
 
 use rein_protocol::{
-    ForgeMergeBlock, ForgeMergeMethod, ForgePrAction, ForgePrActionKind, ForgePrLifecycle,
+    ForgeLifecycleMergeMethod, ForgeMergeBlock, ForgePrActionKind, ForgePrLifecycle,
+    ForgePrLifecycleAction,
 };
 
 use crate::error::{ForgeError, Result};
 use crate::pulls::{MergeMethod, check_head, full_sha};
 
-impl From<ForgeMergeMethod> for MergeMethod {
-    fn from(method: ForgeMergeMethod) -> Self {
+impl From<ForgeLifecycleMergeMethod> for MergeMethod {
+    fn from(method: ForgeLifecycleMergeMethod) -> Self {
         match method {
-            ForgeMergeMethod::Merge => Self::Merge,
-            ForgeMergeMethod::Squash => Self::Squash,
-            ForgeMergeMethod::Rebase => Self::Rebase,
+            ForgeLifecycleMergeMethod::Merge => Self::Merge,
+            ForgeLifecycleMergeMethod::Squash => Self::Squash,
+            ForgeLifecycleMergeMethod::Rebase => Self::Rebase,
         }
     }
 }
@@ -25,7 +28,11 @@ impl From<ForgeMergeMethod> for MergeMethod {
 ///
 /// `expected` must be a full commit id for every action, and the current head
 /// for one that acts on the code.
-pub(crate) fn guard(now: &ForgePrLifecycle, expected: &str, action: ForgePrAction) -> Result<()> {
+pub(crate) fn guard(
+    now: &ForgePrLifecycle,
+    expected: &str,
+    action: ForgePrLifecycleAction,
+) -> Result<()> {
     let kind = action.kind();
     if kind.acts_on_head() {
         check_head(expected, &now.head_sha, "changed")?;
@@ -44,13 +51,13 @@ pub(crate) fn guard(now: &ForgePrLifecycle, expected: &str, action: ForgePrActio
         )));
     }
     let offered = match action {
-        ForgePrAction::Merge { method } => now.merge_methods.contains(&method),
-        ForgePrAction::EnableAutoMerge {
+        ForgePrLifecycleAction::Merge { method } => now.merge_methods.contains(&method),
+        ForgePrLifecycleAction::EnableAutoMerge {
             method: Some(method),
         } => now.merge_methods.contains(&method),
         // Only a merge queue decides the method on its own.
-        ForgePrAction::EnableAutoMerge { method: None } => now.merge_queue.is_some(),
-        ForgePrAction::UpdateBranch { method } => now.update_methods.contains(&method),
+        ForgePrLifecycleAction::EnableAutoMerge { method: None } => now.merge_queue.is_some(),
+        ForgePrLifecycleAction::UpdateBranch { method } => now.update_methods.contains(&method),
         _ => true,
     };
     if offered {
@@ -125,7 +132,7 @@ mod tests {
             number: 42,
             head_sha: HEAD.into(),
             actions: actions.to_vec(),
-            merge_methods: vec![ForgeMergeMethod::Squash],
+            merge_methods: vec![ForgeLifecycleMergeMethod::Squash],
             default_merge_method: None,
             merge_blocked: None,
             update_methods: vec![ForgeUpdateMethod::Merge],
@@ -137,30 +144,30 @@ mod tests {
 
     #[test]
     fn only_an_offered_action_and_method_passes() {
-        let merge = |method| ForgePrAction::Merge { method };
+        let merge = |method| ForgePrLifecycleAction::Merge { method };
         let ready = now(&[ForgePrActionKind::Merge, ForgePrActionKind::UpdateBranch]);
-        assert!(guard(&ready, HEAD, merge(ForgeMergeMethod::Squash)).is_ok());
+        assert!(guard(&ready, HEAD, merge(ForgeLifecycleMergeMethod::Squash)).is_ok());
         assert!(matches!(
-            guard(&ready, HEAD, merge(ForgeMergeMethod::Rebase)),
+            guard(&ready, HEAD, merge(ForgeLifecycleMergeMethod::Rebase)),
             Err(ForgeError::InvalidRequest(_))
         ));
         assert!(matches!(
             guard(
                 &ready,
                 HEAD,
-                ForgePrAction::UpdateBranch {
+                ForgePrLifecycleAction::UpdateBranch {
                     method: ForgeUpdateMethod::Rebase
                 }
             ),
             Err(ForgeError::InvalidRequest(_))
         ));
         assert!(matches!(
-            guard(&ready, HEAD, ForgePrAction::Revert),
+            guard(&ready, HEAD, ForgePrLifecycleAction::Revert),
             Err(ForgeError::Conflict(_))
         ));
         let mut blocked = now(&[]);
         blocked.merge_blocked = Some(ForgeMergeBlock::Reviews);
-        let error = guard(&blocked, HEAD, merge(ForgeMergeMethod::Squash)).unwrap_err();
+        let error = guard(&blocked, HEAD, merge(ForgeLifecycleMergeMethod::Squash)).unwrap_err();
         assert!(error.to_string().contains("missing an approval"), "{error}");
     }
 
@@ -169,19 +176,19 @@ mod tests {
         let other = "0".repeat(40);
         let open = now(&[ForgePrActionKind::DeleteBranch, ForgePrActionKind::Close]);
         assert!(matches!(
-            guard(&open, &other, ForgePrAction::DeleteBranch),
+            guard(&open, &other, ForgePrLifecycleAction::DeleteBranch),
             Err(ForgeError::Conflict(_))
         ));
-        assert!(guard(&open, &other, ForgePrAction::Close).is_ok());
+        assert!(guard(&open, &other, ForgePrLifecycleAction::Close).is_ok());
         assert!(matches!(
-            guard(&open, "9f2c1d0", ForgePrAction::Close),
+            guard(&open, "9f2c1d0", ForgePrLifecycleAction::Close),
             Err(ForgeError::InvalidRequest(_))
         ));
     }
 
     #[test]
     fn auto_merge_without_a_method_needs_a_queue() {
-        let action = ForgePrAction::EnableAutoMerge { method: None };
+        let action = ForgePrLifecycleAction::EnableAutoMerge { method: None };
         let mut open = now(&[ForgePrActionKind::EnableAutoMerge]);
         assert!(guard(&open, HEAD, action).is_err());
         open.merge_queue = Some(rein_protocol::ForgeMergeQueue {

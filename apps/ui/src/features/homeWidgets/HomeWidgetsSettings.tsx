@@ -1,5 +1,5 @@
 /**
- * Settings → Notifications → Phone widgets (ADR-260): what agents keep for
+ * Settings → Notifications → Phone widgets (ADR-276): what agents keep for
  * the phone's home screen on every connected computer, each with Remove. An
  * agent writes the content; a person only looks, opens its thread or removes
  * it. Off the phone the group shows only when there is a widget.

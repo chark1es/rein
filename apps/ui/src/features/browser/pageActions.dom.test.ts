@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 /**
- * What an agent does to a page (ADR-251), run as the text the desktop
+ * What an agent does to a page (ADR-275), run as the text the desktop
  * evaluates in it.
  */
 
@@ -228,7 +228,7 @@ describe("dropdowns", () => {
     <option value="b" disabled>Blue</option></select>`;
 
   it("chooses by value or label, and tells the page", () => {
-    expect(page(COLORS)).toContain('options=["Red", "Green", "Blue"]');
+    expect(page(COLORS)).toContain('value="Red" options=["Red", "Green", "Blue" disabled]');
     const select = get<HTMLSelectElement>("s");
     const log = heard(select, ["input", "change"], () => select.value);
     expect(run("select", { ref: ref("Color"), values: ["Green"] })).toEqual({
@@ -310,6 +310,31 @@ describe("keys", () => {
     expect(input.value).toBe("z");
   });
 
+  it("edits a rich text field through its own lock", () => {
+    page(`<div id="d" contenteditable="true" tabindex="0" aria-label="Note">old</div>`);
+    let passed: unknown = null;
+    const lock = Object.assign(() => undefined, { inserting: false });
+    vi.stubGlobal("__reinLock", lock);
+    const commands: unknown[] = [];
+    const host = document as unknown as { execCommand?: (...args: unknown[]) => boolean };
+    host.execCommand = (command, _ui, value) => {
+      passed = lock.inserting;
+      commands.push([command, value]);
+      return true;
+    };
+    try {
+      run("press", { ref: ref("Note"), key: "x" });
+      run("press", { ref: ref("Note"), key: "Backspace" });
+    } finally {
+      delete host.execCommand;
+    }
+    expect(commands).toEqual([
+      ["insertText", "x"],
+      ["delete", ""],
+    ]);
+    expect([passed, lock.inserting]).toEqual([true, false]);
+  });
+
   it("does nothing more when the page takes the key", () => {
     const input = field();
     input.addEventListener("keydown", (event) => event.preventDefault());
@@ -327,6 +352,11 @@ describe("keys", () => {
     });
     run("press", { ref: ref("Name"), key: "Enter" });
     expect(sent).toBe(1);
+    // The space bar by either name.
+    run("press", { ref: ref("Agree"), key: "Space" });
+    expect(get<HTMLInputElement>("c").checked).toBe(true);
+    get<HTMLInputElement>("c").checked = false;
+    get("i").focus();
     run("press", { key: "Tab" });
     expect(document.activeElement).toBe(get("go"));
     run("press", { key: "Tab" });

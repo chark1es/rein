@@ -215,7 +215,7 @@ impl Fixture {
     async fn merge(
         &self,
         pins: &[ForgeStackPin],
-        method: ForgeMergeMethod,
+        method: ForgeLifecycleMergeMethod,
     ) -> Result<ForgeStackOutcome> {
         self.service
             .merge_pr_stack(Some("acct"), &self.repo, "main", pins, method)
@@ -252,7 +252,10 @@ use ForgeStackStepStatus::{Done, Failed, NotStarted};
 async fn a_prefix_merges_bottom_up_and_the_rest_moves_onto_the_base() {
     let fixture = fixture().await;
     let outcome = fixture
-        .merge(&[pin(1, "main"), pin(2, "a")], ForgeMergeMethod::Squash)
+        .merge(
+            &[pin(1, "main"), pin(2, "a")],
+            ForgeLifecycleMergeMethod::Squash,
+        )
         .await
         .unwrap();
     assert!(outcome.complete, "{outcome:?}");
@@ -279,7 +282,10 @@ async fn a_blocked_layer_stops_the_merge_and_says_what_is_done() {
     let fixture = fixture().await;
     fixture.forge.lock().unwrap().pull(2).on_main = "blocked";
     let pins = [pin(1, "main"), pin(2, "a"), pin(3, "b")];
-    let outcome = fixture.merge(&pins, ForgeMergeMethod::Merge).await.unwrap();
+    let outcome = fixture
+        .merge(&pins, ForgeLifecycleMergeMethod::Merge)
+        .await
+        .unwrap();
     assert!(!outcome.complete);
     assert_eq!(
         statuses(&outcome),
@@ -298,28 +304,42 @@ async fn a_refusal_before_the_first_merge_writes_nothing() {
     let refused = [
         // Someone pushed to the second layer.
         fixture
-            .merge(&[pin(1, "main"), moved], ForgeMergeMethod::Squash)
+            .merge(&[pin(1, "main"), moved], ForgeLifecycleMergeMethod::Squash)
             .await,
         // The bottom layer is left out.
         fixture
-            .merge(&[pin(2, "a")], ForgeMergeMethod::Squash)
+            .merge(&[pin(2, "a")], ForgeLifecycleMergeMethod::Squash)
             .await,
         // A rebase would bring #1's commits in twice.
         fixture
-            .merge(&[pin(1, "main"), pin(2, "a")], ForgeMergeMethod::Rebase)
+            .merge(
+                &[pin(1, "main"), pin(2, "a")],
+                ForgeLifecycleMergeMethod::Rebase,
+            )
             .await,
-        fixture.merge(&[], ForgeMergeMethod::Squash).await,
+        fixture.merge(&[], ForgeLifecycleMergeMethod::Squash).await,
     ];
     assert!(refused.iter().all(Result::is_err), "{refused:?}");
 
     fixture.forge.lock().unwrap().pull(1).on_main = "dirty";
     let error = fixture
-        .merge(&[pin(1, "main"), pin(2, "a")], ForgeMergeMethod::Squash)
+        .merge(
+            &[pin(1, "main"), pin(2, "a")],
+            ForgeLifecycleMergeMethod::Squash,
+        )
         .await
         .unwrap_err();
     assert!(error.to_string().contains("conflicts"), "{error}");
     assert!(fixture.writes().is_empty());
     assert!(fixture.audited().is_empty());
+}
+
+/// A merge whose answer was lost is never called a refusal.
+#[test]
+fn a_lost_answer_may_have_merged() {
+    let lost = |error| may_have_happened(&ForgeServiceError::Forge(error));
+    assert!(lost(ForgeError::Unanswered("timed out".into())));
+    assert!(!lost(ForgeError::Conflict("the head moved".into())));
 }
 
 #[tokio::test]

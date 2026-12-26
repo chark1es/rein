@@ -1,6 +1,6 @@
 //! Gathering a moving thread's finished subagents, finding where each one's
 //! branch landed, and answering for them on the computer the thread moved to
-//! (ADR-265). [`crate::threads::moves::carried`] cleans, bounds and stores
+//! (ADR-279). [`crate::threads::moves::carried`] cleans, bounds and stores
 //! the records.
 
 use std::collections::{HashMap, VecDeque};

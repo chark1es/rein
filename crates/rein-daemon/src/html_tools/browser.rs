@@ -1,4 +1,4 @@
-//! Draws a page in a headless browser on this computer (ADR-270).
+//! Draws a page in a headless browser on this computer (ADR-277).
 //!
 //! The browser is one already installed here (Chrome, Chromium, Edge, Brave,
 //! or the Chromium Playwright keeps). Each check starts its own, with an

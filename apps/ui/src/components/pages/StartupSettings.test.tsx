@@ -45,6 +45,7 @@ function shell(patch: Partial<DesktopShellBridge> = {}): DesktopShellBridge {
       close_target: "taskbar",
     }),
     quit: async () => undefined,
+    answerQuit: async () => undefined,
     ...patch,
   };
 }

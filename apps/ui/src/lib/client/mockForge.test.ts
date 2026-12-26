@@ -140,7 +140,7 @@ describe("the dev mock's stacked pull requests", () => {
     });
   const act = (forge: MockForge, number: number, action: "merge" | "convert_to_draft") =>
     call(forge, {
-      type: "forge_act_on_pr",
+      type: "forge_apply_pr_lifecycle",
       account_id: null,
       repo,
       number,

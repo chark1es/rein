@@ -27,8 +27,9 @@ pub(super) enum LagPolicy {
 pub(super) enum FullPolicy {
     /// Report the overflow and drop the connection so the client resumes.
     Disconnect,
-    /// Drop this event; another loop owns the disconnect.
-    Drop,
+    /// Wait for room. What is missed meanwhile is up to the [`LagPolicy`]; a
+    /// client that stopped reading is the writer's to disconnect.
+    Wait,
 }
 
 /// Per-channel behavior for [`forward_loop`].
@@ -86,6 +87,9 @@ pub(super) struct ForwardContext {
     pub(super) last_seq: Arc<AtomicU64>,
     /// Held for writing while a subscribe replay streams.
     pub(super) replay_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Held for writing while an answer that says what these frames change
+    /// is on its way ([`Connection::answer_gate`]).
+    pub(super) answer_gate: Arc<tokio::sync::RwLock<()>>,
     /// Gains a permit for every item taken into the replay backlog, so a
     /// test can wait for the forwarder without polling.
     #[cfg(test)]
@@ -103,6 +107,7 @@ impl ForwardContext {
             notify: Arc::clone(&conn.notify),
             last_seq: Arc::clone(&conn.last_seq),
             replay_gate: Arc::clone(&conn.replay_gate),
+            answer_gate: Arc::clone(&conn.answer_gate),
             #[cfg(test)]
             backlog_taken: None,
         }
@@ -209,7 +214,7 @@ pub(super) async fn forward_loop<T, F>(
             && let Ok(_gate) = context.replay_gate.try_read()
         {
             while let Some(prepared) = backlog.pop_front() {
-                if let Step::Stop = deliver(prepared, &context, &config, &mut watermarks) {
+                if let Step::Stop = deliver(prepared, &context, &config, &mut watermarks).await {
                     return;
                 }
             }
@@ -241,9 +246,12 @@ pub(super) async fn forward_loop<T, F>(
         };
 
         if !config.after_replay {
+            // Behind an answer being written, never ahead of it: the client
+            // would take the older state in that answer for the news.
+            let _answered = context.answer_gate.read().await;
             if accepts(&context, &config)
                 && let Some(prepared) = prepare(item, &context, &map)
-                && let Step::Stop = deliver(prepared, &context, &config, &mut watermarks)
+                && let Step::Stop = deliver(prepared, &context, &config, &mut watermarks).await
             {
                 return;
             }
@@ -255,7 +263,7 @@ pub(super) async fn forward_loop<T, F>(
             Ok(_gate) if backlog.is_empty() => {
                 if accepts(&context, &config)
                     && let Some(prepared) = prepare(item, &context, &map)
-                    && let Step::Stop = deliver(prepared, &context, &config, &mut watermarks)
+                    && let Step::Stop = deliver(prepared, &context, &config, &mut watermarks).await
                 {
                     return;
                 }
@@ -336,7 +344,7 @@ impl WatermarkPace {
 }
 
 /// Filters and queues one prepared frame.
-fn deliver(
+async fn deliver(
     prepared: Prepared,
     context: &ForwardContext,
     config: &ForwardConfig,
@@ -367,13 +375,16 @@ fn deliver(
             }
             Step::Continue
         }
-        Err(mpsc::error::TrySendError::Full(_)) => match config.full {
+        Err(mpsc::error::TrySendError::Full(message)) => match config.full {
             FullPolicy::Disconnect => {
                 tracing::warn!("client outbound queue is full; dropping the connection");
                 overflow(context);
                 Step::Stop
             }
-            FullPolicy::Drop => Step::Stop,
+            FullPolicy::Wait => match context.tx.send(message).await {
+                Ok(()) => Step::Continue,
+                Err(_) => Step::Stop,
+            },
         },
         Err(mpsc::error::TrySendError::Closed(_)) => Step::Stop,
     }
@@ -392,6 +403,7 @@ mod tests {
             notify: Arc::new(Notify::new()),
             last_seq: Arc::new(AtomicU64::new(last_seq)),
             replay_gate: Arc::default(),
+            answer_gate: Arc::default(),
             backlog_taken: None,
         }
     }
@@ -415,8 +427,8 @@ mod tests {
     /// ADR-114: the watermark window is timed from a watermark that went out.
     /// One dropped because the replay already passed its sequence must not
     /// hold back the next for 250 ms.
-    #[test]
-    fn a_dropped_watermark_does_not_start_the_window() {
+    #[tokio::test]
+    async fn a_dropped_watermark_does_not_start_the_window() {
         let (tx, mut rx) = mpsc::channel(8);
         let context = context(tx, 10);
         let mut pace = WatermarkPace::default();
@@ -428,7 +440,8 @@ mod tests {
             &context,
             &config,
             &mut pace,
-        );
+        )
+        .await;
         assert_eq!(queued(&mut rx), 0);
         assert!(pace.last.is_none());
 
@@ -438,7 +451,8 @@ mod tests {
             &context,
             &config,
             &mut pace,
-        );
+        )
+        .await;
         assert_eq!(queued(&mut rx), 1);
         assert_eq!(context.last_seq.load(Ordering::Relaxed), 11);
 
@@ -449,7 +463,8 @@ mod tests {
             &context,
             &config,
             &mut pace,
-        );
+        )
+        .await;
         assert_eq!(queued(&mut rx), 0);
         assert_eq!(context.last_seq.load(Ordering::Relaxed), 11);
         let event = ForwardFrame::durable(
@@ -462,8 +477,54 @@ mod tests {
             },
             13,
         );
-        deliver(prepared(event), &context, &config, &mut pace);
+        deliver(prepared(event), &context, &config, &mut pace).await;
         assert_eq!(queued(&mut rx), 1);
         assert_eq!(context.last_seq.load(Ordering::Relaxed), 13);
+    }
+
+    /// A long replay fills the queue. A notice that comes meanwhile waits for
+    /// room, and the ones after it still go out.
+    #[tokio::test]
+    async fn a_notice_waits_for_room_in_a_full_queue() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(Outbound::Text("replayed".into())).await.unwrap();
+        let (sender, subscription) = broadcast::channel(8);
+        let config = ForwardConfig {
+            label: "test switch",
+            topic: Some(Topic::Threads),
+            lag: LagPolicy::Skip,
+            full: FullPolicy::Wait,
+            after_replay: false,
+        };
+        let forwarder = tokio::spawn(forward_loop(
+            subscription,
+            context(tx, 0),
+            config,
+            |enabled: bool, _last| {
+                Some(ForwardFrame::transient(ServerFrame::ThreadGroupsChanged {
+                    enabled,
+                }))
+            },
+        ));
+        sender.send(true).unwrap();
+        // The forwarder takes it and finds the queue full.
+        while !sender.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let mut texts = Vec::new();
+        for next in [None, Some(false), None] {
+            if let Some(enabled) = next {
+                sender.send(enabled).unwrap();
+            }
+            let received = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv());
+            let Ok(Some(Outbound::Text(text))) = received.await else {
+                panic!("a notice was lost after {texts:?}");
+            };
+            texts.push(text);
+        }
+        assert!(texts[1].contains("true"), "{texts:?}");
+        assert!(texts[2].contains("false"), "{texts:?}");
+        forwarder.abort();
     }
 }

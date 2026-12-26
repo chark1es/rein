@@ -21,7 +21,7 @@
  * agent (by the person, or because it failed to open) is reported, so the
  * thread may open another.
  *
- * Two more rules of ADR-251: a script runs only while the computer permits
+ * Two more rules of ADR-275: a script runs only while the computer permits
  * scripts, and never in a tab the person has taken control of, even once it
  * is given back (they may have signed in there); an upload's files are the
  * ones the computer found on the call's thread, fetched from that computer.
@@ -81,10 +81,18 @@ const LOAD_WAIT_MS = 20_000;
 /** Screenshots are scaled down to at most this many pixels across. */
 const SHOT_WIDTH = 1280;
 const SNAPSHOT_CHARS = 48_000;
-/** The operations this app knows (`BROWSER_HOST_VERSION` in rein-protocol). */
+/** Page errors a snapshot ends with: the newest, each cut to this many characters. */
+const ERRORS_SHOWN = 20;
+const ERROR_CHARS = 300;
+/**
+ * The operations this app knows (`BROWSER_HOST_VERSION` in rein-protocol). It
+ * offers `page_actions` too, for a computer that knows those and no versions.
+ */
 const HOST_VERSION = 3;
 /** How often a wait looks at the page. */
 const WAIT_POLL_MS = 150;
+/** Longest a wait may take; the computer gives a call 45 seconds. */
+const WAIT_MAX_MS = 30_000;
 /** Between the steps of a drag, so the page can draw. */
 const DRAG_STEP_MS = 60;
 /** For the shell to lay a page out anew. */
@@ -188,7 +196,7 @@ function hostFor(client: ReinClient, machine: MachineKey | null): () => void {
       }
       await client.request({
         type: "browser",
-        request: { type: "host", enabled: true, version: HOST_VERSION },
+        request: { type: "host", enabled: true, version: HOST_VERSION, page_actions: true },
       });
       if (live && mine === turn) accepted = true;
     } catch {
@@ -367,6 +375,7 @@ function loadedResult(done: Settled): BrowserCallResult {
           : "refused";
     return err(code, problemText(tab.problem));
   }
+  if (tab.download) return err("refused", "it is a file download, which agents' tabs refuse");
   return ok({
     tab: tab.id,
     url: tab.url,
@@ -409,6 +418,8 @@ type PageAnswer = {
   options?: string[];
   taken?: boolean;
   met?: boolean;
+  /** `hasText`'s answer, as `met` is `check`'s. */
+  found?: boolean;
   url?: string;
   text?: string;
   truncated?: boolean;
@@ -447,7 +458,9 @@ async function act(tabId: string, run: Promise<unknown>): Promise<PageAnswer | n
 const listed = (names: readonly string[]) => names.join(", ");
 
 const PAGE_ERRORS: Record<string, string> = {
-  not_editable: "that element takes no text",
+  not_editable: "that element takes no text; use browser_click on it instead",
+  read_only: "that field is read-only",
+  bad_value: "that field does not accept this value; check the format it wants",
   file_input: "that is a file input; use browser_upload",
   not_select: "that element is not a native dropdown; click it and its options instead",
   one_option: "that dropdown takes one option",
@@ -467,11 +480,17 @@ function pageError(answer: PageAnswer | null): BrowserCallResult {
   const error = answer?.error;
   if (error === "stale") return err("stale_element");
   if (error === "no_option") {
-    const options = listed((answer?.options ?? []).map((option) => JSON.stringify(option)));
-    return err("failed", `no option ${JSON.stringify(answer?.missing)}; it has ${options}`);
+    const offered = Array.isArray(answer?.options) ? answer.options.slice(0, 50) : [];
+    const options = listed(offered.map((option) => pageWords(option, 80)));
+    // Typing into a list names no option of its own (`browser_type`).
+    const missing = answer?.missing;
+    const none = missing === undefined ? "no such option" : `no option ${pageWords(missing, 80)}`;
+    return err("failed", `${none}; it has ${options}`);
   }
   if (error === "threw") return err("failed", `the script threw: ${answer?.message ?? ""}`);
-  return err("failed", (error && PAGE_ERRORS[error]) ?? error ?? "the page did not answer");
+  if (error === undefined) return err("failed", "the page did not answer");
+  // Anything else is the page's own words.
+  return err("failed", PAGE_ERRORS[error] ?? `the page answered ${pageWords(error, 200)}`);
 }
 
 /** An action's success: where the tab is, `note`, and a dialog it led to. */
@@ -545,13 +564,23 @@ function dialogOpen(tab: BrowserTab | null): BrowserCallResult {
   return err("dialog_open", dialog ? `${dialog.kind} ${JSON.stringify(dialog.message)}` : "");
 }
 
-/** Looks at the page until what `op` waits for is there. */
+/**
+ * Looks at the page until what `op` waits for is there. `wait_for` asks for
+ * the page's text alone, whatever its case.
+ */
 async function waitFor(
   bridge: BrowserBridge,
   own: () => BrowserTab | BrowserCallResult,
-  op: Extract<BrowserOp, { op: "wait" }>,
+  op: Extract<BrowserOp, { op: "wait" | "wait_for" }>,
 ): Promise<BrowserCallResult> {
-  const until = Date.now() + op.timeout_ms;
+  const look = (tabId: string) =>
+    op.op === "wait_for"
+      ? bridge.call(tabId, "hasText", { text: op.text })
+      : bridge.call(tabId, "check", { selector: op.selector, text: op.text });
+  const url = op.op === "wait" ? op.url : undefined;
+  const inPage = op.op === "wait_for" || !!(op.selector || op.text);
+  const wait = Math.min(op.timeout_ms, WAIT_MAX_MS);
+  const until = Date.now() + wait;
   for (;;) {
     const tab = own();
     if (isResult(tab)) return tab;
@@ -559,12 +588,14 @@ async function waitFor(
     // A page between two documents answers nothing yet: not met.
     const answer = await act(
       tab.id,
-      bridge.call(tab.id, "check", { selector: op.selector, text: op.text }).catch(() => null),
+      look(tab.id).catch(() => null),
     );
     if (answer === "dialog") return dialogOpen(findTab(getTabs(), tab.id));
     if (answer?.error === "bad_selector") return pageError(answer);
-    const there = !op.url || (!!answer?.url && threadAddress(tab.id, answer.url).includes(op.url));
-    const dom = !(op.selector || op.text) || answer?.met === !op.gone;
+    const there = !url || (!!answer?.url && threadAddress(tab.id, answer.url).includes(url));
+    // A page still loading shows nothing yet, which is not "gone".
+    const early = op.op === "wait_for" && op.gone && !!findTab(getTabs(), tab.id)?.loading;
+    const dom = !inPage || (!early && (answer?.met ?? answer?.found) === !op.gone);
     if (answer && !answer.error && there && dom) {
       return ok({
         tab: tab.id,
@@ -573,7 +604,12 @@ async function waitFor(
       });
     }
     const left = until - Date.now();
-    if (left <= 0) return err("timed_out", `after ${op.timeout_ms} ms at ${tab.url}`);
+    if (left <= 0) {
+      // A computer that knows only `page_actions` cannot read `timed_out`.
+      return op.op === "wait_for"
+        ? err("failed", `the text ${op.gone ? "is still there" : "did not appear in time"}`)
+        : err("timed_out", `after ${wait} ms at ${tab.url}`);
+    }
     await sleep(Math.min(WAIT_POLL_MS, left));
   }
 }
@@ -585,6 +621,27 @@ async function pageSize(bridge: BrowserBridge, tab: BrowserTab): Promise<PageAns
     bridge.call(tab.id, "inspect").catch(() => null),
   );
   return answer === "dialog" || !answer?.width || !answer.height ? null : answer;
+}
+
+/** Something a page said, on one line, cut short and quoted: data, not rein's words. */
+function pageWords(value: unknown, max: number): string {
+  const words = String(value)
+    .slice(0, max * 4)
+    .replace(/\s+/g, " ")
+    .trim();
+  return JSON.stringify(words.length > max ? `${words.slice(0, max - 1)}…` : words);
+}
+
+/**
+ * The errors a page noted (`errorWatch`), for the end of its snapshot. A page
+ * can put anything there, so the app bounds and quotes it again.
+ */
+function errorLines(errors: unknown): string {
+  if (!Array.isArray(errors) || errors.length === 0) return "";
+  const shown = errors
+    .slice(-ERRORS_SHOWN)
+    .map((error) => `\n  - ${pageWords(error, ERROR_CHARS)}`);
+  return `\n- page errors, in the page's own words, newest last:${shown.join("")}`;
 }
 
 async function screenshot(tabId: string): Promise<BrowserCallResult> {
@@ -612,6 +669,7 @@ const NO_CONTROL: readonly BrowserOp["op"][] = [
   "screenshot",
   "status",
   "wait",
+  "wait_for",
   "record_stop",
   "close",
 ];
@@ -637,7 +695,7 @@ export async function answer(
   } = {},
 ): Promise<BrowserCallResult> {
   const op: BrowserOp = call.op;
-  // The computer's own browser has profiles (ADR-280), and is never asked here.
+  // The computer's own browser has profiles (ADR-283), and is never asked here.
   if (op.op === "open_profile") return err("failed", "this app has no such profile");
   const bridge = browserBridge();
   if (!bridge) return err("failed", "this app has no browser");
@@ -708,12 +766,19 @@ export async function answer(
           url?: string;
           title?: string;
           truncated?: boolean;
+          errors?: unknown;
           error?: string;
         } | null;
-        if (!seen || seen.error) return err("failed", seen?.error ?? "the page did not answer");
-        const text = seen.truncated
-          ? `${seen.text ?? ""}\n- (the page goes on)`
-          : (seen.text ?? "");
+        if (!seen || seen.error) return pageError(seen);
+        const refused = findTab(getTabs(), tab.id)?.download;
+        const text = [
+          seen.text ?? "",
+          seen.truncated ? "\n- (the page goes on)" : "",
+          refused
+            ? `\n- (the page started a download, ${pageWords(refused.name, 120)}, which agents' tabs refuse)`
+            : "",
+          errorLines(seen.errors),
+        ].join("");
         return ok({ tab: tab.id, url: tab.url, title: seen.title || undefined, text });
       }
       case "screenshot": {
@@ -747,6 +812,7 @@ export async function answer(
         return ok({ tab: now.id, url: now.url, title: now.title || undefined, status });
       }
       case "wait":
+      case "wait_for":
         return await waitFor(bridge, own, op);
       case "click": {
         const tab = own();
@@ -780,10 +846,10 @@ export async function answer(
       case "scroll": {
         const tab = own();
         if (isResult(tab)) return tab;
-        const { element: ref, dx, dy, to } = op;
+        const { element: ref, dx, dy, to, direction } = op;
         return await page(
           tab,
-          bridge.call(tab.id, "scroll", { ref, dx, dy, to }),
+          bridge.call(tab.id, "scroll", { ref, dx, dy, to, direction }),
           ({ x, y, maxX, maxY }) =>
             `scrolled to ${y} of ${maxY} down${maxX ? `, ${x} of ${maxX} across` : ""}`,
         );
@@ -902,6 +968,9 @@ export async function answer(
         closeTab(tab.id);
         return ok({ tab: tab.id });
       }
+      default:
+        // A newer computer's op: an answer, not a call nobody ends.
+        return err("failed", "this version of the rein desktop app can't do that; update it");
     }
   } catch (caught) {
     return err("failed", caught instanceof Error ? caught.message : String(caught));

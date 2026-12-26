@@ -108,7 +108,7 @@ without leaving rein. This page describes what it shows and how it keeps the pag
 ## Pages an agent shows in the thread
 
 An agent has two tools for a page of its own
-([ADR-270](decisions.md#adr-270-agents-check-a-page-in-a-headless-browser-and-show-it-in-the-thread)):
+([ADR-277](decisions.md#adr-277-agents-check-a-page-in-a-headless-browser-and-show-it-in-the-thread)):
 
 - **`rein__html_preview`** draws the page in a headless browser on the thread's computer and gives
   the agent a picture, the content's width and height, and the console with line numbers. `width`

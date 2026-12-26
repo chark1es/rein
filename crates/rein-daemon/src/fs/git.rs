@@ -157,18 +157,13 @@ pub fn repository_root(workspace: &Path) -> Option<PathBuf> {
 
 /// The current branch, or `None` for a detached `HEAD`.
 ///
-/// `symbolic-ref` is asked first so an unborn branch (a fresh `git init` with
-/// no commits yet, which is what a new worktree looks like) still reports its
-/// name; `rev-parse` covers older Git layouts where `symbolic-ref` is absent.
+/// `symbolic-ref`, so an unborn branch (a fresh `git init` with no commits
+/// yet, which is what a new worktree looks like) still reports its name. The
+/// full ref is read: git's short form is not the branch's name while a tag
+/// shares it (see [`crate::worktrees::git::current_branch`]).
 pub fn branch(workspace: &Path) -> Option<String> {
-    let named = run_git(workspace, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .or_else(|| run_git(workspace, &["rev-parse", "--abbrev-ref", "HEAD"]))?;
-    let branch = String::from_utf8_lossy(&named).trim().to_owned();
-    if branch.is_empty() || branch == "HEAD" {
-        None
-    } else {
-        Some(branch)
-    }
+    let head = run_git(workspace, &["symbolic-ref", "--quiet", "HEAD"])?;
+    crate::worktrees::git::branch_of_ref(&String::from_utf8_lossy(&head))
 }
 
 /// What a workspace's git files say without running git: the current branch

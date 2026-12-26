@@ -94,7 +94,7 @@ export function mergeGroups(
   return groups;
 }
 
-/** The members a group's count names: archived ones are in no count (ADR-250). */
+/** The members a group's count names: archived ones are in no count (ADR-274). */
 export function unarchivedMembers(group: MergedGroup): ThreadSummary[] {
   return group.members.filter((thread) => !isArchived(thread));
 }

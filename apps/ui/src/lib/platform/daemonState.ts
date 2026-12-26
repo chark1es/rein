@@ -3,7 +3,8 @@
  *
  * The shell starts `reind` again whenever it exits, except when the daemon
  * says starting it cannot help: its data was saved by a newer rein (an older
- * build was reinstalled). Then the shell stops trying and reports why, here,
+ * build was reinstalled), or its thread history is damaged (ADR-263; rein
+ * leaves the file as it is). Then the shell stops trying and reports why, here,
  * through the `daemon_state` command (for a page that loads afterwards) and
  * the `rein://daemon-state` event. The view shows it as a toast that stays
  * until the daemon runs again. Web and mobile have no local daemon: nothing
@@ -17,11 +18,13 @@ import { secretShell } from "./secrets";
 import { listenOnShell, tauriInternals } from "./tauri";
 
 /** Why the local daemon cannot run (the shell's `DaemonFailure`). */
-export type DaemonFailure = "newer_data";
+export type DaemonFailure = "newer_data" | "damaged_data";
 
 /** The shell's `DaemonStatePayload`, field for field. */
 export type DaemonState = {
   failure: DaemonFailure | null;
+  /** The data folder, when the person has to look in it. */
+  folder?: string;
 };
 
 export const EVENT_DAEMON_STATE = "rein://daemon-state";
@@ -36,6 +39,16 @@ export function showDaemonState(state: DaemonState | null | undefined): void {
       variant: "error",
       title: i18n.t("shell:localDaemon.newerDataTitle"),
       description: i18n.t("shell:localDaemon.newerDataBody"),
+      ttlMs: Number.POSITIVE_INFINITY,
+    });
+  } else if (state?.failure === "damaged_data") {
+    pushToast({
+      id: TOAST_ID,
+      variant: "error",
+      title: i18n.t("shell:localDaemon.damagedDataTitle"),
+      description: state.folder
+        ? i18n.t("shell:localDaemon.damagedDataBodyIn", { folder: state.folder })
+        : i18n.t("shell:localDaemon.damagedDataBody"),
       ttlMs: Number.POSITIVE_INFINITY,
     });
   } else {

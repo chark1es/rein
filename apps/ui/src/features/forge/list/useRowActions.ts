@@ -134,7 +134,7 @@ export function useRowActions({
       pushToast({
         title:
           prs.length === 1
-            ? t(`actions.done.${action}`, { number: first.number })
+            ? t(`lifecycle.done.${action}`, { number: first.number })
             : t("rows.closed", { count: prs.length }),
         variant: "success",
       });

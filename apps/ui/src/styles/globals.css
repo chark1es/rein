@@ -201,6 +201,19 @@ button {
     border-top: 1px solid var(--line);
   }
 
+  /* A wide table scrolls sideways in place. Its cells keep whole words (the
+     prose's own rule would break them letter by letter), and text without
+     spaces, such as Chinese, still gets a few characters a line. */
+  .stream-prose .md-table {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+
+  .stream-prose .md-table:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
   .stream-prose table {
     width: 100%;
     border-collapse: collapse;
@@ -209,6 +222,8 @@ button {
 
   .stream-prose th,
   .stream-prose td {
+    min-width: 8ch;
+    overflow-wrap: break-word;
     border: 1px solid var(--line);
     padding: 6px 10px;
     vertical-align: top;
@@ -321,6 +336,12 @@ button {
   .stream-prose .md-file-ref:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
+  }
+
+  /* A path in inline code stays code; a faint rule says that it opens. */
+  .stream-prose .md-file-ref[data-code] {
+    color: inherit;
+    text-decoration-color: var(--fg-3);
   }
 
   /* Outside the workspace it only copies its path: no accent, a dotted rule. */

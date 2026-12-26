@@ -253,7 +253,7 @@ describe("Save never writes text the file did not hold", () => {
     daemon.conflict = "theirs\n";
     await save("a.ts");
     expect(latest?.state.conflict?.theirs).toBe("theirs\n");
-    act(() => latest?.resolveConflictTakeTheirs());
+    await act(async () => latest?.resolveConflictTakeTheirs());
     await flush();
     daemon.requests = [];
     undoKey(container);
@@ -272,7 +272,7 @@ describe("Save never writes text the file did not hold", () => {
     daemon.conflict = "base\nX";
     await save("a.ts");
     expect(latest?.state.conflict?.theirs).toBe("base\nX");
-    act(() => latest?.resolveConflictTakeTheirs());
+    await act(async () => latest?.resolveConflictTakeTheirs());
     await flush();
     daemon.requests = [];
     undoKey(container);

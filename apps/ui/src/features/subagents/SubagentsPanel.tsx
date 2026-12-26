@@ -402,7 +402,7 @@ function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
   const hosts = useApp((state) => state.hosts);
   const machine = subagentMachine(view, via);
   const launch = view.launch;
-  // Came with a thread that moved here (ADR-265): a record to read.
+  // Came with a thread that moved here (ADR-279): a record to read.
   const moved = landingOf(view) !== null;
   const hostName = subagentComputer(machine, hosts).name;
   const unreachable = unreachableLabel(machine);
@@ -654,9 +654,10 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
   const [reading, setReading] = useState<string | null>(null);
   const now = useNow(active.length > 0);
 
+  const listRead = useSubagentStore((state) => state.byThread[thread.thread_id]?.loaded ?? false);
   useEffect(() => {
-    void loadSubagents(thread.thread_id);
-  }, [thread.thread_id]);
+    if (!listRead) void loadSubagents(thread.thread_id);
+  }, [thread.thread_id, listRead]);
 
   // A subagent the person just delegated is the one they want to see.
   useEffect(() => {

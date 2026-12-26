@@ -9,7 +9,8 @@ use chrono::{DateTime, Utc};
 use rein_harness::FakeHarness;
 use rein_protocol::{
     AgentState, HarnessKind, HostId, IntervalUnit, RuntimeMode, ScheduleDestination, ScheduleDraft,
-    ScheduleRunOutcome, ScheduleSpec, ScheduleTaskId, ThreadId, ThreadTab,
+    ScheduleRunOutcome, ScheduleSpec, ScheduleTaskId, ThreadId, ThreadTab, WebhookFilter,
+    WebhookFilterOp,
 };
 
 use super::*;
@@ -134,9 +135,12 @@ fn draft(
         harness: HarnessKind::ClaudeCode,
         agent_id: None,
         model: "fake-model".into(),
+        reasoning_effort: None,
+        fast: None,
         runtime_mode: RuntimeMode::ApprovalRequired,
         prompt: "Review the diff and report.".into(),
         schedule,
+        webhook_filters: None,
         timezone: "Europe/Berlin".into(),
         destination,
         enabled: true,
@@ -188,7 +192,6 @@ async fn deliver(
         WebhookStart::Start(admission) => service.deliver_webhook(*admission, request).await,
         WebhookStart::NotFound => WebhookOutcome::NotFound,
         WebhookStart::RateLimited => WebhookOutcome::RateLimited,
-        WebhookStart::Skipped => WebhookOutcome::Skipped,
         WebhookStart::Rejected(message) => WebhookOutcome::Rejected(message),
     }
 }
@@ -296,6 +299,272 @@ async fn a_fresh_session_task_keeps_the_thread_but_starts_a_new_session() {
     tokio::time::timeout(Duration::from_secs(5), sessions.wait_for(2))
         .await
         .expect("a fresh session should start");
+}
+
+/// t3code #49490: a fresh session ends the live one, so a run waits while the
+/// thread is still waiting on work that session runs.
+#[tokio::test]
+async fn a_fresh_session_run_never_ends_the_last_runs_background_work() {
+    let (harness, sessions) = FakeHarness::new().with_session_count();
+    let (harness, injector) = harness.with_event_injector();
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(harness, clock).await;
+    let task = fixture
+        .service
+        .create(draft(
+            &fixture.workspace_path,
+            every_minute(),
+            ScheduleDestination::FreshSession,
+        ))
+        .await
+        .expect("create");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
+    let thread_id = runs[0].thread_id.clone().expect("thread");
+    assert!(wait_idle(&fixture.manager, &thread_id).await);
+
+    let report = |tasks: Vec<rein_harness::NativeBackgroundTask>| {
+        injector.emit(rein_harness::HarnessEvent::BackgroundWork {
+            tasks,
+            wakeup_at: None,
+            crons: Vec::new(),
+        });
+    };
+    let until_waited_work = async |wanted: bool| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.manager.runs_waited_work(&thread_id).await != wanted {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the background work never changed");
+    };
+    report(vec![rein_harness::NativeBackgroundTask {
+        task_id: "agent_1".into(),
+        kind: rein_protocol::WaitTaskKind::Agent,
+        label: Some("review the diff".into()),
+    }]);
+    until_waited_work(true).await;
+    assert!(
+        !fixture.manager.thread_is_busy(&thread_id).await,
+        "its turn ended; only the background work goes on"
+    );
+
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 2).await;
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Skipped);
+    assert_eq!(runs[0].thread_id.as_ref(), Some(&thread_id));
+    let refused = fixture
+        .manager
+        .send_message_fresh(&thread_id, "again".into(), None)
+        .await
+        .expect_err("refused at the thread too");
+    assert!(refused.to_string().contains("background work"), "{refused}");
+    assert_eq!(sessions.get(), 1, "the session and its work go on");
+
+    report(Vec::new());
+    until_waited_work(false).await;
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 3).await;
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+    tokio::time::timeout(Duration::from_secs(5), sessions.wait_for(2))
+        .await
+        .expect("a fresh session should start");
+}
+
+fn move_to_studio() -> rein_protocol::ComputerMove {
+    rein_protocol::ComputerMove {
+        id: "move_1".into(),
+        computer: HostId::new("studio"),
+        name: "Studio".into(),
+        project_id: "project".into(),
+        phase: rein_protocol::MovePhase::Pending,
+    }
+}
+
+/// t3code #50959: a task whose thread moved to another computer says so once
+/// and is paused, instead of failing at every slot. A move that fails leaves
+/// the task as it was.
+#[tokio::test]
+async fn a_task_whose_thread_departed_is_paused_with_one_failure() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let task = fixture
+        .service
+        .create(draft(
+            &fixture.workspace_path,
+            every_minute(),
+            ScheduleDestination::ContinueThread,
+        ))
+        .await
+        .expect("create");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
+    let thread_id = runs[0].thread_id.clone().expect("thread");
+    assert!(wait_idle(&fixture.manager, &thread_id).await);
+    fixture
+        .manager
+        .set_thread_moves_enabled(true)
+        .await
+        .expect("moves on");
+
+    // On its way: the slot fails, but the thread may still come back.
+    fixture
+        .manager
+        .begin_move(&thread_id, move_to_studio())
+        .await
+        .expect("begin");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 2).await;
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Failed);
+    let live = fixture.service.task(&task.task_id).await.expect("task");
+    assert!(live.enabled && live.next_run_at.is_some(), "{live:?}");
+
+    fixture
+        .manager
+        .set_departure(&thread_id, "move_1", Some(Ok(ThreadId::new("th_there"))))
+        .await
+        .expect("departed");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 3).await;
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Failed);
+    assert_eq!(runs[0].thread_id.as_ref(), Some(&thread_id));
+    assert_eq!(runs[0].detail.as_deref(), Some(THREAD_DEPARTED));
+    let live = fixture.service.task(&task.task_id).await.expect("task");
+    assert!(!live.enabled && live.next_run_at.is_none(), "{live:?}");
+    assert!(
+        !fixture.service.kept_threads().await.contains(&thread_id),
+        "its checkout is no longer held here"
+    );
+
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    assert_eq!(
+        fixture
+            .service
+            .runs(&task.task_id)
+            .await
+            .expect("runs")
+            .len(),
+        3,
+        "no second attempt"
+    );
+
+    // Pointed at new threads, it runs here again.
+    let mut edit = live.draft();
+    edit.destination = ScheduleDestination::NewThread;
+    edit.enabled = true;
+    fixture
+        .service
+        .update(&task.task_id, edit)
+        .await
+        .expect("update");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    let runs = wait_runs(&fixture.service, &task.task_id, 4).await;
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+}
+
+/// t3code #30253: a task runs at the effort it names, and one that names none
+/// leaves its thread's own alone.
+#[tokio::test]
+async fn a_task_runs_at_the_effort_it_names() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let mut named = draft(
+        &fixture.workspace_path,
+        every_minute(),
+        ScheduleDestination::ContinueThread,
+    );
+    named.reasoning_effort = Some(" high ".into());
+    named.fast = Some(false);
+    let task = fixture.service.create(named).await.expect("create");
+    let stored = fixture
+        .journal
+        .schedule(&task.task_id)
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(stored.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(stored.fast, Some(false));
+
+    let run = async || {
+        let run = fixture.service.run_now(&task.task_id).await.expect("run");
+        let thread_id = run.thread_id.expect("thread");
+        assert!(wait_idle(&fixture.manager, &thread_id).await);
+        thread_id
+    };
+    let effort_of = async |thread_id: &ThreadId| {
+        fixture
+            .manager
+            .thread_meta(thread_id)
+            .await
+            .expect("meta")
+            .reasoning_effort
+    };
+    let thread_id = run().await;
+    assert_eq!(effort_of(&thread_id).await.as_deref(), Some("high"));
+
+    // The person lowers it on the thread; the task still runs at its own.
+    fixture
+        .manager
+        .set_thread_reasoning_effort(&thread_id, Some("low".into()))
+        .await
+        .expect("low");
+    run().await;
+    assert_eq!(effort_of(&thread_id).await.as_deref(), Some("high"));
+
+    // A client from before the fields edits the name only.
+    let mut edit = task.draft();
+    edit.name = "Renamed".into();
+    edit.reasoning_effort = None;
+    edit.fast = None;
+    let kept = fixture
+        .service
+        .update(&task.task_id, edit.clone())
+        .await
+        .expect("update");
+    assert_eq!(kept.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(kept.fast, Some(false));
+
+    // Cleared by name: the thread's own level stands from now on.
+    edit.reasoning_effort = Some(String::new());
+    let cleared = fixture
+        .service
+        .update(&task.task_id, edit.clone())
+        .await
+        .expect("update");
+    assert_eq!(cleared.reasoning_effort, None);
+    fixture
+        .manager
+        .set_thread_reasoning_effort(&thread_id, Some("low".into()))
+        .await
+        .expect("low");
+    run().await;
+    assert_eq!(effort_of(&thread_id).await.as_deref(), Some("low"));
+
+    // A level belongs to its model: another one does not inherit it.
+    edit.reasoning_effort = Some("high".into());
+    fixture
+        .service
+        .update(&task.task_id, edit.clone())
+        .await
+        .expect("update");
+    edit.reasoning_effort = None;
+    edit.model = "another-model".into();
+    let moved = fixture
+        .service
+        .update(&task.task_id, edit)
+        .await
+        .expect("update");
+    assert_eq!(moved.reasoning_effort, None);
+    assert_eq!(moved.fast, None);
 }
 
 #[tokio::test]
@@ -829,6 +1098,326 @@ async fn two_simultaneous_webhook_deliveries_start_one_run() {
     );
 }
 
+fn filter(path: &str, op: WebhookFilterOp, value: &str) -> WebhookFilter {
+    WebhookFilter {
+        path: path.into(),
+        op,
+        value: value.into(),
+    }
+}
+
+/// A webhook task that runs only for `opened`, and its secret.
+async fn opened_only(fixture: &Fixture) -> (ScheduleTask, String) {
+    let mut draft = draft(
+        &fixture.workspace_path,
+        ScheduleSpec::Webhook,
+        ScheduleDestination::NewThread,
+    );
+    draft.webhook_filters = Some(vec![filter(
+        "body.action",
+        WebhookFilterOp::Equals,
+        "opened",
+    )]);
+    let task = fixture.service.create(draft).await.expect("create");
+    let secret = task
+        .webhook_path
+        .as_deref()
+        .and_then(|path| path.strip_prefix(WEBHOOK_PREFIX))
+        .expect("path")
+        .to_owned();
+    (task, secret)
+}
+
+/// A delivery whose body says `action`.
+fn event(secret: &str, action: &str) -> WebhookRequest {
+    WebhookRequest {
+        method: "POST".into(),
+        path: format!("{WEBHOOK_PREFIX}{secret}"),
+        query: Default::default(),
+        headers: Default::default(),
+        body: format!(r#"{{"action":"{action}"}}"#),
+        secret: Some(secret.to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn a_delivery_that_does_not_match_starts_nothing_and_blocks_nothing() {
+    let (harness, gate) = FakeHarness::new().with_start_gate();
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(harness, clock).await;
+    let (task, secret) = opened_only(&fixture).await;
+
+    // Both are being read at once, the one that does not match first.
+    let WebhookStart::Start(labeled) = fixture.service.begin_webhook(&secret).await else {
+        panic!("the first delivery is read");
+    };
+    let WebhookStart::Start(opened) = fixture.service.begin_webhook(&secret).await else {
+        panic!("so is the second");
+    };
+    assert_eq!(
+        fixture
+            .service
+            .deliver_webhook(*opened, event(&secret, "opened"))
+            .await,
+        WebhookOutcome::Accepted
+    );
+    // While the run is starting, too.
+    assert_eq!(
+        fixture
+            .service
+            .deliver_webhook(*labeled, event(&secret, "labeled"))
+            .await,
+        WebhookOutcome::Filtered
+    );
+    gate.release();
+
+    let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
+    assert_eq!(runs.len(), 1, "the ignored one leaves no entry: {runs:?}");
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+    let seen = fixture
+        .service
+        .task(&task.task_id)
+        .await
+        .expect("task")
+        .webhook_filtered
+        .expect("counted");
+    assert_eq!((seen.count, seen.path.as_str()), (1, "body.action"));
+    assert_eq!(
+        fixture
+            .manager
+            .list_threads(&Default::default())
+            .await
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn deliveries_that_do_not_match_leave_the_run_limit_alone() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let (task, secret) = opened_only(&fixture).await;
+    for _ in 0..=WEBHOOK_RATE_LIMIT_PER_MINUTE {
+        assert_eq!(
+            deliver(&fixture.service, &secret, event(&secret, "labeled")).await,
+            WebhookOutcome::Filtered
+        );
+    }
+    assert_eq!(
+        deliver(&fixture.service, &secret, event(&secret, "opened")).await,
+        WebhookOutcome::Accepted
+    );
+    wait_runs(&fixture.service, &task.task_id, 1).await;
+
+    // Reading them has its own bound.
+    for _ in 0..WEBHOOK_READS_PER_MINUTE {
+        deliver(&fixture.service, &secret, event(&secret, "labeled")).await;
+    }
+    assert_eq!(
+        deliver(&fixture.service, &secret, event(&secret, "opened")).await,
+        WebhookOutcome::RateLimited
+    );
+    fixture.service.delete(&task.task_id).await.expect("delete");
+    assert!(fixture.service.inner.deliveries.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_edit_or_a_new_url_while_the_body_is_read_decides() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let (task, secret) = opened_only(&fixture).await;
+    let reading = async || match fixture.service.begin_webhook(&secret).await {
+        WebhookStart::Start(admission) => *admission,
+        _ => panic!("the delivery is read"),
+    };
+
+    let admission = reading().await;
+    let mut edit = task.draft();
+    edit.webhook_filters = Some(vec![filter(
+        "body.action",
+        WebhookFilterOp::Equals,
+        "closed",
+    )]);
+    fixture
+        .service
+        .update(&task.task_id, edit)
+        .await
+        .expect("update");
+    assert_eq!(
+        fixture
+            .service
+            .deliver_webhook(admission, event(&secret, "opened"))
+            .await,
+        WebhookOutcome::Filtered
+    );
+
+    let admission = reading().await;
+    fixture
+        .service
+        .rotate_webhook(&task.task_id)
+        .await
+        .expect("rotate");
+    assert_eq!(
+        fixture
+            .service
+            .deliver_webhook(admission, event(&secret, "closed"))
+            .await,
+        WebhookOutcome::NotFound
+    );
+    assert!(
+        lock(&fixture.service.inner.in_flight).is_empty(),
+        "neither keeps the task reserved"
+    );
+    assert!(
+        fixture
+            .service
+            .runs(&task.task_id)
+            .await
+            .expect("runs")
+            .is_empty()
+    );
+}
+
+/// The run slots a task's deliveries hold now.
+async fn run_slots(fixture: &Fixture, task: &ScheduleTask) -> usize {
+    let deliveries = fixture.service.inner.deliveries.lock().await;
+    deliveries
+        .get(task.task_id.as_str())
+        .map_or(0, |at| at.len())
+}
+
+/// The filters as they are when a delivery is decided choose, whichever way
+/// the edit went, and one they ignore spends nothing.
+#[tokio::test]
+async fn an_edit_while_the_body_is_read_decides_before_anything_is_counted() {
+    let (harness, gate) = FakeHarness::new().with_start_gate();
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(harness, clock).await;
+    let (task, secret) = opened_only(&fixture).await;
+    let reading = async || match fixture.service.begin_webhook(&secret).await {
+        WebhookStart::Start(admission) => *admission,
+        _ => panic!("the delivery is read"),
+    };
+    let only = async |actions: &[&str]| {
+        let mut edit = task.draft();
+        edit.webhook_filters = Some(
+            actions
+                .iter()
+                .map(|action| filter("body.action", WebhookFilterOp::Equals, action))
+                .collect(),
+        );
+        fixture
+            .service
+            .update(&task.task_id, edit)
+            .await
+            .expect("update");
+    };
+    let deliver = async |admission, action| {
+        fixture
+            .service
+            .deliver_webhook(admission, event(&secret, action))
+            .await
+    };
+
+    // It matched when it came in, and does not any more.
+    let admission = reading().await;
+    only(&["closed"]).await;
+    assert_eq!(deliver(admission, "opened").await, WebhookOutcome::Filtered);
+    assert_eq!(run_slots(&fixture, &task).await, 0);
+
+    // There was no filter when it came in, so its slot was taken then.
+    only(&[]).await;
+    let admission = reading().await;
+    assert_eq!(run_slots(&fixture, &task).await, 1);
+    only(&["closed"]).await;
+    assert_eq!(deliver(admission, "opened").await, WebhookOutcome::Filtered);
+    assert_eq!(run_slots(&fixture, &task).await, 0, "it is given back");
+
+    // The other way round: the edit makes it the event the task waits for.
+    only(&["opened"]).await;
+    let admission = reading().await;
+    only(&["closed"]).await;
+    assert_eq!(deliver(admission, "closed").await, WebhookOutcome::Accepted);
+    assert_eq!(run_slots(&fixture, &task).await, 1);
+
+    // While that run is starting, an ignored one is no skip either.
+    only(&["opened"]).await;
+    let admission = reading().await;
+    only(&["closed"]).await;
+    assert_eq!(deliver(admission, "opened").await, WebhookOutcome::Filtered);
+    assert_eq!(run_slots(&fixture, &task).await, 1);
+
+    gate.release();
+    let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+}
+
+#[tokio::test]
+async fn filters_are_stored_kept_by_an_older_client_and_cleared_by_name() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let (task, secret) = opened_only(&fixture).await;
+    let stored = async || {
+        fixture
+            .journal
+            .schedule(&task.task_id)
+            .await
+            .expect("read")
+            .expect("row")
+            .webhook_filters
+    };
+    assert_eq!(stored().await, task.webhook_filters);
+    deliver(&fixture.service, &secret, event(&secret, "labeled")).await;
+
+    // A client from before filters edits the name only.
+    let mut edit = task.draft();
+    edit.name = "Renamed".into();
+    edit.webhook_filters = None;
+    let kept = fixture
+        .service
+        .update(&task.task_id, edit.clone())
+        .await
+        .expect("update");
+    assert_eq!(kept.webhook_filters, task.webhook_filters);
+    assert!(kept.webhook_filtered.is_some(), "the same filters count on");
+
+    // One that cannot be tested is refused, and changes nothing.
+    for bad in [
+        filter("action", WebhookFilterOp::Exists, ""),
+        filter("body..action", WebhookFilterOp::Exists, ""),
+        filter("body.action", WebhookFilterOp::Equals, " "),
+        filter("headers.Authorization", WebhookFilterOp::Exists, ""),
+    ] {
+        edit.webhook_filters = Some(vec![bad.clone()]);
+        let refused = fixture.service.update(&task.task_id, edit.clone()).await;
+        assert!(
+            matches!(refused, Err(ScheduleServiceError::Invalid(_))),
+            "{bad:?}"
+        );
+    }
+    let many = filter("body.action", WebhookFilterOp::Exists, "");
+    edit.webhook_filters = Some(vec![many; rein_protocol::MAX_WEBHOOK_FILTERS + 1]);
+    assert!(
+        fixture
+            .service
+            .update(&task.task_id, edit.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(stored().await, task.webhook_filters);
+
+    edit.webhook_filters = Some(Vec::new());
+    let cleared = fixture
+        .service
+        .update(&task.task_id, edit)
+        .await
+        .expect("update");
+    assert_eq!(cleared.webhook_filters, Some(Vec::new()));
+    assert_eq!(cleared.webhook_filtered, None);
+    assert_eq!(stored().await, Some(Vec::new()));
+}
+
 #[tokio::test]
 async fn a_slot_picked_before_a_pause_is_not_dispatched() {
     let clock = Arc::new(ManualClock::at(Utc::now()));
@@ -1153,6 +1742,145 @@ async fn run_now_on_a_continuing_task_queues_behind_the_running_turn() {
         "the schedule is unchanged"
     );
     completion.release();
+}
+
+/// A task that continues `thread_id` every minute, on `model`.
+async fn minutely_into(fixture: &Fixture, thread_id: &ThreadId, model: &str) -> ScheduleTask {
+    let mut draft = draft(
+        &fixture.workspace_path,
+        every_minute(),
+        ScheduleDestination::ContinueThread,
+    );
+    draft.model = model.into();
+    fixture
+        .service
+        .create_for_thread(draft, thread_id.clone())
+        .await
+        .expect("create")
+}
+
+/// Lets the task's next slot come due and answers its newest run.
+async fn next_slot(fixture: &Fixture, task: &ScheduleTaskId) -> ScheduleRun {
+    let before = fixture.service.runs(task).await.expect("runs").len();
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    fixture.service.run_due_settled().await;
+    wait_runs(&fixture.service, task, before + 1)
+        .await
+        .remove(0)
+}
+
+#[tokio::test]
+async fn a_slot_behind_the_persons_turn_waits_once() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let (harness, gate) = FakeHarness::new().with_later_completion_gate();
+    let (harness, sent) = harness.with_sent_prompts();
+    let fixture = fixture(harness, clock).await;
+    let thread_id = a_finished_thread(&fixture).await;
+    let task = minutely_into(&fixture, &thread_id, "fake-model").await;
+    fixture
+        .manager
+        .send_message(&thread_id, "a question of mine".into(), Vec::new())
+        .await
+        .expect("the person's message");
+    let before = sent.get().len();
+
+    let first = next_slot(&fixture, &task.task_id).await;
+    assert_eq!(first.outcome, ScheduleRunOutcome::Started, "{first:?}");
+    assert_eq!(first.thread_id.as_ref(), Some(&thread_id));
+    assert_eq!(first.detail.as_deref(), Some(RUN_WAITS));
+    assert_eq!(fixture.manager.thread_queue_len(&thread_id).await, Some(1));
+
+    // One run waits; the slots after it have nothing to add.
+    let second = next_slot(&fixture, &task.task_id).await;
+    assert_eq!(second.outcome, ScheduleRunOutcome::Skipped, "{second:?}");
+    assert!(
+        second
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("still waits")),
+        "{second:?}"
+    );
+    // Nor does one asked for by hand, which takes the waiting one's place.
+    let by_hand = fixture.service.run_now(&task.task_id).await.expect("run");
+    assert_eq!(by_hand.outcome, ScheduleRunOutcome::Started);
+    assert_eq!(fixture.manager.thread_queue_len(&thread_id).await, Some(1));
+
+    gate.release();
+    assert!(wait_idle(&fixture.manager, &thread_id).await);
+    assert_eq!(fixture.manager.thread_queue_len(&thread_id).await, Some(0));
+    let ran = sent.get()[before..]
+        .iter()
+        .filter(|prompt| prompt.contains("Review the diff"))
+        .count();
+    assert_eq!(ran, 1, "the waiting run ran once: {:?}", sent.get());
+}
+
+#[tokio::test]
+async fn a_slot_during_the_tasks_own_first_run_is_skipped() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let (harness, gate) = FakeHarness::new().with_completion_gate();
+    let fixture = fixture(harness, clock).await;
+    let task = fixture
+        .service
+        .create(draft(
+            &fixture.workspace_path,
+            every_minute(),
+            ScheduleDestination::ContinueThread,
+        ))
+        .await
+        .expect("create");
+    let first = next_slot(&fixture, &task.task_id).await;
+    let thread_id = first.thread_id.expect("thread");
+    assert_eq!(first.detail, None, "it started at once");
+
+    let second = next_slot(&fixture, &task.task_id).await;
+    assert_eq!(second.outcome, ScheduleRunOutcome::Skipped);
+    assert_eq!(second.detail.as_deref(), Some(STILL_WORKING));
+    assert_eq!(fixture.manager.thread_queue_len(&thread_id).await, Some(0));
+    gate.release();
+}
+
+/// Switching a live session acts on the turn it runs, so the task's model must
+/// not reach the thread before the task's own turn does.
+#[tokio::test]
+async fn a_waiting_run_brings_its_model_only_when_it_starts() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let (harness, gate) = FakeHarness::new().with_later_completion_gate();
+    let (harness, settings) = harness.with_session_settings();
+    let fixture = fixture(harness, clock).await;
+    let thread_id = a_finished_thread(&fixture).await;
+    let task = minutely_into(&fixture, &thread_id, "task-model").await;
+    fixture
+        .manager
+        .send_message(&thread_id, "a question of mine".into(), Vec::new())
+        .await
+        .expect("the person's message");
+    let before = settings.get();
+
+    let run = next_slot(&fixture, &task.task_id).await;
+    assert_eq!(run.outcome, ScheduleRunOutcome::Started);
+    let model = async || {
+        fixture
+            .manager
+            .thread_meta(&thread_id)
+            .await
+            .expect("meta")
+            .model
+    };
+    assert_eq!(model().await, "fake-model");
+    assert_eq!(settings.get(), before, "the running session is untouched");
+
+    gate.release();
+    assert!(wait_idle(&fixture.manager, &thread_id).await);
+    assert_eq!(model().await, "task-model");
+    assert!(
+        settings.get().iter().any(|change| matches!(
+            change,
+            rein_harness::SettingChange::Started { model, .. } if model == "task-model"
+        )),
+        "the run got a session on its own model: {:?}",
+        settings.get()
+    );
 }
 
 #[tokio::test]
@@ -2644,6 +3372,8 @@ fn idle_thread_meta(
         parked: None,
         pending_rewind: None,
         worktree_identity: None,
+        checkout: None,
+        on_pull_request: false,
         provider_turns: Default::default(),
         queued: Vec::new(),
         claimed: Vec::new(),
@@ -3473,7 +4203,13 @@ async fn deleting_a_task_forgets_its_rate_window_and_lock() {
         ))
         .await
         .expect("create");
-    assert!(fixture.service.take_delivery_slot(&task.task_id).await);
+    assert!(
+        fixture
+            .service
+            .take_delivery_slot(&task.task_id)
+            .await
+            .is_some()
+    );
     assert_eq!(fixture.service.inner.deliveries.lock().await.len(), 1);
 
     // The delete takes the task's write lock, which used to stay behind.

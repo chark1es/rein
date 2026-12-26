@@ -18,6 +18,7 @@ import {
   PencilLineIcon,
   PlusIcon,
   RotateCwIcon,
+  SearchIcon,
   SmartphoneIcon,
   SquareIcon,
   TabletIcon,
@@ -49,16 +50,19 @@ import type { ThreadSummary } from "@/gen";
 import { useRootFlag } from "@/hooks/use-root-flag";
 import { onLocalLink, takeLocalLink } from "@/lib/browserLinks";
 import { harnessLabel } from "@/lib/entities";
+import { chordKeys } from "@/lib/keybindings";
 import { setPanelTab, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { hostLabel, loopbackPort } from "./address";
 import { startAgentHost } from "./agentHost";
+import { type PaneKey, useBrowserKeys } from "./browserKeys";
 import {
   annotatePage,
   attachPicked,
   browserBridge,
   ComputerChanged,
   closeTab,
+  dismissDownload,
   goBack,
   goForward,
   navigateTab,
@@ -70,10 +74,12 @@ import {
   setLockLabel,
   setStage,
   setViewport,
+  showDownload,
   takeControl,
 } from "./controller";
 import { DialogLine } from "./DialogLine";
 import { attachDemoHost, demoDocument, demoTabUrl, onDemoPages, shadowParts } from "./demoBridge";
+import { PageFindBar, type PageFindHandle } from "./PageFindBar";
 import { ServerBrowserPane } from "./ServerBrowserPane";
 import { useServerBrowser } from "./serverBrowser";
 import { activeTab, type BrowserTab, type TabProblem, tabsOf, useTabsState } from "./tabs";
@@ -121,8 +127,10 @@ const VIEWPORT_ICONS = {
 
 type Support = "loading" | "native" | "demo" | "linux" | "web";
 
-function useSupport(): Support {
+/** What this app's browser is, and whether it can find text in a page. */
+function useSupport(): { support: Support; canFind: boolean } {
   const [support, setSupport] = useState<Support>("loading");
+  const [canFind, setCanFind] = useState(false);
   useEffect(() => {
     const bridge = browserBridge();
     if (!bridge) {
@@ -135,13 +143,15 @@ function useSupport(): Support {
     }
     let live = true;
     void bridge.capabilities().then((caps) => {
-      if (live) setSupport(caps.supported ? "native" : "linux");
+      if (!live) return;
+      setSupport(caps.supported ? "native" : "linux");
+      setCanFind(caps.find === true);
     });
     return () => {
       live = false;
     };
   }, []);
-  return support;
+  return { support, canFind };
 }
 
 /** Reports where the page box is, so the shell can place the page over it. */
@@ -273,13 +283,14 @@ function DemoPage({ tab }: { tab: BrowserTab }) {
 
 export function BrowserPane({ thread }: { thread: ThreadSummary }) {
   const { t } = useTranslation(["browser", "preview", "common"]);
-  const support = useSupport();
+  const { support, canFind } = useSupport();
   const state = useTabsState();
   const tabs = useMemo(() => tabsOf(state, thread.thread_id), [state, thread.thread_id]);
   const tab = useMemo(() => activeTab(state, thread.thread_id), [state, thread.thread_id]);
   const computer = useApp((app) => app.hosts[thread.host]?.name ?? thread.host);
   const sameComputer = useFrontClient().sameComputer;
   const harness = harnessLabel(thread.harness);
+  const [root, setRoot] = useState<HTMLElement | null>(null);
   const [box, setBox] = useState<HTMLElement | null>(null);
   const [address, setAddress] = useState("");
   const [editing, setEditing] = useState(false);
@@ -289,12 +300,15 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
   // "New tab": the empty page shows until the address bar opens one.
   const [blank, setBlank] = useState(false);
   const addressRef = useRef<HTMLInputElement | null>(null);
-  // The browser on the thread's computer (ADR-280): what this app shows where
+  // The browser on the thread's computer (ADR-283): what this app shows where
   // it has none of its own, and on request where it has.
   const server = useServerBrowser();
   const serverReady = server.view?.state === "ready" ? server.view : null;
   const [onServer, setOnServer] = useState(false);
   const elsewhere = onServer && !!serverReady;
+  // The tab whose page is being searched (ADR-271).
+  const [findIn, setFindIn] = useState<string | null>(null);
+  const findRef = useRef<PageFindHandle | null>(null);
   const usable = (support === "native" || support === "demo") && !elsewhere;
   const showingTab = blank ? null : tab;
   const blocking =
@@ -339,18 +353,70 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
     return () => pickingRef.current?.abort();
   }, [tabId]);
 
+  // A page an agent is using is left alone: a search moves its selection.
+  const findable =
+    canFind &&
+    !elsewhere &&
+    !!showingTab?.live &&
+    !blocking &&
+    !(showingTab.owner === "agent" && showingTab.control === "agent");
+  const finding = findable && findIn === tabId;
+  // The bar goes with its page: it never opens again by itself.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: closes when either changes
+  useEffect(() => () => setFindIn(null), [tabId, findable]);
+
   // The new-device card sits under the tab strip and status lines below
   // (`.q-bw-line`) while the panel is maximized: attributes, not a :has()
   // over the pane that holds the stream (streamRestyle.sweep.test.ts).
   const drawn = support !== "loading" && support !== "linux" && support !== "web" && !elsewhere;
+  const download = showingTab?.download ?? null;
   const lines =
+    (download ? 1 : 0) +
     (addressError ? 1 : 0) +
     (picking || showingTab?.owner === "agent" || notice ? 1 : 0) +
     (showingTab?.dialog ? 1 : 0) +
-    (showingTab?.problem && !blocking ? 1 : 0);
+    (showingTab?.problem && !blocking ? 1 : 0) +
+    (finding ? 1 : 0);
   useRootFlag("bw-tabs", drawn && tabs.length > 0);
   useRootFlag("bw-line", drawn && lines > 0);
   useRootFlag("bw-lines", drawn && lines > 1);
+
+  const newTab = () => {
+    setBlank(true);
+    setAddress("");
+    setAddressError(null);
+    queueMicrotask(() => addressRef.current?.focus());
+  };
+
+  const openFind = () => {
+    if (finding) findRef.current?.focus();
+    else if (findable) setFindIn(tabId);
+  };
+  const closeFind = () => {
+    setFindIn(null);
+    // As in any browser, the page gets the keyboard back.
+    if (tabId) {
+      void browserBridge()
+        ?.focus(tabId)
+        .catch(() => undefined);
+    }
+  };
+
+  const onPaneKey = (key: PaneKey) => {
+    if (key === "newTab") newTab();
+    else if (key === "find") openFind();
+    else if (key === "findNext") findRef.current?.step(false);
+    else if (key === "findPrevious") findRef.current?.step(true);
+    else if (key === "address") addressRef.current?.focus();
+    else if (showingTab && key === "reload") void reloadTab(showingTab.id);
+    else if (showingTab && key === "closeTab") closeTab(showingTab.id);
+  };
+  useBrowserKeys(
+    support === "native" && !elsewhere,
+    root,
+    onPaneKey,
+    finding ? "open" : findable ? "ready" : "off",
+  );
 
   if (support === "loading") return <div className="q-bw" />;
   const own = support === "native" || support === "demo";
@@ -420,13 +486,6 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
     }
   };
 
-  const newTab = () => {
-    setBlank(true);
-    setAddress("");
-    setAddressError(null);
-    queueMicrotask(() => addressRef.current?.focus());
-  };
-
   const startPick = async () => {
     const tab = showingTab;
     if (!tab) return;
@@ -481,9 +540,10 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
     : t("browser:viewport.size", presetSize(viewport) ?? { width: 0, height: 0 });
   const problem = showingTab?.problem ?? null;
   const problemText = problem ? problemWords(t, problem, computer) : null;
+  const findBridge = finding ? browserBridge() : null;
 
   return (
-    <div className="q-bw">
+    <div className="q-bw" ref={setRoot}>
       {serverReady ? (
         <div className="q-bw-line" role="note">
           <span className="grow">{t("browser:server.also", { computer })}</span>
@@ -642,6 +702,20 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
             </MenuRadioGroup>
           </MenuContent>
         </Menu>
+        {canFind ? (
+          <Tip label={t("browser:find")} keys={chordKeys("mod+f").join(" ")}>
+            <button
+              type="button"
+              className={cn("q-ibtn", finding && "on")}
+              aria-label={t("browser:find")}
+              aria-pressed={finding}
+              disabled={!findable}
+              onClick={finding ? closeFind : openFind}
+            >
+              <SearchIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            </button>
+          </Tip>
+        ) : null}
         <Tip label={t("browser:pick.start")}>
           <button
             type="button"
@@ -667,6 +741,15 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
         </Tip>
       </div>
 
+      {findBridge && tabId ? (
+        <PageFindBar
+          key={tabId}
+          bridge={findBridge}
+          tabId={tabId}
+          handle={findRef}
+          onClose={closeFind}
+        />
+      ) : null}
       {addressError ? (
         <p id="q-bw-addr-err" className="q-bw-line bad" role="alert">
           {addressError}
@@ -720,6 +803,32 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
         <p className="q-bw-line bad" role="alert">
           {problemText.title}. {problemText.body}
         </p>
+      ) : null}
+      {download && showingTab ? (
+        <div className="q-bw-line" role="status">
+          <span className="grow">
+            {t(`browser:download.${agentTab ? "refusedAgent" : download.state}`, {
+              name: download.name,
+            })}
+          </span>
+          {download.id !== null ? (
+            <button
+              type="button"
+              className="q-btn secondary"
+              onClick={() => download.id !== null && void showDownload(download.id)}
+            >
+              {t("browser:download.show")}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="q-ibtn"
+            aria-label={t("common:close")}
+            onClick={() => dismissDownload(showingTab.id)}
+          >
+            <XIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
+          </button>
+        </div>
       ) : null}
 
       <div className="q-bw-body">

@@ -70,10 +70,10 @@ function serve(change: Partial<ForgePrLifecycle>, refusal?: Error) {
     if (request.type === "forge_get_pr_lifecycle") {
       return { type: "forge_pr_lifecycle", lifecycle: lifecycle(change) };
     }
-    if (request.type !== "forge_act_on_pr") throw new Error(`unexpected ${request.type}`);
+    if (request.type !== "forge_apply_pr_lifecycle") throw new Error(`unexpected ${request.type}`);
     if (refusal) throw refusal;
     return {
-      type: "forge_pr_acted",
+      type: "forge_pr_lifecycle_applied",
       outcome: {
         action: request.action.type,
         commit: null,
@@ -96,7 +96,7 @@ function mount() {
 const sent = () =>
   mock.request.mock.calls
     .map(([request]) => request)
-    .filter((request) => request.type === "forge_act_on_pr");
+    .filter((request) => request.type === "forge_apply_pr_lifecycle");
 
 const choose = async (name: string | RegExp) => {
   fireEvent.click(await screen.findByRole("button", { name: "More pull request actions" }));
@@ -127,7 +127,7 @@ describe("merging", () => {
     await waitFor(() => expect(calls.onChanged).toHaveBeenCalledWith("merge"));
     expect(sent()).toEqual([
       {
-        type: "forge_act_on_pr",
+        type: "forge_apply_pr_lifecycle",
         account_id: "acct_1",
         repo,
         number: 7,

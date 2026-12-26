@@ -299,6 +299,67 @@ class PushContentTest {
     assertFalse(PushContent.turnStartClearsEntry(null, tracked))
   }
 
+  /** An alert of th_one on m_laptop, as a Connect that dates it sends it. */
+  private fun dated(state: String, at: Long): PushContent =
+    PushContent.from(data(state = state) + mapOf("machine_id" to "m_laptop", "at" to "$at"))
+
+  /** The clear for th_one's finish at [at], exactly as Connect sends it. */
+  private fun clear(at: String = "200"): Map<String, String> = mapOf(
+    "rein_alert" to "clear",
+    "thread_id" to "th_one",
+    "machine_id" to "m_laptop",
+    "at" to at,
+  )
+
+  @Test
+  fun aClearIsNeverTakenForAnAlert() {
+    assertTrue(PushContent.isClear(clear()))
+    for (state in listOf("working", "approval", "completed")) {
+      assertFalse(PushContent.isClear(data(state = state)))
+    }
+    // A sign-in alert has its own marker, and an old relay may send none.
+    assertFalse(PushContent.isClear(mapOf("rein_alert" to "device")))
+    assertFalse(PushContent.isClear(emptyMap()))
+  }
+
+  @Test
+  fun aClearRemovesWhatTheFinishMadeStale() {
+    val finish = PushContent.from(clear()).target()!!
+    for (state in listOf("working", "approval", "input", "limit")) {
+      assertTrue(state, finish.removes(dated(state, 100).clearable()))
+    }
+  }
+
+  @Test
+  fun aLateClearLeavesTheTurnThatStartedAgain() {
+    val finish = PushContent.from(clear()).target()!!
+    for (state in listOf("working", "approval", "input", "limit")) {
+      assertFalse(state, finish.removes(dated(state, 201).clearable()))
+      assertFalse(state, finish.removes(dated(state, 200).clearable()))
+    }
+  }
+
+  @Test
+  fun aClearLeavesUnreadNewsAndOtherThreads() {
+    val finish = PushContent.from(clear()).target()!!
+    // An unread failure or finish is not stale because a later turn finished.
+    assertFalse(finish.removes(dated("failed", 100).clearable()))
+    assertFalse(finish.removes(dated("completed", 100).clearable()))
+    // An entry from a Connect that sends no time may be newer.
+    assertFalse(finish.removes(PushContent.from(data(state = "working")).clearable()))
+    val working = dated("working", 100)
+    // Two thread ids can hash to one notification id.
+    assertFalse(finish.removes(working.copy(threadId = "th_two").clearable()))
+    assertFalse(finish.removes(working.copy(machineId = "m_studio").clearable()))
+  }
+
+  @Test
+  fun aClearThatDoesNotSayWhichThreadOrWhenRemovesNothing() {
+    assertEquals(null, PushContent.from(clear(at = "soon")).target())
+    assertEquals(null, PushContent.from(clear() - "at").target())
+    assertEquals(null, PushContent.from(clear() + ("thread_id" to "")).target())
+  }
+
   @Test
   fun onlyATrackedLiveUpdateTheMachineListsAsStoppedIsStale() {
     // A cold start: th_stopped was stopped while the app was closed and

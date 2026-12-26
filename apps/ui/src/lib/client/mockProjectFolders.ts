@@ -1,5 +1,5 @@
 /**
- * The mock daemon's project folders (ADR-261). It keeps the lists and the
+ * The mock daemon's project folders (ADR-278). It keeps the lists and the
  * revision check; whether a folder exists is the real daemon's question.
  */
 import type { ProjectFolder, ProjectFoldersRequest, ProjectFoldersView } from "@/gen";

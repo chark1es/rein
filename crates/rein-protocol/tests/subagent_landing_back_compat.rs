@@ -1,4 +1,4 @@
-//! `SubagentResult::landing` (ADR-265) against older and newer peers.
+//! `SubagentResult::landing` (ADR-279) against older and newer peers.
 
 use rein_protocol::{SubagentLanding, SubagentLandingState, SubagentResult};
 use serde_json::json;

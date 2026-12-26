@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use super::*;
+use crate::worktrees::create::restore::Target;
 use crate::worktrees::create::{CreateError, WorktreeBase};
 use crate::worktrees::git;
 
@@ -114,6 +115,61 @@ impl Snapshot {
         }
         run(&["read-tree", "--reset", "-u", &self.working])?;
         run(&["read-tree", &self.staged])
+    }
+
+    /// Takes the copy out of the worktree at `top` again, which is then as git
+    /// made it. Everything in the copy is still in the checkout it is of.
+    fn take_back(&self, top: &Path) -> Result<(), String> {
+        let run = |args: &[&str]| {
+            git::run_with_timeout(top, [SAFE, args].concat(), SNAPSHOT_LIMIT).map(|_| ())
+        };
+        // By the index git knows which of the files are the copy's.
+        run(&["read-tree", &self.working])?;
+        run(&["read-tree", "--reset", "-u", &self.head])
+    }
+}
+
+/// [`WorktreeRollback`] for a worktree that changes may have been copied into.
+/// rein deletes no checkout that holds changes (ADR-264), so the copy goes
+/// first.
+struct CopyRollback {
+    created: WorktreeRollback,
+    copied: Option<Snapshot>,
+}
+
+impl CopyRollback {
+    /// The thread now owns the worktree, with the changes in it.
+    fn keep(mut self) {
+        self.copied = None;
+        if let Some(created) = self.created.0.take() {
+            created.keep();
+        }
+    }
+}
+
+impl Drop for CopyRollback {
+    fn drop(&mut self) {
+        let Some(copied) = self.copied.take() else {
+            return;
+        };
+        let created = WorktreeRollback(self.created.0.take());
+        let take_back = move || {
+            // Nothing is changed in another checkout that took its place.
+            if let Some(made) = &created.0
+                && made.accept().is_ok()
+                && let Err(error) = copied.take_back(&made.path)
+            {
+                tracing::warn!(%error, path = %made.path.display(), "could not take copied changes out of a worktree again");
+            }
+            drop(created);
+        };
+        // It shells out to git, as the rollback does.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(take_back);
+            }
+            Err(_) => take_back(),
+        }
     }
 }
 
@@ -424,40 +480,58 @@ impl ThreadManager {
             WorktreeBase::Head
         };
         let title = handle.lock().await.meta.title.clone();
+        // A worktree made from a fork's code holds it too (ADR-266).
+        let foreign = self
+            .worktree_is_foreign(
+                Path::new(&from),
+                Some(&worktree),
+                relocation.start_from_origin,
+            )
+            .await;
         let created = creator
-            .create_for_thread_from(&from, &worktree, &title, base)
+            .create_for_thread_from(&from, &worktree, &title, base, foreign)
             .await
             .map_err(|error| match error {
                 CreateError::OriginUnavailable(message) => ManagerError::OriginUnavailable(message),
+                CreateError::HeadMoved(message) => ManagerError::Conflict(message),
                 CreateError::Failed(message) => ManagerError::InvalidRequest(message),
             })?;
         let branch = created.branch.clone();
         let folder: PathBuf = created.path.clone();
-        let guard = WorktreeRollback(Some(created));
+        let made = created.clone();
+        let mut guard = CopyRollback {
+            created: WorktreeRollback(Some(created)),
+            copied: None,
+        };
         let path = folder
             .to_str()
             .ok_or_else(|| {
                 ManagerError::Internal("the new worktree path is not valid UTF-8".into())
             })?
             .to_owned();
-        let identity = tokio::task::spawn_blocking({
-            let folder = folder.clone();
-            move || {
-                if let Some(snapshot) = snapshot {
-                    snapshot.restore(&folder).map_err(|error| {
+        // What brings the worktree back should its folder be removed, and what
+        // tells it from another one (ADR-264).
+        let accepted = tokio::task::spawn_blocking(move || {
+            let accept = || made.accept().map_err(ManagerError::InvalidRequest);
+            // Nothing is written into another checkout that took its place.
+            let accepted = accept();
+            match snapshot {
+                Some(snapshot) if accepted.is_ok() => {
+                    let copied = snapshot.restore(&made.path).map_err(|error| {
                         refused(
                             format!("the uncommitted changes could not be copied: {error}"),
                             "Use a new branch name, or commit the changes first.",
                         )
-                    })?;
+                    });
+                    (copied.and_then(|()| accept()), Some(snapshot))
                 }
-                git::linked_identity(&folder).ok_or_else(|| {
-                    ManagerError::Internal("the new worktree could not be read".into())
-                })
+                _ => (accepted, None),
             }
         })
         .await
-        .map_err(|error| ManagerError::Internal(error.to_string()))??;
+        .map_err(|error| ManagerError::Internal(error.to_string()))?;
+        guard.copied = accepted.1;
+        let (checkout, identity) = accepted.0?;
 
         // The gates a harness switch takes, in its order: no settings change
         // interleaves, and no send picks a session until the old one ended.
@@ -465,7 +539,7 @@ impl ThreadManager {
         let _settings = settings_lock.lock().await;
         let switch_lock = handle.lock().await.switch_lock.clone();
         let _switch = switch_lock.lock().await;
-        let ended = {
+        let (ended, target) = {
             let mut record = handle.lock().await;
             self.relocatable(&record, None)?;
             if record.meta.workspace_path != from
@@ -482,6 +556,8 @@ impl ThreadManager {
             record.meta.workspace_path = path.clone();
             record.meta.worktree = Some(worktree);
             record.meta.worktree_identity = Some(identity);
+            record.meta.checkout = Some(checkout);
+            record.meta.on_pull_request = foreign;
             // The old session belongs to the old folder, so it is not
             // resumed: the next one gets the history instead.
             record.meta.resume_id = None;
@@ -519,9 +595,11 @@ impl ThreadManager {
             let dying = std::mem::take(&mut record.dying_sessions)
                 .into_values()
                 .map(|dying| dying.session);
-            live.into_iter()
+            let ended = live
+                .into_iter()
                 .chain(dying)
-                .collect::<Vec<SharedSession>>()
+                .collect::<Vec<SharedSession>>();
+            (ended, Target::of(&record.meta))
         };
         drop(admission);
         for session in ended {
@@ -530,10 +608,14 @@ impl ThreadManager {
             }
         }
         // The project's own setup for a new worktree, as for a new thread.
-        if let Some(hook) = self.inner.worktree_hook.get().cloned() {
-            let thread_id = thread_id.clone();
+        // A stranger's code runs none.
+        if !foreign
+            && let Some(target) = target
+            && let Some(hook) = self.inner.worktree_hook.get().cloned()
+        {
+            let (inner, thread_id) = (Arc::clone(&self.inner), thread_id.clone());
             tokio::spawn(async move {
-                hook.worktree_created(&thread_id, &folder).await;
+                inner.run_worktree_setup(hook, &target, &thread_id).await;
             });
         }
         Ok(Relocated {
@@ -596,6 +678,12 @@ mod tests {
         assert_eq!(std::fs::read(dest.join("new")).unwrap(), [0, 255, 16]);
         assert!(!dest.join("gone").exists());
         assert!(!dest.join("private").exists());
+
+        // Taken out again, the worktree is as git made it.
+        let (_, snapshot) = inspect(top, UncommittedChanges::Copy).unwrap();
+        snapshot.unwrap().take_back(&dest).unwrap();
+        assert!(git::status(&dest, SNAPSHOT_LIMIT).unwrap().is_empty());
+        assert!(dest.join("gone").exists() && !dest.join("new").exists());
     }
 
     #[test]

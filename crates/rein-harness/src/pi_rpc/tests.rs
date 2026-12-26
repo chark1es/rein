@@ -461,6 +461,7 @@ done
             prompt_suggestions: None,
             effort_named: false,
             workspace: workspace.to_path_buf(),
+            foreign: false,
             model: "default".into(),
             runtime_mode: mode,
             reasoning_effort: None,

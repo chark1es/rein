@@ -1,4 +1,4 @@
-//! A browser on the computer itself (ADR-280).
+//! A browser on the computer itself (ADR-283).
 //!
 //! When no desktop app hosts agents' tabs ([`crate::browser`]), the daemon can
 //! run a Chromium of its own: a new, headless process on a private pipe, with

@@ -181,6 +181,17 @@ fn contains_cursor_query(data: &[u8]) -> bool {
     data.windows(4).any(|window| window == b"\x1b[6n")
 }
 
+/// The most chunks a viewer on a fast, distant link may leave unacknowledged.
+/// Below [`OUTPUT_RING_CAPACITY`], so a full window never costs a resync.
+const WINDOW_MAX_CHUNKS: usize = 64;
+
+/// The most bytes a viewer on a fast, distant link may leave unacknowledged.
+const WINDOW_MAX_BYTES: usize = 1024 * 1024;
+
+/// The longest a viewer's output may queue on its link. Every other frame on
+/// the socket waits behind it, and so does the terminal's next redraw.
+const WINDOW_MAX_QUEUE: Duration = Duration::from_millis(60);
+
 /// How long the shell is given to act on the closing hangup.
 ///
 /// The wait ends as soon as the shell exits; this bound only applies to a
@@ -383,8 +394,9 @@ impl Viewer {
                 self.record_snapshot_sent(snapshot.seq);
                 // The whole snapshot holds the window until the viewer acks
                 // it, so a viewer that keeps lagging cannot queue one large
-                // replay after another.
-                self.record_sent(snapshot.seq, CREDIT_MAX_BYTES as usize);
+                // replay after another. Its ack says nothing about the link:
+                // it also covers drawing up to 8 MiB.
+                lock(&self.credit).hold_window(snapshot.seq);
             }
             permit.send(Outbound::Binary(snapshot_part_frame(
                 stream_id, snapshot, offset, slice,
@@ -409,8 +421,7 @@ impl Viewer {
     /// other viewer that parsed that chunk also names.
     pub fn reset_credit(&self, seq: u64) {
         let mut credit = lock(&self.credit);
-        credit.outstanding.clear();
-        credit.bytes = 0;
+        credit.clear_window();
         credit.snapshot_at(seq);
         self.notify.notify_waiters();
     }
@@ -421,8 +432,7 @@ impl Viewer {
     /// reaches the outbound channel (see [`Viewer::record_snapshot_sent`]).
     pub fn begin_resync(&self) {
         let mut credit = lock(&self.credit);
-        credit.outstanding.clear();
-        credit.bytes = 0;
+        credit.clear_window();
         // The snapshot is sent as bytes and replaces what came before.
         lock(&self.lead).clear();
     }
@@ -444,16 +454,7 @@ impl Viewer {
     /// are the bytes this viewer's parser saw as output, and only a position
     /// it parsed that way is answerable without asking another viewer.
     pub fn record_sent(&self, seq: u64, bytes: usize) {
-        let mut credit = lock(&self.credit);
-        credit.sent_through = credit.sent_through.max(seq);
-        if seq > credit.snapshot_through {
-            credit.record_raw(seq);
-        }
-        if seq <= credit.acked_through {
-            return;
-        }
-        credit.outstanding.push_back((seq, bytes));
-        credit.bytes += bytes;
+        lock(&self.credit).record_sent(seq, bytes, Instant::now());
     }
 
     /// The latest output position actually sent to this viewer.
@@ -485,22 +486,7 @@ impl Viewer {
 
     /// Frees credit acknowledged by `up_to`.
     pub fn ack(&self, up_to: u64) {
-        let mut credit = lock(&self.credit);
-        // An ack can name output that was never sent: a stale or bogus
-        // acknowledgement must not mark later chunks free, because nothing
-        // would then account for their credit. Clamp it to the sent bound.
-        let up_to = up_to.min(credit.sent_through);
-        // Remember the position so a late record of the same chunk is skipped
-        // instead of holding credit that no future ack would free.
-        credit.acked_through = credit.acked_through.max(up_to);
-        while let Some((seq, bytes)) = credit.outstanding.front().copied() {
-            if seq > credit.acked_through {
-                break;
-            }
-            credit.outstanding.pop_front();
-            credit.bytes = credit.bytes.saturating_sub(bytes);
-        }
-        drop(credit);
+        lock(&self.credit).ack(up_to, Instant::now());
         self.notify.notify_waiters();
     }
 
@@ -517,24 +503,101 @@ impl Viewer {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
-                let credit = lock(&self.credit);
-                if credit.outstanding.len() < CREDIT_MAX_CHUNKS as usize
-                    && credit.bytes + bytes <= CREDIT_MAX_BYTES as usize
-                {
-                    return true;
-                }
+            if lock(&self.credit).fits(bytes) {
+                return true;
             }
             notified.await;
         }
     }
 }
 
+/// One chunk a viewer has not acknowledged.
+#[derive(Debug)]
+struct Sent {
+    seq: u64,
+    bytes: usize,
+    /// When it was sent and what was in flight then, itself included. `None`
+    /// for a snapshot, whose ack does not measure the link.
+    measure: Option<(Instant, InFlight)>,
+}
+
+/// How much is on its way to a viewer.
+#[derive(Clone, Copy, Debug)]
+struct InFlight {
+    chunks: usize,
+    bytes: usize,
+}
+
+/// How much one viewer may leave unacknowledged (ADR-258).
+///
+/// It starts at [`CREDIT_MAX_CHUNKS`] and [`CREDIT_MAX_BYTES`]. What was in
+/// flight when a chunk was sent, over the time until its ack, is a rate the
+/// link and the viewer carry. The window holds that rate for one round trip,
+/// which keeps a distant viewer's link busy, plus a queue of at most another
+/// round trip or [`WINDOW_MAX_QUEUE`]. A slow link's acks come late because
+/// its queue is long, so its window stays, or shrinks back, small.
+#[derive(Debug)]
+struct Window {
+    chunks: usize,
+    bytes: usize,
+    /// The shortest send-to-ack time since the link was last quiet.
+    round_trip: Option<Duration>,
+    /// When the last ack that measured the link arrived.
+    acked_at: Option<Instant>,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            chunks: CREDIT_MAX_CHUNKS as usize,
+            bytes: CREDIT_MAX_BYTES as usize,
+            round_trip: None,
+            acked_at: None,
+        }
+    }
+}
+
+impl Window {
+    /// Adjusts the window from the ack of a chunk sent `elapsed` ago with
+    /// `in_flight` on the way.
+    fn measured(&mut self, in_flight: InFlight, elapsed: Duration, now: Instant) {
+        // A clock too coarse to see a local ack still yields a rate.
+        let elapsed = elapsed.max(Duration::from_micros(1));
+        let round_trip = self.round_trip.map_or(elapsed, |best| best.min(elapsed));
+        self.round_trip = Some(round_trip);
+        self.acked_at = Some(now);
+        let hold = round_trip + round_trip.min(WINDOW_MAX_QUEUE);
+        let share = hold.as_secs_f64() / elapsed.as_secs_f64();
+        let adjust = |limit: usize, sent: usize, floor: usize, ceiling: usize| {
+            let carried = (sent as f64 * share).ceil() as usize;
+            let limit = if carried > sent {
+                limit.max(carried)
+            } else {
+                limit.min(carried)
+            };
+            limit.clamp(floor, ceiling)
+        };
+        self.chunks = adjust(
+            self.chunks,
+            in_flight.chunks,
+            CREDIT_MAX_CHUNKS as usize,
+            WINDOW_MAX_CHUNKS,
+        );
+        self.bytes = adjust(
+            self.bytes,
+            in_flight.bytes,
+            CREDIT_MAX_BYTES as usize,
+            WINDOW_MAX_BYTES,
+        );
+    }
+}
+
 /// Outstanding chunk credit for one viewer.
 #[derive(Debug, Default)]
 pub struct Credit {
-    outstanding: VecDeque<(u64, usize)>,
+    outstanding: VecDeque<Sent>,
     bytes: usize,
+    window: Window,
     /// Latest output position sent to this viewer.
     sent_through: u64,
     /// Last output position folded into a snapshot this viewer was handed.
@@ -570,6 +633,99 @@ pub struct Credit {
 const RAW_RANGES_MAX: usize = 32;
 
 impl Credit {
+    /// Forgets what is outstanding, and what was learnt about the link: a
+    /// snapshot replaces that output, and only a viewer that fell behind (or
+    /// just attached) gets one.
+    fn clear_window(&mut self) {
+        self.outstanding.clear();
+        self.bytes = 0;
+        self.window = Window::default();
+    }
+
+    /// Whether `bytes` more fit in the window.
+    ///
+    /// A window that has grown may be overshot by the last chunk: chunks of a
+    /// bulk stream are as large as the starting window, so one that grew by
+    /// less than a whole chunk would never carry two, nor grow further.
+    fn fits(&self, bytes: usize) -> bool {
+        let grown = self.window.bytes > CREDIT_MAX_BYTES as usize;
+        self.outstanding.len() < self.window.chunks
+            && (self.bytes + bytes <= self.window.bytes
+                || (grown && self.bytes < self.window.bytes))
+    }
+
+    /// See [`Viewer::record_sent`].
+    fn record_sent(&mut self, seq: u64, bytes: usize, now: Instant) {
+        self.sent_through = self.sent_through.max(seq);
+        if seq > self.snapshot_through {
+            self.record_raw(seq);
+        }
+        if seq <= self.acked_through {
+            return;
+        }
+        // The link can change while a terminal is quiet, so output after a
+        // pause measures it again.
+        if self.outstanding.is_empty()
+            && self
+                .window
+                .acked_at
+                .is_some_and(|acked| now.saturating_duration_since(acked) > WINDOW_MAX_QUEUE)
+        {
+            self.window = Window::default();
+        }
+        self.bytes += bytes;
+        let in_flight = InFlight {
+            chunks: self.outstanding.len() + 1,
+            bytes: self.bytes,
+        };
+        self.outstanding.push_back(Sent {
+            seq,
+            bytes,
+            measure: Some((now, in_flight)),
+        });
+    }
+
+    /// Fills the window with the snapshot at `seq` until it is acknowledged.
+    fn hold_window(&mut self, seq: u64) {
+        self.sent_through = self.sent_through.max(seq);
+        if seq <= self.acked_through {
+            return;
+        }
+        let bytes = self.window.bytes;
+        self.bytes += bytes;
+        self.outstanding.push_back(Sent {
+            seq,
+            bytes,
+            measure: None,
+        });
+    }
+
+    /// See [`Viewer::ack`].
+    fn ack(&mut self, up_to: u64, now: Instant) {
+        // An ack can name output that was never sent: a stale or bogus
+        // acknowledgement must not mark later chunks free, because nothing
+        // would then account for their credit. Clamp it to the sent bound.
+        let up_to = up_to.min(self.sent_through);
+        // Remember the position so a late record of the same chunk is skipped
+        // instead of holding credit that no future ack would free.
+        self.acked_through = self.acked_through.max(up_to);
+        // One ack can cover several chunks; the newest waited least for the
+        // viewer to get round to acknowledging, so it measures the link.
+        let mut newest = None;
+        while let Some(sent) = self.outstanding.front() {
+            if sent.seq > self.acked_through {
+                break;
+            }
+            self.bytes = self.bytes.saturating_sub(sent.bytes);
+            newest = sent.measure;
+            self.outstanding.pop_front();
+        }
+        if let Some((at, in_flight)) = newest {
+            let elapsed = now.saturating_duration_since(at);
+            self.window.measured(in_flight, elapsed, now);
+        }
+    }
+
     /// Applies a snapshot at `seq`: it becomes the latest position, and the
     /// parser restarts at the next raw chunk.
     ///
@@ -726,6 +882,12 @@ pub struct Session {
     /// Keep the terminal after its shell exits as long as a running one
     /// (a failed project action's output stays reachable, ADR-147).
     keep_exited: AtomicBool,
+    /// Runs one command rather than a shell a person types in (a project
+    /// action, ADR-147): while it lives, it is working.
+    command: bool,
+    /// The thread settled, so once nobody views the terminal it closes after
+    /// the short grace, unless somebody comes back to it first (ADR-258).
+    winding_down: AtomicBool,
     /// Finds the queries a program sends before any viewer attached (see
     /// [`Session::startup_replies`]).
     startup_queries: Mutex<StartupQueries>,
@@ -837,6 +999,8 @@ impl Session {
             unviewed_since: Mutex::new(Some(Instant::now())),
             exited: watch::Sender::new(None),
             keep_exited: AtomicBool::new(false),
+            command: false,
+            winding_down: AtomicBool::new(false),
             startup_queries: Mutex::new(StartupQueries::default()),
             viewed: AtomicBool::new(false),
             started: Instant::now(),
@@ -844,9 +1008,35 @@ impl Session {
         }
     }
 
+    /// Marks the session as one command's, before anything shares it.
+    pub(super) fn for_command(mut self) -> Self {
+        self.command = true;
+        self
+    }
+
     /// Terminal id.
     pub fn id(&self) -> &TerminalId {
         &self.id
+    }
+
+    /// The thread it was opened from.
+    pub fn thread_id(&self) -> Option<&ThreadId> {
+        self.thread_id.as_ref()
+    }
+
+    /// Where the shell started.
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    /// The executable that was spawned.
+    pub fn shell(&self) -> &str {
+        &self.shell
+    }
+
+    /// Whether it runs one command rather than a person's shell.
+    pub fn is_command(&self) -> bool {
+        self.command
     }
 
     /// Binary stream id used in the frame header.
@@ -1440,6 +1630,7 @@ impl Session {
         let previous = {
             let mut viewers = lock(&self.viewers);
             *lock(&self.unviewed_since) = None;
+            self.winding_down.store(false, Ordering::SeqCst);
             let previous = viewers.insert(
                 id,
                 ViewerEntry {
@@ -1614,6 +1805,10 @@ impl Session {
         if !lock(&self.viewers).contains_key(&viewer_id) {
             return Err(ViewerInputError::NotAttached);
         }
+        // Typing after the thread settled means the terminal is still wanted.
+        if matches!(reply, QueryReply::No) {
+            self.winding_down.store(false, Ordering::SeqCst);
+        }
         self.input.push(InputItem {
             source: InputSource::Viewer {
                 id: viewer_id,
@@ -1633,6 +1828,47 @@ impl Session {
     pub fn unviewed_for(&self, now: Instant) -> Option<Duration> {
         let _viewers = lock(&self.viewers);
         lock(&self.unviewed_since).map(|since| now.saturating_duration_since(since))
+    }
+
+    /// Notes that an unviewed terminal is still working at `now`, so its
+    /// grace starts over: what a long command printed stays as long after it
+    /// ends as if the person had just left (ADR-258).
+    pub(super) fn note_working(&self, now: Instant) {
+        let _viewers = lock(&self.viewers);
+        if let Some(since) = lock(&self.unviewed_since).as_mut() {
+            *since = now;
+            self.winding_down.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// The thread settled: see [`Session::winding_down`].
+    pub(super) fn wind_down(&self) {
+        self.winding_down.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the thread settled and nobody came back to the terminal since.
+    pub(super) fn is_winding_down(&self) -> bool {
+        self.winding_down.load(Ordering::SeqCst)
+    }
+
+    /// Whether the terminal's foreground belongs to a job of the shell rather
+    /// than to the shell at its prompt. Always `false` on Windows, which has
+    /// no foreground process group.
+    pub(super) fn foreground_job(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let Some(shell) = self.shell_pid else {
+                return false;
+            };
+            lock(&self.pty)
+                .as_ref()
+                .and_then(|pty| pty.process_group_leader())
+                .is_some_and(|leader| leader != shell)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     /// Resolves with the shell's exit once it is published.
@@ -2910,6 +3146,130 @@ mod tests {
         );
         viewer.ack(u64::from(CREDIT_MAX_CHUNKS));
         assert!(viewer.wait_for_credit(1).await);
+    }
+
+    /// Plays a program that writes `chunks` of `bytes`, one every `every`, to
+    /// a viewer whose acks arrive `round_trip` after a chunk was drawn, over a
+    /// link that carries `rate` bytes a second. Returns how late each chunk
+    /// left the daemon, and the window's peak in chunks.
+    fn play(
+        chunks: u64,
+        bytes: usize,
+        every: Duration,
+        round_trip: Duration,
+        rate: f64,
+    ) -> (Vec<Duration>, usize) {
+        let start = Instant::now();
+        let mut credit = Credit::default();
+        let mut acks: VecDeque<(Instant, u64)> = VecDeque::new();
+        let mut link_free = start;
+        let mut now = start;
+        let mut late = Vec::new();
+        let mut peak = 0;
+        for seq in 1..=chunks {
+            let written = start + every * (seq as u32);
+            now = now.max(written);
+            while acks.front().is_some_and(|(at, _)| *at <= now) || !credit.fits(bytes) {
+                let (at, acked) = acks.pop_front().expect("a full window has an ack due");
+                now = now.max(at);
+                credit.ack(acked, at);
+            }
+            credit.record_sent(seq, bytes, now);
+            peak = peak.max(credit.window.chunks);
+            link_free = link_free.max(now) + Duration::from_secs_f64(bytes as f64 / rate);
+            acks.push_back((link_free + round_trip, seq));
+            late.push(now - written);
+        }
+        (late, peak)
+    }
+
+    /// Sixty redraws a second at 200 ms: eight chunks in flight carry forty a
+    /// second, so a viewer fell seconds behind (t3code #62384).
+    #[test]
+    fn a_distant_viewer_keeps_up_with_a_program_that_redraws_often() {
+        let round_trip = Duration::from_millis(200);
+        let (late, _) = play(
+            1200,
+            2048,
+            Duration::from_micros(16_667),
+            round_trip,
+            10_000_000.0,
+        );
+        let worst = late.iter().max().expect("chunks were sent");
+        assert!(*worst < round_trip, "{worst:?} behind");
+        assert_eq!(late.last(), Some(&Duration::ZERO), "it caught up");
+    }
+
+    /// A bulk stream in 64 KiB chunks was held to one chunk a round trip.
+    #[test]
+    fn a_distant_viewer_gets_a_bulk_stream_at_more_than_one_chunk_a_round_trip() {
+        let (late, _) = play(
+            200,
+            OUTPUT_CHUNK_BYTES,
+            Duration::from_millis(20),
+            Duration::from_millis(200),
+            20_000_000.0,
+        );
+        // One chunk a round trip would end 36 seconds behind.
+        let last = late.last().expect("chunks were sent");
+        assert!(*last < Duration::from_secs(1), "{last:?} behind");
+    }
+
+    /// A slow link's acks are late because its queue is long, and more in
+    /// flight would only make every redraw later.
+    #[test]
+    fn a_slow_link_does_not_grow_its_window() {
+        let (_, peak) = play(
+            400,
+            4096,
+            Duration::from_millis(1),
+            Duration::from_millis(40),
+            50_000.0,
+        );
+        assert!(
+            peak <= CREDIT_MAX_CHUNKS as usize * 2,
+            "grew to {peak} chunks"
+        );
+    }
+
+    #[test]
+    fn a_window_is_bounded_and_starts_over_after_a_pause_or_a_snapshot() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let grow = |credit: &mut Credit, first: u64| {
+            let mut seq = first;
+            let mut now = start + ms(first);
+            for _ in 0..12 {
+                while credit.fits(16 * 1024) {
+                    credit.record_sent(seq, 16 * 1024, now);
+                    seq += 1;
+                }
+                now += ms(10);
+                credit.ack(seq - 1, now);
+            }
+            (seq, now)
+        };
+        let mut credit = Credit::default();
+        let (seq, now) = grow(&mut credit, 1);
+        assert_eq!(credit.window.chunks, WINDOW_MAX_CHUNKS);
+        assert_eq!(credit.window.bytes, WINDOW_MAX_BYTES);
+
+        // The next output after a quiet spell measures the link again.
+        credit.record_sent(seq, 1, now + ms(100));
+        assert_eq!(credit.window.chunks, CREDIT_MAX_CHUNKS as usize);
+        assert_eq!(credit.window.bytes, CREDIT_MAX_BYTES as usize);
+
+        // A viewer that fell behind starts over, and the snapshot fills the
+        // whole window until its ack, which does not measure the link.
+        let mut credit = Credit::default();
+        let (seq, now) = grow(&mut credit, 1);
+        credit.clear_window();
+        credit.snapshot_at(seq);
+        credit.hold_window(seq);
+        assert!(!credit.fits(1));
+        credit.ack(seq, now + ms(3000));
+        assert!(credit.fits(CREDIT_MAX_BYTES as usize));
+        assert_eq!(credit.window.round_trip, None);
     }
 
     #[tokio::test]

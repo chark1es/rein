@@ -39,10 +39,21 @@ pub const TOOL_NAMES: &[&str] = &[
     "device_list",
     "device_open",
     "device_close",
+    "device_start",
     "device_screenshot",
     "device_tap",
     "device_swipe",
     "device_type",
+    "device_press",
+];
+
+/// The keys `device_press` sends, by the names it takes.
+const KEYS: &[(&str, DeviceKey)] = &[
+    ("back", DeviceKey::Back),
+    ("home", DeviceKey::Home),
+    ("recents", DeviceKey::Recents),
+    ("enter", DeviceKey::Enter),
+    ("backspace", DeviceKey::Delete),
 ];
 
 fn definition(name: &str, description: &str, schema: Value, read_only: bool) -> ToolDefinition {
@@ -88,6 +99,17 @@ fn definitions() -> Vec<ToolDefinition> {
         definition(
             "device_open",
             "Open a device for this thread: starts it if it is off (a cloud device that is billed usually has to be started by the person), shows it in the person's Device panel and returns a command that launches apps, opens deep links, reads the screen's elements and drives them on that device.",
+            json!({
+                "type": "object",
+                "properties": {"device_id": device_id_schema(), "host_id": host_id_schema()},
+                "required": ["device_id"],
+                "additionalProperties": false
+            }),
+            false,
+        ),
+        definition(
+            "device_start",
+            "Start an Android emulator or iOS Simulator that is off, and wait until it has booted (up to three minutes). Returns the id to use from then on: an emulator listed as avd:<name> gets a new one, like emulator-5554. One that already runs is left as it is.",
             json!({
                 "type": "object",
                 "properties": {"device_id": device_id_schema(), "host_id": host_id_schema()},
@@ -168,6 +190,21 @@ fn definitions() -> Vec<ToolDefinition> {
                     "submit": {"type": "boolean", "default": false}
                 },
                 "required": ["device_id", "text"],
+                "additionalProperties": false
+            }),
+            false,
+        ),
+        definition(
+            "device_press",
+            "Press a key on a running Android device: back, home, recents (the recent apps), enter or backspace.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "device_id": device_id_schema(),
+                    "host_id": host_id_schema(),
+                    "key": {"type": "string", "enum": KEYS.iter().map(|(name, _)| *name).collect::<Vec<_>>()}
+                },
+                "required": ["device_id", "key"],
                 "additionalProperties": false
             }),
             false,
@@ -502,6 +539,19 @@ impl ToolProvider for DeviceToolsProvider {
                     format!("Closed {closed}. It is still running.")
                 }))
             }
+            "device_start" => {
+                let device = device_id(&arguments)?;
+                let running = tokio::select! {
+                    running = self.service.start_and_wait(&device, InputOrigin::Agent) => {
+                        running.map_err(proto_error)?
+                    }
+                    () = context.cancel.cancelled() => return Err(ToolError::cancelled()),
+                };
+                Ok(CallToolResult::text(format!(
+                    "{} ({}) is running.",
+                    running.id, running.name
+                )))
+            }
             "device_screenshot" => {
                 let device = device_id(&arguments)?;
                 let device = device.as_str();
@@ -614,6 +664,22 @@ impl ToolProvider for DeviceToolsProvider {
                         .map_err(proto_error)?;
                 }
                 Ok(CallToolResult::text("Typed."))
+            }
+            "device_press" => {
+                let device = device_id(&arguments)?;
+                let name = string(&arguments, "key")?;
+                let key = KEYS
+                    .iter()
+                    .find(|(known, _)| *known == name)
+                    .map(|(_, key)| *key)
+                    .ok_or_else(|| {
+                        ToolError::invalid("`key` must be back, home, recents, enter or backspace")
+                    })?;
+                self.service
+                    .input(&device, DeviceInput::Key { key }, InputOrigin::Agent)
+                    .await
+                    .map_err(proto_error)?;
+                Ok(CallToolResult::text("Pressed."))
             }
             _ => unreachable!("checked against TOOL_NAMES"),
         }

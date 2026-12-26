@@ -248,7 +248,10 @@ async function main() {
     await page.getByRole("button", { name: "Comment", exact: true }).click();
     await page.getByText(body).waitFor({ timeout: 20_000 });
 
-    // Hand the PR to the thread's agent.
+    // Hand the PR to the thread's agent. The thread is on `main` and the PR on
+    // another branch, so nothing is assumed: the person picks it.
+    await page.getByRole("combobox", { name: /^Agent thread/ }).click();
+    await page.getByRole("option").first().click();
     await page.getByRole("button", { name: "Hand PR to agent" }).click();
     await page.getByText(new RegExp(`Handed #${prNumber} to`)).waitFor({ timeout: 20_000 });
 

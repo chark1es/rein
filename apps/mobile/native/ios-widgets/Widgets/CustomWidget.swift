@@ -84,7 +84,7 @@ struct HomeWidgetProvider: AppIntentTimelineProvider {
   }
 }
 
-/// A widget an agent keeps, on the home screen only (ADR-260). It has no
+/// A widget an agent keeps, on the home screen only (ADR-276). It has no
 /// Lock Screen family, and its content is hidden wherever iOS shows
 /// home-screen widgets on a locked phone.
 @available(iOS 17.0, *)

@@ -22,6 +22,9 @@ tauri-build = { version = "2.8.1", features = [] }
 [dependencies]
 dirs = "7.0.0"
 getrandom = "0.3.4"
+# Whether two names are one file on a disk that ignores case or how an accent
+# is written (ADR-259); already in the tree through url.
+icu_normalizer = { version = "2.1.1", default-features = false, features = ["compiled_data"] }
 keyring = { version = "4.2.0", features = ["v1"] }
 # Window capture encodes Windows' pixels to PNG (ADR-154).
 png = "0.18.1"
@@ -73,8 +76,9 @@ tauri-plugin-global-shortcut = "2.4.1"
 libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
-# Browser tab screenshots (ADR-148): WebView2's CapturePreview, through the
-# same webview2-com and windows versions wry uses. Window capture's app text
+# Browser tab screenshots (ADR-148) and find on page (ADR-271): WebView2's
+# CapturePreview and Find, through the same webview2-com and windows versions
+# wry uses. Window capture's app text
 # (ADR-154): UI Automation is COM, which windows-sys does not wrap.
 webview2-com = "0.39.1"
 windows = { version = "0.62.2", features = [
@@ -88,6 +92,9 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    # Whose process listens on the daemon's port (ADR-261).
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     # SSH: each `ssh` and its helpers in a job that ends with it (ssh/process.rs).
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -154,6 +161,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
+    "NSBundle",
     "NSData",
     "NSDictionary",
     "NSError",
@@ -162,11 +170,14 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSString",
     "NSUserDefaults",
 ] }
-# Browser tab screenshots (ADR-148), and an agent's page's dialogs (ADR-251).
+# Browser tab screenshots (ADR-148), an agent's page's dialogs (ADR-275) and
+# find on page (ADR-271).
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",
     "objc2-app-kit",
+    "WKFindConfiguration",
+    "WKFindResult",
     "WKFrameInfo",
     "WKSnapshotConfiguration",
     "WKUIDelegate",

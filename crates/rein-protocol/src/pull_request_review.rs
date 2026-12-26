@@ -118,7 +118,7 @@ pub struct ForgeReviewer {
 /// What a review decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
-pub enum ForgeReviewVerdict {
+pub enum ForgeDraftReviewVerdict {
     /// Feedback without a decision.
     Comment,
     /// Approves the reviewed commit.
@@ -148,7 +148,7 @@ pub struct ForgePrReviewTools {
     /// Labels can be added and removed.
     pub can_label: bool,
     /// The verdicts a review can carry. Empty when no review can be submitted.
-    pub verdicts: Vec<ForgeReviewVerdict>,
+    pub verdicts: Vec<ForgeDraftReviewVerdict>,
     /// Threads that are open and can be resolved.
     pub resolvable_threads: Vec<String>,
     /// Threads that are resolved and can be reopened.
@@ -247,7 +247,7 @@ pub enum ForgePrWrite {
     /// Submit a review with its line comments.
     SubmitReview {
         /// The decision.
-        verdict: ForgeReviewVerdict,
+        verdict: ForgeDraftReviewVerdict,
         /// Summary shown with the line comments.
         body: String,
         /// Line comments.

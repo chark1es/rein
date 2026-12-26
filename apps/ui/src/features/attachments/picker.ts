@@ -51,16 +51,3 @@ export async function pickWithDesktop(): Promise<File[] | null> {
     (file) => new File([file.bytes], file.name, { type: file.mime || "application/octet-stream" }),
   );
 }
-
-/** `accept` for the fallback input: images plus the text formats models read. */
-export const FILE_ACCEPT = [
-  "image/*",
-  "application/pdf",
-  "text/plain",
-  "text/markdown",
-  "text/csv",
-  "application/json",
-  ".log",
-  ".diff",
-  ".patch",
-].join(",");

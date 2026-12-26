@@ -8,7 +8,7 @@ import { pushToast } from "@/lib/toast";
 import { speakableText, spokenLanguage, spokenPieces } from "./speakable";
 
 /**
- * Reads a reply aloud with the device's own speech synthesis (ADR-276).
+ * Reads a reply aloud with the device's own speech synthesis (ADR-282).
  *
  * One reply is read at a time. It stops when the person presses the button
  * again, opens another thread, starts dictating or closes the page. The

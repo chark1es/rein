@@ -54,12 +54,15 @@ If you sign in to the rein service, the relay keeps the following:
   identifiers and counts, not your prompts, files or terminal output.
 - **Phone alerts (only if you turn them on).** If you turn on Device
   notifications on your phone and turn on alerts on your computer, we store your
-  phone's push token, its platform, the app's package name and version. When an
+  phone's push token, its platform, the app's package name and version, and
+  whether you muted alerts for finished turns and can have old ones removed. When an
   agent finishes, fails, needs approval, asks a question, or (on Android)
   starts working, your computer sends us a short record: the thread's title, the
   project's folder name, the state, and an id. We pass the title, project name
   and state to Apple or Google to show the alert, with the thread's id and your
-  computer's rein id so a tap opens it on the right computer, and keep only the
+  computer's rein id so a tap opens it on the right computer. Google also gets the
+  time it happened. For a finished turn you muted, Google gets only those two ids and
+  the time, so an Android phone can remove the thread's old notification. We keep only the
   thread id and its latest state, so the same event never alerts twice. When
   a new device signs in to your account, we alert your other phones with its
   name, kind and, if you require approval, its approval code. Each alert is

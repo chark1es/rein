@@ -8,7 +8,7 @@
 //! exactly what the person saw, or none. As after any push, git then notes the
 //! new commits in the checkout's remote-tracking branches.
 //!
-//! This is the one place rein forces a push (ADR-272).
+//! This is the one place rein forces a push (ADR-281).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

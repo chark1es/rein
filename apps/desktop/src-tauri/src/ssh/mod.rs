@@ -23,6 +23,7 @@ pub mod process;
 pub mod runner;
 pub mod session;
 pub mod store;
+pub mod suggest;
 pub mod target;
 pub mod wake;
 
@@ -778,6 +779,22 @@ pub async fn ssh_pair_again(
             forward.reconnect();
         }
         Ok(offer.uri)
+    })
+    .await
+}
+
+/// Hosts the person's SSH config names and this app has not added, for the
+/// form to suggest (ADR-271). Only reads files: nothing is run or dialled.
+#[tauri::command]
+pub async fn ssh_suggestions(app: AppHandle) -> Result<Vec<String>, Failure> {
+    blocking(move || {
+        let added: Vec<String> = load_store(&app)
+            .into_iter()
+            .map(|computer| computer.target)
+            .collect();
+        Ok(dirs::home_dir()
+            .map(|home| suggest::hosts(&home, &added))
+            .unwrap_or_default())
     })
     .await
 }

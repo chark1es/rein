@@ -1,5 +1,5 @@
 //! `rein__html_preview` and `rein__html_render`: an agent's own page, checked
-//! and then shown in its thread (ADR-270).
+//! and then shown in its thread (ADR-277).
 //!
 //! `html_preview` draws the page in a headless browser on this computer and
 //! gives the agent a picture, the content's size and the console.

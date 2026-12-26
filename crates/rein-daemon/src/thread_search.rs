@@ -11,8 +11,8 @@
 //! answer then carries the sequence to continue from, so a journal of any size
 //! costs one bounded read per request.
 //!
-//! Messages of a turn that editing an earlier prompt removed are never found:
-//! they are not in the thread any more, and may be a secret someone took back.
+//! A message a rewind removed is never a hit (ADR-263): it is gone from the
+//! thread, and the text edited away may be a secret someone took back.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -265,10 +265,11 @@ pub async fn search(
     // Pull requests come on top of `limit`: they never use up the room a
     // message search needs, so a continued search can always go on.
     let mut found = 0usize;
-    // Read once per thread, and only for a thread with a matching message.
-    let mut removed: HashMap<ThreadId, HashSet<TurnId>> = HashMap::new();
     let mut cursor = before_seq;
     let mut scanned = 0usize;
+    // The turns rewinds removed from each thread a message matched in, read
+    // once per thread.
+    let mut removed: HashMap<ThreadId, HashSet<TurnId>> = HashMap::new();
     loop {
         if found >= limit || scanned >= MAX_SCANNED_MESSAGES {
             // Older messages may still match.
@@ -290,15 +291,15 @@ pub async fn search(
             {
                 continue;
             }
-            let removed = match removed.entry(message.thread_id.clone()) {
+            let rewound = match removed.entry(message.thread_id.clone()) {
                 Entry::Occupied(known) => known.into_mut(),
-                Entry::Vacant(unread) => {
-                    unread.insert(journal.removed_turns(&message.thread_id).await?)
+                Entry::Vacant(unknown) => {
+                    unknown.insert(journal.removed_turns(&message.thread_id).await?)
                 }
             };
-            // Before the thread counts as seen: an older message it kept may
-            // still match.
-            if removed.contains(&message.turn_id) {
+            // Before the thread counts as seen: an older message still in the
+            // thread can be its hit instead.
+            if rewound.contains(&message.turn_id) {
                 continue;
             }
             seen.insert(message.thread_id.clone());
@@ -436,16 +437,6 @@ mod tests {
             }
         }
 
-        fn rewound(before_item_id: &str) -> Event {
-            Event::ThreadRewound {
-                thread_id: ThreadId::new("th"),
-                before_item_id: before_item_id.to_owned(),
-                files_restored: false,
-                restore_id: None,
-                at: Utc::now(),
-            }
-        }
-
         /// The snippet a search of thread `th` answers, if it finds one.
         async fn hit(journal: &SqliteJournal, query: &str, before: Option<u64>) -> Option<String> {
             let page = search(journal, &visible(&["th"]), query, before, None)
@@ -552,6 +543,100 @@ mod tests {
             assert!(phrase.hits.is_empty());
         }
 
+        /// A turn of its own: the person's prompt, its start, and a reply.
+        fn turn(thread: &str, id: &str, prompt: &str, reply: &str) -> Vec<Event> {
+            let turn_id = TurnId::new(id);
+            let item = |item_id: String, role: MessageRole, text: &str| Event::ItemCompleted {
+                thread_id: ThreadId::new(thread),
+                turn_id: turn_id.clone(),
+                item: Item::Message {
+                    item_id,
+                    role,
+                    text: text.to_owned(),
+                    attachments: Vec::new(),
+                },
+                at: None,
+            };
+            vec![
+                item(format!("{id}_prompt"), MessageRole::User, prompt),
+                Event::TurnStarted {
+                    thread_id: ThreadId::new(thread),
+                    turn_id: turn_id.clone(),
+                    started_at: Utc::now(),
+                    harness: None,
+                },
+                item(format!("{id}_reply"), MessageRole::Assistant, reply),
+            ]
+        }
+
+        fn rewound(thread: &str, before: &str) -> Event {
+            Event::ThreadRewound {
+                thread_id: ThreadId::new(thread),
+                before_item_id: before.into(),
+                files_restored: false,
+                restore_id: None,
+                at: Utc::now(),
+            }
+        }
+
+        /// ADR-263: text an edit removed is not found or shown, with the
+        /// rewind index and before the background pass has built it.
+        #[tokio::test]
+        async fn a_rewound_message_is_never_a_hit() {
+            let journal = SqliteJournal::in_memory().await.unwrap();
+            append(
+                &journal,
+                "th_r",
+                turn("th_r", "t1", "alpha question", "alpha answer"),
+            )
+            .await;
+            // Queued while t1 still ran: its prompt comes before t1's last
+            // words, which stay when it is rewound away.
+            let mut second = turn("th_r", "t2", "hunter2 token", "saw hunter2");
+            let start = second.split_off(1);
+            append(&journal, "th_r", second).await;
+            let mut late = message("th_r", MessageRole::Assistant, "alpha postscript");
+            if let Event::ItemCompleted { turn_id, .. } = &mut late {
+                *turn_id = TurnId::new("t1");
+            }
+            append(&journal, "th_r", vec![late]).await;
+            append(&journal, "th_r", start).await;
+            append(&journal, "th_r", vec![rewound("th_r", "t2_prompt")]).await;
+            let all = visible(&["th_r"]);
+            let found = |query: &'static str| {
+                let (journal, all) = (&journal, &all);
+                async move {
+                    search(journal, all, query, None, None)
+                        .await
+                        .unwrap()
+                        .hits
+                        .into_iter()
+                        .map(|hit| hit.snippet)
+                        .collect::<Vec<_>>()
+                }
+            };
+            for indexed in [false, true] {
+                if indexed {
+                    journal.ensure_rewind_index().await.unwrap();
+                }
+                assert!(found("hunter2").await.is_empty(), "indexed: {indexed}");
+                assert_eq!(found("alpha").await, ["alpha postscript"]);
+            }
+
+            // Sent again it is found, until an earlier prompt is rewound: the
+            // second cut takes this turn and the first one with it.
+            append(
+                &journal,
+                "th_r",
+                turn("th_r", "t3", "hunter2 again", "beta answer"),
+            )
+            .await;
+            assert_eq!(found("hunter2").await, ["hunter2 again"]);
+            append(&journal, "th_r", vec![rewound("th_r", "t1_prompt")]).await;
+            assert!(found("hunter2").await.is_empty());
+            assert!(found("alpha").await.is_empty());
+        }
+
         #[tokio::test]
         async fn never_finds_a_message_that_was_edited_away() {
             let journal = SqliteJournal::in_memory().await.unwrap();
@@ -575,7 +660,7 @@ mod tests {
                 &journal,
                 "th",
                 vec![
-                    rewound("u2"),
+                    rewound("th", "u2"),
                     // A row that arrives late does not bring its turn back.
                     said("t2", "late", MessageRole::Assistant, "hunter2 again"),
                 ],
@@ -604,7 +689,7 @@ mod tests {
                 hit(&journal, "deploy", None).await.as_deref(),
                 Some("deploy with a vault")
             );
-            append(&journal, "th", vec![rewound("u3")]).await;
+            append(&journal, "th", vec![rewound("th", "u3")]).await;
             assert_eq!(removed(&journal).await, ["t2", "t3"]);
             assert_eq!(hit(&journal, "vault", None).await, None);
         }
@@ -623,7 +708,7 @@ mod tests {
                     replied("t1", "kept walrus"),
                     started("t2"),
                     replied("t2", "zebra done"),
-                    rewound("u2"),
+                    rewound("th", "u2"),
                 ],
             )
             .await;
@@ -651,7 +736,7 @@ mod tests {
                     // The agent went on by itself.
                     started("t4"),
                     replied("t4", "zebra done"),
-                    rewound("u3"),
+                    rewound("th", "u3"),
                 ],
             )
             .await;

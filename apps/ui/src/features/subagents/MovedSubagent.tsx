@@ -1,5 +1,5 @@
 /**
- * A subagent that finished before its thread moved to this computer (ADR-265).
+ * A subagent that finished before its thread moved to this computer (ADR-279).
  *
  * The record is read-only: its own conversation stayed on the computer it ran
  * on. So this says where its work is and shows the report the thread brought.

@@ -1,11 +1,15 @@
 //! Tailscale detection.
 //!
-//! Tailscale is optional: when it is installed and up, the daemon binds its
-//! secure listener on the tailnet address and advertises that address ahead of
-//! the relay. Detection is best-effort and never blocks startup; a missing or
-//! failing `tailscale` binary simply means "off". `tailscale status --json` is
-//! preferred because it also names the node, and `tailscale ip -4` is the
-//! fallback for older CLIs.
+//! Tailscale is optional: while it is up, the daemon binds its secure listener
+//! on the tailnet address and advertises that address ahead of the relay (see
+//! [`super::tailnet`]). Detection is best-effort: "not found" simply means
+//! "off".
+//!
+//! The interface list answers first: it needs no `tailscale` command, which
+//! the macOS app does not install. The CLI is asked only when no interface has
+//! Tailscale's IPv6 range (IPv6 is off on this computer). `tailscale status
+//! --json` is preferred because it also names the node, and `tailscale ip -4`
+//! is the fallback for older CLIs.
 //!
 //! The CLI talks to `tailscaled`, which can wedge; the whole detection shares
 //! one [`DETECT_TIMEOUT`] and a child that outlives it is killed, so a stuck
@@ -18,6 +22,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+
+use super::network::{Interface, enumerate_interfaces};
 
 /// How the daemon should treat Tailscale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,6 +86,9 @@ pub fn detect() -> Option<TailscaleStatus> {
 
 /// The tailnet IPv4 address, when Tailscale is up.
 pub fn tailnet_ip() -> Option<IpAddr> {
+    if let Some(ip) = interface_ip(&enumerate_interfaces()) {
+        return Some(ip);
+    }
     let status = detect()?;
     status
         .usable()
@@ -90,6 +99,27 @@ pub fn tailnet_ip() -> Option<IpAddr> {
 /// [`tailnet_ip`] without blocking the async runtime.
 pub async fn tailnet_ip_async() -> Option<IpAddr> {
     tokio::task::spawn_blocking(tailnet_ip).await.ok().flatten()
+}
+
+/// The tailnet IPv4 address in the interface list.
+///
+/// Tailscale's interface is the one with an address in its own IPv6 range,
+/// `fd7a:115c:a1e0::/48`. The IPv4 range `100.64.0.0/10` alone proves nothing:
+/// Cloudflare WARP and carrier-grade NAT use it too.
+fn interface_ip(interfaces: &[(Interface, IpAddr)]) -> Option<IpAddr> {
+    let is_tailscale = |name: &str| {
+        interfaces.iter().any(|(interface, ip)| {
+            interface.name == name
+                && matches!(ip, IpAddr::V6(ip) if ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0])
+        })
+    };
+    interfaces
+        .iter()
+        .find(|(interface, ip)| {
+            matches!(ip, IpAddr::V4(ip) if ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+                && is_tailscale(&interface.name)
+        })
+        .map(|(_, ip)| *ip)
 }
 
 /// Runs `tailscale status --json` and parses the self node.
@@ -153,7 +183,13 @@ fn ip_command(deadline: Instant) -> Option<TailscaleStatus> {
 }
 
 fn run(args: &[&str], deadline: Instant) -> Option<String> {
-    ["tailscale", "tailscale.exe"]
+    // The macOS app carries its CLI inside and puts nothing on `PATH`.
+    const BINARIES: [&str; 3] = [
+        "tailscale",
+        "tailscale.exe",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ];
+    BINARIES
         .into_iter()
         .find_map(|binary| run_until(Path::new(binary), args, deadline))
 }
@@ -252,6 +288,36 @@ mod tests {
             "the test process could not run /bin/sh, so `None` below would be a spawn failure"
         );
         run_until(shell, args, Instant::now() + budget)
+    }
+
+    #[test]
+    fn the_interface_list_tells_tailscale_from_other_networks() {
+        let on = |name: &str, address: &str| {
+            let interface = Interface {
+                name: name.to_owned(),
+                ..Interface::default()
+            };
+            (interface, address.parse::<IpAddr>().unwrap())
+        };
+        let lan = on("en0", "192.168.1.20");
+        let warp = [
+            on("CloudflareWARP", "100.96.0.7"),
+            on("CloudflareWARP", "2606:4700:110:8a36::1"),
+        ];
+        let carrier = on("wwan0", "100.72.3.4");
+        let found = Some("100.64.1.5".parse().unwrap());
+        for name in ["tailscale0", "Tailscale", "utun4"] {
+            let mut interfaces = vec![lan.clone(), carrier.clone()];
+            interfaces.extend(warp.clone());
+            assert_eq!(interface_ip(&interfaces), None);
+            interfaces.push(on(name, "100.64.1.5"));
+            assert_eq!(interface_ip(&interfaces), None, "IPv4 alone proves nothing");
+            interfaces.push(on(name, "fd7a:115c:a1e0::5"));
+            assert_eq!(interface_ip(&interfaces), found, "{name}");
+        }
+        // Another private IPv6 range is not Tailscale's.
+        let other = [on("wg0", "100.64.1.5"), on("wg0", "fd7a:115c:a1e1::5")];
+        assert_eq!(interface_ip(&other), None);
     }
 
     #[test]

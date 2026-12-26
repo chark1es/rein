@@ -32,7 +32,7 @@ use crate::common::{
     map_commit_gh_like, optional_text, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
-use crate::http::{MAX_BODY_BYTES, encode_path_segment, redact};
+use crate::http::{MAX_BODY_BYTES, after_sending, encode_path_segment, redact};
 use crate::paging::{PageCursors, PageSource, PageStyle, all_pages, with_query};
 use crate::{Forge, ForgeViewer, PrPage};
 
@@ -271,20 +271,24 @@ impl CursorOriginClient {
         };
         let _slot = self.slot().await?;
         self.check_account(method).await?;
-        let printed = self.run(&args, input).await?;
+        // A write the CLI did not confirm may have gone through.
+        let unconfirmed = |error| after_sending(method != "GET", error);
+        let printed = self.run(&args, input).await.map_err(unconfirmed)?;
         if !printed.success {
             let error = refusal(&String::from_utf8_lossy(&printed.stderr));
             if matches!(error, ForgeError::Unauthorized { .. }) {
                 // The next request asks again who is signed in.
                 *self.identity.lock().unwrap_or_else(PoisonError::into_inner) = None;
             }
-            return Err(error);
+            return Err(unconfirmed(error));
         }
         if printed.stdout.iter().all(u8::is_ascii_whitespace) {
             return Ok(Value::Null);
         }
         serde_json::from_slice(&printed.stdout).map_err(|error| {
-            ForgeError::Parse(format!("the Origin CLI printed a non-JSON body: {error}"))
+            unconfirmed(ForgeError::Parse(format!(
+                "the Origin CLI printed a non-JSON body: {error}"
+            )))
         })
     }
 
@@ -778,7 +782,9 @@ impl Forge for CursorOriginClient {
     ) -> Result<ForgePullRequest> {
         tokio::time::timeout(budget, self.open_pr(repo, request))
             .await
-            .map_err(|_| ForgeError::Network("the Origin CLI did not answer in time".into()))?
+            .map_err(|_| {
+                ForgeError::Unanswered("the Origin CLI did not answer in time".into())
+            })?
     }
 }
 

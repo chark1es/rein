@@ -3,7 +3,7 @@
 A project is one folder. Work often needs more than one: an API and its web client, or a repository
 and a folder of designs. You can list those on the project, and its threads can use them. The design
 is recorded in
-[ADR-261](decisions.md#adr-261-a-project-can-span-several-folders-and-a-thread-owns-a-checkout-of-each).
+[ADR-278](decisions.md#adr-278-a-project-can-span-several-folders-and-a-thread-owns-a-checkout-of-each).
 
 ## Setting them up
 

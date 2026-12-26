@@ -15,7 +15,7 @@ import { worktreeSettingsResource } from "./worktreeStore";
 const MAX_INSTRUCTIONS = 1_000;
 
 const NAMING_FIELD: FieldSpec<WorktreeSettings> = {
-  // A daemon from before ADR-262 leaves it out, and is named beside the field.
+  // A daemon from before ADR-280 leaves it out, and is named beside the field.
   present: (value) => value.naming !== undefined,
 };
 
@@ -27,7 +27,7 @@ const STYLE_FIELD: FieldSpec<WorktreeSettings> = {
 };
 
 /**
- * How generated branch names go beyond the fixed prefix (ADR-262): a prefix
+ * How generated branch names go beyond the fixed prefix (ADR-280): a prefix
  * for the kind of work, and the person's own rules, which ask a model.
  */
 export function BranchNamingSettings() {

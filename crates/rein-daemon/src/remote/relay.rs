@@ -1141,6 +1141,8 @@ struct RelayContext {
     dialer: Arc<RelayDialer>,
     /// The wall clock a wake from sleep is measured against (ADR-204).
     wall_clock: WallClock,
+    /// A random number in `[0, 1)` that spreads out a reconnect; tests fix it.
+    jitter: fn() -> f64,
 }
 
 /// One upgraded relay socket.
@@ -1392,6 +1394,7 @@ pub async fn run_relay(
         registry,
         dialer,
         wall_clock: Arc::new(SystemTime::now),
+        jitter: rand::random::<f64>,
     };
     supervise(&context, &WebSocketDial).await;
 }
@@ -1481,7 +1484,7 @@ async fn supervise(context: &RelayContext, dial: &dyn RelayDial) {
                 last_error = Some((reason, status));
             }
         }
-        let delay = backoff.next_delay(end, connected_for, rand::random::<f64>());
+        let delay = backoff.next_delay(end, connected_for, (context.jitter)());
         dialer.set_status(connecting(
             &connect_url,
             last_error,
@@ -1684,6 +1687,7 @@ async fn serve_socket(
         registry,
         dialer,
         wall_clock,
+        jitter: _,
     } = context;
     tracing::info!(machine = ?client.machine_id(), "relay connected");
     let (mut sink, mut stream) = socket.split();
@@ -3891,6 +3895,7 @@ mod tests {
                     wall_clock: Arc::new(move || {
                         *read.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                     }),
+                    jitter: || 0.5,
                 }),
                 dir,
                 _daemon_dir: daemon_dir,
@@ -3916,6 +3921,20 @@ mod tests {
         fn status(&self) -> RelayLinkStatus {
             self.context.dialer.status()
         }
+    }
+
+    /// Checks that a relay that went silent `waited` ago was redialled when it
+    /// should: after the silence limit and the first backoff, whose jitter
+    /// [`Harness`] fixes. Only the paused clock counts here, however busy the
+    /// computer is, and it moves in whole milliseconds of tokio's timers: each
+    /// of the two waits ends on the first one at or after its deadline.
+    fn assert_redialled_after_silence(waited: Duration) {
+        let due = SILENCE_LIMIT + MIN_BACKOFF.mul_f64(0.75);
+        let ticks = Duration::from_millis(2);
+        assert!(
+            waited >= due && waited <= due + ticks,
+            "redialled after {waited:?}, due after {due:?}"
+        );
     }
 
     /// Waits (in virtual time) for the next socket the connector dials.
@@ -4162,11 +4181,7 @@ mod tests {
         let connected = tokio::time::Instant::now();
         // The relay never answers again: a half-open socket.
         let _second = next_socket(&mut servers, Duration::from_secs(60)).await;
-        let waited = connected.elapsed();
-        assert!(
-            waited >= SILENCE_LIMIT && waited <= SILENCE_LIMIT + MIN_BACKOFF,
-            "redialled after {waited:?}"
-        );
+        assert_redialled_after_silence(connected.elapsed());
         assert_eq!(dial.dials(), 2);
         drop(first);
         task.abort();
@@ -4913,11 +4928,8 @@ mod tests {
         read_hello(&mut relay).await;
         let connected = tokio::time::Instant::now();
         let _second = next_socket(&mut servers, Duration::from_secs(60)).await;
-        let waited = connected.elapsed();
-        assert!(
-            waited <= SILENCE_LIMIT + MIN_BACKOFF,
-            "the read deadline fired at {waited:?}, not after the write timeout too"
-        );
+        // The read deadline alone, not the write's timeout after it.
+        assert_redialled_after_silence(connected.elapsed());
         drop(relay);
         task.abort();
     }

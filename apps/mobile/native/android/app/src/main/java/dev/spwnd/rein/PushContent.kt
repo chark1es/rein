@@ -38,6 +38,18 @@ interface AlertWords {
   fun agentsFinished(count: Int): String
 }
 
+/** One thread on one computer, and when something happened to it (ADR-269). */
+data class ClearTarget(val threadId: String, val machineId: String?, val at: Long) {
+  /**
+   * Whether a clear for this finish removes a notification showing [shown].
+   *
+   * Only an older state of the same thread goes. FCM may deliver the clear
+   * after the thread's next turn started, and that turn's entry must stay.
+   */
+  fun removes(shown: ClearTarget?): Boolean =
+    shown != null && shown.threadId == threadId && shown.machineId == machineId && shown.at < at
+}
+
 /**
  * The fixed alert fields Connect sends in an FCM data message.
  *
@@ -67,7 +79,30 @@ data class PushContent(
    * computer (ADR-221); null from an older Connect or for a group.
    */
   val machineId: String? = null,
+  /**
+   * When the transition happened, in microseconds by the clock of the thread's
+   * computer (ADR-269); null from an older Connect or for a group.
+   */
+  val at: Long? = null,
 ) {
+  /**
+   * What a later clear may remove from this alert's notification, or null when
+   * none may (ADR-269).
+   *
+   * Only a turn still going or a request for the person is made stale by a
+   * finish. A finish or a failure is news of its own and stays until it is
+   * read or replaced, and so does an alert whose time is not known.
+   */
+  fun clearable(): ClearTarget? = when (state) {
+    STATE_WORKING, STATE_APPROVAL, STATE_INPUT, STATE_LIMIT -> target()
+    else -> null
+  }
+
+  /** The thread and moment this frame is about, when it names both. */
+  fun target(): ClearTarget? {
+    return ClearTarget(threadId ?: return null, machineId, at ?: return null)
+  }
+
   /**
    * Whether this transition belongs in the ongoing Live Update (ADR-053).
    *
@@ -138,6 +173,9 @@ data class PushContent(
   companion object {
     const val CHANNEL_ID = "rein_alerts"
 
+    /** The `rein_alert` value of a frame that removes a notification (ADR-269). */
+    private const val CLEAR_ALERT = "clear"
+
     const val STATE_WORKING = "working"
     const val STATE_APPROVAL = "approval"
     const val STATE_INPUT = "input"
@@ -153,6 +191,13 @@ data class PushContent(
      * second group adds a notification instead of replacing the first.
      */
     const val GROUP_NOTIFICATION_BASE = 1_000_000
+
+    /**
+     * Whether this frame removes a thread's notification instead of showing
+     * one (ADR-269). Connect sends it only to a phone whose registration said
+     * this build handles it (`clears` in [PushPlugin.pushStatus]).
+     */
+    fun isClear(data: Map<String, String>): Boolean = data["rein_alert"] == CLEAR_ALERT
 
     /** Builds the notification from the data map, with quiet fallbacks. */
     fun from(data: Map<String, String>): PushContent {
@@ -177,6 +222,7 @@ data class PushContent(
         threadTitle = threadTitle,
         threadTitles = threadTitles,
         machineId = machine,
+        at = data["at"]?.trim()?.toLongOrNull(),
       )
     }
 

@@ -93,7 +93,13 @@ export function PrListTools({
             value={refine.review}
             options={REVIEWS.map((value) => ({
               value,
-              label: value === "any" ? t("refine.any") : t(`reviewChip.${value}`),
+              // A list cannot tell a requested review from one it knows nothing of.
+              label:
+                value === "any"
+                  ? t("refine.any")
+                  : value === "pending"
+                    ? t("refine.undecided")
+                    : t(`reviewChip.${value}`),
             }))}
             onPick={(review) => onRefine({ ...refine, review })}
           />

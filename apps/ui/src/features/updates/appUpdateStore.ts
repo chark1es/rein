@@ -187,17 +187,16 @@ const RUNNING_QUERY_TIMEOUT_MS = 2_000;
 
 /**
  * Whether this page talks to this computer's daemon, the one the desktop
- * shell started and an update restart stops: the plain loopback socket on the
- * default daemon port, not a remote or paired machine.
+ * shell started and an update restart stops: the plain loopback socket, on
+ * whichever port the shell put it (ADR-261), not a remote or paired machine or
+ * the WSL distribution that stands in for this computer.
  */
 function viewingLocalDaemon(): boolean {
   const config = readBootConfig();
-  if (config.remote || config.secure) return false;
+  if (config.remote || config.secure || config.wslPrimary) return false;
   try {
-    const local = new URL(DEFAULT_WS_URL);
     const url = new URL(config.daemonUrl ?? DEFAULT_WS_URL);
-    const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-    return loopback && url.port === local.port;
+    return ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
   } catch {
     return false;
   }

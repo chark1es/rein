@@ -1,5 +1,5 @@
 //! Preferred spellings per project, and the model that cleans up a transcript
-//! (ADR-276).
+//! (ADR-282).
 //!
 //! `text-generation/voice-words.json` keeps both. A project's spellings are
 //! kept under its main checkout, like its `rein.json` approvals, so every

@@ -64,6 +64,7 @@ function fakeShell(overrides: Partial<SshShell> = {}) {
     }),
     pairAgain: vi.fn(async () => ""),
     computers: vi.fn(async () => []),
+    suggestions: vi.fn(async () => []),
     reconnect: vi.fn(async () => undefined),
     remove: vi.fn(async () => undefined),
     keys: vi.fn(async () => []),
@@ -135,6 +136,48 @@ describe("Add over SSH (ADR-142)", () => {
     expect(screen.getByText(/not found: codex/)).toBeTruthy();
     expect(screen.getByText(/login shell's PATH/)).toBeTruthy();
     expect(shell.add).not.toHaveBeenCalled();
+  });
+
+  it("offers the hosts of the SSH config, and still takes any text", async () => {
+    const { shell } = fakeShell({ suggestions: vi.fn(async () => ["gpu-1", "gpu-2", "web"]) });
+    render(<AddSshPage />);
+    const field = await screen.findByRole("combobox", { name: "Server IP or host" });
+    expect(await screen.findByRole("button", { name: "Show suggestions" })).toBeTruthy();
+    act(() => field.focus());
+    await type("gpu");
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "gpu-1",
+      "gpu-2",
+    ]);
+    await act(async () => {
+      fireEvent.keyDown(field, { key: "ArrowDown" });
+      fireEvent.keyDown(field, { key: "Enter" });
+    });
+    expect(field).toHaveProperty("value", "gpu-1");
+    expect(shell.add).not.toHaveBeenCalled();
+    await click("Test connection");
+    expect(shell.check).toHaveBeenLastCalledWith("gpu-1", undefined);
+    // Text that matches no suggestion is as good.
+    await type("g");
+    expect(screen.getAllByRole("option")).toHaveLength(2);
+    // Enter with none marked is the form's own: it is not taken for the list.
+    expect(fireEvent.keyDown(field, { key: "Enter" })).toBe(true);
+    await type("me@elsewhere");
+    await click("Test connection");
+    expect(shell.check).toHaveBeenLastCalledWith("me@elsewhere", undefined);
+  });
+
+  it("stays a plain field when the desktop app has no hosts to offer", async () => {
+    const { shell } = fakeShell({
+      suggestions: vi.fn(async () => {
+        throw "command ssh_suggestions not found";
+      }),
+    });
+    render(<AddSshPage />);
+    await type("box");
+    expect(screen.queryByRole("button", { name: "Show suggestions" })).toBeNull();
+    await click("Test connection");
+    expect(shell.check).toHaveBeenLastCalledWith("box", undefined);
   });
 
   it("shows a new host key's fingerprint and trusts it only when asked", async () => {

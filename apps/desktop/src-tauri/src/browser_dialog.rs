@@ -1,4 +1,4 @@
-//! The dialogs a page in an agent's tab opens (ADR-251): `alert`, `confirm`,
+//! The dialogs a page in an agent's tab opens (ADR-275): `alert`, `confirm`,
 //! `prompt` and, on Windows, the question before a page is left.
 //!
 //! The platform holds the page's script still until the dialog is answered,

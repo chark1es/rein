@@ -2,6 +2,7 @@ import { OPEN_PR_TIMEOUT_MS } from "@/features/git-actions/store";
 import type {
   ClientRequest,
   ForgeAccount,
+  ForgeActionBlock,
   ForgeAgentTarget,
   ForgeArtifactChunk,
   ForgeArtifactContents,
@@ -19,14 +20,18 @@ import type {
   ForgeFileDiff,
   ForgeHandoff,
   ForgeKind,
+  ForgeLifecycleMergeMethod,
   ForgeMergeable,
   ForgeMergeMethod,
   ForgePrAction,
   ForgePrActionOutcome,
+  ForgePrActions,
   ForgePrChoiceKind,
   ForgePrChoices,
   ForgePrFilter,
   ForgePrLifecycle,
+  ForgePrLifecycleAction,
+  ForgePrNotice,
   ForgePrReviewTools,
   ForgePrStack,
   ForgePrState,
@@ -60,11 +65,8 @@ export type ForgeRequest = (
   options?: { timeoutMs?: number },
 ) => Promise<ResponseBody>;
 
-/**
- * How long a lifecycle action may take. The daemon reads the pull request
- * first, and a merge waits for the forge to work out whether it is allowed.
- */
-const PR_ACTION_TIMEOUT_MS = 60_000;
+/** Each is several forge requests, and a merge can take the forge a while. */
+export const PR_ACTION_TIMEOUT_MS = 90_000;
 /** Finding a stack can take several pages of open pull requests. */
 const PR_STACK_TIMEOUT_MS = 60_000;
 /** Longer than the daemon's budget for each, so its answer always arrives. */
@@ -141,9 +143,9 @@ export class ForgeApi {
   }
 
   /** The forge's default branch for `repo` and, for a fork, its parent. */
-  async repoInfo(repo: ForgeRepoRef): Promise<ForgeRepoInfo> {
+  async repoInfo(repo: ForgeRepoRef, accountId: string | null = null): Promise<ForgeRepoInfo> {
     const response = await this.call(
-      { type: "forge_repo_info", account_id: null, repo },
+      { type: "forge_repo_info", account_id: accountId, repo },
       "forge_repo_info",
     );
     return response.info;
@@ -218,6 +220,36 @@ export class ForgeApi {
     return response.commits;
   }
 
+  /** What the account can do on the pull request now, and why not. */
+  async prActions(
+    repo: ForgeRepoRef,
+    number: number,
+    accountId: string | null = null,
+  ): Promise<ForgePrActions> {
+    const response = await this.call(
+      { type: "forge_pr_actions", account_id: accountId, repo, number },
+      "forge_pr_actions",
+      { timeoutMs: PR_ACTION_TIMEOUT_MS },
+    );
+    return response.actions;
+  }
+
+  /** Takes one action, only while the head is still `headSha`. */
+  async actOnPr(
+    repo: ForgeRepoRef,
+    number: number,
+    headSha: string,
+    action: ForgePrAction,
+    accountId: string | null = null,
+  ): Promise<{ pr: ForgePullRequest | null; notice: ForgePrNotice | null }> {
+    const response = await this.call(
+      { type: "forge_act_on_pr", account_id: accountId, repo, number, head_sha: headSha, action },
+      "forge_pr_acted",
+      { timeoutMs: PR_ACTION_TIMEOUT_MS },
+    );
+    return { pr: response.pr, notice: response.notice ?? null };
+  }
+
   /** Re-runs the failed checks; the answer is the refreshed checks snapshot. */
   async rerunChecks(
     repo: ForgeRepoRef,
@@ -245,23 +277,23 @@ export class ForgeApi {
   }
 
   /** Performs one lifecycle action, decided from the commit `expectedHead`. */
-  async actOnPr(
+  async applyPrLifecycle(
     repo: ForgeRepoRef,
     number: number,
     accountId: string | null,
     expectedHead: string,
-    action: ForgePrAction,
+    action: ForgePrLifecycleAction,
   ): Promise<ForgePrActionOutcome> {
     const response = await this.call(
       {
-        type: "forge_act_on_pr",
+        type: "forge_apply_pr_lifecycle",
         account_id: accountId,
         repo,
         number,
         expected_head: expectedHead,
         action,
       },
-      "forge_pr_acted",
+      "forge_pr_lifecycle_applied",
       { timeoutMs: PR_ACTION_TIMEOUT_MS },
     );
     return response.outcome;
@@ -310,7 +342,7 @@ export class ForgeApi {
     accountId: string | null,
     baseBranch: string,
     pins: ForgeStackPin[],
-    method: ForgeMergeMethod,
+    method: ForgeLifecycleMergeMethod,
   ): Promise<ForgeStackOutcome> {
     const response = await this.call(
       {
@@ -499,6 +531,8 @@ export class ForgeApi {
     threadId: string | null,
     target: ForgeAgentTarget | null,
     accountId: string | null = null,
+    /** Hands over this one conversation; the whole pull request when null. */
+    reviewThreadId: string | null = null,
   ): Promise<ForgeHandoff> {
     const response = await this.call(
       {
@@ -508,6 +542,7 @@ export class ForgeApi {
         number,
         thread_id: threadId,
         target,
+        ...(reviewThreadId ? { review_thread_id: reviewThreadId } : {}),
       },
       "forge_handoff",
     );
@@ -610,15 +645,6 @@ export function appendComment<T extends { comment_id: string }>(items: T[], item
   return items.some((candidate) => candidate.comment_id === item.comment_id)
     ? items
     : [...items, item];
-}
-
-/** Replaces a temporary id with the daemon's authoritative comment. */
-export function replaceComment<T extends { comment_id: string }>(
-  items: T[],
-  temporaryId: string,
-  item: T,
-): T[] {
-  return items.map((candidate) => (candidate.comment_id === temporaryId ? item : candidate));
 }
 
 /** Removes a failed optimistic comment, or every copy of one id. */
@@ -758,20 +784,24 @@ export function summaryChecksLabel(state: ForgeChecksState): string | null {
   }
 }
 
-/** The list row's review chip, or `null` when there is nothing to say. */
+/**
+ * The list row's review chip, or `null` when there is nothing to say.
+ *
+ * `pending` says nothing: it is also what a row carries when the list cannot
+ * tell how the review stands.
+ */
 export function reviewChip(state: ForgeReviewState): {
   label: string;
-  tone: "ok" | "warn" | "danger" | "you" | "";
+  tone: "ok" | "warn" | "";
 } | null {
   switch (state) {
     case "changes_requested":
       return { label: i18n.t("pullRequests:reviewChip.changes_requested"), tone: "warn" };
     case "approved":
       return { label: i18n.t("pullRequests:reviewChip.approved"), tone: "ok" };
-    case "pending":
-      return { label: i18n.t("pullRequests:reviewChip.pending"), tone: "you" };
     case "commented":
       return { label: i18n.t("pullRequests:reviewChip.commented"), tone: "" };
+    case "pending":
     case "dismissed":
       return null;
   }
@@ -902,6 +932,35 @@ export function logCheck(checks: ForgeChecks): ForgeChecks["checks"][number] | n
 export function requiredMark(check: ForgeChecks["checks"][number]): string | null {
   if (check.expected === true) return i18n.t("pullRequests:requiredExpected");
   return check.required === true ? i18n.t("pullRequests:required") : null;
+}
+
+/** A merge method as the button that uses it says it. */
+export function mergeMethodLabel(method: ForgeMergeMethod): string {
+  return i18n.t(`pullRequests:actions.method.${method}`);
+}
+
+/** Why an action is unavailable, or `null` when there is nothing to say. */
+export function blockReason(
+  block: ForgeActionBlock | null,
+  words: { forge: string; base: string },
+): string | null {
+  if (block === null || block === "not_applicable") return null;
+  return i18n.t(`pullRequests:actions.block.${block}`, words);
+}
+
+/**
+ * What stands between a pull request and its merge. "The rules are not met"
+ * is all some forges say; the loaded checks can name the usual reason.
+ */
+export function mergeBlock(
+  actions: ForgePrActions,
+  checks: ForgeChecks | null,
+): ForgeActionBlock | null {
+  const block = actions.merge.block;
+  const waiting = checks?.checks.some(
+    (check) => check.required === true && !["success", "neutral", "skipped"].includes(check.status),
+  );
+  return block === "rules" && waiting ? "required_checks" : block;
 }
 
 /** First 7 characters of a commit id, the way forges abbreviate it. */

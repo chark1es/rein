@@ -138,6 +138,14 @@
       "retry": "Try again",
       "local": "Start from local branch"
     },
+    "pull": {
+      "note": "Starts on #{{number}}, {{title}}",
+      "remove": "Start without this pull request",
+      "unsupported": "rein on this computer is too old to start on a pull request. Update it, or start without #{{number}}.",
+      "aside": "The draft that was here is in the stash. Press {{shortcut}} in an empty draft to bring it back.",
+      "notReplaced": "This project already has a draft, and it couldn't be stashed. Start it or clear it, then choose Work on this PR again.",
+      "starting": "This project's draft is still starting. Choose Work on this PR again once it has."
+    },
     "chooser": {
       "title": "New thread in…",
       "description": "Choose the project for the new thread, start a chat with no project, or add a project.",
@@ -161,7 +169,9 @@
     },
     "startedInBackground": "Started “{{title}}”. Keep drafting.",
     "backgroundStashed": "“{{title}}” didn't start, so it's in this draft's stash. Press {{shortcut}} in an empty draft to bring it back.",
-    "backgroundAppended": "“{{title}}” didn't start. The stash is full, so it's below this draft's text."
+    "backgroundReturned": "“{{title}}” didn't start, so it's back in its project's draft.",
+    "moveKept": "There was a draft here already, so yours stayed on the other computer.",
+    "filesStayed": "Files don't move between computers, so they stayed in the draft on the other one. Attach them here again."
   },
   "git": {
     "failed": "The git action did not finish.",
@@ -196,7 +206,13 @@
     "commit": "Commit",
     "committing": "Committing…",
     "committed": "Committed {{commit}} ({{subject}}).",
-    "pushed": "Pushed {{branch}} to {{upstream}}."
+    "pushed": "Pushed {{branch}} to {{upstream}}.",
+    "partlyStaged": "partly staged",
+    "tooManyToChoose": "Too many changes to choose single files here.",
+    "noneChosen": "Choose at least one file to commit.",
+    "unchosen": "These files cannot be committed without {{path}}: a new file, or a folder, has taken an old file's place there. Check every file, or turn off Include unstaged changes and check every staged file.",
+    "takesWhole_one": "{{count, number}} chosen file is partly staged. A commit of chosen files takes all its changes.",
+    "takesWhole_other": "{{count, number}} chosen files are partly staged. A commit of chosen files takes all their changes."
   },
   "pullRequest": {
     "title": "Create pull request",
@@ -231,7 +247,8 @@
       "push": "Push",
       "pushPr": "Push & create PR",
       "createPr": "Create PR",
-      "viewPr": "View PR"
+      "viewPr": "View PR",
+      "pull": "Pull"
     },
     "actionInto": {
       "commitPushPr": "Commit, push & PR into {{repo}}",
@@ -242,6 +259,8 @@
       "generating_message": "Writing commit message…",
       "committing": "Committing…",
       "pushing": "Pushing…",
+      "pulling": "Pulling…",
+      "creating_branch": "Creating branch…",
       "generating_pr": "Writing pull request…",
       "opening_pr": "Opening pull request…",
       "checking_pr": "Checking for an open pull request…"
@@ -262,6 +281,7 @@
     },
     "menu": {
       "commit": "Commit…",
+      "pull": "Pull",
       "push": "Push",
       "pr": "Create pull request",
       "view_pr": "View pull request",
@@ -276,6 +296,8 @@
       "behind": "The branch is behind its upstream; pull or rebase first.",
       "noRemote": "No remote to push to.",
       "nothingToPush": "Nothing to push.",
+      "nothingToPull": "Nothing to pull.",
+      "diverged": "The branch and its upstream have diverged; rebase or merge first.",
       "noForge": "No supported forge remote in this workspace.",
       "noAccount": "Sign in to {{forge}} in Settings → Forges.",
       "forgeError": "The forge did not answer.",
@@ -289,7 +311,9 @@
     "failed": {
       "commit": "Commit failed",
       "push": "Push failed",
-      "pr": "Could not open the pull request"
+      "pr": "Could not open the pull request",
+      "pull": "Pull failed",
+      "branch": "Could not create the branch"
     },
     "after": {
       "committedNotPushed": "Committed {{commit}}; it was not pushed.",
@@ -303,9 +327,21 @@
       "body": "{{branch}} is the repository's default branch. This pushes to it directly, without a pull request.",
       "continue": "Push to {{branch}}",
       "bodyFork": "{{branch}} is the default branch of your fork, {{repo}}. This pushes to it directly, without a pull request.",
-      "bodyUnknown": "rein could not confirm which branch is the default of {{repo}}, so {{branch}} may be it. This pushes to it directly, without a pull request."
+      "bodyUnknown": "rein could not confirm which branch is the default of {{repo}}, so {{branch}} may be it. This pushes to it directly, without a pull request.",
+      "newBranch": "New branch",
+      "createBranch": "Create branch & open PR",
+      "localCommits_one": "Your unpushed commit goes along. {{branch}} on this computer keeps it too.",
+      "localCommits_other": "Your {{count, number}} unpushed commits go along. {{branch}} on this computer keeps them too."
     },
-    "alreadyOpen": "{{ref}} is already open."
+    "pulled": "Pulled {{branch}} from {{upstream}}.",
+    "editMessage": "Edit message",
+    "alreadyOpen": "{{ref}} is already open.",
+    "unfinished": {
+      "message": "“{{thread}}” needs a commit message to go on.",
+      "details": "“{{thread}}” needs a pull request title to go on.",
+      "untitled": "New thread",
+      "open": "Open thread"
+    }
   },
   "guest": {
     "title": "Share with guest",
@@ -540,6 +576,10 @@
       "scanning": "Looking for servers…",
       "nothingFound": "No new servers found.",
       "unreadable": "Couldn't read {{harness}}'s config.",
+      "off": "Off there, so it is imported off.",
+      "reads": "Takes values from environment variables: {{names}}",
+      "missing": "Not set on this computer, so left out: {{names}}",
+      "skipped": "Not listed from {{harness}}, because rein does not support WebSocket servers: {{names}}",
       "conflict": "Different in {{harnesses}}",
       "importFrom": "Import {{name}} from {{harnesses}}",
       "resolutionFor": "Resolution for {{name}} from {{harnesses}}",

@@ -14,7 +14,7 @@ import android.view.View
 import android.widget.RemoteViews
 
 /**
- * Draws a widget an agent keeps on the home screen (ADR-260).
+ * Draws a widget an agent keeps on the home screen (ADR-276).
  *
  * It only shows the copy the app stored and opens that widget's thread. A
  * host on the lock screen gets the wordmark and nothing else, whatever its

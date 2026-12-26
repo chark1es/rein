@@ -1,4 +1,4 @@
-//! How rein names the branches it makes for new worktrees (ADR-262).
+//! How rein names the branches it makes for new worktrees (ADR-280).
 //!
 //! The fixed prefix lives in [`crate::WorktreeSettings::branch_prefix`]. These
 //! settings go beyond it: a prefix that says what the work is (`fix/…`,

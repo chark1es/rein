@@ -10,9 +10,10 @@
 //! 1. window-state, deep-link, notification and autostart registration run
 //!    during setup, and the tray choice is read from disk before the window
 //!    exists;
-//! 2. `daemon::bootstrap` starts the bundled `reind` sidecar when nothing
-//!    answers on `127.0.0.1:47800`, reads its access token, and loads the UI
-//!    (index.html at the origin root) with `?daemon=<ws_url>&token=<token>`;
+//! 2. `daemon::bootstrap` shows the window on a start page, starts the bundled
+//!    `reind` sidecar when no daemon of this user runs (`ownership`), reads its
+//!    access token, and loads the UI (index.html at the origin root) with
+//!    `?daemon=<ws_url>&token=<token>`;
 //! 3. on quit, only the daemon this shell spawned is stopped: SIGTERM first,
 //!    then a bounded wait for it to exit and free its port (`shutdown`). The
 //!    stop runs when the exit is requested, before the single-instance lock
@@ -26,6 +27,9 @@ mod browser_appearance;
 mod browser_capture;
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod browser_dialog;
+mod browser_download;
+mod browser_find;
+mod browser_keys;
 #[cfg(target_os = "macos")]
 mod browser_proxy;
 mod browser_socks;
@@ -47,10 +51,12 @@ mod main_view;
 mod managed_updates;
 mod navigation_guard;
 mod owned_children;
+mod ownership;
 mod platform;
 mod port_forward;
 mod preview;
 mod prompt_links;
+mod quit;
 mod reload_policy;
 mod remote_update;
 mod remote_updates;
@@ -64,6 +70,7 @@ mod title_bar;
 mod tray;
 mod update_files;
 mod update_machine;
+mod update_resume;
 mod updates;
 mod window_chrome;
 mod wsl;
@@ -113,7 +120,7 @@ const APP_MENU_QUIT: &str = "rein-app-menu-quit";
 /// The predefined Quit sends `terminate:`, which tao turns straight into
 /// `RunEvent::Exit`: no `ExitRequested`, so an update handoff could not
 /// defer it and the daemon would only be stopped after the single-instance
-/// lock was gone. Ours (same label, Cmd-Q) goes through `app.exit(0)` like
+/// lock was gone. Ours (same label, Cmd-Q) goes through `quit::request` like
 /// tray Quit. Every other item, Edit's copy and paste included, is kept.
 #[cfg(target_os = "macos")]
 fn macos_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
@@ -197,7 +204,7 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     let builder = builder.menu(macos_menu).on_menu_event(|app, event| {
         if event.id().as_ref() == APP_MENU_QUIT {
-            app.exit(0);
+            quit::request(app);
         }
     });
     // Window capture's shortcut uses the OS hot-key API on macOS and
@@ -265,8 +272,18 @@ pub fn run() {
                 .with_filter(|label| !conversation_windows::is_conversation(label))
                 .build(),
         )
+        // The window shows once its start page can be seen (ADR-261).
+        .on_page_load(|webview, payload| {
+            if webview.label() == main_view::MAIN
+                && payload.event() == tauri::webview::PageLoadEvent::Finished
+                && payload.url().path() == daemon::STARTING_PAGE
+            {
+                webview.state::<DaemonState>().start_page_loaded();
+            }
+        })
         .manage(DaemonState::default())
         .manage(Quitting::default())
+        .manage(quit::QuitPrompt::default())
         .manage(preview::PreviewStore::default())
         .manage(port_forward::Forwards::default())
         .manage(browser::Browsers::default())
@@ -286,6 +303,7 @@ pub fn run() {
             commands::daemon_endpoints,
             commands::own_daemon,
             daemon::daemon_state,
+            daemon::local_connect_endpoint,
             commands::open_external,
             preview::preview_capabilities,
             preview::preview_prepare,
@@ -313,6 +331,7 @@ pub fn run() {
             settings::shell_settings,
             settings::shell_set_keep_in_tray,
             tray::shell_quit,
+            quit::shell_quit_answer,
             updates::app_update_state,
             updates::app_update_check,
             updates::app_update_download,
@@ -331,6 +350,7 @@ pub fn run() {
             ssh::ssh_add,
             ssh::ssh_pair_again,
             ssh::ssh_computers,
+            ssh::ssh_suggestions,
             ssh::ssh_reconnect,
             ssh::ssh_remove,
             ssh::ssh_keys,
@@ -346,7 +366,10 @@ pub fn run() {
             browser::browser_eval,
             browser::browser_dialog,
             browser::browser_appearance,
+            browser::browser_find,
             browser::browser_screenshot,
+            browser::browser_keys,
+            browser::browser_show_download,
             browser::browser_close,
             browser::browser_close_all,
             browser::browser_policy,

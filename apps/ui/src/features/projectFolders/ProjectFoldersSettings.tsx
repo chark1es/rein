@@ -14,7 +14,7 @@ import { tildePath } from "@/lib/format";
 import { loadProjectFolders, saveProjectFolders, toInput, useProjectFolders } from "./store";
 
 /**
- * A project's other repositories and folders (ADR-261), in its group under
+ * A project's other repositories and folders (ADR-278), in its group under
  * Settings → Projects. Every change is saved at once.
  */
 export function ProjectFoldersSettings({

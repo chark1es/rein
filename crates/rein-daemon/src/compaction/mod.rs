@@ -190,7 +190,7 @@ pub async fn workflow(workspace: &str, pr: Option<CheckpointPr>) -> CheckpointWo
     let dir = Path::new(workspace);
     let deadline = tokio::time::Instant::now() + GIT_WAIT;
     let (branch, head, status) = tokio::join!(
-        git(dir, &["rev-parse", "--abbrev-ref", "HEAD"], deadline),
+        git(dir, &["symbolic-ref", "--quiet", "HEAD"], deadline),
         git(dir, &["rev-parse", "--short", "HEAD"], deadline),
         git(
             dir,
@@ -199,7 +199,7 @@ pub async fn workflow(workspace: &str, pr: Option<CheckpointPr>) -> CheckpointWo
         ),
     );
     CheckpointWorkflow {
-        branch: branch.filter(|branch| branch != "HEAD"),
+        branch: branch.and_then(|head| crate::worktrees::git::branch_of_ref(&head)),
         head,
         dirty: status.is_some_and(|status| !status.is_empty()),
         pr,
@@ -207,14 +207,15 @@ pub async fn workflow(workspace: &str, pr: Option<CheckpointPr>) -> CheckpointWo
 }
 
 async fn git(dir: &Path, args: &[&str], deadline: tokio::time::Instant) -> Option<String> {
-    let mut command = tokio::process::Command::new(crate::worktrees::git::program());
+    let folder = dir.to_path_buf();
+    let command = tokio::task::spawn_blocking(move || crate::worktrees::git::read_command(&folder));
+    let command = tokio::time::timeout_at(deadline, command)
+        .await
+        .ok()?
+        .ok()?;
+    let mut command = tokio::process::Command::from(command);
     command
-        .args(crate::worktrees::git::NO_MONITOR_CONFIG)
         .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     let output = tokio::time::timeout_at(deadline, command.output())

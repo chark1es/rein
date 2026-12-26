@@ -15,6 +15,7 @@ import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { getState, setLibrarySelected, store } from "@/lib/store/appStore";
 import { installPopupStubs, stubPhoneLayout } from "@/test/popups";
+import { pauseBeforeConfirming } from "@/test/twoStep";
 import { McpPage } from "./McpPage";
 import { loadMcpServers, resetMcpStore, setMcpRequesterForTests } from "./store";
 
@@ -366,6 +367,11 @@ describe("MCP servers in Settings", () => {
     fireEvent.click(screen.getByText("linear"));
     fireEvent.click(screen.getByRole("button", { name: "Unshare" }));
     expect(requests.some((r) => r.type === "unshare")).toBe(false);
+    expect(screen.getByText("orion loses linear at once.")).toBeTruthy();
+    // The second half of a double tap is not a confirmation.
+    fireEvent.click(screen.getByRole("button", { name: "Confirm unshare" }));
+    expect(requests.some((r) => r.type === "unshare")).toBe(false);
+    await pauseBeforeConfirming();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Confirm unshare" }));
     });

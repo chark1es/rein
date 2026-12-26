@@ -1,4 +1,4 @@
-//! A page as accessibility text (ADR-280).
+//! A page as accessibility text (ADR-283).
 //!
 //! The browser's own accessibility tree becomes the text the desktop app's
 //! snapshot has: headings, words, and each thing that can be used with a

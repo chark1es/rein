@@ -1,4 +1,9 @@
-import type { ForgePrAction, ForgePrActionKind, ForgePrState, ForgePrSummary } from "@/gen";
+import type {
+  ForgePrActionKind,
+  ForgePrLifecycleAction,
+  ForgePrState,
+  ForgePrSummary,
+} from "@/gen";
 import type { ForgeApi } from "../store";
 
 /**
@@ -58,7 +63,9 @@ export async function actFromRow(
       pr.head_sha && FULL_SHA.test(pr.head_sha)
         ? pr.head_sha
         : (await api.prLifecycle(pr.repo, pr.number, accountId)).head_sha;
-    await api.actOnPr(pr.repo, pr.number, accountId, head, { type: action } as ForgePrAction);
+    await api.applyPrLifecycle(pr.repo, pr.number, accountId, head, {
+      type: action,
+    } as ForgePrLifecycleAction);
   } catch (cause) {
     if (action === "close") {
       const now = await api.getPr(pr.repo, pr.number, accountId).catch(() => null);

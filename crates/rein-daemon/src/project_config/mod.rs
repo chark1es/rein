@@ -8,7 +8,7 @@
 //! - [`actions`] runs the file's actions in terminals: by hand, when a
 //!   worktree is created, and when a thread settles.
 //! - [`worktree_commands`] runs the file's own commands for making and
-//!   removing a worktree, behind their own approval (ADR-262).
+//!   removing a worktree, behind their own approval (ADR-280).
 //!
 //! The docs page is `docs/project-config.md`; the JSON schema is
 //! `docs/rein.schema.json`.

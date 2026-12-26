@@ -73,6 +73,8 @@ export function diffSummary(
   if (baseline === "unavailable") facts.push(i18n.t("ide:diff.noBaseline"));
   else if (baseline === "absent" && diff.after !== null) facts.push(i18n.t("ide:diff.emptyAdded"));
   else if (diff.after === null && diff.before !== null) facts.push(i18n.t("ide:diff.emptyDeleted"));
+  else if (lines.some((line) => line.whitespaceChanged))
+    facts.push(i18n.t("ide:diff.whitespaceOnly"));
   else if (renamedFrom) facts.push(i18n.t("ide:diff.renamedOnly", { path: renamedFrom }));
   if (endings) facts.push(endings);
   // The daemon's note already says why there is nothing to show (a commit that

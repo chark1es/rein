@@ -39,6 +39,8 @@ import type { ForgeIssue } from "./ForgeIssue";
 import type { ForgeIssueComment } from "./ForgeIssueComment";
 import type { ForgeIssueCommentPage } from "./ForgeIssueCommentPage";
 import type { ForgeIssueSummary } from "./ForgeIssueSummary";
+import type { ForgePrActions } from "./ForgePrActions";
+import type { ForgePrNotice } from "./ForgePrNotice";
 import type { ForgePrSummary } from "./ForgePrSummary";
 import type { ForgePullRequest } from "./ForgePullRequest";
 import type { ForgeRemote } from "./ForgeRemote";
@@ -74,6 +76,7 @@ import type { ImportScan } from "./ImportScan";
 import type { InstructionLayer } from "./InstructionLayer";
 import type { InstructionPutOutcome } from "./InstructionPutOutcome";
 import type { InstructionRevision } from "./InstructionRevision";
+import type { JournalSpace } from "./JournalSpace";
 import type { LimitsReport } from "./LimitsReport";
 import type { LinearAccount } from "./LinearAccount";
 import type { LinearIssue } from "./LinearIssue";
@@ -88,6 +91,7 @@ import type { McpAppToolInfo } from "./McpAppToolInfo";
 import type { McpImportPreview } from "./McpImportPreview";
 import type { McpServerView } from "./McpServerView";
 import type { McpShareApproval } from "./McpShareApproval";
+import type { McpSignIn } from "./McpSignIn";
 import type { McpSyncStatus } from "./McpSyncStatus";
 import type { McpTestCallResult } from "./McpTestCallResult";
 import type { McpToolInfo } from "./McpToolInfo";
@@ -179,6 +183,7 @@ import type { WorkflowDefinition } from "./WorkflowDefinition";
 import type { WorkflowRunDetail } from "./WorkflowRunDetail";
 import type { WorkflowRunSummary } from "./WorkflowRunSummary";
 import type { WorkflowSettingsView } from "./WorkflowSettingsView";
+import type { WorktreeCleanupReport } from "./WorktreeCleanupReport";
 import type { WorktreeSettings } from "./WorktreeSettings";
 
 /**
@@ -470,6 +475,28 @@ guarded_revert?: boolean,
  */
 fs_search_cancel?: boolean, 
 /**
+ * Whether the daemon answers `FsFindFiles` (ADR-256). An older
+ * daemon omits it, and a client lists folders one by one instead.
+ */
+fs_find_files?: boolean, 
+/**
+ * Whether the daemon answers `FsDownload` (ADR-256). An older daemon
+ * omits it, and a client reads a file with `fs_read`, up to one frame.
+ */
+fs_download?: boolean, 
+/**
+ * Whether the daemon answers `GetJournalSpace` and
+ * `ReclaimJournalSpace` (ADR-263). An older daemon omits it and
+ * cannot parse them, and a client shows nothing for it.
+ */
+journal_space?: boolean, 
+/**
+ * Whether a webhook task keeps `webhook_filters` (ADR-268). An older
+ * daemon omits it and would run the task for every delivery, so a
+ * client offers no filters there.
+ */
+schedule_filters?: boolean, 
+/**
  * The daemon answers [`crate::ClientRequest::Ping`] ahead of
  * running requests (ADR-204). An older daemon omits it, and a
  * client keeps probing with `list_hosts`.
@@ -506,7 +533,13 @@ thread_tail?: boolean,
  * omits it, and a client then never sends `once` or resends any of
  * them.
  */
-idempotent_actions?: boolean, } | { "type": "host_update", 
+idempotent_actions?: boolean, 
+/**
+ * Whether the daemon answers `ForgePrActions`, `ForgeActOnPr` and
+ * `StartOnPullRequest` (ADR-266). An older daemon omits it, and a
+ * client offers none of them.
+ */
+pr_actions?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -774,7 +807,28 @@ result: FsDeleteResult, } | { "type": "fs_restored",
 /**
  * Workspace-relative path that is back on disk.
  */
-path: string, } | { "type": "fs_search_started", 
+path: string, } | { "type": "fs_files", 
+/**
+ * Workspace-relative paths.
+ */
+paths: Array<string>, 
+/**
+ * More files match than `paths` holds, or the workspace has more
+ * files than the daemon looks at.
+ */
+truncated: boolean, } | { "type": "fs_download", 
+/**
+ * The file's own name.
+ */
+name: string, 
+/**
+ * Number of bytes that will follow on this stream.
+ */
+size: number, 
+/**
+ * Binary stream id the client should collect.
+ */
+stream_id: number, } | { "type": "fs_search_started", 
 /**
  * Correlation id for the batches.
  */
@@ -981,7 +1035,19 @@ comment: ForgeComment, } | { "type": "forge_review_comment_posted",
 /**
  * The new review comment.
  */
-comment: ForgeReviewComment, } | { "type": "forge_pr_opened", 
+comment: ForgeReviewComment, } | { "type": "forge_pr_actions", 
+/**
+ * The answer, read now.
+ */
+actions: ForgePrActions, } | { "type": "forge_pr_acted", 
+/**
+ * The pull request after it; `None` when that read failed.
+ */
+pr: ForgePullRequest | null, 
+/**
+ * Something the person should know about it.
+ */
+notice?: ForgePrNotice, } | { "type": "forge_pr_opened", 
 /**
  * The new PR.
  */
@@ -1137,7 +1203,11 @@ servers: Array<McpServerView>, } | { "type": "mcp_server",
 /**
  * Current view.
  */
-server: McpServerView, } | { "type": "mcp_import_preview", 
+server: McpServerView, } | { "type": "mcp_sign_in", 
+/**
+ * The page to open and where it leads back to.
+ */
+sign_in: McpSignIn, } | { "type": "mcp_import_preview", 
 /**
  * Entries and conflicts; nothing was written.
  */
@@ -1501,11 +1571,19 @@ worktrees: Array<TrackedWorktree>, } | { "type": "worktree_settings",
 /**
  * Current settings, as saved.
  */
-settings: WorktreeSettings, } | { "type": "thread_lifecycle_settings", 
+settings: WorktreeSettings, } | { "type": "worktree_cleanup", 
+/**
+ * The latest removals, and what the last check kept.
+ */
+report: WorktreeCleanupReport, } | { "type": "thread_lifecycle_settings", 
 /**
  * Current settings, as saved.
  */
-settings: ThreadLifecycleSettings, } | { "type": "agent_alert_settings", 
+settings: ThreadLifecycleSettings, } | { "type": "journal_space", 
+/**
+ * As it is now.
+ */
+space: JournalSpace, } | { "type": "agent_alert_settings", 
 /**
  * Current settings, as saved.
  */

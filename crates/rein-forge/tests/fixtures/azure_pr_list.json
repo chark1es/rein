@@ -16,6 +16,10 @@
       "sourceRefName": "refs/heads/alice/fix",
       "targetRefName": "refs/heads/main",
       "mergeStatus": "succeeded",
+      "reviewers": [
+        { "displayName": "Bob Reviewer", "uniqueName": "bob@example.test", "vote": 10 },
+        { "displayName": "Cara Reviewer", "uniqueName": "cara@example.test", "vote": 0 }
+      ],
       "supportsIterations": true,
       "repository": {
         "id": "widget-guid",

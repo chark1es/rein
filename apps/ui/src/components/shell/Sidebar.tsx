@@ -103,6 +103,7 @@ import { formatAge, formatList, formatNumber } from "@/lib/i18n";
 import { inboxForState, inboxOrder, isSnoozed, needsAttention, routeThreadId } from "@/lib/inbox";
 import type { CommandId } from "@/lib/keybindings";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
+import { fold } from "@/lib/palette";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { windowCaptureOffered } from "@/lib/platform/windowCapture";
 import { isSettingsRoute } from "@/lib/router";
@@ -1032,7 +1033,7 @@ function SettingsSidebar() {
   const destination: Destination = "settings";
   const anyOnline = rows.some((row) => row.online);
   const [query, setQuery] = useState("");
-  const needle = query.trim().toLowerCase();
+  const needle = fold(query.trim());
 
   const go = (path: string) => navigate({ kind: "placeholder", surface: "settings", path });
   const goLibrary = (path: string) => navigate({ kind: "placeholder", surface: "library", path });
@@ -1053,8 +1054,8 @@ function SettingsSidebar() {
   );
   const visibleSections = needle
     ? allSections.filter((item) => {
-        const label = t(`settingsNav.sections.${item.key}`).toLowerCase();
-        const groupLabel = item.group ? t(`settingsNav.groups.${item.group}`).toLowerCase() : "";
+        const label = fold(t(`settingsNav.sections.${item.key}`));
+        const groupLabel = item.group ? fold(t(`settingsNav.groups.${item.group}`)) : "";
         return (
           label.includes(needle) ||
           item.key.toLowerCase().includes(needle) ||
@@ -1065,27 +1066,27 @@ function SettingsSidebar() {
   const beforeAccount = visibleSections.filter((item) => item.group !== "Account");
   const accountSections = visibleSections.filter((item) => item.group === "Account");
 
-  const toolsGroupMatch = needle !== "" && t("settingsNav.tools").toLowerCase().includes(needle);
+  const toolsGroupMatch = needle !== "" && fold(t("settingsNav.tools")).includes(needle);
   const matchingMcpServers = needle
-    ? mcpServers.filter((server) => server.name.toLowerCase().includes(needle))
+    ? mcpServers.filter((server) => fold(server.name).includes(needle))
     : mcpServers;
   const mcpLabelMatch =
     !needle ||
     toolsGroupMatch ||
-    t("settingsNav.mcpServers").toLowerCase().includes(needle) ||
+    fold(t("settingsNav.mcpServers")).includes(needle) ||
     "mcp".includes(needle);
   const showMcp = mcpLabelMatch || matchingMcpServers.length > 0;
   const showSkills =
     !needle ||
     toolsGroupMatch ||
-    t("settingsNav.skills").toLowerCase().includes(needle) ||
+    fold(t("settingsNav.skills")).includes(needle) ||
     "skills".includes(needle) ||
-    skills.some((skill) => skill.name.toLowerCase().includes(needle));
+    skills.some((skill) => fold(skill.name).includes(needle));
   const showWorkflows =
     workflowsOn &&
     (!needle ||
       toolsGroupMatch ||
-      t("settingsNav.workflows").toLowerCase().includes(needle) ||
+      fold(t("settingsNav.workflows")).includes(needle) ||
       "workflows".includes(needle));
   const showTools = showMcp || showSkills || showWorkflows;
   const showMcpSubrows = needle !== "" && !mcpLabelMatch && matchingMcpServers.length > 0;
@@ -1185,6 +1186,9 @@ function SettingsSidebar() {
             value={query}
             placeholder={t("settingsNav.search")}
             aria-label={t("settingsNav.search")}
+            spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Escape" && query) {
@@ -1314,7 +1318,7 @@ export function McpHealthGlyph({ status }: { status: ReturnType<typeof serverSta
   if (status.tone === "danger")
     return <CircleXIcon {...common} aria-label={label} style={{ color: "var(--danger)" }} />;
   if (status.tone === "warn")
-    return status.kind === "needsCredential" ? (
+    return status.kind === "needsCredential" || status.kind === "signIn" ? (
       <KeyRoundIcon {...common} aria-label={label} style={{ color: "var(--warn)" }} />
     ) : (
       <CircleAlertIcon {...common} aria-label={label} style={{ color: "var(--warn)" }} />

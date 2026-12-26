@@ -9,7 +9,7 @@ import { anyThreadArchive, openThread, unarchiveThread, useApp } from "@/lib/sto
 const PAGE = 25;
 
 /**
- * Settings → Threads → Archived threads (ADR-250): every connected computer's
+ * Settings → Threads → Archived threads (ADR-274): every connected computer's
  * archived threads, newest first, each with Restore. Its title opens it.
  */
 export function ArchivedThreads() {

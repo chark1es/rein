@@ -310,14 +310,15 @@ export function createAttachmentStore(
     return tray === "unreadable" ? null : tray;
   }
 
-  function write(trayKey: string, items: StoredAttachment[]): void {
-    if (!storage) return;
+  /** False when storage refused the tray. */
+  function write(trayKey: string, items: StoredAttachment[]): boolean {
+    if (!storage) return false;
     sweep();
     const key = attachmentStorageKey(trayKey);
     const bounded = boundTrayItems(items);
     if (bounded.length === 0) {
       removeKey(key);
-      return;
+      return true;
     }
     const updatedAt = now();
     // A full quota: give up bytes from the end, one file at a time, until the
@@ -360,6 +361,7 @@ export function createAttachmentStore(
       swept = false;
       sweep();
     }
+    return written;
   }
 
   /**

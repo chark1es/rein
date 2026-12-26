@@ -4,8 +4,8 @@
 //! kind passed at construction only changes the label and the capability row.
 //! Two differences are handled explicitly:
 //!
-//! - review threads have no resolved flag in the API, so threads are
-//!   reconstructed from a review's comments and reported as unresolved;
+//! - the API has no review threads, so each inline comment is a thread of its
+//!   own, resolved when the server names who resolved it;
 //! - there is no nested reply endpoint, so a reply is posted as a general
 //!   comment and the capability matrix says `nested_replies: false`.
 //!
@@ -15,20 +15,23 @@
 
 use async_trait::async_trait;
 use rein_protocol::{
-    ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment, ForgeCommentPage,
-    ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus,
-    ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage,
-    ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr, ForgePrFilter,
-    ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment,
-    ForgeReviewState, ForgeReviewThread,
+    ForgeActionBlock, ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment,
+    ForgeCommentPage, ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff,
+    ForgeFileStatus, ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter,
+    ForgeIssuePage, ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeMethod, ForgeMergeable,
+    ForgeNewPr, ForgePrAction, ForgePrActions, ForgePrFilter, ForgePrNotice, ForgePrState,
+    ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment,
+    ForgeReviewState, ForgeReviewThread, ForgeReviewVerdict,
 };
 
 use serde_json::{Value, json};
 
+use crate::actions::{PrFacts, approved_head, ready_title, refused, same_head};
 use crate::common::{
-    RequiredSyntax, duration_ms, end_times, finish_checks, gitea_check_status, lenient_datetime,
-    map_commit_gh_like, mark_required, optional_text, parse_datetime, parse_optional_datetime,
-    text, validate_repo,
+    RequiredSyntax, aggregate_review, duration_ms, end_times, finish_checks, fork_name,
+    gitea_check_status, if_readable, latest_verdicts, lenient_datetime, map_commit_gh_like,
+    mark_required, optional_deadline, optional_read, optional_text, parse_datetime,
+    parse_optional_datetime, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, header_u64, next_link};
@@ -47,6 +50,24 @@ const STATUS_PAGES_UNCOUNTED: u32 = 6;
 /// job and per attempt), so a large matrix with re-runs passes a few hundred
 /// rows; a longer history is an error rather than a guess.
 const STATUS_ROWS_MAX: u64 = 5_000;
+
+/// The merge styles rein offers: the repository's switch, Gitea's name and
+/// the method.
+const MERGE_STYLES: [(&str, &str, ForgeMergeMethod); 5] = [
+    ("allow_merge_commits", "merge", ForgeMergeMethod::Merge),
+    ("allow_squash_merge", "squash", ForgeMergeMethod::Squash),
+    ("allow_rebase", "rebase", ForgeMergeMethod::Rebase),
+    (
+        "allow_rebase_explicit",
+        "rebase-merge",
+        ForgeMergeMethod::RebaseMerge,
+    ),
+    (
+        "allow_fast_forward_only_merge",
+        "fast-forward-only",
+        ForgeMergeMethod::FastForward,
+    ),
+];
 
 /// Gitea/Forgejo REST v1 client.
 pub struct GiteaClient {
@@ -131,7 +152,14 @@ impl GiteaClient {
                 .request(reqwest::Method::GET, &current, None, false)
                 .await?;
             let headers = response.headers.clone();
-            let value = self.http.json(response)?;
+            let value = match self.http.json(response) {
+                // On page one these say that there is no such list for this
+                // token, later that the list was not read in full.
+                Err(ForgeError::NotFound(_) | ForgeError::Forbidden { .. }) if page > 1 => {
+                    return Err(ForgeError::Parse("missing later Gitea page".into()));
+                }
+                result => result?,
+            };
             let array = value
                 .as_array()
                 .ok_or_else(|| ForgeError::Parse("Gitea returned no list".into()))?;
@@ -401,11 +429,10 @@ impl Forge for GiteaClient {
         validate_repo(repo)?;
         let value = self.fetch_pr(repo, number).await?;
         let mut pr = map_pr_detail(repo, &value)?;
-        let reviews = self
-            .get_all(&format!("{}/reviews", self.pr_url(repo, number)), 3)
-            .await;
-        if let Ok(reviews) = reviews {
-            pr.reviewers = reviews.iter().filter_map(map_review).collect();
+        let url = format!("{}/reviews", self.pr_url(repo, number));
+        let reviews = optional_read(optional_deadline(), self.get_all(&url, 3)).await;
+        if let Some(Ok(reviews)) = reviews {
+            pr.reviewers = latest_verdicts(reviews.iter().filter_map(map_review).collect());
             pr.summary.review = aggregate_review(&pr.reviewers);
         }
         Ok(pr)
@@ -490,11 +517,13 @@ impl Forge for GiteaClient {
             .await?;
         let comments = comments.iter().filter_map(map_comment).collect::<Vec<_>>();
         // Read once: the reviews and their comment threads come from the
-        // same list.
-        let review_values = self
-            .get_all(&format!("{}/reviews", self.pr_url(repo, number)), 3)
-            .await
-            .unwrap_or_default();
+        // same list. A failed read is an error, not an empty list: the watch
+        // would take every old comment for a new one after it.
+        let review_values = if_readable(
+            self.get_all(&format!("{}/reviews", self.pr_url(repo, number)), 3)
+                .await,
+        )?
+        .unwrap_or_default();
         let reviews = review_values
             .iter()
             .filter_map(map_review)
@@ -506,18 +535,18 @@ impl Forge for GiteaClient {
                 continue;
             };
             let url = format!("{}/reviews/{review_id}/comments", self.pr_url(repo, number));
-            if let Ok(values) = self.get_all(&url, 2).await
-                && let Some(thread) = map_review_comments_thread(review_id, &values)
-            {
-                threads.push(thread);
-            }
+            let values = if_readable(self.get_all(&url, 2).await)?.unwrap_or_default();
+            threads.extend(values.iter().filter_map(map_review_comment));
         }
-        if threads.is_empty()
-            && let Ok(values) = self
-                .get_all(&format!("{}/comments", self.pr_url(repo, number)), 3)
-                .await
-        {
-            threads = group_comments_into_threads(&values);
+        if threads.is_empty() {
+            let url = format!("{}/comments", self.pr_url(repo, number));
+            let values = if_readable(self.get_all(&url, 3).await)?.unwrap_or_default();
+            threads.extend(
+                values
+                    .iter()
+                    .filter_map(map_review_comment)
+                    .filter(|thread| !thread.path.is_empty()),
+            );
         }
         Ok(ForgeCommentPage {
             repo: repo.clone(),
@@ -601,6 +630,133 @@ impl Forge for GiteaClient {
             truncated: more,
             commits,
         })
+    }
+
+    async fn pr_actions(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePrActions> {
+        validate_repo(repo)?;
+        let repo_url = self.repo_url(repo);
+        let reviews_url = format!("{}/reviews", self.pr_url(repo, number));
+        let user_url = format!("{}/user", self.api);
+        let (pr, repository, reviews, viewer) = futures::try_join!(
+            self.fetch_pr(repo, number),
+            self.http.get_json(&repo_url),
+            async { if_readable(self.get_all(&reviews_url, 3).await) },
+            async { Ok::<_, ForgeError>(self.http.get_json(&user_url).await.ok()) },
+        )?;
+        let branch = self
+            .rule_read(&format!(
+                "{repo_url}/branches/{}",
+                urlencode(&text(&pr["base"], "ref"))
+            ))
+            .await?
+            .unwrap_or(Value::Null);
+        let login = viewer.and_then(|viewer| optional_text(&viewer, "login"));
+        let own = login
+            .as_deref()
+            .is_some_and(|login| login.eq_ignore_ascii_case(&text(&pr["user"], "login")));
+        let push = !repository["permissions"].is_object()
+            || ["push", "admin"]
+                .iter()
+                .any(|role| repository["permissions"][role].as_bool() == Some(true));
+        let archived = repository["archived"].as_bool() == Some(true);
+        let unless =
+            |allowed: bool| (archived || !allowed).then_some(ForgeActionBlock::NotPermitted);
+        let mut merge_methods: Vec<_> = MERGE_STYLES
+            .iter()
+            // The newer switches are missing on a server without the style.
+            .filter(|(key, ..)| repository[key].as_bool() == Some(true))
+            .collect();
+        let default = repository["default_merge_style"].as_str();
+        merge_methods.sort_by_key(|(_, name, _)| Some(*name) != default);
+        let review = unless(true).or(own.then_some(ForgeActionBlock::OwnPullRequest));
+        let head_sha = optional_text(&pr["head"], "sha").unwrap_or_default();
+        let reviews = reviews.unwrap_or_default();
+        PrFacts {
+            repo,
+            number,
+            state: map_pr_summary(repo, &pr)
+                .ok_or_else(|| ForgeError::Parse("Gitea returned an incomplete PR".into()))?
+                .state,
+            draft: pr["draft"].as_bool().unwrap_or(false),
+            head_repo: fork_name(repo, &pr["head"]["repo"]),
+            merge_methods: merge_methods
+                .into_iter()
+                .map(|(.., method)| *method)
+                .collect(),
+            merge: unless(push && branch["user_can_merge"].as_bool() != Some(false)).or(
+                // False for conflicts and while the server still checks.
+                (pr["mergeable"].as_bool() == Some(false))
+                    .then_some(ForgeActionBlock::NotMergeable),
+            ),
+            approve: review.or(approved_head(&reviews, login.as_deref(), &head_sha)
+                .then_some(ForgeActionBlock::AlreadyApproved)),
+            request_changes: review,
+            manage: unless(own || push),
+            resolve_threads: Some(ForgeActionBlock::Unsupported),
+            head_sha: Some(head_sha),
+        }
+        .finish()
+    }
+
+    async fn act_on_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        head_sha: &str,
+        action: &ForgePrAction,
+    ) -> Result<Option<ForgePrNotice>> {
+        validate_repo(repo)?;
+        let pr = self.fetch_pr(repo, number).await?;
+        same_head(pr["head"]["sha"].as_str(), head_sha)?;
+        let url = self.pr_url(repo, number);
+        match action {
+            ForgePrAction::Merge { method } => {
+                let style = MERGE_STYLES
+                    .iter()
+                    .find(|(.., known)| known == method)
+                    .map_or("merge", |(_, name, _)| *name);
+                self.http
+                    .post_json(
+                        &format!("{url}/merge"),
+                        &json!({"Do": style, "head_commit_id": head_sha}),
+                    )
+                    .await
+                    .map_err(refused)?;
+            }
+            ForgePrAction::Review { verdict, body } => {
+                let event = match verdict {
+                    ForgeReviewVerdict::Approve => "APPROVED",
+                    ForgeReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+                };
+                self.http
+                    .post_json(
+                        &format!("{url}/reviews"),
+                        &json!({"commit_id": head_sha, "event": event, "body": body.trim()}),
+                    )
+                    .await?;
+            }
+            ForgePrAction::Close => {
+                self.http
+                    .patch_json(&url, &json!({"state": "closed"}))
+                    .await?;
+            }
+            ForgePrAction::Reopen => {
+                self.http
+                    .patch_json(&url, &json!({"state": "open"}))
+                    .await?;
+            }
+            ForgePrAction::MarkReady => {
+                let title = ready_title(&text(&pr, "title"), &["WIP:", "[WIP]"])?;
+                self.http.patch_json(&url, &json!({"title": title})).await?;
+            }
+            ForgePrAction::ResolveThread { .. } => {
+                return Err(ForgeError::Unsupported(format!(
+                    "{}'s API cannot resolve review threads; resolve it on the forge",
+                    self.kind.display_name()
+                )));
+            }
+        }
+        Ok(None)
     }
 
     async fn reply(
@@ -756,12 +912,12 @@ impl Forge for GiteaClient {
         self.read_lifecycle(repo, number).await
     }
 
-    async fn act_on_pr(
+    async fn apply_pr_lifecycle(
         &self,
         repo: &ForgeRepoRef,
         number: u32,
         expected_head: &str,
-        action: rein_protocol::ForgePrAction,
+        action: rein_protocol::ForgePrLifecycleAction,
     ) -> Result<rein_protocol::ForgePrActionOutcome> {
         self.perform(repo, number, expected_head, action).await
     }
@@ -943,8 +1099,9 @@ fn map_pr_detail(repo: &ForgeRepoRef, value: &Value) -> Result<ForgePullRequest>
         .unwrap_or_default();
     let mergeable = match value["mergeable"].as_bool() {
         Some(true) => ForgeMergeable::Mergeable,
-        Some(false) => ForgeMergeable::Conflicting,
-        None => ForgeMergeable::Unknown,
+        // Also false for a draft and while the server still checks, so it
+        // does not say there are conflicts.
+        Some(false) | None => ForgeMergeable::Unknown,
     };
     Ok(ForgePullRequest {
         summary,
@@ -1006,6 +1163,8 @@ fn map_comment(value: &Value) -> Option<ForgeComment> {
 
 fn map_review(value: &Value) -> Option<ForgeReview> {
     let state = match value["state"].as_str().unwrap_or_default() {
+        // A dismissed review keeps the state it was submitted with.
+        _ if value["dismissed"].as_bool() == Some(true) => ForgeReviewState::Dismissed,
         "APPROVED" => ForgeReviewState::Approved,
         "REQUEST_CHANGES" => ForgeReviewState::ChangesRequested,
         "COMMENT" => ForgeReviewState::Commented,
@@ -1023,81 +1182,48 @@ fn map_review(value: &Value) -> Option<ForgeReview> {
     })
 }
 
-fn map_review_comments_thread(review_id: u64, values: &[Value]) -> Option<ForgeReviewThread> {
-    let first = values.first()?;
-    let path = optional_text(first, "path").unwrap_or_default();
-    let line = first["original_position"]
-        .as_u64()
-        .or_else(|| first["position"].as_u64())
-        .map(|line| line as u32);
-    let comments = values
-        .iter()
-        .filter_map(|value| {
-            Some(ForgeReviewComment {
-                comment_id: value["id"].as_u64()?.to_string(),
-                thread_id: Some(review_id.to_string()),
-                author: text(&value["user"], "login"),
-                body: text(value, "body"),
-                created_at: parse_datetime(&value["created_at"], "created_at").ok()?,
-                updated_at: parse_optional_datetime(value.get("updated_at"), "updated_at")
-                    .ok()
-                    .flatten(),
-                web_url: optional_text(value, "html_url"),
-                path: optional_text(value, "path").unwrap_or_else(|| path.clone()),
-                line,
-                side: ForgeDiffSide::Right,
-                in_reply_to: None,
-            })
-        })
-        .collect();
+/// One inline comment as its own thread. A review can comment on many files,
+/// and the API does not say which comments answer each other.
+fn map_review_comment(value: &Value) -> Option<ForgeReviewThread> {
+    let comment_id = value["id"].as_u64()?.to_string();
+    let path = text(value, "path");
+    // `position` is the line in the new file and `original_position` the line
+    // in the old one; the side the comment is not on reads 0.
+    let line_at = |key: &str| {
+        value[key]
+            .as_u64()
+            .and_then(|line| u32::try_from(line).ok())
+            .filter(|line| *line > 0)
+    };
+    let (line, side) = match (line_at("position"), line_at("original_position")) {
+        (Some(line), _) => (Some(line), ForgeDiffSide::Right),
+        (None, Some(line)) => (Some(line), ForgeDiffSide::Left),
+        (None, None) => (None, ForgeDiffSide::Unknown),
+    };
+    let comment = ForgeReviewComment {
+        comment_id: comment_id.clone(),
+        thread_id: Some(comment_id.clone()),
+        author: text(&value["user"], "login"),
+        body: text(value, "body"),
+        created_at: parse_datetime(&value["created_at"], "created_at").ok()?,
+        updated_at: parse_optional_datetime(value.get("updated_at"), "updated_at")
+            .ok()
+            .flatten(),
+        web_url: optional_text(value, "html_url"),
+        path: path.clone(),
+        line,
+        side,
+        in_reply_to: None,
+    };
     Some(ForgeReviewThread {
-        thread_id: review_id.to_string(),
+        thread_id: comment_id,
         path,
         line,
-        side: ForgeDiffSide::Right,
-        resolved: false,
+        side,
+        resolved: value["resolver"].is_object(),
         outdated: false,
-        comments,
+        comments: vec![comment],
     })
-}
-
-fn group_comments_into_threads(values: &[Value]) -> Vec<ForgeReviewThread> {
-    let mut threads = Vec::new();
-    for value in values {
-        let Some(comment_id) = value["id"].as_u64() else {
-            continue;
-        };
-        let path = optional_text(value, "path").unwrap_or_default();
-        if path.is_empty() {
-            continue;
-        }
-        let comment = ForgeReviewComment {
-            comment_id: comment_id.to_string(),
-            thread_id: Some(comment_id.to_string()),
-            author: text(&value["user"], "login"),
-            body: text(value, "body"),
-            created_at: parse_datetime(&value["created_at"], "created_at")
-                .unwrap_or_else(|_| chrono::Utc::now()),
-            updated_at: parse_optional_datetime(value.get("updated_at"), "updated_at")
-                .ok()
-                .flatten(),
-            web_url: optional_text(value, "html_url"),
-            path: path.clone(),
-            line: value["position"].as_u64().map(|line| line as u32),
-            side: ForgeDiffSide::Right,
-            in_reply_to: None,
-        };
-        threads.push(ForgeReviewThread {
-            thread_id: comment_id.to_string(),
-            path,
-            line: comment.line,
-            side: ForgeDiffSide::Right,
-            resolved: false,
-            outdated: false,
-            comments: vec![comment],
-        });
-    }
-    threads
 }
 
 /// Keeps the newest row of each status context.
@@ -1148,26 +1274,5 @@ fn map_status(value: &Value) -> ForgeCheck {
         duration_ms: duration_ms(created_at.as_ref(), updated_at.as_ref()),
         started_at: created_at,
         completed_at: updated_at,
-    }
-}
-
-fn aggregate_review(reviews: &[ForgeReview]) -> ForgeReviewState {
-    if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::ChangesRequested)
-    {
-        ForgeReviewState::ChangesRequested
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Approved)
-    {
-        ForgeReviewState::Approved
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Commented)
-    {
-        ForgeReviewState::Commented
-    } else {
-        ForgeReviewState::Pending
     }
 }

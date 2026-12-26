@@ -1,4 +1,4 @@
-//! A project's own commands for making and removing a worktree (ADR-262).
+//! A project's own commands for making and removing a worktree (ADR-280).
 //!
 //! `rein.json` can name `worktree.create` and `worktree.remove`. They replace
 //! one step each: the `git worktree add` (with its checkout) of a new thread

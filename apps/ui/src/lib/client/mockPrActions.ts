@@ -1,5 +1,5 @@
 import type {
-  ForgePrAction,
+  ForgePrLifecycleAction,
   ForgePrActionKind,
   ForgePrActionOutcome,
   ForgePrLifecycle,
@@ -90,7 +90,7 @@ export class MockPrActions {
   /** Performs an offered action; `null` when it is not offered. */
   act(
     original: ForgePrSummary,
-    action: ForgePrAction,
+    action: ForgePrLifecycleAction,
     updatedAt: string,
   ): ForgePrActionOutcome | null {
     if (!this.lifecycle(original).actions.includes(action.type)) return null;

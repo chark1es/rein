@@ -1,4 +1,4 @@
-//! The browser on the computer itself (ADR-280).
+//! The browser on the computer itself (ADR-283).
 //!
 //! Starting a browser takes seconds and a page may take as long to answer, so
 //! everything but ending a watch and changing a profile's settings is
@@ -230,7 +230,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             topic: Some(Topic::Hosts),
             // The next one makes good a missed one.
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |revision, _last| {

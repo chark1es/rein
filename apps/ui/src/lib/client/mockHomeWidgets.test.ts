@@ -49,7 +49,7 @@ function daemon(scenario = "default") {
   return { frames, request, hello };
 }
 
-describe("the mock daemon's phone widgets (ADR-260)", () => {
+describe("the mock daemon's phone widgets (ADR-276)", () => {
   it("lists them, and pushes the list after a removal that changed it", async () => {
     const { frames, request, hello } = daemon();
     expect((await hello()).Ok?.home_widgets).toBe(true);

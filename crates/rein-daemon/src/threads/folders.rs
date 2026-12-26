@@ -1,4 +1,4 @@
-//! The project's other repositories and folders in a thread (ADR-261).
+//! The project's other repositories and folders in a thread (ADR-278).
 //!
 //! A worktree thread gets its own checkout of each chosen repository, made by
 //! the same creator as its workspace. The start is all or nothing: until the
@@ -37,9 +37,9 @@ impl FolderRollback {
         self.recorded = None;
         std::mem::take(&mut self.created)
             .into_iter()
-            .map(|created| {
+            .filter_map(|created| {
                 created.keep();
-                created.path.clone()
+                (!created.is_foreign()).then(|| created.path.clone())
             })
             .collect()
     }
@@ -156,8 +156,12 @@ impl ThreadManager {
                     let source = folder.path.to_str().ok_or_else(|| {
                         ManagerError::Internal("a project folder path is not valid UTF-8".into())
                     })?;
+                    // A folder can hold a fork's code of its own (ADR-266).
+                    let foreign = self
+                        .worktree_is_foreign(&folder.path, Some(request), start.from_origin)
+                        .await;
                     let created = creator
-                        .create_for_thread_from(source, request, prompt, base)
+                        .create_for_thread_from(source, request, prompt, base, foreign)
                         .await
                         .map_err(|error| match error {
                             CreateError::OriginUnavailable(message) => {
@@ -165,6 +169,9 @@ impl ThreadManager {
                                     "{}: {message}",
                                     folder.name
                                 ))
+                            }
+                            CreateError::HeadMoved(message) => {
+                                ManagerError::Conflict(format!("{}: {message}", folder.name))
                             }
                             CreateError::Failed(message) => {
                                 ManagerError::InvalidRequest(format!("{}: {message}", folder.name))

@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 
-import type { ForgeFileDiff, ForgeLineComment, ForgeReviewVerdict } from "@/gen";
+import type { ForgeDraftReviewVerdict, ForgeFileDiff, ForgeLineComment } from "@/gen";
 import { storedSetting } from "@/lib/storedSetting";
 import { type PatchRow, parsePatch } from "../store";
 
@@ -187,7 +187,7 @@ export function asLineComment(draft: DraftComment): ForgeLineComment {
 
 /** What a review still needs before the forge takes it, or null. */
 export function missingFrom(
-  verdict: ForgeReviewVerdict,
+  verdict: ForgeDraftReviewVerdict,
   summary: string,
   comments: number,
 ): "summary" | "anything" | null {

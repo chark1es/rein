@@ -27,6 +27,8 @@ pub const MAX_BROWSER_TEXT: usize = 64 * 1024;
 /// The version of the browser operations this crate describes
 /// ([`BrowserRequest::Host`]'s `version`). 1 is what an app that sends no
 /// version understands; 2 and 3 add what [`BrowserOp::host_version`] says.
+/// `page_actions` is offered beside it, not part of it: apps that know those
+/// know no versions.
 pub const BROWSER_HOST_VERSION: u32 = 3;
 
 /// Most bytes one [`BrowserOp::Upload`] may put in a page, over all its files.
@@ -34,6 +36,21 @@ pub const MAX_BROWSER_UPLOAD: u64 = 8 * 1024 * 1024;
 
 /// Most files one [`BrowserOp::Upload`] may name.
 pub const MAX_BROWSER_UPLOAD_FILES: usize = 8;
+
+/// The keys an app that offers `page_actions` and no version can press.
+const PAGE_ACTION_KEYS: &[&str] = &[
+    "Enter",
+    "Escape",
+    "Space",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+];
 
 /// Smallest and largest width or height of a [`BrowserOp::Resize`].
 pub const BROWSER_VIEWPORT_SIDE: std::ops::RangeInclusive<u32> = 240..=2560;
@@ -237,7 +254,7 @@ pub enum BrowserOp {
         /// The address; the thread's `localhost` is its computer's.
         url: String,
     },
-    /// Open a new tab in a profile of the computer's own browser (ADR-280).
+    /// Open a new tab in a profile of the computer's own browser (ADR-283).
     /// Never sent to a desktop app, which has no such profiles.
     OpenProfile {
         /// The address.
@@ -371,14 +388,16 @@ pub enum BrowserOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         element: Option<String>,
-        /// The key, as `KeyboardEvent.key` names it.
+        /// The key, as `KeyboardEvent.key` names it. `Space` is the space bar
+        /// too: apps and computers that know only `page_actions` call it that.
         key: String,
         /// Keys held meanwhile.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<BrowserModifier>>", optional)]
         modifiers: Vec<BrowserModifier>,
     },
-    /// Scroll the page or a container.
+    /// Scroll the page or a container: by `dx` and `dy`, `to` one end, or in a
+    /// `direction`.
     Scroll {
         /// The tab.
         tab: String,
@@ -387,16 +406,25 @@ pub enum BrowserOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         element: Option<String>,
-        /// CSS pixels to the right.
+        /// CSS pixels to the right. A computer that knows only
+        /// `page_actions` omits both distances.
         #[serde(default)]
+        #[ts(as = "Option<i32>", optional)]
         dx: i32,
         /// CSS pixels down.
         #[serde(default)]
+        #[ts(as = "Option<i32>", optional)]
         dy: i32,
         /// Go to one end instead.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         to: Option<BrowserScrollTo>,
+        /// Go most of a screenful this way instead, or to one end, in what
+        /// scrolls around the element or in the middle of the page. Only for
+        /// an app that offered `page_actions`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        direction: Option<BrowserScroll>,
     },
     /// Put files in a file input, or in the one a button's picker is for.
     Upload {
@@ -429,6 +457,19 @@ pub enum BrowserOp {
         /// How long to wait.
         timeout_ms: u32,
     },
+    /// Wait until the page shows some text, whatever its case, or no longer
+    /// does. Only for an app that offered [`BrowserRequest::Host`]'s
+    /// `page_actions`; [`BrowserOp::Wait`] has more conditions.
+    WaitFor {
+        /// The tab.
+        tab: String,
+        /// The text, whatever its case.
+        text: String,
+        /// Wait until it is gone instead.
+        gone: bool,
+        /// How long to wait, in milliseconds.
+        timeout_ms: u32,
+    },
     /// Run JavaScript in the page. Only while
     /// [`BrowserAgentSettings::scripts`] is on.
     Evaluate {
@@ -456,6 +497,24 @@ pub enum BrowserOp {
     },
 }
 
+/// The `direction` of a [`BrowserOp::Scroll`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserScroll {
+    /// Up most of a screenful.
+    Up,
+    /// Down most of a screenful.
+    Down,
+    /// Left most of a screenful.
+    Left,
+    /// Right most of a screenful.
+    Right,
+    /// To the top.
+    Top,
+    /// To the bottom.
+    Bottom,
+}
+
 impl BrowserOp {
     /// The tab the call acts on, if it names one.
     pub fn tab(&self) -> Option<&str> {
@@ -477,6 +536,7 @@ impl BrowserOp {
             | Self::Scroll { tab, .. }
             | Self::Upload { tab, .. }
             | Self::Wait { tab, .. }
+            | Self::WaitFor { tab, .. }
             | Self::Evaluate { tab, .. }
             | Self::RecordStart { tab }
             | Self::RecordStop { tab }
@@ -486,7 +546,8 @@ impl BrowserOp {
 
     /// The host version an app needs to do this. An older app would not
     /// answer a new operation at all, and would do a plain left click for a
-    /// right one, so the daemon never sends it either.
+    /// right one, so the daemon never sends it either. [`u32::MAX`] is what no
+    /// version covers: only an app that offers `page_actions` does it.
     pub fn host_version(&self) -> u32 {
         match self {
             Self::Click {
@@ -500,6 +561,10 @@ impl BrowserOp {
                     && modifiers.is_empty();
                 if plain { 1 } else { 2 }
             }
+            Self::WaitFor { .. }
+            | Self::Scroll {
+                direction: Some(_), ..
+            } => u32::MAX,
             Self::Open { .. }
             | Self::Navigate { .. }
             | Self::Snapshot { .. }
@@ -519,6 +584,75 @@ impl BrowserOp {
             | Self::Wait { .. }
             | Self::Evaluate { .. } => 2,
             Self::OpenProfile { .. } | Self::RecordStart { .. } | Self::RecordStop { .. } => 3,
+        }
+    }
+
+    /// The operation as an app that made this offer to host understands it, or
+    /// nothing when it would not answer, or would do something else. An app
+    /// may know `page_actions` and no version: it gets a key, a scroll or a
+    /// wait in the shape it has for them.
+    pub fn for_host(self, version: u32, page_actions: bool) -> Option<Self> {
+        if self.host_version() <= version.max(1) {
+            return Some(self);
+        }
+        if page_actions {
+            self.page_action()
+        } else {
+            None
+        }
+    }
+
+    /// The operation as one of the `page_actions`, if it is one.
+    fn page_action(self) -> Option<Self> {
+        match self {
+            Self::Press {
+                tab,
+                element,
+                key,
+                modifiers,
+            } => {
+                let key = if key == " " { "Space".to_owned() } else { key };
+                let known = modifiers.is_empty() && PAGE_ACTION_KEYS.contains(&key.as_str());
+                known.then_some(Self::Press {
+                    tab,
+                    element,
+                    key,
+                    modifiers,
+                })
+            }
+            Self::Scroll {
+                tab,
+                element,
+                dx: 0,
+                dy: 0,
+                to,
+                direction,
+            } => Some(Self::Scroll {
+                tab,
+                element,
+                dx: 0,
+                dy: 0,
+                to: None,
+                direction: direction.or(to.map(|to| match to {
+                    BrowserScrollTo::Top => BrowserScroll::Top,
+                    BrowserScrollTo::Bottom => BrowserScroll::Bottom,
+                })),
+            }),
+            Self::Wait {
+                tab,
+                selector: None,
+                text: Some(text),
+                url: None,
+                gone,
+                timeout_ms,
+            } => Some(Self::WaitFor {
+                tab,
+                text,
+                gone,
+                timeout_ms,
+            }),
+            wait @ Self::WaitFor { .. } => Some(wait),
+            _ => None,
         }
     }
 }
@@ -633,6 +767,12 @@ pub enum BrowserRequest {
         #[serde(default)]
         #[ts(as = "Option<u32>", optional)]
         version: u32,
+        /// Whether it answers `wait_for`, `press` and `scroll` with a
+        /// `direction` (ADR-259), whatever its version. An older app omits it
+        /// (`false`).
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        page_actions: bool,
     },
     /// The answer to a [`crate::ServerFrame::BrowserCall`] this connection
     /// received. Answered with [`crate::ResponseBody::Ack`].
@@ -690,7 +830,8 @@ mod tests {
         assert_eq!(
             BrowserRequest::Host {
                 enabled: true,
-                version: BROWSER_HOST_VERSION
+                version: BROWSER_HOST_VERSION,
+                page_actions: true
             }
             .required_scope(),
             PairScope::Terminal
@@ -714,6 +855,28 @@ mod tests {
             serde_json::json!({"op": "type", "tab": "abc", "element": "e3", "text": "hi", "submit": false})
         );
         assert_eq!(op.tab(), Some("abc"));
+        assert_eq!(op.host_version(), 1);
+        let press: BrowserOp = serde_json::from_value(
+            serde_json::json!({"op": "press", "tab": "abc", "key": "Escape"}),
+        )
+        .unwrap();
+        assert!(press.clone().for_host(1, true).is_some());
+        assert!(press.clone().for_host(1, false).is_none());
+        assert_eq!(
+            serde_json::to_value(&press).unwrap(),
+            serde_json::json!({"op": "press", "tab": "abc", "key": "Escape"})
+        );
+        // An app from before the page actions offers none.
+        let host: BrowserRequest =
+            serde_json::from_value(serde_json::json!({"type": "host", "enabled": true})).unwrap();
+        assert_eq!(
+            host,
+            BrowserRequest::Host {
+                enabled: true,
+                version: 0,
+                page_actions: false
+            }
+        );
         let ok: BrowserCallResult =
             serde_json::from_value(serde_json::json!({"result": "ok", "tab": "t1"})).unwrap();
         assert!(matches!(ok, BrowserCallResult::Ok { tab: Some(ref t), .. } if t == "t1"));
@@ -785,6 +948,66 @@ mod tests {
         }
     }
 
+    /// An app that offers `page_actions` and no version gets what it knows,
+    /// in its own shape, and nothing it would do wrong.
+    #[test]
+    fn a_page_actions_app_gets_only_what_it_knows() {
+        let press = |key: &str, modifiers: Vec<BrowserModifier>| BrowserOp::Press {
+            tab: "a".into(),
+            element: None,
+            key: key.into(),
+            modifiers,
+        };
+        assert_eq!(
+            press(" ", Vec::new()).for_host(0, true),
+            Some(press("Space", Vec::new()))
+        );
+        assert_eq!(press("x", Vec::new()).for_host(0, true), None);
+        let shifted = press("Enter", vec![BrowserModifier::Shift]);
+        assert_eq!(shifted.clone().for_host(0, true), None);
+        assert_eq!(shifted.clone().for_host(2, false), Some(shifted));
+
+        let scroll = |dy, to, direction| BrowserOp::Scroll {
+            tab: "a".into(),
+            element: None,
+            dx: 0,
+            dy,
+            to,
+            direction,
+        };
+        let down = scroll(0, None, Some(BrowserScroll::Down));
+        assert_eq!(down.clone().for_host(3, false), None);
+        assert_eq!(down.clone().for_host(3, true), Some(down));
+        assert_eq!(scroll(40, None, None).for_host(0, true), None);
+        assert_eq!(
+            scroll(0, Some(BrowserScrollTo::Bottom), None).for_host(0, true),
+            Some(scroll(0, None, Some(BrowserScroll::Bottom)))
+        );
+
+        let wait = |selector: Option<&str>| BrowserOp::Wait {
+            tab: "a".into(),
+            selector: selector.map(str::to_owned),
+            text: Some("Saved".into()),
+            url: None,
+            gone: false,
+            timeout_ms: 5000,
+        };
+        let wait_for = BrowserOp::WaitFor {
+            tab: "a".into(),
+            text: "Saved".into(),
+            gone: false,
+            timeout_ms: 5000,
+        };
+        assert_eq!(wait(None).for_host(0, true), Some(wait_for.clone()));
+        assert_eq!(wait(None).for_host(3, true), Some(wait(None)));
+        assert_eq!(wait(Some("main")).for_host(0, true), None);
+        assert_eq!(wait_for.for_host(3, false), None);
+        assert_eq!(
+            BrowserOp::Status { tab: "a".into() }.for_host(0, true),
+            None
+        );
+    }
+
     #[test]
     fn older_peers_messages_still_parse() {
         // An app from before versions.
@@ -794,13 +1017,29 @@ mod tests {
             host,
             BrowserRequest::Host {
                 enabled: true,
-                version: 0
+                version: 0,
+                page_actions: false
             }
         );
         // A daemon from before scripts.
         let settings: BrowserAgentSettings =
             serde_json::from_value(serde_json::json!({"agent_access": true})).unwrap();
         assert!(settings.agent_access && !settings.scripts);
+        // A computer that knows only the page actions leaves the distances out.
+        let scroll: BrowserOp = serde_json::from_value(
+            serde_json::json!({"op": "scroll", "tab": "abc", "direction": "down"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            scroll,
+            BrowserOp::Scroll {
+                dx: 0,
+                dy: 0,
+                to: None,
+                direction: Some(BrowserScroll::Down),
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -24,7 +24,7 @@ import {
 } from "./store";
 
 /**
- * Which of the project's other folders a new worktree thread gets (ADR-261).
+ * Which of the project's other folders a new worktree thread gets (ADR-278).
  *
  * `control` is the picker, for a project that has any. `request` is what the
  * start sends: `null` when the list could not be read, so a start never

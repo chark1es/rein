@@ -181,7 +181,7 @@ function RowMenuItems({ pr, actions }: { pr: ForgePrSummary; actions: RowActions
       key={action}
       onSelect={() => (action === "close" ? actions.ask([pr]) : actions.act(pr, action))}
     >
-      {t(`actions.${action}`)}
+      {t(`lifecycle.${action}`)}
     </MenuItem>
   ));
 }

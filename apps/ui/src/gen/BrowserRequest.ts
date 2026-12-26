@@ -12,7 +12,12 @@ enabled: boolean, } | { "type": "host",
 /**
  * Whether it hosts.
  */
-enabled: boolean, } | { "type": "reply", 
+enabled: boolean, 
+/**
+ * Whether it answers `wait_for`, `press` and `scroll` (ADR-259). An
+ * older app omits it (`false`) and is never sent them.
+ */
+page_actions?: boolean, } | { "type": "reply", 
 /**
  * The call's id.
  */

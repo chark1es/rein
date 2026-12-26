@@ -31,6 +31,8 @@ use crate::{HarnessEvent, TurnReport};
 const OUTPUT_PREVIEW_CHARS: usize = 2_000;
 const SUMMARY_CHARS: usize = 140;
 const DIAGNOSTIC_CHARS: usize = 320;
+/// How many files a file-change approval names; the rest are counted.
+const PROMPT_FILES: usize = 5;
 
 /// The normaliser for one `codex app-server` process.
 ///
@@ -57,6 +59,10 @@ pub struct CodexParser {
     /// adds only what is new (Codex repeats a report when rate limits change).
     last_total: Option<Usage>,
     limit_seen: bool,
+    /// The account ran out by its last snapshot, and when it says capacity
+    /// returns. Only a turn that then fails on a limit uses it (ADR-252): the
+    /// request that reached 100% still answers, and credits can carry on.
+    pending_limit: Option<limit::Reached>,
     error_seen: bool,
     /// Paces the proof of life sent for reasoning, which rein does not show
     /// (ADR-201).
@@ -84,6 +90,10 @@ pub struct CodexParser {
     /// The last terminal error Codex reported in this turn, for a
     /// compaction the turn's end leaves unfinished.
     last_error: Option<String>,
+    /// Images generated in this turn that the reply does not show yet.
+    images: Vec<String>,
+    /// The reply since the first of them, to see which it shows itself.
+    image_reply: String,
 }
 
 /// A compaction Codex started and has not finished.
@@ -203,6 +213,7 @@ impl CodexParser {
             usage_emitted: false,
             last_total: None,
             limit_seen: false,
+            pending_limit: None,
             error_seen: false,
             progress: crate::progress::ProgressThrottle::default(),
             reasoning: crate::progress::ReasoningGate::default(),
@@ -214,6 +225,8 @@ impl CodexParser {
             compaction: None,
             last_context: None,
             last_error: None,
+            images: Vec::new(),
+            image_reply: String::new(),
         }
     }
 
@@ -354,6 +367,8 @@ impl CodexParser {
                     self.usage = Usage::default();
                     self.usage_emitted = false;
                     self.carried_duration_ms = 0;
+                    self.images.clear();
+                    self.image_reply.clear();
                 }
                 self.held_error = None;
                 self.limit_seen = false;
@@ -377,6 +392,7 @@ impl CodexParser {
                     self.agent_deltas.insert(item_id.to_string());
                 }
                 self.state = AgentState::Thinking;
+                self.note_reply(delta);
                 if delta.is_empty() {
                     Vec::new()
                 } else {
@@ -395,7 +411,10 @@ impl CodexParser {
             "item/started" => self.on_item(params, false),
             "item/completed" => self.on_item(params, true),
             "thread/tokenUsage/updated" => self.on_usage(params),
-            "account/rateLimits/updated" => self.on_rate_limits(params),
+            "account/rateLimits/updated" => {
+                self.on_rate_limits(params);
+                Vec::new()
+            }
             "error" => self.on_error(params),
             "turn/completed" => self.on_turn_completed(params),
             "mcpServer/startupStatus/updated" | "mcpServer/startupStatus" => {
@@ -503,19 +522,26 @@ impl CodexParser {
         events
     }
 
-    fn on_rate_limits(&mut self, params: &Value) -> Vec<HarnessEvent> {
-        if self.limit_seen {
-            return Vec::new();
+    /// A snapshot of the account's windows. One at its limit does not pause
+    /// the thread: the turn may still complete, and only its failure says
+    /// otherwise.
+    fn on_rate_limits(&mut self, params: &Value) {
+        let id = &params["rateLimits"]["limitId"];
+        if let Some(reset_at) = limit::rate_limit_hit(params, Utc::now()) {
+            self.pending_limit = Some(limit::Reached {
+                limit: id.clone(),
+                reset_at,
+            });
+        } else if limit::rate_limit_free(params)
+            && self
+                .pending_limit
+                .as_ref()
+                .is_some_and(|reached| reached.limit == *id)
+        {
+            // The window it named is over; its clock says nothing about the
+            // next refusal.
+            self.pending_limit = None;
         }
-        let Some(reset_at) = limit::rate_limit_hit(params, Utc::now()) else {
-            return Vec::new();
-        };
-        self.limit_seen = true;
-        self.state = AgentState::RateLimited;
-        vec![HarnessEvent::LimitHit {
-            reset_at,
-            auto_resume: reset_at.is_some(),
-        }]
     }
 
     fn on_error(&mut self, params: &Value) -> Vec<HarnessEvent> {
@@ -557,9 +583,19 @@ impl CodexParser {
             }
             self.limit_seen = true;
             self.state = AgentState::RateLimited;
+            // The snapshot's clock is structured, the message's is prose. A
+            // time that has passed is no reset any more: a resume at it would
+            // run at once into the same limit.
+            let now = Utc::now();
+            let reset_at = self
+                .pending_limit
+                .as_ref()
+                .and_then(|reached| reached.reset_at)
+                .filter(|reset| *reset > now)
+                .or(signal.reset_at.filter(|reset| *reset > now));
             return vec![HarnessEvent::LimitHit {
-                reset_at: signal.reset_at,
-                auto_resume: signal.reset_at.is_some(),
+                reset_at,
+                auto_resume: reset_at.is_some(),
             }];
         }
         if self.error_seen {
@@ -615,6 +651,7 @@ impl CodexParser {
                     return Vec::new();
                 }
                 let text = item["text"].as_str().unwrap_or_default();
+                self.note_reply(text);
                 if text.is_empty() {
                     Vec::new()
                 } else {
@@ -655,6 +692,7 @@ impl CodexParser {
             "dynamicToolCall" | "collabAgentToolCall" => self.on_dynamic_tool(item, completed),
             "webSearch" => self.on_web_search(item, completed),
             "imageView" => self.on_image_view(item, completed),
+            "imageGeneration" => self.on_image_generation(item, completed),
             _ => Vec::new(),
         }
     }
@@ -705,7 +743,7 @@ impl CodexParser {
             item["aggregatedOutput"]
                 .as_str()
                 .filter(|output| !output.trim().is_empty())
-                .map(|output| command_preview(output.trim()))
+                .map(|output| crate::command_output::preview(output, None))
         } else {
             None
         };
@@ -826,6 +864,70 @@ impl CodexParser {
         )
     }
 
+    /// Codex generates an image (ADR-252). The picture itself reaches the
+    /// thread through the reply, at the turn's end.
+    fn on_image_generation(&mut self, item: &Value, completed: bool) -> Vec<HarnessEvent> {
+        let prompt = item["revisedPrompt"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let input = (!prompt.is_empty()).then(|| json!({ "prompt": prompt }));
+        let (status, output) = if completed {
+            let outcome = image_generation_outcome(item);
+            if let Ok(Some(path)) = &outcome
+                && !self.images.contains(path)
+            {
+                self.images.push(path.clone());
+            }
+            match outcome {
+                Ok(path) => (ToolCallStatus::Completed, path),
+                Err(reason) => (ToolCallStatus::Failed, Some(reason)),
+            }
+        } else {
+            (ToolCallStatus::Running, None)
+        };
+        self.state = AgentState::RunningTool;
+        self.tool_event(
+            item,
+            "image_generation",
+            &truncate_chars(&prompt, SUMMARY_CHARS),
+            input,
+            status,
+            output,
+        )
+    }
+
+    /// Keeps the reply written after an image was made.
+    fn note_reply(&mut self, text: &str) {
+        if !self.images.is_empty() {
+            self.image_reply.push_str(text);
+        }
+    }
+
+    /// The turn's generated images its reply does not show, as Markdown images
+    /// with their absolute paths: the thread's daemon copies a file an
+    /// assistant message names (ADR-128). Decided at the turn's end, since the
+    /// agent may show them itself in its last words.
+    fn unshown_images(&mut self) -> Option<HarnessEvent> {
+        let reply = std::mem::take(&mut self.image_reply);
+        let lines: Vec<String> = std::mem::take(&mut self.images)
+            .iter()
+            .filter(|path| !shows_image(&reply, path))
+            .filter_map(|path| image_line(path))
+            .collect();
+        (!lines.is_empty()).then(|| HarnessEvent::TextDelta {
+            text: format!("\n\n{}\n", lines.join("\n\n")),
+        })
+    }
+
+    /// The files an open `fileChange` item changes, for the approval that asks
+    /// about it: the request itself names only the item (ADR-252).
+    pub(super) fn open_file_changes(&self, item_id: &str) -> Option<String> {
+        let meta = self.tool_calls.get(item_id)?;
+        describe_file_changes(&meta.input.as_ref()?["changes"])
+    }
+
     fn tool_event(
         &mut self,
         item: &Value,
@@ -922,6 +1024,7 @@ impl CodexParser {
         self.continuing = false;
 
         let mut events: Vec<HarnessEvent> = closed.into_iter().collect();
+        events.extend(self.unshown_images());
         // A held capacity notice is reported as it would have been, first.
         if let Some(held) = held {
             let message = crate::context::provider_error(&held, "codex reported an error");
@@ -986,6 +1089,7 @@ impl CodexParser {
         events.push(HarnessEvent::TurnCompleted { status, usage });
 
         self.limit_seen = false;
+        self.pending_limit = None;
         self.error_seen = false;
         self.usage_emitted = false;
         self.agent_deltas.clear();
@@ -1117,11 +1221,7 @@ pub fn approval_from_request(method: &str, params: &Value) -> Option<ApprovalReq
         }
         "item/fileChange/requestApproval" => {
             let item_id = params["itemId"].as_str()?;
-            let prompt = params["reason"]
-                .as_str()
-                .filter(|reason| !reason.is_empty())
-                .unwrap_or("Apply the requested file changes")
-                .to_string();
+            let prompt = file_change_prompt(params, None);
             Some(ApprovalRequest {
                 approval_id: item_id.to_string(),
                 method: method.to_string(),
@@ -1246,6 +1346,143 @@ pub fn approval_from_request(method: &str, params: &Value) -> Option<ApprovalReq
         }
         _ => None,
     }
+}
+
+/// The text of a file-change approval: the files (`files`, from the item the
+/// request names), the folder it would open for the rest of the session, then
+/// Codex's reason.
+pub(super) fn file_change_prompt(params: &Value, files: Option<String>) -> String {
+    let field = |key: &str| {
+        params[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    let mut lines: Vec<String> = files.into_iter().collect();
+    if let Some(root) = field("grantRoot") {
+        lines.push(format!(
+            "Allow writes anywhere in {root} for the rest of this session"
+        ));
+    }
+    lines.extend(field("reason").map(str::to_owned));
+    if lines.is_empty() {
+        "Apply the requested file changes".to_owned()
+    } else {
+        lines.join("\n")
+    }
+}
+
+/// Names a patch's files and what happens to each: "Edit src/a.rs, create
+/// src/b.rs (+3 more)". A verb is written where it changes.
+pub(super) fn describe_file_changes(changes: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut last_verb = "";
+    let mut more = 0_usize;
+    for change in changes.as_array()? {
+        let Some(path) = change["path"].as_str().filter(|path| !path.is_empty()) else {
+            continue;
+        };
+        if parts.len() == PROMPT_FILES {
+            more += 1;
+            continue;
+        }
+        let kind = &change["kind"];
+        let moved = kind["move_path"]
+            .as_str()
+            .filter(|to| !to.is_empty() && *to != path);
+        let verb = match kind["type"].as_str().or_else(|| kind.as_str()) {
+            Some("add") => "create",
+            Some("delete") => "delete",
+            _ if moved.is_some() => "move",
+            _ => "edit",
+        };
+        let target = match moved {
+            Some(to) if verb == "move" => format!("{path} to {to}"),
+            _ => path.to_owned(),
+        };
+        parts.push(if verb == last_verb {
+            target
+        } else {
+            format!("{verb} {target}")
+        });
+        last_verb = verb;
+    }
+    let mut text = parts.join(", ");
+    // The verbs are ASCII, so the first byte is the first letter.
+    text.get_mut(..1)?.make_ascii_uppercase();
+    if more > 0 {
+        text.push_str(&format!(" (+{more} more)"));
+    }
+    Some(text)
+}
+
+/// How an image generation ended: its file when Codex saved one, else why it
+/// failed. Reads the app-server's item and both shapes a rollout keeps
+/// (`saved_path` for the hosted tool, `savedPath` for Codex's own).
+pub(crate) fn image_generation_outcome(item: &Value) -> Result<Option<String>, String> {
+    let failure = &item["failure"];
+    if !failure.is_null() {
+        return Err(match failure["type"].as_str() {
+            Some("usageLimitExceeded") => {
+                match failure["resetsAt"]
+                    .as_i64()
+                    .and_then(|at| DateTime::<Utc>::from_timestamp(at, 0))
+                {
+                    Some(at) => format!(
+                        "The image generation limit is reached. It resets at {}.",
+                        at.format("%Y-%m-%d %H:%M UTC")
+                    ),
+                    None => "The image generation limit is reached.".to_owned(),
+                }
+            }
+            Some(kind) => format!("Image generation failed: {kind}"),
+            None => "Image generation failed".to_owned(),
+        });
+    }
+    match item["status"].as_str().unwrap_or_default() {
+        "failed" => Err("Image generation failed".to_owned()),
+        "cancelled" => Err("Image generation was cancelled".to_owned()),
+        // The hosted tool can complete an item still marked "generating".
+        _ => Ok(item["savedPath"]
+            .as_str()
+            .or_else(|| item["saved_path"].as_str())
+            .filter(|path| !path.trim().is_empty())
+            .map(str::to_owned)),
+    }
+}
+
+/// A Markdown image of a local file, or `None` for a path Markdown cannot
+/// name. The daemon decodes `%` and cuts at `#`, so both are written encoded.
+/// Markdown drops a backslash before punctuation (`C:\Users\me\.codex`), so a
+/// Windows path is written with slashes.
+fn image_line(path: &str) -> Option<String> {
+    if path.contains(['<', '>', '\n', '\r']) {
+        return None;
+    }
+    let slash = if path.as_bytes().get(1) == Some(&b':') {
+        "/"
+    } else {
+        "%5C"
+    };
+    let target = path
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('\\', slash);
+    Some(format!("![Generated image](<{target}>)"))
+}
+
+/// Whether `text` already shows `path` as a Markdown image. A path only named
+/// or linked shows no picture.
+fn shows_image(text: &str, path: &str) -> bool {
+    let plain = |text: &str| text.replace("%20", " ").replace('\\', "/");
+    let (text, path) = (plain(text), plain(path));
+    text.match_indices(&path).any(|(at, _)| {
+        let before = text[..at].trim_end_matches('<');
+        before
+            .strip_suffix("](")
+            .and_then(|before| before.rfind('[').map(|open| &before[..open]))
+            .is_some_and(|before| before.ends_with('!'))
+    })
 }
 
 /// Builds the full JSON-RPC response frame for an approval decision.
@@ -1494,23 +1731,6 @@ fn value_preview(value: &Value) -> String {
         Value::String(text) => truncate_chars(text.trim(), OUTPUT_PREVIEW_CHARS),
         other => truncate_chars(&other.to_string(), OUTPUT_PREVIEW_CHARS),
     }
-}
-
-/// Keep the verdict at the end of long test runs. Redact before slicing so
-/// a token whose prefix falls outside the preview cannot leak its suffix.
-/// The daemon also applies its live-value redactor before selecting activity.
-fn command_preview(text: &str) -> String {
-    let text = rein_forge::redact(text);
-    if text.chars().nth(OUTPUT_PREVIEW_CHARS).is_none() {
-        return text;
-    }
-    const TAIL: usize = 512;
-    let mut preview: String = text.chars().take(OUTPUT_PREVIEW_CHARS - TAIL - 1).collect();
-    preview.push('…');
-    if let Some((start, _)) = text.char_indices().rev().nth(TAIL - 1) {
-        preview.push_str(&text[start..]);
-    }
-    preview
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -2266,6 +2486,264 @@ mod session_tests {
             parser.push_value(&item("item/completed", "rs_2")),
             vec![HarnessEvent::Reasoning { open: false }]
         );
+    }
+
+    fn exhausted() -> Value {
+        json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
+            "primary":{"usedPercent":100,"resetsAt":4_102_444_800_i64},"rateLimitReachedType":"primary"}}})
+    }
+
+    fn limits(events: &[HarnessEvent]) -> Vec<Option<i64>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::LimitHit { reset_at, .. } => Some(reset_at.map(|at| at.timestamp())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The request that used the last of the allowance still answers, and
+    /// credits can carry on after it: a snapshot at 100% is no limit by
+    /// itself. A failed turn's limit takes its reset from it.
+    #[test]
+    fn a_full_snapshot_is_a_limit_only_when_the_turn_fails_on_it() {
+        let end = |status: &str, error: Value| json!({"method":"turn/completed","params":{"turn":{"id":"t","status":status,"error":error}}});
+        let limited = json!({"message":"try later","codexErrorInfo":"usageLimitExceeded"});
+        for (end, expected) in [
+            (end("completed", Value::Null), vec![]),
+            (end("interrupted", Value::Null), vec![]),
+            (end("failed", json!({"message":"upstream failure"})), vec![]),
+            (end("failed", limited.clone()), vec![Some(4_102_444_800)]),
+        ] {
+            let mut parser = CodexParser::new();
+            assert!(parser.push_value(&exhausted()).is_empty());
+            let events = parser.push_value(&end);
+            assert_eq!(limits(&events), expected, "{end}");
+            // It is not kept for a later turn.
+            let later = parser.push_value(&json!({"method":"turn/completed","params":{
+                "turn":{"id":"u","status":"failed","error":limited}}}));
+            assert_eq!(limits(&later), [None], "{end}");
+        }
+    }
+
+    /// Credits carried the turn past a full window. What it names is over by
+    /// the time they run out: a resume then would run into the same refusal.
+    #[test]
+    fn a_reset_that_is_over_never_beats_the_failures_own() {
+        let snapshot = |limit: &str, primary: Value| {
+            json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
+                "limitId":limit,"primary":primary}}})
+        };
+        let full = |reset: i64| json!({"usedPercent":100,"resetsAt":reset});
+        let future = 4_102_444_800;
+        for (snapshots, message, expected) in [
+            // The clock has passed.
+            (
+                vec![snapshot("codex", full(1_700_000_000))],
+                "resets at 2099-11-13T15:00:00Z",
+                Some(4_098_265_200),
+            ),
+            (
+                vec![snapshot("codex", full(1_700_000_000))],
+                "try later",
+                None,
+            ),
+            (vec![], "resets at 2020-11-13T15:00:00Z", None),
+            // The window has room again.
+            (
+                vec![
+                    snapshot("codex", full(future)),
+                    snapshot("codex", json!({"usedPercent":3,"resetsAt":future})),
+                ],
+                "try later",
+                None,
+            ),
+            // Another limit's room, or an update without a window, says
+            // nothing about it.
+            (
+                vec![
+                    snapshot("codex", full(future)),
+                    snapshot("image", json!({"usedPercent":3})),
+                    snapshot("codex", Value::Null),
+                ],
+                "try later",
+                Some(future),
+            ),
+        ] {
+            let mut parser = CodexParser::new();
+            for snapshot in &snapshots {
+                parser.push_value(snapshot);
+            }
+            let events = parser.push_value(&json!({"method":"turn/completed","params":{"turn":{
+                "id":"t","status":"failed",
+                "error":{"message":message,"codexErrorInfo":"usageLimitExceeded"}}}}));
+            assert_eq!(limits(&events), [expected], "{snapshots:?} {message}");
+        }
+    }
+
+    #[test]
+    fn a_file_change_approval_names_its_files() {
+        let mut parser = CodexParser::new();
+        let change = |path: &str, kind: &str| json!({"path":path,"kind":{"type":kind},"diff":""});
+        let mut item = json!({"type":"fileChange","id":"patch","status":"inProgress","changes":[
+            change("src/a.rs", "update"), change("src/b.rs", "update"), change("src/c.rs", "add"),
+            {"path":"d.rs","kind":{"type":"update","move_path":"e.rs"}}, change("f.rs", "delete"),
+            change("g.rs", "add"), change("h.rs", "add")]});
+        parser.push_value(&json!({"method":"item/started","params":{"item":item}}));
+        let files = parser.open_file_changes("patch");
+        assert_eq!(
+            files.as_deref(),
+            Some(
+                "Edit src/a.rs, src/b.rs, create src/c.rs, move d.rs to e.rs, delete f.rs (+2 more)"
+            )
+        );
+        assert_eq!(
+            file_change_prompt(
+                &json!({"reason":"needs write access","grantRoot":"/srv"}),
+                Some("Edit src/a.rs".into())
+            ),
+            "Edit src/a.rs\nAllow writes anywhere in /srv for the rest of this session\nneeds write access"
+        );
+        // An item rein never saw keeps the plain text.
+        assert_eq!(parser.open_file_changes("other"), None);
+        assert_eq!(
+            file_change_prompt(&json!({"reason":" "}), None),
+            "Apply the requested file changes"
+        );
+        item["status"] = json!("completed");
+        parser.push_value(&json!({"method":"item/completed","params":{"item":item}}));
+        assert_eq!(parser.open_file_changes("patch"), None);
+    }
+
+    fn image(method: &str, fields: Value) -> Value {
+        let mut item = json!({"type":"imageGeneration","id":"img","status":"in_progress"});
+        for (key, value) in fields.as_object().unwrap() {
+            item[key] = value.clone();
+        }
+        json!({"method":method,"params":{"item":item}})
+    }
+
+    fn end_turn(parser: &mut CodexParser, status: &str) -> (Vec<ToolCall>, String) {
+        let events = parser.push_value(
+            &json!({"method":"turn/completed","params":{"turn":{"id":"t","status":status}}}),
+        );
+        let mut calls = Vec::new();
+        let mut text = String::new();
+        for event in events {
+            match event {
+                HarnessEvent::ToolCall { tool_call } => calls.push(tool_call),
+                HarnessEvent::TextDelta { text: delta } => text.push_str(&delta),
+                _ => {}
+            }
+        }
+        (calls, text)
+    }
+
+    #[test]
+    fn a_generated_image_is_a_tool_call_and_a_picture() {
+        let made = json!({"status":"completed","revisedPrompt":"A blue square","result":"cG5n",
+            "savedPath":"/home/me/.codex/generated images/100%.png"});
+        let mut parser = CodexParser::new();
+        let started = parser.push_value(&image("item/started", json!({})));
+        assert!(
+            matches!(&started[..], [HarnessEvent::ToolCall { tool_call }]
+                if tool_call.name == "image_generation" && tool_call.status == ToolCallStatus::Running),
+            "{started:?}"
+        );
+        let done = parser.push_value(&image("item/completed", made.clone()));
+        let [HarnessEvent::ToolCall { tool_call }] = &done[..] else {
+            panic!("{done:?}");
+        };
+        assert_eq!(tool_call.status, ToolCallStatus::Completed);
+        assert_eq!(tool_call.summary, "A blue square");
+        assert_eq!(
+            tool_call.output.as_deref(),
+            Some("/home/me/.codex/generated images/100%.png"),
+            "the path, never the image's bytes"
+        );
+        let (calls, text) = end_turn(&mut parser, "completed");
+        assert!(calls.is_empty());
+        assert_eq!(
+            text.trim(),
+            "![Generated image](</home/me/.codex/generated images/100%25.png>)"
+        );
+        // Once: the next turn does not show it again.
+        assert_eq!(end_turn(&mut parser, "completed").1, "");
+    }
+
+    /// The agent usually shows its image itself; only naming or linking the
+    /// file does not show it.
+    #[test]
+    fn an_image_the_reply_shows_is_not_repeated() {
+        for (reply, repeated) in [
+            ("Here: ![icon](/tmp/icon.png)", false),
+            ("Here: ![icon](</tmp/icon.png>)", false),
+            ("Saved as `/tmp/icon.png`", true),
+            ("See [the icon](/tmp/icon.png)", true),
+        ] {
+            let mut parser = CodexParser::new();
+            parser.push_value(&image(
+                "item/completed",
+                json!({"status":"completed","savedPath":"/tmp/icon.png"}),
+            ));
+            // In pieces, as it streams.
+            let (head, tail) = reply.split_at(16);
+            for delta in [head, tail] {
+                parser.push_value(&json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":delta}}));
+            }
+            let (_, text) = end_turn(&mut parser, "completed");
+            assert_eq!(!text.is_empty(), repeated, "{reply}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_failed_or_stopped_image_shows_no_picture() {
+        for (fields, reason) in [
+            (json!({"status":"failed"}), "Image generation failed"),
+            (
+                json!({"status":"cancelled"}),
+                "Image generation was cancelled",
+            ),
+            (
+                json!({"status":"failed","savedPath":"/tmp/x.png",
+                    "failure":{"type":"usageLimitExceeded","limitId":"image","resetsAt":1_794_805_200}}),
+                "The image generation limit is reached. It resets at 2026-11-16 05:00 UTC.",
+            ),
+        ] {
+            let mut parser = CodexParser::new();
+            let events = parser.push_value(&image("item/completed", fields));
+            assert!(
+                matches!(&events[..], [HarnessEvent::ToolCall { tool_call }]
+                    if tool_call.status == ToolCallStatus::Failed
+                        && tool_call.output.as_deref() == Some(reason)),
+                "{events:?}"
+            );
+            assert_eq!(end_turn(&mut parser, "completed").1, "");
+        }
+
+        // Nothing saved: a finished call, no broken picture.
+        let mut parser = CodexParser::new();
+        parser.push_value(&image("item/completed", json!({"status":"completed"})));
+        assert_eq!(end_turn(&mut parser, "completed").1, "");
+
+        // Stopped in the middle: the call closes.
+        let mut parser = CodexParser::new();
+        parser.push_value(&image("item/started", json!({})));
+        let (calls, text) = end_turn(&mut parser, "interrupted");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].status, ToolCallStatus::Failed);
+        assert_eq!(text, "");
+    }
+
+    #[test]
+    fn a_windows_image_path_is_written_with_slashes() {
+        assert_eq!(
+            image_line(r"C:\Users\me\.codex\a.png").as_deref(),
+            Some("![Generated image](<C:/Users/me/.codex/a.png>)")
+        );
+        assert!(shows_image("![a](C:/Users/me/a.png)", r"C:\Users\me\a.png"));
+        assert_eq!(image_line("/tmp/a>b.png"), None);
     }
 
     #[test]

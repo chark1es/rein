@@ -151,7 +151,7 @@ pub enum ServerFrame {
         /// What is saved now.
         appearance: crate::MachineAppearance,
     },
-    /// The computer's home-screen widgets changed (ADR-260), on the `hosts`
+    /// The computer's home-screen widgets changed (ADR-276), on the `hosts`
     /// topic. Not replayed; a reconnecting client reads the list with
     /// [`crate::ClientRequest::HomeWidgets`].
     HomeWidgetsChanged {
@@ -234,7 +234,7 @@ pub enum ServerFrame {
         settings: crate::browser::BrowserAgentSettings,
     },
     /// The computer's own browser changed: its switch, a profile or a tab
-    /// (ADR-280), on the `hosts` topic. It carries no address or title; a
+    /// (ADR-283), on the `hosts` topic. It carries no address or title; a
     /// client that shows the browser reads it again.
     ServerBrowserChanged {
         /// The change's number, as in
@@ -243,7 +243,7 @@ pub enum ServerFrame {
         revision: u64,
     },
     /// A tab of the computer's own browser this connection watched stopped
-    /// coming (ADR-280). Its stream id is not reused.
+    /// coming (ADR-283). Its stream id is not reused.
     ServerBrowserStreamEnded {
         /// The watch's stream id.
         stream_id: u32,
@@ -374,7 +374,7 @@ pub enum ResponseBody {
         /// `5` makes `CreateThread` idempotent by its `start_id` and echoes
         /// the id on the new thread's summary (ADR-062). `6` adds
         /// `ArchiveThread`, `UnarchiveThread` and `MarkThreadUnread`, and
-        /// `archived_at` on the summary (ADR-250).
+        /// `archived_at` on the summary (ADR-274).
         #[serde(default = "legacy_thread_lifecycle")]
         #[ts(as = "Option<u32>", optional)]
         thread_lifecycle: u32,
@@ -534,7 +534,7 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_servers: bool,
-        /// Whether the daemon answers `HomeWidgets` requests (ADR-260). An
+        /// Whether the daemon answers `HomeWidgets` requests (ADR-276). An
         /// older daemon omits it (`false`) and has no widgets to show.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
@@ -545,12 +545,12 @@ pub enum ResponseBody {
         #[ts(as = "Option<bool>", optional)]
         local_speech: bool,
         /// Whether the daemon answers `ProjectFolders` and reads the object
-        /// form of `CreateThread.worktree` (ADR-261). An older daemon omits
+        /// form of `CreateThread.worktree` (ADR-278). An older daemon omits
         /// it (`false`); a client then offers the project's own folder only.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         project_folders: bool,
-        /// Whether the daemon answers `VoiceWords` (ADR-276). An older daemon
+        /// Whether the daemon answers `VoiceWords` (ADR-282). An older daemon
         /// omits it (`false`); a client then dictates without a project's
         /// spellings and offers no transcript cleanup.
         #[serde(default)]
@@ -563,7 +563,7 @@ pub enum ResponseBody {
         #[ts(as = "Option<bool>", optional)]
         browser_agent: bool,
         /// Whether the daemon answers `ServerBrowser` requests: a browser on
-        /// the computer itself (ADR-280). An older daemon omits it (`false`).
+        /// the computer itself (ADR-283). An older daemon omits it (`false`).
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         server_browser: bool,
@@ -642,6 +642,28 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         fs_search_cancel: bool,
+        /// Whether the daemon answers `FsFindFiles` (ADR-256). An older
+        /// daemon omits it, and a client lists folders one by one instead.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        fs_find_files: bool,
+        /// Whether the daemon answers `FsDownload` (ADR-256). An older daemon
+        /// omits it, and a client reads a file with `fs_read`, up to one frame.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        fs_download: bool,
+        /// Whether the daemon answers `GetJournalSpace` and
+        /// `ReclaimJournalSpace` (ADR-263). An older daemon omits it and
+        /// cannot parse them, and a client shows nothing for it.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        journal_space: bool,
+        /// Whether a webhook task keeps `webhook_filters` (ADR-268). An older
+        /// daemon omits it and would run the task for every delivery, so a
+        /// client offers no filters there.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        schedule_filters: bool,
         /// The daemon answers [`crate::ClientRequest::Ping`] ahead of
         /// running requests (ADR-204). An older daemon omits it, and a
         /// client keeps probing with `list_hosts`.
@@ -688,6 +710,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         subagent_launch: bool,
+        /// Whether the daemon answers `ForgePrActions`, `ForgeActOnPr` and
+        /// `StartOnPullRequest` (ADR-266). An older daemon omits it, and a
+        /// client offers none of them.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pr_actions: bool,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -868,7 +896,7 @@ pub enum ResponseBody {
         /// The planned method and whether file restore is available.
         plan: crate::RewindPlan,
     },
-    /// The home-screen widgets, answering `HomeWidgets` (ADR-260).
+    /// The home-screen widgets, answering `HomeWidgets` (ADR-276).
     HomeWidgets {
         /// The whole list.
         view: crate::home_widgets::HomeWidgetsView,
@@ -878,13 +906,13 @@ pub enum ResponseBody {
         /// The models, the choice and any download.
         view: crate::local_speech::LocalSpeechView,
     },
-    /// A project's other folders, answering `ProjectFolders` (ADR-261).
+    /// A project's other folders, answering `ProjectFolders` (ADR-278).
     ProjectFolders {
         /// The whole list.
         view: crate::project_folders::ProjectFoldersView,
     },
     /// A project's spellings and the cleanup model, answering `VoiceWords`
-    /// (ADR-276).
+    /// (ADR-282).
     VoiceWords {
         /// The words as they are now.
         view: crate::voice_words::VoiceWordsView,
@@ -994,6 +1022,28 @@ pub enum ResponseBody {
     FsRestored {
         /// Workspace-relative path that is back on disk.
         path: String,
+    },
+    /// Files whose path matches `FsFindFiles`, best match first (ADR-256).
+    FsFiles {
+        /// Workspace-relative paths.
+        paths: Vec<String>,
+        /// More files match than `paths` holds, or the workspace has more
+        /// files than the daemon looks at.
+        truncated: bool,
+    },
+    /// A file's bytes follow as binary `blob_chunk` frames (ADR-256).
+    ///
+    /// Exactly `size` bytes arrive, in order. An empty chunk before that ends
+    /// the stream early: the file could not be read to its end.
+    FsDownload {
+        /// The file's own name.
+        name: String,
+        /// Number of bytes that will follow on this stream.
+        #[ts(type = "number")]
+        size: u64,
+        /// Binary stream id the client should collect.
+        #[ts(type = "number")]
+        stream_id: u32,
     },
     /// Search started; results follow as `fs_search_batch` events.
     FsSearchStarted {
@@ -1226,7 +1276,7 @@ pub enum ResponseBody {
         lifecycle: crate::pull_request_actions::ForgePrLifecycle,
     },
     /// A PR lifecycle action was performed.
-    ForgePrActed {
+    ForgePrLifecycleApplied {
         /// What it did.
         outcome: crate::pull_request_actions::ForgePrActionOutcome,
     },
@@ -1279,6 +1329,20 @@ pub enum ResponseBody {
     ForgeReviewCommentPosted {
         /// The new review comment.
         comment: crate::forge::ForgeReviewComment,
+    },
+    /// What the account can do on a pull request.
+    ForgePrActions {
+        /// The answer, read now.
+        actions: crate::forge::ForgePrActions,
+    },
+    /// An action on a pull request went through.
+    ForgePrActed {
+        /// The pull request after it; `None` when that read failed.
+        pr: Option<crate::forge::ForgePullRequest>,
+        /// Something the person should know about it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        notice: Option<crate::forge::ForgePrNotice>,
     },
     /// A pull request was opened.
     ForgePrOpened {
@@ -1487,6 +1551,11 @@ pub enum ResponseBody {
     McpServer {
         /// Current view.
         server: crate::mcp::McpServerView,
+    },
+    /// A sign-in to an MCP server, waiting for the person (ADR-265).
+    McpSignIn {
+        /// The page to open and where it leads back to.
+        sign_in: crate::mcp::McpSignIn,
     },
     /// Preview of a harness's native MCP configuration.
     McpImportPreview {
@@ -1900,10 +1969,20 @@ pub enum ResponseBody {
         /// Current settings, as saved.
         settings: crate::WorktreeSettings,
     },
+    /// What the automatic worktree cleanup did (ADR-267).
+    WorktreeCleanup {
+        /// The latest removals, and what the last check kept.
+        report: crate::WorktreeCleanupReport,
+    },
     /// This machine's auto-settle settings (ADR-056).
     ThreadLifecycleSettings {
         /// Current settings, as saved.
         settings: crate::ThreadLifecycleSettings,
+    },
+    /// The space this machine's thread history takes (ADR-263).
+    JournalSpace {
+        /// As it is now.
+        space: crate::JournalSpace,
     },
     /// This machine's switch for sending agent alerts to a phone.
     AgentAlertSettings {
@@ -2162,7 +2241,7 @@ pub enum ResponseBody {
         #[serde(default = "editable_by_default")]
         editable: bool,
     },
-    /// The computer's own browser (ADR-280), answering `ServerBrowser`.
+    /// The computer's own browser (ADR-283), answering `ServerBrowser`.
     ServerBrowser {
         /// The browser as this connection sees it.
         view: crate::server_browser::ServerBrowserView,
@@ -2683,6 +2762,11 @@ pub enum Event {
         tool_count: u32,
         /// Redacted failure or restart reason.
         message: Option<String>,
+        /// Where the server's sign-in stands, as in
+        /// [`crate::mcp::McpServerView::sign_in`] (ADR-265).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        sign_in: Option<crate::mcp::McpSignInState>,
         /// When the hub observed it.
         at: DateTime<Utc>,
     },
@@ -2991,14 +3075,20 @@ mod tests {
                 guarded_delete,
                 guarded_revert,
                 fs_search_cancel,
+                fs_find_files,
+                fs_download,
+                journal_space,
+                schedule_filters,
                 daemon_now,
                 mcp_edits,
                 idempotent_actions,
+                pr_actions,
                 subagent_launch,
                 ..
             } => {
                 // ... and ignores what a spawn says about the child's limits.
                 assert!(!subagent_launch);
+                assert!(!pr_actions);
                 // ... and cannot parse the MCP editor's create or update.
                 assert!(!mcp_edits);
                 // ... and would refuse a repeated approval answer and stop
@@ -3009,16 +3099,23 @@ mod tests {
                 assert_eq!(daemon_now, None);
                 // ... and cannot parse `FsSearchCancel` (ADR-209).
                 assert!(!fs_search_cancel);
+                // ... or `FsFindFiles` and `FsDownload` (ADR-256).
+                assert!(!fs_find_files);
+                assert!(!fs_download);
+                // ... or `GetJournalSpace` (ADR-263).
+                assert!(!journal_space);
+                // ... and drops a webhook task's filters (ADR-268).
+                assert!(!schedule_filters);
                 // ... and ignores a delete's `base_etag` (ADR-222).
                 assert!(!guarded_delete);
                 assert!(!guarded_revert);
                 // ... and reads no rein.json (ADR-147).
                 assert!(!project_config);
-                // ... and keeps no home-screen widgets (ADR-260).
+                // ... and keeps no home-screen widgets (ADR-276).
                 assert!(!home_widgets);
-                // ... and keeps one folder per project (ADR-261).
+                // ... and keeps one folder per project (ADR-278).
                 assert!(!project_folders);
-                // ... and keeps no spellings for dictation (ADR-276).
+                // ... and keeps no spellings for dictation (ADR-282).
                 assert!(!voice_words);
                 // ... and keeps no computer colour (ADR-150).
                 assert!(!machine_appearance);

@@ -1,4 +1,4 @@
-//! Where a tab of the computer's own browser may go (ADR-280).
+//! Where a tab of the computer's own browser may go (ADR-283).
 //!
 //! The browser runs on the computer, so `localhost` and the local network
 //! there are the computer's. An agent's tab reaches `localhost` only on the

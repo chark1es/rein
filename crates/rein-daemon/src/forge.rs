@@ -20,13 +20,14 @@ use chrono::Utc;
 use rein_forge::{
     Forge, ForgeError, ForgeHosts, ForgeViewer, PrPage, auth, client_for_with_budget, detect_repos,
     pr_context_for_agent, remote::validate_base_url, remote::validate_base_url_for,
-    remote::validate_cloud_base_url,
+    remote::validate_cloud_base_url, review_thread_for_agent,
 };
 use rein_protocol::{
     ForgeAccount, ForgeAgentTarget, ForgeCapabilityEntry, ForgeChecks, ForgeComment,
     ForgeCommentPage, ForgeCredentialSource, ForgeDeviceFlow, ForgeDeviceFlowStatus, ForgeDiffPage,
-    ForgeHandoff, ForgeKind, ForgeNewPr, ForgePrFilter, ForgePullRequest, ForgeRemote,
-    ForgeRepoRef, ForgeReviewComment, ProtoError, ProtoErrorCode, RuntimeMode, ThreadId,
+    ForgeHandoff, ForgeKind, ForgeNewPr, ForgePrAction, ForgePrActions, ForgePrFilter,
+    ForgePullRequest, ForgeRemote, ForgeRepoRef, ForgeReviewComment, ForgeReviewVerdict,
+    ProtoError, ProtoErrorCode, RuntimeMode, ThreadId,
 };
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -34,6 +35,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::create_private_dir;
 use crate::threads::{ManagerError, NewThread, ThreadManager};
+use crate::worktrees::create::PullRequestBase;
 
 mod artifacts;
 mod data_center;
@@ -91,6 +93,66 @@ pub struct ForgeChecksUpdate {
     pub number: u32,
     /// Latest snapshot.
     pub checks: ForgeChecks,
+}
+
+/// What a thread that starts on a pull request needs (ADR-266).
+#[derive(Clone, Debug)]
+pub struct PrStart {
+    /// The account that read the pull request.
+    pub account_id: String,
+    /// What the agent is told about it, after the person's own words.
+    pub context: String,
+    /// Where its worktree starts.
+    pub base: PullRequestBase,
+}
+
+/// Tells the agent where its checkout stands. The branch is not named here:
+/// a branch name is somebody else's text, and the context quotes it.
+const PR_START_NOTE: &str = "This checkout is on a new local branch at the pull request's head commit. That branch does not track the pull request: to update the pull request, push to its own branch, named above, explicitly.";
+const FORK_START_NOTE: &str = "This checkout is on a new local branch at the pull request's head commit. The pull request comes from a fork: no hook, submodule or project setup of it has run, its Git LFS files are pointers, git runs none of its hooks or filters for you either, and its own agent configuration is not active (the person can change that with Run setup in the thread's menu). Its own branch is in the fork's repository.";
+
+/// How an action is named in the audit trail, and what is kept of it.
+fn audit_action(action: &ForgePrAction) -> (&'static str, serde_json::Value) {
+    match action {
+        ForgePrAction::Merge { method } => ("pr.merge", json!({"method": method})),
+        ForgePrAction::Review { verdict, body } => (
+            match verdict {
+                ForgeReviewVerdict::Approve => "pr.approve",
+                ForgeReviewVerdict::RequestChanges => "pr.request_changes",
+            },
+            json!({"chars": body.len()}),
+        ),
+        ForgePrAction::Close => ("pr.close", json!({})),
+        ForgePrAction::Reopen => ("pr.reopen", json!({})),
+        ForgePrAction::MarkReady => ("pr.mark_ready", json!({})),
+        ForgePrAction::ResolveThread {
+            thread_id,
+            resolved,
+        } => (
+            if *resolved {
+                "thread.resolve"
+            } else {
+                "thread.unresolve"
+            },
+            json!({"thread": thread_id}),
+        ),
+    }
+}
+
+/// The name of `action` in both audit trails.
+pub fn action_name(action: &ForgePrAction) -> &'static str {
+    audit_action(action).0
+}
+
+/// How an action ended, for both audit trails. `unknown` is a write that may
+/// have gone through, and `not_sent` one that never left.
+pub fn action_outcome<T>(result: &Result<T, ForgeServiceError>) -> &'static str {
+    match result {
+        Ok(_) => "done",
+        Err(ForgeServiceError::Forge(ForgeError::Unanswered(_))) => "unknown",
+        Err(ForgeServiceError::Forge(ForgeError::Network(_))) => "not_sent",
+        Err(_) => "refused",
+    }
 }
 
 /// A forge operation failure at the daemon boundary.
@@ -180,6 +242,10 @@ fn forge_proto_error(error: ForgeError) -> ProtoError {
         ForgeError::Network(_) | ForgeError::Parse(_) => (
             ProtoErrorCode::Internal,
             "Check the daemon's network access and retry",
+        ),
+        ForgeError::Unanswered(_) => (
+            ProtoErrorCode::Internal,
+            "Look at it on the forge before you try again",
         ),
         ForgeError::Http { status, .. } if *status >= 500 => (
             ProtoErrorCode::Internal,
@@ -1541,6 +1607,117 @@ impl ForgeService {
         Ok(checks)
     }
 
+    /// What the account can do on a PR now (ADR-266).
+    pub async fn pr_actions(
+        &self,
+        account_id: Option<&str>,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<ForgePrActions, ForgeServiceError> {
+        let (_account, actions) = self
+            .with_client(account_id, repo, |client| async move {
+                client.pr_actions(repo, number).await
+            })
+            .await?;
+        Ok(actions)
+    }
+
+    /// Takes one action on a PR whose head is still `head_sha` (ADR-266).
+    ///
+    /// Every attempt that reached a client is audited, also one the forge
+    /// refused and one whose answer was lost.
+    pub async fn act_on_pr(
+        &self,
+        account_id: Option<&str>,
+        repo: &ForgeRepoRef,
+        number: u32,
+        head_sha: &str,
+        action: &ForgePrAction,
+    ) -> Result<rein_forge::ActedPr, ForgeServiceError> {
+        let account = self.resolve_account_id(account_id, repo)?;
+        let result = self
+            .with_client(Some(&account), repo, |client| async move {
+                rein_forge::act_on_pr(client.as_ref(), repo, number, head_sha, action).await
+            })
+            .await
+            .map(|(_, acted)| acted);
+        let (name, mut metadata) = audit_action(action);
+        metadata["head"] = json!(head_sha);
+        metadata["outcome"] = json!(action_outcome(&result));
+        self.audit.record(name, &account, repo, number, metadata);
+        if let Ok(rein_forge::ActedPr { pr: Some(pr), .. }) = &result {
+            self.note_pr_state(&account, repo, number, pr.summary.state);
+        }
+        result
+    }
+
+    /// Reads what a thread that starts on a PR needs, and refuses a PR whose
+    /// head is no longer `head_sha` or a project without a remote for it.
+    pub async fn prepare_pr_start(
+        &self,
+        workspace: &str,
+        account_id: Option<&str>,
+        repo: &ForgeRepoRef,
+        number: u32,
+        head_sha: &str,
+    ) -> Result<PrStart, ForgeServiceError> {
+        rein_forge::validate_head(head_sha)?;
+        let hosts = self.hosts();
+        let folder = PathBuf::from(workspace);
+        let remotes = tokio::task::spawn_blocking(move || detect_repos(&folder, &hosts))
+            .await
+            .map_err(|error| ForgeServiceError::Local(format!("read the remotes: {error}")))??;
+        let remote = remotes
+            .into_iter()
+            .find(|remote| crate::git_actions::same_repo(&remote.repo, repo))
+            .ok_or_else(|| {
+                ForgeError::InvalidRequest(format!(
+                    "this project has no remote for {}; start in a project that is a checkout of it",
+                    repo.full_name()
+                ))
+            })?
+            .remote;
+        // One read set, retried as a whole once if a CLI token was refreshed.
+        let (account_id, (actions, pr, context)) = self
+            .with_client(account_id, repo, |client| async move {
+                let actions = client.pr_actions(repo, number).await?;
+                rein_forge::same_head(Some(&actions.head_sha), head_sha)?;
+                match actions.start.block {
+                    None => {}
+                    Some(rein_protocol::ForgeActionBlock::Unsupported) => {
+                        return Err(ForgeError::Unsupported(format!(
+                            "{} gives no access to a fork's commits; add the fork as a remote and check its branch out",
+                            repo.forge.display_name()
+                        )));
+                    }
+                    Some(_) => {
+                        return Err(ForgeError::Conflict(
+                            "this pull request is already merged".into(),
+                        ));
+                    }
+                }
+                let pr = client.get_pr(repo, number).await?;
+                let threads = client.list_comments(repo, number).await?.threads;
+                let checks = client.list_checks(repo, number).await?;
+                let context = pr_context_for_agent(&pr, &threads, &checks);
+                Ok((actions, pr, context))
+            })
+            .await?;
+        let fork = actions.head_repo.is_some();
+        let note = if fork { FORK_START_NOTE } else { PR_START_NOTE };
+        Ok(PrStart {
+            account_id,
+            context: format!("{context}\n{note}\n"),
+            base: PullRequestBase {
+                number,
+                remote,
+                head_ref: rein_forge::pr_head_ref(repo.forge, number, &pr.summary.head_branch),
+                commit: head_sha.to_owned(),
+                fork,
+            },
+        })
+    }
+
     /// Replies in a thread or posts a general comment.
     pub async fn reply(
         &self,
@@ -1707,22 +1884,8 @@ impl ForgeService {
                 )
                 .await;
         }
-        let remotes = detect_repos(&workspace, &self.hosts())?;
-        let repo = match repo {
-            Some(repo) => repo,
-            None => remotes
-                .first()
-                .map(|remote| remote.repo.clone())
-                .ok_or_else(|| {
-                    ForgeError::NotConfigured("no supported forge remote in this workspace".into())
-                })?,
-        };
-        let remote = remotes
-            .iter()
-            .find(|remote| remote.repo == repo)
-            .or_else(|| remotes.first())
-            .map(|remote| remote.remote.clone())
-            .ok_or_else(|| ForgeError::NotConfigured("the workspace has no git remote".into()))?;
+        let ForgeRemote { repo, remote, .. } =
+            remote_to_open_on(detect_repos(&workspace, &self.hosts())?, repo.as_ref())?;
 
         let (account, client) = self.resolve_client(None, &repo)?;
         let pr = self
@@ -1918,6 +2081,8 @@ impl ForgeService {
     }
 
     /// Renders a PR's context and hands it to an existing or new agent thread.
+    /// With `review_thread_id` the context is that one conversation.
+    #[allow(clippy::too_many_arguments)]
     pub async fn hand_pr_to_agent(
         &self,
         manager: &Arc<ThreadManager>,
@@ -1926,19 +2091,35 @@ impl ForgeService {
         number: u32,
         thread_id: Option<&ThreadId>,
         target: Option<ForgeAgentTarget>,
+        review_thread_id: Option<&str>,
     ) -> Result<ForgeHandoff, ForgeServiceError> {
         // One read set, retried as a whole once if a CLI token was refreshed.
-        let (account, (pr, comments, checks)) = self
+        let (account, (pr, context, checks)) = self
             .with_client(account_id, repo, |client| async move {
                 let pr = client.get_pr(repo, number).await?;
-                let comments = client.list_comments(repo, number).await?;
-                let checks = client.list_checks(repo, number).await?;
-                Ok((pr, comments, checks))
+                let threads = client.list_comments(repo, number).await?.threads;
+                let Some(id) = review_thread_id else {
+                    let checks = client.list_checks(repo, number).await?;
+                    let context = pr_context_for_agent(&pr, &threads, &checks);
+                    return Ok((pr, context, Some(checks)));
+                };
+                let thread = threads
+                    .iter()
+                    .find(|thread| thread.thread_id == id)
+                    .ok_or_else(|| {
+                        ForgeError::NotFound(format!(
+                            "that review thread is no longer on {}#{number}",
+                            repo.full_name()
+                        ))
+                    })?;
+                let context = review_thread_for_agent(&pr, thread);
+                Ok((pr, context, None))
             })
             .await?;
-        let context = pr_context_for_agent(&pr, &comments.threads, &checks);
         self.watch(&account, repo, number);
-        self.remember_checks(&account, repo, number, &checks);
+        if let Some(checks) = &checks {
+            self.remember_checks(&account, repo, number, checks);
+        }
         self.note_pr_state(&account, repo, number, pr.summary.state);
 
         let (thread_id, turn_id) = match thread_id {
@@ -2454,29 +2635,42 @@ pub(crate) fn decide_open(
     })
 }
 
+/// The workspace remote a pull request on `repo` is pushed to and opened on,
+/// or the first forge remote when the caller names no repository.
+///
+/// A repository the workspace has no remote for is refused: the branch would
+/// otherwise be pushed to a project it does not belong to.
+fn remote_to_open_on(
+    remotes: Vec<ForgeRemote>,
+    repo: Option<&ForgeRepoRef>,
+) -> Result<ForgeRemote, ForgeError> {
+    let checkout = remotes.first().map(|remote| remote.repo.full_name());
+    let found = match repo {
+        Some(repo) => remotes
+            .into_iter()
+            .find(|remote| crate::git_actions::same_repo(&remote.repo, repo)),
+        None => remotes.into_iter().next(),
+    };
+    found.ok_or_else(|| match (repo, checkout) {
+        (Some(repo), Some(checkout)) => ForgeError::InvalidRequest(format!(
+            "this thread works in {checkout}, not in {}; choose a thread of that repository",
+            repo.full_name()
+        )),
+        _ => ForgeError::NotConfigured("no supported forge remote in this workspace".into()),
+    })
+}
+
 fn load_accounts(path: &Path) -> Result<Vec<ForgeAccount>, ForgeServiceError> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(ForgeServiceError::Local(format!(
-            "read forge accounts {}: {error}",
-            path.display()
-        ))),
-    }
+    crate::atomic_file::read_json(path)
+        .map(Option::unwrap_or_default)
+        .map_err(|error| {
+            ForgeServiceError::Local(format!("read forge accounts {}: {error}", path.display()))
+        })
 }
 
 fn save_accounts(path: &Path, accounts: &[ForgeAccount]) -> Result<(), ForgeServiceError> {
     let bytes = serde_json::to_vec_pretty(accounts)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(&temporary)?.permissions();
-        permissions.set_mode(0o600);
-        std::fs::set_permissions(&temporary, permissions)?;
-    }
-    std::fs::rename(&temporary, path)?;
+    crate::atomic_file::write_atomic(path, &bytes)?;
     Ok(())
 }
 
@@ -2528,7 +2722,7 @@ fn checks_signature(checks: &ForgeChecks) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2547,6 +2741,30 @@ mod tests {
         };
         save_accounts(&path, std::slice::from_ref(&account)).unwrap();
         assert_eq!(load_accounts(&path).unwrap(), vec![account]);
+    }
+
+    /// A power cut or a typo must not lock the person out of the computer.
+    #[tokio::test]
+    async fn a_damaged_file_never_stops_the_service() {
+        for damaged in crate::atomic_file::DAMAGED {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(ACCOUNTS_FILE);
+            let hosts = dir.path().join(HOSTS_FILE);
+            std::fs::write(&path, damaged).unwrap();
+            std::fs::write(&hosts, damaged).unwrap();
+            let service = ForgeService::open(dir.path()).unwrap();
+            assert!(service.list_accounts().0.is_empty());
+            assert!(service.hosts().get("github.com").is_some());
+            assert_eq!(
+                crate::atomic_file::set_aside_in(dir.path()),
+                [damaged.to_vec()]
+            );
+            // A person writes the hosts file by hand: it stays where it is.
+            assert_eq!(std::fs::read(&hosts).unwrap(), damaged);
+            save_accounts(&path, &[]).unwrap();
+            assert!(load_accounts(&path).unwrap().is_empty());
+            service.shutdown();
+        }
     }
 
     #[tokio::test]
@@ -3103,6 +3321,225 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_opens_only_on_a_repository_the_checkout_has() {
+        let remote = |name: &str, owner: &str| ForgeRemote {
+            remote: name.into(),
+            repo: ForgeRepoRef {
+                forge: ForgeKind::GitHub,
+                base_url: "https://github.com".into(),
+                owner: owner.into(),
+                repo: "widget".into(),
+            },
+            url: format!("https://github.com/{owner}/widget.git"),
+        };
+        let remotes = || vec![remote("origin", "alice"), remote("upstream", "acme")];
+
+        let first = remote_to_open_on(remotes(), None).unwrap();
+        assert_eq!(first.remote, "origin");
+        let named = remote_to_open_on(remotes(), Some(&remote("", "Acme").repo)).unwrap();
+        assert_eq!(named.remote, "upstream");
+
+        let foreign = remote_to_open_on(remotes(), Some(&remote("", "other").repo)).unwrap_err();
+        assert!(matches!(foreign, ForgeError::InvalidRequest(_)));
+        let message = foreign.to_string();
+        assert!(message.contains("alice/widget"), "{message}");
+        assert!(message.contains("other/widget"), "{message}");
+
+        let none = remote_to_open_on(Vec::new(), None).unwrap_err();
+        assert!(matches!(none, ForgeError::NotConfigured(_)));
+    }
+
+    /// The refusal comes before the push: the checkout's branch never reaches
+    /// a remote for a pull request on some other project.
+    #[tokio::test]
+    async fn a_pull_request_on_a_foreign_repository_pushes_nothing() {
+        use crate::harnesses::StaticHarnessCatalog;
+        use crate::threads::ThreadManagerOptions;
+        use rein_protocol::{HarnessKind, HostId};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // github.com is a local server here, with an account: nothing but the
+        // refusal stands between the request and a push.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v3/repos/acme/widget/pulls"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "number": 42,
+                "title": "Fix",
+                "state": "open",
+                "draft": false,
+                "user": {"login": "alice"},
+                "head": {"ref": "feature", "sha": "abc123"},
+                "base": {"ref": "main", "sha": "def456"},
+                "updated_at": "2024-05-01T12:00:00Z",
+                "html_url": "https://github.com/acme/widget/pull/42",
+                "body": "",
+            })))
+            .mount(&server)
+            .await;
+        let data = tempfile::tempdir().expect("data dir");
+        std::fs::write(
+            data.path().join(HOSTS_FILE),
+            json!({
+                "hosts": [{"host": "github.com", "forge": "github", "base_url": server.uri()}]
+            })
+            .to_string(),
+        )
+        .expect("hosts");
+        let service = ForgeService::open(data.path()).expect("forge service");
+        service.shutdown();
+        service
+            .tokens
+            .save("acct_pat", &format!("tok-{}", "pat"))
+            .expect("save");
+        service
+            .insert_account(ForgeAccount {
+                account_id: "acct_pat".into(),
+                forge: ForgeKind::GitHub,
+                base_url: server.uri(),
+                username: Some("alice".into()),
+                display_name: None,
+                scopes: Vec::new(),
+                source: ForgeCredentialSource::Pat,
+                created_at: Utc::now(),
+            })
+            .expect("insert");
+        let repo_dir = tempfile::tempdir().expect("repo");
+        let bare = tempfile::tempdir().expect("bare");
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo_dir.path())
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let bare_path = bare.path().display().to_string();
+        git(&["init", "--bare", "-b", "main", &bare_path]);
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "rein test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widget.git",
+        ]);
+        // Only pushes go to the local repository: a rewrite of the fetch URL
+        // too would leave no remote that names a forge.
+        git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            &format!("file://{bare_path}"),
+        ]);
+        git(&["commit", "--allow-empty", "-m", "Initial commit"]);
+        git(&["switch", "-c", "feature"]);
+
+        let host = HostId::new("host_test");
+        let manager = Arc::new(
+            ThreadManager::open(
+                Arc::new(
+                    crate::journal::SqliteJournal::in_memory()
+                        .await
+                        .expect("journal"),
+                ),
+                Arc::new(StaticHarnessCatalog::with(Arc::new(
+                    rein_harness::FakeHarness::new(),
+                ))),
+                host.clone(),
+                ThreadManagerOptions::default(),
+                None,
+            )
+            .await
+            .expect("manager"),
+        );
+        let thread = manager
+            .create_thread(NewThread {
+                thread_id: None,
+                parent_thread_id: None,
+                subagent_id: None,
+                host,
+                harness: HarnessKind::ClaudeCode,
+                agent_id: None,
+                workspace_path: repo_dir.path().display().to_string(),
+                model: "fake-model".into(),
+                prompt: "first".into(),
+                attachments: Vec::new(),
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                reasoning_effort: None,
+                fast: false,
+                worktree: None,
+                start_from_origin: false,
+                chat: false,
+                start_id: None,
+            })
+            .await
+            .expect("create");
+
+        let open_on = |owner: &str, repo: &str| {
+            let repo = ForgeRepoRef {
+                forge: ForgeKind::GitHub,
+                base_url: server.uri(),
+                owner: owner.into(),
+                repo: repo.into(),
+            };
+            service.open_pr(
+                &manager,
+                &thread.thread_id,
+                Some(repo),
+                "Fix",
+                "",
+                "main",
+                false,
+                None,
+                false,
+            )
+        };
+        let pushed = || {
+            let refs = std::process::Command::new("git")
+                .args([
+                    "--git-dir",
+                    &bare_path,
+                    "for-each-ref",
+                    "--format=%(refname)",
+                ])
+                .output()
+                .expect("for-each-ref");
+            assert!(refs.status.success());
+            String::from_utf8_lossy(&refs.stdout).trim().to_owned()
+        };
+
+        let error = open_on("other", "project")
+            .await
+            .expect_err("another project's repository");
+        assert!(
+            matches!(
+                error,
+                ForgeServiceError::Forge(ForgeError::InvalidRequest(_))
+            ),
+            "{error}"
+        );
+        assert_eq!(pushed(), "", "nothing was pushed");
+        let requests = server.received_requests().await.expect("requests");
+        assert!(requests.is_empty(), "the forge was not asked");
+
+        // The same call on the checkout's own repository does push, so the
+        // empty remote above is the refusal's doing.
+        open_on("acme", "widget").await.expect("open");
+        assert_eq!(pushed(), "refs/heads/feature");
+        manager.shutdown().await;
+    }
+
+    #[test]
     fn service_error_maps_to_protocol_codes() {
         let error = ForgeServiceError::Forge(ForgeError::RateLimited {
             forge: ForgeKind::GitHub,
@@ -3600,6 +4037,226 @@ mod tests {
                 "exactly one {action} entry: {trail}"
             );
         }
+    }
+
+    /// A service with a GitHub account at a mock that serves PR #7 of
+    /// `acme/widget`, open at `head`.
+    pub(crate) async fn service_with_pr(
+        head: &str,
+    ) -> (
+        wiremock::MockServer,
+        tempfile::TempDir,
+        Arc<ForgeService>,
+        ForgeRepoRef,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let api = "/api/v3/repos/acme/widget";
+        for (route, body) in [
+            ("/api/v3/user".to_owned(), json!({"login": "bob"})),
+            (
+                api.to_owned(),
+                json!({"private": false, "permissions": {"push": true}}),
+            ),
+            (format!("{api}/pulls/7/reviews"), json!([])),
+            (
+                format!("{api}/pulls/7"),
+                json!({
+                    "number": 7,
+                    "title": "Fix the widget",
+                    "state": "open",
+                    "user": {"login": "alice"},
+                    "head": {
+                        "ref": "alice/fix", "sha": head, "repo": {"full_name": "alice/widget"}
+                    },
+                    "base": {"ref": "main", "sha": "bbbb"},
+                    "mergeable": true,
+                    "mergeable_state": "clean",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-02T00:00:00Z",
+                    "html_url": "https://github.com/acme/widget/pull/7"
+                }),
+            ),
+            (format!("{api}/issues/7/comments"), json!([])),
+            (format!("{api}/pulls/7/comments"), json!([])),
+            (
+                format!("{api}/commits/{head}/check-runs"),
+                json!({"total_count": 0, "check_runs": []}),
+            ),
+            (
+                format!("{api}/commits/{head}/status"),
+                json!({"total_count": 0, "statuses": []}),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("PUT"))
+            .and(path(format!("{api}/pulls/7/merge")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"merged": true})))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().expect("data dir");
+        std::fs::write(
+            dir.path().join(HOSTS_FILE),
+            json!({"hosts": [
+                {"host": "forge.test", "forge": "github", "base_url": server.uri()}
+            ]})
+            .to_string(),
+        )
+        .expect("hosts file");
+        let service = ForgeService::open(dir.path()).expect("forge service");
+        service.shutdown();
+        let client: Arc<dyn Forge> =
+            Arc::new(rein_forge::GitHubClient::new(&server.uri(), "fixture-token", 600).unwrap());
+        service
+            .finish_add_account(
+                ForgeAccount {
+                    account_id: "acct_pr".into(),
+                    forge: ForgeKind::GitHub,
+                    base_url: server.uri(),
+                    username: None,
+                    display_name: None,
+                    scopes: Vec::new(),
+                    source: ForgeCredentialSource::Pat,
+                    created_at: Utc::now(),
+                },
+                "fixture-token",
+                client,
+                None,
+            )
+            .await
+            .expect("store the account");
+        let repo = ForgeRepoRef {
+            forge: ForgeKind::GitHub,
+            base_url: server.uri(),
+            owner: "acme".into(),
+            repo: "widget".into(),
+        };
+        (server, dir, service, repo)
+    }
+
+    #[tokio::test]
+    async fn every_action_on_a_pull_request_is_audited_with_its_commit() {
+        let head = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+        let (server, dir, service, repo) = service_with_pr(head).await;
+        let merge = ForgePrAction::Merge {
+            method: rein_protocol::ForgeMergeMethod::Squash,
+        };
+        service
+            .act_on_pr(None, &repo, 7, head, &merge)
+            .await
+            .expect("merge");
+        let stale = "ffff1111bbbb2222cccc3333dddd4444eeee5555";
+        let error = service
+            .act_on_pr(None, &repo, 7, stale, &ForgePrAction::Close)
+            .await
+            .expect_err("the head moved")
+            .into_proto();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert!(
+            error.message.contains("new commits were pushed"),
+            "{error:?}"
+        );
+
+        let trail = std::fs::read_to_string(dir.path().join(AUDIT_FILE)).expect("audit trail");
+        let entries: Vec<serde_json::Value> = trail
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("entry"))
+            // Adding the account is on the trail too.
+            .filter(|entry: &serde_json::Value| entry["number"] == 7)
+            .collect();
+        assert_eq!(entries.len(), 2, "{trail}");
+        assert_eq!(entries[0]["action"], "pr.merge");
+        assert_eq!(entries[0]["account"], "acct_pr");
+        assert_eq!(
+            entries[0]["metadata"],
+            json!({"method": "squash", "head": head, "outcome": "done"})
+        );
+        assert_eq!(entries[1]["action"], "pr.close");
+        assert_eq!(entries[1]["metadata"]["outcome"], "refused");
+        let writes = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| {
+                request.method.as_str() == "PUT" || request.method.as_str() == "PATCH"
+            })
+            .count();
+        assert_eq!(writes, 1, "the refused close sent nothing");
+    }
+
+    /// `unknown` is said only of a write that may have gone through.
+    #[tokio::test]
+    async fn the_trail_tells_a_lost_answer_from_a_request_never_sent() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+
+        let head = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+        let (server, dir, service, repo) = service_with_pr(head).await;
+        for (failing, expected) in [("PATCH", "unknown"), ("GET", "not_sent")] {
+            Mock::given(method(failing))
+                .respond_with(ResponseTemplate::new(502))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let result = service
+                .act_on_pr(None, &repo, 7, head, &ForgePrAction::Close)
+                .await;
+            assert_eq!(action_outcome(&result), expected);
+            let trail = std::fs::read_to_string(dir.path().join(AUDIT_FILE)).expect("trail");
+            let last: serde_json::Value =
+                serde_json::from_str(trail.lines().last().expect("a line")).expect("entry");
+            assert_eq!(last["metadata"]["outcome"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_on_a_pull_request_needs_its_repository_and_the_seen_commit() {
+        let head = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+        let (_server, _dir, service, repo) = service_with_pr(head).await;
+        let checkout = tempfile::tempdir().expect("checkout");
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(checkout.path())
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        let workspace = checkout.path().to_str().expect("path");
+        let elsewhere = service
+            .prepare_pr_start(workspace, None, &repo, 7, head)
+            .await
+            .expect_err("no remote for it");
+        assert!(
+            elsewhere.to_string().contains("no remote for acme/widget"),
+            "{elsewhere}"
+        );
+
+        git(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://forge.test/acme/widget.git",
+        ]);
+        let start = service
+            .prepare_pr_start(workspace, None, &repo, 7, head)
+            .await
+            .expect("start");
+        assert_eq!(start.base.remote, "upstream");
+        assert_eq!(start.base.head_ref, "refs/pull/7/head");
+        assert!(start.base.fork, "alice/widget is a fork");
+        assert!(start.context.contains("Fix the widget"));
     }
 
     /// The forge call gets whatever is left of the open's budget, including

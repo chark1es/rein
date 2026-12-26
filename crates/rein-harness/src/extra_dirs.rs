@@ -1,4 +1,4 @@
-//! Folders a session may use besides its workspace (ADR-261).
+//! Folders a session may use besides its workspace (ADR-278).
 //!
 //! A project can span several repositories. The daemon decides which folders a
 //! thread gets and whether each may be changed, and hands the list to the

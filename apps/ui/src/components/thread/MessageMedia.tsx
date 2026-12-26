@@ -40,6 +40,8 @@ import {
   isImagePath,
   type LocalRef,
   labelIsThePath,
+  parseFileRef,
+  parseInlineCodeRef,
   parseLocalRef,
   positionSuffix,
   workspaceRelative,
@@ -258,7 +260,7 @@ function textOf(children: ReactNode): string {
 
 /** Whether a link in a thread message names a local file. */
 export function isFileReference(href: string | undefined): boolean {
-  return parseLocalRef(href) !== null;
+  return parseFileRef(href) !== null;
 }
 
 /**
@@ -269,21 +271,65 @@ export function isFileReference(href: string | undefined): boolean {
  * It is not a URL, so no click (modified or not) reaches the browser.
  */
 export function FileReference({ href, children }: { href: string; children: ReactNode }) {
+  const ref = parseFileRef(href) as LocalRef;
+  const image = isImagePath(ref.path) && !ref.path.startsWith("~");
+  const Icon = image ? ImageIcon : FileIcon;
+  return (
+    <Reference file={ref} image={image ? destinationForDaemon(href) : null}>
+      <Icon aria-hidden strokeWidth={1.75} />
+      {labelIsThePath(textOf(children), ref) ? (
+        <span className="md-file-ref-path">
+          {fileBasename(ref.path)}
+          {positionSuffix(ref)}
+        </span>
+      ) : (
+        children
+      )}
+    </Reference>
+  );
+}
+
+/**
+ * A path an agent wrote as inline code (`src/http.ts:42`). It keeps the look
+ * of code and opens like a {@link FileReference}, but not in the image viewer:
+ * the daemon shows an image only when a message shows or links it (ADR-128).
+ */
+export function CodeFileReference({ text }: { text: string }) {
+  const thread = useContext(MessageThreadContext);
+  const ref = parseInlineCodeRef(text);
+  if (!ref || !thread) return <code>{text}</code>;
+  return (
+    <Reference file={ref} image={null} code>
+      <code>{text}</code>
+    </Reference>
+  );
+}
+
+/** The inline control behind every file reference; `children` is what it reads as. */
+function Reference({
+  file: ref,
+  image,
+  code = false,
+  children,
+}: {
+  file: LocalRef;
+  /** What the daemon is asked for to show the file in the viewer, for an image. */
+  image: string | null;
+  code?: boolean;
+  children: ReactNode;
+}) {
   const { t } = useTranslation("thread");
   const thread = useContext(MessageThreadContext);
   const gallery = useContext(GalleryContext);
   const isPhone = useIsPhone();
-  const ref = parseLocalRef(href) as LocalRef;
   const relative = thread ? workspaceRelative(ref, thread.workspace) : null;
-  const image = isImagePath(ref.path);
-  const position = positionSuffix(ref);
-  const fullPath = `${ref.path}${position}`;
-  const plain = labelIsThePath(textOf(children), ref);
+  const fullPath = `${ref.path}${positionSuffix(ref)}`;
+  const outside = relative === null && image === null;
 
   const activate = () => {
     if (!thread) return;
-    if (image) {
-      void resolveMessageImage(thread.threadId, destinationForDaemon(href))
+    if (image !== null) {
+      void resolveMessageImage(thread.threadId, image)
         .then((answer) => {
           if (answer.state === "ready") gallery?.openOne(blobAsAttachment(answer.blob));
           else pushToast({ title: answer.name, description: unavailableText(answer) });
@@ -314,8 +360,7 @@ export function FileReference({ href, children }: { href: string; children: Reac
     openInIde(relative, ref.line ?? null);
   };
 
-  const tip = relative === null && !image ? t("fileRef.outside", { path: fullPath }) : fullPath;
-  const Icon = image ? ImageIcon : FileIcon;
+  const tip = outside ? t("fileRef.outside", { path: fullPath }) : fullPath;
 
   return (
     // Inside a sentence: the trigger and its popup are spans, never a <div>
@@ -328,10 +373,13 @@ export function FileReference({ href, children }: { href: string; children: Reac
             role="link"
             tabIndex={0}
             className="md-file-ref"
-            data-outside={relative === null && !image ? "" : undefined}
+            data-outside={outside ? "" : undefined}
+            data-code={code ? "" : undefined}
             onClick={(event: MouseEvent) => {
               event.preventDefault();
               if (event.button !== 0) return;
+              // Dragging over a path to select it ends in a click too.
+              if (code && window.getSelection()?.isCollapsed === false) return;
               activate();
             }}
             onAuxClick={(event: MouseEvent) => event.preventDefault()}
@@ -341,15 +389,7 @@ export function FileReference({ href, children }: { href: string; children: Reac
               activate();
             }}
           >
-            <Icon aria-hidden strokeWidth={1.75} />
-            {plain ? (
-              <span className="md-file-ref-path">
-                {fileBasename(ref.path)}
-                {position}
-              </span>
-            ) : (
-              children
-            )}
+            {children}
           </span>
         }
       />

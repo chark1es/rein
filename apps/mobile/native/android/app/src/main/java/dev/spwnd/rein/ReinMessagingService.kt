@@ -29,6 +29,9 @@ import com.google.firebase.messaging.RemoteMessage
  * limit replaces it with the normal dismissible alert instead of stacking a
  * second notification. Only the working state is silent; a raised hand still
  * gets the person's attention.
+ *
+ * A phone that muted finished turns gets a clear instead of the finish: it
+ * removes the thread's stale entry and shows nothing (ADR-269).
  */
 class ReinMessagingService : FirebaseMessagingService() {
   override fun onNewToken(token: String) {
@@ -40,6 +43,11 @@ class ReinMessagingService : FirebaseMessagingService() {
 
   override fun onMessageReceived(message: RemoteMessage) {
     val data = message.data
+    if (PushContent.isClear(data)) {
+      // Before the switches: removing a stale entry is right whatever they say.
+      ReinLiveNotifications.clear(this, PushContent.from(data).target())
+      return
+    }
     // A process started by a message has no UI to ask, so no explicit Off is
     // an on switch: only a stored Off silences delivery here.
     val preferences = getSharedPreferences(PushPlugin.PREFERENCES, Context.MODE_PRIVATE)
@@ -103,6 +111,7 @@ class ReinMessagingService : FirebaseMessagingService() {
       .setContentText(text)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
       .setContentIntent(intentFor(content.threadId, content.machineId))
+    content.clearable()?.let { builder.addExtras(ReinLiveNotifications.clearExtras(it)) }
     if (!live) {
       return builder
         .setStyle(NotificationCompat.BigTextStyle().bigText(text))

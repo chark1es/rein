@@ -1,4 +1,4 @@
-//! An agent's `browser_*` calls on the computer's own browser (ADR-280).
+//! An agent's `browser_*` calls on the computer's own browser (ADR-283).
 //!
 //! [`crate::browser_agent`] has already checked that the tab is one the
 //! calling thread's agents opened. The same is checked again here, with the
@@ -117,9 +117,10 @@ fn may(op: &BrowserOp, now: &TabState, in_profile: bool) -> Result<(), Refused> 
         let allowed = match op {
             BrowserOp::Status { .. } | BrowserOp::Close { .. } => true,
             // Looking on is fine in a tab that is nobody's account.
-            BrowserOp::Snapshot { .. } | BrowserOp::Screenshot { .. } | BrowserOp::Wait { .. } => {
-                !in_profile
-            }
+            BrowserOp::Snapshot { .. }
+            | BrowserOp::Screenshot { .. }
+            | BrowserOp::Wait { .. }
+            | BrowserOp::WaitFor { .. } => !in_profile,
             // The video so far has nothing of the person's in it.
             BrowserOp::RecordStop { .. } => true,
             _ => false,
@@ -324,31 +325,46 @@ async fn wait(
     thread: &ThreadId,
     op: &BrowserOp,
 ) -> Result<Answer, Refused> {
-    let BrowserOp::Wait {
-        selector,
-        text,
-        url,
-        gone,
-        timeout_ms,
-        ..
-    } = op
-    else {
-        return Err(failed("not a wait"));
+    // `wait_for` is the short form: text alone, whatever its case.
+    let short = matches!(op, BrowserOp::WaitFor { .. });
+    let (selector, text, url, gone, timeout_ms) = match op {
+        BrowserOp::Wait {
+            selector,
+            text,
+            url,
+            gone,
+            timeout_ms,
+            ..
+        } => (
+            selector.as_deref(),
+            text.as_deref(),
+            url.as_deref(),
+            *gone,
+            *timeout_ms,
+        ),
+        BrowserOp::WaitFor {
+            text,
+            gone,
+            timeout_ms,
+            ..
+        } => (None, Some(text.as_str()), None, *gone, *timeout_ms),
+        _ => return Err(failed("not a wait")),
     };
-    let until = tokio::time::Instant::now() + Duration::from_millis(u64::from(*timeout_ms));
-    let args = json!({"selector": selector, "text": text});
+    let until = tokio::time::Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    let args = json!({"selector": selector, "text": text, "any_case": short});
     let looks = selector.is_some() || text.is_some();
     loop {
         // Asked again each time: it may be closed or taken over meanwhile.
         let tab = own(service, thread, op)?;
         let handovers = tab.now().handovers;
-        let there = url.as_ref().is_none_or(|part| tab.now().url.contains(part));
+        let there = url.is_none_or(|part| tab.now().url.contains(part));
         let holds = if looks {
             match tab.run("check", args.clone(), None).await {
                 Ok(answer) if answer["error"].is_string() => {
                     return Err(failed(page_words(&answer)));
                 }
-                Ok(answer) => answer["met"] == !*gone,
+                // A page still loading shows nothing yet, which is not "gone".
+                Ok(answer) => answer["met"] == !gone && !(short && gone && tab.now().loading),
                 // Between two documents nothing answers yet.
                 Err(PageError::Failed(_)) => false,
                 Err(error) => return Err(error.into()),
@@ -411,7 +427,9 @@ async fn answer(
         BrowserOp::OpenProfile { url, profile } => {
             return open(service, thread, Some(profile), url).await;
         }
-        BrowserOp::Wait { .. } => return wait(service, thread, &op).await,
+        BrowserOp::Wait { .. } | BrowserOp::WaitFor { .. } => {
+            return wait(service, thread, &op).await;
+        }
         // These never wait for an action under way.
         BrowserOp::Status { .. } => {
             let tab = own(service, thread, &op)?;
@@ -493,7 +511,19 @@ async fn answer(
             ..
         } => {
             let node = tab.node(element)?;
-            match tab.fill(node, text).await {
+            let filled = match tab.fill(node, text).await {
+                // A dropdown takes the option its text names.
+                Ok(answer) if answer["error"] == "is_select" => {
+                    let option = json!({"values": [text]});
+                    let chosen = tab.run("select", option, Some(node)).await;
+                    if *submit && chosen.as_ref().is_ok_and(|answer| answer["ok"] == true) {
+                        tab.focus(node).await?;
+                    }
+                    chosen
+                }
+                filled => filled,
+            };
+            match filled {
                 Ok(answer) => checked(answer)?,
                 Err(error) => return done(&tab, Err(error)).await,
             };
@@ -539,7 +569,10 @@ async fn answer(
         }
         BrowserOp::Scroll { .. } => {
             let answer = checked(tab.scroll(&op).await?)?;
-            let note = format!("scrolled to {} of {} down", answer["y"], answer["maxY"]);
+            let mut note = format!("scrolled to {} of {} down", answer["y"], answer["maxY"]);
+            if !answer["x"].is_null() {
+                note.push_str(&format!(", {} of {} across", answer["x"], answer["maxX"]));
+            }
             done(&tab, Ok(Some(note))).await
         }
         BrowserOp::Upload { element, files, .. } => {
@@ -613,6 +646,7 @@ async fn answer(
         BrowserOp::Open { .. }
         | BrowserOp::OpenProfile { .. }
         | BrowserOp::Wait { .. }
+        | BrowserOp::WaitFor { .. }
         | BrowserOp::Status { .. }
         | BrowserOp::Close { .. }
         | BrowserOp::Dialog { .. } => Err(failed("answered above")),

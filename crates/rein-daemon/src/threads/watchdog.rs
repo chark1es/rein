@@ -107,6 +107,7 @@ fn touch_of(event: &HarnessEvent) -> Touch {
         | HarnessEvent::TurnCompleted { .. }
         | HarnessEvent::Goal { .. }
         | HarnessEvent::Notice { .. }
+        | HarnessEvent::ModelSwitched { .. }
         | HarnessEvent::ResumeGone { .. }
         | HarnessEvent::NativeHistoryRejected { .. }
         | HarnessEvent::Compaction { .. }

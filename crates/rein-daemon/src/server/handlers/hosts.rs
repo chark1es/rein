@@ -84,7 +84,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             // Each notice carries the whole current list, so a missed one is
             // made good by the next; nothing needs a reconnect.
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         move |(), last: &AtomicU64| {

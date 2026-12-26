@@ -1,5 +1,5 @@
 /**
- * A dialog an agent's page has open (ADR-251), as a line over the page. The
+ * A dialog an agent's page has open (ADR-275), as a line over the page. The
  * page stands still until it is answered: by the agent, or here by the person
  * once they have control of the tab.
  */

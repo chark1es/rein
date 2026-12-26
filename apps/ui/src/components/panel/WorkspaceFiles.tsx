@@ -20,6 +20,7 @@ import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/compo
 import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 
+import { daemonFindsFiles, FIND_LIMIT, useFoundFiles } from "@/features/composer/workspaceFiles";
 import { gitBadge } from "@/features/ide/gitBadge";
 import {
   absolutePath,
@@ -30,7 +31,9 @@ import {
 import { isHtmlPath } from "@/features/preview/htmlPreview";
 import type { FileEntry, FsListing, FsTurnChanges, HostId, ProtoError } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
+import { rankFilePaths, splitPath } from "@/lib/composerMenu";
 import { formatNumber } from "@/lib/i18n";
+import { fold } from "@/lib/palette";
 import { getClient, openInIde, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -48,6 +51,18 @@ function flatten(listings: Record<string, FsListing>, expanded: Record<string, t
   };
   visit("", 0);
   return rows;
+}
+
+/** A row for a file found by name, whose folder may never have been listed. */
+function fileEntry(path: string): FileEntry {
+  return {
+    name: splitPath(path).name,
+    path,
+    kind: "file",
+    size_bytes: 0,
+    modified_at: null,
+    git_status: null,
+  };
 }
 
 const CODE_EXTENSIONS = ["ts", "tsx", "js", "jsx", "rs", "py", "go", "css", "html", "json", "toml"];
@@ -114,6 +129,7 @@ export function WorkspaceFileRow({
   onOpenPreview,
   host,
   workspace,
+  showFolder = false,
   children,
 }: {
   entry: FileEntry;
@@ -122,6 +138,8 @@ export function WorkspaceFileRow({
   /** Where the file lives, for Copy path and Download; without them the row has no menu. */
   host?: HostId;
   workspace?: string;
+  /** Names the file's folder beside it, for a row outside the tree. */
+  showFolder?: boolean;
   children?: ReactNode;
 }) {
   const { t } = useTranslation("ide");
@@ -129,6 +147,7 @@ export function WorkspaceFileRow({
   const directory = entry.kind === "directory";
   const preview = !directory && (isHtmlPath(entry.path) || isMarkdownPath(entry.path));
   const actions = !directory && host !== undefined && workspace !== undefined;
+  const folder = showFolder ? splitPath(entry.path).directory.replace(/\/$/, "") : "";
   return (
     <TreeItem
       value={entry.path}
@@ -144,7 +163,10 @@ export function WorkspaceFileRow({
       >
         {directory ? <RowChevron /> : <span className="size-3.5 shrink-0" />}
         <FileGlyph entry={entry} />
-        <span className="min-w-0 flex-1 truncate font-mono text-xs">{entry.name}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-xs">
+          {entry.name}
+          {folder ? <span className="ms-2 text-fg-3">{folder}</span> : null}
+        </span>
         {badge ? (
           <span className={cn("shrink-0 font-mono text-xs font-medium", badge.tone)}>
             {badge.letter}
@@ -278,10 +300,10 @@ export function WorkspaceFiles({
 
   const listingsRef = useRef(listings);
   listingsRef.current = listings;
-  const kinds = useMemo(() => {
-    const map = new Map<string, FileEntry["kind"]>();
+  const known = useMemo(() => {
+    const map = new Map<string, FileEntry>();
     for (const listing of Object.values(listings)) {
-      for (const entry of listing.entries) map.set(entry.path, entry.kind);
+      for (const entry of listing.entries) map.set(entry.path, entry);
     }
     return map;
   }, [listings]);
@@ -290,13 +312,22 @@ export function WorkspaceFiles({
     [rootOpen, expanded],
   );
 
-  const needle = query.trim().toLowerCase();
+  const needle = fold(query.trim());
+  // The daemon looks through the whole workspace; an older one leaves only the
+  // folders that are open here.
+  const finds = daemonFindsFiles();
+  const found = useFoundFiles({ host, workspace }, finds && needle !== "", query);
   const matches = useMemo(() => {
     if (!needle) return null;
-    return flatten(listings, expanded).filter((row) =>
-      row.entry.path.toLowerCase().includes(needle),
-    );
-  }, [listings, expanded, needle]);
+    if (finds) {
+      return rankFilePaths(found.files, needle, FIND_LIMIT, fold).map((path) => ({
+        entry: known.get(path) ?? fileEntry(path),
+        depth: 0,
+      }));
+    }
+    return flatten(listings, expanded).filter((row) => fold(row.entry.path).includes(needle));
+  }, [listings, expanded, needle, finds, found.files, known]);
+  const searching = finds && needle !== "" && matches?.length === 0;
   const empty = matches ? matches.length === 0 : (listings[""]?.entries.length ?? 0) === 0;
 
   const level = (directory: string, depth: number): ReactNode =>
@@ -334,6 +365,8 @@ export function WorkspaceFiles({
             placeholder={t("workspace.filter", { name: workspaceName })}
             aria-label={t("workspace.filterLabel")}
             spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
           />
           {query ? (
             <button
@@ -350,7 +383,7 @@ export function WorkspaceFiles({
         </label>
       </div>
       <div className="q-rp-body q-scroll" style={{ padding: "6px 0 8px" }}>
-        {loading ? (
+        {loading || (searching && found.loading) ? (
           <LoadingState label={t("workspace.loading")} bodyClassName="q-tree">
             {[64, 48, 72, 56, 80].map((width, index) => (
               <div key={width} style={{ paddingLeft: index > 2 ? 16 : 0, marginBottom: 8 }}>
@@ -374,6 +407,8 @@ export function WorkspaceFiles({
               {t("common:retry")}
             </button>
           </div>
+        ) : searching && found.error ? (
+          <div className="q-sub-empty">{found.error}</div>
         ) : empty ? (
           <div className="q-sub-empty">
             {query ? t("workspace.noMatch", { query }) : t("workspace.empty")}
@@ -396,7 +431,9 @@ export function WorkspaceFiles({
               if (value !== ROOT && !listingsRef.current[value]) await load(value);
             }}
             onAction={(value) => {
-              if (kinds.get(value) === "file") openInIde(value);
+              if (matches && finds ? value !== ROOT : known.get(value)?.kind === "file") {
+                openInIde(value);
+              }
             }}
           >
             <TreeItem
@@ -425,6 +462,7 @@ export function WorkspaceFiles({
                         onOpenPreview={onOpenPreview}
                         host={host}
                         workspace={workspace}
+                        showFolder={finds}
                       />
                     ))
                   : level("", 1)}
@@ -432,6 +470,11 @@ export function WorkspaceFiles({
             </TreeItem>
           </Tree>
         )}
+        {matches && matches.length > 0 && found.truncated ? (
+          <p className="m-0 px-4 py-2 text-xs text-fg-3">
+            {t("workspace.firstMatches", { count: matches.length })}
+          </p>
+        ) : null}
       </div>
       {agentChanges && agentChanges.files.length > 0 ? (
         <button type="button" className="q-agentchg" onClick={onOpenAgentChanges}>

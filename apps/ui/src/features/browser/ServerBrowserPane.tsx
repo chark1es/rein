@@ -1,5 +1,5 @@
 /**
- * The Browser tab where this app has no browser of its own (ADR-280): the
+ * The Browser tab where this app has no browser of its own (ADR-283): the
  * hosted web app, Linux, and a desktop app that is asked to. It shows the
  * browser on the thread's computer, live, with the tabs of this thread: the
  * person's own, in a private tab or one of their profiles, and its agents'.

@@ -1,4 +1,4 @@
-//! Removing a thread's worktree with the project's own command (ADR-262).
+//! Removing a thread's worktree with the project's own command (ADR-280).
 //!
 //! `worktree.remove` in `rein.json` stands in for the step that takes the
 //! checkout away. It applies only to a worktree rein made for a thread, and
@@ -13,8 +13,8 @@ use std::sync::Arc;
 use rein_protocol::TrackedWorktree;
 
 use super::{
-    IN_USE_BY_PROGRAM, LOCKED, NOT_PROVEN, Prepared, checkout_at, exact_registration, git,
-    snapshot, still_clean, trash, verify_current,
+    LOCKED, NOT_PROVEN, Prepared, checkout_at, clear_reason, content, exact_registration, git,
+    ownership, snapshot, trash, verify_current,
 };
 use crate::process_tree::Cancel;
 use crate::project_config::ProjectConfigStore;
@@ -22,6 +22,20 @@ use crate::project_config::worktree_commands::{
     self, NotApproved, REMOVE_FAILED, REMOVE_LIMIT, REMOVE_NOT_APPROVED, WorktreeStep,
     WorktreeTarget,
 };
+
+/// Why the automatic cleanup (ADR-267) leaves a worktree to a person.
+pub(super) const LEFT_TO_A_PERSON: &str = "the project's rein.json has its own worktree remove command, which the cleanup does not run; remove it in the list of worktrees";
+
+/// Whether the project at `repo` names a remove command, approved or not.
+/// Blocking.
+pub(super) fn declared(store: Option<&Arc<ProjectConfigStore>>, repo: &Path) -> bool {
+    store.is_some_and(|store| {
+        !matches!(
+            worktree_commands::resolve(store, repo, WorktreeStep::Remove),
+            Ok(None)
+        )
+    })
+}
 
 /// Runs the project's remove command for `entry`, when it applies. Blocking.
 ///
@@ -52,7 +66,7 @@ pub(super) fn remove_first(
         Ok([admin]) => admin.clone(),
         _ => return Ok(prepared),
     };
-    if !super::create::made_by_rein(&admin) {
+    if !super::create::made_by_rein(&admin, &path) {
         return Ok(prepared);
     }
     // The main checkout's file: the worktree's own copy is the agent's to edit.
@@ -66,19 +80,35 @@ pub(super) fn remove_first(
         return Err(LOCKED.into());
     }
     if !checkout_at(&path)? {
-        return Ok(Prepared { was_dir: false });
+        return Ok(Prepared {
+            was_dir: false,
+            ..prepared
+        });
     }
-    verify_current(entry, &registrations, &common, true, force, false)?;
+    verify_current(
+        entry,
+        &registrations,
+        &common,
+        true,
+        force,
+        prepared.unseen,
+        false,
+    )?;
     trash::prove(&path, &admin).map_err(|why| {
         tracing::info!(path = %path.display(), "a worktree to remove did not prove its identity: {why}");
         NOT_PROVEN.to_owned()
     })?;
-    if trash::in_use_by_process(&path) {
-        return Err(IN_USE_BY_PROGRAM.into());
-    }
-    if !force {
-        still_clean(&admin, &path)?;
-    }
+    // The same last check as before rein's own removal (ADR-264).
+    ownership::may_delete(&ownership::Delete {
+        admin: &admin,
+        path: &path,
+        folder: &path,
+        whose: ownership::Whose::Picked(prepared.identity.as_deref()),
+        content: content(force),
+        running: &|| ownership::in_use(&path),
+        own_lock: false,
+    })
+    .map_err(clear_reason)?;
     let target = WorktreeTarget {
         repo: &repo,
         path: &path,
@@ -90,7 +120,10 @@ pub(super) fn remove_first(
     let ran = command.run(&target, &Cancel::new(), REMOVE_LIMIT);
     let gone = is_gone(&path);
     match ran {
-        Ok(()) if gone => Ok(Prepared { was_dir: false }),
+        Ok(()) if gone => Ok(Prepared {
+            was_dir: false,
+            ..prepared
+        }),
         // Remove anyway means it goes: rein takes over from here.
         Ok(()) if force => Ok(prepared),
         Ok(()) => Err(format!(
@@ -101,7 +134,10 @@ pub(super) fn remove_first(
                 path = %path.display(),
                 "the project's worktree remove command failed on a forced removal; rein removes it: {error}"
             );
-            Ok(Prepared { was_dir: !gone })
+            Ok(Prepared {
+                was_dir: !gone,
+                ..prepared
+            })
         }
         Err(error) => Err(format!("{REMOVE_FAILED} failed: {error}")),
     }
@@ -175,8 +211,11 @@ mod tests {
             .map_err(|error: CreateError| error.to_string())?;
             created.keep();
             let now = Utc::now();
+            let path = git::norm(&created.path);
+            let (_, registrations) = snapshot(&created.repo, &git::CommonDirs::default())?;
             Ok(TrackedWorktree {
-                path: git::norm(&created.path).to_string_lossy().into_owned(),
+                identity: super::super::row_identity(&registrations, &path),
+                path: path.to_string_lossy().into_owned(),
                 repo: git::norm(&created.repo).to_string_lossy().into_owned(),
                 branch: Some(created.branch.clone()),
                 origin: WorktreeOrigin::Thread,
@@ -196,7 +235,12 @@ mod tests {
             remove_first(
                 entry,
                 force,
-                Prepared { was_dir: true },
+                Prepared {
+                    was_dir: true,
+                    identity: entry.identity.clone(),
+                    last_look: None,
+                    unseen: false,
+                },
                 Some(&self.store),
                 &git::CommonDirs::default(),
             )

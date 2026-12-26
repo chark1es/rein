@@ -11,7 +11,7 @@
  * those by itself. Every request names the thread and the tool call; the
  * computer finds the app's server and document in its own journal.
  *
- * A page the agent showed with `html_render` (ADR-270) runs here too, named by
+ * A page the agent showed with `html_render` (ADR-277) runs here too, named by
  * its title: it has no server, so it has no tools and no network.
  */
 import "@/styles/mcpApps.css";

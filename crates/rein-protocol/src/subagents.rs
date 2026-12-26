@@ -216,7 +216,7 @@ pub struct SubagentResult {
     pub files_changed: Vec<SubagentFileChange>,
     /// Redacted failure message, when the child failed or exceeded a budget.
     pub error: Option<String>,
-    /// Where its work was when its thread moved to this computer (ADR-265).
+    /// Where its work was when its thread moved to this computer (ADR-279).
     /// Only a record that came with a moved thread has one: that child ran
     /// before the move and can only be read here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,7 +225,7 @@ pub struct SubagentResult {
 }
 
 /// Where a child's work was when its thread moved to another computer
-/// (ADR-265). The branch itself is the view's `branch`.
+/// (ADR-279). The branch itself is the view's `branch`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SubagentLanding {
     /// Where the work is.
@@ -244,7 +244,7 @@ pub struct SubagentLanding {
     pub computer: String,
 }
 
-/// Where the work of a child that came with a moved thread is (ADR-265).
+/// Where the work of a child that came with a moved thread is (ADR-279).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentLandingState {

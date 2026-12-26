@@ -19,7 +19,7 @@ const { request, client, app } = vi.hoisted(() => {
       onDevicesSwitchesChanged: () => () => undefined,
       onSessionEnd: () => () => undefined,
       onBrowserAgentChanged: () => () => undefined,
-      // The computer's own browser (ADR-280): this one has none.
+      // The computer's own browser (ADR-283): this one has none.
       onServerBrowserChanged: () => () => undefined,
       // The agent browser switch reads its setting again on every reconnect.
       onReady: () => () => undefined,

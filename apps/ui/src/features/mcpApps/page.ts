@@ -1,5 +1,5 @@
 /**
- * A page the thread's own agent showed with rein's `html_render` (ADR-270).
+ * A page the thread's own agent showed with rein's `html_render` (ADR-277).
  *
  * It uses the MCP App frame, with less behind it: the computer declares no
  * origins and no device features for it, and refuses it every tool, because

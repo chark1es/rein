@@ -13,7 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Radio, RadioGroup } from "@/components/ui/radio-group";
-import type { ForgeFileDiff, ForgeReviewVerdict } from "@/gen";
+import type { ForgeDraftReviewVerdict, ForgeFileDiff } from "@/gen";
 import { pushToast } from "@/lib/store/appStore";
 import { forgeLabel, shortSha } from "../store";
 import { asLineComment, missingFrom, placeOf, type ReviewDraft } from "./draftReview";
@@ -73,7 +73,7 @@ function ReviewForm({
   const tools = discussion.tools;
   const verdicts = tools?.verdicts ?? [];
   // Not kept with the draft: an approval is chosen each time.
-  const [picked, setPicked] = useState<ForgeReviewVerdict | null>(null);
+  const [picked, setPicked] = useState<ForgeDraftReviewVerdict | null>(null);
   const verdict = picked && verdicts.includes(picked) ? picked : (verdicts[0] ?? null);
 
   const places = review.comments.map((comment) => placeOf(comment, reviewed, files, more));
@@ -131,7 +131,7 @@ function ReviewForm({
         </DialogDescription>
       </DialogHeader>
       <DialogBody>
-        <RadioGroup<ForgeReviewVerdict>
+        <RadioGroup<ForgeDraftReviewVerdict>
           aria-label={t("discussion.verdict")}
           value={verdict}
           disabled={busy}

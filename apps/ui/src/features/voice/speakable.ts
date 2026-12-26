@@ -1,5 +1,5 @@
 /**
- * A reply's Markdown as text to read aloud (ADR-276): the words a person
+ * A reply's Markdown as text to read aloud (ADR-282): the words a person
  * would say. Code blocks, math and images are left out, a link is its text,
  * and marks (`#`, `*`, `|`) are not spoken.
  */

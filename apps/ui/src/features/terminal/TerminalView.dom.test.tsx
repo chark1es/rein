@@ -6,6 +6,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { ensureNamespaces } from "@/lib/i18n";
 import { rebind } from "@/lib/keybindingLabels";
 import { resetAllBindings, resetBinding } from "@/lib/keybindings";
+import { setTerminalScreenReader } from "@/lib/terminalTheme";
 import { expectSkeletonLoad } from "@/test/loading";
 
 const controllers = vi.hoisted(() => ({
@@ -14,6 +15,32 @@ const controllers = vi.hoisted(() => ({
   pasted: [] as string[],
   retryAttach: vi.fn(() => true),
   dispose: vi.fn(),
+  /** The last controller's options, for its other callbacks. */
+  options: null as null | {
+    cwd: string;
+    attachTo?: string | null;
+    onTerminal?: (terminalId: string) => void;
+    onCtrlUsed?: () => void;
+    onSelection?: (selection: { text: string; left: number; bottom: number } | null) => void;
+  },
+  armed: [] as boolean[],
+  arrows: [] as Array<[string, boolean]>,
+  starts: 0,
+  screenReader: [] as boolean[],
+}));
+
+const appended = vi.hoisted(() => vi.fn());
+const toasts = vi.hoisted(() => [] as string[]);
+vi.mock("@/lib/store/appStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
+  appendToComposer: appended,
+}));
+vi.mock("@/lib/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/toast")>()),
+  pushToast: (toast: { title: string }) => {
+    toasts.push(toast.title);
+    return toast.title;
+  },
 }));
 
 // Stands in for the controller: like the real one it opens xterm inside the
@@ -32,7 +59,19 @@ vi.mock("./terminal-controller", () => ({
       }
       options.element.append(input);
       controllers.onStatus = options.onStatus ?? null;
+      controllers.options = options as unknown as typeof controllers.options;
+      controllers.starts += 1;
     }
+    armCtrl(armed: boolean): void {
+      controllers.armed.push(armed);
+    }
+    sendArrow(direction: string, ctrl: boolean): void {
+      controllers.arrows.push([direction, ctrl]);
+    }
+    setScreenReader(on: boolean): void {
+      controllers.screenReader.push(on);
+    }
+    clearSelection(): void {}
     fit(): void {}
     send(): void {}
     paste(text: string): void {
@@ -127,6 +166,95 @@ describe("TerminalView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(controllers.retryAttach).toHaveBeenCalledOnce();
     expect(controllers.dispose).not.toHaveBeenCalled();
+  });
+
+  it("keeps the shell it opened when the thread's folder changes or it starts over", async () => {
+    const view = render(
+      <TerminalView client={client} threadId="thread_1" host="host_1" cwd="/a" active />,
+    );
+    await screen.findByRole("textbox", { name: "Terminal input" });
+    expect(controllers.options?.attachTo).toBeNull();
+    act(() => controllers.options?.onTerminal?.("term_1"));
+    const starts = controllers.starts;
+    view.rerender(
+      <TerminalView client={client} threadId="thread_1" host="host_1" cwd="/b" active />,
+    );
+    expect(controllers.starts).toBe(starts);
+
+    // Even a new controller goes back to the same shell.
+    view.rerender(
+      <TerminalView client={client} threadId="thread_1" host="host_2" cwd="/b" active />,
+    );
+    expect(controllers.options?.attachTo).toBe("term_1");
+  });
+
+  it("arms Ctrl for the next character and turns it off once it was used", async () => {
+    controllers.armed.length = 0;
+    controllers.arrows.length = 0;
+    render(<TerminalView client={client} threadId={null} host="host_1" cwd="/tmp" active />);
+    await screen.findByRole("textbox", { name: "Terminal input" });
+    const ctrl = screen.getByRole("button", { name: "Ctrl" });
+    fireEvent.click(ctrl);
+    expect(controllers.armed).toEqual([true]);
+    expect(ctrl.getAttribute("aria-pressed")).toBe("true");
+    act(() => controllers.options?.onCtrlUsed?.());
+    expect(ctrl.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(ctrl);
+    fireEvent.click(screen.getByRole("button", { name: "Left arrow" }));
+    fireEvent.click(screen.getByRole("button", { name: "Up arrow" }));
+    expect(controllers.arrows).toEqual([
+      ["D", true],
+      ["A", false],
+    ]);
+    expect(controllers.armed.at(-1)).toBe(false);
+  });
+
+  it("does not take focus from the terminal when a key is tapped", async () => {
+    render(<TerminalView client={client} threadId={null} host="host_1" cwd="/tmp" active />);
+    await screen.findByRole("textbox", { name: "Terminal input" });
+    // `false`: the default, which moves focus, was prevented.
+    expect(fireEvent.mouseDown(screen.getByRole("button", { name: "Esc" }))).toBe(false);
+  });
+
+  it("adds a selection to the thread's draft as a code block", async () => {
+    appended.mockClear();
+    render(
+      <TerminalView
+        client={client}
+        threadId="thread_1"
+        host="host_1"
+        cwd="/tmp"
+        name="zsh"
+        active
+      />,
+    );
+    await screen.findByRole("textbox", { name: "Terminal input" });
+    act(() => controllers.options?.onSelection?.({ text: "npm ERR!", left: 100, bottom: 40 }));
+    fireEvent.click(screen.getByRole("button", { name: "Add to chat" }));
+    expect(appended).toHaveBeenCalledExactlyOnceWith(
+      "thread_1",
+      "From the terminal (zsh):\n```\nnpm ERR!\n```\n\n",
+    );
+    expect(screen.queryByRole("button", { name: "Add to chat" })).toBeNull();
+  });
+
+  it("follows the screen reader switch while it is open", async () => {
+    render(<TerminalView client={client} threadId={null} host="host_1" cwd="/tmp" active />);
+    await screen.findByRole("textbox", { name: "Terminal input" });
+    act(() => setTerminalScreenReader(true));
+    expect(controllers.screenReader.at(-1)).toBe(true);
+    act(() => setTerminalScreenReader(false));
+    expect(controllers.screenReader.at(-1)).toBe(false);
+  });
+
+  it("says so when the clipboard cannot be read", async () => {
+    toasts.length = 0;
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    render(<TerminalView client={client} threadId={null} host="host_1" cwd="/tmp" active />);
+    await screen.findByRole("textbox", { name: "Terminal input" });
+    fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+    await waitFor(() => expect(toasts).toEqual(["Can’t read the clipboard"]));
   });
 
   it("pastes from the key row the way xterm pastes", async () => {

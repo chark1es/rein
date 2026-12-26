@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * Pages an agent showed with `html_render` (ADR-270): what the frame calls
+ * Pages an agent showed with `html_render` (ADR-277): what the frame calls
  * them, the script the daemon puts in them, and the rules both sides keep.
  */
 import { readFileSync } from "node:fs";

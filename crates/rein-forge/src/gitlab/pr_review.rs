@@ -10,9 +10,9 @@
 //! merge request, so a review someone already started on GitLab stops this one.
 
 use rein_protocol::{
-    ForgeLabel, ForgeLineComment, ForgePrChoiceKind, ForgePrChoices, ForgePrReviewTools,
-    ForgePrSubject, ForgePrSubjectTools, ForgePrWrite, ForgePrWritten, ForgeReaction,
-    ForgeReactionCount, ForgeRepoRef, ForgeReviewVerdict, ForgeReviewer, ForgeReviewerKind,
+    ForgeDraftReviewVerdict, ForgeLabel, ForgeLineComment, ForgePrChoiceKind, ForgePrChoices,
+    ForgePrReviewTools, ForgePrSubject, ForgePrSubjectTools, ForgePrWrite, ForgePrWritten,
+    ForgeReaction, ForgeReactionCount, ForgeRepoRef, ForgeReviewer, ForgeReviewerKind,
     ForgeTextEdit,
 };
 use reqwest::Method;
@@ -485,7 +485,7 @@ impl GitLabClient {
     async fn submit(
         &self,
         url: &str,
-        verdict: ForgeReviewVerdict,
+        verdict: ForgeDraftReviewVerdict,
         body: &str,
         comments: &[ForgeLineComment],
         expected: &str,
@@ -505,8 +505,8 @@ impl GitLabClient {
         }
         let mut done = ForgePrWritten::done(true);
         match verdict {
-            ForgeReviewVerdict::Comment => {}
-            ForgeReviewVerdict::Approve => {
+            ForgeDraftReviewVerdict::Comment => {}
+            ForgeDraftReviewVerdict::Approve => {
                 let approved = self
                     .http
                     .post_json(&format!("{url}/approve"), &json!({"sha": expected}))
@@ -533,7 +533,7 @@ impl GitLabClient {
                     }
                 }
             }
-            ForgeReviewVerdict::RequestChanges => {
+            ForgeDraftReviewVerdict::RequestChanges => {
                 // Older servers ignore the state, and so does GitLab for an
                 // account that may not set it.
                 if !self.changes_requested(url).await {
@@ -554,7 +554,7 @@ impl GitLabClient {
         &self,
         url: &str,
         refs: &Value,
-        verdict: ForgeReviewVerdict,
+        verdict: ForgeDraftReviewVerdict,
         body: &str,
         comments: &[ForgeLineComment],
     ) -> Result<()> {
@@ -586,9 +586,11 @@ impl GitLabClient {
             }
         }
         let state = match verdict {
-            ForgeReviewVerdict::Comment => json!({"reviewer_state": "reviewed"}),
-            ForgeReviewVerdict::RequestChanges => json!({"reviewer_state": "requested_changes"}),
-            ForgeReviewVerdict::Approve => json!({}),
+            ForgeDraftReviewVerdict::Comment => json!({"reviewer_state": "reviewed"}),
+            ForgeDraftReviewVerdict::RequestChanges => {
+                json!({"reviewer_state": "requested_changes"})
+            }
+            ForgeDraftReviewVerdict::Approve => json!({}),
         };
         match self
             .http
@@ -596,9 +598,7 @@ impl GitLabClient {
             .await
         {
             Ok(_) => Ok(()),
-            Err(ForgeError::Network(_) | ForgeError::Parse(_)) => {
-                Err(unconfirmed_review(self.kind()))
-            }
+            Err(ForgeError::Unanswered(_)) => Err(unconfirmed_review(self.kind())),
             Err(error) => Err(self.discard(&drafts, &written, error).await),
         }
     }
@@ -787,12 +787,12 @@ fn map_tools(
     let open = mr["state"] == "opened";
     let mut verdicts = Vec::new();
     if open && may("createNote") {
-        verdicts.push(ForgeReviewVerdict::Comment);
+        verdicts.push(ForgeDraftReviewVerdict::Comment);
         if may("canApprove") {
-            verdicts.push(ForgeReviewVerdict::Approve);
+            verdicts.push(ForgeDraftReviewVerdict::Approve);
         }
         if text(&mr["author"], "username") != viewer {
-            verdicts.push(ForgeReviewVerdict::RequestChanges);
+            verdicts.push(ForgeDraftReviewVerdict::RequestChanges);
         }
     }
     Ok(ForgePrReviewTools {

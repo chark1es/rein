@@ -15,13 +15,15 @@ use chrono::Utc;
 use rein_protocol::{
     HarnessKind, HostId, McpCaller, McpConflictResolution, McpEnabledMatrix, McpImportPreview,
     McpRequest, McpSecretInput, McpServerInput, McpServerStatusKind, McpServerView, McpSharePolicy,
-    McpToolInfo, McpTransportInput, McpTransportView, ProtoError, ProtoErrorCode,
+    McpSignIn, McpSignInState, McpToolInfo, McpTransportInput, McpTransportView, ProtoError,
+    ProtoErrorCode,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::import::{self, ImportError, ImportedServer, ImportedTransport};
 use crate::names::{self, NameError};
+use crate::oauth::{ServerAuth, SignInError, SignIns};
 use crate::provider::{ProviderRegistry, ToolCallContext, ToolError, ToolProvider};
 use crate::registry::{
     RegistryError, RegistryStore, ServerRecord, ShareRecord, StoredSecret, StoredTransport,
@@ -55,6 +57,9 @@ pub enum HubError {
     /// A tool/provider failed at the protocol level.
     #[error(transparent)]
     Tool(#[from] ToolError),
+    /// A sign-in could not be started or finished (ADR-265).
+    #[error(transparent)]
+    SignIn(#[from] SignInError),
     /// The request was malformed.
     #[error("{0}")]
     Invalid(String),
@@ -112,7 +117,7 @@ impl HubError {
             error @ Self::AppsOff(_) => ProtoError::new(
                 ProtoErrorCode::Conflict,
                 error.to_string(),
-                "Turn them on in Settings → MCP to show this app",
+                "Turn them on in Settings → Tools → MCP servers to show this app",
             ),
             error @ Self::AppGone(_) => ProtoError::new(
                 ProtoErrorCode::Conflict,
@@ -139,6 +144,9 @@ impl HubError {
                 error.to_string(),
                 "Check the server's status and retry",
             ),
+            Self::SignIn(error) => {
+                ProtoError::plain(ProtoErrorCode::InvalidRequest, error.to_string())
+            }
             Self::Tool(error) => ProtoError::new(
                 ProtoErrorCode::Internal,
                 error.message,
@@ -186,6 +194,8 @@ pub enum HubEvent {
         tool_count: u32,
         /// Redacted message.
         message: Option<String>,
+        /// Where its sign-in stands (ADR-265).
+        sign_in: Option<McpSignInState>,
         /// When it happened.
         at: chrono::DateTime<Utc>,
     },
@@ -347,6 +357,8 @@ pub struct McpHub {
     local_host: HostId,
     registry: Arc<dyn RegistryStore>,
     secrets: Arc<dyn SecretStore>,
+    /// The sign-ins of the servers that need OAuth (ADR-265).
+    sign_ins: SignIns,
     upstreams: Arc<UpstreamManager>,
     sessions: Arc<McpSessionRegistry>,
     providers: RwLock<ProviderRegistry>,
@@ -385,6 +397,7 @@ impl McpHub {
         let hub = Self {
             local_host,
             registry,
+            sign_ins: SignIns::new(Arc::clone(&secrets)),
             secrets,
             upstreams,
             sessions: Arc::new(McpSessionRegistry::new()),
@@ -433,6 +446,7 @@ impl McpHub {
                 status,
                 tool_count,
                 message,
+                sign_in,
                 at,
             } => {
                 let _ = self.events.send(HubEvent::Status {
@@ -440,6 +454,7 @@ impl McpHub {
                     status,
                     tool_count,
                     message,
+                    sign_in,
                     at,
                 });
             }
@@ -622,6 +637,9 @@ impl McpHub {
             previous.id != record.id || local_identity(previous) != local_identity(record)
         });
         if let Some(previous) = previous {
+            if previous.id != record.id {
+                self.sign_ins.for_server(&previous.id, None);
+            }
             if previous.name != record.name {
                 self.upstreams.remove(&previous.name).await;
             }
@@ -630,22 +648,26 @@ impl McpHub {
             }
         }
         let kind = secret_kind(&record.transport);
-        let config = config_of(record, |stored| {
-            stored
-                .iter()
-                .map(|secret| {
-                    values
-                        .get(&format!("{kind}/{}", secret.name))
-                        .map(|value| (secret.name.clone(), value.clone()))
-                        .ok_or_else(|| {
-                            HubError::Invalid(format!(
-                                "the synced secret for \"{}\" is missing",
-                                secret.name
-                            ))
-                        })
-                })
-                .collect()
-        });
+        let config = config_of(
+            record,
+            |stored| {
+                stored
+                    .iter()
+                    .map(|secret| {
+                        values
+                            .get(&format!("{kind}/{}", secret.name))
+                            .map(|value| (secret.name.clone(), value.clone()))
+                            .ok_or_else(|| {
+                                HubError::Invalid(format!(
+                                    "the synced secret for \"{}\" is missing",
+                                    secret.name
+                                ))
+                            })
+                    })
+                    .collect()
+            },
+            &self.sign_ins,
+        );
         let activated = match config {
             Ok(config) => {
                 self.upstreams
@@ -684,11 +706,17 @@ impl McpHub {
     }
 
     async fn remove_record(&self, record: &ServerRecord) -> Result<(), HubError> {
+        // A server that has none is not kept by a store that does not answer.
+        if sign_in_url(&record.transport).is_some() {
+            self.sign_ins.delete(&record.id)?;
+        }
         for secret in record.transport.secrets() {
             self.secrets.delete(&secret.secret_id)?;
         }
         self.registry.remove_shares_for(&record.id).await?;
         self.registry.remove(&record.id).await?;
+        // Also one that ended while it was being removed.
+        self.sign_ins.for_server(&record.id, None);
         // The apps switch is this computer's choice about this server; it
         // goes with it (one added later has another id, so starts on).
         self.registry
@@ -825,7 +853,7 @@ impl McpHub {
             }
             Ok(values)
         };
-        config_of(record, resolve).map(Some)
+        config_of(record, resolve, &self.sign_ins).map(Some)
     }
 
     /// Registers a server that lives on another machine, from an owner that
@@ -1015,6 +1043,7 @@ impl McpHub {
                 sync: None,
                 apps_enabled: self.apps_enabled(&name).await,
                 revision: None,
+                sign_in: None,
             });
         }
         if let Some(hook) = self.sync_hook() {
@@ -1046,6 +1075,7 @@ impl McpHub {
             sync: None,
             apps_enabled: self.apps_enabled(&record.name).await,
             revision: Some(record.revision.clone()).filter(|revision| !revision.is_empty()),
+            sign_in: self.sign_ins.get(&record.id).and_then(|auth| auth.state()),
         }
     }
 
@@ -1142,6 +1172,7 @@ impl McpHub {
             }
         };
         if let Some(previous) = &existing {
+            self.end_sign_in(previous, &record.transport)?;
             self.delete_unreferenced_secrets(previous, &record.transport)?;
         }
         self.registry.put(&record).await?;
@@ -1250,6 +1281,7 @@ impl McpHub {
             created_at: existing.created_at,
             updated_at: Utc::now(),
         };
+        self.end_sign_in(&existing, &record.transport)?;
         // The row is written before any value it stops naming is deleted, so
         // a failed write leaves the server whole.
         self.registry.put(&record).await?;
@@ -1431,6 +1463,17 @@ impl McpHub {
         Ok(())
     }
 
+    /// Deletes the sign-in of `previous` when `next` is not what it was made
+    /// for. Before the row is written: were the store to refuse afterwards,
+    /// the server would have changed and the tokens stayed.
+    fn end_sign_in(&self, previous: &ServerRecord, next: &StoredTransport) -> Result<(), HubError> {
+        let before = sign_in_url(&previous.transport);
+        if before.is_some() && before != sign_in_url(next) {
+            self.sign_ins.delete(&previous.id)?;
+        }
+        Ok(())
+    }
+
     /// Removes one server and its secret values.
     pub async fn remove(&self, name: &str) -> Result<(), HubError> {
         let _edit = self.edit.lock().await;
@@ -1443,6 +1486,51 @@ impl McpHub {
         self.remove_record(&record).await?;
         self.changed(&record.id).await;
         Ok(())
+    }
+
+    /// The sign-in of the server `name`, for a request about it (ADR-265).
+    async fn sign_in_of(&self, name: &str) -> Result<(String, Arc<ServerAuth>), HubError> {
+        let name = names::normalise_server_name(name);
+        let record = self
+            .registry
+            .get(&name)
+            .await?
+            .ok_or_else(|| HubError::NotFound(name.clone()))?;
+        let auth = self.sign_ins.get(&record.id).ok_or_else(|| {
+            HubError::Invalid(format!(
+                "\"{name}\" does not sign in: it is not an HTTP server, or it has an \
+                 Authorization header"
+            ))
+        })?;
+        Ok((name, auth))
+    }
+
+    /// Starts signing in to one server and returns the page to open
+    /// (ADR-265). The edit lock is not held: finding that page can take
+    /// seconds, and a server changed meanwhile ends the sign-in.
+    pub async fn sign_in(&self, name: &str) -> Result<McpSignIn, HubError> {
+        let (name, auth) = self.sign_in_of(name).await?;
+        Ok(auth.begin(&name, &self.upstreams).await?)
+    }
+
+    /// Finishes a sign-in with the address the person's browser ended on.
+    pub async fn finish_sign_in(
+        &self,
+        name: &str,
+        address: &str,
+    ) -> Result<McpServerView, HubError> {
+        let (name, auth) = self.sign_in_of(name).await?;
+        auth.finish(address, &self.upstreams).await?;
+        self.server(&name).await
+    }
+
+    /// Forgets this computer's sign-in to one server.
+    pub async fn sign_out(&self, name: &str) -> Result<McpServerView, HubError> {
+        let (name, auth) = self.sign_in_of(name).await?;
+        auth.sign_out()?;
+        let upstreams = Arc::clone(&self.upstreams);
+        tokio::spawn(async move { upstreams.restart_signed(&auth).await });
+        self.server(&name).await
     }
 
     /// Toggles one cell of the enable matrix.
@@ -1517,14 +1605,10 @@ impl McpHub {
             if let Some(server) =
                 self.find_import(harness, workspace.as_deref(), &candidate.name)?
             {
-                applied.push(
-                    self.upsert(import_input(
-                        &candidate.name,
-                        &server,
-                        Some(candidate.origin.clone()),
-                    ))
-                    .await?,
-                );
+                let view = self
+                    .upsert(import_input(&candidate.name, &server, &self.local_host))
+                    .await?;
+                applied.push(self.note_missing(view, &server).await);
             }
         }
         Ok(applied)
@@ -1547,12 +1631,30 @@ impl McpHub {
         let Some(server) = self.find_import(harness, workspace.as_deref(), name)? else {
             return Err(HubError::NotFound(name.to_owned()));
         };
-        let input = import_input(&target, &server, Some(server.origin.clone()));
-        Ok(Some(if create {
+        let input = import_input(&target, &server, &self.local_host);
+        let view = if create {
             self.create(input).await?
         } else {
             self.upsert(input).await?
-        }))
+        };
+        Ok(Some(self.note_missing(view, &server).await))
+    }
+
+    /// Shows on an imported server which variables its import could not read.
+    async fn note_missing(
+        &self,
+        mut view: McpServerView,
+        server: &ImportedServer,
+    ) -> McpServerView {
+        if !server.missing.is_empty() {
+            let note = format!(
+                "not set on this computer when it was imported: {}",
+                server.missing.join(", ")
+            );
+            self.upstreams.note(&view.name, note).await;
+            view.last_error = self.upstreams.status(&view.name).await.last_error;
+        }
+        view
     }
 
     fn read_import(
@@ -1562,7 +1664,12 @@ impl McpHub {
     ) -> Result<import::ImportScan, HubError> {
         let home = dirs::home_dir().unwrap_or_default();
         let workspace = workspace.map(PathBuf::from);
-        Ok(import::read_native(harness, workspace.as_deref(), &home)?)
+        Ok(import::read_native(
+            harness,
+            workspace.as_deref(),
+            &home,
+            &|name| std::env::var(name).ok(),
+        )?)
     }
 
     fn find_import(
@@ -1844,7 +1951,7 @@ impl McpHub {
         let mut result = self.run_tool(scope, &tool, arguments, context).await;
         if built_in {
             // One of rein's own tools shows a page by naming it in its
-            // result (ADR-270); a server's result never can.
+            // result (ADR-277); a server's result never can.
             if let Ok((result, _)) = &mut result
                 && let Some(page) = crate::apps::take_result_page(result)
                 && !result.is_error
@@ -1970,7 +2077,7 @@ impl McpHub {
             .ok_or(HubError::NotFound(name))
     }
 
-    /// Remembers the page a built-in tool showed (ADR-270), so the daemon can
+    /// Remembers the page a built-in tool showed (ADR-277), so the daemon can
     /// attach it like an MCP App. It belongs to no server, and its arguments
     /// are not kept with it: they hold the page itself.
     fn remember_page(
@@ -2386,7 +2493,7 @@ impl McpHub {
         Ok(part)
     }
 
-    /// One part of a page a built-in tool showed (ADR-270), from the provider
+    /// One part of a page a built-in tool showed (ADR-277), from the provider
     /// that keeps it. It never has an origin or a device feature: whatever
     /// its `_meta` might say is not read. A page that is no longer kept is
     /// [`HubError::AppGone`].
@@ -2994,6 +3101,11 @@ impl McpHub {
             McpRequest::SetAppsEnabled { name, enabled } => Ok(McpReply::Server(
                 self.set_apps_enabled(&name, enabled).await?,
             )),
+            McpRequest::SignIn { name } => Ok(McpReply::SignIn(self.sign_in(&name).await?)),
+            McpRequest::FinishSignIn { name, address } => Ok(McpReply::Server(
+                self.finish_sign_in(&name, &address).await?,
+            )),
+            McpRequest::SignOut { name } => Ok(McpReply::Server(self.sign_out(&name).await?)),
             // An app's requests run under its thread's scope, which only the
             // daemon can build (it knows the thread's harness).
             McpRequest::ReadAppDocument { .. }
@@ -3057,6 +3169,8 @@ pub enum McpReply {
     Call(rein_protocol::McpTestCallResult),
     /// Where MCP sync stands (ADR-136).
     SyncStatus(rein_protocol::McpSyncStatus),
+    /// A sign-in waiting for the person (ADR-265).
+    SignIn(McpSignIn),
     /// The request changed state but returns nothing.
     Ack,
 }
@@ -3091,12 +3205,29 @@ pub fn secret_kind(transport: &StoredTransport) -> &'static str {
     }
 }
 
+/// Where a server with this transport signs in (ADR-265), or `None` when it
+/// does not: a local command, or one with its own `Authorization` header.
+fn sign_in_url(transport: &StoredTransport) -> Option<&str> {
+    match transport {
+        StoredTransport::Stdio { .. } => None,
+        StoredTransport::Http { url, headers } | StoredTransport::Sse { url, headers } => headers
+            .iter()
+            .all(|header| !header.name.eq_ignore_ascii_case("authorization"))
+            .then_some(url),
+    }
+}
+
 /// The upstream configuration of `record`, its secret values given by
-/// `resolve` (name to value, for the references it is handed).
+/// `resolve` (name to value, for the references it is handed), and its
+/// sign-in from `sign_ins`.
 fn config_of(
     record: &ServerRecord,
     resolve: impl Fn(&[StoredSecret]) -> Result<BTreeMap<String, String>, HubError>,
+    sign_ins: &SignIns,
 ) -> Result<UpstreamConfig, HubError> {
+    // First, for every transport and also when a value is missing: a sign-in
+    // never outlives the server it was made for.
+    let auth = sign_ins.for_server(&record.id, sign_in_url(&record.transport));
     Ok(match &record.transport {
         StoredTransport::Stdio {
             command,
@@ -3112,10 +3243,12 @@ fn config_of(
         StoredTransport::Http { url, headers } => UpstreamConfig::Http {
             url: url.clone(),
             headers: resolve(headers)?,
+            auth,
         },
         StoredTransport::Sse { url, headers } => UpstreamConfig::Sse {
             url: url.clone(),
             headers: resolve(headers)?,
+            auth,
         },
     })
 }
@@ -3152,7 +3285,9 @@ pub fn decode_resource_uri(qualified: &str) -> Option<(String, String)> {
     Some((server.to_owned(), uri))
 }
 
-fn import_input(name: &str, server: &ImportedServer, origin: Option<String>) -> McpServerInput {
+/// The input that adds `server` under `name`. One its harness had switched
+/// off is off on this computer (`host`), the switch on the server's row.
+fn import_input(name: &str, server: &ImportedServer, host: &HostId) -> McpServerInput {
     let transport = match &server.transport {
         ImportedTransport::Stdio {
             command,
@@ -3192,12 +3327,15 @@ fn import_input(name: &str, server: &ImportedServer, origin: Option<String>) -> 
                 .collect(),
         },
     };
-    let _ = origin;
+    let mut enabled = McpEnabledMatrix::default();
+    if !server.enabled {
+        enabled.set_machine(host.clone(), false);
+    }
     McpServerInput {
         name: name.to_owned(),
         transport,
         tags: Vec::new(),
-        enabled: McpEnabledMatrix::default(),
+        enabled,
     }
 }
 
@@ -3615,6 +3753,9 @@ mod tests {
         let server = ImportedServer {
             name: "x".into(),
             origin: "test".into(),
+            enabled: true,
+            reads: Vec::new(),
+            missing: Vec::new(),
             transport: ImportedTransport::Http {
                 url: "https://x".into(),
                 headers: vec![import::ImportedSecret {
@@ -3623,7 +3764,7 @@ mod tests {
                 }],
             },
         };
-        let input = import_input("x", &server, None);
+        let input = import_input("x", &server, &HostId::new("host_a"));
         let json = serde_json::to_string(&input).unwrap();
         assert!(json.contains("secret"));
     }
@@ -3662,6 +3803,54 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A server its harness had off arrives off here, and one whose variable
+    /// is not set says so instead of keeping the reference as the value.
+    #[tokio::test]
+    async fn an_import_keeps_a_server_off_and_names_an_unset_variable() {
+        let hub = hub().await;
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join(".mcp.json"),
+            json!({ "mcpServers": {
+                "rein-import-off": { "command": "npx", "disabled": true },
+                "rein-import-unset": {
+                    "command": "npx",
+                    "env": { "TOKEN": "${REIN_TEST_IMPORT_NEVER_SET}" }
+                }
+            } })
+            .to_string(),
+        )
+        .unwrap();
+        let applied = hub
+            .apply_import(
+                HarnessKind::ClaudeCode,
+                Some(workspace.path().display().to_string()),
+                Some(vec!["rein-import-off".into(), "rein-import-unset".into()]),
+            )
+            .await
+            .unwrap();
+        let host = HostId::new("host_a");
+        let [off, unset] = applied.as_slice() else {
+            panic!("expected two servers: {applied:?}");
+        };
+        assert_eq!(off.name, "rein-import-off");
+        assert!(!off.enabled.is_enabled(HarnessKind::ClaudeCode, &host));
+        assert!(!off.enabled.is_enabled(HarnessKind::Codex, &host));
+        assert_eq!(off.last_error, None);
+
+        assert!(unset.enabled.is_enabled(HarnessKind::ClaudeCode, &host));
+        assert!(matches!(
+            &unset.transport,
+            rein_protocol::McpTransportView::Stdio { env_keys, .. } if env_keys.is_empty()
+        ));
+        let listed = hub.server("rein-import-unset").await.unwrap();
+        for view in [unset, &listed] {
+            let error = view.last_error.as_deref().unwrap_or_default();
+            assert!(error.contains("not set"), "{error}");
+            assert!(error.contains("REIN_TEST_IMPORT_NEVER_SET"), "{error}");
+        }
     }
 
     /// A rename makes a new server and never replaces one rein already has.

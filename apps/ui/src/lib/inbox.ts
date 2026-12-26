@@ -94,7 +94,7 @@ export function isSettled(
 }
 
 /**
- * The thread is archived (ADR-250): in no section and no count, only in
+ * The thread is archived (ADR-274): in no section and no count, only in
  * Settings → Threads and in search. A thread that is only settled is not.
  */
 export function isArchived(thread: Pick<ThreadSummary, "archived_at">): boolean {

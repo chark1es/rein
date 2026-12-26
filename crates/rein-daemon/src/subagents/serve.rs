@@ -968,6 +968,7 @@ impl Inner {
                 let dest = worktree::worktree_path(&self.data_dir, subagent_id.as_str())
                     .map_err(SubagentError::Invalid)?;
                 let (create_branch, create_dest) = (branch.clone(), dest.clone());
+                let foreign = self.threads.holds_foreign_code(&workspace).await;
                 let repo = tokio::task::spawn_blocking(move || {
                     if !worktree::is_git_repo(&workspace) {
                         return Err(SubagentError::Invalid(format!(
@@ -977,7 +978,7 @@ impl Inner {
                     }
                     let repo = crate::worktrees::git::repo_of(&workspace)
                         .unwrap_or_else(|| workspace.clone());
-                    worktree::create(&workspace, &create_dest, &create_branch)
+                    worktree::create(&workspace, &create_dest, &create_branch, foreign)
                         .map_err(SubagentError::Internal)?;
                     Ok(repo)
                 })
@@ -1071,7 +1072,7 @@ impl Inner {
         {
             let data_dir = self.data_dir.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = worktree::remove(&data_dir, &repo, &worktree, &branch, true);
+                worktree::abandon(&data_dir, &repo, &worktree, &branch, true);
             })
             .await;
         }
@@ -1235,9 +1236,14 @@ impl Inner {
                     run_since: None,
                     run_grant: family.clone(),
                     sent_family: None,
+                    replaced_run: None,
+                    followed_up: None,
                     run_from: None,
                     wake_owed: false,
                     continuing_until: None,
+                    waiting: false,
+                    unowed_since: None,
+                    answered: false,
                     wake_grant: None,
                     grant_recorded: true,
                     // The computer that asked keeps track of resends; the
@@ -1714,9 +1720,14 @@ mod tests {
             run_since: None,
             run_grant: None,
             sent_family: None,
+            replaced_run: None,
+            followed_up: None,
             run_from: None,
             wake_owed: false,
             continuing_until: None,
+            waiting: false,
+            unowed_since: None,
+            answered: false,
             wake_grant: None,
             grant_recorded: true,
             request_hash: None,
@@ -1737,7 +1748,7 @@ mod tests {
         let dest = worktree::worktree_path(data.path(), id.as_str()).unwrap();
         let branch = format!("rein/sa-{}", short_id(id.as_str()));
         let new_child = || {
-            worktree::create(repo.path(), &dest, &branch).expect("create child checkout");
+            worktree::create(repo.path(), &dest, &branch, false).expect("create child checkout");
             let mut record = peer_record(&id, &studio);
             record.view.isolation = SubagentIsolation::Worktree;
             record.view.workspace_path = dest.display().to_string();
@@ -1779,7 +1790,8 @@ mod tests {
         assert!(futures::poll!(finish.as_mut()).is_pending());
 
         // Model a rollback followed by a same-id retry before the finalizer resumes.
-        worktree::remove(data.path(), repo.path(), &dest, &branch, true).expect("rollback");
+        worktree::remove(data.path(), repo.path(), &dest, &branch, true, &|| false)
+            .expect("rollback");
         release.send(()).unwrap();
         assert!(start.await.unwrap().outcome.is_err());
         let mut retry = new_child();

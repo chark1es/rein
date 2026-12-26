@@ -2,6 +2,7 @@ package dev.spwnd.rein
 
 import android.app.NotificationManager
 import android.content.Context
+import android.os.Bundle
 
 /** Whether the exact thread is on screen in the foreground. */
 object ReinPushState {
@@ -18,6 +19,10 @@ object ReinPushState {
  * cold start. Only per-thread ids are tracked; a grouped alert never is one.
  */
 object ReinLiveNotifications {
+  private const val EXTRA_THREAD = "dev.spwnd.rein.clear_thread"
+  private const val EXTRA_MACHINE = "dev.spwnd.rein.clear_machine"
+  private const val EXTRA_AT = "dev.spwnd.rein.clear_at"
+
   private fun ids(context: Context): MutableSet<String> =
     context
       .getSharedPreferences(PushPlugin.PREFERENCES, Context.MODE_PRIVATE)
@@ -59,6 +64,32 @@ object ReinLiveNotifications {
   fun cancelIfTracked(context: Context, threadId: String?) {
     if (!PushContent.turnStartClearsEntry(threadId, ids(context))) return
     threadId?.let { cancel(context, it) }
+  }
+
+  /**
+   * What a clear is compared with, kept in the notification itself (ADR-269).
+   *
+   * It goes when the notification does, so nothing is left behind for one the
+   * person dismissed.
+   */
+  fun clearExtras(target: ClearTarget): Bundle = Bundle().apply {
+    putString(EXTRA_THREAD, target.threadId)
+    putString(EXTRA_MACHINE, target.machineId)
+    putLong(EXTRA_AT, target.at)
+  }
+
+  /**
+   * Removes a finished thread's notification, with no sound and nothing in its
+   * place, when what it shows is older than the finish (ADR-269).
+   */
+  fun clear(context: Context, finish: ClearTarget?) {
+    if (finish == null) return
+    val id = PushContent.notificationId(finish.threadId, 0)
+    val extras = manager(context).activeNotifications
+      .firstOrNull { it.id == id }?.notification?.extras ?: return
+    val thread = extras.getString(EXTRA_THREAD) ?: return
+    val shown = ClearTarget(thread, extras.getString(EXTRA_MACHINE), extras.getLong(EXTRA_AT))
+    if (finish.removes(shown)) cancel(context, finish.threadId)
   }
 
   /** Cancels one thread's Live Update and forgets it. */

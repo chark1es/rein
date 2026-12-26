@@ -1,4 +1,11 @@
-import { ChevronLeftIcon, ChevronRightIcon, XIcon } from "lucide-react";
+import {
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  DownloadIcon,
+  Share2Icon,
+  ShareIcon,
+  XIcon,
+} from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -11,6 +18,10 @@ import {
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type { Attachment } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
+import { canShareFiles, shareFile } from "@/lib/platform/share";
+import { getClient, pushToast } from "@/lib/store/appStore";
+import { cachedBlob } from "./blobCache";
+import { saveBlob } from "./download";
 import { attachmentKey } from "./keys";
 import { formatBytes } from "./upload";
 import { useBlobUrl } from "./use-blob";
@@ -113,6 +124,66 @@ function Slide({
   );
 }
 
+/**
+ * Takes the open image out of rein: the share sheet where the device has one
+ * (it offers Save Image, and the phone apps cannot download), a download
+ * elsewhere (ADR-260).
+ */
+function SaveButton({
+  attachment,
+  client,
+}: {
+  attachment: Attachment;
+  client: ReinClient | null | undefined;
+}) {
+  const { t } = useTranslation("thread");
+  const [busy, setBusy] = useState(false);
+  const share = canShareFiles();
+  const { name } = attachment;
+  const run = async () => {
+    if (busy) return;
+    setBusy(true);
+    const source = client ?? getClient();
+    try {
+      if (share) {
+        const blob = await cachedBlob(source, attachment.id);
+        const file = new File([blob], name, { type: blob.type || attachment.mime });
+        if ((await shareFile(file)) === "failed") {
+          pushToast({ variant: "error", title: t("attachments.shareFailed", { name }) });
+        }
+      } else {
+        await saveBlob(source, attachment.id, name);
+      }
+    } catch (error) {
+      pushToast({
+        variant: "error",
+        title: t(share ? "attachments.shareFailed" : "attachments.downloadFailed", { name }),
+        description: t("attachments.downloadHint", {
+          message: error instanceof Error ? error.message : t("attachments.notSent"),
+        }),
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const Icon = !share
+    ? DownloadIcon
+    : /iPhone|iPad/.test(navigator.userAgent)
+      ? ShareIcon
+      : Share2Icon;
+  return (
+    <button
+      type="button"
+      className="q-viewer-btn"
+      aria-label={t(share ? "attachments.share" : "attachments.download", { name })}
+      disabled={busy}
+      onClick={() => void run()}
+    >
+      <Icon className="size-5" strokeWidth={1.75} aria-hidden />
+    </button>
+  );
+}
+
 type Gesture =
   | {
       kind: "drag";
@@ -135,15 +206,12 @@ export function ImageViewer({
   index,
   onIndexChange,
   onClose,
-  footer,
   client,
 }: {
   images: Attachment[];
   index: number;
   onIndexChange: (index: number) => void;
   onClose: () => void;
-  /** Extra actions for the open image (Download). */
-  footer?: (attachment: Attachment) => ReactNode;
   /** The computer that holds the images; the one in front when omitted. */
   client?: ReinClient | null | undefined;
 }) {
@@ -394,7 +462,7 @@ export function ImageViewer({
               {current.mime} · {formatBytes(current.size)}
             </DialogDescription>
           </div>
-          {footer?.(current)}
+          <SaveButton key={current.id} attachment={current} client={client} />
         </div>
         <p className="sr-only">{t("thread:attachments.viewerHint")}</p>
         <div

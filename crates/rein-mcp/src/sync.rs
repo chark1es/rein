@@ -2914,6 +2914,7 @@ impl SyncHook for McpSync {
                 }),
                 apps_enabled: true,
                 revision: None,
+                sign_in: None,
             });
         }
     }

@@ -14,6 +14,8 @@ vi.mock("@/lib/store/appStore", () => ({
     harness.listeners.push(listener);
     return () => undefined;
   },
+  onClientChange: () => () => undefined,
+  onConnectionReady: () => () => undefined,
   pushToast: harness.toast,
 }));
 

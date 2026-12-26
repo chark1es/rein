@@ -25,6 +25,7 @@ const READS: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest["type"]>
   "forge_list_pr_comments",
   "forge_list_checks",
   "forge_list_pr_commits",
+  "forge_pr_actions",
   "forge_get_pr_lifecycle",
   "forge_get_pr_stack",
   "forge_get_pr_review_tools",
@@ -36,6 +37,7 @@ const READS: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest["type"]>
 
 const WRITES: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest["type"]>([
   "forge_act_on_pr",
+  "forge_apply_pr_lifecycle",
   "forge_merge_pr_stack",
   "forge_restack_prs",
   "forge_comment",
@@ -50,8 +52,11 @@ const THREAD_WRITES: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest[
   "forge_hand_pr_to_agent",
 ]);
 
+/** A request was held back here, so nothing was read or changed. */
+export class NotSentError extends Error {}
+
 /** The computer picked for the repository has no working connection. */
-export class RouteOfflineError extends Error {}
+export class RouteOfflineError extends NotSentError {}
 
 /** A write was sent and no answer came back, so it may have been made. */
 export class WriteUnconfirmedError extends Error {}
@@ -86,7 +91,7 @@ function writeOnce(
   if (earlier) {
     return earlier.client === client && earlier.account === account
       ? earlier.work
-      : Promise.reject(new Error(i18n.t("pullRequests:account.stillSending")));
+      : Promise.reject(new NotSentError(i18n.t("pullRequests:account.stillSending")));
   }
   const work = send()
     .catch((cause: unknown) => {

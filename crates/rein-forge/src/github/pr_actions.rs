@@ -6,8 +6,8 @@
 //! fields need github.com or GitHub Enterprise Server 3.12 (merge queues).
 
 use rein_protocol::{
-    ForgeAutoMerge, ForgeMergeBlock, ForgeMergeMethod, ForgeMergeQueue, ForgeOpenedPr,
-    ForgePrAction, ForgePrActionKind, ForgePrActionOutcome, ForgePrLifecycle, ForgeRepoRef,
+    ForgeAutoMerge, ForgeLifecycleMergeMethod, ForgeMergeBlock, ForgeMergeQueue, ForgeOpenedPr,
+    ForgePrActionKind, ForgePrActionOutcome, ForgePrLifecycle, ForgePrLifecycleAction, ForgeRepoRef,
     ForgeUpdateMethod,
 };
 use reqwest::Method;
@@ -163,7 +163,7 @@ impl GitHubClient {
         repo: &ForgeRepoRef,
         number: u32,
         expected: &str,
-        action: ForgePrAction,
+        action: ForgePrLifecycleAction,
     ) -> Result<ForgePrActionOutcome> {
         full_sha(expected)?;
         let read = self.lifecycle(repo, number).await?;
@@ -172,7 +172,7 @@ impl GitHubClient {
         let head = &read.lifecycle.head_sha;
         let mut outcome = ForgePrActionOutcome::done(action.kind());
         match action {
-            ForgePrAction::Merge { method } => {
+            ForgePrLifecycleAction::Merge { method } => {
                 let merged = self
                     .merge_pull(
                         repo,
@@ -187,7 +187,7 @@ impl GitHubClient {
                     .await?;
                 outcome.commit = merged.merge_sha;
             }
-            ForgePrAction::EnableAutoMerge { method } => {
+            ForgePrLifecycleAction::EnableAutoMerge { method } => {
                 let mut input = json!({"pullRequestId": id, "expectedHeadOid": head});
                 if let Some(method) = method {
                     input["mergeMethod"] = json!(graphql_method(method));
@@ -200,7 +200,7 @@ impl GitHubClient {
                 )
                 .await?;
             }
-            ForgePrAction::DisableAutoMerge => {
+            ForgePrLifecycleAction::DisableAutoMerge => {
                 self.mutate(
                     "disablePullRequestAutoMerge",
                     "DisablePullRequestAutoMergeInput",
@@ -209,7 +209,7 @@ impl GitHubClient {
                 )
                 .await?;
             }
-            ForgePrAction::JoinMergeQueue => {
+            ForgePrLifecycleAction::JoinMergeQueue => {
                 self.mutate(
                     "enqueuePullRequest",
                     "EnqueuePullRequestInput",
@@ -218,7 +218,7 @@ impl GitHubClient {
                 )
                 .await?;
             }
-            ForgePrAction::LeaveMergeQueue => {
+            ForgePrLifecycleAction::LeaveMergeQueue => {
                 self.mutate(
                     "dequeuePullRequest",
                     "DequeuePullRequestInput",
@@ -227,7 +227,7 @@ impl GitHubClient {
                 )
                 .await?;
             }
-            ForgePrAction::MarkReady => {
+            ForgePrLifecycleAction::MarkReady => {
                 self.mutate(
                     "markPullRequestReadyForReview",
                     "MarkPullRequestReadyForReviewInput",
@@ -236,7 +236,7 @@ impl GitHubClient {
                 )
                 .await?;
             }
-            ForgePrAction::ConvertToDraft => {
+            ForgePrLifecycleAction::ConvertToDraft => {
                 self.mutate(
                     "convertPullRequestToDraft",
                     "ConvertPullRequestToDraftInput",
@@ -245,7 +245,7 @@ impl GitHubClient {
                 )
                 .await?;
             }
-            ForgePrAction::Close => {
+            ForgePrLifecycleAction::Close => {
                 self.mutate(
                     "closePullRequest",
                     "ClosePullRequestInput",
@@ -254,7 +254,7 @@ impl GitHubClient {
                 )
                 .await?;
             }
-            ForgePrAction::Reopen => {
+            ForgePrLifecycleAction::Reopen => {
                 self.mutate(
                     "reopenPullRequest",
                     "ReopenPullRequestInput",
@@ -263,7 +263,7 @@ impl GitHubClient {
                 )
                 .await?;
             }
-            ForgePrAction::UpdateBranch { method } => {
+            ForgePrLifecycleAction::UpdateBranch { method } => {
                 let method = match method {
                     ForgeUpdateMethod::Merge => "MERGE",
                     ForgeUpdateMethod::Rebase => "REBASE",
@@ -280,10 +280,10 @@ impl GitHubClient {
                 )
                 .await?;
             }
-            ForgePrAction::DeleteBranch => {
+            ForgePrLifecycleAction::DeleteBranch => {
                 self.delete_head(repo, &read.pull, head).await?;
             }
-            ForgePrAction::Revert => {
+            ForgePrLifecycleAction::Revert => {
                 let payload = self
                     .mutate(
                         "revertPullRequest",
@@ -303,7 +303,7 @@ impl GitHubClient {
                     web_url: text(opened, "url"),
                 });
             }
-            ForgePrAction::ApproveWorkflows => self.approve_runs(repo, &read.held).await?,
+            ForgePrLifecycleAction::ApproveWorkflows => self.approve_runs(repo, &read.held).await?,
         }
         Ok(outcome)
     }
@@ -400,7 +400,7 @@ impl GitHubClient {
             .action_data(&query, json!({"input": input}))
             .await
             .map_err(|error| match error {
-                ForgeError::Network(message) => ForgeError::Network(format!(
+                ForgeError::Unanswered(message) => ForgeError::Unanswered(format!(
                     "{message}; the change was sent but not confirmed, so read the pull request \
                      before trying again"
                 )),
@@ -408,7 +408,7 @@ impl GitHubClient {
             })?;
         let payload = data[field].take();
         if payload.is_null() {
-            return Err(ForgeError::Parse(
+            return Err(ForgeError::Unanswered(
                 "GitHub did not confirm the change; read the pull request again".into(),
             ));
         }
@@ -476,19 +476,19 @@ fn can_write(repository: &Value) -> bool {
         )
 }
 
-fn graphql_method(method: ForgeMergeMethod) -> &'static str {
+fn graphql_method(method: ForgeLifecycleMergeMethod) -> &'static str {
     match method {
-        ForgeMergeMethod::Merge => "MERGE",
-        ForgeMergeMethod::Squash => "SQUASH",
-        ForgeMergeMethod::Rebase => "REBASE",
+        ForgeLifecycleMergeMethod::Merge => "MERGE",
+        ForgeLifecycleMergeMethod::Squash => "SQUASH",
+        ForgeLifecycleMergeMethod::Rebase => "REBASE",
     }
 }
 
-fn parse_method(value: &Value) -> Option<ForgeMergeMethod> {
+fn parse_method(value: &Value) -> Option<ForgeLifecycleMergeMethod> {
     match value.as_str()? {
-        "MERGE" => Some(ForgeMergeMethod::Merge),
-        "SQUASH" => Some(ForgeMergeMethod::Squash),
-        "REBASE" => Some(ForgeMergeMethod::Rebase),
+        "MERGE" => Some(ForgeLifecycleMergeMethod::Merge),
+        "SQUASH" => Some(ForgeLifecycleMergeMethod::Squash),
+        "REBASE" => Some(ForgeLifecycleMergeMethod::Rebase),
         _ => None,
     }
 }
@@ -513,10 +513,10 @@ fn map_lifecycle(
         .then(|| ForgeAutoMerge {
             method: parse_method(&pull["autoMergeRequest"]["mergeMethod"]),
         });
-    let merge_methods: Vec<ForgeMergeMethod> = [
-        ("mergeCommitAllowed", ForgeMergeMethod::Merge),
-        ("squashMergeAllowed", ForgeMergeMethod::Squash),
-        ("rebaseMergeAllowed", ForgeMergeMethod::Rebase),
+    let merge_methods: Vec<ForgeLifecycleMergeMethod> = [
+        ("mergeCommitAllowed", ForgeLifecycleMergeMethod::Merge),
+        ("squashMergeAllowed", ForgeLifecycleMergeMethod::Squash),
+        ("rebaseMergeAllowed", ForgeLifecycleMergeMethod::Rebase),
     ]
     .into_iter()
     .filter(|(key, _)| repository[*key].as_bool() == Some(true))

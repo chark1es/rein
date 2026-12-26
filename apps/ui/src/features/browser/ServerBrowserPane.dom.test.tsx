@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-/** The Browser tab showing the computer's own browser, and its settings (ADR-280). */
+/** The Browser tab showing the computer's own browser, and its settings (ADR-283). */
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";

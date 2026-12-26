@@ -7,7 +7,7 @@
  * at the preset's width (its media queries see 390 px on Phone) while it
  * fits the pane. Zoom never goes below a quarter; a page wider than even that
  * fits is cut to the pane, never drawn over the rest of rein. An agent may
- * also turn a preset or ask for a size of its own (ADR-251).
+ * also turn a preset or ask for a size of its own (ADR-275).
  */
 
 export type Preset = "fill" | "phone" | "tablet" | "desktop";

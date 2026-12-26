@@ -24,6 +24,11 @@ describe("the desktop quit shortcut", () => {
     expect(isQuitShortcut(ctrlQ, false)).toBe(true);
   });
 
+  it("is the layout's own Q, never select all on AZERTY", () => {
+    expect(isQuitShortcut({ ...ctrlQ, key: "a" }, false)).toBe(false);
+    expect(isQuitShortcut({ ...ctrlQ, code: "KeyA" }, false)).toBe(true);
+  });
+
   it("is left to the app menu on macOS", () => {
     expect(isQuitShortcut({ ...ctrlQ, ctrlKey: false, metaKey: true }, true)).toBe(false);
     expect(isQuitShortcut(ctrlQ, true)).toBe(false);

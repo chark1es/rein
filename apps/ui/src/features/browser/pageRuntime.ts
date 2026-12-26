@@ -4,8 +4,9 @@
 /**
  * The code the browser runs inside a page (ADR-148): the element picker, the
  * accessibility snapshot an agent reads, what an agent does to the page
- * (clicks, keys, hovers, drags, choices, uploads, scripts; ADR-251), and the
- * lock that keeps the person's input out while an agent has control.
+ * (clicks, typing, keys, hovers, drags, choices, scrolling, uploads, scripts;
+ * ADR-275, ADR-259), and the lock that keeps the person's input out while an
+ * agent has control.
  *
  * `pageRuntime` must stay self-contained: the desktop sends its source text
  * (`pageRuntime.toString()`) into pages through `browser_eval`, so it may not
@@ -25,6 +26,8 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
   let nextRef = 1;
   let pick: any = null;
   let lock: any = null;
+  /** The runtime is editing a rich text field itself (`editCommand`). */
+  let inserting = false;
   const MARK = "data-rein-browser";
 
   const ours = (start: any): boolean => {
@@ -208,6 +211,38 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     };
   };
 
+  const tagOf = (el: any): string => (el && el.tagName ? el.tagName.toLowerCase() : "");
+  /** A rich text field. */
+  const editable = (el: any): boolean =>
+    !!el &&
+    (el.isContentEditable === true ||
+      (!!el.getAttribute && el.getAttribute("contenteditable") === "true"));
+  /** Disabled by itself or by the fieldset around it. */
+  const isDisabled = (el: any): boolean => !!el.disabled || (el.matches && el.matches(":disabled"));
+  /** What a list's option reads as. */
+  const optionName = (option: any): string => squash(option.label || option.textContent, 80);
+  /** A list's options that can be chosen, by the names the person sees. */
+  const optionNames = (el: any): string[] => {
+    const names: string[] = [];
+    for (let i = 0; i < el.options.length && names.length < 20; i += 1) {
+      if (!isDisabled(el.options[i])) names.push(optionName(el.options[i]));
+    }
+    return names;
+  };
+  /** The last errors `errorWatch` noted, oldest first: the page's own words. */
+  const pageErrors = (): string[] => {
+    const log = frame ? null : win.__reinErrors;
+    const words: string[] = [];
+    if (!log || typeof log.length !== "number") return words;
+    for (let i = Math.max(0, log.length - 50); i < log.length; i += 1) {
+      const entry = log[i];
+      if (!entry) continue;
+      const times = Number(entry.times) > 1 ? ` (${Number(entry.times)} times)` : "";
+      words.push(`${squash(entry.kind, 20)}: ${squash(entry.text, 300)}${times}`);
+    }
+    return words;
+  };
+
   const snapshot = (options: any) => {
     const maxChars = (options && options.maxChars) || 24000;
     const lines: string[] = [];
@@ -243,19 +278,24 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
             if (child.checked || child.getAttribute("aria-checked") === "true") line += " checked";
           }
           const valued = ["textbox", "searchbox", "combobox", "slider"].includes(role);
-          if (valued && "value" in child && child.value) {
+          if (tag === "select") {
+            const chosen = child.options[child.selectedIndex];
+            if (chosen) line += ` value=${quote(optionName(chosen))}`;
+            const all = Array.from(child.options) as any[];
+            const names = all.slice(0, 30).map((option) => {
+              const name = quote(optionName(option));
+              return isDisabled(option) ? `${name} disabled` : name;
+            });
+            const more = all.length > 30 ? `, and ${all.length - 30} more` : "";
+            // i18n-ignore-next-line: a list for the agent, in the page's own words
+            line += ` options=[${names.join(", ")}${more}]`;
+          } else if (valued && "value" in child && child.value) {
             const secret = (child.getAttribute("type") || "").toLowerCase() === "password";
             line += ` value=${secret ? "(hidden)" : quote(squash(child.value, 200))}`;
           }
-          if (tag === "select") {
-            const all = Array.from(child.options) as any[];
-            const names = all.slice(0, 30).map((option) => quote(squash(option.label, 80)));
-            const more = all.length > 30 ? `, and ${all.length - 30} more` : "";
-            // i18n-ignore-next-line: an agent reads this, never the person
-            line += ` options=[${names.join(", ")}${more}]`;
-          }
           if (isFileInput(child)) line += child.multiple ? " takes files" : " takes a file";
-          if (child.disabled) line += " disabled";
+          if (isDisabled(child)) line += " disabled";
+          else if (child.readOnly) line += " read-only";
           push(depth, line);
           continue;
         }
@@ -279,7 +319,44 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
       title: squash(pageTitle(), 200),
       text: lines.join("\n"),
       truncated: cut,
+      errors: pageErrors(),
     };
+  };
+
+  /**
+   * Whether `reads` holds for what the page shows, without its hidden parts
+   * and the lock's words: the page's own text, or that of a shadow root in it.
+   */
+  const pageReads = (reads: (text: string) => boolean): boolean => {
+    const textIn = (parent: any): string => {
+      let own = "";
+      for (let node = parent.firstChild; node; node = node.nextSibling) {
+        if (node.nodeType === 3) own += node.nodeValue;
+        if (node.nodeType !== 1 || ours(node) || hidden(node)) continue;
+        if (["script", "style", "noscript", "template"].includes(tagOf(node))) continue;
+        own += ` ${textOf(node)} `;
+      }
+      return own;
+    };
+    const body = frame ? root : doc.body;
+    if (!body || (!frame && hidden(body))) return false;
+    if (reads(textIn(body))) return true;
+    // An element's text leaves out what is in its shadow root.
+    const inShadows = (parent: any): boolean => {
+      const all = parent.querySelectorAll("*");
+      for (let i = 0; i < all.length; i += 1) {
+        const inner = all[i].shadowRoot;
+        if (inner && !hidden(all[i]) && (reads(textIn(inner)) || inShadows(inner))) return true;
+      }
+      return false;
+    };
+    return inShadows(body);
+  };
+  /** Whether the page shows `text`, whatever its case and line breaks. */
+  const hasText = (args: any) => {
+    const wanted = squash(args && args.text, 1000).toLowerCase();
+    const reads = (text: string) => text.replace(/\s+/g, " ").toLowerCase().includes(wanted);
+    return { found: !!wanted && pageReads(reads) };
   };
 
   const element = (ref: any): any => {
@@ -516,6 +593,7 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
   const click = (args: any) => {
     const el = element(args && args.ref);
     if (!el) return { error: "stale" };
+    if (isDisabled(el)) return { error: "disabled" };
     const button = args.button === "right" ? 2 : args.button === "middle" ? 1 : 0;
     const buttons = button === 2 ? 2 : button === 1 ? 4 : 1;
     const count = Math.min(3, Math.max(1, Number(args.count) || 1));
@@ -549,51 +627,71 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     return picker.input ? { ok: true, picker: true } : { ok: true };
   };
   const setValue = (el: any, text: string) => {
-    const tag = el.tagName.toLowerCase();
     const proto =
-      tag === "textarea"
-        ? win.HTMLTextAreaElement.prototype
-        : tag === "select"
-          ? win.HTMLSelectElement.prototype
-          : win.HTMLInputElement.prototype;
+      tagOf(el) === "textarea" ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(proto, "value");
     if (setter && setter.set) setter.set.call(el, text);
     else el.value = text;
   };
-  const typeInto = (args: any) => {
-    const el = element(args && args.ref);
-    if (!el) return { error: "stale" };
-    const text = String((args && args.text) || "");
-    if (el.scrollIntoView) el.scrollIntoView({ block: "center", inline: "center" });
-    if (el.focus) el.focus();
-    const tag = el.tagName.toLowerCase();
-    const typed = { data: text, inputType: "insertText" };
-    if (isFileInput(el)) return { error: "file_input" };
-    if (tag === "input" || tag === "textarea" || tag === "select") {
-      setValue(el, text);
-      fire(el, "input", win.InputEvent || win.Event, typed);
-      fire(el, "change", win.Event);
-    } else if (el.isContentEditable || el.getAttribute("contenteditable") === "true") {
-      el.textContent = text;
-      fire(el, "input", win.InputEvent || win.Event, typed);
-    } else {
-      return { error: "not_editable" };
-    }
-    if (args && args.submit) {
-      const keys = { key: "Enter", code: "Enter", keyCode: 13, which: 13 };
-      const go = fire(el, "keydown", win.KeyboardEvent, keys);
-      fire(el, "keypress", win.KeyboardEvent, keys);
-      fire(el, "keyup", win.KeyboardEvent, keys);
-      if (go && el.form) {
-        if (el.form.requestSubmit) el.form.requestSubmit();
-        else el.form.submit();
+  /** Inputs that hold no typed text: they are clicked, or not an agent's to set. */
+  const UNTYPED = ["checkbox", "radio", "button", "submit", "reset", "image", "hidden"];
+  /** Whether a field that takes only some values (a number, a date) took `text`. */
+  const took = (el: any, text: string): boolean => {
+    if (!text) return true;
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    if (type !== "range" && type !== "color") return el.value !== "";
+    return (
+      el.value.toLowerCase() === text.trim().toLowerCase() ||
+      (type === "range" && Number(el.value) === Number(text))
+    );
+  };
+  /** The option `text` names: by value, then by its name as shown. */
+  const optionFor = (el: any, text: string): number => {
+    const same = [
+      (option: any) => option.value === text,
+      (option: any) => (option.label || option.textContent) === text,
+      (option: any) => optionName(option) === squash(text, 80),
+    ];
+    for (const matches of same) {
+      for (let i = 0; i < el.options.length; i += 1) {
+        if (!isDisabled(el.options[i]) && matches(el.options[i])) return i;
       }
     }
-    return { ok: true };
+    return -1;
   };
-
-  // One key. A script's key events reach the page's handlers but do nothing
-  // by themselves, so what the browser would do next is done here.
+  /** Runs one of the engine's editing commands. False when it did not do it. */
+  const editCommand = (name: string, text: string): boolean => {
+    if (typeof doc.execCommand !== "function") return false;
+    // The engine marks what this fires as trusted: the agent's own typing
+    // must pass the lock that holds back the person's.
+    const held = frame ? null : win.__reinLock;
+    inserting = true;
+    if (typeof held === "function") held.inserting = true;
+    try {
+      return doc.execCommand(name, false, text);
+    } catch {
+      return false;
+    } finally {
+      inserting = false;
+      if (typeof held === "function") held.inserting = false;
+    }
+  };
+  /**
+   * Replaces a rich text field's text the way typing would, so an editor
+   * that keeps its own model (ProseMirror, Lexical) hears of it. False when
+   * the engine did not do it.
+   */
+  const insertText = (el: any, text: string): boolean => {
+    const selection = win.getSelection ? win.getSelection() : null;
+    if (!selection || typeof doc.execCommand !== "function") return false;
+    const range = doc.createRange();
+    range.selectNodeContents(el);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return editCommand(text ? "insertText" : "delete", text);
+  };
+  // Keys. A script's key events reach the page's handlers but do nothing by
+  // themselves, so what the browser would do next is done here.
   const KEY_CODES: Record<string, number> = {
     Backspace: 8,
     Tab: 9,
@@ -611,22 +709,94 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     Insert: 45,
     Delete: 46,
   };
-  const tagOf = (el: any): string => (el && el.tagName ? el.tagName.toLowerCase() : "");
+  /** What a key's events say, with the modifiers `held`. */
+  const keyInit = (key: string, held: any) => {
+    const letter = key.length === 1 && /[a-z]/i.test(key);
+    const single = Array.from(key).length === 1;
+    const code = letter
+      ? `Key${key.toUpperCase()}`
+      : /^[0-9]$/.test(key)
+        ? `Digit${key}`
+        : key === " "
+          ? "Space"
+          : single
+            ? ""
+            : key;
+    const keyCode = KEY_CODES[key] || (single ? key.toUpperCase().charCodeAt(0) : 0);
+    const shown = letter && held.shiftKey ? key.toUpperCase() : key;
+    return { key: shown, code, keyCode, which: keyCode, ...held };
+  };
+  /** Sends Enter to `el`; false when the page took it for itself. */
+  const sendEnter = (el: any): boolean => {
+    const init = keyInit("Enter", heldKeys(null));
+    const go = fire(el, "keydown", win.KeyboardEvent, init);
+    const typed = go && fire(el, "keypress", win.KeyboardEvent, init);
+    fire(el, "keyup", win.KeyboardEvent, init);
+    return typed;
+  };
+  const submitFrom = (el: any) => {
+    const form = el.form;
+    if (!form) return;
+    // The browser's own rule: Enter presses the form's submit button.
+    const button = (Array.from(form.elements || []) as any[]).find(
+      (item) =>
+        (tagOf(item) === "button" && (item.type || "submit") === "submit") ||
+        (tagOf(item) === "input" && (item.type === "submit" || item.type === "image")),
+    );
+    if (button) {
+      if (!isDisabled(button)) button.click();
+    } else if (form.requestSubmit) form.requestSubmit();
+    else form.submit();
+  };
+  const typeInto = (args: any) => {
+    const el = element(args && args.ref);
+    if (!el) return { error: "stale" };
+    const text = String((args && args.text) || "");
+    const tag = tagOf(el);
+    const field = tag === "input" || tag === "textarea";
+    const type = (el.getAttribute("type") || "text").toLowerCase();
+    if (isDisabled(el)) return { error: "disabled" };
+    if (isFileInput(el)) return { error: "file_input" };
+    if (tag === "input" && UNTYPED.includes(type)) return { error: "not_editable" };
+    if (field && el.readOnly) return { error: "read_only" };
+    if (!field && tag !== "select" && !editable(el)) return { error: "not_editable" };
+    const option = tag === "select" ? optionFor(el, text) : 0;
+    if (option < 0) return { error: "no_option", options: optionNames(el) };
+    if (el.scrollIntoView) el.scrollIntoView({ block: "center", inline: "center" });
+    if (el.focus) el.focus();
+    const typed = { data: text, inputType: "insertText" };
+    if (tag === "select") {
+      el.selectedIndex = option;
+      fire(el, "input", win.Event);
+      fire(el, "change", win.Event);
+    } else if (field) {
+      const before = el.value;
+      setValue(el, text);
+      if (!took(el, text)) {
+        setValue(el, before);
+        return { error: "bad_value" };
+      }
+      fire(el, "input", win.InputEvent || win.Event, typed);
+      fire(el, "change", win.Event);
+    } else if (!insertText(el, text)) {
+      el.textContent = text;
+      fire(el, "input", win.InputEvent || win.Event, typed);
+    }
+    if (args && args.submit && sendEnter(el)) submitFrom(el);
+    return { ok: true };
+  };
+
   const TEXTLESS = ["checkbox", "radio", "button", "submit", "reset", "file", "image", "range"];
   const isTextField = (el: any): boolean =>
     tagOf(el) === "textarea" ||
     (tagOf(el) === "input" && TEXTLESS.indexOf((el.type || "text").toLowerCase()) < 0);
-  const isRich = (el: any): boolean =>
-    !!el &&
-    (el.isContentEditable === true ||
-      (!!el.getAttribute && el.getAttribute("contenteditable") === "true"));
   /** Puts `text` where the caret is, or deletes `by` characters (-1 before it, 1 after). */
   const edit = (el: any, text: string, by: number) => {
-    if (el.readOnly || el.disabled) return;
+    if (el.readOnly || isDisabled(el)) return;
     const kind = by < 0 ? "deleteContentBackward" : by > 0 ? "deleteContentForward" : "insertText";
     if (!isTextField(el)) {
-      if (!isRich(el) || !doc.execCommand) return;
-      doc.execCommand(by < 0 ? "delete" : by > 0 ? "forwardDelete" : "insertText", false, text);
+      if (!editable(el)) return;
+      editCommand(by < 0 ? "delete" : by > 0 ? "forwardDelete" : "insertText", text);
       return;
     }
     const value = String(el.value);
@@ -664,7 +834,7 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     ) as any[];
     const usable = all.filter(
       (el) =>
-        !el.disabled &&
+        !isDisabled(el) &&
         !ours(el) &&
         Number(el.getAttribute("tabindex") || 0) >= 0 &&
         el.getAttribute("type") !== "hidden" &&
@@ -677,25 +847,15 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
       ...usable.filter((el) => order(el) <= 0),
     ];
   };
-  const submitFrom = (el: any) => {
-    const form = el.form;
-    if (!form) return;
-    // The browser's own rule: Enter presses the form's submit button.
-    const button = (Array.from(form.elements || []) as any[]).find(
-      (item) =>
-        (tagOf(item) === "button" && (item.type || "submit") === "submit") ||
-        (tagOf(item) === "input" && (item.type === "submit" || item.type === "image")),
-    );
-    if (button) {
-      if (!button.disabled) button.click();
-    } else if (form.requestSubmit) form.requestSubmit();
-    else form.submit();
-  };
-  const PRESSED = ["button", "submit", "reset", "image", "checkbox", "radio"];
-  const isPressable = (el: any): boolean =>
+  const isInput = (el: any, types: string[]): boolean =>
+    tagOf(el) === "input" && types.indexOf((el.getAttribute("type") || "").toLowerCase()) >= 0;
+  /** What Enter presses. */
+  const isButton = (el: any): boolean =>
     tagOf(el) === "button" ||
     tagOf(el) === "summary" ||
-    (tagOf(el) === "input" && PRESSED.indexOf(el.type) >= 0);
+    isInput(el, ["button", "submit", "reset", "image"]);
+  /** What Space presses: Enter in a checkbox or radio button sends its form instead. */
+  const isPressable = (el: any): boolean => isButton(el) || isInput(el, ["checkbox", "radio"]);
   const step = (el: any, up: boolean): boolean => {
     if (tagOf(el) === "select") {
       const options = el.options;
@@ -743,54 +903,51 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     }
     return true;
   };
+  /** The element with the keyboard, inside shadow roots too. */
+  const focused = (): any => {
+    let el = (frame ? root : doc).activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+    return el || (frame ? frame : doc.body || doc.documentElement);
+  };
+  /**
+   * Presses a key on an element, or on whatever has the keyboard, and does
+   * what a browser would next when the page leaves the key alone.
+   */
   const press = (args: any) => {
-    const wanted = args && args.ref ? element(args.ref) : null;
-    if (args && args.ref && !wanted) return { error: "stale" };
-    if (wanted) {
-      if (wanted.scrollIntoView) wanted.scrollIntoView({ block: "center", inline: "center" });
-      if (wanted.focus) wanted.focus();
+    const ref = args && args.ref;
+    const el = ref ? element(ref) : focused();
+    if (!el) return { error: ref ? "stale" : "no_page" };
+    if (isDisabled(el)) return { error: "disabled" };
+    if (ref) {
+      if (el.scrollIntoView) el.scrollIntoView({ block: "center", inline: "center" });
+      if (el.focus) el.focus();
     }
-    let active = wanted || (frame ? root.activeElement : doc.activeElement);
-    while (!wanted && active && active.shadowRoot && active.shadowRoot.activeElement) {
-      active = active.shadowRoot.activeElement;
-    }
-    const el = active || (frame ? root.firstElementChild : doc.body);
-    if (!el) return { error: "no_page" };
-    const key = String((args && args.key) || "");
+    const asked = String((args && args.key) || "");
+    // The name a page's `code` has for it, which an agent may use as well.
+    const key = asked === "Space" ? " " : asked;
     const held = heldKeys(args && args.modifiers);
     const command = held.ctrlKey || held.metaKey;
-    const letter = key.length === 1 && /[a-z]/i.test(key);
-    const shown = letter && held.shiftKey ? key.toUpperCase() : key;
     const single = Array.from(key).length === 1;
-    const code = letter
-      ? `Key${key.toUpperCase()}`
-      : /^[0-9]$/.test(key)
-        ? `Digit${key}`
-        : key === " "
-          ? "Space"
-          : single
-            ? ""
-            : key;
-    const keyCode = KEY_CODES[key] || (single ? key.toUpperCase().charCodeAt(0) : 0);
-    const init = { key: shown, code, keyCode, which: keyCode, ...held };
+    const init = keyInit(key, held);
+    const shown = init.key;
     const picker = watchPicker();
     try {
       const go = fire(el, "keydown", win.KeyboardEvent, init);
       const types = !command && !held.altKey && (single || key === "Enter");
       const typed = !go || !types || fire(el, "keypress", win.KeyboardEvent, init);
       if (go && typed) {
-        const text = isTextField(el) || isRich(el);
+        const text = isTextField(el) || editable(el);
         if (command && key.toLowerCase() === "a") {
           if (isTextField(el) && el.select) el.select();
           else if (win.getSelection) {
-            win.getSelection().selectAllChildren(isRich(el) ? el : frame ? root : doc.body);
+            win.getSelection().selectAllChildren(editable(el) ? el : frame ? root : doc.body);
           }
         } else if (command) {
           // A shortcut: the page's handlers had it, and nothing else happens.
         } else if (key === "Enter") {
-          if (tagOf(el) === "textarea" || isRich(el)) edit(el, "\n", 0);
-          else if (tagOf(el) === "input" && !isPressable(el)) submitFrom(el);
-          else if (isPressable(el) || (tagOf(el) === "a" && el.href)) el.click();
+          if (tagOf(el) === "textarea" || editable(el)) edit(el, "\n", 0);
+          else if (isButton(el) || (tagOf(el) === "a" && el.hasAttribute("href"))) el.click();
+          else if (tagOf(el) === "input") submitFrom(el);
         } else if (key === "Tab") {
           const list = focusable();
           const at = list.indexOf(el);
@@ -806,17 +963,17 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
         else if (key === "Delete") edit(el, "", 1);
         else if (key === "ArrowUp" || key === "ArrowDown") {
           if (!step(el, key === "ArrowUp") && !text) {
-            scrollNode(pageScroller(), 0, key === "ArrowUp" ? -40 : 40);
+            scrollNode(pageScroller(false), 0, key === "ArrowUp" ? -40 : 40);
           }
         } else if (["ArrowLeft", "ArrowRight", "Home", "End"].indexOf(key) >= 0) {
           if (!caret(el, key, held.shiftKey) && !text) {
             const by = key === "Home" ? -1e7 : key === "End" ? 1e7 : 0;
             const across = key === "ArrowLeft" ? -40 : key === "ArrowRight" ? 40 : 0;
-            scrollNode(pageScroller(), across, by);
+            scrollNode(pageScroller(across !== 0), across, by);
           }
         } else if (key === "PageUp" || key === "PageDown") {
           const page = viewport().height * 0.9;
-          scrollNode(pageScroller(), 0, key === "PageUp" ? -page : page);
+          scrollNode(pageScroller(false), 0, key === "PageUp" ? -page : page);
         } else if (key === " " && isPressable(el)) {
           // Pressed when the key comes up, below.
         } else if (single && !held.altKey && text) edit(el, shown, 0);
@@ -847,7 +1004,7 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
         return { error: "no_option", missing: wanted, options: options.slice(0, 50).map(label) };
       }
       const group = found.parentElement;
-      if (el.disabled || found.disabled || (tagOf(group) === "optgroup" && group.disabled)) {
+      if (isDisabled(el) || isDisabled(found) || (tagOf(group) === "optgroup" && group.disabled)) {
         return { error: "disabled" };
       }
       chosen.push(found);
@@ -863,27 +1020,42 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     return { ok: true, selected: chosen.map(label) };
   };
 
-  const scrolls = (node: any): boolean => {
-    const style = win.getComputedStyle(node);
-    const can = (value: string) => value === "auto" || value === "scroll" || value === "overlay";
-    return (
-      (node.scrollHeight > node.clientHeight + 1 && can(style.overflowY)) ||
-      (node.scrollWidth > node.clientWidth + 1 && can(style.overflowX))
-    );
+  const pageRoot = (): any => frame || doc.scrollingElement || doc.documentElement;
+  /** Whether `el` scrolls on the axis, by its own style or as the page. */
+  const scrolls = (el: any, across: boolean): boolean => {
+    const room = across ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight;
+    if (room < 1) return false;
+    if (el === pageRoot()) return true;
+    const style = win.getComputedStyle(el);
+    return /auto|scroll|overlay/.test(across ? style.overflowX : style.overflowY);
+  };
+  /** What scrolls around `start` on the axis, up through shadow roots, if anything does. */
+  const scrollerOf = (start: any, across: boolean): any => {
+    for (let node = start; node; node = node.parentNode || node.host) {
+      if (node.nodeType === 1 && scrolls(node, across)) return node;
+      if (frame && node === frame) break;
+    }
+    return null;
+  };
+  /** What is in the middle of what the page shows now. */
+  const inMiddle = (): any => {
+    if (!doc.elementsFromPoint) return null;
+    const size = viewport();
+    const at = frame ? frame.getBoundingClientRect() : { left: 0, top: 0 };
+    const under = doc.elementsFromPoint(at.left + size.width / 2, at.top + size.height / 2);
+    for (const node of under) if (!ours(node)) return node;
+    return null;
   };
   /** What scrolls when the page does: the document, or an app's one big pane. */
-  const pageScroller = (): any => {
-    if (frame) return frame;
-    const page = doc.scrollingElement || doc.documentElement;
-    if (page.scrollHeight > page.clientHeight + 1 || page.scrollWidth > page.clientWidth + 1) {
-      return page;
-    }
+  const pageScroller = (across: boolean): any => {
+    const page = pageRoot();
+    if (frame || scrolls(page, across)) return page;
     let best = page;
     let size = 0;
     const all = doc.querySelectorAll("body *");
     for (let i = 0; i < all.length && i < 5000; i += 1) {
       const area = all[i].clientWidth * all[i].clientHeight;
-      if (area > size && !ours(all[i]) && scrolls(all[i])) {
+      if (area > size && !ours(all[i]) && scrolls(all[i], across)) {
         best = all[i];
         size = area;
       }
@@ -900,19 +1072,41 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
       node.scrollTop = top;
     }
   };
+  /**
+   * Scrolls by a distance, by most of a screenful in a direction, or to an
+   * end; an element alone is brought into view. With an element, what scrolls
+   * around it moves; a direction alone moves what is in the middle of the
+   * page. Answers where that ended, in CSS pixels.
+   */
   const scroll = (args: any) => {
-    const el = args && args.ref ? element(args.ref) : null;
-    if (args && args.ref && !el) return { error: "stale" };
+    const ref = args && args.ref;
+    const el = ref ? element(ref) : null;
+    if (ref && !el) return { error: "stale" };
     const dx = Number(args && args.dx) || 0;
     const dy = Number(args && args.dy) || 0;
     const to = args && args.to;
-    let node: any = null;
-    if (el) node = lineOf(el).find((item) => scrolls(item));
-    node = node || pageScroller();
-    if (el && !dx && !dy && !to) el.scrollIntoView({ block: "center", inline: "center" });
-    else if (to === "top") scrollNode(node, 0, -node.scrollTop);
+    const direction = String((args && args.direction) || "");
+    const across = direction === "left" || direction === "right" || (!!dx && !dy && !to);
+    const node = scrollerOf(el || (direction ? inMiddle() : null), across) || pageScroller(across);
+    if (direction) {
+      const page = (across ? node.clientWidth : node.clientHeight) * 0.85;
+      const steps: Record<string, [number, number]> = {
+        up: [0, -page],
+        down: [0, page],
+        left: [-page, 0],
+        right: [page, 0],
+        top: [0, -node.scrollTop],
+        bottom: [0, node.scrollHeight],
+      };
+      const step = steps[direction];
+      if (!step) return { error: "bad_direction" };
+      scrollNode(node, step[0], step[1]);
+    } else if (to === "top") scrollNode(node, 0, -node.scrollTop);
     else if (to === "bottom") scrollNode(node, 0, node.scrollHeight);
-    else scrollNode(node, dx, dy);
+    else if (dx || dy) scrollNode(node, dx, dy);
+    else if (el && el.scrollIntoView) {
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    }
     return {
       ok: true,
       x: Math.round(node.scrollLeft),
@@ -1042,7 +1236,7 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
       input = picker.input;
     }
     if (!input) return { error: "no_file_input" };
-    if (input.disabled) return { error: "disabled" };
+    if (isDisabled(input)) return { error: "disabled" };
     if (names.length > 1 && !input.multiple) return { error: "one_file" };
     // A page that loaded again meanwhile lost what was on its way.
     const whole = names.every((file: any, i: number) => {
@@ -1066,25 +1260,12 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
   const shows = (el: any): boolean =>
     lineOf(el).every((node) => !hidden(node)) &&
     (!el.checkVisibility || el.checkVisibility() !== false);
-  /** What the page's own content reads, without the lock's words. */
-  const pageText = (): string => {
-    const body = frame ? root : doc.body;
-    if (!body) return "";
-    let text = "";
-    for (let child = body.firstChild; child; child = child.nextSibling) {
-      if (child.nodeType === 3) text += ` ${child.nodeValue}`;
-      if (child.nodeType !== 1 || ours(child) || hidden(child)) continue;
-      if (["script", "style", "noscript", "template"].indexOf(tagOf(child)) >= 0) continue;
-      text += ` ${textOf(child)}`;
-    }
-    return text;
-  };
   /** Whether what a wait is for is there now. */
   const check = (args: any) => {
     const words = args && args.text ? squash(args.text, 1000) : "";
     const reads = (text: any) => !words || squash(text, 5000000).indexOf(words) >= 0;
     const url = pageUrl();
-    if (!args || !args.selector) return { met: !words || reads(pageText()), url };
+    if (!args || !args.selector) return { met: !words || pageReads(reads), url };
     let found: any;
     try {
       found = root.querySelectorAll(String(args.selector));
@@ -1297,7 +1478,7 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     // Only the person's own input is held back: an agent's typing is
     // dispatched by script and is not trusted.
     const block = (event: any) => {
-      if (!event.isTrusted) return;
+      if (!event.isTrusted || inserting) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation?.();
@@ -1377,6 +1558,7 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     filePart,
     upload,
     check,
+    hasText,
     inspect,
     evaluate,
     lock: setLock,
@@ -1408,6 +1590,7 @@ export type PageMethod =
   | "filePart"
   | "upload"
   | "check"
+  | "hasText"
   | "inspect"
   | "lock"
   | "frameOf"
@@ -1492,7 +1675,8 @@ export function lockRuntime(
     "wheel",
   ];
   const block = (event: any) => {
-    if (!state.on || !fromPerson(event)) return;
+    // The agent's own edit of a rich text field reads as trusted (`editCommand`).
+    if (!state.on || set.inserting || !fromPerson(event)) return;
     event.preventDefault();
     event.stopPropagation();
     if (event.stopImmediatePropagation) event.stopImmediatePropagation();
@@ -1532,7 +1716,7 @@ export function lockRuntime(
   const spread = () => {
     for (let i = 0; i < win.frames.length; i += 1) tell(win.frames[i]);
   };
-  const set = (on: any, label: any) => {
+  const set: any = (on: any, label: any) => {
     state.on = !!on;
     if (typeof label === "string" && label) state.words = label;
     draw();
@@ -1677,6 +1861,84 @@ export function formWatch(win: any): void {
 
 /** The document-start script every tab runs: the note of the forms it sends. */
 export const FORM_WATCH_SCRIPT = `(function(){try{(${formWatch.toString()})(window);}catch(e){}})();`;
+
+/**
+ * Notes what goes wrong in an agent's tab from the start of its page
+ * (ADR-259): errors nobody caught, promises nobody handled, scripts and
+ * styles that did not load, and `console.error` and `console.warn`. The
+ * agent reads them with the page (`pageRuntime`'s `snapshot`): a blank page
+ * otherwise says nothing about why.
+ *
+ * It keeps the last 50, each cut short, and of an object the page logs only
+ * its kind, or an error's name and message. Everything noted is the page's
+ * own word. Like `pageRuntime` it must stay self-contained.
+ */
+export function errorWatch(win: any): void {
+  if (win !== win.top || win.__reinErrors) return;
+  const log: any[] = [];
+  try {
+    Object.defineProperty(win, "__reinErrors", { value: log });
+  } catch {
+    return;
+  }
+  const wordsOf = (value: any): string => {
+    try {
+      if (value instanceof win.Error) return `${value.name}: ${value.message}`;
+      if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+        return String(value);
+      }
+      return Object.prototype.toString.call(value);
+    } catch {
+      return "(unreadable)";
+    }
+  };
+  const keep = (kind: string, text: string) => {
+    const words = text.slice(0, 500);
+    const last = log[log.length - 1];
+    if (last && last.kind === kind && last.text === words) {
+      last.times += 1;
+      return;
+    }
+    log.push({ kind, text: words, times: 1 });
+    if (log.length > 50) log.shift();
+  };
+  win.addEventListener(
+    "error",
+    (event: any) => {
+      const from = event.target;
+      if (from && from !== win && from.tagName) {
+        const tag = String(from.tagName).toLowerCase();
+        // A broken picture is not why a page does not work.
+        if (tag !== "script" && tag !== "link") return;
+        keep("not loaded", `${tag} ${String(from.src || from.href || "")}`);
+        return;
+      }
+      const at = event.filename ? ` (${event.filename}:${event.lineno})` : "";
+      const words = String(event.message || wordsOf(event.error)).replace(/^Uncaught /, "");
+      keep("uncaught", words + at);
+    },
+    true,
+  );
+  win.addEventListener("unhandledrejection", (event: any) => {
+    keep("unhandled rejection", wordsOf(event.reason));
+  });
+  const con = win.console;
+  for (const kind of ["error", "warn"]) {
+    const write = con && con[kind];
+    if (typeof write !== "function") continue;
+    con[kind] = function (this: any) {
+      const words: string[] = [];
+      // biome-ignore lint/complexity/noArguments: a rest parameter needs a helper in an older build target.
+      for (let i = 0; i < arguments.length && i < 8; i += 1) words.push(wordsOf(arguments[i]));
+      keep(`console.${kind}`, words.join(" "));
+      // biome-ignore lint/complexity/noArguments: as above.
+      return write.apply(this, arguments);
+    };
+  }
+}
+
+/** The document-start script of an agent's tab: the note of its page's errors. */
+export const ERROR_WATCH_SCRIPT = `(function(){try{(${errorWatch.toString()})(window);}catch(e){}})();`;
 
 /** The runtime bound to a demo page's shadow root (demo mode only). */
 export function demoPageApi(root: ShadowRoot, host: HTMLElement): PageApi {

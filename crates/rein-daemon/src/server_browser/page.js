@@ -1,6 +1,6 @@
 /**
  * What rein does to a page of the computer's own browser that the browser's
- * input commands cannot (ADR-280). The daemon sends this function's text with
+ * input commands cannot (ADR-283). The daemon sends this function's text with
  * `Runtime.callFunctionOn`, in an isolated world: the page's scripts neither
  * see it nor change what it calls. `this` is the element, if there is one.
  */
@@ -24,6 +24,8 @@ function reinPage(what, args) {
     case "field": {
       const el = this;
       if (el instanceof HTMLInputElement && el.type === "file") return { error: "file_input" };
+      // Its text is one of its options: the caller chooses that instead.
+      if (el instanceof HTMLSelectElement) return { error: "is_select" };
       if (el.disabled || el.readOnly) return { error: "disabled" };
       el.scrollIntoView({ block: "center", inline: "center" });
       el.focus();
@@ -69,6 +71,38 @@ function reinPage(what, args) {
     case "scroll": {
       const page = document.scrollingElement || document.documentElement;
       let box = page;
+      // Most of a screenful of what scrolls that way around the element, or
+      // in the middle of the page.
+      if (args.direction) {
+        const across = args.direction === "left" || args.direction === "right";
+        let el =
+          this instanceof Element
+            ? this
+            : document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+        for (; el && el !== page; el = el.parentElement || el.getRootNode().host) {
+          const style = getComputedStyle(el);
+          const room = across
+            ? el.scrollWidth - el.clientWidth
+            : el.scrollHeight - el.clientHeight;
+          if (room > 0 && /auto|scroll/.test(across ? style.overflowX : style.overflowY)) {
+            box = el;
+            break;
+          }
+        }
+        const most = (across ? box.clientWidth : box.clientHeight) * 0.85;
+        const maxX = box.scrollWidth - box.clientWidth;
+        const maxY = box.scrollHeight - box.clientHeight;
+        const top = {
+          up: box.scrollTop - most,
+          down: box.scrollTop + most,
+          top: 0,
+          bottom: maxY,
+        }[args.direction];
+        const left = { left: box.scrollLeft - most, right: box.scrollLeft + most }[args.direction];
+        box.scrollTo({ ...(across ? { left } : { top }), behavior: "instant" });
+        const at = { ok: true, y: Math.round(box.scrollTop), maxY };
+        return across ? { ...at, x: Math.round(box.scrollLeft), maxX } : at;
+      }
       if (this instanceof Element) {
         if (!args.dx && !args.dy && !args.to) {
           this.scrollIntoView({ block: "center", inline: "center" });
@@ -93,8 +127,9 @@ function reinPage(what, args) {
     }
     // Whether what a wait is for is there now.
     case "check": {
-      const words = squash(args.text);
-      const reads = (el) => !words || squash(el.innerText || el.textContent).includes(words);
+      const cased = (text) => (args.any_case ? squash(text).toLowerCase() : squash(text));
+      const words = cased(args.text);
+      const reads = (el) => !words || cased(el.innerText || el.textContent).includes(words);
       if (!args.selector) return { met: !words || (!!document.body && reads(document.body)) };
       let found;
       try {

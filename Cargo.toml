@@ -66,6 +66,8 @@ futures = "0.3.34"
 getrandom = "0.3.4"
 hex = "0.4.3"
 hkdf = "0.12.4"
+# Named only to ask which proxy reqwest will use (rein-mcp sign-ins).
+hyper-util = { version = "0.1.22", default-features = false, features = ["client-proxy"] }
 iana-time-zone = "0.1.65"
 minisign-verify = "0.3.2"
 # Raw deflate for bulk frames inside the Noise channel (ADR-211); pure Rust, so
@@ -139,6 +141,7 @@ libc = "0.2.192"
 windows-sys = "0.61.2"
 
 # Added by IDE mode (Phase 2): filesystem walk, search and watching.
+grep-matcher = "0.1.8"
 grep-regex = "0.1.13"
 grep-searcher = "0.1.15"
 ignore = "0.4.23"

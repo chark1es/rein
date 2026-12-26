@@ -208,7 +208,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "memory broadcast",
             topic: Some(Topic::Memory),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |event: MemoryEvent, last: &AtomicU64| {

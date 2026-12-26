@@ -4,6 +4,7 @@ import type { HostId } from "./HostId";
 import type { RuntimeMode } from "./RuntimeMode";
 import type { ScheduleDestination } from "./ScheduleDestination";
 import type { ScheduleSpec } from "./ScheduleSpec";
+import type { WebhookFilter } from "./WebhookFilter";
 
 /**
  * The editable half of a task: everything a create or update request carries.
@@ -34,6 +35,19 @@ agent_id: string | null,
  */
 model: string, 
 /**
+ * Reasoning effort for every run. An empty value means none chosen: a
+ * thread the task continues keeps its own, and a new one runs the
+ * harness's default. Absent (an older client) keeps what an edited task
+ * has while its harness and model stay the same.
+ */
+reasoning_effort?: string | null, 
+/**
+ * Whether every run asks for the harness's fast tier. Absent keeps what
+ * an edited task has, as for `reasoning_effort`; none chosen leaves a
+ * continued thread as it is.
+ */
+fast?: boolean | null, 
+/**
  * Permission autonomy for every thread the task starts.
  */
 runtime_mode: RuntimeMode, 
@@ -45,6 +59,13 @@ prompt: string,
  * When the task runs.
  */
 schedule: ScheduleSpec, 
+/**
+ * Which webhook deliveries start a run: those every filter matches
+ * (ADR-268). Absent (an older client) keeps an edited webhook task's
+ * filters; an empty list clears them. Needs `hello.schedule_filters`: an
+ * older daemon would ignore them and run for every delivery.
+ */
+webhook_filters?: Array<WebhookFilter> | null, 
 /**
  * IANA time zone name, such as `Europe/Berlin`.
  *

@@ -43,6 +43,7 @@ const COMMANDS: &[&str] = &[
     "daemon_endpoints",
     "own_daemon",
     "daemon_state",
+    "local_connect_endpoint",
     "device_info",
     "open_external",
     "keychain_get",
@@ -142,6 +143,9 @@ pub async fn conversation_window_open(
     let boot = app
         .try_state::<RendererState>()
         .and_then(|state| state.boot_url())
+        // Until the daemon answers it is the start page, which has no
+        // computer to connect to (ADR-261).
+        .filter(|boot| boot.path() != crate::daemon::STARTING_PAGE)
         .ok_or("rein is still starting")?;
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(url_for(&boot, &thread)))
     .title(window_title(&title))
@@ -232,6 +236,7 @@ mod tests {
         let label = label_for("th_1");
         assert!(may_run(&label, "keychain_get"));
         assert!(may_run(&label, "conversation_window_title"));
+        assert!(may_run(&label, "local_connect_endpoint"));
         for shared in [
             "conversation_window_open",
             "forward_stop_all",

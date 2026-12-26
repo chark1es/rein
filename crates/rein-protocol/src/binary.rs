@@ -160,7 +160,7 @@ pub enum BinaryKind {
     /// u32s ([`SNAPSHOT_PART_HEADER_LEN`] bytes), then the slice.
     PtySnapshotPart = 10,
     /// One JPEG still of a watched tab of the computer's own browser, daemon
-    /// to client (ADR-280); `seq` counts the stills on that stream. The
+    /// to client (ADR-283); `seq` counts the stills on that stream. The
     /// client answers with an empty one carrying the `seq` it drew.
     BrowserFrame = 11,
 }

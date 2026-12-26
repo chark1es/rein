@@ -155,6 +155,9 @@ export function installMockSshShell(): void {
     async computers() {
       return computers;
     },
+    async suggestions() {
+      return ["buildbox", "gpu-1", "gpu-2", "staging"];
+    },
     async reconnect(id, password) {
       const emit = (forward: SshForwardState) => {
         for (const listener of forwards) listener({ id, port: DEMO_COMPUTER.port, forward });

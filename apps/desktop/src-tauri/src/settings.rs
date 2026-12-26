@@ -14,6 +14,7 @@
 //! window is minimized instead (or, on macOS, hidden to the Dock).
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -103,8 +104,91 @@ fn write_to(path: &Path, settings: ShellSettings) -> Result<(), String> {
     }
     let body = serde_json::to_string_pretty(&settings)
         .map_err(|error| format!("could not encode the shell settings: {error}"))?;
-    fs::write(path, format!("{body}\n"))
+    write_atomic(path, format!("{body}\n").as_bytes())
         .map_err(|error| format!("could not write {}: {error}", path.display()))
+}
+
+/// Writes a small file through a synced temporary file and a rename: a crash
+/// or a power cut leaves the old file or the new one (ADR-262).
+pub(crate) fn write_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let staging = path.with_extension("json.part");
+    let written = (|| {
+        let mut file = fs::File::create(&staging)?;
+        file.write_all(body)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staging, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&staging);
+        return written;
+    }
+    // Make the rename itself durable, not just the bytes it points at.
+    #[cfg(unix)]
+    if let Some(Ok(directory)) = path.parent().map(fs::File::open) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+/// Reads a list the shell keeps. `None` is a missing or unreadable file, or
+/// one that was moved out of the way of the next save, by the daemon's rule
+/// (ADR-262): a damaged file becomes `<name>.corrupt-<time>.json`, and whole
+/// JSON of another shape, which a newer rein wrote, waits as
+/// `<name>.unread.json`. With no file at `path` one that waits is taken back
+/// once it reads.
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let kept = path.with_extension("unread.json");
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let value = serde_json::from_slice(&fs::read(&kept).ok()?).ok()?;
+            let _ = fs::rename(&kept, path);
+            return Some(value);
+        }
+        Err(error) => {
+            diagnostics::warn(&format!("could not read {}: {error}", path.display()));
+            return None;
+        }
+    };
+    let error = match serde_json::from_slice(&raw) {
+        Ok(value) => return Some(value),
+        Err(error) => error,
+    };
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let aside = path.with_extension(format!("corrupt-{seconds}.json"));
+    let to = if serde_json::from_slice::<serde::de::IgnoredAny>(&raw).is_ok() {
+        // An older one that waits is of no more use than a damaged one.
+        if kept.exists() {
+            let _ = fs::rename(&kept, &aside);
+        }
+        kept
+    } else {
+        aside
+    };
+    diagnostics::warn(&format!(
+        "{} can't be used (line {}, column {}); moving it to {}",
+        path.display(),
+        error.line(),
+        error.column(),
+        to.display()
+    ));
+    let _ = fs::rename(path, &to);
+    None
+}
+
+/// What was set aside in `dir`, for the stores' tests.
+#[cfg(test)]
+pub(crate) fn set_aside_in(dir: &Path) -> Vec<Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains(".corrupt-"))
+        .map(|path| fs::read(path).unwrap())
+        .collect()
 }
 
 /// Reads the persisted settings, falling back to "minimize on close".
@@ -180,6 +264,22 @@ mod tests {
         let path = scratch_path();
         write_to(&path, ShellSettings { keep_in_tray: true }).expect("write");
         assert_eq!(read_from(&path), ShellSettings { keep_in_tray: true });
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_choice() {
+        let path = scratch_path();
+        write_to(&path, ShellSettings { keep_in_tray: true }).expect("write");
+        // Nothing can be staged while a folder has the temporary file's name.
+        let staging = path.with_extension("json.part");
+        fs::create_dir(&staging).expect("folder");
+        assert!(write_to(&path, ShellSettings::default()).is_err());
+        assert_eq!(read_from(&path), ShellSettings { keep_in_tray: true });
+        fs::remove_dir(&staging).expect("remove");
+        write_to(&path, ShellSettings::default()).expect("write again");
+        assert_eq!(read_from(&path), ShellSettings::default());
+        assert!(!staging.exists());
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
     }
 

@@ -1,8 +1,8 @@
 import type {
-  ForgeMergeMethod,
-  ForgePrAction,
+  ForgeLifecycleMergeMethod,
   ForgePrActionKind,
   ForgePrLifecycle,
+  ForgePrLifecycleAction,
   ForgeUpdateMethod,
 } from "@/gen";
 import { ReinRequestError } from "@/lib/client/errors";
@@ -20,34 +20,56 @@ const ASKS_FIRST: ReadonlySet<ForgePrActionKind> = new Set([
 /** The merge-side control in the page's header. */
 export type PrPrimary =
   /** Pick a method and merge, now or once the checks pass. */
-  | { kind: "merge" | "enable_auto_merge"; methods: ForgeMergeMethod[] }
+  | { kind: "merge" | "enable_auto_merge"; methods: ForgeLifecycleMergeMethod[] }
   | { kind: "join_merge_queue" }
   | { kind: "disable_auto_merge" }
   | { kind: "mark_ready" }
   /** The account may merge, but not yet; the control says why. */
   | { kind: "blocked"; reason: NonNullable<ForgePrLifecycle["merge_blocked"]> };
 
-export type PrMenuItem = { id: string; action: ForgePrAction };
+/**
+ * What the side column's own controls do where the daemon answers them
+ * (`PrActionsPanel`). The header leaves these out there: one page never has
+ * two buttons for one action.
+ */
+export const PANEL_ACTIONS: ReadonlySet<ForgePrActionKind> = new Set([
+  "merge",
+  "mark_ready",
+  "close",
+  "reopen",
+]);
+
+const NONE: ReadonlySet<ForgePrActionKind> = new Set();
+
+export type PrMenuItem = { id: string; action: ForgePrLifecycleAction };
 
 /**
  * Splits the offered actions between the header button and the menu.
  *
  * Everything comes from `lifecycle.actions`: an action the daemon does not
- * offer is never drawn, so no control leads to a refusal already known.
+ * offer is never drawn, so no control leads to a refusal already known. Nor is
+ * one of `elsewhere`, which the page offers in another place.
  */
-export function prActionPlan(lifecycle: ForgePrLifecycle): {
+export function prActionPlan(
+  lifecycle: ForgePrLifecycle,
+  elsewhere: ReadonlySet<ForgePrActionKind> = NONE,
+): {
   primary: PrPrimary | null;
   /** Groups in menu order, none of them empty. */
   menu: PrMenuItem[][];
 } {
-  const offered = new Set(lifecycle.actions);
-  const primary = primaryFor(lifecycle, offered);
+  const offered = new Set(lifecycle.actions.filter((kind) => !elsewhere.has(kind)));
+  const wanted = primaryFor(lifecycle, offered);
+  // Whoever offers the merge also says why it is blocked.
+  const primary = wanted?.kind === "blocked" && elsewhere.has("merge") ? null : wanted;
   const inMenu = (kind: ForgePrActionKind) => offered.has(kind) && primary?.kind !== kind;
 
   const plain = (
     ...kinds: Exclude<ForgePrActionKind, "merge" | "enable_auto_merge" | "update_branch">[]
   ): PrMenuItem[] =>
-    kinds.filter(inMenu).map((kind) => ({ id: kind, action: { type: kind } as ForgePrAction }));
+    kinds
+      .filter(inMenu)
+      .map((kind) => ({ id: kind, action: { type: kind } as ForgePrLifecycleAction }));
 
   const auto: PrMenuItem[] = inMenu("enable_auto_merge")
     ? [{ id: "enable_auto_merge", action: autoMerge(defaultMethod(lifecycle)) }]
@@ -84,16 +106,16 @@ function primaryFor(
 }
 
 /** The method a merge starts with: the forge's default, else the first allowed. */
-export function defaultMethod(lifecycle: ForgePrLifecycle): ForgeMergeMethod | null {
+export function defaultMethod(lifecycle: ForgePrLifecycle): ForgeLifecycleMergeMethod | null {
   return lifecycle.default_merge_method ?? lifecycle.merge_methods[0] ?? null;
 }
 
-export function autoMerge(method: ForgeMergeMethod | null): ForgePrAction {
+export function autoMerge(method: ForgeLifecycleMergeMethod | null): ForgePrLifecycleAction {
   return { type: "enable_auto_merge", method };
 }
 
 /** Whether the page asks before it sends `action`. */
-export function asksFirst(action: ForgePrAction): boolean {
+export function asksFirst(action: ForgePrLifecycleAction): boolean {
   return (
     ASKS_FIRST.has(action.type) || (action.type === "update_branch" && action.method === "rebase")
   );

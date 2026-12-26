@@ -308,7 +308,7 @@ async function until(check: () => boolean) {
   expect(check()).toBe(true);
 }
 
-const alone: RunOptions = { consented: false, confirmTurns: async () => false };
+const alone: RunOptions = { consented: false, confirmWork: async () => false };
 
 beforeEach(() => {
   resetHostUpdatesForTests();
@@ -834,6 +834,31 @@ describe("updating machines", () => {
     vega.restart("2.2.0");
     expect(await all).toBe("done");
     expect(app.restarts).toBe(1);
+  });
+
+  it("asks before it ends a machine's open terminals", async () => {
+    const orion = new FakeMachine("orion", "2.1.0");
+    orion.running = 1;
+    fleetOf(orion);
+    await probeMachines(true);
+    downloaded("2.2.0");
+    const all = updateAll();
+    await until(() => getHostUpdates().confirm !== null);
+    answerConfirmation(true);
+    // The yes was about its turn: only the machine knows of its terminals.
+    orion.commitRefusals.push({ kind: "active_turns", count: 2, terminals: 2 });
+    await prepared(orion);
+    orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    await until(() => orion.commits().length === 1 && getHostUpdates().confirm !== null);
+    expect(orion.commits()[0]).toMatchObject({ stop_running_turns: true, stop_terminals: false });
+    expect(getHostUpdates().confirm?.machines).toEqual([
+      { machineId: "m-orion", name: "orion", running: 0, terminals: 2 },
+    ]);
+    answerConfirmation(true);
+    await until(() => orion.commits().length === 2);
+    expect(orion.commits()[1]).toMatchObject({ stop_running_turns: true, stop_terminals: true });
+    orion.restart("2.2.0");
+    expect(await all).toBe("done");
   });
 
   it("a no about a machine whose turns started meanwhile cancels the rest and this app's restart", async () => {

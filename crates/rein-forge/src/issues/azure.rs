@@ -17,9 +17,12 @@ use serde_json::{Value, json};
 use url::form_urlencoded;
 
 use super::{filing_error, prepared};
-use crate::common::{optional_text, parse_datetime, parse_optional_datetime, text, validate_repo};
+use crate::common::{
+    optional_deadline, optional_read, optional_text, parse_datetime, parse_optional_datetime, text,
+    validate_repo,
+};
 use crate::error::{ForgeError, Result};
-use crate::http::{ForgeHttp, encode_path_segment};
+use crate::http::{ForgeHttp, after_sending, encode_path_segment};
 
 /// Work item types the Issues page treats as issues.
 const ISSUE_TYPES: [&str; 2] = ["Issue", "Bug"];
@@ -519,9 +522,11 @@ pub(crate) async fn create(
         .post_json_patch(&url, &Value::Array(patch))
         .await
         .map_err(filing_error)?;
+    // The work item is stored by now, so a read that fails here says nothing
+    // about it.
     map_issue(http, api, repo, &value, &states)
         .await
-        .map_err(filing_error)
+        .map_err(|error| filing_error(after_sending(true, error)))
 }
 
 /// Applies a partial update through a JSON Patch document.
@@ -626,13 +631,14 @@ async fn map_issue(
         .ok_or_else(|| ForgeError::Parse("Azure DevOps returned an incomplete work item".into()))?;
     let closed = summary.state == ForgeIssueState::Closed;
     let mut linked_pull_requests = Vec::new();
+    let deadline = optional_deadline();
     for relation in value["relations"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|relation| relation["rel"].as_str() == Some("ArtifactLink"))
     {
-        if let Some(linked) = map_linked_pr(http, api, relation).await {
+        if let Some(linked) = map_linked_pr(http, api, relation, deadline).await {
             linked_pull_requests.push(linked);
         }
     }
@@ -806,6 +812,7 @@ async fn map_linked_pr(
     http: &ForgeHttp,
     api: &str,
     relation: &Value,
+    deadline: tokio::time::Instant,
 ) -> Option<ForgeIssueLinkedPr> {
     let url = optional_text(relation, "url")?;
     let artifact = url.strip_prefix("vstfs:///Git/PullRequestId/")?;
@@ -817,7 +824,8 @@ async fn map_linked_pr(
         return None;
     };
     let number = number.parse::<u32>().ok()?;
-    let web_url = match repository_web_url(http, api, project, repository).await {
+    let read = repository_web_url(http, api, project, repository);
+    let web_url = match optional_read(deadline, read).await.flatten() {
         Some(web_url) => format!("{}/pullrequest/{number}", web_url.trim_end_matches('/')),
         None => format!(
             "{}/{}/_git/{}/pullrequest/{number}",
@@ -1019,6 +1027,7 @@ mod tests {
             &azure_http(&server),
             &format!("{}/acme", server.uri()),
             &relation,
+            optional_deadline(),
         )
         .await
         .expect("linked");
@@ -1053,6 +1062,7 @@ mod tests {
             &azure_http(&server),
             &format!("{}/acme", server.uri()),
             &relation,
+            optional_deadline(),
         )
         .await
         .expect("linked");
@@ -1078,7 +1088,8 @@ mod tests {
             map_linked_pr(
                 &azure_http(&server),
                 &format!("{}/acme", server.uri()),
-                &relation
+                &relation,
+                optional_deadline(),
             )
             .await
             .is_none()

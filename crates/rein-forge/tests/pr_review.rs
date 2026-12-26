@@ -6,8 +6,8 @@
 
 use rein_forge::{BitbucketClient, Forge, ForgeError, GitHubClient, GitLabClient, GiteaClient};
 use rein_protocol::{
-    ForgeKind, ForgeLineComment, ForgePrChoiceKind, ForgePrSubject, ForgePrWrite, ForgeReaction,
-    ForgeReactionCount, ForgeRepoRef, ForgeReviewVerdict, ForgeReviewer, ForgeReviewerKind,
+    ForgeDraftReviewVerdict, ForgeKind, ForgeLineComment, ForgePrChoiceKind, ForgePrSubject,
+    ForgePrWrite, ForgeReaction, ForgeReactionCount, ForgeRepoRef, ForgeReviewer, ForgeReviewerKind,
     ForgeTextEdit,
 };
 use serde_json::{Value, json};
@@ -107,7 +107,7 @@ fn user(id: &str) -> ForgeReviewer {
     }
 }
 
-fn review(verdict: ForgeReviewVerdict, body: &str, head: &str) -> ForgePrWrite {
+fn review(verdict: ForgeDraftReviewVerdict, body: &str, head: &str) -> ForgePrWrite {
     ForgePrWrite::SubmitReview {
         verdict,
         body: body.into(),
@@ -185,7 +185,7 @@ async fn github_offers_what_its_own_flags_allow() {
     assert_eq!(tools.resolvable_threads, ["T1"]);
     assert_eq!(tools.reopenable_threads, ["T2"]);
     // An author can only comment, and a reader sets no labels or reviewers.
-    assert_eq!(tools.verdicts, [ForgeReviewVerdict::Comment]);
+    assert_eq!(tools.verdicts, [ForgeDraftReviewVerdict::Comment]);
     assert!(!tools.can_label && !tools.can_request_reviewers);
     let asked: Vec<_> = tools
         .requested_reviewers
@@ -505,7 +505,7 @@ async fn a_gitlab_review_is_drafted_then_published_together() {
     )
     .await;
     let (client, repo) = gitlab(&server);
-    let write = review(ForgeReviewVerdict::RequestChanges, "Rename it", HEAD);
+    let write = review(ForgeDraftReviewVerdict::RequestChanges, "Rename it", HEAD);
     let done = client.write_pr(&repo, 42, &write).await.expect("published");
     // GitLab published it and dropped the verdict, which must not read as given.
     assert!(done.changed);
@@ -539,7 +539,7 @@ async fn a_gitlab_review_that_cannot_be_drafted_leaves_nothing_behind() {
         .mount(&server)
         .await;
     let (client, repo) = gitlab(&server);
-    let write = review(ForgeReviewVerdict::Comment, "Hello", HEAD);
+    let write = review(ForgeDraftReviewVerdict::Comment, "Hello", HEAD);
     let error = client
         .write_pr(&repo, 42, &write)
         .await
@@ -565,7 +565,7 @@ async fn a_started_review_or_a_newer_head_stops_a_review() {
     let (gitlab, gitlab_repo) = gitlab(&server);
     let (gitea, gitea_repo) = gitea(&server);
     for (head, why) in [(HEAD, "unfinished review"), (OTHER, "head is now")] {
-        let write = review(ForgeReviewVerdict::Approve, "", head);
+        let write = review(ForgeDraftReviewVerdict::Approve, "", head);
         for (client, repo) in [
             (&gitlab as &dyn Forge, &gitlab_repo),
             (&gitea as &dyn Forge, &gitea_repo),
@@ -592,7 +592,7 @@ async fn a_gitlab_approval_names_its_commit() {
     approve(401).mount(&server).await;
     let (client, repo) = gitlab(&server);
     let write = ForgePrWrite::SubmitReview {
-        verdict: ForgeReviewVerdict::Approve,
+        verdict: ForgeDraftReviewVerdict::Approve,
         body: String::new(),
         comments: Vec::new(),
         expected_head: HEAD.into(),
@@ -686,7 +686,7 @@ async fn a_forgejo_review_goes_in_one_request() {
         .await;
     mount(&server, "POST", &reviews, ResponseTemplate::new(502)).await;
     let (client, repo) = gitea(&server);
-    let write = review(ForgeReviewVerdict::Approve, "", HEAD);
+    let write = review(ForgeDraftReviewVerdict::Approve, "", HEAD);
     let done = client.write_pr(&repo, 42, &write).await.expect("submitted");
     assert_eq!(done.web_url.as_deref(), Some("https://x/r/8"));
     let error = client.write_pr(&repo, 42, &write).await.expect_err("lost");
@@ -746,7 +746,7 @@ async fn forgejo_offers_an_author_their_own_comments_and_no_resolving() {
             (comment("6"), true, true),
         ]
     );
-    assert_eq!(tools.verdicts, [ForgeReviewVerdict::Comment]);
+    assert_eq!(tools.verdicts, [ForgeDraftReviewVerdict::Comment]);
     assert_eq!(tools.requested_reviewers.len(), 2);
     assert!(tools.resolvable_threads.is_empty() && tools.reopenable_threads.is_empty());
     let resolve = ForgePrWrite::ResolveThread {

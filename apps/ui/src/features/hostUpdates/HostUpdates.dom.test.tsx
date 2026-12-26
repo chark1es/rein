@@ -226,6 +226,23 @@ describe("HostUpdateConfirm", () => {
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Update and restart" })).toBeTruthy();
   });
+
+  it("says that open terminals end", () => {
+    patchHostUpdatesForTests({
+      confirm: {
+        machines: [
+          { machineId: "a", name: "orion", running: 2, terminals: 1 },
+          { machineId: "b", name: "vega", running: 0, terminals: 3 },
+        ],
+      },
+    });
+    render(<HostUpdateConfirm />);
+    expect(
+      screen.getByText(
+        "Updating restarts rein on orion (2 running, 1 open terminal) and vega (3 open terminals). The turns and harness installs running there stop, and its open terminals end with what runs in them.",
+      ),
+    ).toBeTruthy();
+  });
 });
 
 describe("HarnessRunNotice", () => {

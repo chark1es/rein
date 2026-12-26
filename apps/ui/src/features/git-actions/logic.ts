@@ -93,7 +93,8 @@ export type QuickLabel =
   | "push"
   | "pushPr"
   | "createPr"
-  | "viewPr";
+  | "viewPr"
+  | "pull";
 
 /** Why the button has nothing to run, as keys under `dialogs:gitButton.hint`. */
 export type QuickHint =
@@ -113,6 +114,7 @@ export type QuickHint =
 export type QuickAction =
   | { kind: "run"; action: GitChainAction; label: QuickLabel }
   | { kind: "view_pr"; url: string; label: "viewPr" }
+  | { kind: "pull"; label: "pull" }
   | { kind: "hint"; label: QuickLabel; hint: QuickHint };
 
 /** The label each chain is shown with. */
@@ -136,6 +138,9 @@ function hint(label: QuickLabel, reason: QuickHint): QuickAction {
 
 /** The label key of the open pull request's action. */
 const VIEW_PR = "viewPr" as const;
+
+/** Fast-forward to the remote branch, in place of a push it would reject. */
+const PULL: QuickAction = { kind: "pull", label: "pull" };
 
 function viewPullRequest(url: string): QuickAction {
   return { kind: "view_pr", url, label: VIEW_PR };
@@ -399,7 +404,7 @@ export function resolveQuickAction(
   }
 
   if (target.ahead > 0 && target.behind > 0) return hint("push", "diverged");
-  if (target.behind > 0) return hint("push", "behind");
+  if (target.behind > 0) return status.can_pull ? PULL : hint("push", "behind");
 
   // A pull request needs commits the default branch lacks; a push of commits
   // the base already has (a branch reset to main) is only a push.
@@ -428,6 +433,7 @@ export function resolveQuickAction(
 /** One row of the button's menu. */
 export type GitMenuItem =
   | { id: "commit"; disabledReason: MenuReason | null }
+  | { id: "pull"; disabledReason: MenuReason | null }
   | { id: "push"; disabledReason: MenuReason | null }
   | { id: "pr"; action: GitChainAction; disabledReason: MenuReason | null }
   | { id: "view_pr"; url: string; disabledReason: null };
@@ -443,6 +449,8 @@ export type MenuReason =
   | "noRemote"
   | "ambiguousRemote"
   | "nothingToPush"
+  | "nothingToPull"
+  | "diverged"
   | "noForge"
   | "forgeElsewhere"
   | "noAccount"
@@ -482,9 +490,19 @@ export function buildMenuItems(
     return null;
   })();
 
+  const pullReason = (() => {
+    const blocked = common();
+    if (blocked || !status) return blocked ?? "loading";
+    if (target === null) return noRemoteReason(status);
+    if (target.counts_unknown || target.behind === 0) return "nothingToPull";
+    return target.ahead > 0 ? "diverged" : null;
+  })();
+
   const openPr = openPullRequest(forge);
   const items: GitMenuItem[] = [
     { id: "commit", disabledReason: commitReason },
+    // A daemon that cannot pull offers no row that could never work.
+    ...(status?.can_pull ? [{ id: "pull" as const, disabledReason: pullReason }] : []),
     { id: "push", disabledReason: pushReason },
   ];
   if (openPr) {
@@ -532,6 +550,113 @@ export function pushesToDefaultBranch(
   // branch might be it.
   if (target && pushDefaultUnknown(target, forge)) return true;
   return onDefaultBranch(status, forge);
+}
+
+/** Which files the panel's next commit takes. */
+export type CommitSelection = {
+  /**
+   * Whether files can be chosen. Not with a list the daemon cut short (the
+   * files it left out would silently stay behind), nor with a daemon that
+   * does not say what a staged rename was called.
+   */
+  selectable: boolean;
+  /** `null` commits everything, as without a choice. */
+  paths: string[] | null;
+  /** Everything was taken out, so there is nothing to commit. */
+  none: boolean;
+  /**
+   * Chosen files that are only partly staged. A commit of chosen files takes
+   * each one whole.
+   */
+  whole: string[];
+  /**
+   * A file git would commit along with the chosen ones although it was not
+   * chosen: a new file at the path of a chosen staged rename or deletion, or
+   * one side of a file and a folder that took each other's place. Nothing is
+   * described or committed until the choice changes. The daemon checks the
+   * commit itself; this only says so early, for what the lists show.
+   */
+  unchosen: string | null;
+};
+
+/**
+ * The file a commit of `paths` would take along unasked, as far as the lists
+ * show (see `CommitSelection.unchosen`). `deleted` are the chosen paths that
+ * stand for the old file only.
+ */
+function takenAlong(
+  status: GitThreadStatus,
+  paths: readonly string[],
+  deleted: readonly string[],
+): string | null {
+  const chosen = new Set(paths);
+  const untracked = new Set(status.untracked.paths);
+  const replacement = deleted.find((path) => untracked.has(path));
+  if (replacement !== undefined) return replacement;
+  // A renamed file's old name is on no list, but its deletion is committed too.
+  const others = [
+    ...untracked,
+    ...status.staged.paths,
+    ...status.unstaged.paths,
+    ...(status.staged_renames ?? []).map((rename) => rename.from),
+  ].filter((path) => !chosen.has(path));
+  // A nested repository is listed as `name/`: another file at `name`, but
+  // nothing inside it.
+  const inside = (path: string, folder: string) =>
+    path.length > folder.length + 1 && path.startsWith(`${folder}/`);
+  for (const path of paths) {
+    // A folder's own chosen files stand for the file it replaced. Where the
+    // lists do not say whether a file or a folder is there now, the daemon does.
+    if (!untracked.has(path) && paths.some((other) => inside(other, path))) continue;
+    const along = others.find((other) => other.startsWith(`${path}/`));
+    if (along !== undefined) return along;
+  }
+  // A new file in a folder removes the file the folder replaced.
+  return (
+    others.find((other) => paths.some((path) => untracked.has(path) && inside(path, other))) ?? null
+  );
+}
+
+/**
+ * What a commit takes, from the files taken out of it (`excluded`). Without
+ * unstaged changes only the staged files are on offer.
+ */
+export function commitSelection(
+  status: GitThreadStatus,
+  includeUnstaged: boolean,
+  excluded: readonly string[],
+): CommitSelection {
+  const { staged, unstaged, untracked, staged_renames: renames } = status;
+  const selectable =
+    renames !== undefined && !staged.truncated && !unstaged.truncated && !untracked.truncated;
+  const all = { selectable, paths: null, none: false, whole: [], unchosen: null };
+  if (!selectable) return all;
+  const offered = new Set([
+    ...staged.paths,
+    ...(includeUnstaged ? [...unstaged.paths, ...untracked.paths] : []),
+  ]);
+  const out = new Set(excluded);
+  const chosen = [...offered].filter((path) => !out.has(path));
+  if (chosen.length === offered.size) return all;
+  const chosenSet = new Set(chosen);
+  const renamedFrom = renames
+    .filter((rename) => chosenSet.has(rename.to))
+    .map((rename) => rename.from);
+  const paths = [...chosen, ...renamedFrom];
+  return {
+    selectable,
+    paths,
+    none: chosen.length === 0,
+    whole: includeUnstaged
+      ? []
+      : unstaged.paths.filter((path) => staged.paths.includes(path) && chosenSet.has(path)),
+    // A deletion that is on offer without unstaged changes is only the
+    // deletion; with them, the one row stands for the new file too.
+    unchosen: takenAlong(status, paths, [
+      ...renamedFrom,
+      ...(includeUnstaged ? [] : staged.paths.filter((path) => chosenSet.has(path))),
+    ]),
+  };
 }
 
 /**

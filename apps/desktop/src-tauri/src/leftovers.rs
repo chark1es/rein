@@ -465,7 +465,7 @@ fn classify_lock_probe(result: std::io::Result<()>) -> BinaryLock {
 }
 
 #[cfg(windows)]
-pub use self::windows::{ProcessHandle, binary_lock};
+pub use self::windows::{ProcessHandle, binary_lock, in_own_session};
 
 #[cfg(windows)]
 mod windows {
@@ -552,6 +552,13 @@ mod windows {
         (unsafe { ProcessIdToSessionId(pid, &mut session) } != 0).then_some(session)
     }
 
+    /// Whether `pid` runs in this logon session.
+    pub fn in_own_session(pid: u32) -> bool {
+        // SAFETY: plain Win32 call without arguments.
+        let own = session_of(unsafe { GetCurrentProcessId() });
+        own.is_some() && session_of(pid) == own
+    }
+
     impl Identity {
         /// Pids of live processes in this logon session running the daemon.
         pub fn find(&self) -> Result<Vec<u32>, String> {
@@ -606,8 +613,7 @@ mod windows {
 
         /// Like [`Identity::matches`], on a handle that is already open.
         pub fn matches_handle(&self, pid: u32, handle: &ProcessHandle) -> bool {
-            let own_session = session_of(unsafe { GetCurrentProcessId() });
-            if own_session.is_none() || session_of(pid) != own_session || handle.has_exited() {
+            if !in_own_session(pid) || handle.has_exited() {
                 return false;
             }
             handle

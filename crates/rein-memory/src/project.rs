@@ -2947,7 +2947,8 @@ mod registry_tests {
     /// An unrelated history in `dir` on branch `name` whose root sorts below
     /// `below`; tries fresh orphan commits until one does.
     fn lower_root(dir: &Path, name: &str, below: &str) -> String {
-        for attempt in 0..64 {
+        // Commit ids are random: one below a very low `below` can take long.
+        for attempt in 0..5_000 {
             let branch = format!("{name}{attempt}");
             run(dir, &["checkout", "-q", "--orphan", &branch]);
             run(dir, &["rm", "-q", "-r", "-f", "--cached", "."]);
@@ -2957,7 +2958,7 @@ mod registry_tests {
                 return branch;
             }
         }
-        panic!("no root below {below} in 64 tries");
+        panic!("no root below {below}");
     }
 
     /// F-ID1: a branch merges an unrelated history whose root sorts lower.

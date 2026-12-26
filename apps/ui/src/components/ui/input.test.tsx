@@ -49,6 +49,40 @@ describe("Input", () => {
   });
 });
 
+describe("a phone keyboard's corrections", () => {
+  const attributes = (name: string) => {
+    const field = screen.getByLabelText(name);
+    return [field.getAttribute("autocapitalize"), field.getAttribute("autocorrect")];
+  };
+
+  it("are off where the text is not prose", () => {
+    render(
+      <>
+        <Input aria-label="Command" spellCheck={false} />
+        <Input aria-label="Search" type="search" />
+        <Input aria-label="Address" type="url" />
+        <Textarea aria-label="Config" spellCheck={false} />
+      </>,
+    );
+    for (const name of ["Command", "Search", "Address", "Config"]) {
+      expect(attributes(name), name).toEqual(["none", "off"]);
+    }
+  });
+
+  it("stay as the phone has them for prose, and a field's own choice wins", () => {
+    render(
+      <>
+        <Input aria-label="Title" />
+        <Textarea aria-label="Notes" />
+        <Input aria-label="Code" spellCheck={false} autoCapitalize="characters" />
+      </>,
+    );
+    expect(attributes("Title")).toEqual([null, null]);
+    expect(attributes("Notes")).toEqual([null, null]);
+    expect(attributes("Code")).toEqual(["characters", "off"]);
+  });
+});
+
 describe("Textarea", () => {
   it("is a named multi-line field that follows a controlled value", () => {
     render(<Controlled multiline />);

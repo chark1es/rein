@@ -96,8 +96,8 @@ enum InstallPolicy {
     /// `reind` is completely missing.
     StartOnly,
     /// Used on explicit install/update and idle background upgrades: downloads
-    /// the matching `desktop_version` (checking `active_turns == 0` before
-    /// restarting a running daemon).
+    /// the matching `desktop_version` (checking that a running daemon is idle
+    /// before restarting it).
     InstallOrUpgrade,
     /// Explicit second action on a staged pre-proof daemon only.
     ConfirmLegacyRestart,
@@ -901,13 +901,15 @@ impl WslManager {
         // must still report zero turns, even after confirmation.
         let turns = h.active_turns.max(local.active_turns);
         let installs = h.running_installs.max(local.running_installs).unwrap_or(0);
-        if turns > 0 || installs > 0 {
+        // Only its tab's X ends a terminal (ADR-258). The proof has no count,
+        // the daemon's own health report does.
+        let terminals = h.open_terminals.max(local.open_terminals).unwrap_or(0);
+        if turns > 0 || installs > 0 || terminals > 0 {
             if owner.port != port {
                 return Err(SERVICE_MIGRATION.into());
             }
             let reason = format!(
-                "cannot update {distro} while {} turn(s) and {installs} install(s) are active",
-                turns
+                "cannot update {distro} while {turns} turn(s), {installs} install(s) and {terminals} terminal(s) are active"
             );
             let mut inner = self.lock();
             let rt = inner.runtime.entry(distro.to_owned()).or_default();
@@ -1292,8 +1294,8 @@ impl WslManager {
     }
 
     /// Attempts a coordinated background upgrade for any managed WSL distro
-    /// that lags `desktop_version` ONLY while it is idle (`active_turns == 0`).
-    /// Never disrupts active turns or falls back to Windows on offline errors.
+    /// that lags `desktop_version` ONLY while it is idle ([`HealthInfo::is_idle`]).
+    /// Never disrupts turns, installs or terminals, or falls back to Windows on offline errors.
     /// Runs for the supervisor started in `generation` and stops once that
     /// one ends.
     fn upgrade_idle_managed_in(
@@ -1330,7 +1332,7 @@ impl WslManager {
             }
             if !port
                 .and_then(|p| self.runner.probe_port_health(p))
-                .is_some_and(|h| h.active_turns == 0 && h.running_installs == Some(0))
+                .is_some_and(|h| h.is_idle())
             {
                 continue;
             }
@@ -2701,6 +2703,7 @@ mod tests {
                     version: r.version.clone(),
                     active_turns: r.active_turns,
                     running_installs: Some(r.running_installs),
+                    open_terminals: None,
                     uptime_ms: r.uptime_ms,
                 })
         }
@@ -2737,6 +2740,7 @@ mod tests {
                     version: r.version.clone(),
                     active_turns: r.active_turns,
                     running_installs: Some(r.running_installs),
+                    open_terminals: None,
                     uptime_ms: r.uptime_ms,
                 })
             } else {
@@ -3195,6 +3199,7 @@ mod tests {
                 version: "2.7.0".into(),
                 active_turns: 0,
                 running_installs: Some(0),
+                open_terminals: None,
                 uptime_ms: 9999,
             }),
         );
@@ -3731,6 +3736,7 @@ mod tests {
                 version: "2.7.0".into(),
                 active_turns: 0,
                 running_installs: Some(0),
+                open_terminals: None,
                 uptime_ms: 500,
             }),
         );
@@ -3813,6 +3819,7 @@ mod tests {
                 version: "2.7.0".into(),
                 active_turns: 0,
                 running_installs: Some(0),
+                open_terminals: None,
                 uptime_ms: 100,
             }),
         );

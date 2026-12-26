@@ -771,6 +771,10 @@
       "move": "No se pudo mover el mensaje en cola.",
       "send": "No se pudo enviar el mensaje en cola.",
       "steer": "No se pudo dirigir el mensaje en cola."
+    },
+    "addedToDraft": {
+      "title": "Añadido al borrador del hilo",
+      "description": "Se envía cuando pulses Enviar en el compositor."
     }
   },
   "homeWidget": {
@@ -879,10 +883,34 @@
   },
   "localDaemon": {
     "newerDataTitle": "rein no puede iniciarse en este equipo",
-    "newerDataBody": "Sus datos los guardó una versión más reciente de rein. Vuelve a instalar esa versión u otra más reciente y abre rein de nuevo."
+    "newerDataBody": "Sus datos los guardó una versión más reciente de rein. Vuelve a instalar esa versión u otra más reciente y abre rein de nuevo.",
+    "damagedDataTitle": "rein no puede iniciarse en este equipo",
+    "damagedDataBody": "El archivo con los hilos de este equipo está dañado. rein lo ha dejado como está. Restaura events.db desde una copia de seguridad, o saca events.db, events.db-wal y events.db-shm de la carpeta de datos de rein para empezar sin hilos. Después abre rein de nuevo.",
+    "damagedDataBodyIn": "El archivo con los hilos de este equipo está dañado. rein lo ha dejado como está. Restaura events.db desde una copia de seguridad, o saca events.db, events.db-wal y events.db-shm de {{folder}} para empezar sin hilos. Después abre rein de nuevo."
+  },
+  "quitQuestion": {
+    "title": "¿Salir de rein?",
+    "body_one": "{{count, number}} agente está trabajando en este equipo. Si sales, se detiene.",
+    "body_many": "{{count, number}} agentes están trabajando en este equipo. Si sales, se detienen.",
+    "body_other": "{{count, number}} agentes están trabajando en este equipo. Si sales, se detienen.",
+    "keep": "Seguir en marcha",
+    "quit": "Salir"
   },
   "threadLink": {
     "otherComputer": "Este hilo no está en este dispositivo",
     "otherComputerDescription": "El aviso llegó de un equipo al que este teléfono no está conectado."
+  },
+  "shared": {
+    "pickProject": "Elige un proyecto para lo que compartiste",
+    "waiting": "Lo que compartiste está guardado",
+    "waitingBody": "Conéctate a un ordenador para elegirle un proyecto.",
+    "notAdded": "No se añadió lo que compartiste",
+    "inDraft": "Lo que compartiste está en el borrador del proyecto que elegiste",
+    "inStash": "Lo que compartiste está guardado aparte en el proyecto que elegiste",
+    "choose": "Elegir un proyecto",
+    "leftOut_one": "{{count, number}} elemento compartido no se añadió",
+    "leftOut_many": "{{count, number}} elementos compartidos no se añadieron",
+    "leftOut_other": "{{count, number}} elementos compartidos no se añadieron",
+    "leftOutBody": "rein acepta hasta {{max}} imágenes, archivos de texto, PDF o archivos comprimidos a la vez, de hasta {{size}} cada uno."
   }
 }

@@ -1,7 +1,7 @@
 import type { PreferredSpelling } from "@/gen";
 
 /**
- * A project's preferred spellings, applied to a transcript (ADR-276).
+ * A project's preferred spellings, applied to a transcript (ADR-282).
  *
  * Every whole-word match of a word, or of a way it is heard, is written the
  * preferred way, whatever its capitals and whether its parts are joined,

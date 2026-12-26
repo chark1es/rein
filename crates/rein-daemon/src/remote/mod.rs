@@ -16,6 +16,7 @@ pub mod peers;
 pub mod registry;
 pub mod relay;
 pub mod sign_in;
+pub mod tailnet;
 pub mod tailscale;
 
 use rein_transport::keys::KEY_LEN;

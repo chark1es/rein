@@ -1,4 +1,4 @@
-//! The pages agents showed in threads (ADR-270).
+//! The pages agents showed in threads (ADR-277).
 //!
 //! One file per page in `<data dir>/html-pages`, named by a random id. A page
 //! is never changed. The transcript keeps only its `ui://rein/html/<id>`

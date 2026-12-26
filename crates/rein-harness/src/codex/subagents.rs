@@ -53,6 +53,9 @@ struct Child {
     last_reply: Option<String>,
     /// Approvals it asked for that are still open.
     waiting: usize,
+    /// What each open `fileChange` item of its turn changes, by item id, for
+    /// the approval that names only the item (ADR-252).
+    file_changes: HashMap<String, String>,
 }
 
 /// Codex's subagents for one session.
@@ -108,6 +111,15 @@ impl CodexSubagentTracker {
         self.children
             .get(thread)
             .is_some_and(|child| child.view.is_some())
+    }
+
+    /// The files an open `fileChange` item of `thread` changes.
+    pub(crate) fn open_file_changes(&self, thread: &str, item_id: &str) -> Option<String> {
+        self.children
+            .get(thread)?
+            .file_changes
+            .get(item_id)
+            .cloned()
     }
 
     /// Records that a subagent asked for an approval; the view now reads as
@@ -293,12 +305,25 @@ impl CodexSubagentTracker {
                     }
                     return events;
                 }
+                if kind == "fileChange"
+                    && let Some(child) = self.children.get_mut(thread)
+                    && let Some(id) = item["id"].as_str()
+                {
+                    if completed {
+                        child.file_changes.remove(id);
+                    } else if let Some(files) =
+                        super::protocol::describe_file_changes(&item["changes"])
+                    {
+                        child.file_changes.insert(id.to_owned(), files);
+                    }
+                }
                 let activity = match kind {
                     "commandExecution" => item["command"].as_str().map(first_line),
                     "fileChange" => Some("Editing files".to_owned()),
                     "mcpToolCall" => item["tool"].as_str().map(str::to_owned),
                     "webSearch" => item["query"].as_str().map(first_line),
                     "dynamicToolCall" => item["tool"].as_str().map(str::to_owned),
+                    "imageGeneration" => Some("Generating an image".to_owned()),
                     _ => None,
                 };
                 if let Some(view) = self.view_mut(thread)
@@ -315,6 +340,7 @@ impl CodexSubagentTracker {
                                 | "mcpToolCall"
                                 | "webSearch"
                                 | "dynamicToolCall"
+                                | "imageGeneration"
                         ) {
                             view.tool_uses = view.tool_uses.saturating_add(1);
                         }
@@ -399,6 +425,7 @@ impl CodexSubagentTracker {
             return Vec::new();
         };
         child.waiting = 0;
+        child.file_changes.clear();
         // Whatever it was still asking is withdrawn with it; its siblings'
         // questions stay.
         let mut withdrawn: Vec<String> = self
@@ -613,6 +640,26 @@ mod tests {
         let (_, grand) = views(tracker.route(Some(OWN), &nested, at()));
         assert_eq!(grand[0].parent_task_id.as_deref(), Some(CHILD));
         assert_eq!(grand[0].depth, 2);
+    }
+
+    /// The approval names only the item, so the item's files are kept while
+    /// it is open.
+    #[test]
+    fn a_subagents_open_file_change_names_its_files() {
+        let mut tracker = CodexSubagentTracker::default();
+        tracker.route(Some(OWN), &started(), at());
+        let item = |method: &str, id: &str| json!({"method":method,"params":{"threadId":CHILD,"item":{"type":"fileChange","id":id,"changes":[{"path":"src/a.rs","kind":{"type":"add"}}]}}});
+        tracker.route(Some(OWN), &item("item/started", "p1"), at());
+        tracker.route(Some(OWN), &item("item/started", "p2"), at());
+        let files = Some("Create src/a.rs".to_owned());
+        assert_eq!(tracker.open_file_changes(CHILD, "p1"), files);
+        assert_eq!(tracker.open_file_changes(OWN, "p1"), None);
+        tracker.route(Some(OWN), &item("item/completed", "p1"), at());
+        assert_eq!(tracker.open_file_changes(CHILD, "p1"), None);
+        assert_eq!(tracker.open_file_changes(CHILD, "p2"), files);
+        let end = json!({"method":"turn/completed","params":{"threadId":CHILD,"turn":{"id":"turn-c","status":"completed"}}});
+        tracker.route(Some(OWN), &end, at());
+        assert_eq!(tracker.open_file_changes(CHILD, "p2"), None);
     }
 
     #[test]

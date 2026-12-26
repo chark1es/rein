@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ForgePrSummary, ForgeRepoRef, ThreadSummary } from "@/gen";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+import { formDrafts } from "@/lib/sideDrafts";
 
 import { LinkPullRequestDialog } from "./LinkPullRequestDialog";
 import { ForgeApi } from "./store";
@@ -115,6 +116,53 @@ function client(): { api: () => ForgeApi; request: ReturnType<typeof vi.fn> } {
 afterEach(cleanup);
 
 describe("Link pull request dialog", () => {
+  it("closes when another thread comes on screen, links nothing there and keeps the address", async () => {
+    const calls: { type: string; thread_id?: string }[] = [];
+    let answer: () => void = () => undefined;
+    const api = () =>
+      new ForgeApi(async (request) => {
+        calls.push(request as { type: string; thread_id?: string });
+        if (request.type === "forge_detect_repo") {
+          return { type: "forge_repos", workspace: "/work/api", repos: [] } as never;
+        }
+        await new Promise<void>((resolve) => {
+          answer = resolve;
+        });
+        return { type: "thread_pull_request", pull: {} } as never;
+      });
+    const other = { ...thread, thread_id: "th_2", title: "Another" };
+    const onClose = vi.fn();
+    const at = (shown: ThreadSummary, open = true) => (
+      <LinkPullRequestDialog open={open} thread={shown} onClose={onClose} api={api} />
+    );
+    const field = () => screen.getByLabelText<HTMLInputElement>("Pull request URL");
+    const view = render(at(thread));
+    fireEvent.change(field(), { target: { value: "https://github.com/rein/api/pull/12" } });
+    fireEvent.click(screen.getByRole("button", { name: "Link" }));
+    await waitFor(() => expect(calls.filter(({ thread_id }) => thread_id)).toHaveLength(1));
+
+    view.rerender(at(other));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    view.rerender(at(other, false));
+    // Opened again for the thread now shown: the first one's answer leaves it.
+    view.rerender(at(other));
+    expect(field().value).toBe("");
+    onClose.mockClear();
+    answer();
+    await waitFor(() => expect(formDrafts.read(["link-pr", "host_1", "th_1"])).toBeNull());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(calls.filter(({ thread_id }) => thread_id).map(({ thread_id }) => thread_id)).toEqual([
+      "th_1",
+    ]);
+
+    fireEvent.change(field(), { target: { value: "https://github.com/rein" } });
+    view.rerender(at(thread));
+    view.rerender(at(thread, false));
+    view.rerender(at(other));
+    expect(field().value).toBe("https://github.com/rein");
+    formDrafts.write(["link-pr", "host_1", "th_2"], null);
+  });
+
   it("picks an open pull request from the workspace's repository", async () => {
     const { api, request } = client();
     const onClose = vi.fn();

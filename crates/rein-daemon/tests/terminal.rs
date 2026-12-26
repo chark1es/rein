@@ -17,6 +17,8 @@ use rein_daemon::terminal::{
     EXITED_TERMINAL_GRACE, OUTPUT_RING_CAPACITY, OpenSpec, QueryReply, SHELLS_TTL, ShellDetector,
     TerminalManager, TracingAudit, UNVIEWED_TERMINAL_GRACE, Viewer, run_viewer,
 };
+#[cfg(unix)]
+use rein_protocol::ThreadId;
 use rein_protocol::{
     BINARY_HEADER_LEN, BinaryFrame, BinaryKind, ClientFrame, ClientRequest, DeviceId, DeviceInfo,
     HostId, ResponseBody, ServerFrame, TerminalId, TerminalInfo, TerminalShell,
@@ -89,38 +91,70 @@ async fn boot_with(configure: impl FnOnce(DaemonBuilder) -> DaemonBuilder) -> Te
     }
 }
 
+/// When the test's runtime last ran its tasks.
+struct Heartbeat {
+    started: std::time::Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+    worst_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Heartbeat {
+    const TICK: Duration = Duration::from_millis(50);
+
+    fn beat(&self) {
+        let silent = u64::try_from(self.silent().as_millis()).unwrap_or(u64::MAX);
+        self.worst_ms
+            .fetch_max(silent, std::sync::atomic::Ordering::Relaxed);
+        let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms
+            .store(now, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How long the runtime is late for its next beat, right now.
+    fn silent(&self) -> Duration {
+        let last = Duration::from_millis(self.last_ms.load(std::sync::atomic::Ordering::Relaxed));
+        self.started.elapsed().saturating_sub(last + Self::TICK)
+    }
+
+    /// The longest stall, counting one that has not been followed by a beat:
+    /// the runtime polls a test whose timeout ran out before the beat's task.
+    fn worst(&self) -> Duration {
+        Duration::from_millis(self.worst_ms.load(std::sync::atomic::Ordering::Relaxed))
+            .max(self.silent())
+    }
+}
+
 /// Measures how long the test's runtime went without running its tasks.
 ///
 /// The daemon and the client share one current-thread runtime, so anything
 /// that blocks it stalls the client's timers too. A frame timeout then says
 /// which it was: a daemon that answered late, or a runtime nobody polled.
 struct StallWatch {
-    worst_ms: Arc<std::sync::atomic::AtomicU64>,
+    heartbeat: Arc<Heartbeat>,
     task: JoinHandle<()>,
 }
 
 impl StallWatch {
-    const TICK: Duration = Duration::from_millis(50);
-
     fn start() -> Self {
-        let worst_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let heartbeat = Arc::new(Heartbeat {
+            started: std::time::Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+            worst_ms: std::sync::atomic::AtomicU64::new(0),
+        });
         let task = tokio::spawn({
-            let worst_ms = Arc::clone(&worst_ms);
+            let heartbeat = Arc::clone(&heartbeat);
             async move {
                 loop {
-                    let asleep = tokio::time::Instant::now();
-                    tokio::time::sleep(Self::TICK).await;
-                    let late = asleep.elapsed().saturating_sub(Self::TICK);
-                    let late = u64::try_from(late.as_millis()).unwrap_or(u64::MAX);
-                    worst_ms.fetch_max(late, std::sync::atomic::Ordering::Relaxed);
+                    tokio::time::sleep(Heartbeat::TICK).await;
+                    heartbeat.beat();
                 }
             }
         });
-        Self { worst_ms, task }
+        Self { heartbeat, task }
     }
 
     fn worst(&self) -> Duration {
-        Duration::from_millis(self.worst_ms.load(std::sync::atomic::Ordering::Relaxed))
+        self.heartbeat.worst()
     }
 }
 
@@ -128,6 +162,19 @@ impl Drop for StallWatch {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// A stall that is still going on when a wait gives up is part of its message.
+#[tokio::test]
+async fn a_stall_is_measured_before_it_ends() {
+    let stalls = StallWatch::start();
+    // The watch has not run once, as after a connection's first request.
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        stalls.worst() >= Duration::from_millis(300),
+        "{:?}",
+        stalls.worst()
+    );
 }
 
 struct Client {
@@ -397,9 +444,92 @@ async fn host_id_for(daemon: &TestDaemon) -> HostId {
     }
 }
 
+/// The desktop reads this before it restarts its daemon, which ends every
+/// terminal.
+#[cfg(unix)]
+#[tokio::test]
+async fn healthz_counts_the_terminals_that_run() {
+    let daemon = boot().await;
+    let open_terminals = async || {
+        let health: serde_json::Value = reqwest::get(format!("http://{}/healthz", daemon.addr))
+            .await
+            .expect("fetch healthz")
+            .json()
+            .await
+            .expect("parse healthz");
+        health["open_terminals"].clone()
+    };
+    assert_eq!(open_terminals().await, 0);
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let host = host_id_for(&daemon).await;
+    let cwd = daemon.dir.path().to_string_lossy().to_string();
+    let terminal = client
+        .open(host, &cwd, Some("/bin/sh"), Vec::new(), 80, 24)
+        .await;
+    assert_eq!(open_terminals().await, 1, "nobody has to view it");
+    client
+        .request(ClientRequest::TerminalClose {
+            terminal_id: terminal.terminal_id,
+        })
+        .await
+        .expect("close");
+    assert_eq!(open_terminals().await, 0);
+    daemon.stop().await;
+}
+
+/// Prints each stall of the runtime from a thread of its own while it lasts,
+/// and whether the computer is slow for others too: what starting a program
+/// and listing the network interfaces take meanwhile.
+#[cfg(windows)]
+fn report_stalls(watch: &StallWatch) {
+    const STALL: Duration = Duration::from_secs(1);
+    let heartbeat = Arc::downgrade(&watch.heartbeat);
+    std::thread::spawn(move || {
+        let mut stalled = false;
+        while let Some(heartbeat) = heartbeat.upgrade() {
+            let silent = heartbeat.silent();
+            let at = heartbeat.started.elapsed();
+            if !stalled && silent >= STALL {
+                stalled = true;
+                eprintln!("[{at:?}] the runtime has been blocked for {silent:?}");
+                let asked = std::time::Instant::now();
+                let ran = std::process::Command::new("cmd.exe")
+                    .args(["/d", "/c", "exit"])
+                    .status();
+                eprintln!("meanwhile cmd.exe took {:?}: {ran:?}", asked.elapsed());
+                let asked = std::time::Instant::now();
+                let _ = rein_daemon::remote::network::interface_addresses();
+                eprintln!("meanwhile the interfaces took {:?}", asked.elapsed());
+            } else if stalled && silent < STALL {
+                stalled = false;
+                eprintln!(
+                    "[{at:?}] the runtime runs again; its longest stall is {:?}",
+                    heartbeat.worst()
+                );
+            }
+            drop(heartbeat);
+            std::thread::sleep(Heartbeat::TICK);
+        }
+    });
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_interrupt_keeps_the_packaged_terminal_alive() {
+    // CI has seen this test's runtime blocked for six seconds during a hello.
+    // The daemon's log, the steps below and the stalls share one output, so
+    // the last lines before a stall name what ran.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("info,rein_daemon=trace,terminal=trace")
+        .with_test_writer()
+        .try_init();
+    let watch = StallWatch::start();
+    report_stalls(&watch);
+    let step = |name: &str| {
+        eprintln!("[{:?}] {name}", watch.heartbeat.started.elapsed());
+    };
+
     // Synchronize with the real console. cmd can discard input sent during
     // Ctrl+C handling, before it starts reading its next command line.
     async fn expect(client: &mut Client, stream: u32, needle: &str) {
@@ -436,11 +566,15 @@ async fn windows_interrupt_keeps_the_packaged_terminal_alive() {
         );
     }
 
+    step("start the daemon");
     let daemon = boot().await;
+    step("first client");
     let host = host_id_for(&daemon).await;
     let cwd = tempfile::tempdir().unwrap();
+    step("second client");
     let mut client = Client::connect(&daemon).await;
     client.hello().await;
+    step("open the terminal");
     let terminal = client
         .open(
             host,
@@ -453,17 +587,22 @@ async fn windows_interrupt_keeps_the_packaged_terminal_alive() {
         .await;
     client.attach(&terminal.terminal_id, 80, 24).await;
     let stream = terminal.stream_id;
+    step("set the prompt");
     // The echoed commands cannot contain either the prompt or the result.
     client.send_input(stream, b"prompt REIN$G\r").await;
     expect(&mut client, stream, "REIN>").await;
+    step("start ping");
     client
         .send_input(stream, b"ping.exe -n 30 127.0.0.1\r")
         .await;
     expect(&mut client, stream, "TTL=").await;
+    step("interrupt it");
     client.send_input(stream, b"\x03").await;
     expect(&mut client, stream, "REIN>").await;
+    step("run another command");
     client.send_input(stream, b"set /a 123+456\r").await;
     expect(&mut client, stream, "579").await;
+    step("close the terminal");
     client
         .request(ClientRequest::TerminalClose {
             terminal_id: terminal.terminal_id,
@@ -2738,6 +2877,174 @@ async fn terminals_nobody_views_are_closed_after_their_grace() {
     );
     assert_eq!(ids(&manager), vec![viewed.terminal_id.clone()]);
     manager.shutdown().await;
+}
+
+/// Opens `sh` with `args` from `thread`, for the lifecycle tests.
+#[cfg(unix)]
+async fn open_from(
+    manager: &TerminalManager,
+    thread: &ThreadId,
+    cwd: &std::path::Path,
+    args: Vec<String>,
+) -> TerminalInfo {
+    manager
+        .open(
+            OpenSpec {
+                thread_id: Some(thread.clone()),
+                host: HostId::new("host_test"),
+                cwd: cwd.to_string_lossy().to_string(),
+                shell: Some("/bin/sh".into()),
+                args,
+                env: Vec::new(),
+                cols: 80,
+                rows: 24,
+            },
+            &device(),
+        )
+        .await
+        .expect("open")
+}
+
+/// A command `sh` stays the parent of, so the shell itself is not replaced.
+#[cfg(unix)]
+fn long_command() -> Vec<String> {
+    vec!["-c".into(), "sleep 60; true".into()]
+}
+
+/// Leaving a thread must not end what runs in its terminals: a shell at its
+/// prompt closes after the hour, one with a command stays, and its hour only
+/// starts once the command is over (ADR-258).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_thread_s_running_command_outlives_the_grace_of_an_idle_shell() {
+    let manager = TerminalManager::new(HostId::new("host_test"), Arc::new(TracingAudit));
+    let thread = ThreadId::new("thread_1");
+    let cwd = std::env::temp_dir();
+    let idle = open_from(&manager, &thread, &cwd, Vec::new()).await;
+    let busy = open_from(&manager, &thread, &cwd, long_command()).await;
+    let replaced = vec!["-c".into(), "exec sleep 60".into()];
+    let replaced = open_from(&manager, &thread, &cwd, replaced).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let hour = UNVIEWED_TERMINAL_GRACE + Duration::from_secs(1);
+    let now = std::time::Instant::now();
+    assert_eq!(manager.reap_unviewed(now + hour).await, 1);
+    assert!(!manager.contains(&idle.terminal_id));
+    assert!(manager.contains(&busy.terminal_id));
+    assert_eq!(manager.reap_unviewed(now + 5 * hour).await, 0);
+    assert!(manager.contains(&busy.terminal_id));
+    assert!(
+        manager.contains(&replaced.terminal_id),
+        "a program the shell was replaced by is a command too"
+    );
+    manager.shutdown().await;
+}
+
+/// Settling closes the thread's idle shells after a minute. A running
+/// command, another thread's shell and a shell somebody came back to stay.
+#[cfg(unix)]
+#[tokio::test]
+async fn settling_a_thread_closes_only_its_idle_shells() {
+    let manager = Arc::new(TerminalManager::new(
+        HostId::new("host_test"),
+        Arc::new(TracingAudit),
+    ));
+    let thread = ThreadId::new("thread_1");
+    let cwd = std::env::temp_dir();
+    let idle = open_from(&manager, &thread, &cwd, Vec::new()).await;
+    let reopened = open_from(&manager, &thread, &cwd, Vec::new()).await;
+    let busy = open_from(&manager, &thread, &cwd, long_command()).await;
+    let other = open_from(&manager, &ThreadId::new("thread_2"), &cwd, Vec::new()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    manager.wind_down(&thread);
+    let (viewer_id, _rx, attached) = attach_viewer(&manager, &reopened, true);
+    drop(attached);
+    manager
+        .detach(&reopened.terminal_id, viewer_id)
+        .expect("detach");
+
+    let minute = EXITED_TERMINAL_GRACE + Duration::from_secs(1);
+    let now = std::time::Instant::now();
+    assert_eq!(manager.reap_unviewed(now).await, 0, "not at once");
+    assert_eq!(manager.reap_unviewed(now + minute).await, 1);
+    assert!(!manager.contains(&idle.terminal_id));
+    for kept in [&reopened, &busy, &other] {
+        assert!(manager.contains(&kept.terminal_id));
+    }
+    manager.shutdown().await;
+}
+
+/// Removing a worktree ends the shells left at their prompt in it, so they do
+/// not keep it in use; a running command still does.
+#[cfg(unix)]
+#[tokio::test]
+async fn clearing_a_folder_closes_the_idle_shells_started_in_it() {
+    let manager = TerminalManager::new(HostId::new("host_test"), Arc::new(TracingAudit));
+    let thread = ThreadId::new("thread_1");
+    let folder = tempfile::tempdir().expect("tempdir");
+    let inner = folder.path().join("src");
+    std::fs::create_dir(&inner).expect("mkdir");
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let idle = open_from(&manager, &thread, &inner, Vec::new()).await;
+    let busy = open_from(&manager, &thread, folder.path(), long_command()).await;
+    let outside = open_from(&manager, &thread, elsewhere.path(), Vec::new()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    manager.close_idle_in(folder.path()).await;
+    assert!(!manager.contains(&idle.terminal_id));
+    assert!(manager.contains(&busy.terminal_id));
+    assert!(manager.contains(&outside.terminal_id));
+    manager.shutdown().await;
+}
+
+/// A shell that ignores its hangup takes over two seconds to close; what the
+/// client sends meanwhile is answered at once (t3code #48829).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_stuck_terminal_does_not_hold_up_the_connection() {
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let cwd = std::env::temp_dir().to_string_lossy().to_string();
+    let terminal = client
+        .open(
+            host,
+            &cwd,
+            Some("/bin/sh"),
+            vec![
+                "-c".into(),
+                "trap '' HUP; echo ready; while :; do sleep 0.1; done".into(),
+            ],
+            80,
+            24,
+        )
+        .await;
+    client.attach(&terminal.terminal_id, 80, 24).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let asked = std::time::Instant::now();
+    let closing = client
+        .send(ClientRequest::TerminalClose {
+            terminal_id: terminal.terminal_id.clone(),
+        })
+        .await;
+    let listed = client
+        .request(ClientRequest::TerminalList { thread_id: None })
+        .await
+        .expect("list");
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "the list waited {:?} for the close",
+        asked.elapsed()
+    );
+    let ResponseBody::Terminals { terminals } = listed else {
+        panic!("expected the terminals");
+    };
+    assert!(terminals.is_empty(), "a closing terminal is gone at once");
+    client.response(closing).await.expect("the close ends");
+    daemon.stop().await;
 }
 
 /// Waits for `terminal`'s exit, for at most `limit`.

@@ -7,8 +7,9 @@
 //! the client renders them as they arrive and can dismiss the search.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use grep_matcher::Matcher as _;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, SearcherBuilder, Sink, SinkMatch};
 use rein_protocol::FsSearchMatch;
@@ -26,6 +27,12 @@ const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// The most memory the searcher may use for one line. A longer line ends the
 /// search of its file instead of growing the buffer without bound.
 const HEAP_LIMIT: usize = 2 * 1024 * 1024;
+
+/// The most characters of a matched line a result carries.
+const PREVIEW_CHARS: usize = 240;
+
+/// How much of a long line is kept before the match it is cut around.
+const PREVIEW_LEAD: usize = 60;
 
 /// One search request after the service has authorised the root.
 #[derive(Clone, Debug)]
@@ -76,6 +83,19 @@ fn matcher(options: &SearchOptions) -> Result<RegexMatcher, FsError> {
         .map_err(|error| FsError::Invalid(format!("invalid search pattern: {error}")))
 }
 
+/// The walk every look over a whole workspace uses: what the repository
+/// ignores is left out, hidden files are not.
+pub(super) fn walker(root: &Path) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .parents(true);
+    builder
+}
+
 /// Walks and searches the workspace, sending batches to `tx`. Returns how
 /// many walk entries it looked at.
 fn run(
@@ -84,13 +104,8 @@ fn run(
     matcher: &RegexMatcher,
     tx: &mpsc::Sender<rein_protocol::FsSearchBatch>,
 ) -> usize {
-    let mut builder = ignore::WalkBuilder::new(&options.workspace);
+    let mut builder = walker(&options.workspace);
     builder
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .parents(true)
         .max_filesize(Some(MAX_FILE_BYTES))
         // The worktree trash holds checkouts on their way out (ADR-208).
         .filter_entry(|entry| {
@@ -141,9 +156,7 @@ fn run(
             .join("/");
         let mut sink = MatchSink {
             relative,
-            query: options.query.clone(),
-            regex: options.regex,
-            case_sensitive: options.case_sensitive,
+            matcher,
             matches: Vec::new(),
             // One more than the cap allows, so reaching the cap is known.
             budget: options.max_results.saturating_sub(total).saturating_add(1),
@@ -182,17 +195,15 @@ fn run(
     visited
 }
 
-struct MatchSink {
+struct MatchSink<'a> {
     relative: String,
-    query: String,
-    regex: bool,
-    case_sensitive: bool,
+    matcher: &'a RegexMatcher,
     matches: Vec<FsSearchMatch>,
     /// How many matches this file may still add before the search is full.
     budget: usize,
 }
 
-impl Sink for MatchSink {
+impl Sink for MatchSink<'_> {
     type Error = io::Error;
 
     fn matched(
@@ -204,41 +215,71 @@ impl Sink for MatchSink {
         let Some(text) = std::str::from_utf8(bytes).ok() else {
             return Ok(self.matches.len() < self.budget);
         };
-        let trimmed = text.trim_end_matches(['\n', '\r']);
-        let preview = truncate(trimmed, 240);
-        let column = if self.regex {
-            1
-        } else {
-            column_of(trimmed, &self.query, self.case_sensitive)
-        };
+        let line = text.trim_end_matches(['\n', '\r']);
+        let (start, end) = self.locate(text, line.len());
         self.matches.push(FsSearchMatch {
             path: self.relative.clone(),
             line_number: mat.line_number().unwrap_or(1).min(u32::MAX as u64) as u32,
-            column,
-            preview,
+            column: line[..start].chars().count().min(u32::MAX as usize - 1) as u32 + 1,
+            preview: preview(line, start, end),
         });
         // Stop reading this file once the search cannot take more.
         Ok(self.matches.len() < self.budget)
     }
 }
 
-fn column_of(line: &str, query: &str, case_sensitive: bool) -> u32 {
-    let found = if case_sensitive {
-        line.find(query)
-    } else {
-        line.to_lowercase().find(&query.to_lowercase())
-    };
-    found
-        .map(|index| line[..index].chars().count() as u32 + 1)
-        .unwrap_or(1)
+impl MatchSink<'_> {
+    /// The byte range of the first match in `text`, a whole matched line, on
+    /// character boundaries and within its first `len` bytes.
+    ///
+    /// Asked of the matcher itself: a lowercased copy of the line has other
+    /// offsets wherever lowercasing changes a character's length.
+    fn locate(&self, text: &str, len: usize) -> (usize, usize) {
+        let line = text.strip_suffix('\n').unwrap_or(text);
+        let Ok(Some(found)) = self.matcher.find(line.as_bytes()) else {
+            return (0, 0);
+        };
+        let boundary = |at: usize| {
+            let mut at = at.min(len);
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        (boundary(found.start()), boundary(found.end()))
+    }
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
+/// At most [`PREVIEW_CHARS`] characters of `line` that show the match at bytes
+/// `start..end`: the line's beginning when the match is in it, else a cut
+/// that starts a little before the match.
+fn preview(line: &str, start: usize, end: usize) -> String {
+    if line.len() <= PREVIEW_CHARS || line.chars().count() <= PREVIEW_CHARS {
+        return line.to_owned();
     }
-    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
+    let from = if line[..end].chars().count() < PREVIEW_CHARS {
+        0
+    } else {
+        line[..start]
+            .char_indices()
+            .rev()
+            .nth(PREVIEW_LEAD - 1)
+            .map_or(0, |(at, _)| at)
+    };
+    let mut out = String::new();
+    if from > 0 {
+        out.push('…');
+    }
+    let rest = &line[from..];
+    // One character is kept for the closing mark, one more for the opening.
+    let room = PREVIEW_CHARS - 1 - usize::from(from > 0);
+    match rest.char_indices().nth(room) {
+        Some((cut, _)) => {
+            out.push_str(&rest[..cut]);
+            out.push('…');
+        }
+        None => out.push_str(rest),
+    }
     out
 }
 
@@ -289,9 +330,7 @@ mod tests {
         let text = "hit\n".repeat(100_000);
         let mut sink = MatchSink {
             relative: "many.txt".into(),
-            query: "hit".into(),
-            regex: false,
-            case_sensitive: true,
+            matcher: &matcher,
             matches: Vec::new(),
             budget: 6,
         };
@@ -316,6 +355,66 @@ mod tests {
         let (found, _) = collect(rx);
         let paths: Vec<_> = found.iter().map(|found| found.path.as_str()).collect();
         assert_eq!(paths, vec!["live.txt"]);
+    }
+
+    fn only_match(text: &str, options: SearchOptions) -> FsSearchMatch {
+        std::fs::write(options.workspace.join("a.txt"), text).unwrap();
+        let (mut found, _) = collect(spawn("s-one", options).unwrap());
+        assert_eq!(found.len(), 1, "{found:?}");
+        found.remove(0)
+    }
+
+    fn loose(workspace: &std::path::Path, query: &str) -> SearchOptions {
+        SearchOptions {
+            case_sensitive: false,
+            ..options(workspace, query, 100)
+        }
+    }
+
+    /// Lowercasing `İ` or `ẞ` changes how many bytes it takes, so an offset in
+    /// a lowercased line is not one in the line.
+    #[test]
+    fn a_match_after_letters_that_change_length_in_lowercase_is_placed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(only_match("İİİ ab\n", loose(dir.path(), "ab")).column, 5);
+        assert_eq!(only_match("ẞéx\n", loose(dir.path(), "x")).column, 3);
+        assert_eq!(
+            only_match("ÉCOLE Été\r\n", loose(dir.path(), "été")).column,
+            7
+        );
+    }
+
+    #[test]
+    fn a_match_far_along_a_line_is_in_its_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = format!("{}needle{}\n", "é".repeat(5_000), "z".repeat(5_000));
+        let found = only_match(&line, loose(dir.path(), "NEEDLE"));
+        assert_eq!(found.column, 5_001);
+        assert_eq!(found.preview.chars().count(), PREVIEW_CHARS);
+        let lead = format!("…{}needle", "é".repeat(PREVIEW_LEAD));
+        assert!(found.preview.starts_with(&lead), "{}", found.preview);
+        assert!(found.preview.ends_with("z…"), "{}", found.preview);
+
+        // At the very end nothing follows, so nothing is marked as cut.
+        let line = format!("{}needle\n", "é".repeat(5_000));
+        let found = only_match(&line, loose(dir.path(), "needle"));
+        assert!(found.preview.ends_with("éneedle"), "{}", found.preview);
+
+        // A match near the start keeps the line's beginning.
+        let line = format!("a needle {}\n", "z".repeat(5_000));
+        let found = only_match(&line, loose(dir.path(), "needle"));
+        assert!(found.preview.starts_with("a needle z"), "{}", found.preview);
+        assert_eq!(found.preview.chars().count(), PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn a_regex_match_reports_its_own_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = SearchOptions {
+            regex: true,
+            ..options(dir.path(), r"n\w+e", 100)
+        };
+        assert_eq!(only_match("a needle\n", options).column, 3);
     }
 
     #[test]

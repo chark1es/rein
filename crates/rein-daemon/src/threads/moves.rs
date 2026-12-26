@@ -46,6 +46,12 @@ pub(crate) struct Conversation {
     #[serde(default)]
     person_started: bool,
     messages: Vec<crate::journal::ImportedMessage>,
+    /// The code is a stranger's, and nothing of it runs by itself there either
+    /// (ADR-266). An older computer has no thread like that to send.
+    #[serde(default)]
+    pub(crate) foreign: bool,
+    #[serde(default)]
+    on_pull_request: bool,
 }
 
 impl Conversation {
@@ -269,6 +275,17 @@ impl ThreadManager {
                 .map_err(|_| MoveFailure::Busy)?
                 .map_err(|_| MoveFailure::Interrupted)?;
         }
+        let origin = self.inner.origin_of(id).await;
+        let unproven = matches!(origin, super::checkout::Origin::Unproven);
+        // The looks at the folder below, and after its files were read, go by it.
+        if let super::checkout::Origin::Recorded(checkout) = origin {
+            self.inner.record_origin(&handle, checkout).await;
+        }
+        // What stands in a removed worktree's place is not this thread's to
+        // send (ADR-264).
+        if unproven || !self.inner.worktree_is_there(&handle).await {
+            return Err(MoveFailure::Repository);
+        }
         let record = handle.lock().await;
         if !record.can_depart() || !record.move_closed() {
             return Err(MoveFailure::Busy);
@@ -302,8 +319,22 @@ impl ThreadManager {
                     .as_deref()
                     .is_some_and(|id| id.starts_with(AGENT_LAUNCH_PREFIX)),
                 messages,
+                foreign: meta.has_foreign_code(),
+                on_pull_request: meta.on_pull_request,
             },
         ))
+    }
+
+    /// Whether the files that were just read for a move are the thread's: reading
+    /// them takes minutes, and something else can be in the folder since.
+    pub(crate) async fn check_moved_files(&self, id: &ThreadId) -> Result<(), MoveFailure> {
+        let handle = self.inner.handle(id).await;
+        let handle = handle.map_err(|_| MoveFailure::Interrupted)?;
+        if self.inner.worktree_is_there(&handle).await {
+            Ok(())
+        } else {
+            Err(MoveFailure::Repository)
+        }
     }
 
     /// A confirming source can be released only by a definitive receipt
@@ -331,9 +362,31 @@ impl ThreadManager {
             Some(Ok(thread_id)) => MovePhase::Departed { thread_id },
             Some(Err(reason)) => MovePhase::Failed { reason },
         };
+        let departed = matches!(current.phase, MovePhase::Departed { .. });
         self.write_move(&mut record, Some(current), confirming)
             .await?;
+        drop(record);
+        // Nothing here can take a watch's wake any more: every send is
+        // refused, so the watch would be retried on each poll (ADR-250).
+        if departed && let Some(source) = self.inner.link_facts.get() {
+            source.stop_watching(id).await;
+        }
         Ok(())
+    }
+
+    /// Whether the thread now continues on another computer. One still
+    /// departing does not count: the move can fail and leave it here.
+    pub(crate) async fn departed(&self, id: &ThreadId) -> bool {
+        let Ok(handle) = self.inner.handle(id).await else {
+            return false;
+        };
+        let record = handle.lock().await;
+        record
+            .meta
+            .moves
+            .outgoing
+            .as_ref()
+            .is_some_and(|m| matches!(m.phase, MovePhase::Departed { .. }))
     }
 
     pub(crate) async fn recovering_moves(&self) -> Vec<(ThreadId, ComputerMove)> {
@@ -404,21 +457,27 @@ impl ThreadManager {
         let creator = self.inner.worktrees.get().ok_or(MoveFailure::Git)?;
         let _admission = creator.admit().map_err(|_| MoveFailure::Interrupted)?;
         let request = rein_protocol::WorktreeRequest::Named(snapshot.branch.clone());
-        let created = creator
+        let mut created = creator
             .create_for_thread_from(
                 project,
                 &request,
                 "",
                 WorktreeBase::Moved(snapshot.head.clone()),
+                conversation.foreign,
             )
             .await
             .map_err(|_| MoveFailure::Git)?;
         let path = created.path.clone();
+        created.writes(snapshot.clone());
+        let made = created.clone();
         let guard = WorktreeRollback(Some(created));
         let workspace_path = path.to_str().ok_or(MoveFailure::Git)?.to_owned();
-        let identity = tokio::task::spawn_blocking(move || {
+        let (checkout, identity) = tokio::task::spawn_blocking(move || {
+            // Nothing is written into another checkout that took its place, and
+            // the thread does not get one either.
+            made.accept().map_err(|_| MoveFailure::Git)?;
             snapshot.restore(&path)?;
-            crate::worktrees::git::linked_identity(&path).ok_or(MoveFailure::Git)
+            made.accept().map_err(|_| MoveFailure::Git)
         })
         .await
         .map_err(|_| MoveFailure::Interrupted)??;
@@ -451,6 +510,8 @@ impl ThreadManager {
             parked: None,
             pending_rewind: None,
             worktree_identity: Some(identity),
+            checkout: Some(checkout),
+            on_pull_request: conversation.on_pull_request || conversation.foreign,
             provider_turns: Default::default(),
             queued: Vec::new(),
             claimed: Vec::new(),

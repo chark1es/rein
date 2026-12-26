@@ -1534,6 +1534,35 @@ mod tests {
         assert!(snapshot.contains("日本語"));
     }
 
+    /// The app counts characters with its own table, made from the crate this
+    /// grid uses. The same samples are in `terminal-width.test.ts`.
+    #[test]
+    fn counts_characters_the_way_the_app_does() {
+        for (character, cells) in [
+            ('a', 1),
+            ('é', 1),
+            ('┃', 1),
+            ('日', 2),
+            ('한', 2),
+            ('😀', 2),
+            ('✅', 2),
+            ('🚀', 2),
+            ('\u{1fae0}', 2),
+            ('⚠', 1),
+            ('\u{1f1e8}', 1),
+            ('\u{1f3fd}', 2),
+            ('\u{301}', 0),
+            ('\u{200d}', 0),
+            ('\u{fe0f}', 0),
+            ('\u{20000}', 2),
+            ('\u{e0100}', 0),
+        ] {
+            let mut model = AlacrittyVt::new(20, 4);
+            feed(&mut model, &format!("x{character}"));
+            assert_eq!(model.cursor().0, 1 + cells, "{character:?}");
+        }
+    }
+
     #[test]
     fn snapshot_text_drops_only_a_split_character_at_the_end() {
         let han = "語".as_bytes();

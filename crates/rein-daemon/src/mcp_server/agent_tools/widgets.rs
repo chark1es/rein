@@ -1,5 +1,5 @@
 //! Tools that keep small widgets on the person's phone home screen
-//! (ADR-260).
+//! (ADR-276).
 //!
 //! A widget is a few lines of text in a fixed shape ([`HomeWidgetStore`]).
 //! These tools cannot give one a script, a picture, a URL or an action, and

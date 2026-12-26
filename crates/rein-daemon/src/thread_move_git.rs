@@ -10,18 +10,17 @@ const LIMIT: Duration = Duration::from_secs(90);
 const REF: &str = "refs/heads/rein-snapshot";
 
 fn command(dir: &Path) -> Command {
-    let mut cmd = git::git_command();
-    cmd.current_dir(dir)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "submodule.recurse=false",
-            "-c",
-            "core.fsmonitor=false",
-        ])
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("GIT_NO_LAZY_FETCH", "1");
+    let mut cmd = git::command_in(dir);
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "submodule.recurse=false",
+        "-c",
+        "core.fsmonitor=false",
+    ])
+    .env("GIT_LFS_SKIP_SMUDGE", "1")
+    .env("GIT_NO_LAZY_FETCH", "1");
     cmd
 }
 
@@ -360,6 +359,7 @@ pub(crate) fn pack(dir: &Path, repo: &str) -> Result<(String, Vec<u8>), Failure>
     ))
 }
 
+#[derive(Clone, Debug)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct Snapshot {
     pub head: String,
@@ -455,6 +455,31 @@ impl Snapshot {
         run(dir, &["read-tree", &self.staged])?;
         Ok(())
     }
+
+    /// Whether `dir` is as [`Self::restore`] left it and holds nothing else. All
+    /// of that is still on the computer the thread did not leave.
+    pub(crate) fn is_all_of(&self, dir: &Path) -> bool {
+        let as_written = || {
+            let head = run(dir, &["rev-parse", "HEAD"]).ok()?;
+            run(
+                dir,
+                &["diff-index", "--cached", "--quiet", &self.staged, "--"],
+            )
+            .ok()?;
+            let written = run(
+                dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("{}^{{tree}}", self.working),
+                ],
+            );
+            let deadline = std::time::Instant::now() + LIMIT;
+            let now = git::checkpoint_commit_within(dir, deadline).ok()??;
+            (head == self.head && now.ignored.is_empty() && written.ok()? == now.tree).then_some(())
+        };
+        as_written().is_some()
+    }
 }
 
 #[cfg(test)]
@@ -548,7 +573,7 @@ mod tests {
         assert_eq!(branch, "feature/transfer");
         assert_eq!(run(&a, &["show", ":old"]).unwrap(), "staged");
         let snapshot = unpack(&b, REPO, &branch, &bytes).unwrap();
-        let created = create_blocking_from(
+        let mut created = create_blocking_from(
             &b,
             &rein_protocol::WorktreeRequest::Named(snapshot.branch.clone()),
             "",
@@ -558,6 +583,7 @@ mod tests {
             WorktreeBase::Moved(snapshot.head.clone()),
         )
         .unwrap();
+        created.writes(snapshot.clone());
         snapshot.restore(&created.path).unwrap();
         let dest = &created.path;
         assert_eq!(run(dest, &["show", "HEAD:old"]).unwrap(), "unpushed");

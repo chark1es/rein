@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ThreadSummary } from "@/gen";
 import {
@@ -140,6 +140,28 @@ describe("chips with the draft", () => {
     expect(readReferences(key)).toEqual([threadRef, prRef]);
     writeReferences(key, []);
     expect(window.localStorage.getItem(key)).toBeNull();
+  });
+
+  it.each([
+    ["saved once storage takes them", false],
+    ["not saved over what another window stored since", true],
+  ])("that storage refused are %s, when the page goes", (_what, replaced) => {
+    const key = referencesKey("new-thread", "h", "~/p");
+    writeReferences(key, [threadRef]);
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    writeReferences(key, [threadRef, prRef]);
+    full.mockRestore();
+    const theirs = JSON.stringify([{ ...threadRef, threadId: "thr_2" }]);
+    if (replaced) {
+      window.localStorage.setItem(key, theirs);
+      window.dispatchEvent(new StorageEvent("storage", { key, newValue: theirs }));
+    }
+    window.dispatchEvent(new Event("pagehide"));
+    expect(window.localStorage.getItem(key)).toBe(
+      replaced ? theirs : JSON.stringify([threadRef, prRef]),
+    );
   });
 
   it("merge a list back without duplicates, up to the limit", () => {

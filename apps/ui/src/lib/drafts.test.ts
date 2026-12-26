@@ -9,6 +9,7 @@ import {
   installDraftFlushHandlers,
   MAX_STORED_DRAFTS,
 } from "./drafts";
+import type { PullRequestStart } from "./pullStart";
 
 type MemoryStorage = DraftStorage & {
   data: Map<string, string>;
@@ -43,6 +44,223 @@ function storedText(storage: MemoryStorage, key: string): string | null {
   const raw = storage.getItem(key);
   return raw === null ? null : (JSON.parse(raw) as { text: string }).text;
 }
+
+const PULL: PullRequestStart = {
+  repo: { forge: "github", base_url: "https://github.com", owner: "acme", repo: "widget" },
+  number: 7,
+  headSha: "abc1234",
+  title: "Fix the widget",
+};
+
+describe("a new-thread draft's pull request (ADR-266)", () => {
+  it("is stored with it, without text too, and goes when it is taken out", () => {
+    const storage = memoryStorage();
+    const store = createDraftStore(storage);
+    store.writeNewThreadDraft("host_a", "~/code", "", { pull: PULL });
+    store.flush();
+    const reopened = createDraftStore(storage);
+    expect(reopened.readNewThreadDraftEntry("host_a", "~/code")).toMatchObject({
+      text: "",
+      pull: PULL,
+    });
+    reopened.writeNewThreadDraft("host_a", "~/code", "", {});
+    reopened.flush();
+    expect(storage.data.size).toBe(0);
+  });
+
+  it("is dropped when what is stored names none, and the text stays", () => {
+    const key = draftStorageKey("new-thread", "host_a", "~/code");
+    const stored = (pull: unknown) =>
+      createDraftStore(
+        memoryStorage({
+          [key]: JSON.stringify({ text: "look", updatedAt: Date.now(), nonce: "n", pull }),
+        }),
+      ).readNewThreadDraftEntry("host_a", "~/code");
+    expect(stored(PULL).pull).toEqual(PULL);
+    for (const pull of [null, "7", { ...PULL, headSha: "" }, { ...PULL, repo: { owner: "a" } }]) {
+      expect(stored(pull)).toMatchObject({ text: "look" });
+      expect(stored(pull)).not.toHaveProperty("pull");
+    }
+  });
+});
+
+describe("waiting for a new-thread draft to be stored (ADR-270)", () => {
+  const SLOT = { scope: "new-thread", host: "host_a", target: "~/code" } as const;
+  /** A storage that refuses writes while `full`. */
+  function fillable() {
+    const storage = memoryStorage();
+    const state = { full: true };
+    storage.setItem = vi.fn((key: string, value: string) => {
+      if (state.full) throw new Error("QuotaExceededError");
+      storage.data.set(key, value);
+    });
+    return { storage, state };
+  }
+  function kept(store: ReturnType<typeof createDraftStore>, text: string) {
+    const revision = store.writeNewThreadDraft("host_a", "~/code", text);
+    if (!revision) throw new Error("no revision");
+    const settled = vi.fn();
+    void store.slots.kept(SLOT, revision).then(settled);
+    return settled;
+  }
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+  it("settles at once when it is, though the debounce had not run", async () => {
+    const storage = memoryStorage();
+    const settled = kept(createDraftStore(storage), "shared");
+    await tick();
+    expect(settled).toHaveBeenCalledOnce();
+    expect(createDraftStore(storage).readNewThreadDraft("host_a", "~/code")).toBe("shared");
+  });
+
+  it("waits while storage is full, and settles with the write that lands", async () => {
+    const { storage, state } = fillable();
+    const store = createDraftStore(storage);
+    const settled = kept(store, "shared");
+    store.flush();
+    await tick();
+    expect(store.readNewThreadDraft("host_a", "~/code")).toBe("shared");
+    expect(settled).not.toHaveBeenCalled();
+    // An app killed now has nothing of it.
+    expect(createDraftStore(storage).readNewThreadDraft("host_a", "~/code")).toBe("");
+
+    state.full = false;
+    store.writeNewThreadDraft("host_a", "~/code", "shared, and more");
+    store.flush();
+    await tick();
+    expect(settled).toHaveBeenCalledOnce();
+    expect(createDraftStore(storage).readNewThreadDraft("host_a", "~/code")).toBe(
+      "shared, and more",
+    );
+  });
+
+  it("never settles without a storage, until the person sent or emptied the draft", async () => {
+    const store = createDraftStore(null);
+    const settled = kept(store, "shared");
+    store.flush();
+    await tick();
+    expect(settled).not.toHaveBeenCalled();
+    store.clearNewThreadDraft("host_a", "~/code");
+    await tick();
+    expect(settled).toHaveBeenCalledOnce();
+  });
+
+  it("is not settled by what comes after words that left for a start", async () => {
+    const { storage, state } = fillable();
+    const store = createDraftStore(storage);
+    const settled = kept(store, "shared");
+    const sent = store.readNewThreadDraftRevision("host_a", "~/code");
+    const answered = store.slots.takeWaits(SLOT, sent);
+    store.clearNewThreadDraftIfRevision("host_a", "~/code", sent);
+    state.full = false;
+    store.writeNewThreadDraft("host_a", "~/code", "the next task");
+    store.flush();
+    store.clearNewThreadDraft("host_a", "~/code");
+    await tick();
+    expect(settled).not.toHaveBeenCalled();
+    answered();
+    answered();
+    await tick();
+    expect(settled).toHaveBeenCalledOnce();
+  });
+
+  it("leaves words that came after the start to their own draft", async () => {
+    const { storage, state } = fillable();
+    const store = createDraftStore(storage);
+    const first = kept(store, "first");
+    const sent = store.readNewThreadDraftRevision("host_a", "~/code");
+    const second = kept(store, "first\n\nsecond");
+    store.slots.takeWaits(SLOT, sent)();
+    await tick();
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).not.toHaveBeenCalled();
+    state.full = false;
+    store.flush();
+    await tick();
+    expect(second).toHaveBeenCalledOnce();
+  });
+
+  it("settles when the person empties the box and leaves its pull request", async () => {
+    const { storage } = fillable();
+    const store = createDraftStore(storage);
+    const settled = kept(store, "shared");
+    store.writeNewThreadDraft("host_a", "~/code", "", { pull: PULL });
+    await tick();
+    expect(settled).toHaveBeenCalledOnce();
+  });
+
+  it("is not settled by a send that another tab's text overtook", async () => {
+    const { storage, state } = fillable();
+    const store = createDraftStore(storage);
+    const settled = kept(store, "shared");
+    const sent = store.readNewThreadDraftRevision("host_a", "~/code");
+    storage.data.set(
+      draftStorageKey("new-thread", "host_a", "~/code"),
+      JSON.stringify({ text: "theirs", updatedAt: Date.now() + 1000, nonce: "other" }),
+    );
+    expect(store.clearNewThreadDraftIfRevision("host_a", "~/code", sent)).toBe(false);
+    state.full = false;
+    store.writeNewThreadDraft("host_a", "~/code", "mine again");
+    store.flush();
+    await tick();
+    expect(settled).not.toHaveBeenCalled();
+  });
+
+  it("knows whether a restart finds the words, the mode and the pull request as they are", () => {
+    const { storage, state } = fillable();
+    const store = createDraftStore(storage);
+    const draft = { text: "words", pickedMode: "plan" as const, pull: PULL };
+    store.slots.write(SLOT, draft);
+    expect(store.slots.isStored(SLOT, draft)).toBe(false);
+    state.full = false;
+    expect(store.slots.isStored(SLOT, draft)).toBe(true);
+    for (const other of [
+      { ...draft, text: "others" },
+      { ...draft, pickedMode: undefined },
+      { text: "words", pickedMode: "plan" as const },
+      { ...draft, pull: { ...PULL, headSha: "another" } },
+      { text: "" },
+    ]) {
+      expect(store.slots.isStored(SLOT, other as typeof draft)).toBe(false);
+    }
+    const nowhere = createDraftStore(null);
+    nowhere.slots.write(SLOT, draft);
+    expect(nowhere.slots.isStored(SLOT, draft)).toBe(false);
+  });
+
+  it("does not take a missing pull request without words for a stored one", () => {
+    const { storage, state } = fillable();
+    const store = createDraftStore(storage);
+    expect(store.slots.isStored(SLOT, { text: "" })).toBe(true);
+    for (const draft of [
+      { text: "", pull: PULL },
+      { text: "", pickedMode: "plan" as const },
+    ]) {
+      state.full = true;
+      store.slots.write(SLOT, draft);
+      expect(store.slots.isStored(SLOT, draft)).toBe(false);
+      state.full = false;
+      expect(store.slots.isStored(SLOT, draft)).toBe(true);
+      expect(createDraftStore(storage).slots.read(SLOT)).toMatchObject(draft);
+    }
+  });
+
+  it("never settles when another tab's newer text took its place", async () => {
+    const { storage, state } = fillable();
+    const store = createDraftStore(storage);
+    const settled = kept(store, "shared");
+    state.full = false;
+    const key = draftStorageKey("new-thread", "host_a", "~/code");
+    storage.data.set(
+      key,
+      JSON.stringify({ text: "theirs", updatedAt: Date.now() + 1000, nonce: "other" }),
+    );
+    store.flush();
+    await tick();
+    expect(store.readNewThreadDraft("host_a", "~/code")).toBe("theirs");
+    expect(settled).not.toHaveBeenCalled();
+  });
+});
 
 describe("draft store", () => {
   beforeEach(() => {
@@ -258,6 +476,45 @@ describe("draft store", () => {
     expect(changes[0]?.revision).toEqual({ updatedAt: 9, nonce: "tab-b" });
   });
 
+  it("knows whether a slot is as this tab last loaded or wrote it, and changes nothing", () => {
+    const storage = memoryStorage();
+    const tabA = createDraftStore(storage, { now: () => 5, nonce: "tab-a" });
+    // The same millisecond: only what is stored tells the two apart.
+    const tabB = createDraftStore(storage, { now: () => 5, nonce: "tab-b" });
+    const slot = { scope: "new-thread", host: "host_a", target: "~/p" } as const;
+    const key = "rein.draft.v2.new-thread.host_a.~%2Fp";
+    tabA.readNewThreadDraftEntry("host_a", "~/p");
+    expect(tabA.slots.isAsLoaded(slot)).toBe(true);
+    tabA.writeNewThreadDraft("host_a", "~/p", "waits");
+    expect(tabA.slots.isAsLoaded(slot)).toBe(true);
+    tabB.writeNewThreadDraft("host_a", "~/p", "theirs");
+    tabB.flush();
+    const raw = storage.getItem(key);
+    expect(tabA.slots.isAsLoaded(slot)).toBe(false);
+    // Neither a plain read nor the event takes it over.
+    tabA.slots.read(slot);
+    tabA.applyStorageEvent(key, raw);
+    expect(tabA.slots.isAsLoaded(slot)).toBe(false);
+    expect(storage.getItem(key)).toBe(raw);
+    // Opened again, or written over by typing, it is this tab's draft.
+    tabA.flush();
+    tabA.readNewThreadDraftEntry("host_a", "~/p");
+    expect(tabA.slots.isAsLoaded(slot)).toBe(true);
+  });
+
+  it("takes the older words out with those that a full storage refused", () => {
+    const storage = memoryStorage();
+    const store = createDraftStore(storage);
+    store.writeThreadDraft("host_a", "thread_1", "stored");
+    store.flush();
+    storage.setItem = () => {
+      throw new DOMException("full", "QuotaExceededError");
+    };
+    const revision = store.writeThreadDraft("host_a", "thread_1", "stored, and more");
+    expect(store.clearThreadDraftIfRevision("host_a", "thread_1", revision)).toBe(true);
+    expect(store.readThreadDraft("host_a", "thread_1")).toBe("");
+  });
+
   it("reads the text and its revision together", () => {
     const storage = memoryStorage();
     const store = createDraftStore(storage, { now: () => 42, nonce: "tab-a" });
@@ -354,7 +611,8 @@ describe("draft store", () => {
     expect(data.has(key)).toBe(true);
 
     // Another tab saves newer text before the removal can be retried.
-    data.set(key, JSON.stringify({ text: "newer", updatedAt: 9_999_999_999, nonce: "tab-b" }));
+    const updatedAt = (revision?.updatedAt ?? 0) + 1;
+    data.set(key, JSON.stringify({ text: "newer", updatedAt, nonce: "tab-b" }));
     failRemove = false;
     store.flush();
 

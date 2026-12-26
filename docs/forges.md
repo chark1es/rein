@@ -20,9 +20,12 @@ in [additional-forges.md](additional-forges.md).
 | Bitbucket Cloud | `bitbucket.org` | no (Data Center is [a forge of its own](additional-forges.md#bitbucket-data-center)) | `https://api.bitbucket.org/2.0` |
 | Azure DevOps Services | `dev.azure.com`, `<org>.visualstudio.com` | no (Azure DevOps Server unsupported) | `https://dev.azure.com/<org>/<project>/_apis/git/repositories/<repo>` |
 
-GitHub uses REST for lists, detail, diffs, comments and checks, and GraphQL only
-for `reviewThreads` because the REST review-comment endpoint does not expose
-resolution state. The client falls back to grouping REST review comments
+GitHub uses REST for lists, detail, diffs, comments and checks. GraphQL answers
+what REST leaves out: how the review and the checks of each listed PR stand
+(and a search result's branches), in one query per list page, and
+`reviewThreads`, because the REST review-comment endpoint does not expose
+resolution state. When the list query is refused or fails, the rows stay as
+REST gave them. For review threads the client falls back to grouping REST review comments
 by reply chain only for HTTP 401, 403 or 404, or when GitHub supplies no thread
 data and all GraphQL errors are `FORBIDDEN`, `NOT_FOUND` or `INSUFFICIENT_SCOPES`.
 REST marks all threads unresolved. Other errors, including `RATE_LIMITED` in
@@ -42,10 +45,12 @@ omitted one) is incomplete too; a partial sum would be a wrong number, so the
 totals stay unknown and the UI and the agent handoff say so.
 
 Gitea and Forgejo share one client. Forgejo is API-compatible for everything the
-PR view needs. Two differences are handled explicitly:
+PR view needs. Three differences are handled explicitly:
 
-- review comments have no resolved flag, so threads are reconstructed from a
-  review's comment list and reported unresolved;
+- the API has no review threads, so each inline comment is a thread of its own,
+  with its own file, line and side, resolved when the server names a `resolver`;
+- `mergeable: false` also means a draft or a check still running on the server,
+  so it reads as unknown and never as a conflict;
 - there is no nested-reply endpoint, so a reply is posted as a general PR
   comment. `capabilities().nested_replies` is `false`, and the UI can say so.
 
@@ -187,6 +192,9 @@ owner, repository and base URL. It understands:
 
 ```
 git@github.com:owner/repo.git
+git@github.com-work:owner/repo.git
+ssh://git@ssh.github.com:443/owner/repo.git
+ssh://git@altssh.gitlab.com:443/group/repo.git
 ssh://git@gitlab.example.com/group/subgroup/repo.git
 https://user:token@gitea.example.com/owner/repo.git
 git://codeberg.org/owner/repo
@@ -211,8 +219,13 @@ of the name (`release%20notes` becomes `release%2520notes`). Every other forge
 keeps its long-standing lenient path handling: a double slash such as
 `https://gitlab.com/team//repo.git` resolves like `team/repo`.
 
-Unknown hosts are never guessed, because an ssh alias such as `work` could send a
-token to the wrong server. Declare custom hosts in
+An ssh alias named after a well-known host plus a suffix (`github.com-work`, the
+usual setup for two accounts) is that host. This applies to ssh remotes only, and
+only while the suffix has no dot, so it cannot be a real host name; the token
+still goes nowhere but to the forge the alias is named after.
+
+Any other unknown host is never guessed, because an ssh alias such as `work`
+could send a token to the wrong server. Declare custom hosts in
 `<data-dir>/forge-hosts.json`:
 
 ```json
@@ -235,10 +248,13 @@ segment (`https://dev.azure.com/acme`,
 `azure_devops` host may only be declared for the cloud services; Azure DevOps
 Server is rejected when the host file is read because its API differs, and a
 Bitbucket server is declared as
-[`bitbucket_data_center`](additional-forges.md#bitbucket-data-center). The well-known hosts
-`github.com`, `gitlab.com`, `codeberg.org`, `gitea.com`, `bitbucket.org`,
-`ssh.bitbucket.org`, `dev.azure.com` and `ssh.dev.azure.com` are preloaded and
-can be overridden, and every `<org>.visualstudio.com` host is recognised as
+[`bitbucket_data_center`](additional-forges.md#bitbucket-data-center). A file rein cannot read as
+a whole (a typo, a missing `base_url`) is ignored with a warning in the log, so
+only the well-known hosts apply until you correct it and restart rein; rein
+never changes the file. The well-known hosts
+`github.com`, `ssh.github.com`, `gitlab.com`, `altssh.gitlab.com`,
+`codeberg.org`, `gitea.com`, `bitbucket.org`, `ssh.bitbucket.org`,
+`dev.azure.com` and `ssh.dev.azure.com` are preloaded and can be overridden, and every `<org>.visualstudio.com` host is recognised as
 Azure DevOps.
 
 The data directory is `$REIN_DATA_DIR`, or the platform default
@@ -277,6 +293,7 @@ read-only.
 | Forge | Scopes |
 | --- | --- |
 | GitHub (fine-grained token, read-only PR checks) | Checks: read, Commit statuses: read, Pull requests: read |
+| GitHub (fine-grained token, acting on PRs) | the three above, Pull requests: write, Contents: write (merging) |
 | GitHub (classic token, private repos) | `repo`, `read:user` |
 | GitHub (classic token, public repos only) | `public_repo`, `read:user` |
 | GitLab | `api` (or `read_api` + `read_user` for a read-only account) |
@@ -293,7 +310,7 @@ read permissions is missing, the Checks tab and badge show an error. On a
 classic token, `repo` covers check runs and commit statuses.
 
 A read-only account cannot use
-`ForgeReply`, `ForgeComment` or `ForgeOpenPr`; the forge will return 403 and the
+`ForgeReply`, `ForgeComment`, `ForgeOpenPr` or `ForgeActOnPr`; the forge will return 403 and the
 daemon reports it as an auth error instead of retrying.
 
 Bitbucket API tokens are sent as HTTP Basic with the Atlassian account email as
@@ -389,7 +406,13 @@ Issues page then offers no Jira.
 | --- | --- | --- | --- | --- | --- | --- |
 | OAuth device flow | yes | no | no | no | no | no |
 | Review threads | yes | yes | yes | yes | yes | yes |
-| Resolve threads | yes | yes | no | no | no (read only) | no (read only) |
+| Resolve threads | yes | yes | no | no | yes | yes |
+| Merge | yes | yes | yes | yes | yes | yes |
+| Approve | yes | yes | yes | yes | yes | yes |
+| Request changes | yes | no | yes | yes | yes | yes |
+| Close | yes | yes | yes | yes | yes (final) | yes |
+| Reopen | yes | yes | yes | yes | no | yes |
+| Start a thread on a fork's PR | yes | yes | yes | yes | no | no |
 | Nested replies | yes | yes | no | no | yes | yes |
 | Inline review comments | yes | yes | yes | yes | yes | yes |
 | Checks / statuses | yes | yes (pipelines/jobs) | yes | yes | yes (build statuses) | yes (statuses + policies) |
@@ -436,7 +459,10 @@ the provider's own query where it has one: GitHub's issue search, GitLab's
 parameters (the login is read from `/user`), and Azure Boards' WIQL `@Me`
 clauses. On GitHub every involvement search also carries `is:open`, the way
 Assigned already did, so "Opened by me" and "Mentioning me" answer the same
-kind of question rather than mixing in closed issues. A tracker that cannot
+kind of question rather than mixing in closed issues. GitHub's plain issue
+collection mixes in pull requests: when they crowd the first page, the list is
+read from the issue search instead, and from further pages of the collection
+when search is refused or rate limited. A tracker that cannot
 support a filter or action does not advertise
 it: the page hides the Mentions tab, the labels editor and the close-reason
 picker rather than sending a request the tracker will refuse. The search box
@@ -452,7 +478,13 @@ project whose repository no connected account serves is named in the page
 when the account list itself failed to load, the page shows that error and says
 nothing about matching accounts. Bitbucket projects get only their own note.
 Saving an edit refreshes the list behind the open issue but keeps the pane
-mounted, so a comment draft typed before the edit is still there.
+mounted, and only the saved field takes the tracker's answer: an unsaved edit of
+another field stays.
+
+A comment or reply that was not posted is kept on this device, for issues and
+pull requests alike, by account and place, for 30 days. It is there again after
+a look at something else or a restart, and gone once it is posted or its account
+is removed.
 
 Bitbucket Cloud exposes no issues: Atlassian removed its native issue tracker
 API in August 2026, so its capability row is false, a request answers
@@ -771,9 +803,13 @@ date, link) for the Commits tab; forges that answer newest first are reversed.
 ## Pull request actions
 
 `ForgeGetPrLifecycle` answers what the account can do to one pull request now,
-and `ForgeActOnPr` does it. Neither says anything about a forge in general: the
+and `ForgeApplyPrLifecycle` does it. Neither says anything about a forge in general: the
 answer depends on the account, the repository's settings and the pull request's
 state, so it is read from the forge each time and never cached by the daemon.
+
+When the side panel supports [acting on a pull request](#acting-on-a-pull-request),
+it offers merge, close, reopen and mark ready. The header offers the other actions.
+Without side panel support the header offers all available actions.
 
 `ForgePrLifecycle.actions` names every action that works now and no other, and
 the PR page draws only those. When the account may merge but the pull request is
@@ -944,7 +980,7 @@ list, search and filters under a name, without a repository (`rein.pr-views.v1`,
 **Row actions.** Rows offer **Close** and a menu (ready, draft, reopen, close) where the daemon
 announces `pull_request_actions`. Drag from a row's Close button to pick a run of rows, or hold
 Shift and press the arrow keys on it; Escape cancels. A dialog lists every pull request before any
-closes. They then close one at a time through `ForgeActOnPr` with the account the page uses. A
+closes. They then close one at a time through `ForgeApplyPrLifecycle` with the account the page uses. A
 refusal stays on its own row and the rest continue. When a close reports an error, the pull request
 is read again, and one that is closed counts as done.
 
@@ -1116,6 +1152,10 @@ daemon:
 - `ForgeListPrs { repo, filter, page }` — `open`, `mine`,
   `review_requested` or `by_branch`; every forge lists open (Bitbucket) or
   active (Azure DevOps) PRs only, because the filter has no lifecycle selector.
+  A row's review and check state come with the list on GitHub, its review
+  state also on Bitbucket and Azure DevOps. Where the list cannot tell, the row
+  says nothing: `review: "pending"` in a row means unknown, so it is not shown
+  and `list_forge_pull_requests` leaves it out.
   Bitbucket applies author, reviewer and source-branch filters with the
   documented server-side `q=` language, so a page maps one to one onto a
   server page and later pages never repeat earlier rows
@@ -1125,7 +1165,7 @@ daemon:
   (path/line/side/resolved) and reviews
 - `ForgeListChecks { repo, number }`
 - `ForgeGetPrLifecycle { repo, number }` and
-  `ForgeActOnPr { repo, number, expected_head, action }`; see
+  `ForgeApplyPrLifecycle { repo, number, expected_head, action }`; see
   [Pull request actions](#pull-request-actions)
 - `ForgeGetPrReviewTools { repo, number }`,
   `ForgeListPrChoices { repo, number, kind, query }` and
@@ -1138,15 +1178,18 @@ daemon:
 - `ForgeListPrArtifacts { repo, number, revision }`,
   `ForgeOpenPrArtifact { repo, number, revision, artifact_id }` and
   `ForgeReadPrArtifact { …, path, offset }`; see [CI artifacts](#ci-artifacts)
+- `ForgePrActions { repo, number }`, `ForgeActOnPr { repo, number, head_sha, action }` and
+  `StartOnPullRequest { repo, number, head_sha, thread }` — see
+  [Acting on a pull request](#acting-on-a-pull-request)
 - `ForgeReply { repo, number, thread_id, comment_id, body }`
 - `ForgeComment { repo, number, body }`
 - `ForgeOpenPr { thread_id, title, body, base }` — the daemon detects the
   workspace remote, pushes the thread branch when the remote does not have it,
-  then opens the PR. With `draft`, read `summary.draft` on the answer: a forge
+  then opens the PR. A `repo` with no matching workspace remote is refused before anything is pushed. With `draft`, read `summary.draft` on the answer: a forge
   that opens and drafts in two steps can finish only the first. The PR exists
   then, so it is a success, linked and audited as the open PR it is; never send
   the request again
-- `ForgeHandPrToAgent { repo, number, thread_id?, target? }`
+- `ForgeHandPrToAgent { repo, number, thread_id?, target?, review_thread_id? }`
 
 The thread header's git button (see [git-actions.md](git-actions.md)) uses
 these and nothing else: `ForgeDetectRepo` for the repository (the first
@@ -1160,12 +1203,84 @@ changes or a chain finishes, never on a timer.
 threads (path, line, side, author, a bounded body), failing checks and diff
 stats, then either appends it to an existing thread and starts a turn, or
 creates a new thread when `target` is supplied. Bodies and thread counts are
-truncated so a huge PR cannot blow up the prompt.
+truncated so a huge PR cannot blow up the prompt. The prompt says that people on
+the forge wrote the title and the quoted text, not the user; the description and
+the comments are block quotes, so no line of them can pass for the user's. With `review_thread_id` the
+prompt is that one conversation and which PR it is on. The reviewers are listed
+with their latest verdict each: an approval after requested changes replaces
+them, a later comment does not.
+
+The Pull requests page only works with threads whose workspace has a remote for
+the chosen repository. A PR goes to the thread it is linked to, else to one on
+the PR's own branch; the person can pick any other thread of that repository,
+and none is assumed. **Open PR** offers the threads that are on another branch
+than the default one, and the base starts as the repository's default branch.
+Its dialog stays with the thread and branch it was opened from: when that thread
+changes branch or goes, Open waits until the person picks a thread again. The
+title, base and description are kept by repository and thread until the request
+is open, through a closed dialog, a failed open and a dropped connection.
 
 Writes (`reply`, `comment`, `open_pr`, pull request actions and discussion changes, and follow-up
 messages from `hand_pr_to_agent`) are appended to `<data-dir>/forge-audit.jsonl` with time,
 action, account, forge, repository, PR number and non-secret metadata. The file
-is local and append-only.
+is local and append-only. For an action on a pull request the metadata has the commit and the
+`outcome`: `done`, `refused`, `not_sent` (the forge was not reached), or `unknown` (it was sent and
+the answer was lost, so it may have gone through). `<data-dir>/remote-audit.jsonl` has the same
+for actions from another device, with that device.
+
+## Acting on a pull request
+
+A daemon whose `hello` reports `pr_actions` lets a person act on a pull request
+([ADR-266](decisions.md)). A paired device needs the `approve` scope. Agents have no tool for it.
+
+- **What is offered.** `ForgePrActions` answers which merge methods the repository and the base
+  branch's rules allow (the forge's default first) and, for each action, whether it is available or
+  why not: a missing permission or token scope, a draft, conflicts, a required check, another branch
+  rule, a branch behind its base, a merge queue. The page shows the reason as text. While GitHub is
+  still working out whether a pull request can merge, the page asks again every few seconds.
+- **What cannot be told beforehand.** GitHub does not say what a fine-grained token may do, and
+  Bitbucket says nothing about conflicts, checks or permissions. There the action is offered, and
+  the forge's own refusal is shown.
+- **The commit you saw.** Every action carries the head commit on screen. If new commits were pushed
+  since, nothing is sent and the page offers to show them. The forge checks the commit itself for a
+  merge (except on Bitbucket), for an approval on GitLab, and for a review on GitHub, Gitea and
+  Forgejo; for the rest rein reads the head right before it writes.
+- **Merging** asks for a second press, which says what it does. It counts after a short pause, so a double
+  click, a double tap or a held key never merges. rein refuses a merge the branch
+  rules block, also for an administrator, and never sends Azure DevOps' policy bypass.
+- **Reviews** take their text from the comment box. Requesting changes needs one. On GitLab,
+  Bitbucket and Azure DevOps the text is posted as a comment after the verdict.
+- **Closing on Bitbucket is final**, so it asks for a second press too.
+- **When the answer is lost**, the page says **State unknown** and offers nothing until it has read the pull
+  request again, which it also does by itself when the connection is back. You can leave the page while
+  something is on its way: it goes on, and cannot be sent twice.
+
+### Work on this PR
+
+**Work on this PR** opens the new-thread draft for the project that is a checkout of the repository.
+The thread starts in its own worktree, on a new branch at the commit you saw: `rein/pr-7`, or
+`rein/pr-7-2` when that name is taken (the prefix is the one in Settings → Worktrees). No local
+branch is reset or reused, even one named like the pull request's. The daemon fetches
+`refs/pull/N/head` (GitHub, Gitea, Forgejo), `refs/merge-requests/N/head` (GitLab) or the source
+branch (Bitbucket, Azure DevOps) with an explicit refspec, so a clone that fetches only some branches
+works. The agent gets your words, then the same context as **Hand PR to agent**, and the pull request
+is linked to the thread.
+
+The pull request is saved with the draft, like its text. It is still there after a reload or when you
+open that project's draft later, and it goes along to another computer, until you start the thread or
+press × beside it. A draft that is already there is never changed: **Work on this PR** puts it in the
+[stash](composer.md#prompt-stash) first (unless it is only the prompt this button wrote, or a pull request without words), and a draft you move to a
+computer that has one stays where it was. While that draft is starting, the button changes nothing and says so. If rein on the other computer is too old for this, the draft says so and does not start.
+
+The branch does not track the pull request. The agent is told to push to the pull request's own
+branch by name; the git button would push the new branch instead.
+
+A pull request from a fork is somebody else's code. Its checkout runs no git hook or filter, checks out no
+submodules, downloads no Git LFS files and runs no `rein.json` setup, now or when the worktree is restored
+later. The agent starts without the configuration the branch brings, and Antigravity and ACP agents, which
+cannot leave it out, do not start there. All of that lasts until you choose **Run setup…** in the thread's
+menu ([worktrees.md](worktrees.md#code-from-a-fork)). Bitbucket Cloud and Azure DevOps offer no ref for a
+fork's commits, so there a thread cannot start on one.
 
 ## Thread links and watching
 
@@ -1226,22 +1341,28 @@ since it can be reopened and merged.
   the draft field on GitHub, Bitbucket and Azure DevOps; GitLab and Gitea have no
   such field on their create endpoints, so a draft is a `Draft:` or `WIP:` title
   prefix there, and a title that already carries one is not prefixed twice.
+- A PR the agent opens from its own shell is linked too: a command that ran
+  `gh pr create`, `glab mr create` or `tea pr create` and printed the PR's URL
+  on a line of its own. The host must be known, an account must be able to read
+  the PR, and the command must not name that PR itself. The URL counts wherever
+  it stands in a long output. A read that fails is tried again after 5 seconds,
+  30 seconds and 2 minutes. One command links once, so a link you remove stays
+  removed. A subagent's PR is not linked.
 - `WatchPullRequest` / `UnwatchPullRequest` start and stop the watch for one
   linked PR.
 
-Watches live in daemon memory (links do not). While the thread is not settled,
+Watches run in daemon memory and are restored after a restart. While the thread is not settled,
 the daemon polls every two minutes and shares one read between every thread
 watching the same PR. It wakes the agent by appending a user-visible message
 that starts a turn, naming what changed and linking to the PR or comment:
 
 - a check fails;
-- every required check passes (skipped when the forge cannot say which checks
-  are required — GitHub without branch-rule access, a Gitea token that is not
-  an administrator);
-- every check reported so far passes and none is marked required. The message
-  says whether the forge marks none as required or cannot say, and never claims
-  that the requirements to merge are met. A re-run that passes again is not
-  news; a check that joins later, or passing after a failure, is;
+- the checks pass: every required one or, when the forge names none (no branch
+  rules, a token that cannot read them, Bitbucket), every reported one. A
+  required check that has not reported yet holds this back. A check that waits
+  for someone's approval does not, unless it is required, and is named in the
+  message. A pass is reported once per commit; a re-run that passes again is not
+  news, a check that joins later is;
 - a check or a workflow run waits for someone to approve or start it;
 - no check has reported on the newest commit for 15 minutes. Where nothing
   suggests that checks are coming (no required check is named, and none ran
@@ -1249,7 +1370,8 @@ that starts a turn, naming what changed and linking to the PR or comment:
 - the remaining checks finish after a failure was reported;
 - someone other than the linked account comments or reviews (including inline
   review comments), or changes the text of such a comment or review;
-- the branch starts to conflict;
+- the branch starts to conflict, or still does after a push. While the forge
+  works mergeability out again, a known conflict stays known;
 - the branch is behind its base and the forge refuses to merge it until it is
   rebased or updated. While it also conflicts, only the conflict is reported;
 - the merge queue (GitHub) or merge train (GitLab) drops the PR without merging
@@ -1273,8 +1395,8 @@ repeat them. The 15 minutes
 start with the watch's first read of a commit, wait while an approval is
 pending, and start over when the daemon restarts.
 
-An edit counts when the text a reader sees changed; HTML comments, spacing and
-ticked task boxes do not. Edits by a `[bot]` account to its own general comment
+A change to the visible text counts unless it looks like a small typo fix.
+HTML comments, spacing and ticked task boxes do not count. Edits by a `[bot]` account to its own general comment
 are a status display and are ignored, except from the two review bots below.
 
 Codex and CodeRabbit messages that only report progress do not wake the agent:
@@ -1285,18 +1407,33 @@ The result that replaces a notice is compared with what the agent last saw, and
 failed pre-merge checks listed under a notice are reported the first time.
 Inline comments and reviews are never filtered.
 
-Each event is reported once per watch, and re-watching starts a fresh baseline
-so old news is not repeated. Every watcher keeps its own snapshot and
+While a turn runs in the thread, or a resume after a usage limit is armed, only
+a merge or close is delivered. Other news waits, and arrives as one message about
+what has changed by the time the turn ends: a failure that was fixed meanwhile is
+never reported. Messages that wait for the person (after a Stop, a restart or an
+unclear delivery) do not hold news back: it joins a held queue behind them.
+
+The pull request's title, check names and comments stand in “ ” quotes that they
+cannot close, and the message ends by saying that people on the pull request
+wrote them, not the user.
+
+The answer to `watch_pull_request` says how the checks stand at the start,
+because that is the baseline and will not be reported: "already passed", which
+ones failed, how many run, what awaits approval, whether the branch is behind, or that the PR is already merged and is not watched.
+
+Each event is reported once per watch. Watching again repeats nothing and drops
+nothing: what the tool's answer says (checks, conflicts, merged or closed) counts
+as told, while a review or comment the agent has not heard still arrives when its
+turn ends. Watching again from the linked-items panel tells the agent nothing, so
+all its news stays. Only unwatching first starts from zero. Every watcher keeps its own snapshot and
 seen-failure state: a second thread watching the same PR, or a thread watching
 again, never replaces another watcher's baseline, so it can neither hide a
 change that watcher has not heard nor repeat one it has. A new watch starts
 from the current snapshot, and it never clears a rate-limit pause the poller
 recorded for that PR. While that pause is in effect a watch request spends no
-requests: the first poll after the pause takes the baseline. A re-watch is a
-fresh watch: changes that happened during a rate-limit pause before it are not
-replayed, and the watcher's seen-failure and comment-only state start again. A
-re-watch read that a poll overtakes is discarded, so a body from before a
-failure can never move the baseline back and cause the same failure to be
+requests: the first poll after the pause takes a new watch's baseline, and tells
+a thread that watched before what changed since its last message. A re-watch read
+that a poll overtakes is discarded, so a body from before a failure can never move the baseline back and cause the same failure to be
 reported twice; a poll read that a re-watch overtakes is discarded too, so a
 stale failing body cannot re-report a failure the re-watch already moved past.
 Every watcher generation is drawn from one service-wide counter that never
@@ -1311,16 +1448,19 @@ being delivered, the new watch stays. A failure wake fires only for a failing
 check that was not already failing in that watcher's previous snapshot, so a
 re-run that passed and left other checks failing is not reported as a new
 failure. A watch ends after ten wakes in a row that brought only comments or
-reviews, after eight failed reads in a row, or when the thread is settled or
-archived. A tenth comment-only wake that cannot be delivered is retried like a
+reviews, after eight reads in a row that the forge refused (a rejected token, no
+access, no such PR), or when the thread is settled or archived. Refused reads
+end it with a message that says why. An outage never ends a watch: while the
+forge cannot be reached or answers with a server error, reads are spaced out to
+about ten minutes, and the first good one reports what changed. A tenth comment-only wake that cannot be delivered is retried like a
 terminal one rather than dropped. A rate limit only pauses the watch until the
 forge's `retry-after` (or two minutes when it does not say); it is not a failed
 read.
 
 The PR, its checks and the extra signals are separate requests that each name
 the head commit they saw. When a push lands between them, the watch reads all of
-them again, up to three times, and then counts one failed read, so one commit's
-checks are never reported for another.
+them again, up to three times. If the commit keeps changing the watch treats
+this as an outage and tries again later. It never reports one commit's checks for another.
 
 A failed check read (see "Checks, logs, re-run and commits") is a failed read:
 the watcher keeps its baseline, so a partial list can neither wake "the
@@ -1334,11 +1474,13 @@ The watch reads the forge through the service's read paths without asking the
 that show a PR; a watch has its own two-minute poll and leaves no entry behind
 when the watch or the link goes away.
 
-A wake the daemon cannot deliver — the thread is busy, the daemon is shutting
-down — keeps that watcher's previous snapshot, and the next poll recomputes the
-same events and tries again. A terminal watch stays until its wake is
-delivered. Failed wakes are bounded like failed reads: after eight in a row the
-watch ends.
+A wake the daemon cannot deliver (it is shutting down, for example) keeps that
+watcher's previous snapshot, and the next poll recomputes the same events and
+tries again, also when the thread watched the PR again meanwhile. A snapshot is
+stored only while news waits for the thread, so a restart brings that news; every
+other watch starts from its first read after the restart. A terminal watch stays
+until its wake is delivered. Failed wakes are bounded like refused reads: after
+eight in a row the watch ends.
 
 Comments and reviews from the linked account itself never wake the agent. That
 needs the account's login, which some credentials do not report (a Bitbucket
@@ -1348,6 +1490,14 @@ instead of treating every author as someone else, and
 `ThreadPullRequest.watch_notice` says so beside the watch state in the
 linked-items panel. The other triggers (checks, conflicts, merge and close)
 still apply.
+
+Azure DevOps numbers comments within their thread, so rein's id for one is
+`<thread>:<comment>` there. A read that fails is never taken for an empty list, on
+any forge: the watch would report everything on it as new after the next good read.
+Only a first page answered 403 or 404 means that this token has no such list.
+What a list or a detail only adds (review and check state of the rows, reviewers,
+line counts, linked pull requests) gets 3 seconds; after that the answer goes out
+without it.
 
 Because the thread list is a client concern, watch changes do not add a
 journaled event. The badge re-reads `ListThreadPullRequests` when its panel

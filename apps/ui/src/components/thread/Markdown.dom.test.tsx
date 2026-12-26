@@ -147,3 +147,22 @@ describe("forge HTML", () => {
     expect(container.querySelector("details")).toBeNull();
   });
 });
+
+describe("a table", () => {
+  const TABLE = "| Name | Value |\n| --- | --- |\n| a | 1 |";
+
+  it("scrolls in a named region the keyboard reaches, in a reply and in a forge body", () => {
+    const reply = render(TABLE, true);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    act(() => root.render(<ForgeMarkdown text={TABLE} />));
+    roots.push(root);
+    for (const place of [reply, container]) {
+      const region = place.querySelector<HTMLElement>(".stream-prose > .md-table");
+      expect(region?.tabIndex).toBe(0);
+      expect(region?.getAttribute("aria-label")).toBe("Table");
+      expect(region?.querySelectorAll("table td")).toHaveLength(2);
+    }
+  });
+});

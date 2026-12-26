@@ -19,6 +19,7 @@ export type ServerStatusKind =
   | "unreachable"
   | "sharedFrom"
   | "needsCredential"
+  | "signIn"
   | McpServerStatusKind;
 
 export function serverStatus(
@@ -40,6 +41,7 @@ export function serverStatus(
       ? status("unreachable", "danger")
       : status(ownerName ? "sharedFrom" : "remote", "off");
   }
+  if (server.sign_in === "needed") return status("signIn", "warn");
   if (needsCredential(server)) return status("needsCredential", "warn");
   switch (server.status) {
     case "ready":

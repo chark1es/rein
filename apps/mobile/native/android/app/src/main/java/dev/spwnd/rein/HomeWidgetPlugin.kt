@@ -15,7 +15,7 @@ internal class HomeWidgetsSyncArgs {
   var snapshot: String = ""
 }
 
-/** Stores the widgets agents keep and redraws the placed ones (ADR-260). */
+/** Stores the widgets agents keep and redraws the placed ones (ADR-276). */
 @TauriPlugin
 class HomeWidgetPlugin(private val activity: Activity) : Plugin(activity) {
   @Command

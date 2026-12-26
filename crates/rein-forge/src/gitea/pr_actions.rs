@@ -9,8 +9,8 @@
 //! a queue or approves held runs, so those are never offered.
 
 use rein_protocol::{
-    ForgeAutoMerge, ForgeMergeBlock, ForgeMergeMethod, ForgePrAction, ForgePrActionKind,
-    ForgePrActionOutcome, ForgePrLifecycle, ForgeRepoRef, ForgeUpdateMethod,
+    ForgeAutoMerge, ForgeLifecycleMergeMethod, ForgeMergeBlock, ForgePrActionKind,
+    ForgePrActionOutcome, ForgePrLifecycle, ForgePrLifecycleAction, ForgeRepoRef, ForgeUpdateMethod,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -133,10 +133,10 @@ impl GiteaClient {
         } else {
             None
         };
-        let merge_methods: Vec<ForgeMergeMethod> = [
-            ("allow_merge_commits", ForgeMergeMethod::Merge),
-            ("allow_squash_merge", ForgeMergeMethod::Squash),
-            ("allow_rebase", ForgeMergeMethod::Rebase),
+        let merge_methods: Vec<ForgeLifecycleMergeMethod> = [
+            ("allow_merge_commits", ForgeLifecycleMergeMethod::Merge),
+            ("allow_squash_merge", ForgeLifecycleMergeMethod::Squash),
+            ("allow_rebase", ForgeLifecycleMergeMethod::Rebase),
         ]
         .into_iter()
         .filter(|(key, _)| settings[*key].as_bool() == Some(true))
@@ -222,9 +222,9 @@ impl GiteaClient {
         );
 
         let default_merge_method = match settings["default_merge_style"].as_str() {
-            Some("merge") => Some(ForgeMergeMethod::Merge),
-            Some("squash") => Some(ForgeMergeMethod::Squash),
-            Some("rebase") => Some(ForgeMergeMethod::Rebase),
+            Some("merge") => Some(ForgeLifecycleMergeMethod::Merge),
+            Some("squash") => Some(ForgeLifecycleMergeMethod::Squash),
+            Some("rebase") => Some(ForgeLifecycleMergeMethod::Rebase),
             _ => None,
         }
         .filter(|method| merge_methods.contains(method));
@@ -256,7 +256,7 @@ impl GiteaClient {
         repo: &ForgeRepoRef,
         number: u32,
         expected: &str,
-        action: ForgePrAction,
+        action: ForgePrLifecycleAction,
     ) -> Result<ForgePrActionOutcome> {
         full_sha(expected)?;
         let Read { lifecycle, pull } = self.lifecycle(repo, number).await?;
@@ -265,10 +265,10 @@ impl GiteaClient {
         let url = self.pr_url(repo, number);
         let mut outcome = ForgePrActionOutcome::done(action.kind());
         match action {
-            ForgePrAction::Merge { method } => {
+            ForgePrLifecycleAction::Merge { method } => {
                 outcome.commit = self.merge_now(repo, number, head, method).await?;
             }
-            ForgePrAction::EnableAutoMerge {
+            ForgePrLifecycleAction::EnableAutoMerge {
                 method: Some(method),
             } => {
                 let body = json!({
@@ -279,30 +279,30 @@ impl GiteaClient {
                 self.merge_write(Method::POST, &format!("{url}/merge"), Some(&body))
                     .await?;
             }
-            ForgePrAction::DisableAutoMerge => {
+            ForgePrLifecycleAction::DisableAutoMerge => {
                 self.merge_write(Method::DELETE, &format!("{url}/merge"), None)
                     .await?;
             }
-            ForgePrAction::MarkReady => {
+            ForgePrLifecycleAction::MarkReady => {
                 let title = ready_title(&text(&pull, "title"), DRAFT_MARKERS)
                     .ok_or_else(|| ForgeError::Conflict("the title marks no draft".into()))?;
                 self.retitle(&url, &title, false).await?;
             }
-            ForgePrAction::ConvertToDraft => {
+            ForgePrLifecycleAction::ConvertToDraft => {
                 let title = draft_title(&text(&pull, "title"), "WIP: ", DRAFT_MARKERS);
                 self.retitle(&url, &title, true).await?;
             }
-            ForgePrAction::Close => {
+            ForgePrLifecycleAction::Close => {
                 self.http
                     .patch_json(&url, &json!({"state": "closed"}))
                     .await?;
             }
-            ForgePrAction::Reopen => {
+            ForgePrLifecycleAction::Reopen => {
                 self.http
                     .patch_json(&url, &json!({"state": "open"}))
                     .await?;
             }
-            ForgePrAction::UpdateBranch { method } => {
+            ForgePrLifecycleAction::UpdateBranch { method } => {
                 let style = match method {
                     ForgeUpdateMethod::Merge => "merge",
                     ForgeUpdateMethod::Rebase => "rebase",
@@ -311,12 +311,12 @@ impl GiteaClient {
                     .post_json(&format!("{url}/update?style={style}"), &json!({}))
                     .await?;
             }
-            ForgePrAction::DeleteBranch => self.delete_source(repo, &pull, head).await?,
-            ForgePrAction::EnableAutoMerge { method: None }
-            | ForgePrAction::JoinMergeQueue
-            | ForgePrAction::LeaveMergeQueue
-            | ForgePrAction::Revert
-            | ForgePrAction::ApproveWorkflows => {
+            ForgePrLifecycleAction::DeleteBranch => self.delete_source(repo, &pull, head).await?,
+            ForgePrLifecycleAction::EnableAutoMerge { method: None }
+            | ForgePrLifecycleAction::JoinMergeQueue
+            | ForgePrLifecycleAction::LeaveMergeQueue
+            | ForgePrLifecycleAction::Revert
+            | ForgePrLifecycleAction::ApproveWorkflows => {
                 return Err(ForgeError::Unsupported(format!(
                     "{} has no API for this",
                     self.kind().display_name()
@@ -331,7 +331,7 @@ impl GiteaClient {
         repo: &ForgeRepoRef,
         number: u32,
         head: &str,
-        method: ForgeMergeMethod,
+        method: ForgeLifecycleMergeMethod,
     ) -> Result<Option<String>> {
         let url = self.pr_url(repo, number);
         let body = json!({"Do": style(method), "head_commit_id": head});
@@ -340,7 +340,7 @@ impl GiteaClient {
             .await;
         let unconfirmed = match sent {
             Ok(_) => None,
-            Err(ForgeError::Network(message)) => Some(message),
+            Err(ForgeError::Unanswered(message)) => Some(message),
             Err(error) => return Err(error),
         };
         // The merge answers with an empty body, and a lost answer does not
@@ -351,7 +351,7 @@ impl GiteaClient {
                 Ok(optional_text(&now, "merge_commit_sha"))
             }
             (None, _) => Ok(None),
-            (Some(message), _) => Err(ForgeError::Network(format!(
+            (Some(message), _) => Err(ForgeError::Unanswered(format!(
                 "{message}; the merge was sent but not confirmed, so read the pull request \
                  before trying again"
             ))),
@@ -446,10 +446,10 @@ fn head_repo(repo: &ForgeRepoRef, pull: &Value) -> Option<ForgeRepoRef> {
 }
 
 /// The merge style's name in the API.
-fn style(method: ForgeMergeMethod) -> &'static str {
+fn style(method: ForgeLifecycleMergeMethod) -> &'static str {
     match method {
-        ForgeMergeMethod::Merge => "merge",
-        ForgeMergeMethod::Squash => "squash",
-        ForgeMergeMethod::Rebase => "rebase",
+        ForgeLifecycleMergeMethod::Merge => "merge",
+        ForgeLifecycleMergeMethod::Squash => "squash",
+        ForgeLifecycleMergeMethod::Rebase => "rebase",
     }
 }

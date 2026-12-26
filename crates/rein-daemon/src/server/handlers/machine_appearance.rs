@@ -46,7 +46,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             // Each frame carries the whole look, so the next one makes good a
             // missed one.
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |appearance, _last| {

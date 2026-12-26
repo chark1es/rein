@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HomeWidget, HomeWidgetsView } from "@/gen";
 
 /**
- * The widgets from a daemon's list to the phone's copy (ADR-260), with a
+ * The widgets from a daemon's list to the phone's copy (ADR-276), with a
  * fake store, fake connections and a fake phone shell. Each test loads the
  * modules afresh, since they keep what they heard in module state.
  */

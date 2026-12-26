@@ -1,4 +1,4 @@
-//! Holding a new thread's first turn until its worktree is set up (ADR-262).
+//! Holding a new thread's first turn until its worktree is set up (ADR-280).
 //!
 //! A `rein.json` step with `"async": false` must end before the agent starts.
 //! The thread itself is made at once, so it shows, can be stopped and

@@ -18,6 +18,7 @@ import { useRootFlag } from "@/hooks/use-root-flag";
 import { harnessLabel, threadHarnessLabel } from "@/lib/entities";
 import { formatList } from "@/lib/i18n";
 import { HARNESS_DEFAULT_MODEL } from "@/lib/models";
+import { useBackLayer } from "@/lib/platform/backStack";
 import { useApp } from "@/lib/store/appStore";
 import { activeThread } from "@/lib/thread-selection";
 import { threadModelChoices } from "@/lib/threadControls";
@@ -317,6 +318,7 @@ export function HarnessSwitchSheet({
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
   }, [onClose]);
+  useBackLayer(true, onClose);
 
   return (
     <>

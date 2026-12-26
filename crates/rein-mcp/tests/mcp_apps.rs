@@ -1008,7 +1008,7 @@ async fn a_peer_that_reads_the_moment_it_hears_reads_the_new_upstream() {
     assert_eq!(running.as_deref(), Some(committed.as_str()), "and it runs");
 }
 
-/// A built-in tool that shows a page by naming it in its result (ADR-270).
+/// A built-in tool that shows a page by naming it in its result (ADR-277).
 struct PageProvider;
 
 const PAGE: &str = "ui://rein/html/0001";

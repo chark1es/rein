@@ -21,7 +21,7 @@ import type {
 import type { ConnectionStatus, EventEnvelope } from "@/lib/client/types";
 import { hostEnabled, machineEnabled } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
-import { isSettled, isWorking } from "@/lib/inbox";
+import { isSettled, isSnoozed, isWorking } from "@/lib/inbox";
 
 import type { NotificationSettings } from "./settings";
 
@@ -285,6 +285,10 @@ export function finishedDraft(
   // hand while the thread is still working (possibly while the person pinned
   // it), and staying quiet would hide the one thing worth saying.
   if (transition === "done" && options.placedByUser) return null;
+  // The person put the thread away until later, and a finished turn does not
+  // bring it back. A failure raises its hand, so it still alerts.
+  if (transition === "done" && !isFailureStatus(options.lastTurn) && isSnoozed(next, Date.now()))
+    return null;
   if (!options.settings.finishedTurns) return null;
   // A routine list can outrun the event that explains the transition.
   if (!options.liveCompletion && !options.catchUp) return null;

@@ -13,6 +13,7 @@ import { useSyncExternalStore } from "react";
 
 import { renderedThreadOrder } from "@/features/threads/flow";
 import { routeThreadId } from "@/lib/inbox";
+import { pushBackLayer } from "@/lib/platform/backStack";
 import { routePath } from "@/lib/router";
 import { getState, store } from "@/lib/store/appStore";
 import {
@@ -60,8 +61,10 @@ function watch(): () => void {
     clearThreadSelection();
   };
   if (typeof window !== "undefined") window.addEventListener("keydown", onKey);
+  const offBack = pushBackLayer(clearThreadSelection);
   return () => {
     offRoute();
+    offBack();
     if (typeof window !== "undefined") window.removeEventListener("keydown", onKey);
   };
 }

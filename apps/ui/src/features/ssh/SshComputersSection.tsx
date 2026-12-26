@@ -1,6 +1,7 @@
 import { PlusIcon, TerminalSquareIcon } from "lucide-react";
 import { type FormEvent, useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { TwoStepNote, useTwoStep } from "@/components/common/twoStep";
 import type { SshComputer, SshFailureKind, SshForwardState } from "@/lib/platform/sshShell";
 import { isSshFailure, sshShell } from "@/lib/platform/sshShell";
 import { navigate, sliceFor, useApp } from "@/lib/store/appStore";
@@ -147,7 +148,8 @@ function PasswordForm({
 function Row({ computer }: { computer: SshComputer }) {
   const { t } = useTranslation(["ssh", "common"]);
   const status = useStatus(computer);
-  const [confirming, setConfirming] = useState(false);
+  const removal = useTwoStep<"remove">(computer.id);
+  const confirming = removal.armed !== null;
   const [busy, setBusy] = useState(false);
   const name = computer.label;
 
@@ -229,6 +231,8 @@ function Row({ computer }: { computer: SshComputer }) {
     }
   };
 
+  const askRemove = removal.button("remove", () => void remove());
+
   const again = async (password?: string) => {
     setBusy(true);
     closeSignIn();
@@ -262,41 +266,37 @@ function Row({ computer }: { computer: SshComputer }) {
           />
           <span>{status.text}</span>
         </div>
-        {confirming ? <p className="s q-ssh-confirm">{t("settings.removeBody")}</p> : null}
+        <TwoStepNote id={removal.noteId("remove")} className="s q-ssh-confirm">
+          {confirming ? t("settings.removeBody") : null}
+        </TwoStepNote>
       </div>
       <div className="ctl">
         {confirming ? (
+          <button
+            key="cancel"
+            type="button"
+            className="q-btn ghost sm"
+            disabled={busy}
+            {...removal.cancel}
+          >
+            {t("common:cancel")}
+          </button>
+        ) : null}
+        <button
+          key="remove"
+          type="button"
+          className={confirming ? "q-btn danger sm" : "q-btn ghost danger sm"}
+          disabled={busy}
+          {...askRemove}
+          onClick={(event) => {
+            closeSignIn();
+            askRemove.onClick(event);
+          }}
+        >
+          {confirming ? t("settings.removeConfirm", { name }) : t("settings.remove")}
+        </button>
+        {confirming ? null : (
           <>
-            <button
-              type="button"
-              className="q-btn ghost sm"
-              disabled={busy}
-              onClick={() => setConfirming(false)}
-            >
-              {t("common:cancel")}
-            </button>
-            <button
-              type="button"
-              className="q-btn danger sm"
-              disabled={busy}
-              onClick={() => void remove()}
-            >
-              {t("settings.removeConfirm", { name })}
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              type="button"
-              className="q-btn ghost danger sm"
-              disabled={busy}
-              onClick={() => {
-                closeSignIn();
-                setConfirming(true);
-              }}
-            >
-              {t("settings.remove")}
-            </button>
             {typeof forward === "object" ? (
               <button type="button" className="q-btn secondary sm" onClick={() => void reconnect()}>
                 {needsSignIn ? t("settings.tryKey") : t("settings.reconnect")}

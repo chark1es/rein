@@ -5,7 +5,7 @@ import android.util.AtomicFile
 import java.io.File
 import org.json.JSONObject
 
-/** One widget an agent keeps: text of a fixed shape (ADR-260). */
+/** One widget an agent keeps: text of a fixed shape (ADR-276). */
 internal data class HomeWidgetCard(
   val id: String,
   val title: String,

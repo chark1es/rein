@@ -31,6 +31,7 @@ import {
 } from "@/components/thread/ThreadSkeletons";
 import { closeSideChatAsk, openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { openMoveThread } from "@/features/threads/extras";
+import { askToRunSetup } from "@/features/worktrees/worktreeSetup";
 import {
   lazyPane,
   NewThreadView,
@@ -110,6 +111,12 @@ describe("screens moved out of the startup bundle", () => {
     fireEvent.keyDown(backdrop, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(trigger);
+
+    // Run setup… is in the row's menu too, with no pane of that thread open.
+    act(() => askToRunSetup("t_1"));
+    expect(screen.getByRole("dialog", { name: "Run this fork’s setup?" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
 
     act(() => openSideChatAsk("t_1"));
     expect(screen.getByRole("dialog", { name: "Ask a side question" })).toBeTruthy();

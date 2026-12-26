@@ -1,5 +1,5 @@
 //! The finished subagents a thread takes along when it moves to another
-//! computer (ADR-265).
+//! computer (ADR-279).
 //!
 //! A moved thread keeps what each child was asked, how it ended, what it
 //! reported, and where its branch was. They are read-only records: the child

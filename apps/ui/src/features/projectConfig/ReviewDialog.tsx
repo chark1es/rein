@@ -58,7 +58,7 @@ export async function approveProjectConfig(
       host: view.host,
       path: view.path,
       hash: view.hash,
-      // The review listed them, so the approval covers them (ADR-262).
+      // The review listed them, so the approval covers them (ADR-280).
       ...(view.config?.worktree_create || view.config?.worktree_remove
         ? { worktree_commands: true }
         : {}),
@@ -98,7 +98,7 @@ function Ignored({ warnings }: { warnings: ProjectConfigWarning[] }) {
   );
 }
 
-/** The file's own commands for making and removing worktrees (ADR-262). */
+/** The file's own commands for making and removing worktrees (ADR-280). */
 function WorktreeCommands({ view }: { view: ProjectConfigView }) {
   const { t } = useTranslation("thread");
   const commands = [

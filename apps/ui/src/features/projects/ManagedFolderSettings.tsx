@@ -118,6 +118,8 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
             disabled={disabled}
             placeholder={fallback}
             spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
             autoComplete="off"
             onChange={(event) => setTyped(event.target.value)}
             onKeyDown={(event) => {

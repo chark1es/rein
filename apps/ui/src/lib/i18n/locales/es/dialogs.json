@@ -139,6 +139,14 @@
       "retry": "Reintentar",
       "local": "Empezar desde la rama local"
     },
+    "pull": {
+      "note": "Empieza en #{{number}}, {{title}}",
+      "remove": "Empezar sin esta pull request",
+      "unsupported": "El rein de este ordenador es demasiado antiguo para empezar en una pull request. Actualízalo o empieza sin #{{number}}.",
+      "aside": "El borrador que había aquí está guardado aparte. Pulsa {{shortcut}} en un borrador vacío para recuperarlo.",
+      "notReplaced": "Este proyecto ya tiene un borrador y no se pudo guardar aparte. Inícialo o vacíalo y vuelve a elegir trabajar en este PR.",
+      "starting": "El borrador de este proyecto aún se está iniciando. Vuelve a elegir trabajar en este PR cuando termine."
+    },
     "chooser": {
       "title": "Nuevo hilo en…",
       "description": "Elige el proyecto del nuevo hilo, empieza un chat sin proyecto o añade un proyecto.",
@@ -162,7 +170,9 @@
     },
     "startedInBackground": "Se inició «{{title}}». Sigue redactando.",
     "backgroundStashed": "«{{title}}» no se inició, así que está guardado aparte en este borrador. Pulsa {{shortcut}} en un borrador vacío para recuperarlo.",
-    "backgroundAppended": "«{{title}}» no se inició. Lo guardado aparte está lleno, así que está debajo del texto de este borrador."
+    "backgroundReturned": "«{{title}}» no se inició, así que ha vuelto al borrador de su proyecto.",
+    "moveKept": "Aquí ya había un borrador, así que el tuyo se quedó en el otro ordenador.",
+    "filesStayed": "Los archivos no pasan de un ordenador a otro, así que siguen en el borrador del otro. Adjúntalos aquí de nuevo."
   },
   "git": {
     "failed": "La acción de git no terminó.",
@@ -200,7 +210,14 @@
     "commit": "Commit",
     "committing": "Haciendo commit…",
     "committed": "Commit {{commit}} hecho ({{subject}}).",
-    "pushed": "Push de {{branch}} a {{upstream}} hecho."
+    "pushed": "Push de {{branch}} a {{upstream}} hecho.",
+    "partlyStaged": "preparado en parte",
+    "tooManyToChoose": "Hay demasiados cambios para elegir archivos sueltos aquí.",
+    "noneChosen": "Elige al menos un archivo para el commit.",
+    "unchosen": "Estos archivos no se pueden incluir en un commit sin {{path}}: un archivo nuevo o una carpeta ocupa ahí el lugar de un archivo anterior. Marca todos los archivos, o desactiva «Incluir cambios sin preparar» y marca todos los preparados.",
+    "takesWhole_one": "{{count, number}} archivo elegido está preparado solo en parte. Un commit de archivos elegidos incluye todos sus cambios.",
+    "takesWhole_many": "{{count, number}} archivos elegidos están preparados solo en parte. Un commit de archivos elegidos incluye todos sus cambios.",
+    "takesWhole_other": "{{count, number}} archivos elegidos están preparados solo en parte. Un commit de archivos elegidos incluye todos sus cambios."
   },
   "pullRequest": {
     "title": "Crear pull request",
@@ -235,7 +252,8 @@
       "push": "Push",
       "pushPr": "Push y crear PR",
       "createPr": "Crear PR",
-      "viewPr": "Ver PR"
+      "viewPr": "Ver PR",
+      "pull": "Pull"
     },
     "actionInto": {
       "commitPushPr": "Commit, push y PR en {{repo}}",
@@ -246,6 +264,8 @@
       "generating_message": "Escribiendo el mensaje de commit…",
       "committing": "Haciendo commit…",
       "pushing": "Haciendo push…",
+      "pulling": "Haciendo pull…",
+      "creating_branch": "Creando la rama…",
       "generating_pr": "Escribiendo la pull request…",
       "opening_pr": "Abriendo la pull request…",
       "checking_pr": "Buscando una pull request abierta…"
@@ -266,6 +286,7 @@
     },
     "menu": {
       "commit": "Commit…",
+      "pull": "Pull",
       "push": "Push",
       "pr": "Crear pull request",
       "view_pr": "Ver pull request",
@@ -280,6 +301,8 @@
       "behind": "La rama va por detrás de su upstream; haz pull o rebase primero.",
       "noRemote": "No hay remoto al que hacer push.",
       "nothingToPush": "Nada que enviar.",
+      "nothingToPull": "Nada que traer.",
+      "diverged": "La rama y su upstream han divergido; haz rebase o merge primero.",
       "noForge": "No hay un remoto de forja compatible en este espacio de trabajo.",
       "noAccount": "Inicia sesión en {{forge}} en Ajustes → Forjas.",
       "forgeError": "La forja no respondió.",
@@ -293,7 +316,9 @@
     "failed": {
       "commit": "El commit falló",
       "push": "El push falló",
-      "pr": "No se pudo abrir la pull request"
+      "pr": "No se pudo abrir la pull request",
+      "pull": "El pull falló",
+      "branch": "No se pudo crear la rama"
     },
     "after": {
       "committedNotPushed": "Se hizo commit de {{commit}}; no se envió.",
@@ -307,9 +332,22 @@
       "body": "{{branch}} es la rama predeterminada del repositorio. Esto envía los cambios directamente, sin pull request.",
       "continue": "Push a {{branch}}",
       "bodyFork": "{{branch}} es la rama predeterminada de tu fork, {{repo}}. Esto envía los cambios directamente, sin pull request.",
-      "bodyUnknown": "rein no pudo confirmar cuál es la rama predeterminada de {{repo}}, así que {{branch}} podría serlo. Esto envía los cambios directamente, sin pull request."
+      "bodyUnknown": "rein no pudo confirmar cuál es la rama predeterminada de {{repo}}, así que {{branch}} podría serlo. Esto envía los cambios directamente, sin pull request.",
+      "newBranch": "Rama nueva",
+      "createBranch": "Crear rama y abrir PR",
+      "localCommits_one": "Tu commit sin enviar va con ella. {{branch}} en este equipo también lo conserva.",
+      "localCommits_many": "Tus {{count, number}} commits sin enviar van con ella. {{branch}} en este equipo también los conserva.",
+      "localCommits_other": "Tus {{count, number}} commits sin enviar van con ella. {{branch}} en este equipo también los conserva."
     },
-    "alreadyOpen": "{{ref}} ya está abierta."
+    "pulled": "Pull de {{branch}} desde {{upstream}} hecho.",
+    "editMessage": "Editar mensaje",
+    "alreadyOpen": "{{ref}} ya está abierta.",
+    "unfinished": {
+      "message": "«{{thread}}» necesita un mensaje de commit para continuar.",
+      "details": "«{{thread}}» necesita un título de pull request para continuar.",
+      "untitled": "Nuevo hilo",
+      "open": "Abrir hilo"
+    }
   },
   "guest": {
     "title": "Compartir con un invitado",
@@ -550,6 +588,10 @@
       "scanning": "Buscando servidores…",
       "nothingFound": "No se encontraron servidores nuevos.",
       "unreadable": "No se pudo leer la configuración de {{harness}}.",
+      "off": "Está desactivado allí, así que se importa desactivado.",
+      "reads": "Toma valores de variables de entorno: {{names}}",
+      "missing": "Sin definir en este equipo, así que se omiten: {{names}}",
+      "skipped": "No aparecen los de {{harness}} que usan WebSocket, porque rein no lo admite: {{names}}",
       "conflict": "Distinto en {{harnesses}}",
       "importFrom": "Importar {{name}} desde {{harnesses}}",
       "resolutionFor": "Resolución para {{name}} desde {{harnesses}}",

@@ -16,7 +16,7 @@ class HomeWidgetsSyncArgs: Decodable {
 }
 
 /// The app's side of the iPhone's widget and Live Activity (ADR-118), and of
-/// the widgets agents keep (ADR-260).
+/// the widgets agents keep (ADR-276).
 ///
 /// `glanceSync` writes the snapshot into the App Group the widget reads and
 /// asks WidgetKit to redraw, then starts, updates or ends the one Live
@@ -84,7 +84,7 @@ enum GlanceSupport {
     extensionPresent && GlanceStore.sharedDefaults() != nil
   }
 
-  /// Picking which of the agents' widgets to show needs iOS 17 (ADR-260).
+  /// Picking which of the agents' widgets to show needs iOS 17 (ADR-276).
   static var homeWidgets: Bool {
     guard #available(iOS 17.0, *) else { return false }
     return widgets

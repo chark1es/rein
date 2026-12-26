@@ -15,20 +15,12 @@ import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
 import { placesOf, shortPath, useProjectGroups, useProjects } from "@/features/projects/store";
 import { moveDraftAfterAdd, moveDraftTo, moveDraftToChat } from "@/features/threads/groups";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
-import { hostEnabled } from "@/lib/host-switch";
-import {
-  type AppState,
-  closeNewThreadChooser,
-  connectedMachines,
-  getState,
-  openAddProject,
-  sliceFor,
-  useApp,
-} from "@/lib/store/appStore";
-import { LOCAL_MACHINE, scopedHostId, splitThreadId } from "@/lib/store/machines";
+import { closeNewThreadChooser, getState, openAddProject, useApp } from "@/lib/store/appStore";
+import { LOCAL_MACHINE, splitThreadId } from "@/lib/store/machines";
 import { type ChooserRow, chooserProjects, chooserRows } from "./chooser";
 import { reportChooser, whilePicking } from "./chooserOutcome";
 import { beginAddThenThread } from "./continueAfterAdd";
+import { startableHosts } from "./startableHosts";
 
 /**
  * "New thread in…": the first step of a new thread, like T3 Code's command
@@ -308,21 +300,4 @@ export function useProjectChooser(
     /** The home folder of the computer `host` is on, to shorten paths. */
     home: (host: string) => lists[machineOf(host)]?.home,
   };
-}
-
-/**
- * The hosts a new thread can start on now, as the merged list names them:
- * each connected computer's own daemon host while it is online and not
- * switched off (`CreateThread` runs on the daemon's own host only).
- */
-function startableHosts(state: AppState): string[] {
-  // Before any computer is in front, the store's own fields are the only one.
-  const keys = state.focus === null ? [null] : connectedMachines(state);
-  return keys.flatMap((machine) => {
-    const slice = sliceFor(machine, state);
-    const own = slice?.localHostId;
-    const host = own ? slice.hosts[own] : undefined;
-    if (!own || !host?.online || !hostEnabled(host)) return [];
-    return [machine === null || machine === state.focus ? own : scopedHostId(machine, own)];
-  });
 }

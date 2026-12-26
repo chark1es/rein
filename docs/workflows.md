@@ -394,7 +394,7 @@ rotated the path or removed the webhook starts nothing.
 | Waiting for a signal | A `signal` step is waiting. |
 | Needs you | An `ask` step is waiting. It shows at the top of the page and in the run, and raises a desktop or browser notification when **Settings → Notifications → Approvals** is on. |
 | Done / Stopped | Every step finished, or a `stop` step ended it. |
-| Failed | A step failed or was interrupted. **Retry step** runs that step again and keeps every earlier result. |
+| Failed | A step failed or was interrupted. A failed agent step repeats the error its turn ended with, such as an expired sign-in. **Retry step** runs that step again and keeps every earlier result. |
 | Cancelled | You cancelled it: a running command and everything it started is ended, and an agent's turn is stopped. Its slot goes to the next run only once the turn has really ended; if the agent's turn will not stop, the run says so and rein keeps trying. A turn paused at a usage limit has its auto-resume cancelled. The runs it started are cancelled with it. |
 
 A run carries out the definition it started with, even if you edit or delete the file meanwhile;

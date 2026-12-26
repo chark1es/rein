@@ -1,4 +1,4 @@
-//! The document an agent's HTML becomes (ADR-270).
+//! The document an agent's HTML becomes (ADR-277).
 //!
 //! What the person sees in the thread and what the preflight draws are made
 //! here, from the same HTML, so a page that checks out also shows. The

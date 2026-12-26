@@ -14,7 +14,7 @@ use crate::forge::ForgeRepoRef;
 /// How a pull request's commits land on its base branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
-pub enum ForgeMergeMethod {
+pub enum ForgeLifecycleMergeMethod {
     /// A merge commit.
     Merge,
     /// One squashed commit.
@@ -90,17 +90,17 @@ impl ForgePrActionKind {
 /// One lifecycle action to perform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ForgePrAction {
+pub enum ForgePrLifecycleAction {
     /// Merge now.
     Merge {
         /// One of [`ForgePrLifecycle::merge_methods`].
-        method: ForgeMergeMethod,
+        method: ForgeLifecycleMergeMethod,
     },
     /// Merge once the requirements are met.
     EnableAutoMerge {
         /// One of [`ForgePrLifecycle::merge_methods`]. `None` where a merge
         /// queue decides it.
-        method: Option<ForgeMergeMethod>,
+        method: Option<ForgeLifecycleMergeMethod>,
     },
     /// Cancel a merge that waits for the requirements.
     DisableAutoMerge,
@@ -129,7 +129,7 @@ pub enum ForgePrAction {
     ApproveWorkflows,
 }
 
-impl ForgePrAction {
+impl ForgePrLifecycleAction {
     /// The action without its options.
     pub fn kind(self) -> ForgePrActionKind {
         match self {
@@ -176,7 +176,7 @@ pub enum ForgeMergeBlock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ForgeAutoMerge {
     /// How it will merge, when the forge says.
-    pub method: Option<ForgeMergeMethod>,
+    pub method: Option<ForgeLifecycleMergeMethod>,
 }
 
 /// The merge queue or merge train of the base branch.
@@ -200,9 +200,9 @@ pub struct ForgePrLifecycle {
     /// Every action that works now, and no other.
     pub actions: Vec<ForgePrActionKind>,
     /// Merge methods the repository allows.
-    pub merge_methods: Vec<ForgeMergeMethod>,
+    pub merge_methods: Vec<ForgeLifecycleMergeMethod>,
     /// The method to preselect: the repository's or the account's default.
-    pub default_merge_method: Option<ForgeMergeMethod>,
+    pub default_merge_method: Option<ForgeLifecycleMergeMethod>,
     /// Set when the account may merge but the pull request is not ready.
     pub merge_blocked: Option<ForgeMergeBlock>,
     /// Ways to bring the branch up to date.
@@ -258,28 +258,28 @@ mod tests {
     fn an_action_keeps_its_wire_shape() {
         for (action, wire) in [
             (
-                ForgePrAction::Merge {
-                    method: ForgeMergeMethod::Squash,
+                ForgePrLifecycleAction::Merge {
+                    method: ForgeLifecycleMergeMethod::Squash,
                 },
                 r#"{"type":"merge","method":"squash"}"#,
             ),
             (
-                ForgePrAction::EnableAutoMerge { method: None },
+                ForgePrLifecycleAction::EnableAutoMerge { method: None },
                 r#"{"type":"enable_auto_merge","method":null}"#,
             ),
             (
-                ForgePrAction::UpdateBranch {
+                ForgePrLifecycleAction::UpdateBranch {
                     method: ForgeUpdateMethod::Rebase,
                 },
                 r#"{"type":"update_branch","method":"rebase"}"#,
             ),
             (
-                ForgePrAction::LeaveMergeQueue,
+                ForgePrLifecycleAction::LeaveMergeQueue,
                 r#"{"type":"leave_merge_queue"}"#,
             ),
         ] {
             assert_eq!(serde_json::to_string(&action).unwrap(), wire);
-            assert_eq!(serde_json::from_str::<ForgePrAction>(wire).unwrap(), action);
+            assert_eq!(serde_json::from_str::<ForgePrLifecycleAction>(wire).unwrap(), action);
         }
     }
 }

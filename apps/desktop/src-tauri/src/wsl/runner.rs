@@ -90,7 +90,21 @@ pub struct HealthInfo {
     pub version: String,
     pub active_turns: u64,
     pub running_installs: Option<u64>,
+    /// Terminals whose shell still runs; `None` from a daemon that does not
+    /// say, and in a loopback proof.
+    pub open_terminals: Option<u64>,
     pub uptime_ms: u64,
+}
+
+impl HealthInfo {
+    /// Whether a restart nobody asked for would end nothing: no turn, no
+    /// install (an older daemon does not count them, so it never qualifies)
+    /// and no terminal, which only its tab's X closes (ADR-258).
+    pub fn is_idle(&self) -> bool {
+        self.active_turns == 0
+            && self.running_installs == Some(0)
+            && self.open_terminals.unwrap_or(0) == 0
+    }
 }
 
 /// Result of challenging `GET /loopback-proof?nonce=<hex>` on `127.0.0.1:<port>`
@@ -144,11 +158,13 @@ fn health_from_json(parsed: &serde_json::Value) -> Option<HealthInfo> {
     // A legacy daemon without an install count can serve connections, but
     // cannot prove that it is safe to interrupt an installation.
     let running_installs = parsed.get("running_installs").and_then(|v| v.as_u64());
+    let open_terminals = parsed.get("open_terminals").and_then(|v| v.as_u64());
     let uptime_ms = parsed.get("uptime_ms")?.as_u64()?;
     Some(HealthInfo {
         version,
         active_turns,
         running_installs,
+        open_terminals,
         uptime_ms,
     })
 }
@@ -900,6 +916,7 @@ mod tests {
                 version: "2.7.0".into(),
                 active_turns: 1,
                 running_installs: Some(2),
+                open_terminals: None,
                 uptime_ms: 4200,
             })
         );
@@ -910,6 +927,21 @@ mod tests {
             None
         );
         assert!(parse_healthz_response(&ok.replace("\"active_turns\":1,", "")).is_none());
+
+        let idle = ok
+            .replace("\"active_turns\":1,", "\"active_turns\":0,")
+            .replace("\"running_installs\":2,", "\"running_installs\":0,");
+        let is_idle = |raw: &str| parse_healthz_response(raw).unwrap().is_idle();
+        assert!(!is_idle(ok));
+        assert!(is_idle(&idle), "a daemon that does not count terminals");
+        let terminals = |count: u64| {
+            idle.replace(
+                "\"uptime_ms\"",
+                &format!("\"open_terminals\":{count},\"uptime_ms\""),
+            )
+        };
+        assert!(is_idle(&terminals(0)));
+        assert!(!is_idle(&terminals(1)), "a dev server runs in one");
         let wrong_service = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html>ok</html>";
         assert_eq!(parse_healthz_response(wrong_service), None);
 
@@ -937,6 +969,7 @@ mod tests {
                 version: "2.7.0".into(),
                 active_turns: 0,
                 running_installs: Some(0),
+                open_terminals: None,
                 uptime_ms: 500,
             })
         );

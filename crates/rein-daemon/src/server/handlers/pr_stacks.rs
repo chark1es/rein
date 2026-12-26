@@ -6,7 +6,9 @@
 //! when the connection closes, so a stack is never left half changed because
 //! someone closed the app.
 
-use rein_protocol::{ClientRequest, ForgeStackOutcome, ProtoError, ResponseBody};
+use rein_protocol::{
+    ClientRequest, ForgeStackOutcome, ForgeStackStepStatus, ProtoError, ResponseBody,
+};
 use serde_json::json;
 use tokio::task::JoinHandle;
 
@@ -93,12 +95,20 @@ pub(crate) async fn handle_deferred(
             base_branch,
             pins,
             method,
-        } => state
-            .forge
-            .merge_pr_stack(account_id.as_deref(), &repo, &base_branch, &pins, method)
-            .await
-            .map(|outcome| changed(repo.full_name(), "forge.stack_merged", outcome))
-            .map_err(ForgeServiceError::into_proto),
+        } => {
+            let outcome = state
+                .forge
+                .merge_pr_stack(account_id.as_deref(), &repo, &base_branch, &pins, method)
+                .await
+                .map_err(ForgeServiceError::into_proto)?;
+            for step in &outcome.steps {
+                if step.status == ForgeStackStepStatus::Done {
+                    super::pr_actions::note_state(state, account_id.as_deref(), &repo, step.number)
+                        .await;
+                }
+            }
+            Ok(changed(repo.full_name(), "forge.stack_merged", outcome))
+        }
         other => Err(crate::server::not_implemented(&other)),
     }
 }

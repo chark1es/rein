@@ -1,4 +1,4 @@
-//! ADR-261 on a real manager: a worktree start that chooses other project
+//! ADR-278 on a real manager: a worktree start that chooses other project
 //! folders makes every checkout or none.
 
 use rein_protocol::{

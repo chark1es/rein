@@ -91,7 +91,7 @@ fn baseline_heads(service: &PrLinkService) -> (Option<String>, String) {
         .prs
         .values()
         .flat_map(|watched| watched.watchers.values())
-        .find_map(|watch| watch.baseline.as_ref())
+        .find_map(|watch| watch.seen.baseline.as_ref())
         .expect("a baseline");
     (
         baseline.summary.head_sha.clone(),
@@ -247,6 +247,72 @@ async fn an_approval_that_waited_before_the_watch_is_told_once() {
     assert_eq!(messages(&sink).len(), 2);
 }
 
+/// The agent reads what waits in the answer to its own request, so the poll
+/// after it has nothing to add. The queue is not in that answer.
+#[tokio::test]
+async fn what_the_answer_to_a_watch_says_is_not_told_again() {
+    let (service, source, sink) = watching(|_| {}).await;
+    source.set(|state| {
+        state.signals.approvals = Some(vec![held("5", Some("staging"))]);
+        state.signals.rebase_required = Some(true);
+        state.signals.merge_queue = Some(removal(
+            "e1",
+            Utc::now() + TimeDelta::minutes(1),
+            Some("someone removed it"),
+        ));
+    });
+    let start = service
+        .watch_with_grant(&thread("th_signals"), &repo(), 7, None)
+        .await
+        .expect("watch again");
+    let text = start.text("rein/api#7");
+    assert!(
+        text.contains("Waiting for approval: “Deploy (deployment to staging)”"),
+        "{text}"
+    );
+    assert!(text.contains("It is behind “main”"), "{text}");
+
+    service.poll_once().await;
+    service.poll_once().await;
+    let told = messages(&sink);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("removed from the merge queue"), "{told:?}");
+    assert!(!told[0].contains("approve"), "{told:?}");
+    assert!(!told[0].contains("behind"), "{told:?}");
+}
+
+/// An older daemon stored what a waiting watch was told without a memory. Its
+/// comments are not new after the update, and what waited still arrives.
+#[test]
+fn a_baseline_stored_without_a_memory_is_read() {
+    let mut told = PrSnapshot {
+        summary: summary(ForgePrState::Open, "sha-1"),
+        mergeable: ForgeMergeable::Mergeable,
+        checks: checks("sha-1", Vec::new()),
+        comments: comments(vec![comment("1", "alice", "old")], Vec::new()),
+        signals: PrWatchSignals::default(),
+        memory: WatchMemory::default(),
+    };
+    let mut stored = serde_json::to_value(&told).expect("json");
+    let fields = stored.as_object_mut().expect("object");
+    assert!(fields.remove("memory").is_some());
+    let mut baseline: PrSnapshot = serde_json::from_value(stored).expect("an older row");
+    assert!(baseline.memory.is_unset());
+
+    baseline.memory = WatchMemory::start(&baseline, false, Utc::now());
+    told.comments
+        .comments
+        .push(comment("2", "alice", "still waits"));
+    let events = baseline
+        .memory
+        .advance(&told, "", false, Some("me"), Utc::now());
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(
+        &events[0],
+        WatchEvent::Comment { excerpt, .. } if excerpt == "still waits"
+    ));
+}
+
 #[tokio::test]
 async fn a_check_that_needs_an_action_wakes_on_any_forge() {
     // GitLab's blocking manual job has no run list; the check speaks.
@@ -340,7 +406,7 @@ async fn unmarked_checks_pass_once_until_one_joins_or_fails() {
     service.poll_once().await;
     let told = messages(&sink);
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains("All 2 checks reported so far passed"));
+    assert!(told[0].contains("All 2 checks passed"));
     assert!(told[0].contains("is unknown"));
 
     // A re-run that passes again is not news.
@@ -363,7 +429,7 @@ async fn unmarked_checks_pass_once_until_one_joins_or_fails() {
     let told = messages(&sink);
     assert_eq!(told.len(), 3, "{told:?}");
     assert!(told[1].contains("Checks failed"));
-    assert!(told[2].contains("The only check reported so far passed"));
+    assert!(told[2].contains("The one check passed"));
 }
 
 #[tokio::test]
@@ -388,7 +454,7 @@ async fn a_repository_without_required_checks_says_so() {
 }
 
 #[tokio::test]
-async fn nothing_passes_while_a_status_is_unknown_or_a_run_is_held() {
+async fn an_unknown_status_holds_a_pass_back_and_a_held_run_is_named_in_it() {
     let (service, source, sink) = watching(|_| {}).await;
     source.set(|state| {
         state.checks = checks(
@@ -412,7 +478,14 @@ async fn nothing_passes_while_a_status_is_unknown_or_a_run_is_held() {
     service.poll_once().await;
     let told = messages(&sink);
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(!told[0].contains("passed"), "{told:?}");
+    assert!(told[0].contains("The one check passed"), "{told:?}");
+    assert!(
+        told[0].contains("Waiting for approval: “Deploy” https://github.com/rein/api/actions/runs/5."),
+        "{told:?}"
+    );
+    assert!(!told[0].contains("waiting for someone"), "said once: {told:?}");
+    service.poll_once().await;
+    assert_eq!(messages(&sink).len(), 1);
 }
 
 // R013: no checks after a timeout.
@@ -484,7 +557,7 @@ async fn silence_names_required_checks_and_waits_for_an_approval() {
     service.poll_at(start + NO_CHECKS_AFTER * 4).await;
     let told = messages(&sink);
     assert_eq!(told.len(), 2, "{told:?}");
-    assert!(told[1].contains("The branch rules require: build."));
+    assert!(told[1].contains("The branch rules require: “build”."));
 }
 
 // R014: a rebase is not a conflict.
@@ -496,7 +569,7 @@ async fn a_required_base_update_at_watch_start_is_reported_once() {
     service.poll_once().await;
     let told = messages(&sink);
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains("behind main"));
+    assert!(told[0].contains("behind “main”"));
 }
 
 #[tokio::test]
@@ -511,7 +584,7 @@ async fn a_branch_behind_its_base_is_not_called_a_conflict() {
     service.poll_once().await;
     let told = messages(&sink);
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains("behind main"));
+    assert!(told[0].contains("behind “main”"));
     assert!(told[0].contains("not a merge conflict"));
 
     // Updated, then the base moves again.
@@ -539,7 +612,7 @@ async fn a_conflict_hides_the_rebase_until_it_is_solved() {
     service.poll_once().await;
     let told = messages(&sink);
     assert_eq!(told.len(), 2, "{told:?}");
-    assert!(told[1].contains("behind main"));
+    assert!(told[1].contains("behind “main”"));
 }
 
 // R015: removal from the merge queue.
@@ -556,7 +629,7 @@ async fn leaving_the_merge_queue_says_why_and_old_removals_stay_quiet() {
     });
     service.poll_once().await;
     // A read that cannot tell does not make the same removal new again.
-    source.set(|state| state.signals_error = Some(PrSourceError::Other("HTTP 502".into())));
+    source.set(|state| state.signals_error = Some(PrSourceError::Transient("HTTP 502".into())));
     service.poll_once().await;
     source.set(|state| state.signals_error = None);
     service.poll_once().await;
@@ -603,7 +676,7 @@ async fn a_merge_is_the_only_news_of_a_pr_that_left_the_queue_by_merging() {
 async fn failed_signals_keep_the_watch_and_a_rate_limit_pauses_it() {
     let (service, source, sink) = watching(|_| {}).await;
     source.set(|state| {
-        state.signals_error = Some(PrSourceError::Other("HTTP 502".into()));
+        state.signals_error = Some(PrSourceError::Transient("HTTP 502".into()));
         state.pr = detail(ForgePrState::Open, "sha-1", ForgeMergeable::Conflicting);
     });
     service.poll_once().await;
@@ -653,7 +726,7 @@ async fn a_meaningful_edit_wakes_and_a_cosmetic_or_own_one_does_not() {
     service.poll_once().await;
     let told = messages(&sink);
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains("alice edited their comment"));
+    assert!(told[0].contains("alice edited a comment"));
     assert!(told[0].contains("Rename this to `load`."));
     assert!(told[0].contains("pull/7#rr1"));
     assert!(told[0].contains("bob edited their review"));
@@ -697,6 +770,22 @@ async fn a_status_bot_rewriting_its_comment_is_not_an_edit() {
     source.set(|state| state.comments = page("Ready"));
     service.poll_once().await;
     assert!(messages(&sink).is_empty(), "{:?}", messages(&sink));
+}
+
+#[tokio::test]
+async fn a_typo_fixed_is_silent_and_later_edits_start_from_it() {
+    let page = |body: &str| comments(vec![comment("1", "alice", body)], Vec::new());
+    let (service, source, sink) =
+        watching(|state| state.comments = page("Pleese rename this.")).await;
+    source.set(|state| state.comments = page("Please rename this."));
+    service.poll_once().await;
+    assert!(messages(&sink).is_empty(), "{:?}", messages(&sink));
+
+    source.set(|state| state.comments = page("Please rename this and drop the retry."));
+    service.poll_once().await;
+    let told = messages(&sink);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("drop the retry"), "{told:?}");
 }
 
 // R017: progress-only bot messages.

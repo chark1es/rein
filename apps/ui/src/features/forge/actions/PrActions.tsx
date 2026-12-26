@@ -32,11 +32,11 @@ import {
 } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import type {
-  ForgeMergeMethod,
-  ForgePrAction,
+  ForgeLifecycleMergeMethod,
   ForgePrActionKind,
   ForgePrActionOutcome,
   ForgePrLifecycle,
+  ForgePrLifecycleAction,
   ForgePrSummary,
 } from "@/gen";
 import { formatList } from "@/lib/i18n";
@@ -46,7 +46,7 @@ import { asksFirst, autoMerge, defaultMethod, type PrPrimary, prActionPlan } fro
 import { usePrLifecycle } from "./usePrLifecycle";
 
 /** An action waiting for the person's answer, with the commit they decided from. */
-type Asked = { action: ForgePrAction; head: string };
+type Asked = { action: ForgePrLifecycleAction; head: string };
 
 /**
  * The pull request's lifecycle controls: one merge-side button and a menu.
@@ -59,6 +59,10 @@ export function PrActions({
   summary,
   accountId,
   signal,
+  elsewhere,
+  held = false,
+  begin,
+  end,
   onChanged,
   onHeadMoved,
   onOpenPr,
@@ -68,6 +72,14 @@ export function PrActions({
   accountId: string | null;
   /** Changes when the page reloads or its checks do. */
   signal: string;
+  /** Actions the page offers in another place, left out here. */
+  elsewhere?: ReadonlySet<ForgePrActionKind>;
+  /** Nothing may be done now: something else is on its way, or the state is not known. */
+  held?: boolean;
+  /** Claims the pull request for one action; false while it has another. */
+  begin?: (action: ForgePrActionKind) => boolean;
+  /** The action ended, whether or not this page is still there; `cause` when it failed. */
+  end?: (action: ForgePrActionKind, cause?: unknown) => void;
   /** The pull request changed; the page should read it again. */
   onChanged: (action: ForgePrActionKind) => void;
   /** The branch has other commits than the page shows; `ours` when an update from here did it. */
@@ -78,7 +90,7 @@ export function PrActions({
   const { repo, number } = summary;
   const api = usePrApi();
   const { lifecycle, error, reload } = usePrLifecycle(repo, number, accountId, signal);
-  const [picked, setPicked] = useState<ForgeMergeMethod | null>(null);
+  const [picked, setPicked] = useState<ForgeLifecycleMergeMethod | null>(null);
   const [busy, setBusy] = useState<ForgePrActionKind | null>(null);
   // The question stays set while its dialog closes, so the words do not blank.
   const [asked, setAsked] = useState<Asked | null>(null);
@@ -101,41 +113,45 @@ export function PrActions({
     return (
       <Tip label={error} type="description">
         <button type="button" className="q-btn ghost" onClick={reload}>
-          {t("actions.retry")}
+          {t("lifecycle.retry")}
         </button>
       </Tip>
     );
   }
   if (!lifecycle) return null;
 
-  const { primary, menu } = prActionPlan(lifecycle);
+  const { primary, menu } = prActionPlan(lifecycle, elsewhere);
   const method =
     picked && lifecycle.merge_methods.includes(picked) ? picked : defaultMethod(lifecycle);
-  const locked = busy !== null || moved;
+  const locked = busy !== null || moved || held;
 
   const perform = async ({ action, head }: Asked) => {
+    if (begin && !begin(action.type)) return;
     setBusy(action.type);
+    let failure: unknown;
     try {
-      const outcome = await api().actOnPr(repo, number, accountId, head, action);
+      const outcome = await api().applyPrLifecycle(repo, number, accountId, head, action);
       if (action.type === "update_branch") updated.current = true;
       pushToast({ title: doneText(outcome), variant: "success" });
       onChanged(action.type);
       if (outcome.opened) onOpenPr(outcome.opened.number);
     } catch (cause) {
+      failure = cause;
       pushToast({
-        title: t("actions.failed"),
+        title: t("lifecycle.failed"),
         description: cause instanceof Error ? cause.message : String(cause),
         variant: "error",
       });
       // It was refused because something changed, so show what did.
       onChanged(action.type);
     } finally {
+      end?.(action.type, failure);
       setBusy(null);
       reload();
     }
   };
 
-  const start = (action: ForgePrAction) => {
+  const start = (action: ForgePrLifecycleAction) => {
     const next = { action, head: shown ?? lifecycle.head_sha };
     if (asksFirst(action)) {
       setAsked(next);
@@ -147,26 +163,26 @@ export function PrActions({
 
   const doneText = (outcome: ForgePrActionOutcome): string => {
     if (outcome.action === "revert" && outcome.opened) {
-      return t("actions.done.revert", { number: outcome.opened.number });
+      return t("lifecycle.done.revert", { number: outcome.opened.number });
     }
     if (outcome.action === "update_branch" && outcome.in_progress) {
-      return t("actions.done.updating");
+      return t("lifecycle.done.updating");
     }
-    return t(`actions.done.${outcome.action}`, { number: outcome.opened?.number ?? number });
+    return t(`lifecycle.done.${outcome.action}`, { number: outcome.opened?.number ?? number });
   };
 
-  const label = (action: ForgePrAction): string => {
+  const label = (action: ForgePrLifecycleAction): string => {
     switch (action.type) {
       case "merge":
-        return t(`actions.method.${action.method}`);
+        return t(`lifecycle.method.${action.method}`);
       case "update_branch":
-        return t(`actions.update.${action.method}`);
+        return t(`lifecycle.update.${action.method}`);
       case "delete_branch":
-        return t("actions.delete_branch", { branch: summary.head_branch });
+        return t("lifecycle.delete_branch", { branch: summary.head_branch });
       case "approve_workflows":
-        return t("actions.approve_workflows", { count: lifecycle.held_workflows.length });
+        return t("lifecycle.approve_workflows", { count: lifecycle.held_workflows.length });
       default:
-        return t(`actions.${action.type}`);
+        return t(`lifecycle.${action.type}`);
     }
   };
 
@@ -187,7 +203,7 @@ export function PrActions({
         <Menu>
           <MenuTrigger
             className="q-ibtn"
-            aria-label={t("actions.more")}
+            aria-label={t("lifecycle.more")}
             aria-busy={busy !== null || undefined}
             disabled={locked}
           >
@@ -251,13 +267,13 @@ function LifecycleNote({ lifecycle }: { lifecycle: ForgePrLifecycle }) {
     return (
       <span className="q-muted q-pr-waiting">
         {queue.position === null
-          ? t("actions.queued")
-          : t("actions.queuedAt", { position: queue.position })}
+          ? t("lifecycle.queued")
+          : t("lifecycle.queuedAt", { position: queue.position })}
       </span>
     );
   }
   return lifecycle.auto_merge ? (
-    <span className="q-muted q-pr-waiting">{t("actions.waiting")}</span>
+    <span className="q-muted q-pr-waiting">{t("lifecycle.waiting")}</span>
   ) : null;
 }
 
@@ -270,11 +286,11 @@ function PrimaryControl({
   onStart,
 }: {
   primary: PrPrimary;
-  method: ForgeMergeMethod | null;
+  method: ForgeLifecycleMergeMethod | null;
   busy: ForgePrActionKind | null;
   locked: boolean;
-  onPick: (method: ForgeMergeMethod) => void;
-  onStart: (action: ForgePrAction) => void;
+  onPick: (method: ForgeLifecycleMergeMethod) => void;
+  onStart: (action: ForgePrLifecycleAction) => void;
 }) {
   const { t } = useTranslation("pullRequests");
   const icon = (idle: ReactNode) =>
@@ -287,10 +303,10 @@ function PrimaryControl({
   if (primary.kind === "blocked") {
     // Focusable, so the reason reaches a keyboard and a screen reader too.
     return (
-      <Tip label={t(`actions.blocked.${primary.reason}`)} type="description">
+      <Tip label={t(`lifecycle.blocked.${primary.reason}`)} type="description">
         <button type="button" className="q-btn secondary q-pr-blocked" aria-disabled="true">
           <GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {t("actions.method.merge")}
+          {t("lifecycle.method.merge")}
         </button>
       </Tip>
     );
@@ -304,7 +320,7 @@ function PrimaryControl({
         onClick={() => onStart({ type: "mark_ready" })}
       >
         {icon(<CheckCheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
-        {t("actions.mark_ready")}
+        {t("lifecycle.mark_ready")}
       </button>
     );
   }
@@ -318,13 +334,13 @@ function PrimaryControl({
         onClick={() => onStart({ type: kind })}
       >
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
-        {t(`actions.${kind}`)}
+        {t(`lifecycle.${kind}`)}
       </button>
     );
   }
 
   const now = primary.kind === "merge";
-  const text = now && method ? t(`actions.method.${method}`) : t("actions.enable_auto_merge");
+  const text = now && method ? t(`lifecycle.method.${method}`) : t("lifecycle.enable_auto_merge");
   const start = () => {
     if (!now) onStart(autoMerge(method));
     else if (method) onStart({ type: "merge", method });
@@ -338,7 +354,7 @@ function PrimaryControl({
     );
   }
   return (
-    <fieldset className="q-git-split" aria-label={t("actions.group")}>
+    <fieldset className="q-git-split" aria-label={t("lifecycle.group")}>
       <button type="button" className="q-btn q-git-part main" disabled={locked} onClick={start}>
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         <span className="q-clabel">{text}</span>
@@ -346,7 +362,7 @@ function PrimaryControl({
       <Menu>
         <MenuTrigger
           className="q-btn q-git-part menu"
-          aria-label={t("actions.chooseMethod")}
+          aria-label={t("lifecycle.chooseMethod")}
           disabled={locked}
         >
           <ChevronDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -354,11 +370,11 @@ function PrimaryControl({
         <MenuContent align="end" className="min-w-56">
           <MenuRadioGroup
             value={method ?? ""}
-            onValueChange={(value) => onPick(value as ForgeMergeMethod)}
+            onValueChange={(value) => onPick(value as ForgeLifecycleMergeMethod)}
           >
             {primary.methods.map((item) => (
               <MenuRadioItem key={item} value={item} closeOnSelect>
-                {t(`actions.method.${item}`)}
+                {t(`lifecycle.method.${item}`)}
               </MenuRadioItem>
             ))}
           </MenuRadioGroup>
@@ -395,36 +411,36 @@ function ActionQuestion({
   let description: string;
   switch (action.type) {
     case "merge":
-      title = t("actions.ask.merge", names);
-      description = t(`actions.ask.how.${action.method}`, names);
+      title = t("lifecycle.ask.merge", names);
+      description = t(`lifecycle.ask.how.${action.method}`, names);
       break;
     case "enable_auto_merge":
-      title = t("actions.ask.auto", names);
+      title = t("lifecycle.ask.auto", names);
       description = action.method
-        ? t(`actions.ask.how.${action.method}`, names)
-        : t("actions.ask.queueBody", names);
+        ? t(`lifecycle.ask.how.${action.method}`, names)
+        : t("lifecycle.ask.queueBody", names);
       break;
     case "join_merge_queue":
-      title = t("actions.ask.queue", names);
-      description = t("actions.ask.queueBody", names);
+      title = t("lifecycle.ask.queue", names);
+      description = t("lifecycle.ask.queueBody", names);
       break;
     case "update_branch":
-      title = t("actions.ask.rebase", names);
-      description = t("actions.ask.rebaseBody", names);
+      title = t("lifecycle.ask.rebase", names);
+      description = t("lifecycle.ask.rebaseBody", names);
       break;
     case "delete_branch":
-      title = t("actions.ask.delete", names);
-      description = t("actions.ask.deleteBody", names);
+      title = t("lifecycle.ask.delete", names);
+      description = t("lifecycle.ask.deleteBody", names);
       break;
     case "approve_workflows":
-      title = t("actions.ask.workflows", { count: lifecycle.held_workflows.length });
-      description = t("actions.ask.workflowsBody", {
+      title = t("lifecycle.ask.workflows", { count: lifecycle.held_workflows.length });
+      description = t("lifecycle.ask.workflowsBody", {
         names: formatList(lifecycle.held_workflows),
       });
       break;
     default:
-      title = t("actions.ask.revert", names);
-      description = t("actions.ask.revertBody", names);
+      title = t("lifecycle.ask.revert", names);
+      description = t("lifecycle.ask.revertBody", names);
   }
   return (
     <ConfirmDialog

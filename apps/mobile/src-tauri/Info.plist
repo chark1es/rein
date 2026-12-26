@@ -24,6 +24,9 @@
     <!-- Dictation records here; the computer's host transcribes it (Settings → Voice). -->
     <key>NSMicrophoneUsageDescription</key>
     <string>rein records your voice only while you dictate into a message.</string>
+    <!-- Save Image in the share sheet of a picture opened from a thread. -->
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>rein adds a picture to your photos only when you choose Save Image.</string>
     <!-- A paired computer on the same network is reached directly, without the relay. -->
     <key>NSLocalNetworkUsageDescription</key>
     <string>rein connects directly to your paired computers on this network.</string>

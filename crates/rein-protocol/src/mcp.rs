@@ -369,6 +369,42 @@ pub struct McpServerView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub revision: Option<String>,
+    /// Where signing in to the server stands on the computer it runs on
+    /// (ADR-265). Absent when it asked for no sign-in, and from an older
+    /// daemon, which knows none of the sign-in requests: a client offers them
+    /// only where this is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sign_in: Option<McpSignInState>,
+}
+
+/// Whether a computer is signed in to an MCP server that needs it (ADR-265).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSignInState {
+    /// The server refused what the computer has; only the person can help.
+    Needed,
+    /// The computer holds a sign-in and renews it by itself.
+    SignedIn,
+}
+
+/// A sign-in waiting for the person ([`McpRequest::SignIn`], ADR-265). It
+/// holds no token: those never leave the computer the server runs on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpSignIn {
+    /// Server name.
+    pub server: String,
+    /// The page to open, in any browser on any device.
+    pub authorization_url: String,
+    /// Its host, to show before it is opened: the server chose it.
+    pub host: String,
+    /// Where the browser is sent after. It is on the daemon's own computer,
+    /// so a browser there finishes the sign-in by itself; anywhere else the
+    /// page does not load, and its address goes into
+    /// [`McpRequest::FinishSignIn`].
+    pub redirect_uri: String,
+    /// When the sign-in stops waiting.
+    pub expires_at: DateTime<Utc>,
 }
 
 fn apps_enabled_default() -> bool {
@@ -435,6 +471,40 @@ pub struct McpImportCandidate {
     pub origin: String,
     /// Whether the hub already has a server with this name.
     pub existing: bool,
+    /// What else importing it means. Absent when there is nothing to say, and
+    /// from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notes: Option<McpImportNotes>,
+}
+
+/// What importing an entry does that its transport does not show.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpImportNotes {
+    /// The harness has it switched off, so it is imported switched off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub off: bool,
+    /// The environment variables of the daemon's computer whose values it
+    /// takes. Codex's header settings are named instead of their variable
+    /// (`bearer_token_env_var`), as a token is easily written there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub reads: Vec<String>,
+    /// The ones of `reads` that are not set there. What uses them is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub missing: Vec<String>,
+}
+
+/// An entry that cannot be imported: it uses WebSocket, which rein has no
+/// transport for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpImportSkipped {
+    /// Server name from the native config.
+    pub name: String,
+    /// File the entry came from.
+    pub origin: String,
 }
 
 /// A name that exists both locally and in a native config with a different
@@ -449,6 +519,10 @@ pub struct McpImportConflict {
     pub incoming: McpTransportView,
     /// Resolutions this conflict admits.
     pub options: Vec<McpConflictResolution>,
+    /// What else importing `incoming` means, as on a candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notes: Option<McpImportNotes>,
 }
 
 /// How the user resolves an import conflict.
@@ -484,6 +558,10 @@ pub struct McpImportPreview {
     /// so a client imports a subset from them one name at a time instead.
     #[serde(default)]
     pub selective: bool,
+    /// Entries that cannot be imported. Older daemons omit them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<McpImportSkipped>>", optional)]
+    pub skipped: Vec<McpImportSkipped>,
 }
 
 /// One tool exposed by the hub, with its namespace split out.
@@ -945,6 +1023,24 @@ pub enum McpRequest {
         expected: McpServerExpected,
         /// The fields it changed.
         patch: McpServerPatch,
+    },
+    /// Start signing in to a server whose view has a `sign_in` (ADR-265).
+    /// Answered with [`McpSignIn`]; one started before for it is over.
+    SignIn {
+        /// Server name.
+        name: String,
+    },
+    /// Finish a sign-in from a browser on another device (ADR-265).
+    FinishSignIn {
+        /// Server name.
+        name: String,
+        /// The whole address of the page the browser ended on.
+        address: String,
+    },
+    /// Forget this computer's sign-in to a server (ADR-265).
+    SignOut {
+        /// Server name.
+        name: String,
     },
 }
 

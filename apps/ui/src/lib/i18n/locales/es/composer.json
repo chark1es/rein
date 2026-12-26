@@ -31,14 +31,26 @@
     "steer": "Dirigir",
     "steerHint": "Entra ahora en el turno en curso",
     "choiceDefault": "Opción predeterminada actual",
-    "choiceHold": "Mantén pulsado para En cola o Dirigir"
+    "choiceHold": "Mantén pulsado para En cola o Dirigir",
+    "waiting": "Se enviará cuando terminen las subidas"
+  },
+  "unsent": {
+    "title": "No enviado: {{thread}}",
+    "unreachable": "El equipo siguió fuera de alcance. Tu mensaje se conserva como borrador.",
+    "upload": "Un archivo no se subió. Tu mensaje se conserva como borrador.",
+    "other": "Tu mensaje se conserva como borrador.",
+    "open": "Abrir hilo"
   },
   "edit": {
     "title": "Editando un mensaje en cola",
-    "titleNoSteer": "Editando un mensaje en cola · este agente no puede recibirlo a mitad de turno"
+    "titleNoSteer": "Editando un mensaje en cola · este agente no puede recibirlo a mitad de turno",
+    "stashed": "El mensaje salió de la cola antes de que lo guardaras. Tu edición está guardada aparte.",
+    "stashedOther": "Tu edición sin guardar del otro mensaje está guardada aparte."
   },
   "attach": {
     "label": "Adjuntar archivos",
+    "files": "Fotos y archivos",
+    "takePhoto": "Hacer foto",
     "drop": "Suelta archivos para adjuntarlos",
     "count_one": "{{count, number}} adjunto",
     "count_many": "{{count, number}} adjuntos",
@@ -261,7 +273,11 @@
     "restoreTitle": "Recuperar el prompt guardado aparte",
     "stashedCount": "Guardados aparte · {{count, number}}",
     "full": "Ya hay {{count, number}} prompts guardados aparte aquí. Recupera uno antes de guardar otro.",
-    "failed": "No se pudo guardar aparte este prompt, así que sigue en el cuadro."
+    "failed": "No se pudo guardar aparte este prompt, así que sigue en el cuadro.",
+    "held": "El almacenamiento de este dispositivo está lleno o bloqueado, así que solo estará ahí hasta que cierres o recargues rein.",
+    "files": "Hay un archivo sin subir, así que este prompt no se puede guardar aparte. Espera a que termine o quítalo.",
+    "changed": "Este borrador se cambió en otra ventana. Vuelve a abrirlo para verlo.",
+    "apart": "«{{title}}» está guardado aparte en él."
   },
   "dictation": {
     "start": "Dictar",
@@ -273,6 +289,7 @@
     "micDenied": "rein no puede usar el micrófono. Permítelo en la configuración del navegador o del sistema.",
     "noMicrophone": "No hay ningún micrófono disponible. Conecta uno o comprueba que ninguna otra app lo esté usando.",
     "interrupted": "La grabación se detuvo antes de que terminaras, así que no se añadió nada. Revisa el micrófono e inténtalo de nuevo.",
+    "interruptedKept": "La grabación se detuvo antes de que terminaras, así que no se añadió nada. Reintentar, o el botón del micrófono, envía lo que se grabó.",
     "serviceDown": "El servicio de voz de este navegador no respondió. Elige El host en Ajustes → Voz.",
     "unavailable": "El dictado no está configurado en este dispositivo",
     "openSettings": "Ajustes de voz",
@@ -283,7 +300,16 @@
     "kept": "Tu grabación se conserva durante 10 minutos; pulsa el micrófono para enviarla de nuevo.",
     "sendAgain": "Enviar la grabación de nuevo",
     "notCleaned": "Se añadió sin limpiar",
-    "notCleanedOffline": "La conexión se cortó antes de que respondiera el modelo de limpieza."
+    "notCleanedOffline": "La conexión se cortó antes de que respondiera el modelo de limpieza.",
+    "muted": "El micrófono está silenciado. Actívalo en el dispositivo o en los ajustes del sistema e inténtalo de nuevo.",
+    "nothingHeard": "No se oyó nada",
+    "nothingHeardHint": "Revisa el micrófono e inténtalo de nuevo.",
+    "cut": {
+      "limit": "El dictado llegó a su límite",
+      "muted": "Se silenció el micrófono",
+      "interrupted": "El dictado se detuvo antes de tiempo",
+      "hint": "Se está transcribiendo lo que dijiste hasta ahora. Lo que dijiste después no se grabó."
+    }
   },
   "suggestion": {
     "use": "Usar sugerencia",

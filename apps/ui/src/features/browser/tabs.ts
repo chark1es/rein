@@ -69,6 +69,18 @@ export type PageDialog = {
 /** The color scheme an agent's page is told about. */
 export type Appearance = "system" | "light" | "dark";
 
+/**
+ * What became of the last file the tab's page sent (ADR-259): a person's tab
+ * saves it to the Downloads folder, an agent's refuses it. `name` is the
+ * page's own choice, made safe by the shell; `id` finds the saved file again.
+ * `unclear`: the shell cannot tell whether it failed or still runs.
+ */
+export type TabDownload = {
+  state: "saving" | "saved" | "failed" | "unclear" | "refused";
+  name: string;
+  id: number | null;
+};
+
 export type BrowserTab = {
   id: string;
   threadId: string;
@@ -84,12 +96,14 @@ export type BrowserTab = {
   control: TabOwner;
   /**
    * The person took control of this agent's tab at some point, so it may
-   * hold what they signed in to: no script runs in it again (ADR-251).
+   * hold what they signed in to: no script runs in it again (ADR-275).
    */
   personUsed: boolean;
   appearance: Appearance;
   dialog: PageDialog | null;
   problem: TabProblem | null;
+  /** The last file the page now shown sent, if any. */
+  download: TabDownload | null;
   /** The forward a thread's `localhost` page loads through, if any. */
   forwarded: Forwarded | null;
   /** The shell holds this tab's page. */
@@ -134,6 +148,7 @@ export function addTab(
     appearance: "system",
     dialog: null,
     problem: null,
+    download: null,
     forwarded: null,
     live: false,
     ...tab,

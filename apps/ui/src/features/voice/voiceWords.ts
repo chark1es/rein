@@ -2,7 +2,7 @@ import type { HostId, PreferredSpelling, TranscriptCleanup, VoiceWordsView } fro
 import { getClient } from "@/lib/store/appStore";
 
 /**
- * The words the host keeps for dictation (ADR-276): a project's preferred
+ * The words the host keeps for dictation (ADR-282): a project's preferred
  * spellings and the model that cleans up a transcript. An older daemon keeps
  * neither, so nothing is asked of it.
  */

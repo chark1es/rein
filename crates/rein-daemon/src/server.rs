@@ -90,11 +90,11 @@ pub struct AppState {
     pub managed_policy: Arc<rein_managed_policy::ManagedPolicy>,
     /// This computer's colour (ADR-150).
     pub machine_appearance: Arc<crate::machine_appearance::MachineAppearanceStore>,
-    /// Widgets agents made for the phone's home screen (ADR-260).
+    /// Widgets agents made for the phone's home screen (ADR-276).
     pub home_widgets: Arc<crate::home_widgets::HomeWidgetStore>,
     /// Speech models this computer runs itself.
     pub local_speech: Arc<crate::local_speech::LocalSpeechService>,
-    /// Each project's other repositories and folders (ADR-261).
+    /// Each project's other repositories and folders (ADR-278).
     pub project_folders: Arc<crate::project_folders::ProjectFolderService>,
     /// Secret cards and their delivered files (ADR-151).
     pub secret_requests: Arc<crate::secret_requests::SecretRequests>,
@@ -188,7 +188,7 @@ pub struct AppState {
     pub local_servers: Arc<crate::local_servers::LocalServerService>,
     /// Agents using the built-in browser of a desktop app (ADR-148).
     pub browser_agent: Arc<crate::browser_agent::BrowserAgentService>,
-    /// The browser on this computer itself (ADR-280).
+    /// The browser on this computer itself (ADR-283).
     pub server_browser: Arc<crate::server_browser::ServerBrowserService>,
     /// Apps whose theme and sidebar agents can read and change.
     pub app_appearance: Arc<crate::app_appearance::AppAppearanceService>,
@@ -785,16 +785,6 @@ pub(crate) async fn serve_webhook_request(
             )
                 .into_response();
         }
-        crate::schedules::WebhookStart::Skipped => {
-            return (
-                StatusCode::ACCEPTED,
-                Json(json!({
-                    "status": "skipped",
-                    "reason": "another delivery for this task was already starting",
-                })),
-            )
-                .into_response();
-        }
         crate::schedules::WebhookStart::Rejected(reason) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))).into_response();
         }
@@ -852,9 +842,23 @@ pub(crate) async fn serve_webhook_request(
         crate::schedules::WebhookOutcome::Accepted => {
             (StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))).into_response()
         }
-        crate::schedules::WebhookOutcome::Skipped => {
-            (StatusCode::ACCEPTED, Json(json!({ "status": "skipped" }))).into_response()
-        }
+        // Accepted, so the sender does not send it again.
+        crate::schedules::WebhookOutcome::Filtered => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "ignored",
+                "reason": "the delivery does not match the task's filters",
+            })),
+        )
+            .into_response(),
+        crate::schedules::WebhookOutcome::Skipped => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "skipped",
+                "reason": "another run of this task is starting or still working",
+            })),
+        )
+            .into_response(),
         crate::schedules::WebhookOutcome::NotFound => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no webhook task owns this path" })),
@@ -1005,6 +1009,7 @@ pub async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
         "threads": threads,
         "active_turns": active_turns,
         "running_installs": running_installs,
+        "open_terminals": state.terminals.running_count(),
         "uptime_ms": state.started.elapsed().as_millis() as u64,
     }))
 }
@@ -1574,6 +1579,11 @@ struct Connection {
     /// Workspace searches still forwarding results, by search id. Ending a
     /// task drops its receiver, which stops the search's walk (ADR-209).
     searches: HashMap<String, JoinHandle<()>>,
+    /// Workspace files being sent (ADR-256); dropping the set ends them.
+    downloads: tokio::task::JoinSet<()>,
+    /// The queue the writer serves after `tx` (ADR-205), for a download's
+    /// bytes: on `tx` they would hold back live events until it overflows.
+    page_queue: mpsc::Sender<Outbound>,
     /// Client frames being reassembled from chunks, by request id.
     chunks: HashMap<u64, ChunkAssembly>,
     /// Set when this connection must be dropped with a resume hint.
@@ -1584,6 +1594,13 @@ struct Connection {
     /// forwarder waits on it, so live events follow the replay on the wire
     /// without the replay holding the manager's append lock (ADR-094).
     replay_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Held for writing from before a hello or a host list is put together
+    /// until its answer is queued. The forwarders of what these say wait on
+    /// it: a change queued first would be undone by the older answer after
+    /// it, and nothing would say it again.
+    answer_gate: Arc<tokio::sync::RwLock<()>>,
+    /// The hold on [`Self::answer_gate`] while such an answer is on its way.
+    answering: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     /// Threads whose transcript detail this connection receives (ADR-114).
     thread_watch: Arc<thread_watch::ThreadWatch>,
     /// This connection as harness setup tells clients apart: a sign-in's
@@ -1819,7 +1836,16 @@ fn message_accepted(accepted: crate::threads::AcceptedMessage) -> ResponseBody {
     }
 }
 
-/// Creates a thread for a client's `create_thread`.
+/// The pull request a new thread starts on (ADR-266).
+struct StartOn {
+    account_id: Option<String>,
+    repo: rein_protocol::ForgeRepoRef,
+    number: u32,
+    head_sha: String,
+}
+
+/// Creates a thread for a client's `create_thread`, on its own or inside a
+/// `start_on_pull_request`.
 ///
 /// With a start id the create is idempotent (ADR-062): it runs once, in its
 /// own task, and every request with that id gets its outcome. Without one it
@@ -1829,6 +1855,24 @@ async fn create_thread_for_client(
     origin: &SessionOrigin,
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
+    let (request, on) = match request {
+        ClientRequest::StartOnPullRequest {
+            account_id,
+            repo,
+            number,
+            head_sha,
+            thread,
+        } => (
+            *thread,
+            Some(StartOn {
+                account_id,
+                repo,
+                number,
+                head_sha,
+            }),
+        ),
+        other => (other, None),
+    };
     let ClientRequest::CreateThread {
         host,
         harness,
@@ -1848,7 +1892,7 @@ async fn create_thread_for_client(
     } = request
     else {
         return Err(ProtoError::plain(
-            ProtoErrorCode::Internal,
+            ProtoErrorCode::InvalidRequest,
             "not a create_thread request",
         ));
     };
@@ -1872,7 +1916,7 @@ async fn create_thread_for_client(
         start_id: start_id.clone(),
     };
     let Some(start_id) = start_id else {
-        return create_thread_recorded(state, origin, request, group)
+        return create_thread_recorded(state, origin, request, group, on)
             .await
             .map(|created| ResponseBody::ThreadCreated {
                 thread_id: created.thread_id,
@@ -1907,7 +1951,7 @@ async fn create_thread_for_client(
                 })
             },
             move || async move {
-                create_thread_recorded(&task_state, &task_origin, request, group)
+                create_thread_recorded(&task_state, &task_origin, request, group, on)
                     .await
                     .map(|created| crate::thread_starts::StartedThread {
                         thread_id: created.thread_id,
@@ -1961,26 +2005,32 @@ async fn create_thread_for_client(
 
 /// Creates the thread and does what a new thread needs on this daemon: its
 /// folder becomes an IDE root, a new worktree is tracked, and it is audited.
+/// One that starts on a pull request is linked to it.
 async fn create_thread_recorded(
     state: &AppState,
     origin: &SessionOrigin,
     request: crate::threads::NewThread,
     group: Option<rein_protocol::ThreadGroup>,
+    on: Option<StartOn>,
 ) -> Result<crate::threads::CreatedThread, ProtoError> {
     if let Some(group) = &group {
         group
             .check()
             .map_err(|message| ProtoError::new(ProtoErrorCode::InvalidRequest, message, ""))?;
     }
-    let requested_worktree = request
-        .worktree
-        .as_ref()
-        .is_some_and(rein_protocol::WorktreeRequest::is_requested);
-    let mut created = state
-        .manager
-        .create_thread(request)
-        .await
-        .map_err(crate::threads::ManagerError::into_proto)?;
+    let requested_worktree = on.is_some()
+        || request
+            .worktree
+            .as_ref()
+            .is_some_and(rein_protocol::WorktreeRequest::is_requested);
+    let mut created = match &on {
+        Some(on) => create_thread_on_pull_request(state, request, on).await?,
+        None => state
+            .manager
+            .create_thread(request)
+            .await
+            .map_err(crate::threads::ManagerError::into_proto)?,
+    };
     // **New thread in group** (ADR-145): the thread joins once it exists. A
     // join that fails leaves an ordinary thread, which is still the thread
     // the person asked for, so the start answers with it.
@@ -2012,7 +2062,7 @@ async fn create_thread_recorded(
             .worktrees
             .register_thread_worktree(&created.thread_id, &created.summary.workspace_path)
             .await;
-        // So are its checkouts of the project's other folders (ADR-261).
+        // So are its checkouts of the project's other folders (ADR-278).
         for checkout in state.manager.folder_checkouts(&created.thread_id) {
             if let Err(error) = state.fs.allow_root(&checkout) {
                 tracing::warn!(%checkout, %error, "IDE root not authorised");
@@ -2029,8 +2079,53 @@ async fn create_thread_recorded(
         "thread.created",
         Some("thread"),
         Some(created.thread_id.as_ref()),
-        json!({"workspace": workspace_path}),
+        match &on {
+            Some(on) => json!({
+                "workspace": workspace_path,
+                "pull_request": format!("{}#{}", on.repo.full_name(), on.number),
+                "head": on.head_sha,
+            }),
+            None => json!({"workspace": workspace_path}),
+        },
     );
+    Ok(created)
+}
+
+/// Creates the thread in a new worktree at a pull request's head, tells the
+/// agent about the pull request after the person's words, and links the two.
+async fn create_thread_on_pull_request(
+    state: &AppState,
+    mut request: crate::threads::NewThread,
+    on: &StartOn,
+) -> Result<crate::threads::CreatedThread, ProtoError> {
+    let start = state
+        .forge
+        .prepare_pr_start(
+            &crate::threads::expand_home(&request.workspace_path),
+            on.account_id.as_deref(),
+            &on.repo,
+            on.number,
+            &on.head_sha,
+        )
+        .await
+        .map_err(crate::forge::ForgeServiceError::into_proto)?;
+    request.prompt = if request.prompt.trim().is_empty() {
+        start.context
+    } else {
+        format!("{}\n\n{}", request.prompt.trim_end(), start.context)
+    };
+    let created = state
+        .manager
+        .create_thread_on_pull_request(request, start.base)
+        .await
+        .map_err(crate::threads::ManagerError::into_proto)?;
+    if let Err(error) = state
+        .pr_links
+        .link_known(&created.thread_id, &start.account_id, &on.repo, on.number)
+        .await
+    {
+        tracing::warn!(%error, "could not link the pull request a thread started on");
+    }
     Ok(created)
 }
 
@@ -2097,10 +2192,14 @@ async fn handle_socket<S, E>(
         origin,
         watches: HashMap::new(),
         searches: HashMap::new(),
+        downloads: tokio::task::JoinSet::new(),
+        page_queue: tunnel_tx.clone(),
         chunks: HashMap::new(),
         overflowed: Arc::clone(&overflowed),
         notify: Arc::clone(&notify),
         replay_gate: Arc::new(tokio::sync::RwLock::new(())),
+        answer_gate: Arc::default(),
+        answering: None,
         thread_watch: Arc::default(),
         setup_client,
         local_servers: Arc::new(crate::local_servers::ConnectionServers::with_tunnel_queue(
@@ -2268,6 +2367,7 @@ async fn ordered_lane(
         {
             break;
         }
+        connection.answering = None;
     }
     connection
 }
@@ -2309,7 +2409,7 @@ impl PingLane {
 }
 
 impl Connection {
-    /// Aborts every filesystem watcher and search task owned by this
+    /// Aborts every filesystem watcher, search and download task owned by this
     /// connection.
     ///
     /// Watcher tasks hold a sender clone, so they would otherwise outlive the
@@ -2319,6 +2419,7 @@ impl Connection {
         for (_, handle) in self.watches.drain().chain(self.searches.drain()) {
             handle.abort();
         }
+        self.downloads.abort_all();
     }
 
     /// Returns an error when the request names a host this daemon does not run.
@@ -2431,6 +2532,10 @@ impl Connection {
             body,
             ClientRequest::GetThread { .. } | ClientRequest::ListThreads { .. }
         );
+        self.answering = None;
+        if matches!(body, ClientRequest::Hello { .. } | ClientRequest::ListHosts) {
+            self.answering = Some(Arc::clone(&self.answer_gate).write_owned().await);
+        }
 
         if !self.hello_done && !matches!(&body, ClientRequest::Hello { .. }) {
             return Some(refused(
@@ -2515,6 +2620,21 @@ impl Connection {
             return None;
         }
 
+        if handlers::forge::defers_reply(&body) {
+            let state = self.state.clone();
+            let origin = self.origin.clone();
+            let tx = self.tx.clone();
+            let frame_limit = self.frame_limit();
+            tokio::spawn(async move {
+                let frame = match handlers::forge::handle_deferred(&state, &origin, body).await {
+                    Ok(body) => response_frame(id, body, frame_limit),
+                    Err(error) => error_frame(id, error),
+                };
+                let _ = tx.send(Outbound::Text(frame)).await;
+            });
+            return None;
+        }
+
         // A dev-server watch waits for a scan, and a tunnel for a dial
         // (ADR-158); answer them from their own task.
         if handlers::local_servers::defers_reply(&body) {
@@ -2556,7 +2676,7 @@ impl Connection {
             return None;
         }
 
-        // A browser takes seconds to start and a page to answer (ADR-280).
+        // A browser takes seconds to start and a page to answer (ADR-283).
         // Inputs join their tab's queue here, in the order they came.
         if handlers::server_browser::defers_reply(&body) {
             handlers::server_browser::spawn_deferred(
@@ -2612,15 +2732,50 @@ impl Connection {
             return None;
         }
 
+        // A file's bytes take as long as the link needs; they go out from
+        // their own task, behind everything else (ADR-256).
+        if let ClientRequest::FsDownload {
+            host,
+            workspace,
+            path,
+        } = body
+        {
+            if let Some(error) = self.local_host_error(&host) {
+                return Some(error_frame(id, error));
+            }
+            while self.downloads.try_join_next().is_some() {}
+            if self.downloads.len() >= MAX_DOWNLOADS {
+                return Some(error_frame(
+                    id,
+                    ProtoError::new(
+                        ProtoErrorCode::RateLimited,
+                        "too many files are downloading over this connection",
+                        "Wait for one to finish, then try again",
+                    ),
+                ));
+            }
+            self.downloads.spawn(send_download(
+                id,
+                Arc::clone(&self.state.fs),
+                workspace,
+                path,
+                self.state.blobs.next_stream_id(),
+                self.tx.clone(),
+                self.page_queue.clone(),
+            ));
+            return None;
+        }
+
         // A start with a client start id answers from its own task: it may wait
         // minutes for a fetch, or join a start that is already running, and
-        // the connection keeps serving frames meanwhile.
+        // the connection keeps serving frames meanwhile. A start on a pull
+        // request always fetches.
         if matches!(
             &body,
             ClientRequest::CreateThread {
                 start_id: Some(_),
                 ..
-            }
+            } | ClientRequest::StartOnPullRequest { .. }
         ) {
             let state = self.state.clone();
             let origin = self.origin.clone();
@@ -2865,12 +3020,17 @@ impl Connection {
                             guarded_delete: true,
                             guarded_revert: true,
                             fs_search_cancel: true,
+                            fs_find_files: true,
+                            fs_download: true,
+                            journal_space: true,
+                            schedule_filters: true,
                             ping: true,
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,
                             thread_tail: true,
                             idempotent_actions: true,
                             subagent_launch: true,
+                            pr_actions: true,
                         })
                     }
                 }
@@ -3431,13 +3591,25 @@ impl Connection {
                     .ack(&terminal_id, self.viewer_id, up_to_chunk)
                     .map(|()| ResponseBody::Ack)
                     .map_err(crate::terminal::TerminalError::into_proto),
-                ClientRequest::TerminalClose { terminal_id } => self
-                    .state
-                    .terminals
-                    .close(&terminal_id)
-                    .await
-                    .map(|()| ResponseBody::Ack)
-                    .map_err(crate::terminal::TerminalError::into_proto),
+                ClientRequest::TerminalClose { terminal_id } => {
+                    match self.state.terminals.start_close(&terminal_id) {
+                        // Answered once the shell ended, from its own task: a
+                        // shell that ignores its hangup takes over two
+                        // seconds, and everything else this client sends
+                        // must not wait for it.
+                        Ok(closing) => {
+                            let tx = self.tx.clone();
+                            let limit = self.frame_limit();
+                            tokio::spawn(async move {
+                                let _ = closing.await;
+                                let reply = response_frame(id, ResponseBody::Ack, limit);
+                                let _ = tx.send(Outbound::Text(reply)).await;
+                            });
+                            return None;
+                        }
+                        Err(error) => Err(error.into_proto()),
+                    }
+                }
                 ClientRequest::TerminalDetach { terminal_id } => self
                     .state
                     .terminals
@@ -3601,7 +3773,7 @@ impl Connection {
                         )
                     })
                     .await;
-                    let (search_id, mut rx) = match searched {
+                    let (search_id, rx) = match searched {
                         Ok(Ok(value)) => value,
                         Ok(Err(error)) => return Some(refused(timer, id, error.into_proto())),
                         Err(error) => {
@@ -3616,29 +3788,14 @@ impl Connection {
                         }
                     };
 
-                    let tx = self.tx.clone();
-                    let seq = self.last_seq.load(Ordering::Relaxed);
                     let response_id = search_id.clone();
                     self.searches.retain(|_, handle| !handle.is_finished());
-                    let forwarder = tokio::spawn(async move {
-                        while let Some(batch) = rx.recv().await {
-                            let frame = ServerFrame::Event {
-                                seq,
-                                event: Event::FsSearchBatch {
-                                    search_id: batch.search_id,
-                                    results: batch.results,
-                                    done: batch.done,
-                                    truncated: batch.truncated,
-                                },
-                            };
-                            let Ok(text) = serde_json::to_string(&frame) else {
-                                continue;
-                            };
-                            if tx.send(Outbound::Text(text)).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
+                    let forwarder = tokio::spawn(forward_search(
+                        search_id.clone(),
+                        rx,
+                        self.tx.clone(),
+                        self.last_seq.load(Ordering::Relaxed),
+                    ));
                     self.searches.insert(search_id, forwarder);
                     Ok(ResponseBody::FsSearchStarted {
                         search_id: response_id,
@@ -4176,7 +4333,7 @@ impl Connection {
                 self.devices.ack(frame.stream_id, frame.seq);
                 None
             }
-            // The same for a tab of the computer's own browser (ADR-280).
+            // The same for a tab of the computer's own browser (ADR-283).
             BinaryKind::BrowserFrame if frame.payload.is_empty() => {
                 self.state
                     .server_browser
@@ -4577,11 +4734,125 @@ fn resume_hint(last_seq: u64) -> String {
     })
 }
 
-/// The host of a filesystem request that runs git, which
-/// [`git_backed_fs`] answers off the connection's loop.
+/// Sends a search's batches to the client. The last one always says `done`,
+/// also when the search ended without one (its worker failed), or the client
+/// would wait for results forever.
+async fn forward_search(
+    search_id: String,
+    mut batches: mpsc::Receiver<rein_protocol::FsSearchBatch>,
+    tx: mpsc::Sender<Outbound>,
+    seq: u64,
+) {
+    let mut done = false;
+    while !done {
+        let batch = batches
+            .recv()
+            .await
+            .unwrap_or_else(|| rein_protocol::FsSearchBatch {
+                search_id: search_id.clone(),
+                results: Vec::new(),
+                done: true,
+                truncated: false,
+            });
+        done = batch.done;
+        let frame = ServerFrame::Event {
+            seq,
+            event: Event::FsSearchBatch {
+                search_id: batch.search_id,
+                results: batch.results,
+                done: batch.done,
+                truncated: batch.truncated,
+            },
+        };
+        let Ok(text) = serde_json::to_string(&frame) else {
+            continue;
+        };
+        if tx.send(Outbound::Text(text)).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Bytes of a downloaded file per frame. Small enough that a preview's page
+/// bytes, which share the queue, still get their turn.
+const FILE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Files one connection may download at a time. Each keeps a file open for as
+/// long as the client takes to read it.
+const MAX_DOWNLOADS: usize = 8;
+
+/// Answers `FsDownload` on `tx`, then sends the file's bytes on `queue`.
+async fn send_download(
+    id: u64,
+    fs: Arc<FsService>,
+    workspace: String,
+    path: String,
+    stream_id: u32,
+    tx: mpsc::Sender<Outbound>,
+    queue: mpsc::Sender<Outbound>,
+) {
+    let mut download = match fs_block(fs, move |fs| fs.open_download(&workspace, &path)).await {
+        Ok(download) => download,
+        Err(error) => {
+            let _ = tx.send(Outbound::Text(error_frame(id, error))).await;
+            return;
+        }
+    };
+    let reply = ResponseBody::FsDownload {
+        name: download.name.clone(),
+        size: download.size,
+        stream_id,
+    };
+    // One name and two numbers: no frame limit applies.
+    let reply = response_frame(id, reply, None);
+    if tx.send(Outbound::Text(reply)).await.is_err() {
+        return;
+    }
+    let frame = |seq: u64, payload: Vec<u8>| {
+        let chunk = BinaryFrame {
+            kind: BinaryKind::BlobChunk,
+            stream_id,
+            seq,
+            payload,
+        };
+        Outbound::Binary(chunk.encode())
+    };
+    let mut left = download.size;
+    let mut seq = 0;
+    while left > 0 {
+        let read = tokio::task::spawn_blocking(move || {
+            let chunk = download.next_chunk(FILE_CHUNK_BYTES);
+            (download, chunk)
+        })
+        .await;
+        let chunk = match read {
+            Ok((rest, Ok(chunk))) => {
+                download = rest;
+                chunk
+            }
+            stopped => {
+                if let Ok((_, Err(error))) = stopped {
+                    tracing::warn!(%error, "a file download stopped early");
+                }
+                // An empty chunk says that the rest will not come.
+                let _ = queue.send(frame(seq, Vec::new())).await;
+                return;
+            }
+        };
+        left = left.saturating_sub(chunk.len() as u64);
+        if queue.send(frame(seq, chunk)).await.is_err() {
+            return;
+        }
+        seq += 1;
+    }
+}
+
+/// The host of a filesystem request that runs git or walks a whole workspace,
+/// which [`git_backed_fs`] answers off the connection's loop.
 fn git_backed_fs_host(body: &ClientRequest) -> Option<&rein_protocol::HostId> {
     match body {
         ClientRequest::FsList { host, .. }
+        | ClientRequest::FsFindFiles { host, .. }
         | ClientRequest::FsDiff { host, .. }
         | ClientRequest::FsDiffFiles { host, .. }
         | ClientRequest::FsDiffCommits { host, .. }
@@ -4603,6 +4874,19 @@ async fn git_backed_fs(
             .list_async(workspace, path, crate::fs::LIST_STATUS_WAIT)
             .await
             .map(|listing| ResponseBody::FsListing { listing })
+            .map_err(FsError::into_proto),
+        ClientRequest::FsFindFiles {
+            workspace,
+            query,
+            limit,
+            ..
+        } => fs
+            .find_files(workspace, query, limit)
+            .await
+            .map(|found| ResponseBody::FsFiles {
+                paths: found.paths,
+                truncated: found.truncated,
+            })
             .map_err(FsError::into_proto),
         ClientRequest::FsDiff {
             workspace,
@@ -4876,7 +5160,7 @@ fn request_name(request: &ClientRequest) -> &'static str {
         ClientRequest::ForgeListPrCommits { .. } => "forge_list_pr_commits",
         ClientRequest::ForgeRerunChecks { .. } => "forge_rerun_checks",
         ClientRequest::ForgeGetPrLifecycle { .. } => "forge_get_pr_lifecycle",
-        ClientRequest::ForgeActOnPr { .. } => "forge_act_on_pr",
+        ClientRequest::ForgeApplyPrLifecycle { .. } => "forge_apply_pr_lifecycle",
         ClientRequest::ForgeGetPrReviewTools { .. } => "forge_get_pr_review_tools",
         ClientRequest::ForgeListPrChoices { .. } => "forge_list_pr_choices",
         ClientRequest::ForgeWritePr { .. } => "forge_write_pr",
@@ -4886,6 +5170,9 @@ fn request_name(request: &ClientRequest) -> &'static str {
         ClientRequest::ForgeGetPrStack { .. } => "forge_get_pr_stack",
         ClientRequest::ForgeRestackPrs { .. } => "forge_restack_prs",
         ClientRequest::ForgeMergePrStack { .. } => "forge_merge_pr_stack",
+        ClientRequest::ForgePrActions { .. } => "forge_pr_actions",
+        ClientRequest::ForgeActOnPr { .. } => "forge_act_on_pr",
+        ClientRequest::StartOnPullRequest { .. } => "start_on_pull_request",
         ClientRequest::ListFailoverOptions { .. } => "list_failover_options",
         ClientRequest::FailOver { .. } => "fail_over",
         ClientRequest::ForgeReply { .. } => "forge_reply",
@@ -4894,6 +5181,11 @@ fn request_name(request: &ClientRequest) -> &'static str {
         ClientRequest::GitStatus { .. } => "git_status",
         ClientRequest::GitCommit { .. } => "git_commit",
         ClientRequest::GitPush { .. } => "git_push",
+        ClientRequest::GitFetch { .. } => "git_fetch",
+        ClientRequest::GitPull { .. } => "git_pull",
+        ClientRequest::GitCreateBranch { .. } => "git_create_branch",
+        ClientRequest::RestoreWorktree { .. } => "restore_worktree",
+        ClientRequest::SetUpWorktree { .. } => "set_up_worktree",
         ClientRequest::GenerateGitCommitMessage { .. } => "generate_git_commit_message",
         ClientRequest::GeneratePullRequestText { .. } => "generate_pull_request_text",
         ClientRequest::ForgeHandPrToAgent { .. } => "forge_hand_pr_to_agent",
@@ -6021,6 +6313,121 @@ mod tests {
         }
     }
 
+    /// The harnesses found after a hello or a host list was put together
+    /// reach the client behind that answer, also when its queue is full: a
+    /// client that connects right after a start is told once they are known.
+    #[tokio::test]
+    async fn a_host_change_follows_the_answer_it_corrects() {
+        use rein_protocol::HarnessKind;
+
+        let (_data, state, _thread) = replay_fixture().await;
+        within("the first detection", async {
+            while state.hosts.installed_harnesses().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let hello = ClientRequest::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            device: DeviceInfo {
+                device_id: rein_protocol::DeviceId::new("dev_hosts"),
+                name: "hosts test".into(),
+                platform: "linux".into(),
+                app_version: "0.0.0".into(),
+            },
+        };
+        for body in [hello, ClientRequest::ListHosts] {
+            state.hosts.set_installed([]);
+            let greeted = matches!(body, ClientRequest::ListHosts);
+            let (mut connection, mut rx) = replay_connection(&state, 1);
+            connection.hello_done = greeted;
+            connection.ready.store(greeted, Ordering::Relaxed);
+            let forwarders = handlers::spawn_forwarders(&connection);
+
+            let text = serde_json::to_string(&ClientFrame { id: 1, body }).expect("frame");
+            let answer = connection.handle_text(&text).await.expect("an answer");
+            state.hosts.set_installed([HarnessKind::ClaudeCode]);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(rx.try_recv().is_err(), "the change overtook the answer");
+
+            // As the lane does.
+            let queued = connection.send(Outbound::Text(answer)).await;
+            assert!(queued.is_ok(), "the answer is queued");
+            connection.answering = None;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut told = Vec::new();
+            while told.len() < 2 {
+                let next = within("the answer and the change", rx.recv()).await;
+                let Some(Outbound::Text(text)) = next else {
+                    panic!("not a text frame");
+                };
+                let hosts = match serde_json::from_str(&text).expect("a frame") {
+                    ServerFrame::Response {
+                        result:
+                            Ok(ResponseBody::Hello { hosts, .. } | ResponseBody::Hosts { hosts }),
+                        ..
+                    } => hosts,
+                    ServerFrame::Event {
+                        event: Event::HostsChanged { hosts, .. },
+                        ..
+                    } => hosts,
+                    // Another service's news, such as the computer's load.
+                    _ => continue,
+                };
+                told.push(hosts[0].harnesses.clone());
+            }
+            assert_eq!(told, [Vec::new(), vec![HarnessKind::ClaudeCode]]);
+            for forwarder in forwarders {
+                forwarder.abort();
+            }
+        }
+    }
+
+    /// While the history is rebuilt a message waits, and the health check, the
+    /// thread list and a new window's subscription do not (ADR-263).
+    #[tokio::test]
+    async fn health_and_lists_answer_while_a_message_waits_for_the_rebuild() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let rebuild = state.manager.hold_writes().await;
+        let mut sent = {
+            let manager = Arc::clone(&state.manager);
+            tokio::spawn(async move {
+                manager
+                    .send_message(&thread_id, "meanwhile".into(), Vec::new())
+                    .await
+            })
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut sent)
+                .await
+                .is_err(),
+            "the message waits"
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let Json(health) = healthz(State(state.clone())).await;
+            assert_eq!(health["threads"], 1);
+            let mut socket = LiveSocket::open(&state).await;
+            socket.send(
+                2,
+                ClientRequest::Subscribe {
+                    topics: vec![Topic::All],
+                    since_seq: None,
+                    accepts_snapshot: false,
+                    thread_ids: None,
+                },
+            );
+            assert!(matches!(
+                socket.reply(2).await,
+                Ok(ResponseBody::Subscribed { .. })
+            ));
+            socket.task.abort();
+        })
+        .await
+        .expect("a reader waited for the rebuild");
+        drop(rebuild);
+        sent.await.expect("send task").expect("accepted after it");
+    }
+
     /// ADR-204: a ping is answered from the reader while the ordered lane
     /// runs a slow request, so a busy daemon never looks dead.
     #[tokio::test]
@@ -6388,10 +6795,14 @@ mod tests {
             origin: SessionOrigin::local(),
             watches: HashMap::new(),
             searches: HashMap::new(),
+            downloads: tokio::task::JoinSet::new(),
+            page_queue: tx.clone(),
             chunks: HashMap::new(),
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
+            answer_gate: Arc::default(),
+            answering: None,
             thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
             local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
@@ -7224,6 +7635,170 @@ mod tests {
             connection.searches.is_empty(),
             "the close ends live searches"
         );
+    }
+
+    /// A search whose worker died sends no last batch; the client still hears
+    /// that it is over, after the results already found.
+    #[tokio::test]
+    async fn a_search_that_ends_without_a_last_batch_still_ends_for_the_client() {
+        let (batches, rx) = mpsc::channel(4);
+        let (tx, mut out) = mpsc::channel(4);
+        batches
+            .send(rein_protocol::FsSearchBatch {
+                search_id: "search-7".into(),
+                results: Vec::new(),
+                done: false,
+                truncated: false,
+            })
+            .await
+            .expect("a batch");
+        drop(batches);
+        forward_search("search-7".into(), rx, tx, 0).await;
+        let mut ends = Vec::new();
+        while let Some(Outbound::Text(text)) = out.recv().await {
+            let frame: ServerFrame = serde_json::from_str(&text).expect("a server frame");
+            let ServerFrame::Event {
+                event:
+                    Event::FsSearchBatch {
+                        search_id, done, ..
+                    },
+                ..
+            } = frame
+            else {
+                panic!("not a search batch: {text}");
+            };
+            assert_eq!(search_id, "search-7");
+            ends.push(done);
+        }
+        assert_eq!(ends, vec![false, true]);
+    }
+
+    /// `FsDownload` answers with the size, then sends every byte in order; a
+    /// file it will not send is an error and no stream (ADR-256).
+    #[tokio::test]
+    async fn a_file_past_one_frame_downloads_whole() {
+        let (data, state, _thread_id) = replay_fixture().await;
+        let root = data.path().join("downloads");
+        std::fs::create_dir_all(&root).expect("workspace");
+        let bytes: Vec<u8> = (0..5 * 1024 * 1024 + 7_u32)
+            .map(|value| (value % 251) as u8)
+            .collect();
+        std::fs::write(root.join("film.bin"), &bytes).expect("file");
+        std::fs::write(root.join("empty.txt"), "").expect("file");
+        let workspace = state
+            .fs
+            .allow_root(&root)
+            .expect("allow the workspace")
+            .display()
+            .to_string();
+        let (mut connection, mut out) = replay_connection(&state, 256);
+        let request = |id: u64, path: &str| {
+            serde_json::to_string(&ClientFrame {
+                id,
+                body: ClientRequest::FsDownload {
+                    host: rein_protocol::HostId::new("host_replay_test"),
+                    workspace: workspace.clone(),
+                    path: path.into(),
+                },
+            })
+            .expect("frame")
+        };
+        async fn answer(out: &mut mpsc::Receiver<Outbound>) -> Result<ResponseBody, ProtoError> {
+            let Some(Outbound::Text(text)) = out.recv().await else {
+                panic!("no answer");
+            };
+            match serde_json::from_str(&text).expect("a server frame") {
+                ServerFrame::Response { result, .. } => result,
+                other => panic!("not a response: {other:?}"),
+            }
+        }
+
+        let deferred = connection.handle_frame(&request(1, "film.bin")).await;
+        assert!(deferred.is_none(), "it answers from its own task");
+        let Ok(ResponseBody::FsDownload {
+            name,
+            size,
+            stream_id,
+        }) = answer(&mut out).await
+        else {
+            panic!("the download did not start");
+        };
+        assert_eq!((name.as_str(), size), ("film.bin", bytes.len() as u64));
+        let mut read = Vec::new();
+        let mut next = 0;
+        while read.len() < bytes.len() {
+            let Some(Outbound::Binary(frame)) = out.recv().await else {
+                panic!("the stream ended early");
+            };
+            let frame = BinaryFrame::decode(&frame).expect("a binary frame");
+            assert_eq!(frame.kind, BinaryKind::BlobChunk);
+            assert_eq!((frame.stream_id, frame.seq), (stream_id, next));
+            next += 1;
+            read.extend(frame.payload);
+        }
+        assert!(read == bytes, "the bytes arrive as they are on disk");
+
+        connection.handle_frame(&request(2, "empty.txt")).await;
+        assert!(matches!(
+            answer(&mut out).await,
+            Ok(ResponseBody::FsDownload { size: 0, .. })
+        ));
+        // The next message is the next answer: an empty file sends no chunk.
+        connection.handle_frame(&request(3, "../host.db")).await;
+        let error = answer(&mut out).await.expect_err("outside the workspace");
+        assert_eq!(error.code, ProtoErrorCode::Forbidden);
+    }
+
+    /// A client that reads nothing keeps its downloads open; one connection
+    /// gets only so many, and a finished one makes room (ADR-256).
+    #[tokio::test]
+    async fn a_connection_downloads_only_so_many_files_at_a_time() {
+        let (data, state, _thread_id) = replay_fixture().await;
+        let root = data.path().join("downloads");
+        std::fs::create_dir_all(&root).expect("workspace");
+        std::fs::write(root.join("film.bin"), vec![7_u8; FILE_CHUNK_BYTES * 4]).expect("file");
+        let workspace = state
+            .fs
+            .allow_root(&root)
+            .expect("allow the workspace")
+            .display()
+            .to_string();
+        // Room for one frame: every download waits for the client.
+        let (mut connection, mut out) = replay_connection(&state, 1);
+        let request = |id: u64| {
+            serde_json::to_string(&ClientFrame {
+                id,
+                body: ClientRequest::FsDownload {
+                    host: rein_protocol::HostId::new("host_replay_test"),
+                    workspace: workspace.clone(),
+                    path: "film.bin".into(),
+                },
+            })
+            .expect("frame")
+        };
+        for id in 0..MAX_DOWNLOADS as u64 {
+            assert!(connection.handle_frame(&request(id)).await.is_none());
+        }
+        let refused = connection
+            .handle_frame(&request(90))
+            .await
+            .expect("refused at once");
+        let ServerFrame::Response {
+            result: Err(error), ..
+        } = serde_json::from_str(&refused).expect("a server frame")
+        else {
+            panic!("one too many was accepted: {refused}");
+        };
+        assert_eq!(error.code, ProtoErrorCode::RateLimited);
+
+        // Read until every download is through, then ask again.
+        while !connection.downloads.is_empty() {
+            tokio::select! {
+                _ = out.recv() => {}
+                _ = connection.downloads.join_next() => {}
+            }
+        }
+        assert!(connection.handle_frame(&request(91)).await.is_none());
     }
 
     /// `Subscribe { thread_ids }` names the set before the replay, as a client

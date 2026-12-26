@@ -7,6 +7,7 @@ import {
   appendReviewBlocks,
   commentRange,
   deleteReviewComment,
+  followQuote,
   listReviewComments,
   type ReviewComment,
   resetReviewComments,
@@ -157,5 +158,50 @@ describe("review comments", () => {
     expect(text).toContain("Review comment · src/auth/session.ts");
     expect(text).toContain("Review comment · src/b.ts");
     expect(remove).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("following quoted lines", () => {
+  const at = (number: number, ...texts: string[]) =>
+    comment({
+      startLine: number,
+      endLine: number + texts.length - 1,
+      lines: texts.map((text, index) => ({ number: number + index, sign: "+", text })),
+    });
+
+  it("keeps a quote whose lines did not change, even with a twin nearby", () => {
+    const quote = at(3, "x();");
+    expect(followQuote(quote, ["x();", "y();", "x();"])).toBe(quote);
+  });
+
+  it("moves to the nearest identical run, as a whole", () => {
+    const moved = followQuote(at(2, "x();", "y();"), ["x();", "z", "z", "x();", "y();"]);
+    expect(moved).toMatchObject({ startLine: 4, endLine: 5 });
+    expect(moved?.lines.map((line) => line.number)).toEqual([4, 5]);
+  });
+
+  it("follows lines up a file that got shorter", () => {
+    expect(followQuote(at(9, "x();"), ["a", "x();"])?.startLine).toBe(2);
+  });
+
+  it("gives up on lines that are gone, and on a brace that has twins everywhere", () => {
+    expect(followQuote(at(2, "x();"), ["a", "b"])).toBeNull();
+    expect(followQuote(at(2, "}"), ["}", "b", "}"])).toBeNull();
+    expect(followQuote(at(1, "}"), ["}", "b"])).not.toBeNull();
+  });
+
+  it("leaves removed lines inside a new-side quote as they were", () => {
+    const quote = comment({
+      startLine: 1,
+      endLine: 1,
+      lines: [
+        { number: null, sign: "-", text: "old" },
+        { number: 1, sign: "+", text: "new" },
+      ],
+    });
+    expect(followQuote(quote, ["first", "new"])?.lines.map((line) => line.number)).toEqual([
+      null,
+      2,
+    ]);
   });
 });

@@ -143,7 +143,7 @@ fn rate_limits_are_detected_once_with_a_reset_time() {
         })
         .collect();
     assert_eq!(limits.len(), 1, "one limit per turn: {limits:?}");
-    assert_eq!(limits[0].0.map(|at| at.timestamp()), Some(1_794_805_200));
+    assert_eq!(limits[0].0.map(|at| at.timestamp()), Some(4_102_444_800));
     assert!(limits[0].1);
     assert!(
         events

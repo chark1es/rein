@@ -77,7 +77,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "harness update broadcast",
             topic: Some(Topic::Hosts),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |event: rein_protocol::HarnessUpdateEvent, _last| {

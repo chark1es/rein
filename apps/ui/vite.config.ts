@@ -142,6 +142,8 @@ export default defineConfig({
     strictPort: true,
   },
   envPrefix: ["VITE_", "TAURI_ENV_*"],
+  // Mermaid's worker (ADR-272) fetches only the kinds of diagram it draws.
+  worker: { format: "es" },
   build: {
     target: process.env.TAURI_ENV_PLATFORM === "windows" ? "chrome105" : "safari15",
     minify: process.env.TAURI_ENV_DEBUG ? false : "oxc",

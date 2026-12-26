@@ -1,5 +1,5 @@
 /**
- * The mock daemon's phone widgets (ADR-260). Its agents are scripted and
+ * The mock daemon's phone widgets (ADR-276). Its agents are scripted and
  * write none, so the list starts with what they would have made.
  */
 import type { HomeWidget, HomeWidgetsRequest, HomeWidgetsView } from "@/gen";

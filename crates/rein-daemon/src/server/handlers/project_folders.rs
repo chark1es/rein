@@ -1,4 +1,4 @@
-//! A project's other repositories and folders (ADR-261): read and replaced as
+//! A project's other repositories and folders (ADR-278): read and replaced as
 //! a whole. The scope gate already ran.
 
 use rein_protocol::{ClientRequest, ProjectFoldersRequest, ProtoError, ResponseBody};

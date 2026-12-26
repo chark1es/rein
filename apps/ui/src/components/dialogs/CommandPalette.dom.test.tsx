@@ -356,7 +356,7 @@ describe("CommandPalette keyboard", () => {
   });
 });
 
-describe("command palette: the archive (ADR-250)", () => {
+describe("command palette: the archive (ADR-274)", () => {
   const settled = { settled_override: "settled", section: "settled", tab: "settled" } as const;
   const archived = { ...settled, archived_at: "2026-01-02T00:00:00Z" };
   const item = (label: string) => screen.queryByText(label)?.closest("[data-slot=command-item]");

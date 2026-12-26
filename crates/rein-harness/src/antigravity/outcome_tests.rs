@@ -271,6 +271,71 @@ fn a_rejected_thinking_signature_retires_the_saved_conversation() {
     }
 }
 
+/// Media agy or Gemini refuses is saved in the conversation, so it retires
+/// that conversation; a 400 about anything else does not.
+#[test]
+fn rejected_media_retires_the_saved_conversation() {
+    let rejected = |message: &str| LoggedOutcome::Failed {
+        message: message.into(),
+        retryable: true,
+        history_rejected: true,
+    };
+    let body = serde_json::json!({"error": {
+        "code": 400,
+        "details": [{
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "domain": "cloudcode-pa.googleapis.com",
+            "metadata": {"error_number": "2011"},
+            "reason": "INVALID_MEDIA"
+        }],
+        "message": "Media input rejected.",
+        "status": "INVALID_ARGUMENT"
+    }});
+    for error in [
+        format!(
+            "Agent execution terminated due to error.\u{12}INVALID_ARGUMENT (code 400): Request \
+             failed.\u{1a}HTTP 400 Bad Request\n\n{body}\n"
+        ),
+        "Error 400, Message: Media input rejected., Status: INVALID_ARGUMENT, Details: \
+         [map[@type:type.googleapis.com/google.rpc.ErrorInfo \
+         domain:cloudcode-pa.googleapis.com metadata:map[error_number:2011] \
+         reason:INVALID_MEDIA]]"
+            .to_owned(),
+        "INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, \
+         corrupted, or malformed."
+            .to_owned(),
+    ] {
+        assert_eq!(
+            classify_text(&error_text(&error), true),
+            rejected(MEDIA_REJECTED_MESSAGE),
+            "{error}"
+        );
+    }
+    let budget = "generating and executing: resolving message[47] media: mediaresolve: request \
+                  inline media budget exceeded: request media exceeds limit 25165824";
+    assert_eq!(
+        classify_text(&error_text(budget), true),
+        rejected(MEDIA_BUDGET_MESSAGE)
+    );
+
+    for error in [
+        "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+        "Error 400, Message: Unknown field reason:INVALID_MEDIA, Status: INVALID_ARGUMENT, \
+         Details: []",
+    ] {
+        assert!(
+            matches!(
+                classify_text(&error_text(error), true),
+                LoggedOutcome::Failed {
+                    history_rejected: false,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn a_verification_request_asks_the_person_to_verify() {
     for pretty in [false, true] {

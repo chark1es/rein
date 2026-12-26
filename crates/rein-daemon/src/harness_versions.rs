@@ -2498,6 +2498,7 @@ mod tests {
         let work = crate::host_update::RestartWork {
             turns: Arc::new(NoTurns),
             installs: service.machine_installs(),
+            terminals: Arc::new(|| 0),
         };
         assert_eq!(work.running_installs().await, 0);
         service
@@ -3099,6 +3100,7 @@ mod tests {
             Arc::new(RestartWork {
                 turns: Arc::new(NoTurns),
                 installs: Arc::clone(&installs),
+                terminals: Arc::new(|| 0),
             }),
             Arc::new(RestartSignal::default()),
         );
@@ -3133,8 +3135,11 @@ mod tests {
         assert_eq!(installs.in_flight(), 2);
 
         assert_eq!(
-            host.commit("r1".into(), false).await,
-            Some(rein_protocol::HostUpdateFailure::ActiveTurns { count: 2 })
+            host.commit("r1".into(), false, false).await,
+            Some(rein_protocol::HostUpdateFailure::ActiveTurns {
+                count: 2,
+                terminals: None
+            })
         );
 
         runner.gate.add_permits(1);
@@ -3147,7 +3152,7 @@ mod tests {
         until(|| installs.in_flight() == 0).await;
 
         // Nothing runs now: the restart goes ahead and closes the machine.
-        assert_eq!(host.commit("r1".into(), false).await, None);
+        assert_eq!(host.commit("r1".into(), false, false).await, None);
         let refused = versions
             .start_update(HarnessKind::ClaudeCode)
             .await

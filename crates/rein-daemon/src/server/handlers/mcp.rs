@@ -192,7 +192,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "MCP hub broadcast",
             topic: Some(Topic::Mcp),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |event: HubEvent, last: &AtomicU64| map_event(event, last),
@@ -207,12 +207,14 @@ fn map_event(event: HubEvent, last: &AtomicU64) -> Option<ForwardFrame> {
             status,
             tool_count,
             message,
+            sign_in,
             at,
         } => Event::McpServerStatus {
             server,
             status,
             tool_count,
             message,
+            sign_in,
             at,
         },
         HubEvent::ToolCalled {

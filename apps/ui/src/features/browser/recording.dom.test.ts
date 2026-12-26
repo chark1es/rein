@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-/** Recording an agent's tab in the desktop app (ADR-280). */
+/** Recording an agent's tab in the desktop app (ADR-283). */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Allowed, isRecording, startRecording, takeRecording } from "./recording";

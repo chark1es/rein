@@ -176,6 +176,9 @@ export function demoBrowserBridge(): BrowserBridge {
       if (!host) throw new Error("the demo page is not on screen");
       return capture(host);
     },
+    find: async () => null,
+    keys: async () => undefined,
+    showDownload: async () => undefined,
     close: async (id) => {
       tabs.delete(id);
     },

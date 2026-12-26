@@ -213,7 +213,7 @@ export function useProjectConfig(
 
 /**
  * Whether the file names worktree commands this computer has not approved
- * (ADR-262). An approval of the file from an app that does not know them does
+ * (ADR-280). An approval of the file from an app that does not know them does
  * not cover them, so the review is offered again.
  */
 export function worktreeCommandsPending(view: ProjectConfigView): boolean {
@@ -335,7 +335,7 @@ onProjectActionFrame((event, source) => {
   const before = state.runs[run.run_id];
   putRun(run, source as ReinClient);
   // A setup step that serves a page opens it where its thread is on screen
-  // (ADR-262). A manual run opens it on the device that asked, not here.
+  // (ADR-280). A manual run opens it on the device that asked, not here.
   if (!before && run.trigger === "worktree_create" && run.open_preview && !run.exit) {
     void loadRunPreview()
       .then((open) => open(run, source as ReinClient))

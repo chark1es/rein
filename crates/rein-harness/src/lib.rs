@@ -36,6 +36,7 @@ mod antigravity;
 mod attachments;
 mod claude_code;
 mod codex;
+mod command_output;
 pub mod commands;
 mod context;
 pub use context::is_context_overflow;
@@ -44,6 +45,7 @@ pub mod extra_dirs;
 mod fake;
 mod goals;
 mod homes;
+pub mod image_decode;
 pub mod instruction_channel;
 mod managed_program;
 pub mod models;
@@ -59,6 +61,7 @@ pub mod registry;
 pub mod sdk;
 pub mod setup;
 pub mod stats;
+mod stop_gate;
 #[cfg(test)]
 mod test_scripts;
 mod tool_summary;
@@ -81,8 +84,8 @@ pub use antigravity::{
 };
 pub use attachments::{AttachmentClass, AttachmentDelivery, media_type, path_line, strategy};
 pub use claude_code::{
-    CLAUDE_PARENT_ENV, ClaudeCodeHarness, ClaudeCodeSession, ClaudeStreamParser,
-    ENV_ANTHROPIC_AUTH_TOKEN, ENV_ANTHROPIC_BASE_URL, ENV_ANTHROPIC_MODEL,
+    ALLOW_SESSION_OPTION, CLAUDE_PARENT_ENV, ClaudeCodeHarness, ClaudeCodeSession,
+    ClaudeStreamParser, ENV_ANTHROPIC_AUTH_TOKEN, ENV_ANTHROPIC_BASE_URL, ENV_ANTHROPIC_MODEL,
     ENV_ANTHROPIC_SMALL_FAST_MODEL, ENV_DISABLE_AUTO_MEMORY, ENV_GATEWAY_MODEL_DISCOVERY,
     ENV_MCP_AUTH_TOKEN, ENV_MCP_BEARER_TOKEN, ENV_PERMISSION_MODE, ENV_PERMISSION_PROMPT_TOOL,
     ENV_SYSTEM_PROMPT_SNAPSHOT_OFF, LimitSignal, MIN_SNAPSHOT_OFF_VERSION, TurnReport,
@@ -192,6 +195,16 @@ pub enum NativeFork {
 pub struct SessionSpec {
     /// Absolute workspace path on the host.
     pub workspace: PathBuf,
+    /// Whether the code there is a stranger's, and the person has not said
+    /// that its setup may run (ADR-266).
+    ///
+    /// The project's own configuration of the harness (settings, hooks,
+    /// permission rules, plugins, MCP servers, commands, agents, environment)
+    /// must then have no effect, while the person's own keeps it. An adapter
+    /// that cannot promise that refuses the start with
+    /// [`HarnessError::HeldCode`]. Plain instruction files may be read: they
+    /// neither run nor allow anything.
+    pub foreign: bool,
     /// Model slug.
     pub model: String,
     /// Permission autonomy chosen when the thread was created (or last
@@ -568,6 +581,15 @@ pub enum HarnessEvent {
         /// What to tell the person.
         message: String,
     },
+    /// The harness moved the session to another model by itself (a safeguard's
+    /// fallback, a model the organization restricts).
+    ///
+    /// A report, not a selection: the daemon shows and prices the thread on
+    /// it, and never sends it back.
+    ModelSwitched {
+        /// The model that answers from now on.
+        model: String,
+    },
     /// The provider is retrying a failed request by itself (ADR-201).
     ///
     /// Not a failure: a retry that succeeds is invisible, so it raises no
@@ -879,6 +901,9 @@ pub enum HarnessError {
         /// The limit the adapter parsed, with its reset when the detail named
         /// one.
         limit: LimitSignal,
+        /// The prompt never reached the transport, as with
+        /// [`Self::NotSent`]. `false` when it may have.
+        unsent: bool,
     },
     /// The vendor protocol did not match what the adapter understands.
     #[error("{harness:?} protocol error: {message}")]
@@ -887,6 +912,18 @@ pub enum HarnessError {
         harness: HarnessKind,
         /// What was wrong.
         message: String,
+    },
+    /// The folder holds a stranger's code, whose configuration this harness
+    /// would run or obey, and offers no way to leave out
+    /// ([`SessionSpec::foreign`]). Nothing was started.
+    #[error(
+        "{agent} was not started: it would run the hooks, plugins and MCP servers that this fork's branch brings, and it has no switch to leave them out"
+    )]
+    HeldCode {
+        /// Harness involved.
+        harness: HarnessKind,
+        /// The agent's name, as the person knows it.
+        agent: String,
     },
     /// The harness cannot perform the requested operation.
     #[error("{harness:?} does not support {feature}")]
@@ -970,6 +1007,15 @@ impl HarnessError {
             Self::RateLimited { limit, .. } => Some(limit),
             _ => None,
         }
+    }
+
+    /// Whether the text is known never to have reached the harness, so it can
+    /// be sent again without a risk of delivering it twice.
+    pub fn never_sent(&self) -> bool {
+        matches!(
+            self,
+            Self::NotSent { .. } | Self::RateLimited { unsent: true, .. }
+        )
     }
 }
 

@@ -157,9 +157,10 @@ export function DelegatedLine({ item, threadId }: { item: DelegatedItem; threadI
   const view = useSubagentStore(
     (state) => entryFor(state, threadId).views[item.subagentId] ?? null,
   );
+  const listRead = useSubagentStore((state) => entryFor(state, threadId).loaded);
   useEffect(() => {
-    void loadSubagents(threadId);
-  }, [threadId]);
+    if (!listRead) void loadSubagents(threadId);
+  }, [threadId, listRead]);
   const row = view ? rowFromView(view) : null;
   const now = useNow(row?.active ?? false);
   const status: SubagentRow["status"] =

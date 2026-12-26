@@ -1,0 +1,68 @@
+<!doctype html>
+<!--
+  The desktop window's first page (ADR-261): shown while the shell starts this
+  computer's daemon, then replaced by the app
+  (apps/desktop/src-tauri/src/daemon.rs, `bootstrap`). Static, with no access
+  to the daemon: it opens no connection and is never given a token.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>rein</title>
+    <script src="theme-boot.js"></script>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: oklch(0.995 0.0015 260);
+        --fg-2: oklch(0.44 0.007 260);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not(.light) {
+          --bg: oklch(0.19 0.004 260);
+          --fg-2: oklch(0.76 0.005 260);
+        }
+      }
+      :root.dark {
+        --bg: oklch(0.19 0.004 260);
+        --fg-2: oklch(0.76 0.005 260);
+      }
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        display: grid;
+        place-items: center;
+        padding: 0 16px;
+        background: var(--bg);
+        color: var(--fg-2);
+        font:
+          13px/1.5 ui-sans-serif,
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      /* A usual start is over before this shows. */
+      main {
+        max-width: 22rem;
+        text-align: center;
+        visibility: hidden;
+        animation: show 0s 600ms forwards;
+      }
+      @keyframes show {
+        to {
+          visibility: visible;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="status" role="status">Starting rein on this computer…</main>
+    <script src="starting.js"></script>
+  </body>
+</html>

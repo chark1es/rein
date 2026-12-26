@@ -17,11 +17,13 @@ import androidx.activity.enableEdgeToEdge
  * rein's Android entry point.
  *
  * Tauri ships `handleBackNavigation = false`, so the hardware back button would
- * close the app straight from a thread. We own the callback instead and map it
- * onto the WebView's own history, which is the same history the React router
- * writes through `history.pushState`. The React app already listens for
- * `popstate`, so back walks thread -> inbox exactly like the system gesture
- * users expect, and only exits once there is nothing left to pop.
+ * close the app straight from a thread. We own the callback instead. The page
+ * is asked first: an open sheet, dialog, menu, terminal or draft closes and
+ * nothing else moves (ADR-260). Otherwise back maps onto the WebView's own
+ * history, which is the same history the React router writes through
+ * `history.pushState`. The React app already listens for `popstate`, so back
+ * walks thread -> inbox exactly like the system gesture users expect, and only
+ * exits once there is nothing left to pop.
  */
 class MainActivity : TauriActivity() {
   private var reinWebView: WebView? = null
@@ -38,6 +40,22 @@ class MainActivity : TauriActivity() {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
     watchNetwork()
+    if (ActivityRules.takesLaunchShare(restored = savedInstanceState != null)) takeShare(intent)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    if (!ActivityRules.replaysOldIntent(intent.flags)) takeShare(intent)
+  }
+
+  /**
+   * Copies what another app shared, then tells the page (ADR-270). A page that
+   * is not listening yet finds it when it starts.
+   */
+  private fun takeShare(intent: Intent?) {
+    ShareIntake.take(this, intent) {
+      runOnUiThread { reinWebView?.evaluateJavascript(SHARE_RECEIVED_SCRIPT, null) }
+    }
   }
 
   /**
@@ -83,13 +101,22 @@ class MainActivity : TauriActivity() {
       object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
           val view = reinWebView
-          if (view != null && view.canGoBack()) {
-            view.goBack()
-          } else {
-            isEnabled = false
-            onBackPressedDispatcher.onBackPressed()
-            isEnabled = true
+          if (view == null) {
+            leave()
+            return
           }
+          view.evaluateJavascript(BACK_SCRIPT) { closed ->
+            // The renderer may have died, or the activity ended, meanwhile.
+            if (closed == "true" || reinWebView !== view) return@evaluateJavascript
+            if (view.canGoBack()) view.goBack() else leave()
+          }
+        }
+
+        /** Hands the press to the system, which puts the app away. */
+        private fun leave() {
+          isEnabled = false
+          onBackPressedDispatcher.onBackPressed()
+          isEnabled = true
         }
       },
     )
@@ -209,6 +236,9 @@ class MainActivity : TauriActivity() {
   }
 }
 
+/** Closes the newest open layer and says so (`apps/ui/src/lib/platform/backStack.ts`). */
+private const val BACK_SCRIPT = "!!(window.__reinBack && window.__reinBack())"
+
 /** `MEMORY_PRESSURE_EVENT` in `apps/ui/src/lib/platform/memoryPressure.ts`. */
 private const val MEMORY_PRESSURE_SCRIPT = "window.dispatchEvent(new Event('rein-memory-pressure'));"
 
@@ -217,3 +247,6 @@ private const val MEMORY_TRIM_SCRIPT = "window.dispatchEvent(new Event('rein-mem
 
 /** `NETWORK_CHANGED_EVENT` in `apps/ui/src/lib/client/client.ts`. */
 private const val NETWORK_CHANGED_SCRIPT = "window.dispatchEvent(new Event('rein-network-changed'));"
+
+/** `SHARE_RECEIVED_EVENT` in `apps/ui/src/lib/platform/shareInbox.ts`. */
+private const val SHARE_RECEIVED_SCRIPT = "window.dispatchEvent(new Event('rein-share-received'));"

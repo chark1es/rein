@@ -1,4 +1,4 @@
-//! The phone's home-screen widgets that agents keep (ADR-260).
+//! The phone's home-screen widgets that agents keep (ADR-276).
 //!
 //! The list lives in `<data_dir>/home-widgets.json` and reaches connected
 //! apps through [`HomeWidgetStore::subscribe`]. The content is plain text of

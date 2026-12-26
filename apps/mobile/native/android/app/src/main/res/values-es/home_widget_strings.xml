@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The words the home-screen widget draws itself (ADR-260); the rest comes
+<!-- The words the home-screen widget draws itself (ADR-276); the rest comes
      from the agent. Each language has the same names; HomeWidgetResourcesTest
      checks it. -->
 <resources>

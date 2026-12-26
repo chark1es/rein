@@ -1,5 +1,5 @@
 /**
- * A server browser profile's preferences as a file (ADR-280): the appearance,
+ * A server browser profile's preferences as a file (ADR-283): the appearance,
  * language and time zone its pages see, and nothing else.
  *
  * The file never holds the profile's name, home page, sign-ins or whether

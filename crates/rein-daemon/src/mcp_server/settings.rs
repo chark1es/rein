@@ -82,18 +82,14 @@ impl AgentToolSettingsStore {
     ) -> Result<Self, String> {
         let managed = ManagedSettings::new(policy, Section::AgentTools);
         let path = data_dir.join(FILE);
-        let stored = std::fs::read(&path);
-        let file: SettingsFile = match &stored {
-            Ok(bytes) => serde_json::from_slice(bytes).unwrap_or_else(|error| {
-                tracing::warn!(%error, path = %path.display(), "ignoring unreadable rein tool switches");
-                SettingsFile::default()
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => SettingsFile::default(),
-            Err(error) => {
+        let file: SettingsFile = crate::atomic_file::read_json(&path)
+            .unwrap_or_else(|error| {
                 tracing::warn!(%error, path = %path.display(), "could not read rein tool switches");
-                SettingsFile::default()
-            }
-        };
+                None
+            })
+            .unwrap_or_default();
+        // Policy needs the original keys to distinguish omissions from defaults.
+        let stored = std::fs::read(&path);
         let file = managed.effective(stored.as_deref().ok(), file)?;
         Ok(Self {
             path,
@@ -188,9 +184,7 @@ impl AgentToolSettingsStore {
             .managed
             .encode(&self.path, &SettingsFile::from(settings))
             .map_err(std::io::Error::other)?;
-        let temp = self.path.with_extension("tmp");
-        std::fs::write(&temp, bytes)?;
-        std::fs::rename(&temp, &self.path)
+        crate::atomic_file::write_atomic(&self.path, &bytes)
     }
 }
 
@@ -249,5 +243,24 @@ mod tests {
         assert!(!store.is_enabled(HarnessKind::Codex));
         let reopened = AgentToolSettingsStore::open(dir.path(), HostId::new("host_test"));
         assert!(!reopened.is_enabled(HarnessKind::Codex));
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside_before_the_next_save() {
+        for damaged in crate::atomic_file::DAMAGED {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join(FILE), damaged).expect("damage");
+            let store = AgentToolSettingsStore::open(dir.path(), HostId::new("host_test"));
+            assert!(store.is_enabled(HarnessKind::Codex));
+            store
+                .set_harness(HarnessKind::Codex, false)
+                .expect("the write succeeds");
+            assert_eq!(
+                crate::atomic_file::set_aside_in(dir.path()),
+                [damaged.to_vec()]
+            );
+            let reopened = AgentToolSettingsStore::open(dir.path(), HostId::new("host_test"));
+            assert!(!reopened.is_enabled(HarnessKind::Codex));
+        }
     }
 }

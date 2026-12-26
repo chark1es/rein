@@ -1,4 +1,4 @@
-//! The switch and the profiles a person made (ADR-280).
+//! The switch and the profiles a person made (ADR-283).
 //!
 //! They live in `server-browser.json` in the data folder. A profile is a name,
 //! the person's preferences and an empty folder; what its pages store there

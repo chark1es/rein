@@ -109,6 +109,7 @@ async fn live_cliproxyapi_detects_lists_and_runs_claude_code() {
     );
 
     let spec = SessionSpec {
+        foreign: false,
         session_instructions: None,
         stable_instructions: None,
         prompt_suggestions: None,

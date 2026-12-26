@@ -6,7 +6,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { readAloudSupported, startReadAloud, stopReadAloud, useReadingAloud } from "./readAloud";
 
 /**
- * Reads one reply aloud, or stops it (ADR-276). Quiet like Copy beside it,
+ * Reads one reply aloud, or stops it (ADR-282). Quiet like Copy beside it,
  * but it stays visible while it reads. Absent where the device has no
  * speech synthesis.
  */

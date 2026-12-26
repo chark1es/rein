@@ -1,5 +1,5 @@
 //! A project's other repositories and folders, and the ones each thread got
-//! (ADR-261).
+//! (ADR-278).
 //!
 //! Both live in `<data_dir>/project-folders.json`, written atomically. The
 //! project half is what the person set up. The thread half is written before

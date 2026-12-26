@@ -17,7 +17,7 @@ use rein_protocol::{ForgeKind, ForgeLabel};
 use serde_json::{Value, json};
 
 use crate::error::{ForgeError, Result};
-use crate::http::redact_configured;
+use crate::http::{after_sending, redact_configured};
 
 pub(crate) mod azure;
 pub(crate) mod gitea;
@@ -143,13 +143,15 @@ fn distinct(names: &[String]) -> Vec<String> {
 /// Says so when a request that files an issue ended without a clear answer.
 ///
 /// A dropped connection, a server error or an unreadable reply can all follow
-/// an issue the tracker did store, and filing it again would duplicate it.
+/// an issue the tracker did store, and filing it again would duplicate it. A
+/// [`ForgeError::Network`] never left this computer, so it filed nothing.
 pub(crate) fn filing_error(error: ForgeError) -> ForgeError {
     const CHECK: &str =
         "the issue may already be filed, so look for it on the tracker before filing it again";
     match error {
-        ForgeError::Network(message) => ForgeError::Network(format!("{message}; {CHECK}")),
-        ForgeError::Parse(message) => ForgeError::Parse(format!("{message}; {CHECK}")),
+        ForgeError::Unanswered(message) | ForgeError::Parse(message) => {
+            ForgeError::Unanswered(format!("{message}; {CHECK}"))
+        }
         other => other,
     }
 }
@@ -509,7 +511,8 @@ impl LinearClient {
         let data = self
             .query(LINEAR_CREATE_MUTATION, json!({"input": input}))
             .await
-            .map_err(filing_error)?;
+            // This client does not say whether the request left.
+            .map_err(|error| filing_error(after_sending(true, error)))?;
         let stored = &data["issueCreate"]["issue"];
         let summary = map_issue_summary(stored).ok_or_else(|| {
             filing_error(ForgeError::Parse(
@@ -1080,8 +1083,10 @@ mod tests {
 
     #[test]
     fn only_an_unclear_answer_warns_about_filing_twice() {
-        let warned = filing_error(ForgeError::Network("timed out".into())).to_string();
+        let warned = filing_error(ForgeError::Unanswered("timed out".into())).to_string();
         assert!(warned.contains("may already be filed"), "{warned}");
+        let unsent = filing_error(ForgeError::Network("no route".into())).to_string();
+        assert!(!unsent.contains("may already be filed"), "{unsent}");
         let refused = filing_error(ForgeError::Conflict("validation failed".into())).to_string();
         assert_eq!(refused, "validation failed");
     }

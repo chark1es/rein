@@ -1,5 +1,5 @@
 //! A browser on the computer itself, for when no desktop app has one
-//! (ADR-280).
+//! (ADR-283).
 //!
 //! The daemon runs a Chromium that is installed on the computer: a new
 //! headless process on a private pipe ([`cdp`], [`chrome`]), one for private

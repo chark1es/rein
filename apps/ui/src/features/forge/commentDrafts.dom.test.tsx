@@ -1,0 +1,67 @@
+// @vitest-environment jsdom
+
+import { act, cleanup, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ForgeRepoRef } from "@/gen";
+
+const repo: ForgeRepoRef = {
+  forge: "github",
+  base_url: "https://github.com",
+  owner: "acme",
+  repo: "widget",
+};
+
+/** The module as an app that was just opened has it, over the same storage. */
+async function openApp() {
+  vi.resetModules();
+  const { draftPlace, SENT_WAIT_MS, useCommentDrafts } = await import("./commentDrafts");
+  const box = renderHook(() => useCommentDrafts(draftPlace("acct_1", "pull", repo, 7))).result;
+  return { box, SENT_WAIT_MS };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  window.localStorage.clear();
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("words on their way to a forge", () => {
+  it("come back when the app was closed before the answer", async () => {
+    const first = await openApp();
+    act(() => first.box.current.write("Please add a test."));
+    act(() => void first.box.current.send("Please add a test."));
+    expect(first.box.current.read()).toBe("");
+    cleanup();
+
+    // Another window opened at once does not take them from the one that waits.
+    const second = await openApp();
+    expect(second.box.current.read()).toBe("");
+    act(() => second.box.current.write("And a changelog."));
+    act(() => void vi.advanceTimersByTime(second.SENT_WAIT_MS));
+    expect(second.box.current.read()).toBe("Please add a test.\n\nAnd a changelog.");
+    cleanup();
+    expect((await openApp()).box.current.read()).toBe("Please add a test.\n\nAnd a changelog.");
+  });
+
+  it.each([
+    [true, "Second"],
+    [false, "First\n\nSecond"],
+  ])("are gone or back once it is known (posted: %s)", async (posted, left) => {
+    const { box, SENT_WAIT_MS } = await openApp();
+    let settle: (posted: boolean) => void = () => undefined;
+    act(() => {
+      settle = box.current.send("First", "PRRT_1");
+    });
+    act(() => box.current.write("Second", "PRRT_1"));
+    act(() => settle(posted));
+    expect(box.current.read("PRRT_1")).toBe(left);
+    cleanup();
+    const later = await openApp();
+    act(() => void vi.advanceTimersByTime(SENT_WAIT_MS));
+    expect(later.box.current.read("PRRT_1")).toBe(left);
+    expect(later.box.current.read()).toBe("");
+  });
+});

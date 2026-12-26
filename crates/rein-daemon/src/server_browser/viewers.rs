@@ -1,4 +1,4 @@
-//! Live stills of a tab, per connection (ADR-280).
+//! Live stills of a tab, per connection (ADR-283).
 //!
 //! The browser makes a still only when the page changed, and only while
 //! somebody looks. Each connection gets the newest one once it has drawn the

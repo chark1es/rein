@@ -6,6 +6,7 @@
 use chrono::{DateTime, Utc};
 use rein_protocol::{
     ForgeCheckStatus, ForgeChecks, ForgeChecksState, ForgeKind, ForgePrState, ForgeRepoRef,
+    ForgeReview, ForgeReviewState,
 };
 use serde_json::Value;
 
@@ -145,6 +146,16 @@ pub fn repo_info_from(repo: &ForgeRepoRef, value: &Value) -> rein_protocol::Forg
     }
 }
 
+/// The head repository's full name when it is not `repo` (a fork). A deleted
+/// fork has no name left and counts as one.
+pub fn fork_name(repo: &ForgeRepoRef, head_repo: &Value) -> Option<String> {
+    match optional_text(head_repo, "full_name") {
+        Some(name) if name.eq_ignore_ascii_case(&repo.full_name()) => None,
+        Some(name) => Some(name),
+        None => Some("unknown".to_owned()),
+    }
+}
+
 /// Refuses a request from another repository on a forge rein does not open
 /// cross-repository requests on (GitLab, Bitbucket Cloud, Azure DevOps). The
 /// daemon never resolves a fork base there, so this only stops a client that
@@ -233,6 +244,81 @@ pub fn optional_text(value: &Value, key: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// The answer of an optional read, or `None` when this token cannot see it
+/// (403) or the server has no such thing (404).
+///
+/// Both answers are stable. Any other failure stays an error: a list that
+/// comes back empty for one read makes everything on it look new on the next.
+pub fn if_readable<T>(read: Result<T>) -> Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(ForgeError::Forbidden { .. } | ForgeError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The longest the reads that only add detail may hold back an answer that is
+/// already known. The app gives up on a request after ten seconds.
+pub const OPTIONAL_READS: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// When the optional reads of one answer, which starts them now, are over.
+pub fn optional_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + OPTIONAL_READS
+}
+
+/// An optional read, or `None` when it is not done by `deadline`. A read can
+/// otherwise wait a minute for the forge's rate limit alone.
+pub async fn optional_read<T>(
+    deadline: tokio::time::Instant,
+    read: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::time::timeout_at(deadline, read).await.ok()
+}
+
+/// Each reviewer's current word, from a forge that lists every review ever
+/// submitted.
+///
+/// An approval, a change request or a dismissal replaces what the same person
+/// said before. A later comment or a new review request does not take a
+/// verdict back, and someone who only commented keeps one row.
+pub fn latest_verdicts(mut history: Vec<ForgeReview>) -> Vec<ForgeReview> {
+    let is_verdict = |state| {
+        matches!(
+            state,
+            ForgeReviewState::Approved
+                | ForgeReviewState::ChangesRequested
+                | ForgeReviewState::Dismissed
+        )
+    };
+    history.sort_by_key(|review| review.submitted_at);
+    let mut latest: Vec<ForgeReview> = Vec::new();
+    for review in history {
+        match latest.iter_mut().find(|kept| kept.author == review.author) {
+            Some(kept) => {
+                if is_verdict(review.state)
+                    || (!is_verdict(kept.state) && review.state != ForgeReviewState::Pending)
+                {
+                    *kept = review;
+                }
+            }
+            None => latest.push(review),
+        }
+    }
+    latest
+}
+
+/// The review state of a PR whose reviewers each have one current word.
+pub fn aggregate_review(reviews: &[ForgeReview]) -> ForgeReviewState {
+    [
+        ForgeReviewState::ChangesRequested,
+        ForgeReviewState::Approved,
+        ForgeReviewState::Commented,
+    ]
+    .into_iter()
+    .find(|state| reviews.iter().any(|review| review.state == *state))
+    .unwrap_or(ForgeReviewState::Pending)
+}
+
 /// Fills the aggregate counters and state from a list of checks.
 pub fn finish_checks(
     repo: &ForgeRepoRef,
@@ -277,17 +363,6 @@ pub fn finish_checks(
         rerun: crate::rerun_support(repo.forge),
         updated_at: Utc::now(),
     }
-}
-
-/// The one state a pull request row shows for its reviewers' decisions.
-pub(crate) fn aggregate_review(
-    reviews: &[rein_protocol::ForgeReview],
-) -> rein_protocol::ForgeReviewState {
-    use rein_protocol::ForgeReviewState::{Approved, ChangesRequested, Commented, Pending};
-    [ChangesRequested, Approved, Commented]
-        .into_iter()
-        .find(|state| reviews.iter().any(|review| review.state == *state))
-        .unwrap_or(Pending)
 }
 
 /// Splits a commit message into its title and the rest.
@@ -653,13 +728,12 @@ pub fn github_check_status(status: &str, conclusion: Option<&str>) -> ForgeCheck
         _ => {}
     }
     match status {
-        "queued" => ForgeCheckStatus::Queued,
+        "queued" | "requested" | "pending" => ForgeCheckStatus::Queued,
         "in_progress" => ForgeCheckStatus::InProgress,
-        // Held by a deployment protection rule until someone approves it.
+        // Held by a deployment protection rule, usually until an
+        // environment's reviewers approve the job.
         "waiting" => ForgeCheckStatus::ActionRequired,
-        "requested" => ForgeCheckStatus::Queued,
         "completed" => ForgeCheckStatus::Unknown,
-        "pending" => ForgeCheckStatus::Queued,
         "success" => ForgeCheckStatus::Success,
         "failure" | "error" => ForgeCheckStatus::Failure,
         _ => ForgeCheckStatus::Unknown,
@@ -986,5 +1060,78 @@ mod tests {
         failing.checks[1].status = ForgeCheckStatus::Failure;
         let failed = finish_checks(&repo, 1, "abc".into(), failing.checks);
         assert_eq!(failed.state, ForgeChecksState::Failing);
+    }
+
+    #[test]
+    fn a_held_or_requested_github_run_has_not_finished() {
+        for (status, expected) in [
+            ("waiting", ForgeCheckStatus::ActionRequired),
+            ("requested", ForgeCheckStatus::Queued),
+        ] {
+            let mapped = github_check_status(status, None);
+            assert_eq!(mapped, expected, "{status}");
+            assert!(mapped.is_pending(), "{status}");
+        }
+    }
+
+    fn review(author: &str, state: ForgeReviewState, day: u32) -> ForgeReview {
+        ForgeReview {
+            author: author.into(),
+            state,
+            submitted_at: format!("2026-01-{day:02}T00:00:00Z").parse().ok(),
+            body: None,
+        }
+    }
+
+    #[test]
+    fn a_reviewers_newest_verdict_is_the_one_that_counts() {
+        use ForgeReviewState::{Approved, ChangesRequested, Commented, Dismissed, Pending};
+        for (history, current, aggregate) in [
+            (vec![ChangesRequested, Approved], Approved, Approved),
+            (
+                vec![ChangesRequested, Commented, Approved],
+                Approved,
+                Approved,
+            ),
+            (vec![Approved, Commented], Approved, Approved),
+            (
+                vec![Approved, ChangesRequested],
+                ChangesRequested,
+                ChangesRequested,
+            ),
+            (
+                vec![ChangesRequested, Pending],
+                ChangesRequested,
+                ChangesRequested,
+            ),
+            (vec![ChangesRequested, Dismissed], Dismissed, Pending),
+            (vec![Commented, Commented], Commented, Commented),
+            (vec![Pending, Commented], Commented, Commented),
+        ] {
+            let reviews = history
+                .iter()
+                .zip(1..)
+                .map(|(state, day)| review("ana", *state, day))
+                .collect();
+            let latest = latest_verdicts(reviews);
+            assert_eq!(latest.len(), 1, "{history:?}");
+            assert_eq!(latest[0].state, current, "{history:?}");
+            assert_eq!(aggregate_review(&latest), aggregate, "{history:?}");
+        }
+    }
+
+    #[test]
+    fn one_reviewers_approval_does_not_answer_anothers_request() {
+        // Listed out of order: the submission time decides.
+        let latest = latest_verdicts(vec![
+            review("ana", ForgeReviewState::Approved, 3),
+            review("ben", ForgeReviewState::ChangesRequested, 2),
+            review("ana", ForgeReviewState::ChangesRequested, 1),
+        ]);
+        assert_eq!(latest.len(), 2);
+        assert_eq!(
+            aggregate_review(&latest),
+            ForgeReviewState::ChangesRequested
+        );
     }
 }

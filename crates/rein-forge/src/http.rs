@@ -179,6 +179,24 @@ pub struct HttpResponse {
     pub content_type: Option<String>,
     /// Whether the body came from the ETag cache.
     pub from_cache: bool,
+    /// Whether it answers a write, so an answer that says nothing leaves open
+    /// whether the write went through.
+    pub to_write: bool,
+}
+
+/// `error` for a request that was sent: a write without a usable answer may
+/// have gone through.
+pub(crate) fn after_sending(to_write: bool, error: ForgeError) -> ForgeError {
+    match error {
+        ForgeError::Network(message)
+        | ForgeError::Parse(message)
+        | ForgeError::TooLarge(message)
+            if to_write =>
+        {
+            ForgeError::Unanswered(message)
+        }
+        other => other,
+    }
 }
 
 impl ForgeHttp {
@@ -409,8 +427,8 @@ impl ForgeHttp {
         // A write ends the background reuse when it starts, and again when
         // it ends (whatever the outcome): a read sent while it ran may hold
         // the old state.
-        let _write = is_write(&method, self.resource_for(url), body)
-            .then(|| WriteMark::start(&self.last_write));
+        let to_write = is_write(&method, self.resource_for(url), body);
+        let _write = to_write.then(|| WriteMark::start(&self.last_write));
 
         if let Some(body) = body {
             if let Some(content_type) = content_type {
@@ -430,7 +448,12 @@ impl ForgeHttp {
         }
         .send()
         .await
-        .map_err(|error| ForgeError::Network(self.sanitize(&error.to_string())))?;
+        .map_err(|error| {
+            // Without a connection, or a request to put on it, nothing left.
+            let sent = !error.is_connect() && !error.is_builder();
+            let error = ForgeError::Network(self.sanitize(&error.to_string()));
+            after_sending(to_write && sent, error)
+        })?;
 
         let status = response.status();
         let headers = response.headers().clone();
@@ -455,6 +478,7 @@ impl ForgeHttp {
                 body: cached.body,
                 content_type: cached.content_type,
                 from_cache: true,
+                to_write,
             });
         }
 
@@ -472,7 +496,7 @@ impl ForgeHttp {
             Err(error) => {
                 self.limiter
                     .observe(resource, &headers, status != StatusCode::FORBIDDEN);
-                return Err(error);
+                return Err(after_sending(to_write, error));
             }
         };
 
@@ -511,6 +535,7 @@ impl ForgeHttp {
             body,
             content_type,
             from_cache: false,
+            to_write,
         })
     }
 
@@ -606,10 +631,11 @@ impl ForgeHttp {
             return Ok(Value::Null);
         }
         serde_json::from_str(&response.body).map_err(|error| {
-            ForgeError::Parse(format!(
+            let error = ForgeError::Parse(format!(
                 "{} returned a non-JSON body: {error}",
                 self.forge.display_name()
-            ))
+            ));
+            after_sending(response.to_write, error)
         })
     }
 
@@ -650,11 +676,15 @@ impl ForgeHttp {
                         .unwrap_or_else(|| "an unnamed location".into())
                 ),
             },
-            status if status.is_server_error() => ForgeError::Network(format!(
-                "{} returned HTTP {}: {message}",
-                self.forge.display_name(),
-                status.as_u16()
-            )),
+            // Often a gateway's word, while the forge itself goes on.
+            status if status.is_server_error() => after_sending(
+                response.to_write,
+                ForgeError::Network(format!(
+                    "{} returned HTTP {}: {message}",
+                    self.forge.display_name(),
+                    status.as_u16()
+                )),
+            ),
             status => ForgeError::Http {
                 status: status.as_u16(),
                 message,
@@ -808,6 +838,7 @@ impl ForgeHttp {
             body: cached.body,
             content_type: cached.content_type,
             from_cache: true,
+            to_write: false,
         })
     }
 
@@ -1824,6 +1855,7 @@ mod tests {
             body,
             content_type: None,
             from_cache: false,
+            to_write: false,
         };
         client.status_error(&response).to_string()
     }

@@ -24,8 +24,10 @@ use chrono::{DateTime, Utc};
 use rein_protocol::ThreadId;
 use sha2::{Digest, Sha384};
 use sqlx::migrate::Migrator;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{SqlitePool, Transaction};
+use sqlx::sqlite::{
+    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+};
+use sqlx::{SqliteConnection, SqlitePool, Transaction};
 
 use crate::lifecycle::ThreadEvent;
 use crate::store::{EventStore, StoreError, StoredEvent};
@@ -156,6 +158,29 @@ pub async fn optimize_sqlite(pool: &SqlitePool) {
     let _ = sqlx::query("PRAGMA optimize").execute(pool).await;
 }
 
+/// How large a store's file is and how much of it holds nothing (ADR-263).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreSpace {
+    /// The database file, in bytes.
+    pub file_bytes: u64,
+    /// Pages deleted rows left behind, in bytes. SQLite writes new rows there
+    /// first, and only a vacuum gives them back to the disk.
+    pub free_bytes: u64,
+}
+
+/// One of the integer settings or counters SQLite answers `PRAGMA <name>`
+/// with. `name` must be a pragma name, never outside input.
+async fn pragma_u64(conn: &mut SqliteConnection, name: &str) -> Result<u64, sqlx::Error> {
+    let value: i64 = sqlx::query_scalar(&format!("PRAGMA {name}"))
+        .fetch_one(conn)
+        .await?;
+    Ok(u64::try_from(value).unwrap_or(0))
+}
+
+/// `PRAGMA auto_vacuum`'s answer for a file that can give free pages back a
+/// few at a time.
+const INCREMENTAL_AUTO_VACUUM: u64 = 2;
+
 /// Durable SQLite-backed event log.
 #[derive(Debug, Clone)]
 pub struct SqliteEventStore {
@@ -171,12 +196,16 @@ impl SqliteEventStore {
     ///
     /// The file is switched to write-ahead logging on open, so a database an
     /// older daemon wrote in rollback mode converts the first time it opens.
+    ///
+    /// A new file can give free pages back a few at a time
+    /// ([`Self::release_free_pages`]). A file from before ADR-263 cannot:
+    /// SQLite ignores the setting there until [`Self::reclaim`] rebuilds it.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let options = file_options(path.as_ref());
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .acquire_timeout(WRITER_ACQUIRE_TIMEOUT)
-            .connect_with(options.clone())
+            .connect_with(options.clone().auto_vacuum(SqliteAutoVacuum::Incremental))
             .await?;
         Self::migrate(&pool).await?;
         optimize_sqlite_on_open(&pool).await;
@@ -248,6 +277,64 @@ impl SqliteEventStore {
     /// and never waits for one in progress.
     pub fn reader(&self) -> &SqlitePool {
         &self.reader
+    }
+
+    /// How much of the file holds nothing.
+    pub async fn space(&self) -> Result<StoreSpace, StoreError> {
+        let mut conn = self.reader.acquire().await?;
+        let page = pragma_u64(&mut conn, "page_size").await?;
+        let pages = pragma_u64(&mut conn, "page_count").await?;
+        let free = pragma_u64(&mut conn, "freelist_count").await?;
+        Ok(StoreSpace {
+            file_bytes: page.saturating_mul(pages),
+            free_bytes: page.saturating_mul(free),
+        })
+    }
+
+    /// Rebuilds the file without its free pages (ADR-263), and lets it give
+    /// later ones back a few at a time ([`Self::release_free_pages`]).
+    ///
+    /// SQLite's `VACUUM` is one transaction: a crash, a full disk or a power
+    /// cut leaves the file as it was. Rows, sequences and `AUTOINCREMENT`
+    /// counters are unchanged. It holds the one writer connection for its
+    /// whole length and needs room for a second copy of the rows in the
+    /// temporary folder and a third in the write-ahead log, so the caller
+    /// checks both first; nothing calls this on its own.
+    pub async fn reclaim(&self) -> Result<(), StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("PRAGMA auto_vacuum = INCREMENTAL")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("VACUUM").execute(&mut *conn).await?;
+        // The smaller file is in the log until a checkpoint copies it over. A
+        // reader still on the old one makes that wait for the next checkpoint.
+        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&mut *conn)
+            .await;
+        Ok(())
+    }
+
+    /// Gives up to `max_pages` free pages back to the disk, leaving `keep` of
+    /// them for the rows to come. Returns how many it gave back: none for a
+    /// file that has to be rebuilt first ([`Self::reclaim`]).
+    ///
+    /// One write transaction, so a caller keeps `max_pages` small.
+    pub async fn release_free_pages(&self, max_pages: u64, keep: u64) -> Result<u64, StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        if pragma_u64(&mut conn, "auto_vacuum").await? != INCREMENTAL_AUTO_VACUUM {
+            return Ok(0);
+        }
+        let before = pragma_u64(&mut conn, "freelist_count").await?;
+        let pages = before.saturating_sub(keep).min(max_pages);
+        // `incremental_vacuum(0)` would give back every page.
+        if pages == 0 {
+            return Ok(0);
+        }
+        sqlx::query(&format!("PRAGMA incremental_vacuum({pages})"))
+            .execute(&mut *conn)
+            .await?;
+        let after = pragma_u64(&mut conn, "freelist_count").await?;
+        Ok(before.saturating_sub(after))
     }
 }
 
@@ -505,6 +592,107 @@ mod tests {
             .execute(store.reader())
             .await;
         assert!(write.is_err(), "the read pool refuses writes");
+    }
+
+    /// Fills `thread` with `count` events and deletes them behind the log's
+    /// back, the way compaction frees pages.
+    async fn fill_and_free(store: &SqliteEventStore, thread: &str, count: usize) {
+        let events: Vec<ThreadEvent> = (0..count)
+            .map(|index| ThreadEvent::GuestRequestAdded {
+                request_id: format!("request-{index}-{}", "x".repeat(400)),
+                at: Utc::now(),
+            })
+            .collect();
+        store.append(&ThreadId::new(thread), &events).await.unwrap();
+        sqlx::query("DELETE FROM thread_events WHERE thread_id = ?")
+            .bind(thread)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_store_gives_free_pages_back_a_few_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteEventStore::connect(dir.path().join("events.db"))
+            .await
+            .unwrap();
+        assert_eq!(pragma(store.pool(), "auto_vacuum").await, "2");
+        fill_and_free(&store, "th_gone", 2_000).await;
+        let full = store.space().await.unwrap();
+        assert!(full.free_bytes > 400_000, "{full:?}");
+        assert_eq!(store.release_free_pages(20, 10).await.unwrap(), 20);
+        while store.release_free_pages(50, 10).await.unwrap() > 0 {}
+        let page: u64 = pragma(store.pool(), "page_size").await.parse().unwrap();
+        let left = store.space().await.unwrap();
+        assert_eq!(left.free_bytes, 10 * page, "the slack stays");
+        assert!(left.file_bytes < full.file_bytes / 2, "{left:?}");
+        // Reopening keeps the mode and the events.
+        store
+            .append(&ThreadId::new("th_kept"), &events())
+            .await
+            .unwrap();
+        store.pool().close().await;
+        store.reader().close().await;
+        let store = SqliteEventStore::connect(dir.path().join("events.db"))
+            .await
+            .unwrap();
+        assert_eq!(pragma(store.pool(), "auto_vacuum").await, "2");
+        let kept = store.read_since(&ThreadId::new("th_kept"), 0).await;
+        assert_eq!(kept.unwrap().len(), 3);
+    }
+
+    /// A store from before ADR-263 gives nothing back until it is rebuilt,
+    /// and the rebuild keeps every row, sequence and counter.
+    #[tokio::test]
+    async fn reclaiming_an_older_store_shrinks_it_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.db");
+        {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(file_options(&path))
+                .await
+                .unwrap();
+            SqliteEventStore::migrate(&pool).await.unwrap();
+            pool.close().await;
+        }
+        let store = SqliteEventStore::connect(&path).await.unwrap();
+        assert_eq!(pragma(store.pool(), "auto_vacuum").await, "0");
+        let kept = ThreadId::new("th_kept");
+        store.append(&kept, &events()).await.unwrap();
+        fill_and_free(&store, "th_gone", 2_000).await;
+        let before = store.read_since(&kept, 0).await.unwrap();
+        let next_id = "SELECT seq FROM sqlite_sequence WHERE name = 'thread_events'";
+        let counter: i64 = sqlx::query_scalar(next_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(store.release_free_pages(100, 0).await.unwrap(), 0);
+        let full = store.space().await.unwrap();
+
+        store.reclaim().await.unwrap();
+
+        let left = store.space().await.unwrap();
+        assert_eq!(left.free_bytes, 0);
+        assert!(left.file_bytes < full.file_bytes / 2, "{left:?}");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            left.file_bytes,
+            "the file itself is smaller, not only the log's copy"
+        );
+        assert_eq!(store.read_since(&kept, 0).await.unwrap(), before);
+        let after: i64 = sqlx::query_scalar(next_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(after, counter, "a freed id is never given out again");
+        assert_eq!(pragma(store.pool(), "auto_vacuum").await, "2");
+        let next = store
+            .append(&kept, &[ThreadEvent::TurnQueued { at: Utc::now() }])
+            .await
+            .unwrap();
+        assert_eq!(next[0].seq, 4);
     }
 
     /// Stamps migration 1 with `checksum`, as another build would have.

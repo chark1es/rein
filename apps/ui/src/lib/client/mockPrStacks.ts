@@ -1,5 +1,5 @@
 import type {
-  ForgeMergeMethod,
+  ForgeLifecycleMergeMethod,
   ForgePrActionKind,
   ForgePrStack,
   ForgePrSummary,
@@ -127,7 +127,7 @@ export class MockPrStacks {
     repo: ForgeRepoRef,
     base: string,
     pins: ForgeStackPin[],
-    method: ForgeMergeMethod,
+    method: ForgeLifecycleMergeMethod,
     at: string,
   ): ForgeStackOutcome | StackRefusal {
     const first = pins[0];

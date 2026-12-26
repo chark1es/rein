@@ -300,26 +300,7 @@ impl KeyStore for FileKeyStore {
     }
 
     fn store(&self, identity: &DeviceIdentity) -> Result<(), KeyStoreError> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| KeyStoreError::Backend(error.to_string()))?;
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&self.path)
-            .map_err(|error| KeyStoreError::Backend(error.to_string()))?;
-        use std::io::Write;
-        file.write_all(identity.encode().as_bytes())
-            .map_err(|error| KeyStoreError::Backend(error.to_string()))?;
-        file.sync_all()
-            .map_err(|error| KeyStoreError::Backend(error.to_string()))?;
-        Ok(())
+        write_private_file(&self.path, identity.encode().as_bytes())
     }
 
     fn clear(&self) -> Result<(), KeyStoreError> {
@@ -469,8 +450,8 @@ impl KeyStore for KeychainOrFile {
 /// Writes `plaintext` to `path`, encrypted under a sibling key file.
 ///
 /// Used for the transport identity and by the daemon for its connect session
-/// (refresh token). The file is `0600` on Unix and written atomically enough
-/// for a single-user daemon: truncate, write, `fsync`.
+/// (refresh token). The file is `0600` on Unix and replaced as a whole, so a
+/// crash leaves the old secret or the new one.
 pub fn write_secret_file(path: &Path, plaintext: &[u8]) -> Result<(), KeyStoreError> {
     let key = load_or_create_file_key(path)?;
     let cipher = ChaCha20Poly1305::new((&key).into());
@@ -497,10 +478,8 @@ pub fn write_secret_file(path: &Path, plaintext: &[u8]) -> Result<(), KeyStoreEr
 ///
 /// Returns `Ok(None)` when the file does not exist.
 pub fn read_secret_file(path: &Path) -> Result<Option<Vec<u8>>, KeyStoreError> {
-    let encoded = match std::fs::read_to_string(path) {
-        Ok(value) => value,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(KeyStoreError::Backend(error.to_string())),
+    let Some(encoded) = read_text(path)? else {
+        return Ok(None);
     };
     let mut parts = encoded.trim().split(':');
     if parts.next() != Some(ENCRYPTED_PREFIX) {
@@ -576,6 +555,40 @@ pub fn remove_secret_file(path: &Path) -> Result<(), KeyStoreError> {
     Ok(())
 }
 
+/// Moves a secret file and its key file to `to`, keeping the two a pair.
+///
+/// For a file that is of no use where it is: the next [`write_secret_file`]
+/// then starts with a new key. The key is at both places while the file moves,
+/// so a crash never parts the two.
+pub fn move_secret_file(from: &Path, to: &Path) -> Result<(), KeyStoreError> {
+    let done = |result: std::io::Result<()>| match result {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(KeyStoreError::Backend(error.to_string()))
+        }
+        _ => Ok(()),
+    };
+    let (key, moved_key) = (key_path(from), key_path(to));
+    match std::fs::read(&key) {
+        Ok(bytes) => write_private_file(&moved_key, &bytes)?,
+        // Not there, or of no use to anyone.
+        Err(_) => done(std::fs::rename(&key, &moved_key))?,
+    }
+    done(std::fs::rename(from, to))?;
+    done(std::fs::remove_file(&key))
+}
+
+/// Reads a text file; `None` when it does not exist. Bytes that are not text
+/// are damage, not a read failure.
+fn read_text(path: &Path) -> Result<Option<String>, KeyStoreError> {
+    match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| KeyStoreError::Malformed("the file is not text".into())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(KeyStoreError::Backend(error.to_string())),
+    }
+}
+
 fn key_path(path: &Path) -> PathBuf {
     let mut value = path.as_os_str().to_owned();
     value.push(".key");
@@ -584,37 +597,54 @@ fn key_path(path: &Path) -> PathBuf {
 
 fn load_or_create_file_key(path: &Path) -> Result<[u8; KEY_LEN], KeyStoreError> {
     let key_path = key_path(path);
-    match std::fs::read_to_string(&key_path) {
-        Ok(value) => parse_key(value.trim()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut key = [0u8; KEY_LEN];
-            getrandom::fill(&mut key).map_err(|_| KeyStoreError::NoRandomness)?;
-            write_private_file(&key_path, hex::encode(key).as_bytes())?;
-            Ok(key)
-        }
-        Err(error) => Err(KeyStoreError::Backend(error.to_string())),
+    if let Some(value) = read_text(&key_path)? {
+        return parse_key(value.trim());
     }
+    let mut key = [0u8; KEY_LEN];
+    getrandom::fill(&mut key).map_err(|_| KeyStoreError::NoRandomness)?;
+    write_private_file(&key_path, hex::encode(key).as_bytes())?;
+    Ok(key)
 }
 
+/// Writes a `0600` file through a synced temporary file and a rename, so a
+/// crash, a power cut or a failed write leaves the old file or the new one,
+/// never an empty or partial one (ADR-262).
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
+    let mut unique = [0u8; 8];
+    getrandom::fill(&mut unique).map_err(|_| KeyStoreError::NoRandomness)?;
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(format!(".{}.tmp", hex::encode(unique)));
+    let staged = PathBuf::from(staged);
+    let result = replace_file(path, &staged, bytes);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    result.map_err(|error| KeyStoreError::Backend(error.to_string()))
+}
+
+fn replace_file(path: &Path, staged: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| KeyStoreError::Backend(error.to_string()))?;
+        std::fs::create_dir_all(parent)?;
     }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(path)
-        .map_err(|error| KeyStoreError::Backend(error.to_string()))?;
-    file.write_all(bytes)
-        .map_err(|error| KeyStoreError::Backend(error.to_string()))?;
-    file.sync_all()
-        .map_err(|error| KeyStoreError::Backend(error.to_string()))?;
+    let mut file = options.open(staged)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(staged, path)?;
+    // Make the rename itself durable, not just the bytes it points at.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(parent) = std::fs::File::open(parent)
+    {
+        let _ = parent.sync_all();
+    }
     Ok(())
 }
 
@@ -741,5 +771,58 @@ mod tests {
         }
         store.clear().unwrap();
         assert!(store.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        write_secret_file(&path, b"old").unwrap();
+        let staged = dir.path().join("staged");
+        // A staged file that is already there fails the write before the
+        // rename, as a full disk would.
+        std::fs::write(&staged, b"").unwrap();
+        assert!(replace_file(&path, &staged, b"new").is_err());
+        assert_eq!(read_secret_file(&path).unwrap().unwrap(), b"old");
+        write_secret_file(&path, b"new").unwrap();
+        assert_eq!(read_secret_file(&path).unwrap().unwrap(), b"new");
+        // The secret, its key and this test's own file: no temporary is left.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn damaged_secrets_read_as_malformed_and_move_with_their_key() {
+        for damaged in [&b""[..], b"\0\0\0\0", b"\xff\xfe", b"h4rn-encv1:12"] {
+            for of_key in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("secret");
+                write_secret_file(&path, b"old").unwrap();
+                let target = if of_key {
+                    key_path(&path)
+                } else {
+                    path.clone()
+                };
+                std::fs::write(&target, damaged).unwrap();
+                assert!(matches!(
+                    read_secret_file(&path),
+                    Err(KeyStoreError::Malformed(_))
+                ));
+                let aside = dir.path().join("aside");
+                move_secret_file(&path, &aside).unwrap();
+                assert!(aside.exists() && key_path(&aside).exists());
+                assert!(read_secret_file(&path).unwrap().is_none());
+                write_secret_file(&path, b"new").unwrap();
+                assert_eq!(read_secret_file(&path).unwrap().unwrap(), b"new");
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_identity_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileKeyStore::new(dir.path().join("identity"));
+        std::fs::write(store.path(), b"").unwrap();
+        assert!(load_or_create(&store).is_err());
+        assert_eq!(std::fs::read(store.path()).unwrap(), b"");
     }
 }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- xml/home_widget_info.xml for Android 16 and newer, whose lock screen can
-     take home-screen widgets unless one says not_keyguard (ADR-260). -->
+     take home-screen widgets unless one says not_keyguard (ADR-276). -->
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:configure="dev.spwnd.rein.HomeWidgetChooser"
     android:description="@string/home_widget_description"

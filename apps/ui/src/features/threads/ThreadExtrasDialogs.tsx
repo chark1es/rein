@@ -15,8 +15,11 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { useProjects } from "@/features/projects/store";
 import { closeSideChatAsk, showSideChat, useSideChatAsk } from "@/features/sideChats/sideChatStore";
-import { sideChatStart } from "@/features/sideChats/sideChats";
+import { sideChatStart, sideQuestion } from "@/features/sideChats/sideChats";
+import { RunSetupDialog } from "@/features/worktrees/RunSetup";
+import { useSetupAsked } from "@/features/worktrees/worktreeSetup";
 import type { Project, ThreadSummary } from "@/gen";
+import { useFormDraft } from "@/hooks/use-form-draft";
 import { sameFolder } from "@/lib/paths";
 import {
   openWhereStarted,
@@ -41,8 +44,8 @@ export { ProjectConfigReviewDialog } from "@/features/projectConfig/ReviewDialog
 export { openRunPreview } from "@/features/projectConfig/runPreview";
 
 /**
- * Mounted once by the shell: Move to project and Ask a side question (ADR-112).
- * Both are opened with a merged-list id, which may name a thread on a
+ * Mounted once by the shell: Move to project and Ask a side question (ADR-112),
+ * and Run setup (ADR-266). The first two are opened with a merged-list id, which may name a thread on a
  * computer that is not in front (ADR-115); each form keeps that id for its
  * request and reads the thread on its own computer.
  */
@@ -50,6 +53,7 @@ export function ThreadExtrasDialogs() {
   const moving = useMovingThread();
   const computer = useComputerMove();
   const asking = useSideChatAsk();
+  const setup = useSetupAsked();
   const movingThread = useApp((state) => (moving ? summaryOf(moving, state) : undefined));
   const askingThread = useApp((state) => (asking ? summaryOf(asking, state) : undefined));
   return (
@@ -57,8 +61,11 @@ export function ThreadExtrasDialogs() {
       {moving && movingThread ? (
         <MoveThreadForm key={moving} id={moving} thread={movingThread} />
       ) : null}
-      {asking && askingThread ? <AskSideForm key={asking} id={asking} /> : null}
+      {asking && askingThread ? (
+        <AskSideForm key={asking} id={asking} thread={askingThread} />
+      ) : null}
       {computer ? <ComputerMoveDialog key={computer} id={computer} /> : null}
+      {setup ? <RunSetupDialog key={setup.threadId} asked={setup} /> : null}
       <ThreadGroupDialogs />
     </>
   );
@@ -160,7 +167,7 @@ function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
 }
 
 /** **Ask a side question**: starts a side chat on the thread's latest finished turn. */
-function AskSideForm({ id }: { id: string }) {
+function AskSideForm({ id, thread }: { id: string; thread: ThreadSummary }) {
   const { t } = useTranslation(["thread", "common"]);
   const turns = useApp((state) => {
     const { key, threadId } = threadTarget(id, state);
@@ -169,11 +176,13 @@ function AskSideForm({ id }: { id: string }) {
   // Before the transcript loads, the daemon picks the latest finished turn.
   const start = sideChatStart(turns);
   const nothingFinished = start === "none";
-  const [question, setQuestion] = useState("");
+  const written = useFormDraft(sideQuestion(thread));
+  const question = written.typed.text ?? "";
   const [busy, setBusy] = useState(false);
 
   const submit = async () => {
     if (nothingFinished || busy || !question.trim()) return;
+    const sent = written.read();
     setBusy(true);
     // The dialog can be closed while the side chat starts: a person who then
     // opened something else stays there.
@@ -184,6 +193,7 @@ function AskSideForm({ id }: { id: string }) {
     const sideChat = await startSideChat(id, start, question);
     setBusy(false);
     if (sideChat) {
+      written.clear(sent);
       closeSideChatAsk();
       openWhereStarted(
         mark,
@@ -220,7 +230,7 @@ function AskSideForm({ id }: { id: string }) {
               value={question}
               disabled={nothingFinished || busy}
               autoFocus
-              onChange={(event) => setQuestion(event.currentTarget.value)}
+              onChange={(event) => written.type({ text: event.currentTarget.value })}
               onKeyDown={(event) => {
                 // An IME's confirming Enter (Safari: keyCode 229) never submits.
                 if (event.nativeEvent.isComposing || event.keyCode === 229) return;

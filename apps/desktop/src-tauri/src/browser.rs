@@ -29,8 +29,15 @@
 //!   (macOS 14+) apart from the app's. An agent's tab keeps nothing: a
 //!   non-persistent store on macOS, and on Windows a private window in a
 //!   data folder of its own that is deleted when the tab closes.
-//! - Downloads are refused, a page cannot open windows (a popup becomes a new
-//!   tab the view decides on), and files dropped on a page never reach Tauri.
+//! - A person's tab saves downloads to the Downloads folder under a name made
+//!   safe, from addresses its policy allows; an agent's tab refuses them, and
+//!   the view hears of both (`browser_download.rs`, ADR-259).
+//! - A page cannot open windows (a popup becomes a new tab the view decides
+//!   on), and files dropped on a page never reach Tauri.
+//! - While a page has the keyboard the shell takes only the chords the view
+//!   asked for (`browser_keys.rs`, ADR-259); no page script takes part.
+//! - Find on page asks the webview itself (`browser_find.rs`, ADR-271); the
+//!   view hears whether and how often the text is there, never the page's words.
 //! - A dialog an agent's page opens waits for the view's answer
 //!   (`browser_dialog.rs`) instead of showing one of the platform's own.
 //! - A tab of a thread on another computer may send its loopback names to a
@@ -57,6 +64,7 @@ use tauri::{AppHandle, Runtime};
 use tauri::{Emitter, EventTarget, Manager};
 
 use crate::browser_appearance::Scheme;
+use crate::browser_download::Downloads;
 #[cfg(any(target_os = "macos", windows))]
 use crate::browser_url;
 use crate::browser_url::Policy;
@@ -76,6 +84,10 @@ const MAX_SCRIPT: usize = 256 * 1024;
 /// The event the view hears a tab's news on.
 #[cfg(any(target_os = "macos", windows))]
 pub const EVENT: &str = "rein://browser";
+
+/// Chords the view may take from a page, at most.
+#[cfg(any(target_os = "macos", windows))]
+const MAX_KEYS: usize = 64;
 
 /// Largest initialization script a tab may get, in bytes.
 #[cfg(any(target_os = "macos", windows))]
@@ -110,6 +122,10 @@ pub struct Browsers {
     /// One probe at a time: probes of a listener share its results.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     probe_turn: tokio::sync::Mutex<()>,
+    downloads: Mutex<Downloads>,
+    /// The chords the view takes from a page that has the keyboard, and
+    /// whether the keyboard goes back to the view with each (`browser_keys`).
+    keys: Mutex<HashMap<String, bool>>,
 }
 
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
@@ -124,6 +140,20 @@ impl Browsers {
             .get(tab)
             .map(|tab| tab.policy.clone())
             .unwrap_or_default()
+    }
+
+    fn downloads(&self) -> std::sync::MutexGuard<'_, Downloads> {
+        self.downloads.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn keys(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+        self.keys.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether the view takes `chord` from a page, and if so whether the
+    /// keyboard goes back to the view with it.
+    pub fn wants_key(&self, chord: &str) -> Option<bool> {
+        self.keys().get(chord).copied()
     }
 
     fn probing(&self, tab: &str) -> bool {
@@ -211,6 +241,8 @@ pub struct Capabilities {
     /// as `localhost`. Left out where every loopback name goes through.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socks_hosts: Option<Vec<&'static str>>,
+    /// Whether `browser_find` finds text in a tab's page (ADR-271).
+    pub find: bool,
 }
 
 /// News about a tab, sent to the main view only.
@@ -257,6 +289,42 @@ pub enum TabEvent {
         /// macOS, which asks about every frame's.
         top: Option<bool>,
     },
+    /// The page sent a file. `id` finds a saved one again
+    /// (`browser_show_download`).
+    Download {
+        tab: String,
+        state: DownloadState,
+        name: String,
+        id: Option<u64>,
+    },
+    /// The person pressed a chord the view takes while the page had the
+    /// keyboard (`browser_keys`).
+    Key {
+        tab: String,
+        chord: String,
+    },
+    /// How many matches the text of `browser_find` has, and which one the page
+    /// shows, counted from 1 (Windows).
+    Found {
+        tab: String,
+        current: Option<u32>,
+        total: u32,
+    },
+}
+
+/// What became of a file a page sent.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub enum DownloadState {
+    Saving,
+    Saved,
+    Failed,
+    /// A failure was reported that may have been a refused one's instead, and
+    /// nothing since: it may have failed, or still run.
+    Unclear,
+    /// An agent's tab, an address the tab may not load, or too many at once.
+    Refused,
 }
 
 #[tauri::command]
@@ -281,6 +349,7 @@ pub fn browser_capabilities<R: Runtime>(app: AppHandle<R>) -> Capabilities {
         socks,
         socks_hosts: (socks && crate::browser_url::PROXY_NAMES_ONLY)
             .then(|| crate::browser_url::PROBED_HOSTS.to_vec()),
+        find: cfg!(any(target_os = "macos", windows)),
     }
 }
 
@@ -318,7 +387,7 @@ fn unsupported<T>() -> Result<T, String> {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn emit<R: Runtime>(app: &AppHandle<R>, event: TabEvent) {
+pub(crate) fn emit<R: Runtime>(app: &AppHandle<R>, event: TabEvent) {
     let _ = app.emit_to(EventTarget::webview(crate::main_view::MAIN), EVENT, event);
 }
 
@@ -351,9 +420,170 @@ fn tab_webview<R: Runtime>(app: &AppHandle<R>, tab: &str) -> Result<tauri::Webvi
         .ok_or_else(|| "that tab is closed".into())
 }
 
+/// Decides on a file `tab`'s page sends, and follows it to its end. `keeps`
+/// is whether this tab may save files at all: a person's may, an agent's not.
+#[cfg(any(target_os = "macos", windows))]
+fn on_download<R: Runtime>(
+    app: &AppHandle<R>,
+    tab: &str,
+    keeps: bool,
+    event: tauri::webview::DownloadEvent<'_>,
+) -> bool {
+    use crate::browser_download::{REFUSAL_ENDS_WITHIN, safe_name, shown};
+    use tauri::webview::DownloadEvent;
+
+    let browsers = app.state::<Browsers>();
+    let report = |state: DownloadState, name: String, id: Option<u64>| {
+        emit(
+            app,
+            TabEvent::Download {
+                tab: tab.to_owned(),
+                state,
+                name,
+                id,
+            },
+        );
+    };
+    match event {
+        DownloadEvent::Requested { url, destination } => {
+            let suggested = shown(destination);
+            // macOS asks no navigation rule about a link marked `download`,
+            // so the tab's policy is checked here as well.
+            let allowed = keeps
+                && browser_url::check_navigation(
+                    url.clone(),
+                    dev_origin(app).as_ref(),
+                    &browsers.policy(tab),
+                )
+                .is_ok();
+            let path = app.path().download_dir().ok().filter(|_| allowed);
+            let path = path.and_then(|dir| {
+                browsers.downloads().start(
+                    tab,
+                    url.as_str(),
+                    &dir,
+                    &suggested,
+                    std::time::Instant::now(),
+                )
+            });
+            match path {
+                Some(path) => {
+                    report(DownloadState::Saving, shown(&path), None);
+                    *destination = path;
+                    true
+                }
+                None => {
+                    browsers
+                        .downloads()
+                        .refuse(tab, url.as_str(), std::time::Instant::now());
+                    report(DownloadState::Refused, safe_name(&suggested), None);
+                    false
+                }
+            }
+        }
+        DownloadEvent::Finished {
+            url, success, path, ..
+        } => {
+            let ended = browsers.downloads().end(
+                tab,
+                url.as_str(),
+                success,
+                path,
+                std::time::Instant::now(),
+            );
+            // A refused one ends too; the view has heard of it already.
+            if let Some(path) = ended {
+                let name = shown(&path);
+                if success {
+                    #[cfg(target_os = "macos")]
+                    crate::browser_download::quarantine(&path);
+                    let id = browsers.downloads().keep(path);
+                    report(DownloadState::Saved, name, Some(id));
+                } else {
+                    report(DownloadState::Failed, name, None);
+                }
+            } else if !success {
+                // Perhaps not the refused one's: say so if nothing follows.
+                let app = app.clone();
+                let tab = tab.to_owned();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(REFUSAL_ENDS_WITHIN).await;
+                    let now = std::time::Instant::now();
+                    let overdue = app.state::<Browsers>().downloads().overdue(&tab, now);
+                    for path in overdue {
+                        emit(
+                            &app,
+                            TabEvent::Download {
+                                tab: tab.clone(),
+                                state: DownloadState::Unclear,
+                                name: shown(&path),
+                                id: None,
+                            },
+                        );
+                    }
+                });
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// The user agent Safari itself sends, for `version` of it. A WKWebView
+/// leaves out the last two words, which some sites take for an app that
+/// embeds their sign-in page and refuse. The rest is what WebKit sends: it
+/// froze the system's and the engine's numbers in both long ago.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn safari_user_agent(version: &str) -> Option<String> {
+    let plain = !version.is_empty()
+        && version.len() <= 16
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+    plain.then(|| {
+        format!(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{version} Safari/605.1.15"
+        )
+    })
+}
+
+/// Whether Safari and the system's WebKit are one engine, by their build
+/// numbers (`20618.1.15.11.12`): the first two parts name the release. An
+/// older macOS can have a newer Safari that brings an engine of its own, and
+/// its version would then promise pages what a tab cannot do.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn same_engine(safari: &str, webkit: &str) -> bool {
+    fn release(build: &str) -> Option<(&str, &str)> {
+        let mut parts = build.split('.');
+        Some((parts.next()?, parts.next()?))
+    }
+    release(safari).is_some() && release(safari) == release(webkit)
+}
+
+/// The user agent for this Mac's tabs: Safari's, when Safari runs on the very
+/// engine the tabs do. Otherwise none, and WebKit's own stands.
+#[cfg(target_os = "macos")]
+fn mac_user_agent() -> Option<String> {
+    use objc2_foundation::{NSBundle, NSString};
+
+    fn read(path: &str, key: &str) -> Option<String> {
+        let bundle = NSBundle::bundleWithPath(&NSString::from_str(path))?;
+        let value = bundle.objectForInfoDictionaryKey(&NSString::from_str(key))?;
+        Some(value.downcast::<NSString>().ok()?.to_string())
+    }
+    const SAFARI: &str = "/Applications/Safari.app";
+    const WEBKIT: &str = "/System/Library/Frameworks/WebKit.framework";
+    let safari = read(SAFARI, "CFBundleVersion")?;
+    let webkit = read(WEBKIT, "CFBundleVersion")?;
+    if !same_engine(&safari, &webkit) {
+        return None;
+    }
+    safari_user_agent(&read(SAFARI, "CFBundleShortVersionString")?)
+}
+
 /// The macOS major version, for the data store rule below.
 #[cfg(target_os = "macos")]
-fn macos_major() -> isize {
+pub(crate) fn macos_major() -> isize {
     objc2_foundation::NSProcessInfo::processInfo()
         .operatingSystemVersion()
         .majorVersion
@@ -498,6 +728,7 @@ pub async fn browser_open<R: Runtime>(
         let popup_tab = tab.clone();
         let load_tab = tab.clone();
         let title_tab = tab.clone();
+        let download_tab = tab.clone();
         let dev = dev_origin(&app);
         // A Mac starts a proxied tab on a blank page: its proxy is set on the
         // data store once the webview exists, before anything loads.
@@ -545,7 +776,9 @@ pub async fn browser_open<R: Runtime>(
                 );
                 NewWindowResponse::Deny
             })
-            .on_download(|_webview, _event| false)
+            .on_download(move |webview, event| {
+                on_download(webview.app_handle(), &download_tab, !ephemeral, event)
+            })
             .on_page_load(move |webview, payload| {
                 let url = payload.url().to_string();
                 if webview.state::<Browsers>().quiet(&load_tab, &url) {
@@ -573,6 +806,10 @@ pub async fn browser_open<R: Runtime>(
             .disable_drag_drop_handler()
             .zoom_hotkeys_enabled(false)
             .focused(false);
+        #[cfg(target_os = "macos")]
+        if let Some(agent) = mac_user_agent() {
+            builder = builder.user_agent(&agent);
+        }
         if let Some(script) = init_script {
             builder = builder.initialization_script_for_all_frames(script);
         }
@@ -621,6 +858,9 @@ pub async fn browser_open<R: Runtime>(
             })
             .await;
         }
+        crate::browser_keys::watch(&app, &webview, &tab);
+        #[cfg(windows)]
+        crate::browser_find::watch(&app, &webview, &tab);
         #[cfg(target_os = "macos")]
         if let Some((key, forward)) = socks {
             let persistent = !ephemeral;
@@ -742,6 +982,7 @@ async fn prepare_proxy<R: Runtime>(
 #[cfg(any(target_os = "macos", windows))]
 fn forget(state: &Browsers, tab: &str) {
     let removed = state.lock().remove(tab);
+    state.downloads().forget(tab);
     #[cfg(windows)]
     if let Some(dir) = removed.and_then(|tab| tab.scratch) {
         delete_scratch(dir);
@@ -900,6 +1141,28 @@ pub fn browser_focus<R: Runtime>(app: AppHandle<R>, tab: String) -> Result<(), S
     }
 }
 
+/// Runs `script` in a page and answers with its result as JSON text.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) async fn evaluate<R: Runtime>(
+    webview: &tauri::Webview<R>,
+    script: String,
+) -> Result<String, String> {
+    let (send, answer) = tokio::sync::oneshot::channel::<String>();
+    let send = Mutex::new(Some(send));
+    webview
+        .eval_with_callback(script, move |result| {
+            if let Some(send) = send.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                let _ = send.send(result);
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    match tokio::time::timeout(EVAL_WAIT, answer).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(_)) => Err("the tab closed".into()),
+        Err(_) => Err("the page did not answer in time".into()),
+    }
+}
+
 /// Runs one of the view's scripts (the element picker, the accessibility
 /// snapshot, an agent's click or typing) in a tab and answers with its
 /// result as JSON text. The script must return a JSON-serialisable value
@@ -916,21 +1179,7 @@ pub async fn browser_eval<R: Runtime>(
         if script.len() > MAX_SCRIPT {
             return Err(format!("a script may be at most {MAX_SCRIPT} bytes"));
         }
-        let webview = tab_webview(&app, &tab)?;
-        let (send, answer) = tokio::sync::oneshot::channel::<String>();
-        let send = Mutex::new(Some(send));
-        webview
-            .eval_with_callback(script, move |result| {
-                if let Some(send) = send.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                    let _ = send.send(result);
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        match tokio::time::timeout(EVAL_WAIT, answer).await {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(_)) => Err("the tab closed".into()),
-            Err(_) => Err("the page did not answer in time".into()),
-        }
+        evaluate(&tab_webview(&app, &tab)?, script).await
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -986,6 +1235,32 @@ pub async fn browser_appearance<R: Runtime>(
     }
 }
 
+/// Finds `text` in a tab's page: a new search when `fresh` (the text
+/// changed, or the page did), else the next match, or the one before when
+/// `back`. Empty text ends the search. Answers whether there is one; nothing
+/// when the search counts its matches and reports them (`TabEvent::Found`).
+#[tauri::command]
+pub async fn browser_find<R: Runtime>(
+    app: AppHandle<R>,
+    tab: String,
+    text: String,
+    back: bool,
+    fresh: bool,
+) -> Result<Option<bool>, String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        if text.len() > crate::browser_find::MAX_TEXT {
+            return Err("that is too long to find".into());
+        }
+        crate::browser_find::find(&tab_webview(&app, &tab)?, &tab, text, back, fresh).await
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, tab, text, back, fresh);
+        unsupported()
+    }
+}
+
 /// A PNG of what a tab shows, at the screen's resolution.
 #[tauri::command]
 pub async fn browser_screenshot<R: Runtime>(
@@ -1001,6 +1276,55 @@ pub async fn browser_screenshot<R: Runtime>(
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (app, tab);
+        unsupported()
+    }
+}
+
+/// Sets the chords the view takes from a page that has the keyboard, each with
+/// whether the keyboard goes back to the view (`browser_keys.rs`).
+#[tauri::command]
+pub fn browser_keys(
+    state: tauri::State<'_, Browsers>,
+    chords: HashMap<String, bool>,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        if chords.len() > MAX_KEYS {
+            return Err(format!("at most {MAX_KEYS} chords can be taken"));
+        }
+        *state.keys() = chords;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (state, chords);
+        unsupported()
+    }
+}
+
+/// Shows a file a tab saved in the Finder or Explorer. The view names it by
+/// the id it was reported with, never by a path.
+#[tauri::command]
+pub fn browser_show_download<R: Runtime>(
+    app: AppHandle<R>,
+    state: tauri::State<'_, Browsers>,
+    id: u64,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+
+        let path = state
+            .downloads()
+            .saved(id)
+            .ok_or_else(|| "that download is not known any more".to_owned())?;
+        app.opener()
+            .reveal_item_in_dir(path)
+            .map_err(|error| format!("could not show the file: {error}"))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, state, id);
         unsupported()
     }
 }
@@ -1040,9 +1364,14 @@ pub fn browser_close_all<R: Runtime>(app: AppHandle<R>, state: tauri::State<'_, 
 pub fn close_all<R: Runtime>(app: &AppHandle<R>, state: &Browsers) {
     #[cfg(any(target_os = "macos", windows))]
     {
+        // The view that asked for them is gone, or asks again.
+        state.keys().clear();
         let tabs: Vec<(String, Tab)> = state.lock().drain().collect();
         for (tab, _) in &tabs {
             crate::browser_dialog::forget(app, tab);
+            state.downloads().forget(tab);
+        }
+        for (tab, _) in &tabs {
             if let Some(webview) = app.get_webview(&browser_url::label(tab)) {
                 let _ = webview.close();
             }
@@ -1067,5 +1396,43 @@ pub fn close_all<R: Runtime>(app: &AppHandle<R>, state: &Browsers) {
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (app, state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mac_tab_names_safari_only_by_a_plain_version() {
+        assert_eq!(
+            safari_user_agent("18.3.1").as_deref(),
+            Some(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3.1 Safari/605.1.15"
+            )
+        );
+        for odd in ["", "18.", "18 beta", "18\r\nX: y", "1.2.3.4.5.6.7.8.9.10"] {
+            assert_eq!(safari_user_agent(odd), None, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn a_newer_safari_on_an_older_system_is_another_engine() {
+        assert!(same_engine("20618.1.15.11.12", "20618.1.15.11.12"));
+        assert!(same_engine("20618.1.15.11.12", "20618.1.15.111.8"));
+        assert!(!same_engine("20621.1.15.11.10", "20618.1.15.11.12"));
+        assert!(!same_engine("20618.2.12.11.6", "20618.1.15.11.12"));
+        assert!(!same_engine("20618", "20618"));
+        assert!(!same_engine("", ""));
+    }
+
+    #[test]
+    fn the_shell_takes_only_the_chords_the_view_asked_for() {
+        let browsers = Browsers::default();
+        assert_eq!(browsers.wants_key("mod+k"), None);
+        *browsers.keys() = HashMap::from([("mod+k".into(), true), ("mod+r".into(), false)]);
+        assert_eq!(browsers.wants_key("mod+k"), Some(true));
+        assert_eq!(browsers.wants_key("mod+r"), Some(false));
+        assert_eq!(browsers.wants_key("mod+c"), None);
     }
 }

@@ -4,9 +4,11 @@ import { createRemoteTransportFactory } from "@/features/remote/remoteTransport"
 import { createWslPrimaryClient } from "@/features/wsl/wslClient";
 import { browserDaemon, DEFAULT_WS_URL } from "@/lib/platform/daemonLink";
 import { hostedRefusesPairing, isHostedWeb } from "@/lib/platform/hosted";
+import { localDaemonShell } from "@/lib/platform/localDaemonShell";
 import { addressBarIsTrusted, peekSecret } from "@/lib/platform/secrets";
 import { ReinClient } from "./client";
 import { clientProto, ReinRequestError } from "./errors";
+import { createVerifiedLocalClient } from "./localClient";
 import type { MockComputer } from "./mockComputer";
 import { createSecureTransportFactory, hasStoredSecurity } from "./secure";
 import type { ClientOptions, Transport, TransportFactory } from "./types";
@@ -383,10 +385,16 @@ export function createLocalClient(config: BootConfig = readBootConfig()): ReinCl
   }
 
   const url = config.daemonUrl ?? DEFAULT_WS_URL;
+  // In the desktop app the shell names the address and token for each
+  // connection: what the page booted with may be another user's by now
+  // (ADR-261).
+  const shell = isLoopbackWsUrl(url) ? localDaemonShell() : null;
   const client =
     config.wslPrimary && config.token && isLoopbackWsUrl(url)
       ? createWslPrimaryClient(config.wslPrimary, url, config.token)
-      : new ReinClient({ url, token: config.token, transportLabel: "direct" });
+      : shell
+        ? createVerifiedLocalClient(shell, url)
+        : new ReinClient({ url, token: config.token, transportLabel: "direct" });
   // The desktop's own daemon is reached this way only: its token, over
   // loopback (ADR-142). The mark is half of the proof `ownDaemonClient`
   // needs; the other half is the hello's journal id.

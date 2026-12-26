@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { ForgePrAction, ForgePrSummary } from "@/gen";
+import type { ForgePrLifecycleAction, ForgePrSummary } from "@/gen";
 import { MockPrActions } from "./mockPrActions";
 
 const summary: ForgePrSummary = {
@@ -33,7 +33,7 @@ describe("the demo's pull request actions", () => {
 
   it("walks a draft and a closed pull request back to open", () => {
     const demo = new MockPrActions();
-    const steps: [ForgePrAction, ForgePrSummary["state"]][] = [
+    const steps: [ForgePrLifecycleAction, ForgePrSummary["state"]][] = [
       [{ type: "convert_to_draft" }, "draft"],
       [{ type: "mark_ready" }, "open"],
       [{ type: "close" }, "closed"],

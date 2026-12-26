@@ -863,6 +863,30 @@ describe("new-thread draft starts", () => {
     expect(fake.request.mock.calls[1]?.[0]).not.toHaveProperty("chat");
   });
 
+  it("starts on a pull request with a request an older daemon refuses", async () => {
+    fake.request.mockRejectedValueOnce(new ReinRequestError(protoError("internal", "no")));
+    const repo = {
+      forge: "github" as const,
+      base_url: "https://github.com",
+      owner: "acme",
+      repo: "widget",
+    };
+    await startThread({
+      ...input,
+      worktree: true,
+      pull: { repo, number: 7, headSha: "abc1234", title: "Fix the widget" },
+    });
+    const [request, options] = fake.request.mock.calls[0] ?? [];
+    expect(request).toMatchObject({
+      type: "start_on_pull_request",
+      repo,
+      number: 7,
+      head_sha: "abc1234",
+      thread: { type: "create_thread", prompt: input.prompt, worktree: true },
+    });
+    expect(options).toEqual({ timeoutMs: WORKTREE_START_TIMEOUT_MS });
+  });
+
   it("gives a worktree start the daemon's fetch budget, not the 10 s default", async () => {
     fake.request.mockRejectedValueOnce(new ReinRequestError(protoError("internal", "no")));
     await startThread({ ...input, worktree: true, startFromOrigin: true });
@@ -1293,6 +1317,34 @@ describe("stored lifecycle (ADR-056)", () => {
       { type: "pin_thread", thread_id: "thread_back", order_key: "c" },
       { type: "snooze", thread_id: "thread_back", until: "2999-01-01T00:00:00.000Z" },
     ]);
+  });
+
+  it("undoes a second snooze by restoring the first one", async () => {
+    const monday = "2999-01-04T09:00:00.000Z";
+    seed("thread_resnoozed", { snooze_until: monday, snoozed_until: monday });
+    await snoozeThread("thread_resnoozed", "2999-01-01T01:00:00.000Z");
+    fake.request.mockClear();
+    expect(undoLatestThreadAction()).toBe(true);
+    await vi.waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()).toEqual([{ type: "snooze", thread_id: "thread_resnoozed", until: monday }]);
+  });
+
+  it("undoes a bulk snooze with each thread's own earlier snooze", async () => {
+    const monday = "2999-01-04T09:00:00.000Z";
+    seed("thread_bulk_a", { snooze_until: monday, snoozed_until: monday });
+    seed("thread_bulk_b");
+    await runBulkThreadAction("snooze", ["thread_bulk_a", "thread_bulk_b"], {
+      until: "2999-01-01T01:00:00.000Z",
+    });
+    fake.request.mockClear();
+    expect(undoLatestThreadAction()).toBe(true);
+    await vi.waitFor(() => expect(sent()).toHaveLength(2));
+    expect(sent()).toEqual(
+      expect.arrayContaining([
+        { type: "snooze", thread_id: "thread_bulk_a", until: monday },
+        { type: "snooze", thread_id: "thread_bulk_b", until: null },
+      ]),
+    );
   });
 
   it("settles a range with one Undo that restores every row", async () => {
@@ -2770,6 +2822,27 @@ describe("dragging and moving threads (T3's drop and Move up/down)", () => {
     expect(await moveThread("b", "up", flat)).toBe(false);
     expect(await dropThread("b", { kind: "settle" }, "settled")).toBe(false);
     expect(sent()).toEqual([]);
+  });
+});
+
+describe("events the daemon does not journal", () => {
+  it("never move a thread's log cursor, even when they name the thread", () => {
+    // Sequence 43 was not delivered yet: the memory event only repeats it.
+    const injected: Parameters<typeof applyEvent>[1] = {
+      seq: 43,
+      event: { type: "memory_changed", ids: [], reason: "injected", thread_id: "th_log" },
+    };
+    const live = { ...createThreadLog(), loaded: true, nextSeq: 42 };
+    const state = getState();
+    const loaded = { ...state, logs: { ...state.logs, th_log: live } };
+    expect(applyEvent(loaded, injected)).toBe(loaded);
+
+    // A log being read holds events by sequence, where it would hide the real 43.
+    const loading = {
+      ...state,
+      logs: { ...state.logs, th_log: { ...live, loading: true, held: [] } },
+    };
+    expect(applyEvent(loading, injected)).toBe(loading);
   });
 });
 

@@ -34,11 +34,11 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
 import { TerminalPanel } from "@/features/terminal/TerminalPanel";
-import type { FsDiffCommit, ThreadSummary } from "@/gen";
+import type { FsDiff, FsDiffCommit, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useRootFlag } from "@/hooks/use-root-flag";
 import { glyphForAgentState, glyphForThread } from "@/lib/agent";
-import { toProtoError } from "@/lib/client/errors";
+import { errorWords, toProtoError } from "@/lib/client/errors";
 import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { machineSeed } from "@/lib/entities";
 import { monogram } from "@/lib/grouping";
@@ -89,6 +89,7 @@ function workspaceFor(thread: ThreadSummary | null, turnId: string | null): Work
     threadTitle: thread.title,
     turnId,
     harness: thread.harness,
+    activity: thread.last_activity,
   };
 }
 
@@ -156,7 +157,8 @@ export function IdePane() {
   );
   const workspace = useMemo(() => workspaceFor(thread, latestTurn), [thread, latestTurn]);
 
-  const session = useIdeSession(workspace);
+  const [panel, setPanel] = useState<"search" | "diff" | null>(null);
+  const session = useIdeSession(workspace, panel === "diff");
   const active = session.active;
   const { state } = session;
   const pendingIdePath = useApp((store) => store.ui.pendingIdePath);
@@ -197,7 +199,6 @@ export function IdePane() {
 
   useEffect(() => () => setIdeActivePath(null), []);
 
-  const [panel, setPanel] = useState<"search" | "diff" | null>(null);
   // Closing the search panel stops its search on the daemon (ADR-209).
   const searchOpen = panel === "search";
   const { stopSearch } = session;
@@ -214,6 +215,9 @@ export function IdePane() {
   const [pendingClose, setPendingClose] = useState<IdeTab | null>(null);
   const [closing, setClosing] = useState(false);
   const [resolving, setResolving] = useState(false);
+  // The question names a tab of the workspace it was asked in.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the workspace is the trigger.
+  useEffect(() => setPendingClose(null), [state.workspaceKey]);
 
   // The diff pane follows the editor tab in every mode. A file picked inside
   // the pane (the phone Turn picker, a Branch or Commits row) is the person's
@@ -272,15 +276,15 @@ export function IdePane() {
     if (!tab) return;
     setClosing(true);
     try {
-      await session.saveTab(tab.path);
-      session.confirmClose(tab.path);
+      // A refused save leaves the tab open and asks about the conflict instead.
+      await session.saveAndCloseTab(tab.path);
       setPendingClose(null);
     } catch (error) {
       toastError(error);
     } finally {
       setClosing(false);
     }
-  }, [pendingClose, session.saveTab, session.confirmClose, toastError]);
+  }, [pendingClose, session.saveAndCloseTab, toastError]);
 
   const openDiff = useCallback(
     (path: string, source: DiffSource) => {
@@ -292,6 +296,59 @@ export function IdePane() {
       void session.openDiff(path, source);
     },
     [diffTabPath, session.openDiff],
+  );
+
+  const reloadFailed = useCallback((path: string, error: unknown) => {
+    pushToast({
+      title: i18n.t("ide:file.reloadFailed", { path }),
+      description: errorWords(toProtoError(error)).message,
+      variant: "error",
+    });
+  }, []);
+
+  /** Reads a file again, and says so when newer text stopped that. */
+  const reload = useCallback(
+    async (path: string) => {
+      try {
+        if ((await session.reload(path)) === "reloaded") return;
+        pushToast({
+          title: i18n.t("ide:file.reloadKept", { path }),
+          description: i18n.t("ide:file.reloadKeptBody"),
+        });
+      } catch (error) {
+        reloadFailed(path, error);
+      }
+    },
+    [reloadFailed, session.reload],
+  );
+
+  /** Undoes the change on screen, or says why not and shows the file as it is. */
+  const revert = useCallback(
+    async (diff: FsDiff) => {
+      const { path } = diff;
+      try {
+        const end = await session.revertTo(diff);
+        if (end !== "reverted") {
+          pushToast({
+            title: i18n.t(end === "unsaved" ? "ide:diff.revertUnsaved" : "ide:diff.revertChanged", {
+              path,
+            }),
+            description: i18n.t(
+              end === "unsaved" ? "ide:diff.revertUnsavedBody" : "ide:diff.revertChangedBody",
+            ),
+          });
+          if (end === "unsaved") return;
+        }
+        void session.rereadDiff(diff);
+      } catch (error) {
+        pushToast({
+          title: i18n.t("ide:diff.revertFailed", { path }),
+          description: errorWords(toProtoError(error)).message,
+          variant: "error",
+        });
+      }
+    },
+    [session.revertTo, session.rereadDiff],
   );
 
   /** Adds every pending comment to the thread's draft; sending stays manual. */
@@ -322,14 +379,14 @@ export function IdePane() {
         save();
         return;
       }
-      if (mod && event.shiftKey && event.key.toLowerCase() === "f") {
+      // The terminal takes this chord for its own find while it has the focus.
+      if (mod && event.shiftKey && event.key.toLowerCase() === "f" && !event.defaultPrevented) {
         event.preventDefault();
         setPanel((current) => (current === "search" ? null : "search"));
         return;
       }
-      if (event.key === "Escape") {
-        if (panel) setPanel(null);
-      }
+      // The editor's find panel and an open menu take Escape first.
+      if (event.key === "Escape" && !event.defaultPrevented && panel) setPanel(null);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -426,7 +483,7 @@ export function IdePane() {
             type="button"
             className="q-btn secondary"
             style={{ marginTop: 12, height: 26 }}
-            onClick={() => void session.reload(active.path)}
+            onClick={() => void reload(active.path)}
           >
             {t("common:tryAgain")}
           </button>
@@ -727,7 +784,7 @@ export function IdePane() {
             </span>
             <button
               type="button"
-              onClick={() => void session.reload(active.path)}
+              onClick={() => void reload(active.path)}
               className="q-btn ghost"
               style={{ height: 22 }}
             >
@@ -735,11 +792,7 @@ export function IdePane() {
             </button>
             <button
               type="button"
-              onClick={() => {
-                const next = { ...state.external };
-                delete next[active.path];
-                session.patch({ external: next });
-              }}
+              onClick={() => session.keepMine(active.path)}
               className="q-btn ghost"
               style={{ height: 22 }}
             >
@@ -777,7 +830,7 @@ export function IdePane() {
                   session.openFile(path);
                   setPanel(null);
                 }}
-                onRevert={(path, content) => void session.revertTo(path, content)}
+                onRevert={(diff) => void revert(diff)}
                 onSendComments={sendReviewComments}
                 onCompareHead={() => void session.selectDiffSource("head")}
                 onRefresh={() => void session.refreshDiffLists()}
@@ -969,8 +1022,14 @@ export function IdePane() {
             </Button>
             <Button
               variant="secondary"
+              disabled={resolving}
               onClick={() => {
-                session.resolveConflictTakeTheirs();
+                const path = state.conflict?.path ?? "";
+                setResolving(true);
+                void session
+                  .resolveConflictTakeTheirs()
+                  .catch((error) => reloadFailed(path, error))
+                  .finally(() => setResolving(false));
               }}
             >
               {state.conflict?.deleted ? t("conflict.leaveDeleted") : t("conflict.takeTheirs")}

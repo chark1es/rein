@@ -145,3 +145,27 @@ mod tests {
         println!("{RUNS} rounds, {busy} ETXTBSY");
     }
 }
+
+/// Makes `path` a file whose first reader waits, like an attachment that takes
+/// long to read, until [`let_go`].
+#[cfg(unix)]
+pub(crate) fn hold_reader(path: &Path) {
+    let made = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo failed");
+}
+
+/// Lets the reader of a [`hold_reader`] file go on, with an empty file. The
+/// thread waits for that reader if it has not opened the file yet.
+#[cfg(unix)]
+pub(crate) fn let_go(path: &Path) -> std::thread::JoinHandle<()> {
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open the held file");
+    })
+}

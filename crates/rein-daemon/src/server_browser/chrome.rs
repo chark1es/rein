@@ -1,4 +1,4 @@
-//! Finding a Chromium and running it for rein alone (ADR-280).
+//! Finding a Chromium and running it for rein alone (ADR-283).
 //!
 //! rein uses the program, never a person's browser: every start is a new
 //! headless process with a data folder rein made, a home folder of its own
@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(env.browser(), Some(app));
     }
 
-    /// The promises of ADR-280 that live on the command line.
+    /// The promises of ADR-283 that live on the command line.
     #[test]
     fn it_starts_on_a_pipe_in_a_folder_of_its_own_with_the_sandbox_on() {
         let args = arguments(Path::new("/data/x"), Some("de-DE"));

@@ -172,6 +172,10 @@ fn run(program: &str, args: &[String]) -> std::io::Result<crate::process_tree::F
 impl super::Probe for LsofProbe {
     fn processes(&self) -> std::io::Result<Vec<ProcessRow>> {
         let finished = run("/bin/ps", &["-axo".into(), PS_COLUMNS.into()])?;
+        // This daemon runs, so a table without a row is no answer.
+        if !finished.status.success() || finished.stdout.is_empty() {
+            return Err(std::io::Error::other("ps listed no process"));
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
@@ -181,9 +185,9 @@ impl super::Probe for LsofProbe {
     fn commands(
         &self,
         pids: &std::collections::HashSet<u32>,
-    ) -> std::collections::HashMap<u32, String> {
+    ) -> std::io::Result<std::collections::HashMap<u32, String>> {
         if pids.is_empty() {
-            return std::collections::HashMap::new();
+            return Ok(std::collections::HashMap::new());
         }
         let list = pids
             .iter()
@@ -191,9 +195,22 @@ impl super::Probe for LsofProbe {
             .collect::<Vec<_>>()
             .join(",");
         let args = ["-ww", "-o", "pid=,args=", "-p", &list].map(str::to_owned);
-        run("/bin/ps", &args)
-            .map(|finished| parse_args(&String::from_utf8_lossy(&finished.stdout)))
-            .unwrap_or_default()
+        let finished = run("/bin/ps", &args)?;
+        let commands = parse_args(&String::from_utf8_lossy(&finished.stdout));
+        // `ps` shows a zombie, too, so one it left out has ended by now, or
+        // the answer is not whole.
+        let left_out = pids.iter().find(|pid| {
+            !commands.contains_key(pid)
+                && libc::pid_t::try_from(**pid).is_ok_and(|pid| {
+                    // SAFETY: signal 0 only checks that the pid exists.
+                    let exists = unsafe { libc::kill(pid, 0) } == 0;
+                    exists || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                })
+        });
+        match left_out {
+            Some(pid) => Err(std::io::Error::other(format!("ps left out process {pid}"))),
+            None => Ok(commands),
+        }
     }
 
     fn listening(&self, pids: &std::collections::HashSet<u32>) -> std::io::Result<Vec<Listening>> {

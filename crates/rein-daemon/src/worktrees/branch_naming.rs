@@ -1,4 +1,4 @@
-//! Names for the branches rein makes (ADR-262).
+//! Names for the branches rein makes (ADR-280).
 //!
 //! A generated name is a prefix and a short slug of the first prompt. The
 //! prefix is the fixed one from Settings, or (semantic) the kind of work the

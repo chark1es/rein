@@ -10,7 +10,7 @@ cannot do on its own:
 | Pairing secret | Android Keystore (AES-256/GCM) behind `secret_get` / `secret_set` / `secret_delete` (ADR-016) |
 | QR pairing | `tauri-plugin-barcode-scanner` (ML Kit on Android, Vision on iOS) |
 | `rein://` links | `tauri-plugin-deep-link`, generated intent filter / `CFBundleURLTypes` from `tauri.conf.json` |
-| Android back button | `MainActivity` maps back onto WebView history, which the React router already owns |
+| Android back button | `MainActivity` asks the page to close what is open, then maps back onto WebView history, which the React router already owns |
 | Edge-to-edge | `enableEdgeToEdge()` + `windowLayoutInDisplayCutoutMode=shortEdges` + `viewport-fit=cover`; the UI can read `env(safe-area-inset-*)` (also exposed as `--rein-safe-area-*`) |
 | Cleartext dev traffic | Noise end-to-end encryption with the daemon key pinned; the release network security config and iOS ATS allow ws:// to LAN, `.local`, MagicDNS and CGNAT/Tailscale candidates (see below) |
 | First run | Home's **No computer connected** state and the **Add a computer** screen (`apps/ui/src/features/remote/AddComputerPage.tsx`); `apps/ui/src/lib/platform/mobile.ts` consumes deep links and secrets before React mounts (ADR-083) |
@@ -224,6 +224,23 @@ name or a Tailscale/CGNAT address — and silently leave only the relay:
 candidate-URL builder, so a future "tighten the release policy" change fails a
 test instead of quietly breaking direct mobile access.
 
+## A rein-connect server behind a private CA
+
+The Android app trusts the certificate authorities you installed on the phone (Settings → Security →
+Encryption & credentials → Install a certificate), as well as the system's. A self-hosted
+rein-connect whose certificate comes from such an authority then works as it does in Chrome.
+
+Know what that costs. Whoever holds the key of an authority on your phone (an employer, a school, a
+debugging proxy) and controls its network can read and change what the app exchanges with rein-connect,
+**including your sign-in**, and could then point the phone at another computer in your account's name.
+It also turns off Android's certificate transparency check for this app. Agent sessions keep their own
+encryption, and a computer paired with `reind pair --direct` does not depend on rein-connect at all.
+Install only an authority you control, or use a certificate from a public one
+([ADR-270](decisions.md#adr-270-android-shares-land-in-a-draft-through-a-private-inbox-and-the-app-trusts-cas-the-person-installed)).
+
+On an iPhone, install the root as a profile and turn on full trust for it under Settings → General →
+About → Certificate Trust Settings. The app needs nothing else.
+
 ## Pairing
 
 **Add a computer** (home's empty state, or Settings → Hosts → **Add a computer**) offers three
@@ -434,9 +451,20 @@ Hosts) → Relay → `demo.example.com` → Use.
   so the app can pair again. There is no biometric prompt yet; the key is Keystore-backed, which
   is the Phase 3 requirement, and a `BiometricPrompt` gate can wrap reads later without changing
   the Tauri command surface.
-- **Back button.** `MainActivity` installs an `OnBackPressedCallback` that calls
-  `WebView.goBack()` while history remains. The React app listens for `popstate`, so
-  thread → inbox works and the app exits only at the root.
+- **Back button.** `MainActivity` installs an `OnBackPressedCallback` that first asks the page
+  (`window.__reinBack()`, `lib/platform/backStack.ts`, ADR-260). The page closes its newest open
+  layer and answers true: a sheet, dialog, menu or picker, then the terminal, the find bar, the
+  new-thread draft, a thread selection or the QR scanner. One that refuses to close still takes the
+  press. Only on false does the shell call `WebView.goBack()` while history remains. The React app
+  listens for `popstate`, so thread → inbox works and the app exits only at the root. A new
+  full-screen layer that is not one of the shared popups registers with `useBackLayer`.
+- **Optional hardware.** The manifest declares the camera and the microphone optional, or Google
+  Play hides the app from tablets and Chromebooks without them: pairing also works by link or code,
+  and dictation is optional. `camera.any` replaces the scanner plugin's own entry, which requires it.
+- **Keyboard corrections.** The shared `Input`, `Textarea` and command search turn capitalization
+  and autocorrect off for text that is not prose (`spellCheck={false}`, or a search, URL or email
+  type). A raw `<input>` for such text sets `autoCapitalize` and `autoCorrect` itself
+  (`styles/literalInputs.sweep.test.ts` checks).
 - **Network security.** The Noise session, not the socket, is the security boundary: the
   daemon key is pinned from the pairing payload and an on-path observer sees only opaque
   packets, so a `ws://` candidate adds no exposure ([ADR-010](decisions.md#adr-010-noise-e2e-between-device-and-daemon-the-relay-sees-metadata-only),
@@ -465,6 +493,42 @@ Hosts) → Relay → `demo.example.com` → Use.
   there sees versions only. An update keeps going on its machine when the phone switches
   machines or leaves the page; if the phone's connection drops meanwhile, the row says it lost
   track of the update instead of spinning, and **Check again** reads where it stands.
+
+## Sharing into rein
+
+On Android, choose **rein** in another app's share sheet to start a thread with a link, some text, a
+screenshot or up to 10 files. rein asks which project it is for and puts it in that draft, under anything
+already there. If you start, stash or replace that draft while rein still reads the files, the share goes to
+the draft's stash, and a notice says so. Nothing is sent until you press Start.
+
+- rein takes images, text files, PDFs, archives (`zip`, `gz`, `tar`), JSON, XML, YAML and files of no known
+  type, up to 50 MiB each and 100 MiB waiting at once. It says how many items it left out.
+- Text over 2,000 characters becomes a text file, like a long paste.
+- If the other app does not hand a file over within two minutes, rein goes on without it and says so. Later
+  shares do not wait for it.
+- With no computer connected, the share waits. It also survives the app being closed or killed: rein asks
+  again at the next start, for what is not in a draft yet, for up to seven days.
+- Close the project list and you can pick again for ten seconds; then the share is dropped.
+
+How it works: `MainActivity` hands `ACTION_SEND` and `ACTION_SEND_MULTIPLE` to `ShareIntake.kt`, which copies the
+streams into `ShareInbox.kt` and dispatches `rein-share-received`. The page reads the inbox with `shared_pending`
+and `shared_read`, and lets go with `shared_done` or `shared_discard` (`features/share/flow.ts`). To try it:
+
+```sh
+adb shell am start -a android.intent.action.SEND -t text/plain \
+  --es android.intent.extra.TEXT "https://example.com" dev.spwnd.rein
+```
+
+**iPhone: not yet.** The next step is a share extension, which is its own target with its own bundle id
+(`dev.spwnd.rein.share`). It needs:
+
+1. an App Group both the app and the extension belong to, for the inbox (an extension cannot write into
+   the app's own folder), added to both App IDs;
+2. an App Store provisioning profile for the extension, and new ones for the app, from the owner's Apple
+   account ([What TestFlight needs](#what-testflight-needs-from-the-owner)), with the CI secret that goes with it;
+3. the target itself, added after `tauri ios init` the way `scripts/mobile-ios-notifications.sh` adds the
+   notification extension, applying the same limits as `ShareRules`;
+4. the four `shared_*` commands answered on iOS too, and `shareInboxBridge()` opened to it.
 
 ## Agent alerts
 

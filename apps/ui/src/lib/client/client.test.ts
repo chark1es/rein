@@ -1173,7 +1173,7 @@ describe("ReinClient", () => {
     }
   });
 
-  it("follows the phone widgets, and asks no older daemon for them (ADR-260)", async () => {
+  it("follows the phone widgets, and asks no older daemon for them (ADR-276)", async () => {
     const run = async (supported: boolean) => {
       const { client, transports } = harness(
         () =>

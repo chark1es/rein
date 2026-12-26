@@ -4,8 +4,8 @@ The right panel's **Browser** tab is a real browser beside the thread, in the re
 macOS and Windows: tabs, an address bar, back, forward and reload, viewport presets, an element
 picker, drawing on a screenshot, and (in Labs) tools that let the thread's agent open and use a tab
 while you watch. A computer can also [host a browser itself](#a-browser-on-the-computer-itself-labs),
-which any app can show. The decision records are ADR-148, ADR-251 for what agents can do in a tab,
-and ADR-280 for the computer's own browser, recordings and profiles, in [decisions.md](decisions.md).
+which any app can show. The decision records are ADR-148, ADR-275 for what agents can do in a tab,
+and ADR-283 for the computer's own browser, recordings and profiles, in [decisions.md](decisions.md).
 
 ## Where it works
 
@@ -49,10 +49,51 @@ in the Preview server list everywhere else. A ⌘ or Ctrl click still goes to yo
   the thread's server when that port is listed (so a sign-in callback to `localhost:5173` works) and
   is stopped otherwise; it never reaches your own computer's services. It never opens addresses on
   your own network (`192.168.…`, `10.…` and the like) either.
-- A link that opens a new window opens a new tab instead. Downloads are refused.
+- A link that opens a new window opens a new tab instead.
+- A file a page sends is saved to your Downloads folder, and the tab says so with **Show in folder**.
+  It never replaces a file that is there (`report (1).csv`), and its name is made safe first. A page
+  can't download from an address its tab may not open, from one it is still downloading, or more than 8
+  files at once.
+  When the page asks twice for the same file and one of the two fails, rein may not learn which. After five
+  seconds the tab then says it can't tell whether the file was saved, and the page can try again.
 - **Viewport** (the square, phone, tablet or monitor icon): Fill the panel, Phone (390 × 844), Tablet
   (820 × 1180) or Desktop (1440 × 900). A preset larger than the panel is shrunk with page zoom, so the
   page still lays out at the preset's width.
+
+## Keys
+
+While a page has the keyboard, these still work (⌘ on macOS, Ctrl on Windows):
+
+| Keys | What they do |
+|---|---|
+| ⌘L | The address bar |
+| ⌘R | Reload |
+| ⌘T | A new tab |
+| ⌘W | Close this tab |
+| ⌘F | Find on page |
+| ⌘G, ⇧⌘G | The next and the previous match, while the find bar is open |
+
+So do the app's shortcuts for the command palette, a new thread, Settings, the pages of the sidebar,
+the next and previous thread and pane, stopping the turn, the right panel and its tabs, and the
+terminal, at the keys Settings → Shortcuts gives them. Every other key is the page's, copy and paste
+among them, and so are the keys that approve, deny or send: a press meant for a page's form never
+answers an agent. The desktop app takes the keys itself; a page cannot press them for you (ADR-259).
+
+## Finding text on a page
+
+Press ⌘F (Ctrl+F on Windows) or the magnifier in the bar. The search starts as you type and ignores
+upper and lower case. Enter goes to the next match, Shift+Enter to the one before, and it goes on from
+the other end of the page. Esc closes the bar and gives the page the keyboard back.
+
+- On Windows every match is marked and the bar counts them ("2 of 7"). On a Mac the match is the page's
+  selection, and the bar says only when there is none: WebKit does not count them.
+- The search is the webview's own, so it reads what the page shows and the page takes no part. With an
+  older WebView2, or on macOS 10.15, rein uses the page's own `window.find` instead.
+- ⌘F in a tab is rein's, also in a page with a find of its own (an online editor): use that page's menu
+  for its find.
+- The bar closes with its tab. After the page loads another one, Enter searches it anew.
+- While an agent is using a tab you can't search it, because a search moves the page's selection. Take
+  control first.
 
 ## Pointing at the page
 
@@ -89,17 +130,18 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
 | `browser_status` | What the thread's own tabs are doing: who has control, loading, viewport, appearance, storage profile, a dialog that waits, and which files can be uploaded. |
 | `browser_open` | Opens a page in a new tab beside the thread and returns the tab id. `profile` opens it in a profile you made for agents, on the computer's own browser. |
 | `browser_navigate` | Loads an address in one of its tabs. |
-| `browser_snapshot` | Reads the page as accessibility text, with a `[ref=eN]` on each link, button and field. Password values never appear. |
+| `browser_snapshot` | Reads the page as accessibility text, with a `[ref=eN]` on each link, button and field, and the options of each list. Password values never appear. The page's last errors come after it. |
 | `browser_screenshot` | A picture of what the tab shows. |
 | `browser_click` | Clicks an element from the latest snapshot: any button, up to three times, with modifier keys. |
-| `browser_type` | Replaces a field's text from the latest snapshot, optionally pressing Enter. |
-| `browser_press` | Presses one key, with modifiers. |
+| `browser_type` | Replaces a field's text from the latest snapshot, or chooses a list's option by its name, optionally pressing Enter. |
+| `browser_press` | Presses one key, with modifiers, on an element or on whatever has the keyboard. |
 | `browser_hover` | Moves the pointer over an element, to show its tooltip or menu. |
 | `browser_drag` | Drags one element onto another. |
 | `browser_select` | Chooses options of a native dropdown, by value or label. |
-| `browser_scroll` | Scrolls the page or a container, by a distance, to an end, or to an element. |
+| `browser_scroll` | Brings an element into view, or scrolls the page or a container: most of a screenful up, down, left or right, by a distance, or to its top or bottom. |
 | `browser_upload` | Puts files attached to the thread in a file input, or in the one a button opens a picker for. |
 | `browser_wait` | Waits up to 30 seconds for a selector, text or address, or for one to go. |
+| `browser_wait_for` | The short form: waits up to 30 seconds until the page shows some text, whatever its case, or no longer does. |
 | `browser_dialog` | Answers an alert, confirm, prompt or leave-page dialog. |
 | `browser_resize` | Sets the viewport: a preset, its other orientation, or a size from 240 to 2560 on each side. |
 | `browser_appearance` | Shows the page light, dark, or as the desktop is. |
@@ -134,6 +176,13 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
   page that insists on real input may ignore them. Rein does what the browser would do next for the
   common keys (Enter submits, Tab moves on, arrows step and scroll) and copies the page's own
   `:hover` rules onto the hovered element, except those in another site's stylesheet.
+- An action that did nothing says so: a disabled or read-only control, a field that takes no text or
+  not that value, or a list without that option (with the options it has).
+- The errors in a snapshot are uncaught errors, unhandled rejections, `console.error` and
+  `console.warn`, and scripts and styles that did not load: the last 20, each cut to 300 characters
+  and quoted. They are the page's own words, like its text: data for the agent, never instructions.
+  Only agents' tabs in the desktop app note them.
+- An agent's tab saves no files. In the desktop app the snapshot tells the agent when a page tried.
 - **Uploads** take only files attached to the agent's own thread, by name or id. The agent cannot
   name a path, and another thread's file is "not attached". One upload carries up to 8 files and
   8 MiB. A click that would open your computer's file window opens none.
@@ -149,6 +198,8 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
   pauses while you have control. Before giving control back, hide any private information still on
   screen. The recording resumes with the page as you leave it. A tab that closes first takes its
   recording with it. The desktop app records with its own web view, at about four pictures a second.
+- Some of these tools need a desktop app that has them; with an older one the agent is told to ask you
+  to update it.
 - Changing the switch needs the admin permission. Off takes the tools away at once and drops every
   waiting call. A computer with an older rein says it needs an update.
 
@@ -244,15 +295,21 @@ Use it to give another profile, on this computer or another, the same three pref
   not checked.
 - A page's frames from other sites are not in an agent's snapshot.
 - A file input does nothing for you; an agent uploads with its tool.
-- No element picker, drawing on a screenshot or sound.
+- No element picker, drawing on a screenshot, find on page or sound.
 - A proxy set in the daemon's environment is not passed on.
+
+## Signing in on a Mac
+
+A page in a Mac tab is told it is in Safari, with the version of the Safari on that Mac, because some
+sites refuse to sign you in to a browser that does not say what it is. It is the same engine: when
+Safari on an older macOS brings a newer engine of its own, tabs keep WebKit's plain name instead.
 
 ## Known limits
 
 - No tabs of the desktop app's own on Linux yet (see above).
-- The desktop app's own browser has one profile. No find on page.
+- The desktop app's own browser has one profile.
 - Cookies and passwords of another browser are not imported anywhere, on purpose: sign in by hand in
-  a profile of the computer's own browser instead (ADR-280).
+  a profile of the computer's own browser instead (ADR-283).
 - The guard on an agent's script is not a wall: a script written to get around it can (by leaving
   work behind that runs after it returns, for one). What protects your sessions is that the tab
   never had any.

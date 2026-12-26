@@ -1,4 +1,4 @@
-/* Runs before the page (ADR-270). It is joined onto one line, so every
+/* Runs before the page (ADR-277). It is joined onto one line, so every
    statement ends in a semicolon and no comment starts with two slashes. */
 function (measure) {
   var host = window.parent;

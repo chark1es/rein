@@ -1,5 +1,5 @@
 import { GitPullRequestIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import {
@@ -14,6 +14,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type { ForgePrSummary, ForgeRemote, ThreadSummary } from "@/gen";
+import { useFormDraft } from "@/hooks/use-form-draft";
 import { getClient, pushToast } from "@/lib/store/appStore";
 
 import { ForgeApi, parsePullRequestUrl, prWebUrl, stateLabel } from "./store";
@@ -35,24 +36,56 @@ export function LinkPullRequestDialog({
   api = defaultApi,
 }: {
   open: boolean;
+  /** The thread in view; the dialog closes when it is another than it was opened for. */
   thread: ThreadSummary | null;
   onClose: () => void;
   api?: () => ForgeApi;
 }) {
+  const key = thread ? `${thread.host}/${thread.thread_id}` : null;
+  const openedFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!open) openedFor.current = null;
+    else if (openedFor.current === null) openedFor.current = key;
+    else if (openedFor.current !== key) onClose();
+  }, [open, key, onClose]);
+  if (!thread) return null;
+  return <LinkForm key={key} open={open} thread={thread} onClose={onClose} api={api} />;
+}
+
+function LinkForm({
+  open,
+  thread,
+  onClose,
+  api,
+}: {
+  open: boolean;
+  thread: ThreadSummary;
+  onClose: () => void;
+  api: () => ForgeApi;
+}) {
   const { t } = useTranslation(["pullRequests", "common"]);
-  const [url, setUrl] = useState("");
+  // An address typed and not linked is there when the dialog opens again.
+  const written = useFormDraft(["link-pr", thread.host, thread.thread_id]);
+  const url = written.typed.url ?? "";
+  /** This form is the one on screen: a late answer closes no other. */
+  const live = useRef(false);
+  useEffect(() => {
+    live.current = open;
+    return () => {
+      live.current = false;
+    };
+  }, [open]);
   const [repos, setRepos] = useState<ForgeRemote[]>([]);
   const [candidates, setCandidates] = useState<ForgePrSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const workspace = thread?.workspace_path ?? null;
+  const workspace = thread.workspace_path;
 
   useEffect(() => {
     if (!open || !workspace) return;
     let cancelled = false;
-    setUrl("");
     setError(null);
     setRepos([]);
     setCandidates([]);
@@ -79,8 +112,6 @@ export function LinkPullRequestDialog({
     };
   }, [open, workspace, api]);
 
-  if (!thread) return null;
-
   const link = async (repo: ForgeRemote["repo"], number: number) => {
     if (busy) return;
     setBusy(true);
@@ -89,7 +120,8 @@ export function LinkPullRequestDialog({
       await api().linkPullRequest(thread.thread_id, repo, number);
       notifyThreadLinks(thread.thread_id);
       pushToast({ title: t("linkDialog.linked", { number }), variant: "success" });
-      onClose();
+      written.clear();
+      if (live.current) onClose();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -126,7 +158,7 @@ export function LinkPullRequestDialog({
           <div className="q-pr-link-form">
             <Input
               value={url}
-              onChange={(event) => setUrl(event.target.value)}
+              onChange={(event) => written.type({ url: event.target.value })}
               onKeyDown={(event) => {
                 if (event.key === "Enter") submitUrl();
               }}

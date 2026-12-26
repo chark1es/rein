@@ -50,6 +50,32 @@ A computer running an older rein only knows the old save. There rein reads the l
 saving and refuses a save to a server that is gone or changed, and the name is read-only, because
 that rein would copy the server under the new name without its credentials.
 
+### Signing in to a server
+
+Some hosted servers want you to sign in instead of taking a token. When one refuses rein, its row says
+**Needs sign-in** and opens on a card with a **Sign in** button (ADR-265):
+
+1. **Sign in** asks the server where to sign in and shows that site's name. Check it, then press **Open
+   sign-in page**, or **Copy link** to use another browser.
+2. Approve rein there.
+3. A browser on the computer the server runs on finishes by itself, and the server starts. On a phone or
+   another computer the last page does not load, because its address belongs to that first computer
+   (`http://127.0.0.1:…`). Copy the whole address from the browser's address bar, paste it into the card
+   and press **Finish**. If your phone reloaded rein meanwhile, **Paste address** opens the field again.
+
+A sign-in waits ten minutes, and starting another ends it. If you declined it in the browser, or the link
+ran out, press **Start again**. rein renews it by itself. If the server stops
+accepting it, the row asks again. **Sign out** in the row forgets it on this computer; to end it on the
+server's side too, remove rein in that service's settings. If the keychain is locked, rein says that you are
+still signed in: unlock it and sign out again.
+
+- Every computer signs in for itself, also for a synced server. A shared server is signed in to on the
+  computer that runs it, and the computers it is shared with need nothing.
+- A server with an `Authorization` header uses that header and is never offered a sign-in.
+- The server's URL must be `https://`, or be on this computer.
+- Some services do not let apps register themselves. rein says so; create a token in that service's
+  settings and add it as an `Authorization` header instead.
+
 ## The endpoint
 
 - `POST /mcp` implements MCP revision `2025-06-18` (with `2025-03-26` and `2024-11-05` accepted for
@@ -130,6 +156,30 @@ Both HTTP transports follow a redirect only while it stays on the same origin. A
 another host stops with an error naming that host, so a configured header such as `X-API-Key`
 never reaches it; update the server's URL if it really moved (ADR-231).
 
+A server that answers 401 may want a sign-in (ADR-265). rein follows the MCP authorization
+specification of 2026-07-28 (`crates/rein-mcp/src/oauth.rs`):
+
+- **Discovery.** The `resource_metadata` address of the `WWW-Authenticate` header, or else the well-known
+  ones, gives the protected-resource metadata, which must be about this server. The authorization
+  server's metadata is read from the RFC 8414 and OpenID places, must state exactly the issuer it was
+  looked up by, and must offer PKCE with `S256`. A server without resource metadata is taken as its own
+  authorization server, as in MCP 2025-03-26.
+- **Registration and scopes.** Each sign-in registers rein as a native client (RFC 7591). It asks for the
+  scopes the 401 named, or else the ones the metadata lists. A call refused with `insufficient_scope`
+  makes the row ask for a sign-in that adds the missing scope.
+- **The answer.** `state` must match, and `iss` is checked before the code is sent or an error shown.
+- **Addresses are untrusted.** Everything a server names must be `https` and may be only as near as the
+  server itself: one on the internet cannot send rein to an address in your network or on your computer,
+  also when a name resolves to one. Link-local and other special addresses are always refused, and no
+  redirect is followed.
+- **Proxies.** `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` apply to a sign-in as to every request,
+  and the proxy may be given by name and be anywhere. Behind one, a server with a name counts as being on
+  the internet. For a self-hosted server in your network, add it to `NO_PROXY`.
+- **Tokens** go only where the server's configured headers go, are cut out of its answers and errors, and
+  are renewed about a minute before they expire. One renewal runs at a time, survives the call that
+  started it, and is saved before it is used. After a 401 the token is renewed and the request sent once
+  more.
+
 Shared behaviour:
 
 - lazy start and capability caching;
@@ -158,7 +208,7 @@ clients subscribed to `Topic::Mcp` as the transient `McpServerStatus` and `McpTo
 
 | Harness | Files |
 | --- | --- |
-| Claude Code | `~/.claude.json`, `<workspace>/.mcp.json` |
+| Claude Code | `~/.claude.json` (your servers, and the ones added for `<workspace>`), `<workspace>/.mcp.json` |
 | Codex | `~/.codex/config.toml`, `[mcp_servers]` |
 | OpenCode | `~/.config/opencode/opencode.json`, `<workspace>/opencode.json` |
 | Antigravity | `~/.gemini/config/mcp_config.json` |
@@ -172,15 +222,40 @@ explicit `ResolveConflict` with one of `KeepMine`, `UseTheirs`, `Rename { name }
 `Rename` is refused when the new name is already taken, checked under the hub's edit lock.
 Imported secret values are moved into the secret store; the registry keeps references.
 
+`CLAUDE_CONFIG_DIR` and `CODEX_HOME` in the daemon's environment move the first two, as they do for
+the harnesses themselves.
+
+What an entry says beyond its command or URL is kept (ADR-254):
+
+- **Off stays off.** `enabled: false` or `disabled: true` imports the server with its switch for this
+  computer off. When both are written, `enabled` counts. For Claude Code that is what you switched off
+  in `/mcp` for the project (`disabledMcpServers` in `.claude.json`) and a `.mcp.json` server you turned
+  down (`disabledMcpjsonServers` in a settings file).
+- **Variables are read once, at import, from the daemon's environment.** That covers Codex's
+  `bearer_token_env_var`, `env_http_headers` and `env_vars`, `${NAME}` and `${NAME:-default}` in
+  Claude Code's environment and headers, and `{env:NAME}` in OpenCode's. A daemon started as a
+  service may not have what your shell has. A variable that is not set is left out, never stored as
+  the text of its reference, and the server says which one is missing until it connects or you edit
+  it. For `bearer_token_env_var` and `env_http_headers` it names the setting, in case a token was
+  written there instead of a variable's name; after a daemon restart only the server's own error is left. References in a command, an
+  argument or a URL are kept as written, because those are not secret and are shown to clients.
+- **WebSocket servers are not offered.** rein has no transport for them. The preview names them
+  (`skipped`), and so does the daemon log.
+- **The preview says so first.** An entry's optional `notes` hold whether it arrives off (`off`), the
+  variables it takes values from (`reads`) and the ones that are not set (`missing`). The dialog shows
+  them under the server. An older daemon sends none.
+
 The client detects servers without being asked: the import dialog sends `Import` for every
 harness as soon as it opens. Harnesses with the same name and config share one row; a config that
-differs, or that holds secrets (a preview has their names, not their values), gets its own row,
+differs, that is off in only one of them, or that holds secrets or reads variables (a preview has
+their names, not their values), gets its own row,
 and only one row per name can be checked, since rein keeps one server per name. Each row imports
 from the first harness listed. Within one harness only its first entry for a name is offered,
 because that is the one the daemon imports. After a partial failure the dialog reads again, so it
 lists only what is left with the user's choices kept, and the server list is reloaded. An empty
 MCP page shows how many servers were found, and the Add server dialog always links to the
-import. A project folder is optional and only adds that folder's `.mcp.json` and `opencode.json`.
+import. A project folder is optional and only adds that folder's `.mcp.json` and `opencode.json`, and
+the servers Claude Code keeps for it in `~/.claude.json`.
 
 ## Secrets
 
@@ -190,6 +265,11 @@ through the `SecretStore` trait. When no keychain is available (headless Linux, 
 is an encrypted file (`mcp-secrets`, ChaCha20-Poly1305 with a `0600` sibling key). Neither the
 protocol views nor `Debug` output nor status messages include values. A secret is deleted when it
 is removed from a server or the server itself is removed.
+
+A sign-in (its tokens and rein's registration) is kept in the same store under
+`mcp/srv_<id>/oauth/grant`, in several entries because Windows limits their size. It is deleted when you
+sign out, remove the server, change its URL, turn it into a local command or give it an `Authorization`
+header; if the store refuses, the server stays as it is. It never syncs.
 
 A value can also be a 1Password reference such as `op://Private/GitHub/token`. The reference is
 what is stored; the daemon reads the value with `op` only when the server starts or connects, and
@@ -458,7 +538,7 @@ on the desktop, the phone and the web app, and through the relay
 ### Pages from rein's own tools
 
 `rein__html_render` shows a page the agent wrote in the same frame
-([html-preview.md](html-preview.md#pages-an-agent-shows-in-the-thread), ADR-270). There is a new page
+([html-preview.md](html-preview.md#pages-an-agent-shows-in-the-thread), ADR-277). There is a new page
 per call, so the tool names it in its *result* (`_meta.ui.resourceUri`), not in its definition. The
 hub accepts that from built-in tools only, takes it out before the harness sees the result, and
 records the call like an app's, with `server_id` `rein`. The document comes from the provider that
@@ -486,7 +566,8 @@ switches. An older daemon sends no switch, and the page hides it.
 `ListServers`, `Upsert`, `Create`, `Update`, `Remove`, `SetEnabled`, `Import`, `ApplyImport`,
 `ResolveConflict`,
 `Share`, `Unshare`, `PendingApprovals`, `RespondApproval`, `ListTools`, `TestCall`,
-`ListOutsideAgents`, `RevokeOutsideAgent`, `AgentTools`, `SetAgentToolsEnabled`, `SetAgentCapability`, and for MCP Apps
+`ListOutsideAgents`, `RevokeOutsideAgent`, `AgentTools`, `SetAgentToolsEnabled`, `SetAgentCapability`, `SignIn`,
+`FinishSignIn`, `SignOut`, and for MCP Apps
 `SetAppsEnabled`, `ReadAppDocument`, `GetAppTool`, `CallAppTool` and `ReadAppResource` (the last
 four name a thread and a tool call; its harness's scope applies. `ReadAppDocument` and `GetAppTool`
 need `view`; `CallAppTool` and `ReadAppResource` need `approve`).
@@ -499,6 +580,11 @@ and with `conflict` when the server's name, transport view or `revision` no long
 write. Both are sent only to a daemon whose `hello` sets `mcp_edits`; the editor uses `Upsert`, with
 the client-side checks above, on older ones. `McpServerView.revision` is the opaque upstream
 revision (ADR-149) the editor sends back.
+
+`SignIn { name }` answers `McpSignIn` with the page to open, its host, the redirect address and when it
+stops waiting; `FinishSignIn { name, address }` takes the address a browser elsewhere ended on. They are
+for servers whose view has `sign_in` (`needed` or `signed_in`), which `McpServerStatus` events carry too.
+An older daemon never sends it, so a client offers nothing there.
 
 The legacy `McpList`, `McpUpsert` and `McpRemove` requests are mapped onto `ListServers`, `Upsert`
 and `Remove` for older clients. Responses use `McpServers`, `McpServer`, `McpImportPreview`,
@@ -524,14 +610,14 @@ The thread-scoped PR tools and `thread_status` are the `AgentToolsProvider` in
 harness's rein-tools switch is on and memory is not off for the thread or its project
 ([memory.md](memory.md), ADR-088, ADR-240). `memory_list`, `memory_context` and
 `memory_feedback` are no longer offered to harnesses. The browser tools (`rein__browser_open`,
-`_navigate`, `_snapshot`, `_screenshot`, `_click`, `_type`, `_close` and the others in
+`_navigate`, `_snapshot`, `_screenshot`, `_click`, `_type`, `_press`, `_scroll`, `_wait_for`, `_close` and the others in
 [browser.md](browser.md#agents-in-the-browser-labs)) are the `BrowserToolsProvider` in `crates/rein-daemon/src/browser_agent.rs`, listed only while Settings →
 Labs → Agent browser access is on and the harness's rein-tools switch is on; each call goes to a
-desktop app that hosts the browser (ADR-148, ADR-251), or to the computer's own when that is on
-(`crates/rein-daemon/src/server_browser`, ADR-280). `rein__browser_record_stop` answers with a video attached to the thread. `rein__browser_evaluate` is listed only with
+desktop app that hosts the browser (ADR-148, ADR-275), or to the computer's own when that is on
+(`crates/rein-daemon/src/server_browser`, ADR-283). `rein__browser_record_stop` answers with a video attached to the thread. `rein__browser_evaluate` is listed only with
 the second switch, **Agents can run JavaScript**. `rein__html_preview` and `rein__html_render` are the
 `HtmlToolsProvider` in `crates/rein-daemon/src/html_tools/`, listed while the harness's rein-tools
-switch is on (ADR-270). Outside agents use the same `/mcp` route with
+switch is on (ADR-277). Outside agents use the same `/mcp` route with
 an OAuth token and a smaller tool set; see [outside-agents.md](outside-agents.md).
 
 ### Optional tools for full-access turns
@@ -628,7 +714,7 @@ rein app, for a full-access turn of a top-level thread. They take fixed choices,
 ### Phone widget tools
 
 **Manage home screen widgets** (Settings → Sharing & access, off by default) lets a full-access turn of a
-top-level thread keep small widgets for your phone's home screen (ADR-260,
+top-level thread keep small widgets for your phone's home screen (ADR-276,
 [mobile-notifications.md](mobile-notifications.md#widgets-your-agents-keep)).
 
 | Tool | What it does |
@@ -713,7 +799,7 @@ thread it names is checked the same way.
 | `pin`, `unpin` | Adds or removes the pin. |
 | `snooze`, `wake` | Hides the thread `until` a time or for `minutes`, or ends that. |
 | `settle`, `reopen` | Puts a finished thread away in Settled, or brings it back. |
-| `archive`, `unarchive` | Takes the thread out of the sidebar with its history kept, or restores it (ADR-250). |
+| `archive`, `unarchive` | Takes the thread out of the sidebar with its history kept, or restores it (ADR-274). |
 | `mark_unread` | Shows the last finished turn as not seen until the person opens the thread. Refused when no turn has finished. |
 
 A thread that is running or waiting for the person cannot be settled or archived, so an agent
@@ -730,7 +816,7 @@ thread only.
 
 | Tool | What it does |
 | --- | --- |
-| `watch_pull_request` / `unwatch_pull_request` | A watched PR is polled every two minutes; a change to its checks, reviews, comments or state starts a turn. The watch ends on merge or close. |
+| `watch_pull_request` / `unwatch_pull_request` | A watched PR is polled every two minutes; a change to its checks, reviews, comments or state starts a turn, once no other turn runs in the thread. The answer says how the checks stand now, and with `watching: false` that the PR has already ended. The watch ends on merge or close ([forges.md](forges.md#thread-links-and-watching)). |
 | `background_wait` | Marks background tasks the agent waits for: Claude Code's background commands and Monitors by the task id it reports (background agents count without a mark), or a name of the agent's own with a `label` for work rein cannot see (on Claude Code an unknown id without a label is refused, so a mistyped task id cannot hold the thread). A mark ends when the harness reports the task gone, after `timeout_minutes` (default 60, at most 1440), or with `waiting: false`. |
 | `schedule_wakeup` | Sends `prompt` into this thread after `delay_minutes` or at `at`, rounded up to the minute and at most a week ahead. It is a once task in Settings → Scheduled tasks. |
 | `schedule_task` | A scheduled task on any clock schedule (not a webhook) that sends into this thread with its harness, model and permissions. A recurring task does not hold the thread. |
@@ -783,6 +869,9 @@ its own process, so ending the process ends them. rein keeps that in mind:
   server is started again, and stops a hanging call to check the server hears of the cancel;
   `crates/rein-mcp/tests/mcp_stdio_tree.rs` (Linux) checks a stop ends a process the server
   started and the ledger record.
+- `crates/rein-mcp/src/oauth_tests.rs` signs in against a fake authorization server: discovery,
+  registration, PKCE, the issuer checks, one refresh for many calls, rotation, a cancelled call, a store
+  that fails, and tokens that never leave the server's origin.
 - `crates/rein-mcp/tests/mcp_apps.rs` runs the fixture with `--apps` and covers `_meta`
   forwarding, app-only tools, remembering a call per thread, the document in parts, which tools an
   app may call, and the per-server switch.

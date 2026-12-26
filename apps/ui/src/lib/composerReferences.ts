@@ -8,6 +8,9 @@
  * text; nothing else about them reaches the agent.
  */
 import type { ThreadSummary } from "@/gen";
+import { createAsLoaded } from "@/lib/asLoaded";
+import { installDraftFlushHandlers } from "@/lib/drafts";
+import { setFreeingSpares } from "@/lib/spareBytes";
 import type { ThreadLog } from "@/lib/store/projection";
 
 export type ThreadReference = {
@@ -241,25 +244,76 @@ export function parseReferences(raw: string | null): ComposerReference[] {
   }
 }
 
+function readStored(key: string): string | null {
+  try {
+    return storage()?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function readReferences(key: string): ComposerReference[] {
   const cached = memory.get(key);
   if (cached) return cached;
-  const stored = parseReferences(storage()?.getItem(key) ?? null);
+  loadedAs.note(key);
+  const stored = parseReferences(readStored(key));
   const value = stored.length === 0 ? EMPTY : stored;
   memory.set(key, value);
   return value;
 }
 
+/** Lists storage did not take, tried again when the page is about to go. */
+const unstored = new Set<string>();
+
+function store(key: string, value: readonly ComposerReference[]): void {
+  unstored.delete(key);
+  try {
+    const place = storage();
+    if (value.length === 0) place?.removeItem(key);
+    else if (place) setFreeingSpares(place, key, JSON.stringify(value));
+    loadedAs.note(key);
+  } catch {
+    // Storage full or blocked: the chips still hold for this session.
+    unstored.add(key);
+  }
+}
+
+const loadedAs = createAsLoaded(readStored);
+export const areReferencesAsLoaded = loadedAs.isSame;
+
+/** Reads the list again for a box that opens, when another tab changed it. */
+export function reopenReferences(key: string): void {
+  if (areReferencesAsLoaded(key)) return;
+  memory.delete(key);
+  readReferences(key);
+  for (const listener of listeners.get(key) ?? []) listener();
+}
+
+/** Keeps a draft's chips. */
 export function writeReferences(key: string, references: readonly ComposerReference[]): void {
   const value = references.length === 0 ? EMPTY : [...references];
   memory.set(key, value);
-  try {
-    if (value.length === 0) storage()?.removeItem(key);
-    else storage()?.setItem(key, JSON.stringify(value));
-  } catch {
-    // Storage full or blocked: the chips still hold for this session.
-  }
+  store(key, value);
   for (const listener of listeners.get(key) ?? []) listener();
+}
+
+/** Whether a reload would find exactly `expected`. Writes what waits first. */
+export function areReferencesStored(key: string, expected: readonly ComposerReference[]): boolean {
+  if (unstored.has(key)) store(key, readReferences(key));
+  const found = parseReferences(readStored(key));
+  return !unstored.has(key) && JSON.stringify(found) === JSON.stringify(expected);
+}
+
+if (typeof window !== "undefined") {
+  installDraftFlushHandlers(
+    window,
+    () => typeof document !== "undefined" && document.visibilityState === "hidden",
+    () => {
+      for (const key of [...unstored]) {
+        if (areReferencesAsLoaded(key)) store(key, readReferences(key));
+      }
+    },
+  );
 }
 
 export function subscribeReferences(key: string, listener: Listener): () => void {
@@ -280,7 +334,8 @@ export function subscribeReferences(key: string, listener: Listener): () => void
   };
 }
 
-// Another tab's chips show here too: its write replaces what this page read.
+// Another tab's chips show in a thread's composer too, like its words. A
+// new-thread draft is shown as it was when its box opened (ADR-270).
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (event) => {
     if (event.key === null) {
@@ -290,7 +345,7 @@ if (typeof window !== "undefined") {
       for (const key of keys) for (const listener of listeners.get(key) ?? []) listener();
       return;
     }
-    if (!event.key.startsWith(STORAGE_PREFIX)) return;
+    if (!event.key.startsWith(`${STORAGE_PREFIX}thread.`)) return;
     memory.delete(event.key);
     for (const listener of listeners.get(event.key) ?? []) listener();
   });
@@ -304,4 +359,5 @@ export function referenceMemorySizes(): { listeners: number; memory: number } {
 /** Test hook: forget what this module read. */
 export function resetReferenceMemory(): void {
   memory.clear();
+  unstored.clear();
 }

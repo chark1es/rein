@@ -145,10 +145,10 @@ function List({ rows, account = "acct_1" }: { rows: ForgePrSummary[]; account?: 
 function serve(refused: number[] = []) {
   mock.request.mockImplementation(async (request) => {
     if (request.type === "forge_get_pr") throw new Error("not read");
-    if (request.type !== "forge_act_on_pr") throw new Error(`unexpected ${request.type}`);
+    if (request.type !== "forge_apply_pr_lifecycle") throw new Error(`unexpected ${request.type}`);
     if (refused.includes(request.number)) throw new Error("you may not close this");
     return {
-      type: "forge_pr_acted",
+      type: "forge_pr_lifecycle_applied",
       outcome: { action: request.action.type, commit: null, opened: null, in_progress: false },
     };
   });
@@ -156,7 +156,7 @@ function serve(refused: number[] = []) {
 
 const closed = () =>
   mock.request.mock.calls.flatMap(([request]) =>
-    request.type === "forge_act_on_pr" ? [request.number] : [],
+    request.type === "forge_apply_pr_lifecycle" ? [request.number] : [],
   );
 const handle = (number: number) => screen.getByRole("button", { name: `Close #${number}` });
 

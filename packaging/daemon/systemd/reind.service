@@ -22,6 +22,9 @@ Environment=H4RN_DATA_DIR=%h/.local/share/rein
 Environment=H4RN_BIND=127.0.0.1:47800
 Restart=on-failure
 RestartSec=2
+# Data a newer rein wrote (78) or a damaged store (65): starting again cannot
+# help, and the log says what will.
+RestartPreventExitStatus=65 78
 # Agent process groups are killed by the daemon's own supervisor; give it time.
 KillMode=mixed
 # rein caps each agent's memory, and the kernel kills a runaway agent at that

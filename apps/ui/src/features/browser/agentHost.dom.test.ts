@@ -198,6 +198,9 @@ function nativeBridge({ loads = false }: { loads?: boolean } = {}) {
     dialog: async () => undefined,
     appearance: async () => undefined,
     screenshot: async () => new Blob([]),
+    find: async () => null,
+    keys: async () => undefined,
+    showDownload: async () => undefined,
     close: async (tab) => {
       closed.push(tab);
     },
@@ -253,6 +256,31 @@ describe("hosting agents' tabs", () => {
     computer.call({ ...OPEN, callId: 8 });
     await settle();
     expect(opened).toHaveLength(1);
+  });
+
+  it("offers all it can do, and answers an op it does not know instead of staying silent", async () => {
+    const { bridge } = nativeBridge({ loads: true });
+    setBrowserBridgeForTests(bridge);
+    const computer = fakeClient({ value: true });
+    stop = hostForTests(computer.client, "box");
+    await settle();
+    expect(computer.sent).toContainEqual({
+      type: "host",
+      enabled: true,
+      version: 3,
+      page_actions: true,
+    });
+    computer.call(OPEN);
+    await settle();
+    const tab = getTabs().tabs[0]?.id;
+    // From a newer computer.
+    const op = { op: "teleport", tab } as unknown as BrowserCall["op"];
+    computer.call({ callId: 3, threadId: "t1", op });
+    await settle();
+    expect(computer.replies.at(-1)).toEqual({
+      callId: 3,
+      result: expect.objectContaining({ result: "err", code: "failed" }),
+    });
   });
 
   it("never hosts while the setting is off", async () => {

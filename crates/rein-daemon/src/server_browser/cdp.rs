@@ -1,4 +1,4 @@
-//! The Chrome DevTools Protocol over a private pipe (ADR-280).
+//! The Chrome DevTools Protocol over a private pipe (ADR-283).
 //!
 //! The daemon talks to its browser over one socket pair both ends of which it
 //! made. There is no debugging port: nothing else on the computer, and no

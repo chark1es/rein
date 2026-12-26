@@ -1,4 +1,4 @@
-//! The archive and marking a thread unread (ADR-250).
+//! The archive and marking a thread unread (ADR-274).
 //!
 //! Archiving is a stored fact of its own (`ThreadEvent::Archived`), never
 //! read off a settlement. It ends what settling ends, through the same path

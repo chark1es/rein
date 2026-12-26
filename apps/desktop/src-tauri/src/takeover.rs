@@ -8,15 +8,19 @@
 //! no control channel, and nothing to stop it on quit.
 //!
 //! Now, before the first start, the shell asks the daemon that answers for its
-//! version and running turns (`/healthz`), and counts the processes that run
+//! version and running work (`/healthz`), and counts the processes that run
 //! this install's bundled binary but were not started by this launch:
 //!
 //! - one of those is an earlier launch's sidecar: it is replaced by this
-//!   app's own, at once when no turn runs, otherwise as soon as the last one
-//!   finishes, so a restart never stops a turn;
+//!   app's own, at once when it is idle, otherwise as soon as its last turn
+//!   and install finish and its last terminal closes, so a restart never ends
+//!   any of them;
 //! - otherwise the daemon belongs to another install (`reind` on `PATH`, a
 //!   service): it stays, since something else manages it. A different version
 //!   is logged.
+//!
+//! All of this is about a daemon of this user. One that is not (`ownership`)
+//! never gets here: it is left alone and not used (ADR-261).
 //!
 //! Pure: the shell feeds it what it read.
 
@@ -27,6 +31,18 @@ pub struct Health {
     pub version: Option<String>,
     /// Turns running right now.
     pub active_turns: u64,
+    /// Harness installs running right now; 0 from a daemon that does not say.
+    pub running_installs: u64,
+    /// Terminals whose shell still runs; 0 from a daemon that does not say.
+    pub open_terminals: u64,
+}
+
+impl Health {
+    /// Whether a restart now would end nothing: no turn, no install and no
+    /// terminal, which only its tab's X closes (ADR-258).
+    pub fn is_idle(&self) -> bool {
+        self.active_turns == 0 && self.running_installs == 0 && self.open_terminals == 0
+    }
 }
 
 /// What to do about the daemon that answers on the local port.
@@ -36,10 +52,10 @@ pub enum Takeover {
     Keep,
     /// Stop the leftover sidecars and start this app's own.
     Replace,
-    /// The same, once no turn runs; look again later.
+    /// The same, once it is idle ([`Health::is_idle`]); look again later.
     ReplaceWhenIdle {
-        /// Turns running now; `None` when it did not answer.
-        active_turns: Option<u64>,
+        /// What it runs now; `None` when it did not answer.
+        busy: Option<Health>,
     },
     /// Another install's daemon at another version: left alone.
     Foreign {
@@ -55,14 +71,16 @@ pub enum Takeover {
 ///
 /// A leftover that does not answer waits like a busy one, with this silence
 /// counted as its first silent poll ([`may_replace`]): a slow but live one
-/// that answers later with turns running keeps them, and a wedged one is
+/// that answers later with work running keeps it, and a wedged one is
 /// replaced once it stays silent, since it keeps this app's own daemon off the
 /// port.
 pub fn decide(health: Option<&Health>, leftovers: usize, app_version: &str) -> Takeover {
     if leftovers > 0 {
-        return match health.map(|health| health.active_turns) {
-            Some(0) => Takeover::Replace,
-            active_turns => Takeover::ReplaceWhenIdle { active_turns },
+        return match health {
+            Some(health) if health.is_idle() => Takeover::Replace,
+            busy => Takeover::ReplaceWhenIdle {
+                busy: busy.cloned(),
+            },
         };
     }
     let Some(health) = health else {
@@ -79,10 +97,10 @@ pub fn decide(health: Option<&Health>, leftovers: usize, app_version: &str) -> T
 
 /// How many polls in a row a busy leftover may stay silent (while still
 /// holding the port) before it is replaced anyway: it is wedged, and its
-/// turns can no longer be reached.
+/// work can no longer be reached.
 pub const SILENT_POLLS_BEFORE_REPLACE: u32 = 4;
 
-/// Whether a replacement that waits for running turns may go ahead now.
+/// Whether a replacement that waits for running work may go ahead now.
 ///
 /// `health` is this poll's answer, `port_held` whether anything still holds
 /// the port, and `silent_polls` how many polls in a row, this one included,
@@ -90,7 +108,7 @@ pub const SILENT_POLLS_BEFORE_REPLACE: u32 = 4;
 /// slow to answer is not taken for idle.
 pub fn may_replace(health: Option<&Health>, port_held: bool, silent_polls: u32) -> bool {
     match health {
-        Some(health) => health.active_turns == 0,
+        Some(health) => health.is_idle(),
         None => !port_held || silent_polls >= SILENT_POLLS_BEFORE_REPLACE,
     }
 }
@@ -123,6 +141,14 @@ pub fn parse_health(response: &str) -> Option<Health> {
             .get("active_turns")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0),
+        running_installs: value
+            .get("running_installs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        open_terminals: value
+            .get("open_terminals")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
     })
 }
 
@@ -134,6 +160,8 @@ mod tests {
         Health {
             version: Some(version.to_owned()),
             active_turns,
+            running_installs: 0,
+            open_terminals: 0,
         }
     }
 
@@ -160,7 +188,7 @@ mod tests {
         assert_eq!(
             decide(Some(&health("2.2.0", 2)), 1, "2.3.0"),
             Takeover::ReplaceWhenIdle {
-                active_turns: Some(2)
+                busy: Some(health("2.2.0", 2))
             }
         );
         assert!(!may_replace(Some(&health("2.2.0", 1)), true, 0));
@@ -175,6 +203,33 @@ mod tests {
         assert!(may_replace(None, true, SILENT_POLLS_BEFORE_REPLACE));
     }
 
+    /// The person went on working in it, so a dev server outlives the turn.
+    #[test]
+    fn a_leftover_with_a_terminal_or_an_install_waits_too() {
+        let terminal = Health {
+            open_terminals: 1,
+            ..health("2.2.0", 0)
+        };
+        let install = Health {
+            running_installs: 1,
+            ..health("2.2.0", 0)
+        };
+        for busy in [terminal, install] {
+            assert_eq!(
+                decide(Some(&busy), 1, "2.3.0"),
+                Takeover::ReplaceWhenIdle {
+                    busy: Some(busy.clone())
+                }
+            );
+            assert!(!may_replace(Some(&busy), true, 0));
+        }
+        // A daemon from before the counts is judged by its turns.
+        let old = parse_health("HTTP/1.1 200 OK\r\n\r\n{\"version\":\"2.2.0\",\"active_turns\":0}")
+            .expect("a health report");
+        assert_eq!(decide(Some(&old), 1, "2.3.0"), Takeover::Replace);
+        assert!(may_replace(Some(&old), true, 0));
+    }
+
     #[test]
     fn a_leftover_that_does_not_answer_waits_then_is_replaced() {
         // Found by its executable, not by asking it, so a silent leftover is
@@ -182,7 +237,7 @@ mod tests {
         // daemon is not stopped mid-turn on one missed answer.
         assert_eq!(
             decide(None, 1, "2.3.0"),
-            Takeover::ReplaceWhenIdle { active_turns: None }
+            Takeover::ReplaceWhenIdle { busy: None }
         );
         // This silence was the first silent poll; it goes once it stays
         // silent, or at once when it answers idle or frees the port.
@@ -214,7 +269,9 @@ mod tests {
             decide(
                 Some(&Health {
                     version: None,
-                    active_turns: 0
+                    active_turns: 0,
+                    running_installs: 0,
+                    open_terminals: 0
                 }),
                 0,
                 "2.3.0"
@@ -240,8 +297,25 @@ mod tests {
             parse_health("HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\"}"),
             Some(Health {
                 version: None,
-                active_turns: 0
+                active_turns: 0,
+                running_installs: 0,
+                open_terminals: 0
             })
         );
+    }
+
+    #[test]
+    fn an_open_terminal_keeps_the_daemon_from_a_restart() {
+        let health = |fields: &str| {
+            parse_health(&format!(
+                "HTTP/1.1 200 OK\r\n\r\n{{\"version\":\"2.3.0\",\"active_turns\":0{fields}}}"
+            ))
+            .expect("a health report")
+        };
+        assert!(!health(",\"open_terminals\":1").is_idle());
+        assert!(health(",\"open_terminals\":0").is_idle());
+        assert!(!health(",\"running_installs\":1").is_idle());
+        // A daemon from before the field is judged by what it does say.
+        assert!(health("").is_idle());
     }
 }

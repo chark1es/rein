@@ -3,7 +3,7 @@ import { useSyncExternalStore } from "react";
 import { storedSetting } from "@/lib/storedSetting";
 
 /**
- * Drops filler sounds ("um", "uh", "えーと") from a transcript (ADR-276),
+ * Drops filler sounds ("um", "uh", "えーと") from a transcript (ADR-282),
  * whichever engine heard it. No model is involved.
  *
  * Only sounds go, never words that may mean something ("like", "well"). A

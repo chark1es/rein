@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/menu";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
+import { draftPlace, useCommentDrafts } from "@/features/forge/commentDrafts";
 import { accountsForRepo, forgeLabel } from "@/features/forge/store";
 import { useProjects } from "@/features/projects/store";
 import type {
@@ -202,6 +203,12 @@ function filterSupported(groups: Group[], filter: ForgeIssueFilter): boolean {
  * not offered.
  */
 export function IssuesPage() {
+  // Accounts, projects and issues are one computer's: another in front starts afresh.
+  const machine = useApp((state) => state.focus);
+  return <ComputerIssues key={machine ?? ""} />;
+}
+
+function ComputerIssues() {
   const { t } = useTranslation(["issues", "common"]);
   const isPhone = useIsPhone();
   const projects = useProjects((state) => state.projects);
@@ -360,6 +367,7 @@ export function IssuesPage() {
     void (async () => {
       const found: Record<string, ForgeRepoRef> = {};
       for (const project of projects) {
+        if (cancelled) return;
         try {
           const repo = await api().detectRepo(project.path);
           if (repo) found[project.id] = repo;
@@ -950,6 +958,9 @@ export function IssuesPage() {
           <input
             aria-label={t("search.label")}
             placeholder={t("search.placeholder")}
+            spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
             value={searchInput}
             onChange={(event) => setSearchInput(event.target.value)}
             onKeyDown={(event) => {
@@ -1132,9 +1143,9 @@ export function IssuesPage() {
             />
           ) : selected ? (
             <IssueDetail
-              // The pane stays mounted for the same issue and account, so a
-              // comment draft survives saving an edit anywhere in the pane.
-              // The list is refreshed separately.
+              // The pane stays mounted for the same issue and account, so an
+              // unsaved edit survives saving another one in the pane. The
+              // list is refreshed separately.
               key={`${selected.row.key}:${selected.row.accountId}`}
               row={selected.row}
               capabilities={selected.capabilities}
@@ -1255,6 +1266,18 @@ function IssueDetailSkeleton({ label }: { label: string }) {
   );
 }
 
+/** The editable Labels field's value, split on commas when saved. */
+function labelsText(issue: ForgeIssue): string {
+  // i18n-ignore-next-line: a list the person edits, not a sentence
+  return issue.summary.labels.map((label) => label.name).join(", ");
+}
+
+/** The editable Assignees field's value, split on commas when saved. */
+function assigneesText(issue: ForgeIssue): string {
+  // i18n-ignore-next-line: a list the person edits, not a sentence
+  return issue.summary.assignees.map((person) => person.login).join(", ");
+}
+
 function IssueDetail({
   row,
   capabilities,
@@ -1287,12 +1310,15 @@ function IssueDetail({
   const [labels, setLabels] = useState(row.labels.map((label) => label.name).join(", "));
   // i18n-ignore-next-line: the editable Assignees field's value, split on commas when saved
   const [assignees, setAssignees] = useState(row.assignees.join(", "));
-  const [comment, setComment] = useState("");
   const [closeReason, setCloseReason] = useState<CloseReason>("completed");
   const [duplicateNumber, setDuplicateNumber] = useState("");
 
   const repo = row.scope.tracker === "forge" ? row.scope.repo : null;
   const number = Number(row.id);
+  const draft = useCommentDrafts(
+    repo ? draftPlace(row.accountId, "issue", repo, number) : [row.accountId, "linear", row.id],
+  );
+  const comment = draft.read();
 
   useEffect(() => {
     let cancelled = false;
@@ -1311,12 +1337,8 @@ function IssueDetail({
           setReadOnly(detail.readOnly);
           setTitle(detail.issue.summary.title);
           setBody(detail.issue.body);
-          // i18n-ignore-next-line: the editable Labels field's value, split on commas when saved
-          setLabels(detail.issue.summary.labels.map((label) => label.name).join(", "));
-          setAssignees(
-            // i18n-ignore-next-line: the editable Assignees field's value, split on commas when saved
-            detail.issue.summary.assignees.map((person) => person.login).join(", "),
-          );
+          setLabels(labelsText(detail.issue));
+          setAssignees(assigneesText(detail.issue));
           setLoading(false);
         })
         .catch((cause: unknown) => {
@@ -1403,12 +1425,17 @@ function IssueDetail({
       });
       setForge(result.issue);
       setReadOnly(result.readOnly);
-      setTitle(result.issue.summary.title);
-      setBody(result.issue.body);
-      // i18n-ignore-next-line: the editable Labels field's value, split on commas when saved
-      setLabels(result.issue.summary.labels.map((label) => label.name).join(", "));
-      // i18n-ignore-next-line: the editable Assignees field's value, split on commas when saved
-      setAssignees(result.issue.summary.assignees.map((person) => person.login).join(", "));
+      // A field shows what the tracker saved, unless it holds an edit this
+      // change did not send, or text typed since.
+      const settle =
+        (sent: boolean, typed: string, field: (issue: ForgeIssue) => string) => (current: string) =>
+          (sent && current === typed) || current === (forge ? field(forge) : "")
+            ? field(result.issue)
+            : current;
+      setTitle(settle(change.title != null, title, (issue) => issue.summary.title));
+      setBody(settle(change.body != null, body, (issue) => issue.body));
+      setLabels(settle(change.labels != null, labels, labelsText));
+      setAssignees(settle(change.assignees != null, assignees, assigneesText));
       onChanged();
     });
 
@@ -1451,16 +1478,22 @@ function IssueDetail({
   const postComment = () =>
     run(async () => {
       if (!comment.trim()) return;
-      if (repo) {
-        const posted = await api().commentForgeIssue(row.accountId, repo, number, comment);
-        setComments((current) => [...current, posted]);
-      } else {
-        const posted = await api().commentLinearIssue(row.accountId, row.id, comment);
-        setLinear((current) =>
-          current ? { ...current, comments: [...current.comments, posted] } : current,
-        );
+      const settle = draft.send(comment);
+      try {
+        if (repo) {
+          const posted = await api().commentForgeIssue(row.accountId, repo, number, comment);
+          setComments((current) => [...current, posted]);
+        } else {
+          const posted = await api().commentLinearIssue(row.accountId, row.id, comment);
+          setLinear((current) =>
+            current ? { ...current, comments: [...current.comments, posted] } : current,
+          );
+        }
+        settle(true);
+      } catch (cause) {
+        settle(false);
+        throw cause;
       }
-      setComment("");
     });
 
   const toggleLink = () =>
@@ -1757,7 +1790,7 @@ function IssueDetail({
               rows={3}
               placeholder={t("detail.writeComment")}
               value={comment}
-              onChange={(event) => setComment(event.target.value)}
+              onChange={(event) => draft.write(event.target.value)}
             />
             <button
               type="button"

@@ -130,6 +130,8 @@ jobs:
               - 'apps/mobile/native/android/app/src/main/**'
               - 'apps/mobile/src-tauri/src/lib.rs'
               - 'crates/rein-daemon/src/harness_versions.rs'
+              - 'crates/rein-daemon/src/server.rs'
+              - 'crates/rein-daemon/src/server/**'
               - 'crates/rein-daemon/tests/fixtures/line_counts.json'
               - 'crates/rein-harness/src/setup.rs'
               - 'crates/rein-protocol/src/guest-page.html'

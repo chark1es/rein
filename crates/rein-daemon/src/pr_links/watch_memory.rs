@@ -1,31 +1,36 @@
 //! What one watcher already knows beyond its last snapshot.
 //!
 //! Most changes show as a difference between two reads. The ones here do not:
-//! "nothing has reported for a quarter of an hour" needs a clock, "all checks
-//! passed" must not repeat while checks register one by one, and a comment a
-//! truncated read left out is not new when it comes back.
+//! "nothing has reported for a quarter of an hour" needs a clock, an approval
+//! that waits must not be told on every read, and a comment a truncated read
+//! left out is not new when it comes back.
 //!
 //! The memory lives inside the watcher's baseline snapshot, so an undelivered
-//! wake that puts the old baseline back puts the memory back with it.
+//! wake that puts the old baseline back puts the memory back with it, and news
+//! that waits for a busy thread is stored with it across a restart.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use rein_protocol::{ForgeCheckStatus, ForgeKind, ForgeMergeable, ForgePrState};
+use rein_forge::quote_for_agent;
+use rein_protocol::{ForgeCheckStatus, ForgeKind, ForgeMergeable};
+use serde::{Deserialize, Serialize};
 
-use super::remarks::{
-    bare_login, edit_excerpt, excerpt, is_progress_only, meaningful_text, pre_merge_failures,
-    rewrites_status,
+use super::remark::{
+    bare_login, edit_excerpt, excerpt, is_bot, is_progress_only, is_typo_fix, meaningful_text,
+    pre_merge_failures, rewrites_status,
 };
-use super::{PrSnapshot, WatchEvent, has_reported_checks, review_key, same_login};
+use super::{PrSnapshot, WatchEvent, has_reported_checks, is_over, review_key, same_login};
 
 /// How long a head commit may go without any check before the agent is told.
 pub(super) const NO_CHECKS_AFTER: TimeDelta = TimeDelta::minutes(15);
 
 /// See the module documentation.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct WatchMemory {
-    /// When this watcher took its baseline. `None` only while it is taken.
+    /// When this watcher took its baseline. `None` while it is taken, and in a
+    /// baseline stored before there was a memory.
     since: Option<DateTime<Utc>>,
     /// When a read first found the current head without any check.
     no_checks_since: Option<DateTime<Utc>>,
@@ -35,22 +40,20 @@ pub(super) struct WatchMemory {
     no_checks_told_before: bool,
     /// Some head reported a check while this watch ran.
     checks_seen: bool,
-    /// Checks of the current head that were part of an "all passed" state the
-    /// agent knows about.
-    passed: BTreeSet<String>,
     /// Approvals of the current head the agent was told about.
     holds: BTreeSet<String>,
     /// The agent knows the branch is behind its base.
     behind: bool,
-    /// The newest merge queue removal, once a read could say: `Some(None)`
-    /// means it had none.
-    removal: Option<Option<String>>,
+    /// A read could say what the merge queue last did.
+    queue_read: bool,
+    /// The newest merge queue removal such a read saw.
+    removal: Option<String>,
     comments: HashMap<String, KnownText>,
     reviews: HashMap<String, String>,
 }
 
 /// The last version of a comment that was more than a progress notice.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct KnownText {
     text: String,
     failures: Option<String>,
@@ -59,36 +62,38 @@ struct KnownText {
 /// One thing that waits for a person, and what tells it apart from others.
 struct Hold {
     key: String,
+    /// Its name in quotes, since a pull request can choose it, and its link.
     label: String,
 }
 
 impl WatchMemory {
     /// The memory a new watcher starts with: everything in `snapshot` is old
-    /// news, except an outstanding approval or required base update.
-    /// Either can wait indefinitely without changing.
-    pub(super) fn start(snapshot: &PrSnapshot, now: DateTime<Utc>) -> Self {
+    /// news. Unless the answer to the watch request told it to the agent
+    /// (`told`), that leaves out an outstanding approval and a required base
+    /// update: either can wait for ever without changing.
+    pub(super) fn start(snapshot: &PrSnapshot, told: bool, now: DateTime<Utc>) -> Self {
         let mut memory = Self::default();
         // Without a viewer the texts are still recorded; the events are old
         // news either way.
         memory.advance(snapshot, "", false, None, now);
-        memory.holds.clear();
-        memory.behind = false;
+        if !told {
+            memory.holds.clear();
+            memory.behind = false;
+        }
         memory.since = Some(now);
         memory
     }
 
-    /// Carries over what a repeated `watch` call must not reset: approvals
-    /// already reported and the wait for the first check, both only while the
-    /// head commit is the same.
-    pub(super) fn resume(&mut self, earlier: &Self) {
-        self.holds.clone_from(&earlier.holds);
-        self.behind = earlier.behind;
-        self.no_checks_told = earlier.no_checks_told;
-        self.no_checks_told_before = earlier.no_checks_told_before;
-        self.checks_seen |= earlier.checks_seen;
-        if self.no_checks_since.is_some() {
-            self.no_checks_since = earlier.no_checks_since.or(self.no_checks_since);
-        }
+    /// Whether this is no watcher's memory yet.
+    pub(super) fn is_unset(&self) -> bool {
+        self.since.is_none()
+    }
+
+    /// The agent read the answer to a watch request, which says what in `next`
+    /// waits for a person, whether anything reported and whether the branch is
+    /// behind. It does not say what people wrote or what the queue did.
+    pub(super) fn answered(&mut self, next: &PrSnapshot, new_head: bool, now: DateTime<Utc>) {
+        self.state(next, "", new_head, now);
     }
 
     /// Takes in one read and returns what is new in it.
@@ -100,27 +105,34 @@ impl WatchMemory {
         viewer: Option<&str>,
         now: DateTime<Utc>,
     ) -> Vec<WatchEvent> {
+        let mut events = self.state(next, url, new_head, now);
+        self.queue(next, url, &mut events);
+        if is_over(next) {
+            // The end of the PR is the news; none of this can be acted on.
+            events.clear();
+        }
+        self.remarks(next, url, viewer, &mut events);
+        events
+    }
+
+    /// What the head commit waits for.
+    fn state(
+        &mut self,
+        next: &PrSnapshot,
+        url: &str,
+        new_head: bool,
+        now: DateTime<Utc>,
+    ) -> Vec<WatchEvent> {
         if new_head {
             self.no_checks_since = None;
             self.no_checks_told = false;
-            self.passed.clear();
             self.holds.clear();
             self.behind = false;
         }
         let mut events = Vec::new();
         let waiting = self.approvals(next, url, &mut events);
-        self.passing(next, url, waiting, &mut events);
         self.missing_checks(next, url, waiting, now, &mut events);
         self.outdated(next, url, &mut events);
-        self.queue(next, url, &mut events);
-        if matches!(
-            next.summary.state,
-            ForgePrState::Merged | ForgePrState::Closed
-        ) {
-            // The end of the PR is the news; none of this can be acted on.
-            events.clear();
-        }
-        self.remarks(next, url, viewer, &mut events);
         events
     }
 
@@ -147,43 +159,6 @@ impl WatchMemory {
             self.holds = keys.collect();
         }
         waiting
-    }
-
-    /// All observed checks passed, where none is marked required. Required
-    /// checks have their own event, which says more.
-    fn passing(
-        &mut self,
-        next: &PrSnapshot,
-        url: &str,
-        waiting: bool,
-        events: &mut Vec<WatchEvent>,
-    ) {
-        let checks = &next.checks.checks;
-        if checks.iter().any(|check| check.status.is_failure()) {
-            // Passing after a failure is news again.
-            self.passed.clear();
-            return;
-        }
-        let all_passed = has_reported_checks(&next.checks)
-            && checks.iter().all(|check| check.status.is_success())
-            && !waiting;
-        if !all_passed {
-            return;
-        }
-        // Checks register one after another. Only a name that was not part of
-        // an earlier pass is news, so a list that varies cannot wake twice.
-        let grew = checks
-            .iter()
-            .any(|check| !self.passed.contains(&check.name));
-        self.passed
-            .extend(checks.iter().map(|check| check.name.clone()));
-        if grew && !checks.iter().any(|check| check.required == Some(true)) {
-            events.push(WatchEvent::ObservedChecksPassed {
-                count: checks.len(),
-                none_required: checks.iter().all(|check| check.required == Some(false)),
-                url: url.to_owned(),
-            });
-        }
     }
 
     /// No check has reported for this head after [`NO_CHECKS_AFTER`].
@@ -215,7 +190,7 @@ impl WatchMemory {
             .checks
             .checks
             .iter()
-            .map(|check| check.name.clone())
+            .map(|check| quote_for_agent(&check.name))
             .collect();
         let likely = self.checks_seen || !expected.is_empty();
         if self.no_checks_told
@@ -257,17 +232,17 @@ impl WatchMemory {
         let Some(history) = &next.signals.merge_queue else {
             return;
         };
+        let first_read = !std::mem::replace(&mut self.queue_read, true);
         let Some(removal) = &history.last_removal else {
-            self.removal.get_or_insert(None);
             return;
         };
-        let news = match &self.removal {
-            Some(known) => known.as_deref() != Some(removal.id.as_str()),
+        let news = if first_read {
             // The baseline could not read the queue. Only then does the time
             // decide, with a second of room for forges that round it.
-            None => self
-                .since
-                .is_some_and(|since| removal.removed_at >= since - TimeDelta::seconds(1)),
+            self.since
+                .is_some_and(|since| removal.removed_at >= since - TimeDelta::seconds(1))
+        } else {
+            self.removal.as_deref() != Some(removal.id.as_str())
         };
         if news {
             events.push(WatchEvent::LeftMergeQueue {
@@ -275,16 +250,17 @@ impl WatchMemory {
                 url: url.to_owned(),
             });
         }
-        self.removal = Some(Some(removal.id.clone()));
+        self.removal = Some(removal.id.clone());
     }
 
     /// Comments and reviews, new or edited.
     ///
     /// They are known by id, author and time: Azure DevOps numbers comments
     /// from one in every thread, and two that shared a key would look like one
-    /// comment being edited back and forth. Only someone other than the account wakes the agent. An
-    /// account with no known login cannot make that distinction, so the watch
-    /// skips these rather than waking the agent for its own words.
+    /// comment being edited back and forth. Only someone other than the
+    /// account wakes the agent. An account with no known login cannot make that
+    /// distinction, so the watch skips these rather than waking the agent for
+    /// its own words.
     fn remarks(
         &mut self,
         next: &PrSnapshot,
@@ -354,13 +330,15 @@ impl WatchMemory {
                 None => events.push(WatchEvent::Comment {
                     author: author.clone(),
                     excerpt: excerpt(body),
+                    edited: false,
                     url,
                 }),
-                // A body that was emptied asks for nothing.
-                Some(_) if text.is_empty() || (general && rewrites_status(author)) => {}
-                Some(before) => events.push(WatchEvent::CommentEdited {
+                Some(_) if general && rewrites_status(author) => {}
+                Some(before) if asks_nothing_new(author, &before, &text) => {}
+                Some(before) => events.push(WatchEvent::Comment {
                     author: author.clone(),
                     excerpt: edit_excerpt(&before, &text),
+                    edited: true,
                     url,
                 }),
             }
@@ -380,7 +358,9 @@ impl WatchMemory {
                     state: review.state,
                     url: url.to_owned(),
                 }),
-                Some(before) if before != text && !text.is_empty() => {
+                Some(before)
+                    if before != text && !asks_nothing_new(&review.author, &before, &text) =>
+                {
                     events.push(WatchEvent::ReviewEdited {
                         author: review.author.clone(),
                         excerpt: edit_excerpt(&before, &text),
@@ -393,6 +373,12 @@ impl WatchMemory {
     }
 }
 
+/// Whether an edit is no news: a body that was emptied, or a person's typo
+/// fixed. A bot edits to report, so any change of its words counts.
+fn asks_nothing_new(author: &str, before: &str, after: &str) -> bool {
+    after.is_empty() || (!is_bot(author) && is_typo_fix(before, after))
+}
+
 /// `key`, or `key#2` and so on when this read already had it.
 fn numbered(listed: &mut HashMap<String, usize>, key: String) -> String {
     let count = listed.entry(key.clone()).or_default();
@@ -402,6 +388,12 @@ fn numbered(listed: &mut HashMap<String, usize>, key: String) -> String {
     } else {
         format!("{key}#{count}")
     }
+}
+
+/// What in a read waits for a person, in words: each name in quotes, with a
+/// link where there is one.
+pub(super) fn waiting_for_approval(next: &PrSnapshot) -> Vec<String> {
+    holds(next).into_iter().map(|hold| hold.label).collect()
 }
 
 /// Everything in a read that waits for a person, each once.
@@ -421,7 +413,7 @@ fn holds(next: &PrSnapshot) -> Vec<Hold> {
             };
             Hold {
                 key,
-                label: labelled(name, approval.url.as_deref()),
+                label: labelled(&name, approval.url.as_deref()),
             }
         })
         .collect();
@@ -439,7 +431,7 @@ fn holds(next: &PrSnapshot) -> Vec<Hold> {
         };
         holds.push(Hold {
             key,
-            label: labelled(check.name.clone(), link),
+            label: labelled(&check.name, link),
         });
     }
     let mut seen = HashSet::new();
@@ -447,7 +439,8 @@ fn holds(next: &PrSnapshot) -> Vec<Hold> {
     holds
 }
 
-fn labelled(name: String, url: Option<&str>) -> String {
+fn labelled(name: &str, url: Option<&str>) -> String {
+    let name = quote_for_agent(name);
     match url {
         Some(url) if !url.is_empty() => format!("{name} {url}"),
         _ => name,

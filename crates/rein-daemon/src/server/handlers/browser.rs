@@ -79,7 +79,11 @@ pub(super) async fn handle(
                 editable: true,
             })
         }
-        BrowserRequest::Host { enabled, version } => {
+        BrowserRequest::Host {
+            enabled,
+            version,
+            page_actions,
+        } => {
             if enabled {
                 if !service.enabled() {
                     return Err(ProtoError::new(
@@ -88,7 +92,12 @@ pub(super) async fn handle(
                         "Turn it on in Settings → Labs → Agent browser access",
                     ));
                 }
-                service.host(conn.browser_connection, conn.tx.clone(), version);
+                service.host(
+                    conn.browser_connection,
+                    conn.tx.clone(),
+                    version,
+                    page_actions,
+                );
             } else {
                 service.unhost(conn.browser_connection);
             }

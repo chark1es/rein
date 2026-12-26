@@ -94,6 +94,7 @@ import type {
   TerminalShell,
   TextGenerationSettings,
   ThreadGoal,
+  ThreadId,
   ThreadLifecycleSettings,
   ThreadOrderKey,
   ThreadSection,
@@ -109,6 +110,7 @@ import type {
   UsageReport,
   UsageSeries,
   UsageTotals,
+  WorktreeCleanupReport,
   WorktreeSettings,
 } from "@/gen";
 import { sameIds, trimModelId } from "@/lib/model-id";
@@ -389,7 +391,7 @@ function mockSettled(summary: ThreadSummary, at: string): ThreadSummary {
 
 /**
  * Un-settled at `at`. This ends the archive too: an archived thread is always
- * settled (ADR-250).
+ * settled (ADR-274).
  */
 function mockUnsettled(summary: ThreadSummary, at: string): ThreadSummary {
   const { settled_at: _settledAt, archived_at: _archivedAt, ...rest } = summary;
@@ -2093,6 +2095,7 @@ function buildMcpImportPreview(existing: McpServerView[], harness: HarnessKind):
           transport: { type: "http", url: "https://mcp.linear.app/mcp", header_keys: [] },
           origin: "~/.codex/config.toml",
           existing: has("linear"),
+          notes: { off: true, reads: ["bearer_token_env_var"], missing: ["bearer_token_env_var"] },
         },
       ],
       conflicts: [],
@@ -2124,6 +2127,7 @@ function buildMcpImportPreview(existing: McpServerView[], harness: HarnessKind):
         transport,
         origin: "~/.claude.json",
         existing: has("figma"),
+        notes: { reads: ["FIGMA_TOKEN"] },
       },
       {
         name: "chrome-devtools",
@@ -2755,6 +2759,8 @@ class MockDaemon {
     settle_on_merge: true,
     keep_pull_requests: false,
     suggest_next_prompt: true,
+    keep_awake: true,
+    max_active_subagents: 0,
     snooze_presets: [
       { kind: "after", minutes: 60 },
       { kind: "after", minutes: 180 },
@@ -2850,6 +2856,7 @@ class MockDaemon {
     location: null,
     branch_prefix: "rein/",
     naming: { style: "fixed" },
+    cleanup: { after_days: null },
   };
   private proxyCatalogs = new Map<string, ProxyModelCatalog>();
   private networkAccess = { enabled: false };
@@ -2865,7 +2872,7 @@ class MockDaemon {
 
   /** Demo mode's simulators, emulators and Android phones (ADR-153). */
   private readonly deviceHub: MockDevices;
-  /** The phone widgets this computer's demo threads keep (ADR-260). */
+  /** The phone widgets this computer's demo threads keep (ADR-276). */
   private readonly homeWidgets: MockHomeWidgets;
 
   constructor(
@@ -2907,6 +2914,7 @@ class MockDaemon {
           location: "/srv/worktrees",
           branch_prefix: "orion/",
           naming: { style: "semantic" },
+          cleanup: { after_days: 14 },
         };
         this.projectConfig.setDefaults({ submodules: "top_level" });
       }
@@ -3021,6 +3029,15 @@ class MockDaemon {
     }
     // orion confirmed this new computer; the person has not accepted orion
     // here yet, so its synced server still waits (ADR-136, both sides).
+    if (scenario === "mcp-sign-in") {
+      const linear = this.mcpServers.find((server) => server.name === "linear");
+      if (linear) {
+        linear.status = "error";
+        linear.tool_count = 0;
+        linear.last_error = "it needs you to sign in";
+        linear.sign_in = "needed";
+      }
+    }
     if (scenario === "mcp-accept-computer") {
       this.mcpSyncAsks = [
         {
@@ -3424,6 +3441,7 @@ class MockDaemon {
           guarded_delete: true,
           guarded_revert: true,
           fs_search_cancel: true,
+          fs_find_files: true,
           ping: true,
           // The demo daemon runs in this tab, on this device's clock.
           daemon_now: new Date().toISOString(),
@@ -3699,7 +3717,7 @@ class MockDaemon {
           steer_pending: false,
         });
         entry.summary = {
-          // A message brings an archived thread back (ADR-250).
+          // A message brings an archived thread back (ADR-274).
           ...(entry.summary.archived_at != null
             ? mockUnsettled(entry.summary, iso())
             : entry.summary),
@@ -3797,6 +3815,9 @@ class MockDaemon {
           // A save that leaves it out (an older client) keeps the stored value.
           suggest_next_prompt:
             body.settings.suggest_next_prompt ?? this.lifecycleSettings.suggest_next_prompt ?? true,
+          keep_awake: body.settings.keep_awake ?? this.lifecycleSettings.keep_awake ?? true,
+          max_active_subagents:
+            body.settings.max_active_subagents ?? this.lifecycleSettings.max_active_subagents ?? 0,
         };
         this.ok(frame.id, { type: "thread_lifecycle_settings", settings: this.lifecycleSettings });
         // Turning suggestions off takes every offered one down (ADR-143).
@@ -4444,7 +4465,7 @@ class MockDaemon {
         if (!entry || (entry.summary.archived_at != null) === (body.type === "archive_thread")) {
           return;
         }
-        // As the daemon does (ADR-250): an archived thread is always settled,
+        // As the daemon does (ADR-274): an archived thread is always settled,
         // and Restore returns it to Settled only if it was settled before.
         const { archived_at: _, ...rest } = entry.summary;
         const now = iso();
@@ -4841,6 +4862,7 @@ class MockDaemon {
             this.err(frame.id, "conflict", "The subagent is still working.", null);
             return;
           }
+          if (this.refusedAtSubagentLimit(frame.id, current.parent_thread_id)) return;
           const next: SubagentView = {
             ...current,
             state: "starting",
@@ -4875,6 +4897,7 @@ class MockDaemon {
           this.ok(frame.id, { type: "subagent", subagent: resent });
           return;
         }
+        if (this.refusedAtSubagentLimit(frame.id, request.request.parent_thread)) return;
         const parent = this.threads.get(request.request.parent_thread);
         const task = request.request.task.trim() || "Untitled delegation";
         const view = makeSubagent({
@@ -5772,6 +5795,12 @@ class MockDaemon {
       case "get_worktree_settings":
         this.ok(frame.id, { type: "worktree_settings", settings: this.worktreeSettings });
         return;
+      case "get_worktree_cleanup":
+        this.ok(frame.id, {
+          type: "worktree_cleanup",
+          report: mockCleanupReport(this.worktreeSettings.cleanup?.after_days != null),
+        });
+        return;
       case "set_worktree_settings":
         this.worktreeSettings = body.settings;
         this.ok(frame.id, { type: "worktree_settings", settings: this.worktreeSettings });
@@ -6351,6 +6380,43 @@ class MockDaemon {
           return;
         }
         this.ok(id, { type: "ack" });
+        return;
+      }
+      case "sign_in": {
+        const issuer = "auth.linear.test";
+        this.ok(id, {
+          type: "mcp_sign_in",
+          sign_in: {
+            server: request.name,
+            authorization_url: `https://${issuer}/authorize?client_id=rein&state=demo`,
+            host: issuer,
+            redirect_uri: "http://127.0.0.1:41873/callback",
+            expires_at: iso(10 * 60_000),
+          },
+        });
+        return;
+      }
+      case "finish_sign_in":
+      case "sign_out": {
+        const signedIn = request.type === "finish_sign_in";
+        if (signedIn && !request.address.includes("state=demo")) {
+          this.err(
+            id,
+            "invalid_request",
+            "that is not the address of the page your browser ended on. Copy all of it",
+            null,
+          );
+          return;
+        }
+        const server = this.mcpServers.find((entry) => entry.name === request.name);
+        if (!server) {
+          this.err(id, "not_found", `${request.name} is not configured.`, "Refresh the list.");
+          return;
+        }
+        server.sign_in = signedIn ? "signed_in" : "needed";
+        server.status = signedIn ? "ready" : "error";
+        server.last_error = signedIn ? null : "it needs you to sign in";
+        this.ok(id, { type: "mcp_server", server: { ...server } });
         return;
       }
       case "set_enabled": {
@@ -8579,6 +8645,24 @@ class MockDaemon {
     });
   }
 
+  /** Refuses one more subagent of a thread at the limit (ADR-273), as the daemon does. */
+  private refusedAtSubagentLimit(id: number, parent: ThreadId): boolean {
+    const limit = this.lifecycleSettings.max_active_subagents ?? 0;
+    const active = [...this.subagents.values()].filter(
+      (view) =>
+        view.parent_thread_id === parent &&
+        !["completed", "failed", "cancelled", "budget_exceeded"].includes(view.state),
+    ).length;
+    if (limit === 0 || active < limit) return false;
+    this.err(
+      id,
+      "conflict",
+      `This thread has ${active} subagent${active === 1 ? "" : "s"} at work, and this computer allows ${limit} at once. Wait for one to finish or stop one, then try again. The limit is in Settings, under Threads.`,
+      "Wait for one to finish or stop one, then try again",
+    );
+    return true;
+  }
+
   private err(id: number, code: ProtoError["code"], message: string, hint: string | null): void {
     if (this.disposed) return;
     const frame: ServerFrame = { kind: "response", id, result: { Err: { code, message, hint } } };
@@ -8656,6 +8740,39 @@ export function clearMockWorktrees(
     else removed.push(path);
   }
   return { removed, skipped };
+}
+
+/** What the automatic cleanup did (ADR-267): nothing yet while it is off. */
+function mockCleanupReport(on: boolean): WorktreeCleanupReport {
+  if (!on) return { checked_at: null, removed: [], kept: [] };
+  const ago = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+  const folder = "/home/you/.local/share/rein/worktrees/api";
+  return {
+    checked_at: ago(3),
+    removed: [
+      {
+        path: `${folder}/rein-fix-login-loop`,
+        branch: "rein/fix-login-loop",
+        title: "Fix the login loop",
+        removed_at: ago(3),
+      },
+    ],
+    kept: [
+      {
+        path: `${folder}/rein-rate-limits`,
+        branch: "rein/rate-limits",
+        title: "Rate limits per key",
+        reason: "not_merged",
+      },
+      {
+        path: `${folder}/rein-search-index`,
+        branch: "rein/search-index",
+        title: "Rebuild the search index",
+        reason: "refused",
+        detail: "has uncommitted changes",
+      },
+    ],
+  };
 }
 
 /** Why a clear leaves this worktree in place, or null when it can go. */

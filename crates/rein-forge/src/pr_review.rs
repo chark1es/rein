@@ -7,8 +7,8 @@
 use std::collections::HashSet;
 
 use rein_protocol::{
-    ForgeDiffSide, ForgeKind, ForgeLineComment, ForgePrSubject, ForgePrWrite, ForgeReaction,
-    ForgeReactionCount, ForgeReviewVerdict, ForgeReviewer, ForgeTextEdit,
+    ForgeDiffSide, ForgeDraftReviewVerdict, ForgeKind, ForgeLineComment, ForgePrSubject,
+    ForgePrWrite, ForgeReaction, ForgeReactionCount, ForgeReviewer, ForgeTextEdit,
 };
 
 use crate::error::{ForgeError, Result};
@@ -109,16 +109,16 @@ fn check_names<'a>(
 }
 
 fn check_review(
-    verdict: ForgeReviewVerdict,
+    verdict: ForgeDraftReviewVerdict,
     body: &str,
     comments: &[ForgeLineComment],
 ) -> Result<()> {
     let summary = !body.trim().is_empty();
     match verdict {
-        ForgeReviewVerdict::Comment if !summary && comments.is_empty() => {
+        ForgeDraftReviewVerdict::Comment if !summary && comments.is_empty() => {
             return invalid("write a summary or a line comment first");
         }
-        ForgeReviewVerdict::RequestChanges if !summary => {
+        ForgeDraftReviewVerdict::RequestChanges if !summary => {
             return invalid("say in the summary what has to change");
         }
         _ => {}
@@ -199,16 +199,16 @@ pub(crate) fn checked_edit(
 /// The review for [`crate::Forge::submit_review`]. An unchanged line is
 /// anchored in the new file.
 pub(crate) fn as_new_review(
-    verdict: ForgeReviewVerdict,
+    verdict: ForgeDraftReviewVerdict,
     body: &str,
     comments: &[ForgeLineComment],
     expected_head: &str,
 ) -> NewReview {
     NewReview {
         verdict: match verdict {
-            ForgeReviewVerdict::Comment => ReviewVerdict::Comment,
-            ForgeReviewVerdict::Approve => ReviewVerdict::Approve,
-            ForgeReviewVerdict::RequestChanges => ReviewVerdict::RequestChanges,
+            ForgeDraftReviewVerdict::Comment => ReviewVerdict::Comment,
+            ForgeDraftReviewVerdict::Approve => ReviewVerdict::Approve,
+            ForgeDraftReviewVerdict::RequestChanges => ReviewVerdict::RequestChanges,
         },
         body: body.to_owned(),
         comments: comments
@@ -273,7 +273,7 @@ pub(crate) fn unfinished_review(kind: ForgeKind) -> ForgeError {
 /// The error for a review whose answer was lost. A second submission could
 /// publish every line comment twice.
 pub(crate) fn unconfirmed_review(kind: ForgeKind) -> ForgeError {
-    ForgeError::Network(format!(
+    ForgeError::Unanswered(format!(
         "{} did not confirm the review. Read the pull request before submitting again.",
         kind.display_name()
     ))
@@ -302,7 +302,11 @@ mod tests {
         }
     }
 
-    fn review(verdict: ForgeReviewVerdict, body: &str, comments: Vec<ForgeLineComment>) -> bool {
+    fn review(
+        verdict: ForgeDraftReviewVerdict,
+        body: &str,
+        comments: Vec<ForgeLineComment>,
+    ) -> bool {
         check(&ForgePrWrite::SubmitReview {
             verdict,
             body: body.into(),
@@ -314,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_review_needs_something_to_say() {
-        use ForgeReviewVerdict::{Approve, Comment, RequestChanges};
+        use ForgeDraftReviewVerdict::{Approve, Comment, RequestChanges};
         assert!(review(Approve, "", Vec::new()));
         assert!(!review(Comment, " ", Vec::new()));
         assert!(review(Comment, "", vec![line(None, Some(3))]));
@@ -328,7 +332,7 @@ mod tests {
     #[test]
     fn a_review_names_the_full_commit() {
         let write = ForgePrWrite::SubmitReview {
-            verdict: ForgeReviewVerdict::Approve,
+            verdict: ForgeDraftReviewVerdict::Approve,
             body: String::new(),
             comments: Vec::new(),
             expected_head: "9f2c1d0".into(),
@@ -385,7 +389,7 @@ mod tests {
     #[test]
     fn an_unchanged_line_is_anchored_in_the_new_file() {
         let new = as_new_review(
-            ForgeReviewVerdict::Comment,
+            ForgeDraftReviewVerdict::Comment,
             "",
             &[line(Some(4), Some(6)), line(Some(5), None)],
             HEAD,

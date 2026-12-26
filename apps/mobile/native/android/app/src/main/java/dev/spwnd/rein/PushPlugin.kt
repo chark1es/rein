@@ -100,6 +100,8 @@ class PushPlugin(private val activity: android.app.Activity) : Plugin(activity) 
     result.put("permission", permission())
     result.put("token", preferences.getString(TOKEN_KEY, null))
     result.put("channel", true)
+    // Sent with the registration: Connect then may send this build a clear.
+    result.put("clears", true)
     invoke.resolve(result)
   }
 

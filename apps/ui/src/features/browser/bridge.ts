@@ -8,7 +8,7 @@
 import { secretShell } from "@/lib/platform/secrets";
 import { listenOnShell, tauriInternals } from "@/lib/platform/tauri";
 import { evaluateCall, type PageMethod, pageCall } from "./pageRuntime";
-import type { Appearance, PageDialog } from "./tabs";
+import type { Appearance, PageDialog, TabDownload } from "./tabs";
 
 /** Where a tab's page sits, in the view's CSS pixels. */
 export type TabLayout = {
@@ -40,7 +40,13 @@ export type TabEvent =
    * navigation: true on Windows, unknown (null) on macOS, which asks about
    * every frame's.
    */
-  | { kind: "blocked"; tab: string; url: string; reason: string; top?: boolean | null };
+  | { kind: "blocked"; tab: string; url: string; reason: string; top?: boolean | null }
+  /** The page sent a file (ADR-259); `id` names it once the shell saves it. */
+  | { kind: "download"; tab: string; state: TabDownload["state"]; name: string; id: number | null }
+  /** The person pressed one of the chords `keys` asked for while the page had the keyboard. */
+  | { kind: "key"; tab: string; chord: string }
+  /** How many matches `find`'s text has now, and which one shows, from 1 (Windows, ADR-271). */
+  | { kind: "found"; tab: string; current: number | null; total: number };
 
 /**
  * Where a tab's pages may go, held and enforced by the shell on every
@@ -66,9 +72,9 @@ export type BrowserCapabilities = {
   screenshots: boolean;
   /** Whether an agent's tab can be kept from storing anything; agents are hosted only then. */
   private_tabs?: boolean;
-  /** Whether an agent's page's dialogs wait for an answer (`dialog`, ADR-251). */
+  /** Whether an agent's page's dialogs wait for an answer (`dialog`, ADR-275). */
   dialogs?: boolean;
-  /** Whether an agent's tab can be shown light or dark (`appearance`, ADR-251). */
+  /** Whether an agent's tab can be shown light or dark (`appearance`, ADR-275). */
   appearance?: boolean;
   /** Whether a tab can send its loopback names to a SOCKS listener (ADR-216). */
   socks?: boolean;
@@ -77,6 +83,8 @@ export type BrowserCapabilities = {
    * proves); any other loads as `localhost`. Absent: every loopback name.
    */
   socks_hosts?: string[] | null;
+  /** Whether `find` works (ADR-271); an older shell and demo mode have none. */
+  find?: boolean;
 };
 
 /** How a tab opens: whose it is, where its pages may go, and its document-start script. */
@@ -110,6 +118,25 @@ export interface BrowserBridge {
   /** Shows an agent's page light, dark, or as the desktop is. */
   appearance(tab: string, scheme: Appearance): Promise<void>;
   screenshot(tab: string): Promise<Blob>;
+  /**
+   * Finds `text` in the tab's page with the webview's own search (ADR-271): a
+   * new search when `fresh`, else the next match, or with `back` the one
+   * before; empty text ends it. Answers whether there is one, or null when
+   * `found` events tell.
+   */
+  find(
+    tab: string,
+    text: string,
+    options: { back: boolean; fresh: boolean },
+  ): Promise<boolean | null>;
+  /**
+   * The chords (`formatChord`) the shell takes from a page that has the
+   * keyboard and reports as `key` events (ADR-259); true gives the keyboard
+   * back to rein's view first. An older shell takes none.
+   */
+  keys(chords: Record<string, boolean>): Promise<void>;
+  /** Shows a saved download in the Finder or Explorer. */
+  showDownload(id: number): Promise<void>;
   close(tab: string): Promise<void>;
   closeAll(): Promise<void>;
   listen(listener: (event: TabEvent) => void): () => void;
@@ -194,6 +221,14 @@ export function nativeBrowserBridge(): BrowserBridge | null {
       const bytes = await shell.invoke<ArrayBuffer | number[]>("browser_screenshot", { tab });
       const data = Array.isArray(bytes) ? Uint8Array.from(bytes) : new Uint8Array(bytes);
       return new Blob([data], { type: "image/png" });
+    },
+    find: async (tab, text, { back, fresh }) =>
+      shell.invoke<boolean | null>("browser_find", { tab, text, back, fresh }),
+    keys: async (chords) => {
+      await shell.invoke("browser_keys", { chords });
+    },
+    showDownload: async (id) => {
+      await shell.invoke("browser_show_download", { id });
     },
     close: async (tab) => {
       await shell.invoke("browser_close", { tab });

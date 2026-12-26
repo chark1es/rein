@@ -9,9 +9,9 @@
 
 use futures::StreamExt;
 use rein_protocol::{
-    ForgeLabel, ForgePrChoiceKind, ForgePrChoices, ForgePrReviewTools, ForgePrSubject,
-    ForgePrSubjectTools, ForgePrWrite, ForgePrWritten, ForgeReaction, ForgeReactionCount,
-    ForgeRepoRef, ForgeReviewVerdict, ForgeReviewer, ForgeReviewerKind, ForgeTextEdit,
+    ForgeDraftReviewVerdict, ForgeLabel, ForgePrChoiceKind, ForgePrChoices, ForgePrReviewTools,
+    ForgePrSubject, ForgePrSubjectTools, ForgePrWrite, ForgePrWritten, ForgeReaction,
+    ForgeReactionCount, ForgeRepoRef, ForgeReviewer, ForgeReviewerKind, ForgeTextEdit,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -115,11 +115,11 @@ impl GiteaClient {
         let verdicts = match (open && talks, author) {
             (false, _) => Vec::new(),
             // The server refuses an author's verdict on their own.
-            (true, true) => vec![ForgeReviewVerdict::Comment],
+            (true, true) => vec![ForgeDraftReviewVerdict::Comment],
             (true, false) => vec![
-                ForgeReviewVerdict::Comment,
-                ForgeReviewVerdict::Approve,
-                ForgeReviewVerdict::RequestChanges,
+                ForgeDraftReviewVerdict::Comment,
+                ForgeDraftReviewVerdict::Approve,
+                ForgeDraftReviewVerdict::RequestChanges,
             ],
         };
         let users = rows(&pull["requested_reviewers"]).map(map_user);
@@ -341,9 +341,9 @@ impl GiteaClient {
                     })
                     .collect();
                 let event = match verdict {
-                    ForgeReviewVerdict::Comment => "COMMENT",
-                    ForgeReviewVerdict::Approve => "APPROVED",
-                    ForgeReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+                    ForgeDraftReviewVerdict::Comment => "COMMENT",
+                    ForgeDraftReviewVerdict::Approve => "APPROVED",
+                    ForgeDraftReviewVerdict::RequestChanges => "REQUEST_CHANGES",
                 };
                 let answer = self
                     .http
@@ -362,9 +362,7 @@ impl GiteaClient {
                         web_url: optional_text(&review, "html_url"),
                         ..ForgePrWritten::done(true)
                     }),
-                    Err(ForgeError::Network(_) | ForgeError::Parse(_)) => {
-                        Err(unconfirmed_review(self.kind()))
-                    }
+                    Err(ForgeError::Unanswered(_)) => Err(unconfirmed_review(self.kind())),
                     Err(error) => Err(error),
                 }
             }

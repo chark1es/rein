@@ -1,5 +1,5 @@
 /**
- * Settings → Labs → Browser on this computer (ADR-280): whether the computer
+ * Settings → Labs → Browser on this computer (ADR-283): whether the computer
  * in front hosts a browser of its own, and the profiles the person keeps in it.
  *
  * A profile is made empty. The person signs in to sites by hand in a tab of

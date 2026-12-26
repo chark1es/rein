@@ -3,10 +3,16 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { useEffect } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { TerminalShell } from "@/gen";
+import type { ProjectActionRun, TerminalInfo, TerminalShell } from "@/gen";
 import { installPopupStubs } from "@/test/popups";
 
 type ViewProps = {
+  attachTo?: string | null;
+  name?: string;
+  onTerminal?: (terminalId: string) => void;
+  onFind?: () => void;
+  onFindResults?: (results: { index: number; total: number } | null) => void;
+  onController?: (controller: unknown) => void;
   shell?: { path: string; args: string[] } | null;
   onShell?: (shell: string) => void;
   onPhase?: (phase: string) => void;
@@ -31,6 +37,13 @@ const fakes = vi.hoisted(() => ({
   shellsAnswer: null as (() => Promise<TerminalShell[]>) | null,
   /** Renders the phone layout. */
   phone: false,
+  /** What `terminal_list` answers with; null refuses it. */
+  terminals: [] as TerminalInfo[] | null,
+  runs: [] as ProjectActionRun[],
+  status: "online",
+  onStatus: null as null | (() => void),
+  /** Controller calls of the mounted views, by the terminal they show. */
+  calls: [] as Array<[string, string]>,
 }));
 
 vi.mock("@/hooks/use-media-query", async (importOriginal) => {
@@ -39,6 +52,8 @@ vi.mock("@/hooks/use-media-query", async (importOriginal) => {
 });
 
 vi.mock("./TerminalView", () => ({
+  TerminalOpening: () => <p>Opening shell…</p>,
+  TerminalOffline: () => <p>The daemon is offline.</p>,
   TerminalView: (props: ViewProps) => {
     fakes.views.push(props);
     // Like the real view: the session opens once per mount, whatever the
@@ -46,12 +61,23 @@ vi.mock("./TerminalView", () => ({
     // biome-ignore lint/correctness/useExhaustiveDependencies: runs once per mount like a session open
     useEffect(() => {
       fakes.mounts += 1;
+      const terminal = props.attachTo ?? `term_new_${fakes.mounts}`;
+      const call = (name: string) => (text?: unknown) =>
+        void fakes.calls.push([name, typeof text === "string" ? text : terminal]);
+      props.onController?.({
+        close: call("close"),
+        endFind: call("endFind"),
+        focus: call("focus"),
+        findNext: call("findNext"),
+      });
+      props.onTerminal?.(terminal);
       if (fakes.silent) return;
       if (fakes.failOpen) {
         props.onPhase?.("error");
         return;
       }
-      props.onShell?.(props.shell?.path ?? fakes.spawned);
+      // An attached terminal reports the shell its tab already has.
+      if (!props.attachTo) props.onShell?.(props.shell?.path ?? fakes.spawned);
       props.onTitle?.("Administrator: C:\\WINDOWS\\system32\\cmd.exe");
     }, []);
     // Stands in for xterm's input, which keeps Tab for the shell, and for
@@ -70,8 +96,21 @@ vi.mock("./TerminalView", () => ({
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/store/appStore")>();
   const client = {
+    getSnapshot: () => ({ status: fakes.status }),
+    onStatus: (listener: () => void) => {
+      fakes.onStatus = listener;
+      return () => undefined;
+    },
+    reconnectNow: () => undefined,
     request: async (body: { type: string }, options?: { timeoutMs?: number }) => {
       fakes.requests.push(body);
+      if (body.type === "terminal_list") {
+        if (!fakes.terminals) throw new Error("refused");
+        return { type: "terminals", terminals: fakes.terminals };
+      }
+      if (body.type === "list_project_action_runs") {
+        return { type: "project_action_runs", runs: fakes.runs };
+      }
       if (body.type === "terminal_shells") {
         fakes.shellsOptions.push(options);
         if (fakes.shellsAnswer) {
@@ -87,6 +126,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 });
 
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
+import { resetTerminalAttachesForTests, showTerminal } from "./attachQueue";
 import { TerminalPanel } from "./TerminalPanel";
 
 /** The app's global shortcut handler, as the shell mounts it. */
@@ -131,6 +171,10 @@ beforeEach(() => {
   fakes.shellsOptions.length = 0;
   fakes.shellsAnswer = null;
   fakes.phone = false;
+  fakes.terminals = [];
+  fakes.runs = [];
+  fakes.status = "online";
+  fakes.calls.length = 0;
 });
 
 async function menuItems(): Promise<Array<string | null>> {
@@ -148,7 +192,131 @@ async function closeMenu() {
   await waitFor(() => expect(screen.queryAllByRole("menuitem")).toHaveLength(0));
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetTerminalAttachesForTests();
+});
+
+function running(id: string, shellPath: string, alive = true): TerminalInfo {
+  return {
+    terminal_id: id,
+    stream_id: 1,
+    thread_id: "thread_1",
+    host: "host_1",
+    cwd: "/src",
+    shell: shellPath,
+    cols: 80,
+    rows: 24,
+    alive,
+    viewers: 0,
+    exit: null,
+  };
+}
+
+describe("a thread's running terminals", () => {
+  const views = () => fakes.views.map((view) => view.attachTo);
+
+  it("come back as tabs, and only the one shown is viewed", async () => {
+    fakes.shells = [
+      shell("zsh", "/bin/zsh", [], true),
+      shell("fish", "/usr/bin/fish"),
+      shell("bash", "/bin/bash"),
+    ];
+    fakes.terminals = [
+      running("term_1", "/usr/bin/fish"),
+      running("term_2", "/bin/bash"),
+      running("term_3", "/bin/sh", false),
+    ];
+    fakes.runs = [{ terminal_id: "term_2", action: "Dev" } as ProjectActionRun];
+    renderPanel();
+    // The running ones only: the picked shell's name, and the action's.
+    const dev = await screen.findByRole("tab", { name: "Dev" });
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["fish", "Dev"]);
+    expect(dev.getAttribute("aria-selected")).toBe("true");
+    // No shell is opened, and the tab behind sizes nothing.
+    expect(new Set(views())).toEqual(new Set(["term_2"]));
+
+    fireEvent.click(tabs[0] as HTMLElement);
+    expect(new Set(views())).toEqual(new Set(["term_1", "term_2"]));
+  });
+
+  it("show the terminal that was in front when the person comes back", async () => {
+    fakes.terminals = [running("term_1", "/bin/zsh"), running("term_2", "/bin/zsh")];
+    const first = renderPanel();
+    fireEvent.click((await screen.findAllByRole("tab"))[0] as HTMLElement);
+    first.unmount();
+    // Leaving the thread closes nothing.
+    expect(fakes.calls.filter(([name]) => name === "close")).toEqual([]);
+    expect(fakes.requests.some((request) => request.type === "terminal_close")).toBe(false);
+
+    fakes.views.length = 0;
+    renderPanel();
+    await screen.findAllByRole("tab");
+    expect(new Set(views())).toEqual(new Set(["term_1"]));
+  });
+
+  it("end only with the tab's X, also for one that was never shown", async () => {
+    fakes.shells = null;
+    fakes.terminals = [running("term_7", "/bin/zsh"), running("term_8", "/bin/bash")];
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Close zsh" }));
+    expect(fakes.requests).toContainEqual({ type: "terminal_close", terminal_id: "term_7" });
+    fireEvent.click(screen.getByRole("button", { name: "Close bash" }));
+    expect(fakes.calls).toContainEqual(["close", "term_8"]);
+  });
+
+  it("join an action's terminal asked for before the panel opened, once", async () => {
+    showTerminal({ threadId: "thread_1", terminalId: "term_2", label: "Dev" });
+    fakes.terminals = [running("term_1", "/bin/zsh"), running("term_2", "/bin/sh")];
+    renderPanel();
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+    const dev = screen.getByRole("tab", { name: "Dev" });
+    expect(dev.getAttribute("aria-selected")).toBe("true");
+    expect(new Set(views())).toEqual(new Set(["term_2"]));
+  });
+
+  it("are asked for again after a connection that was down, before any shell opens", async () => {
+    fakes.status = "offline";
+    fakes.terminals = [running("term_1", "/bin/zsh")];
+    renderPanel();
+    await act(async () => {});
+    expect(screen.queryAllByRole("tab")).toHaveLength(0);
+    expect(fakes.requests.some((request) => request.type === "terminal_list")).toBe(false);
+    fakes.status = "online";
+    await act(async () => fakes.onStatus?.());
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    expect(new Set(views())).toEqual(new Set(["term_1"]));
+  });
+
+  it("give way to a new shell when the daemon refuses to list them", async () => {
+    fakes.terminals = null;
+    renderPanel();
+    await screen.findByRole("tab", { name: /cmd/ });
+    expect(fakes.views.at(-1)?.attachTo).toBeNull();
+  });
+});
+
+describe("find in the terminal", () => {
+  it("opens from the terminal's chord, counts as you type and gives focus back", async () => {
+    renderPanel();
+    await screen.findByRole("tab", { name: /cmd/ });
+    act(() => fakes.views.at(-1)?.onFind?.());
+    const field = screen.getByRole("textbox", { name: "Find in terminal" });
+    expect(document.activeElement).toBe(field);
+    fireEvent.change(field, { target: { value: "err" } });
+    expect(fakes.calls).toContainEqual(["findNext", "err"]);
+    act(() => fakes.views.at(-1)?.onFindResults?.({ index: 1, total: 7 }));
+    expect(screen.getByRole("status").textContent).toBe("2 of 7");
+    act(() => fakes.views.at(-1)?.onFindResults?.({ index: -1, total: 0 }));
+    expect(screen.getByRole("status").textContent).toBe("No matches");
+
+    fakes.calls.length = 0;
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: "Find in terminal" })).toBeNull();
+    expect(fakes.calls.map(([name]) => name)).toEqual(["endFind", "focus"]);
+  });
+});
 
 describe("TerminalPanel", () => {
   it("labels a tab with the shell's short name, not its path or title", async () => {
@@ -156,7 +324,7 @@ describe("TerminalPanel", () => {
     const tab = await screen.findByRole("tab", { name: /cmd/ });
     expect(tab.textContent).not.toContain("\\");
     // The program's own title is only a tooltip.
-    expect(tab.getAttribute("title")).toContain("Administrator");
+    await waitFor(() => expect(tab.getAttribute("title")).toContain("Administrator"));
     expect(screen.getByText("~\\code", { exact: false })).toBeTruthy();
   });
 

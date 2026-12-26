@@ -95,7 +95,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             label: "account limits broadcast",
             topic: Some(Topic::Usage),
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |report, _last| {

@@ -136,6 +136,24 @@ impl EncryptedFileSecretStore {
         &self.path
     }
 
+    /// Makes `change` in the file and only then in memory: were memory ahead
+    /// of a write that failed, a value would look deleted, and trying again
+    /// would find nothing to do, until a restart brings it back.
+    fn change(
+        &self,
+        change: impl FnOnce(&mut BTreeMap<String, String>),
+    ) -> Result<(), SecretError> {
+        let mut values = self
+            .values
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut next = values.clone();
+        change(&mut next);
+        self.persist(&next)?;
+        *values = next;
+        Ok(())
+    }
+
     fn persist(&self, values: &BTreeMap<String, String>) -> Result<(), SecretError> {
         if values.is_empty() {
             remove_secret_file(&self.path).map_err(backend)?;
@@ -148,12 +166,9 @@ impl EncryptedFileSecretStore {
 
 impl SecretStore for EncryptedFileSecretStore {
     fn put(&self, id: &str, value: &str) -> Result<(), SecretError> {
-        let mut values = self
-            .values
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        values.insert(id.to_owned(), value.to_owned());
-        self.persist(&values)
+        self.change(|values| {
+            values.insert(id.to_owned(), value.to_owned());
+        })
     }
 
     fn get(&self, id: &str) -> Result<Option<String>, SecretError> {
@@ -166,12 +181,9 @@ impl SecretStore for EncryptedFileSecretStore {
     }
 
     fn delete(&self, id: &str) -> Result<(), SecretError> {
-        let mut values = self
-            .values
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        values.remove(id);
-        self.persist(&values)
+        self.change(|values| {
+            values.remove(id);
+        })
     }
 
     fn backend(&self) -> &'static str {
@@ -356,6 +368,30 @@ mod tests {
         );
         reopened.delete("mcp/srv/env/TOKEN").unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_leaves_the_values_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("data");
+        std::fs::create_dir(&folder).unwrap();
+        let store = EncryptedFileSecretStore::open(folder.join("mcp-secrets.json")).unwrap();
+        store.put("a", "1").unwrap();
+        store.put("b", "2").unwrap();
+        // A file where its folder was: nothing can be written there.
+        std::fs::rename(&folder, dir.path().join("away")).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        assert!(store.delete("a").is_err());
+        assert_eq!(store.get("a").unwrap().as_deref(), Some("1"));
+        assert!(store.put("a", "3").is_err());
+        assert_eq!(store.get("a").unwrap().as_deref(), Some("1"));
+        // Trying again once it can be is not a delete of nothing.
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::rename(dir.path().join("away"), &folder).unwrap();
+        store.delete("a").unwrap();
+        let reopened = EncryptedFileSecretStore::open(store.path()).unwrap();
+        assert_eq!(reopened.get("a").unwrap(), None);
+        assert_eq!(reopened.get("b").unwrap().as_deref(), Some("2"));
     }
 
     #[test]

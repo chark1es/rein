@@ -135,9 +135,12 @@ impl SubagentManager {
                 .follow_up_remote(subagent_id, message, authority)
                 .await;
         }
-        self.inner
-            .follow_up_here(subagent_id, message, authority)
+        // Run apart from the caller, as a spawn is: one that goes away midway
+        // must not leave the child reading as at work without its message.
+        let (inner, id) = (std::sync::Arc::clone(&self.inner), subagent_id.clone());
+        tokio::spawn(async move { inner.follow_up_here(&id, message, authority).await })
             .await
+            .unwrap_or_else(|error| Err(SubagentError::Internal(error.to_string())))
     }
 
     /// Stops a subagent nested in `subagent_id`: the child's own harness
@@ -212,7 +215,8 @@ impl Inner {
         message: String,
         authority: RunAuthority,
     ) -> Result<SubagentView, SubagentError> {
-        let previous = {
+        let limit = self.active_limit().await;
+        let (previous, place) = {
             let records = self.records.lock().await;
             let record = records.get(subagent_id.as_str()).ok_or_else(|| {
                 SubagentError::NotFound(format!("subagent {subagent_id} does not exist"))
@@ -228,7 +232,13 @@ impl Inner {
                     "the subagent never started a thread, so it cannot continue".into(),
                 ));
             }
-            record.clone()
+            // A new run needs a place among the parent's subagents (ADR-273). A
+            // peer's child has its place on the computer that asked for it.
+            let place = match &record.origin {
+                None => Some(self.hold_place(&records, &record.view.parent_thread_id, limit)?),
+                Some(_) => None,
+            };
+            (record.clone(), place)
         };
         let child = previous
             .view
@@ -236,29 +246,36 @@ impl Inner {
             .clone()
             .expect("checked above");
 
-        // A worktree is removed when its child finishes; the branch is kept
-        // unless the child was stopped. The follow-up runs in the same place.
+        // A clean worktree is removed when its child finishes, one with
+        // uncommitted work stays (ADR-250); the branch is kept unless the
+        // child was stopped before it ever answered. The follow-up runs in the
+        // same place.
         let reattached = match (&previous.repo, &previous.worktree) {
             (Some(repo), Some(dest)) => {
                 let branch = previous.view.branch.clone().ok_or_else(|| {
                     SubagentError::Conflict("the subagent's worktree has no branch".into())
                 })?;
-                if matches!(
-                    previous.view.state,
-                    SubagentState::Cancelled | SubagentState::BudgetExceeded
-                ) {
+                // Unless something still ran in it then: both were kept.
+                if !previous.answered
+                    && std::fs::symlink_metadata(dest).is_err()
+                    && matches!(
+                        previous.view.state,
+                        SubagentState::Cancelled | SubagentState::BudgetExceeded
+                    )
+                {
                     return Err(SubagentError::Conflict(format!(
                         "the subagent was stopped, and its worktree and branch {branch} were \
                          removed with it; spawn a new subagent instead"
                     )));
                 }
                 // Only the folder rein keeps this child's checkout in, and only
-                // when that folder is still the checkout of its repository
-                // (whatever branch the child left it on); anything else there
-                // is refused and left alone.
+                // when that folder is still the child's checkout (whatever
+                // branch the child left it on); anything else there is refused
+                // and left alone.
                 let expected = worktree::worktree_path(&self.data_dir, subagent_id.as_str())
                     .map_err(SubagentError::Conflict)?;
                 let (repo, dest, data_dir) = (repo.clone(), dest.clone(), self.data_dir.clone());
+                let foreign = self.threads.holds_foreign_code(&dest).await;
                 let outcome = tokio::task::spawn_blocking(move || {
                     if dest != expected {
                         return Err(format!(
@@ -268,14 +285,15 @@ impl Inner {
                         ));
                     }
                     if std::fs::symlink_metadata(&dest).is_err() {
-                        return worktree::reattach(&repo, &dest, &branch).map(|()| true);
+                        return worktree::reattach(&repo, &dest, &branch, foreign).map(|()| true);
                     }
-                    worktree::verify(&data_dir, &repo, &dest)
+                    worktree::take(&data_dir, &repo, &dest, &branch)
                         .map(|()| false)
                         .map_err(|reason| {
                             format!(
                                 "{} is not the subagent's checkout of {} ({reason}), so it was \
-                                 left as it is; move it away and follow up again",
+                                 left as it is; check out {branch} there if it is, or move it \
+                                 away, and follow up again",
                                 dest.display(),
                                 repo.display()
                             )
@@ -334,6 +352,10 @@ impl Inner {
             record.turns_started = 0;
             record.turns_completed = 0;
             record.cancel_requested = false;
+            record.waiting = false;
+            // The earlier run's work is in the same checkout, or on its
+            // branch: this run's end never discards it.
+            record.answered = true;
             // A new run owes its own news; the last run's is moot.
             record.wake_owed = false;
             // Its end wakes the parent under the calling turn's authority.
@@ -353,6 +375,8 @@ impl Inner {
             if let Some(stale) = std::mem::replace(&mut record.run_grant, vouched) {
                 self.threads.close_peer_grant(&stale);
             }
+            // The record counts again from here on, under the same lock.
+            drop(place);
             record.view.clone()
         };
         self.persist_id(subagent_id.as_str()).await;
@@ -385,7 +409,7 @@ impl Inner {
             {
                 let data_dir = self.data_dir.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = worktree::remove(&data_dir, &repo, &dest, &branch, false);
+                    worktree::abandon(&data_dir, &repo, &dest, &branch, false);
                 })
                 .await;
             }

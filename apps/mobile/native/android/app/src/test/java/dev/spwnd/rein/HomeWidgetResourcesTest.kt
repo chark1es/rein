@@ -7,7 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.w3c.dom.Element
 
-/** The widget's words in every language, and where it may be placed (ADR-260). */
+/** The widget's words in every language, and where it may be placed (ADR-276). */
 class HomeWidgetResourcesTest {
   private fun read(path: String): Element =
     DocumentBuilderFactory.newInstance().newDocumentBuilder()

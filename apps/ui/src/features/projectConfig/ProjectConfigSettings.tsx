@@ -134,7 +134,7 @@ function ProjectGroup({
   projects,
 }: {
   project: Project;
-  /** Every project of the computer, for adding one as a folder (ADR-261). */
+  /** Every project of the computer, for adding one as a folder (ADR-278). */
   projects: readonly Project[];
   client: ReinClient;
   /** The section's computer, named in the review the Review button opens. */
@@ -302,6 +302,8 @@ function ProjectGroup({
                       value={branch}
                       placeholder={inheritedBranch}
                       spellCheck={false}
+                      autoCapitalize="none"
+                      autoCorrect="off"
                       disabled={saving}
                       onChange={(event) => setBranch(event.target.value)}
                       onKeyDown={(event) => {

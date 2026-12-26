@@ -38,19 +38,21 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures::StreamExt;
 use rein_protocol::{
-    ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment, ForgeCommentPage,
-    ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus,
-    ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage,
-    ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr, ForgePrFilter,
-    ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment,
-    ForgeReviewState, ForgeReviewThread,
+    ForgeActionBlock, ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment,
+    ForgeCommentPage, ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff,
+    ForgeFileStatus, ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter,
+    ForgeIssuePage, ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeMethod, ForgeMergeable,
+    ForgeNewPr, ForgePrAction, ForgePrActions, ForgePrFilter, ForgePrNotice, ForgePrState,
+    ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment,
+    ForgeReviewState, ForgeReviewThread, ForgeReviewVerdict,
 };
 use serde_json::{Value, json};
 
+use crate::actions::{PrFacts, comment_notice, refused, same_head};
 use crate::common::{
-    azure_check_status, azure_policy_status, azure_thread_resolved, duration_ms, end_times,
-    finish_checks, lenient_datetime, optional_text, parse_datetime, parse_optional_datetime,
-    split_message, text, validate_repo,
+    aggregate_review, azure_check_status, azure_policy_status, azure_thread_resolved, duration_ms,
+    end_times, finish_checks, if_readable, lenient_datetime, optional_deadline, optional_read,
+    optional_text, parse_datetime, parse_optional_datetime, split_message, text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, basic_auth_header};
@@ -68,6 +70,26 @@ const CONTENT_CONCURRENCY: usize = 6;
 const DIFF_PAGE_FILES: u32 = 8;
 /// Commits requested per page.
 const COMMIT_PAGE_SIZE: u32 = 100;
+
+/// The policy types that gate on a build or a posted status.
+const BUILD_POLICY: &str = "0609b952-1397-4640-95ec-e00a01b2f659";
+const STATUS_POLICY: &str = "cbdc66da-9728-4af8-aada-9a5a32e4a226";
+/// The completion strategies: the switch in a "Require a merge strategy"
+/// policy, the name a completion sends, and the method.
+const MERGE_STRATEGIES: [(&str, &str, ForgeMergeMethod); 4] = [
+    (
+        "allowNoFastForward",
+        "noFastForward",
+        ForgeMergeMethod::Merge,
+    ),
+    ("allowSquash", "squash", ForgeMergeMethod::Squash),
+    ("allowRebase", "rebase", ForgeMergeMethod::Rebase),
+    (
+        "allowRebaseMerge",
+        "rebaseMerge",
+        ForgeMergeMethod::RebaseMerge,
+    ),
+];
 
 /// One file content response. `exists` is false for a 404, which is how a
 /// path that is absent on one side of the change is reported; an existing
@@ -407,6 +429,31 @@ impl AzureDevOpsClient {
         Ok(diffs)
     }
 
+    /// How the branch policies judge a pull request.
+    async fn policy_evaluations(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        pr: &Value,
+    ) -> Result<Vec<Value>> {
+        let project_id = optional_text(&pr["repository"]["project"], "id").ok_or_else(|| {
+            ForgeError::Parse(
+                "the pull request has no project id, so its policy evaluations cannot be read"
+                    .into(),
+            )
+        })?;
+        let artifact = urlencode(&format!(
+            "vstfs:///CodeReview/CodeReviewId/{project_id}/{number}"
+        ));
+        let url = format!(
+            "{}/{}/_apis/policy/evaluations?artifactId={artifact}&api-version={POLICY_API_VERSION}",
+            self.api,
+            urlencode(&repo.owner)
+        );
+        let evaluations = self.http.get_json(&url).await?;
+        collection(&evaluations, "policy evaluations").cloned()
+    }
+
     /// One page of commits, plus the server's continuation token.
     async fn commit_page(
         &self,
@@ -546,19 +593,21 @@ impl Forge for AzureDevOpsClient {
         // Count the changed files from the iteration metadata only. Building
         // the patch here would download every file and blow the detail
         // request's budget; the Diff tab builds one page on demand.
-        if let Ok(iteration) = self.latest_iteration(repo, number).await
-            && let Ok(entries) = self.change_entries(repo, number, &iteration).await
-        {
+        let deadline = optional_deadline();
+        let changes = async {
+            let iteration = self.latest_iteration(repo, number).await?;
+            self.change_entries(repo, number, &iteration).await
+        };
+        if let Some(Ok(entries)) = optional_read(deadline, changes).await {
             pr.changed_files = changed_files(&entries).len() as u32;
             pr.changed_files_known = true;
         }
-        pr.commits = self
-            .all_commits(repo, number)
+        pr.commits = optional_read(deadline, self.all_commits(repo, number))
             .await
+            .and_then(Result::ok)
             .map(|(commits, _)| commits.len() as u32)
             .unwrap_or(0);
         pr.reviewers = map_reviewers(&value);
-        pr.summary.review = aggregate_review(&pr.reviewers);
         Ok(pr)
     }
 
@@ -618,7 +667,9 @@ impl Forge for AzureDevOpsClient {
                 self.pr_api(repo, number)
             )))
             .await?;
-        let pr = self.fetch_pr(repo, number).await.unwrap_or(Value::Null);
+        // A failed read is an error, not "nobody reviewed": the watch would
+        // take an old approval for a new one after it.
+        let pr = if_readable(self.fetch_pr(repo, number).await)?.unwrap_or(Value::Null);
         let pr_url = (!pr.is_null()).then(|| pr_web_url(repo, &pr, number));
         let threads = collection(&value, "threads")?;
         let mut comments = Vec::new();
@@ -734,26 +785,12 @@ impl Forge for AzureDevOpsClient {
         // failure. A policy only reconciles with a *status* of the same name,
         // because the policy is the branch gate.
         let status_count = checks.len();
-        let project_id = optional_text(&pr["repository"]["project"], "id").ok_or_else(|| {
-            ForgeError::Parse(
-                "the pull request has no project id, so its policy evaluations cannot be read"
-                    .into(),
-            )
-        })?;
-        let artifact = urlencode(&format!(
-            "vstfs:///CodeReview/CodeReviewId/{project_id}/{number}"
-        ));
-        let url = format!(
-            "{}/{}/_apis/policy/evaluations?artifactId={artifact}&api-version={POLICY_API_VERSION}",
-            self.api,
-            urlencode(&repo.owner)
-        );
-        let evaluations = self.http.get_json(&url).await?;
+        let evaluations = self.policy_evaluations(repo, number, &pr).await?;
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         // A status is reconciled with at most one policy; a second
         // same-named policy stays its own row.
         let mut reconciled: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for evaluation in collection(&evaluations, "policy evaluations")? {
+        for evaluation in &evaluations {
             let policy = &evaluation["configuration"];
             let evaluation_id = optional_text(evaluation, "evaluationId")
                 .or_else(|| optional_text(policy, "id"))
@@ -813,6 +850,171 @@ impl Forge for AzureDevOpsClient {
         })
     }
 
+    async fn pr_actions(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePrActions> {
+        validate_repo(repo)?;
+        let pr = self.fetch_pr(repo, number).await?;
+        let (policies, identity) = futures::join!(
+            self.policy_evaluations(repo, number, &pr),
+            self.identity_id()
+        );
+        // Policies this token cannot read are left to the merge's own answer.
+        let policies = crate::common::if_readable(policies)?.unwrap_or_default();
+        let mut merge_methods: Vec<_> = MERGE_STRATEGIES
+            .iter()
+            .map(|(.., method)| *method)
+            .collect();
+        let mut merge = match pr["mergeStatus"].as_str().unwrap_or_default() {
+            "conflicts" => Some(ForgeActionBlock::Conflicts),
+            "notSet" | "queued" => Some(ForgeActionBlock::Checking),
+            "failure" => Some(ForgeActionBlock::NotMergeable),
+            // `rejectedByPolicy` is named by the policies below.
+            "rejectedByPolicy" => Some(ForgeActionBlock::Rules),
+            _ => None,
+        };
+        for evaluation in &policies {
+            let policy = &evaluation["configuration"];
+            if policy["isBlocking"].as_bool() != Some(true) {
+                continue;
+            }
+            let settings = &policy["settings"];
+            // The "Require a merge strategy" policy lists what it allows.
+            if MERGE_STRATEGIES
+                .iter()
+                .any(|(key, ..)| settings.get(key).is_some())
+            {
+                merge_methods.retain(|method| {
+                    MERGE_STRATEGIES.iter().any(|(key, _, known)| {
+                        known == method && settings[key].as_bool() == Some(true)
+                    })
+                });
+                continue;
+            }
+            // A required check is named before any other missing rule.
+            if matches!(
+                evaluation["status"].as_str(),
+                Some("queued" | "running" | "rejected" | "broken")
+            ) && matches!(merge, None | Some(ForgeActionBlock::Rules))
+            {
+                merge = Some(match policy["type"]["id"].as_str() {
+                    Some(BUILD_POLICY | STATUS_POLICY) => ForgeActionBlock::RequiredChecks,
+                    _ => ForgeActionBlock::Rules,
+                });
+            }
+        }
+        let own_vote = identity.ok().and_then(|id| {
+            pr["reviewers"]
+                .as_array()?
+                .iter()
+                .find(|reviewer| reviewer["id"] == id)
+                .and_then(|reviewer| reviewer["vote"].as_i64())
+        });
+        let source = self.source_repo(repo, &pr)?;
+        PrFacts {
+            repo,
+            number,
+            state: pr_state(&pr),
+            draft: pr["isDraft"].as_bool().unwrap_or(false),
+            head_sha: optional_text(&pr["lastMergeSourceCommit"], "commitId"),
+            head_repo: (source != *repo).then(|| source.full_name()),
+            merge_methods,
+            merge,
+            approve: (own_vote == Some(10)).then_some(ForgeActionBlock::AlreadyApproved),
+            request_changes: None,
+            manage: None,
+            resolve_threads: None,
+        }
+        .finish()
+    }
+
+    async fn act_on_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        head_sha: &str,
+        action: &ForgePrAction,
+    ) -> Result<Option<ForgePrNotice>> {
+        validate_repo(repo)?;
+        let pr = self.fetch_pr(repo, number).await?;
+        same_head(pr["lastMergeSourceCommit"]["commitId"].as_str(), head_sha)?;
+        let url = self.pr_api(repo, number);
+        match action {
+            ForgePrAction::Merge { method } => {
+                let strategy = MERGE_STRATEGIES
+                    .iter()
+                    .find(|(.., known)| known == method)
+                    .map_or("noFastForward", |(_, name, _)| *name);
+                // What the author chose for the completion stays (deleting the
+                // branch, completing work items), except a bypass.
+                let mut options = pr["completionOptions"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                options.remove("squashMerge");
+                options.remove("bypassReason");
+                options.insert("bypassPolicy".into(), json!(false));
+                options.insert("mergeStrategy".into(), json!(strategy));
+                self.http
+                    .patch_json(
+                        &versioned(&url),
+                        &json!({
+                            "status": "completed",
+                            "lastMergeSourceCommit": {"commitId": head_sha},
+                            "completionOptions": options,
+                        }),
+                    )
+                    .await
+                    .map_err(refused)?;
+            }
+            ForgePrAction::Review { verdict, body } => {
+                let vote = match verdict {
+                    ForgeReviewVerdict::Approve => 10,
+                    ForgeReviewVerdict::RequestChanges => -10,
+                };
+                let id = self.identity_id().await?;
+                self.http
+                    .put_json(
+                        &versioned(&format!("{url}/reviewers/{}", urlencode(&id))),
+                        &json!({"vote": vote}),
+                    )
+                    .await?;
+                if !body.trim().is_empty() {
+                    return Ok(comment_notice(
+                        self.create_comment(repo, number, body.trim()).await,
+                    ));
+                }
+            }
+            ForgePrAction::Close => {
+                self.http
+                    .patch_json(&versioned(&url), &json!({"status": "abandoned"}))
+                    .await?;
+            }
+            ForgePrAction::Reopen => {
+                self.http
+                    .patch_json(&versioned(&url), &json!({"status": "active"}))
+                    .await?;
+            }
+            ForgePrAction::MarkReady => {
+                self.http
+                    .patch_json(&versioned(&url), &json!({"isDraft": false}))
+                    .await?;
+            }
+            ForgePrAction::ResolveThread {
+                thread_id,
+                resolved,
+            } => {
+                let thread = positive_id(thread_id, "thread")?;
+                let status = if *resolved { "fixed" } else { "active" };
+                self.http
+                    .patch_json(
+                        &versioned(&format!("{url}/threads/{thread}")),
+                        &json!({"status": status}),
+                    )
+                    .await?;
+            }
+        }
+        Ok(None)
+    }
+
     async fn reply(
         &self,
         repo: &ForgeRepoRef,
@@ -827,23 +1029,14 @@ impl Forge for AzureDevOpsClient {
                 "Azure DevOps replies need the thread id".into(),
             ));
         };
-        // The id goes into the request path, so it is parsed before the URL is
-        // built: an arbitrary string must never become a path segment. Azure
-        // thread and comment ids are positive 32-bit integers.
-        let thread = thread_id
-            .parse::<i32>()
-            .ok()
-            .filter(|id| *id > 0)
-            .ok_or_else(|| {
-                ForgeError::InvalidRequest(format!("invalid thread id {thread_id:?}"))
-            })?;
-        let parent = comment_id
-            .parse::<i32>()
-            .ok()
-            .filter(|id| *id > 0)
-            .ok_or_else(|| {
-                ForgeError::InvalidRequest(format!("invalid comment id {comment_id:?}"))
-            })?;
+        let thread = positive_id(thread_id, "thread")?;
+        let parent = match comment_id.split_once(':') {
+            Some((of, id)) if of == thread_id => id,
+            // An app that listed the comments before rein named the thread;
+            // another thread's comment is no number.
+            _ => comment_id,
+        };
+        let parent = positive_id(parent, "comment")?;
         let url = versioned(&format!(
             "{}/threads/{thread}/comments",
             self.pr_api(repo, number)
@@ -861,7 +1054,7 @@ impl Forge for AzureDevOpsClient {
             .await?;
         let mut comment = map_review_comment(&value, thread_id, None)
             .ok_or_else(|| ForgeError::Parse("Azure DevOps returned no comment".into()))?;
-        comment.in_reply_to = Some(comment_id.to_owned());
+        comment.in_reply_to = Some(comment_key(thread_id, parent));
         Ok(comment)
     }
 
@@ -891,7 +1084,12 @@ impl Forge for AzureDevOpsClient {
             .as_u64()
             .map(|id| id.to_string())
             .unwrap_or_default();
-        let pr = self.fetch_pr(repo, number).await.unwrap_or(Value::Null);
+        // Only for the link. The comment is already there: an answer that
+        // comes too late would have the person send it twice.
+        let pr = optional_read(optional_deadline(), self.fetch_pr(repo, number))
+            .await
+            .and_then(Result::ok)
+            .unwrap_or(Value::Null);
         let pr_url = (!pr.is_null()).then(|| pr_web_url(repo, &pr, number));
         let mapped = map_thread_comments(&value, &thread_id, "", pr_url.as_deref());
         mapped
@@ -992,6 +1190,17 @@ impl Forge for AzureDevOpsClient {
     ) -> Result<ForgeIssue> {
         crate::issues::azure::update(&self.http, &self.api, repo, number, update).await
     }
+}
+
+/// An Azure thread or comment id, a positive 32-bit integer.
+///
+/// It goes into the request path, so it is parsed before the URL is built: an
+/// arbitrary string must never become a path segment.
+fn positive_id(id: &str, what: &str) -> Result<i32> {
+    id.parse::<i32>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| ForgeError::InvalidRequest(format!("invalid {what} id {id:?}")))
 }
 
 fn versioned(url: &str) -> String {
@@ -1118,7 +1327,7 @@ pub(crate) fn map_pr_summary(repo: &ForgeRepoRef, value: &Value) -> Option<Forge
         closed_at,
         web_url: pr_web_url(repo, value, number),
         checks: ForgeChecksState::Unknown,
-        review: ForgeReviewState::Pending,
+        review: aggregate_review(&map_reviewers(value)),
         draft: value["isDraft"].as_bool().unwrap_or(false),
     })
 }
@@ -1196,27 +1405,6 @@ fn map_reviewers(pr: &Value) -> Vec<ForgeReview> {
     reviews
 }
 
-fn aggregate_review(reviews: &[ForgeReview]) -> ForgeReviewState {
-    if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::ChangesRequested)
-    {
-        ForgeReviewState::ChangesRequested
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Approved)
-    {
-        ForgeReviewState::Approved
-    } else if reviews
-        .iter()
-        .any(|review| review.state == ForgeReviewState::Commented)
-    {
-        ForgeReviewState::Commented
-    } else {
-        ForgeReviewState::Pending
-    }
-}
-
 /// A review comment from a thread. `pr_url` is the PR's browser URL when one
 /// is known; the discussion deep link is appended for the comment.
 fn map_review_comment(
@@ -1234,7 +1422,7 @@ fn map_review_comment(
         .or_else(|| optional_text(&value["author"], "uniqueName"))
         .unwrap_or_default();
     Some(ForgeReviewComment {
-        comment_id: value["id"].as_u64()?.to_string(),
+        comment_id: comment_key(thread_id, value["id"].as_u64()?),
         thread_id: Some(thread_id.to_owned()),
         author,
         body: text(value, "content"),
@@ -1249,8 +1437,18 @@ fn map_review_comment(
         in_reply_to: value["parentCommentId"]
             .as_u64()
             .filter(|id| *id > 0)
-            .map(|id| id.to_string()),
+            .map(|id| comment_key(thread_id, id)),
     })
+}
+
+/// A comment's id within the pull request.
+///
+/// Azure numbers comments within their thread, so every thread starts at one.
+/// Its reference calls the ids unique to a pull request, but the sample answer
+/// on the same page and the `/threads/{id}/comments/{id}` route say otherwise.
+/// Everything that compares comments relies on one id each.
+fn comment_key(thread_id: &str, id: impl std::fmt::Display) -> String {
+    format!("{thread_id}:{id}")
 }
 
 fn map_thread_comments(

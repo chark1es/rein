@@ -7,9 +7,9 @@
 //! here is the check that nobody changed the text meanwhile.
 
 use rein_protocol::{
-    ForgeLabel, ForgePrChoiceKind, ForgePrChoices, ForgePrReviewTools, ForgePrSubject,
-    ForgePrSubjectTools, ForgePrWrite, ForgePrWritten, ForgeReaction, ForgeReactionCount,
-    ForgeRepoRef, ForgeReviewVerdict, ForgeReviewer, ForgeReviewerKind, ForgeTextEdit,
+    ForgeDraftReviewVerdict, ForgeLabel, ForgePrChoiceKind, ForgePrChoices, ForgePrReviewTools,
+    ForgePrSubject, ForgePrSubjectTools, ForgePrWrite, ForgePrWritten, ForgeReaction,
+    ForgeReactionCount, ForgeRepoRef, ForgeReviewer, ForgeReviewerKind, ForgeTextEdit,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -603,12 +603,12 @@ fn map_tools(
         Vec::new()
     } else if pull["viewerDidAuthor"].as_bool() == Some(true) {
         // GitHub refuses an author's verdict on their own pull request.
-        vec![ForgeReviewVerdict::Comment]
+        vec![ForgeDraftReviewVerdict::Comment]
     } else {
         vec![
-            ForgeReviewVerdict::Comment,
-            ForgeReviewVerdict::Approve,
-            ForgeReviewVerdict::RequestChanges,
+            ForgeDraftReviewVerdict::Comment,
+            ForgeDraftReviewVerdict::Approve,
+            ForgeDraftReviewVerdict::RequestChanges,
         ]
     };
     Ok(ForgePrReviewTools {

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A widget an agent keeps (ADR-260). Keep HomeWidgetRules.fittingRows in
+<!-- A widget an agent keeps (ADR-276). Keep HomeWidgetRules.fittingRows in
      step with the heights here. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/home_widget"

@@ -460,6 +460,24 @@ async fn the_hub_lists_rein_tools_and_reports_unknown_tools() {
             "{expected} missing"
         );
     }
+    // Merging, reviewing and closing are a person's (ADR-266).
+    let mut pull_tools: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool.contains("pull") || tool.contains("merge"))
+        .map(String::as_str)
+        .collect();
+    pull_tools.sort_unstable();
+    assert_eq!(
+        pull_tools,
+        [
+            "rein__link_pull_request",
+            "rein__list_forge_pull_requests",
+            "rein__list_thread_pull_requests",
+            "rein__unlink_pull_request",
+            "rein__unwatch_pull_request",
+            "rein__watch_pull_request",
+        ]
+    );
     let unknown = call_tool(
         &client,
         &daemon.mcp_url(),
@@ -1395,7 +1413,7 @@ impl rein_daemon::pr_links::PrSource for MockSource {
         _repo: &rein_protocol::ForgeRepoRef,
         _number: u32,
     ) -> Result<rein_protocol::ForgeCommentPage, rein_daemon::pr_links::PrSourceError> {
-        Err(rein_daemon::pr_links::PrSourceError::Other(
+        Err(rein_daemon::pr_links::PrSourceError::Transient(
             "the scripted forge has no comments".into(),
         ))
     }
@@ -1406,7 +1424,7 @@ impl rein_daemon::pr_links::PrSource for MockSource {
         _repo: &rein_protocol::ForgeRepoRef,
         _number: u32,
     ) -> Result<rein_protocol::ForgeChecks, rein_daemon::pr_links::PrSourceError> {
-        Err(rein_daemon::pr_links::PrSourceError::Other(
+        Err(rein_daemon::pr_links::PrSourceError::Transient(
             "the scripted forge has no checks".into(),
         ))
     }
@@ -1512,6 +1530,15 @@ async fn pr_link_tools_use_the_thread_and_its_forge_remote() {
         .await
         .expect("watch");
     assert!(!watched.is_error);
+    assert!(
+        watched.text_output().contains("could not be read yet"),
+        "{}",
+        watched.text_output()
+    );
+    assert_eq!(
+        watched.structured_content.as_ref().expect("json")["watching"],
+        true
+    );
 
     provider
         .call_tool("unwatch_pull_request", json!({"number": 7}), &context)

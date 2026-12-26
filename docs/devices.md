@@ -192,10 +192,12 @@ computer get seven tools from rein:
 | `device_list` | Lists the devices of this computer and its device hosts, their ids and states |
 | `device_open` | Starts a device if it is off, shows it in the thread's Device tab and returns a command for it |
 | `device_close` | Takes it off the tab and ends the command; with `shutdown` also turns an emulator or Simulator off |
+| `device_start` | Starts an emulator or Simulator, waits until it has booted (up to three minutes) and returns the id it runs under |
 | `device_screenshot` | Returns the screen as an image and its size |
 | `device_tap` | Taps at a position in the newest screenshot's pixels |
 | `device_swipe` | Drags between two positions (scrolls) |
 | `device_type` | Types text into the focused field, optionally pressing Enter |
+| `device_press` | Presses Back, Home, Recent apps, Enter or Backspace |
 
 A device on a device host has its host in its id (`mac-mini/A1B2…`), so every tool can target it. An
 agent cannot add a host, closes only what its own thread opened, and cannot turn off a phone or a

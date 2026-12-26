@@ -2603,7 +2603,7 @@ async fn thread_move_has_one_live_copy_across_two_noise_daemons() {
     std::fs::write(source.join("untracked"), [0, 255, 1]).unwrap();
     let id = create_parent(&laptop, source).await;
     laptop.manager.pin_thread(&id, None).await.unwrap();
-    // A finished child in a worktree of its own travels as a record (ADR-265).
+    // A finished child in a worktree of its own travels as a record (ADR-279).
     let child = laptop
         .subagents
         .spawn(SpawnSubagentRequest {

@@ -144,7 +144,7 @@ export class MockProjectConfig {
   private trusted = new Map<string, string>([
     ["/home/you/code/infra", FILES["/home/you/code/infra"]?.hash ?? ""],
   ]);
-  /** The contents approved with their worktree commands (ADR-262). */
+  /** The contents approved with their worktree commands (ADR-280). */
   private worktreeCommands = new Map<string, string>();
   private overrides = new Map<string, ProjectConfigOverrides>([
     ["/home/you/code/infra", { base_branch: "release" }],

@@ -65,7 +65,7 @@ pub fn app_gone_error(server: &str) -> crate::jsonrpc::RpcErrorObject {
 /// The MCP Apps extension a host advertises in its client capabilities.
 pub const EXTENSION_ID: &str = "io.modelcontextprotocol/ui";
 
-/// The `server_id` of a page one of rein's own tools showed (ADR-270). A
+/// The `server_id` of a page one of rein's own tools showed (ADR-277). A
 /// server's identity always carries a `#revision`, so this is never one: a
 /// page has no server, and every request that needs one refuses it.
 pub const BUILT_IN_ID: &str = "rein";
@@ -93,7 +93,7 @@ pub fn tool_resource_uri(meta: Option<&Value>) -> Option<String> {
 }
 
 /// Takes the page a built-in tool's result shows out of its `_meta`
-/// (ADR-270). A tool of a server declares its view in its definition; rein's
+/// (ADR-277). A tool of a server declares its view in its definition; rein's
 /// `html_render` makes one per call, and names it in the result. The harness
 /// has no use for the name, so it goes no further.
 pub fn take_result_page(result: &mut CallToolResult) -> Option<String> {

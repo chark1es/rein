@@ -8,8 +8,8 @@
 //! holds no runs for a maintainer to approve the way GitHub does.
 
 use rein_protocol::{
-    ForgeAutoMerge, ForgeMergeBlock, ForgeMergeMethod, ForgeMergeQueue, ForgeOpenedPr,
-    ForgePrAction, ForgePrActionKind, ForgePrActionOutcome, ForgePrLifecycle, ForgeRepoRef,
+    ForgeAutoMerge, ForgeLifecycleMergeMethod, ForgeMergeBlock, ForgeMergeQueue, ForgeOpenedPr,
+    ForgePrActionKind, ForgePrActionOutcome, ForgePrLifecycle, ForgePrLifecycleAction, ForgeRepoRef,
     ForgeUpdateMethod,
 };
 use reqwest::Method;
@@ -199,7 +199,7 @@ impl GitLabClient {
             ForgePrActionKind::Revert,
         );
 
-        let default_merge_method = Some(ForgeMergeMethod::Squash)
+        let default_merge_method = Some(ForgeLifecycleMergeMethod::Squash)
             .filter(|method| {
                 mr["squash_on_merge"].as_bool() == Some(true) && merge_methods.contains(method)
             })
@@ -221,7 +221,7 @@ impl GitLabClient {
                 method: mr["squash_on_merge"]
                     .as_bool()
                     .filter(|squash| *squash)
-                    .map(|_| ForgeMergeMethod::Squash),
+                    .map(|_| ForgeLifecycleMergeMethod::Squash),
             }),
             merge_queue: trains.then_some(ForgeMergeQueue {
                 queued: on_train,
@@ -237,7 +237,7 @@ impl GitLabClient {
         repo: &ForgeRepoRef,
         number: u32,
         expected: &str,
-        action: ForgePrAction,
+        action: ForgePrLifecycleAction,
     ) -> Result<ForgePrActionOutcome> {
         full_sha(expected)?;
         let Read { lifecycle, mr } = self.lifecycle(repo, number).await?;
@@ -246,13 +246,13 @@ impl GitLabClient {
         let url = self.mr_url(repo, number);
         let mut outcome = ForgePrActionOutcome::done(action.kind());
         match action {
-            ForgePrAction::Merge { method } => {
+            ForgePrLifecycleAction::Merge { method } => {
                 outcome.commit = self.merge_now(repo, number, head, method).await?;
             }
-            ForgePrAction::EnableAutoMerge { method } => {
+            ForgePrLifecycleAction::EnableAutoMerge { method } => {
                 let body = json!({
                     "sha": head,
-                    "squash": method == Some(ForgeMergeMethod::Squash),
+                    "squash": method == Some(ForgeLifecycleMergeMethod::Squash),
                     // The name before and after GitLab 17.11.
                     "merge_when_pipeline_succeeds": true,
                     "auto_merge": true,
@@ -270,7 +270,7 @@ impl GitLabClient {
             }
             // One request cancels either: GitLab takes a merge request on a
             // train off it.
-            ForgePrAction::DisableAutoMerge | ForgePrAction::LeaveMergeQueue => {
+            ForgePrLifecycleAction::DisableAutoMerge | ForgePrLifecycleAction::LeaveMergeQueue => {
                 self.merge_write(
                     Method::POST,
                     &format!("{url}/cancel_merge_when_pipeline_succeeds"),
@@ -278,7 +278,7 @@ impl GitLabClient {
                 )
                 .await?;
             }
-            ForgePrAction::JoinMergeQueue => {
+            ForgePrLifecycleAction::JoinMergeQueue => {
                 self.merge_write(
                     Method::POST,
                     &format!(
@@ -292,17 +292,17 @@ impl GitLabClient {
                 )
                 .await?;
             }
-            ForgePrAction::MarkReady => {
+            ForgePrLifecycleAction::MarkReady => {
                 let title = ready_title(&text(&mr, "title"), DRAFT_MARKERS)
                     .ok_or_else(|| ForgeError::Conflict("the title marks no draft".into()))?;
                 self.retitle(&url, &title, false).await?;
             }
-            ForgePrAction::ConvertToDraft => {
+            ForgePrLifecycleAction::ConvertToDraft => {
                 let title = draft_title(&text(&mr, "title"), "Draft: ", DRAFT_MARKERS);
                 self.retitle(&url, &title, true).await?;
             }
-            ForgePrAction::Close | ForgePrAction::Reopen => {
-                let event = if action == ForgePrAction::Close {
+            ForgePrLifecycleAction::Close | ForgePrLifecycleAction::Reopen => {
+                let event = if action == ForgePrLifecycleAction::Close {
                     "close"
                 } else {
                     "reopen"
@@ -311,16 +311,18 @@ impl GitLabClient {
                     .put_json(&url, &json!({"state_event": event}))
                     .await?;
             }
-            ForgePrAction::UpdateBranch { .. } => {
+            ForgePrLifecycleAction::UpdateBranch { .. } => {
                 self.http
                     .put_json(&format!("{url}/rebase"), &json!({}))
                     .await?;
                 // GitLab rebases in the background.
                 outcome.in_progress = true;
             }
-            ForgePrAction::DeleteBranch => self.delete_source(&mr, head).await?,
-            ForgePrAction::Revert => outcome.opened = Some(self.revert(repo, number, &mr).await?),
-            ForgePrAction::ApproveWorkflows => {
+            ForgePrLifecycleAction::DeleteBranch => self.delete_source(&mr, head).await?,
+            ForgePrLifecycleAction::Revert => {
+                outcome.opened = Some(self.revert(repo, number, &mr).await?);
+            }
+            ForgePrLifecycleAction::ApproveWorkflows => {
                 return Err(ForgeError::Unsupported(
                     "GitLab holds no workflow runs for approval".into(),
                 ));
@@ -334,12 +336,12 @@ impl GitLabClient {
         repo: &ForgeRepoRef,
         number: u32,
         head: &str,
-        method: ForgeMergeMethod,
+        method: ForgeLifecycleMergeMethod,
     ) -> Result<Option<String>> {
         let landed = |value: &Value| {
             (value["state"] == "merged").then(|| landed_commit(value).map(ToOwned::to_owned))
         };
-        let body = json!({"sha": head, "squash": method == ForgeMergeMethod::Squash});
+        let body = json!({"sha": head, "squash": method == ForgeLifecycleMergeMethod::Squash});
         let url = format!("{}/merge", self.mr_url(repo, number));
         match self.merge_write(Method::PUT, &url, &body).await {
             Ok(value) => landed(&value).ok_or_else(|| {
@@ -347,10 +349,10 @@ impl GitLabClient {
             }),
             // A lost answer does not say whether GitLab merged. Look, so
             // nobody is told to retry a merge that happened.
-            Err(ForgeError::Network(message)) => {
+            Err(ForgeError::Unanswered(message)) => {
                 let now = self.fresh_mr(repo, number).await.unwrap_or_default();
                 landed(&now).ok_or_else(|| {
-                    ForgeError::Network(format!(
+                    ForgeError::Unanswered(format!(
                         "{message}; the merge was sent but not confirmed, so read the merge \
                          request before trying again"
                     ))
@@ -506,7 +508,7 @@ impl GitLabClient {
             }),
             // After a lost answer the merge request may exist, so its branch
             // stays.
-            Err(error @ ForgeError::Network(_)) => Err(error),
+            Err(error @ ForgeError::Unanswered(_)) => Err(error),
             Err(error) => {
                 if let Err(cleanup) = self.delete_branch(project, &branch).await {
                     tracing::warn!(%cleanup, branch, "could not delete an unused revert branch");
@@ -531,17 +533,17 @@ fn landed_commit(mr: &Value) -> Option<&str> {
 /// GitLab fixes how a merge lands per project; the person only chooses
 /// whether to squash. A fast-forward project adds no merge commit, which is
 /// what a rebase means elsewhere.
-fn merge_methods(project: &Value) -> Vec<ForgeMergeMethod> {
+fn merge_methods(project: &Value) -> Vec<ForgeLifecycleMergeMethod> {
     let plain = if project["merge_method"] == "ff" {
-        ForgeMergeMethod::Rebase
+        ForgeLifecycleMergeMethod::Rebase
     } else {
-        ForgeMergeMethod::Merge
+        ForgeLifecycleMergeMethod::Merge
     };
     match project["squash_option"].as_str() {
         Some("never") => vec![plain],
-        Some("always") => vec![ForgeMergeMethod::Squash],
-        Some("default_on") => vec![ForgeMergeMethod::Squash, plain],
-        _ => vec![plain, ForgeMergeMethod::Squash],
+        Some("always") => vec![ForgeLifecycleMergeMethod::Squash],
+        Some("default_on") => vec![ForgeLifecycleMergeMethod::Squash, plain],
+        _ => vec![plain, ForgeLifecycleMergeMethod::Squash],
     }
 }
 

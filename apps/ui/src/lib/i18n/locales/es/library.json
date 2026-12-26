@@ -50,6 +50,28 @@
       "syncedHint": "Solo sale de este ordenador cifrado para tus otros ordenadores aprobados",
       "notHereYet": "Todavía no está en este ordenador"
     },
+    "signIn": {
+      "title": "Sesión",
+      "needed": "{{name}} necesita que inicies sesión",
+      "start": "Iniciar sesión",
+      "starting": "Buscando la página de inicio de sesión…",
+      "at": "Inicia sesión en <b>{{site}}</b>",
+      "open": "Abrir la página de inicio de sesión",
+      "copy": "Copiar enlace",
+      "copyFailed": "No se pudo copiar el enlace. Abre la página de inicio de sesión.",
+      "paste": "Pegar dirección",
+      "back": "Un navegador en {{host}} termina solo. En otro dispositivo, la última página no se carga: copia su dirección y pégala aquí.",
+      "address": "Dirección de la última página",
+      "finish": "Terminar",
+      "finishing": "Terminando…",
+      "again": "Empezar de nuevo",
+      "ranOut": "Este inicio de sesión caducó. Empieza de nuevo para obtener otro enlace.",
+      "signedIn": "Sesión iniciada. Se queda en {{host}}; tus otros ordenadores inician la suya.",
+      "signOut": "Cerrar sesión",
+      "confirmSignOut": "Confirmar cierre de sesión",
+      "signOutEffect": "Los agentes de {{host}} no podrán usar {{name}} hasta que vuelvas a iniciar sesión.",
+      "signOutFailed": "No se pudo cerrar la sesión de {{name}}."
+    },
     "where": {
       "title": "Dónde se ejecuta",
       "turnOn": "Activar {{name}} para {{harness}} en {{host}}",
@@ -97,7 +119,8 @@
     },
     "sharedFromHere": {
       "proxies": "Hace de proxy de este servidor por el relay o Tailscale.",
-      "unshare": "Dejar de compartir"
+      "unshare": "Dejar de compartir",
+      "unshareEffect": "{{host}} pierde {{name}} al instante."
     },
     "activity": {
       "title": "Llamadas recientes a herramientas",

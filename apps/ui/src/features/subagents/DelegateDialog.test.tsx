@@ -14,6 +14,7 @@ const mock = vi.hoisted(() => {
   const subagents = {
     delegateOpen: true,
     spawning: false,
+    error: null as string | null,
   };
   /** Whether the daemons read a delegation's launch choices. */
   const launch = { supported: false };
@@ -108,6 +109,8 @@ describe("DelegateDialog draft", () => {
     mock.subagents.spawning = false;
     mock.launch.supported = false;
     resetHarnessStoreForTests();
+    mock.subagents.error = null;
+    mock.closeDelegate.mockReset();
   });
 
   afterEach(() => {
@@ -564,6 +567,21 @@ describe("DelegateDialog draft", () => {
         launch: { agent_id: "deepseek" },
       });
     });
+  });
+
+  it("says in the dialog why the subagent was refused, and keeps the draft", async () => {
+    const refusal = "This thread has 2 subagents at work, and this computer allows 2 at once.";
+    mock.spawnSubagent.mockImplementation(async () => {
+      mock.subagents.error = refusal;
+      return false;
+    });
+    render(<DelegateDialog thread={thread()} />);
+    const task = await screen.findByRole("textbox", { name: "Task" });
+    fireEvent.change(task, { target: { value: "Review the diff" } });
+    fireEvent.keyDown(task, { key: "Enter", metaKey: true });
+    expect((await screen.findByRole("alert")).textContent).toBe(refusal);
+    expect((task as HTMLTextAreaElement).value).toBe("Review the diff");
+    expect(mock.closeDelegate).not.toHaveBeenCalled();
   });
 
   it("keeps the task, summary and budget when the parent summary refreshes", () => {

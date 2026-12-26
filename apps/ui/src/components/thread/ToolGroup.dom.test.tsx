@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary, ToolCall } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn, TurnItem } from "@/lib/store/projection";
@@ -182,6 +182,25 @@ describe("tool calls in a turn", () => {
     fireEvent.click(row);
     expect(row.getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByRole("region")).toBeNull();
+  });
+
+  it("shows a command's output as a terminal leaves it, and copies its plain text", () => {
+    const writeText = vi.fn(async (_text: string) => undefined);
+    vi.stubGlobal(
+      "navigator",
+      Object.assign(Object.create(navigator), { clipboard: { writeText } }),
+    );
+    try {
+      const output = "10%\r100%\n\x1b[32m✓\x1b[39m passed";
+      const { container } = show(turn([call("t1", "Bash", { output })]));
+      fireEvent.click(screen.getByRole("button", { name: /Bash target/ }));
+      expect(container.querySelector(".q-tool-io-out")?.textContent).toBe("100%\n✓ passed");
+      expect(container.querySelector(".q-ansi-green")?.textContent).toBe("✓");
+      fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+      expect(writeText).toHaveBeenCalledWith("100%\n✓ passed");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("names a tool in words and never shows raw JSON on its row", () => {

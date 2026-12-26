@@ -1,5 +1,5 @@
 /**
- * Each project's other repositories and folders (ADR-261), as the computer
+ * Each project's other repositories and folders (ADR-278), as the computer
  * that owns the project last said. Kept per client, so another computer's
  * project with the same id never shows these.
  */

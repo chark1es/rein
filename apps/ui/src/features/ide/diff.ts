@@ -32,6 +32,16 @@ export type DiffLine = {
   noNewline?: boolean;
   /** An unchanged line whose ending changed (LF on one side, CRLF on the other). */
   endingChanged?: boolean;
+  /** A line shown as unchanged although its spaces or tabs differ (`ignoreWhitespace`). */
+  whitespaceChanged?: boolean;
+};
+
+export type DiffOptions = {
+  /**
+   * Compare lines without their spaces and tabs, so a reindented block is
+   * context. Only those two: a no-break space or a byte-order mark is text.
+   */
+  ignoreWhitespace?: boolean;
 };
 
 export type DiffStats = {
@@ -66,7 +76,7 @@ type Side = {
 /** A key no line can contain, so an unterminated last line never equals a terminated one. */
 const OPEN = "\n";
 
-function splitSide(source: string): Side {
+function splitSide(source: string, ignoreWhitespace = false): Side {
   if (source.length === 0) return { text: [], keys: [], open: false, crlf: [] };
   const text = source.split("\n");
   // A trailing newline produces a final empty element; it is not a real line.
@@ -83,9 +93,14 @@ function splitSide(source: string): Side {
       crlf[index] = true;
     }
   }
-  const keys = text.slice();
+  const keys = ignoreWhitespace ? text.map((line) => line.replace(/[ \t]+/g, "")) : text.slice();
   if (open && keys.length > 0) keys[keys.length - 1] = `${keys.at(-1)}${OPEN}`;
   return { text, keys, open, crlf };
+}
+
+/** A side's lines as the pane numbers them: line `n` is at `n - 1`, without its ending. */
+export function sideLines(source: string | null): string[] {
+  return splitSide(source ?? "").text;
 }
 
 /** The line ending a side uses; a file with both kinds is `mixed`. */
@@ -103,9 +118,13 @@ export function lineEndings(source: string | null): LineEnding {
   return "mixed";
 }
 
-export function computeDiff(before: string, after: string): DiffLine[] {
-  const leftSide = splitSide(before);
-  const rightSide = splitSide(after);
+export function computeDiff(
+  before: string,
+  after: string,
+  { ignoreWhitespace = false }: DiffOptions = {},
+): DiffLine[] {
+  const leftSide = splitSide(before, ignoreWhitespace);
+  const rightSide = splitSide(after, ignoreWhitespace);
   const left = leftSide.keys;
   const right = rightSide.keys;
 
@@ -128,12 +147,14 @@ export function computeDiff(before: string, after: string): DiffLine[] {
     if (op === KEEP) {
       const line: DiffLine = {
         kind: "context",
-        text: leftSide.text[i] ?? "",
+        // The two differ only when whitespace is ignored; the file reads as it is now.
+        text: rightSide.text[j] ?? "",
         oldLine: i + 1,
         newLine: j + 1,
       };
       if (leftOpen(i) && rightOpen(j)) line.noNewline = true;
       if (leftSide.crlf[i] !== rightSide.crlf[j]) line.endingChanged = true;
+      if (leftSide.text[i] !== rightSide.text[j]) line.whitespaceChanged = true;
       lines.push(line);
       i += 1;
       j += 1;

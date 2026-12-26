@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-/** Following the computer's own browser and one of its tabs (ADR-280). */
+/** Following the computer's own browser and one of its tabs (ADR-283). */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerBrowserRequest, ServerBrowserStreamEnd, ServerBrowserView } from "@/gen";

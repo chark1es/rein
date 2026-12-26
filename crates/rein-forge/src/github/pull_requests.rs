@@ -217,7 +217,7 @@ query($owner: String!, $repo: String!, $number: Int!, $thread: ID!) {
         // GitHub can accept the review before the response is lost. A
         // second submission could publish every line comment twice.
         let uncertain = || {
-            ForgeError::Network(
+            ForgeError::Unanswered(
                 "GitHub did not confirm the review. Read the pull request before submitting again."
                     .into(),
             )
@@ -227,7 +227,7 @@ query($owner: String!, $repo: String!, $number: Int!, $thread: ID!) {
             .request(Method::POST, &url, Some(&body), false)
             .await
             .map_err(|err| match err {
-                ForgeError::Network(_) => uncertain(),
+                ForgeError::Unanswered(_) => uncertain(),
                 other => other,
             })?;
         if response.status.is_server_error() {
@@ -296,7 +296,7 @@ query($owner: String!, $repo: String!, $number: Int!, $thread: ID!) {
             ))),
             // A lost answer does not say whether GitHub merged. Look, so the
             // caller is not told to retry a merge that happened.
-            Err(ForgeError::Network(message)) => {
+            Err(ForgeError::Unanswered(message)) => {
                 let pull = self.fresh_pull(repo, number).await.unwrap_or_default();
                 if pull["merged"].as_bool() == Some(true)
                     && head_of(&pull).is_ok_and(|head| head.eq_ignore_ascii_case(&expected))
@@ -306,7 +306,7 @@ query($owner: String!, $repo: String!, $number: Int!, $thread: ID!) {
                         method,
                     });
                 }
-                Err(ForgeError::Network(format!(
+                Err(ForgeError::Unanswered(format!(
                     "{message}; the merge was sent but not confirmed, so read the pull request before trying again"
                 )))
             }

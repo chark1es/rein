@@ -24,6 +24,8 @@ export type NativePushStatus = {
   token: string | null;
   /** The notification channel exists (Android; always true on iOS). */
   channel: boolean;
+  /** This build handles the frame that removes one thread's notification (ADR-269). */
+  clears: boolean;
   /** The shell's own version, sent with registration. */
   appVersion: string;
 };
@@ -80,6 +82,8 @@ export async function nativePushStatus(): Promise<NativePushStatusResult> {
         permission: status.permission ?? "unknown",
         token: status.token ?? null,
         channel: status.channel === true,
+        // A shell from before the frame does not say, and must not be sent it.
+        clears: status.clears === true,
         appVersion: status.appVersion ?? "",
       },
     };

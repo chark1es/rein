@@ -38,7 +38,9 @@ import { createWslPrimaryClient } from "@/features/wsl/wslClient";
 import type { HarnessKind, MachineSummary, SelfUpdate } from "@/gen";
 import { CLIENT_VERSION, ReinClient } from "@/lib/client/client";
 import { DEFAULT_WS_URL, readBootConfig } from "@/lib/client/config";
+import { createVerifiedLocalClient } from "@/lib/client/localClient";
 import { machineEnabled } from "@/lib/host-switch";
+import { localDaemonShell } from "@/lib/platform/localDaemonShell";
 import { getState as getAppState } from "@/lib/store/appStore";
 import { connectionKey, type HostSession, sessionOpener } from "./hostSessions";
 import {
@@ -82,6 +84,8 @@ export type ConfirmRequest = {
     machineId: string;
     name: string;
     running: number | null;
+    /** Its open terminals, which its restart ends. Absent when it named none. */
+    terminals?: number;
     /**
      * The machine continues its running turns after the restart (ADR-117),
      * so they pause rather than stop. Absent when they stop.
@@ -273,16 +277,18 @@ async function askLoopback(): Promise<LoopbackHello | null> {
   const config = readBootConfig();
   if (!config.token) return null;
   const url = config.daemonUrl ?? DEFAULT_WS_URL;
-  // The WSL boot token identifies a distro. Only the shell can authorize a dial.
+  const options = {
+    requestTimeoutMs: LOOPBACK_TIMEOUT_MS,
+    reconnect: { baseMs: 500, maxMs: 1_000, jitter: 0, maxAttempts: 3 },
+  };
+  const shell = localDaemonShell();
+  // The WSL boot token identifies a distro. Only the shell can authorize a
+  // dial, there and to this computer's own daemon (ADR-261).
   const client = config.wslPrimary
     ? createWslPrimaryClient(config.wslPrimary, url, config.token)
-    : new ReinClient({
-        url,
-        token: config.token,
-        transportLabel: "direct",
-        requestTimeoutMs: LOOPBACK_TIMEOUT_MS,
-        reconnect: { baseMs: 500, maxMs: 1_000, jitter: 0, maxAttempts: 3 },
-      });
+    : shell
+      ? createVerifiedLocalClient(shell, url, options)
+      : new ReinClient({ url, token: config.token, transportLabel: "direct", ...options });
   try {
     return await new Promise<LoopbackHello | null>((resolve) => {
       const timer = setTimeout(() => {
@@ -603,10 +609,11 @@ export type RunOptions = {
   /** The person agreed to stop this machine's running turns. */
   consented: boolean;
   /**
-   * Asked when the machine refuses the commit for `count` running turns the
-   * person had not agreed to stop; true to stop them.
+   * Asked when the machine refuses the commit for `running` turns and installs
+   * and `terminals` open terminals the person had not agreed to stop; true to
+   * stop them.
    */
-  confirmTurns: (count: number) => Promise<boolean>;
+  confirmWork: (running: number, terminals: number) => Promise<boolean>;
 };
 
 /** A run that is under way. */
@@ -674,7 +681,7 @@ export function startRun(
       });
   };
 
-  const commit = async (stopRunningTurns: boolean): Promise<void> => {
+  const commit = async (stopRunningTurns: boolean, stopTerminals: boolean): Promise<void> => {
     if (settled) return;
     committed = true;
     try {
@@ -682,20 +689,23 @@ export function startRun(
         type: "commit_host_update",
         request_id: requestId,
         stop_running_turns: stopRunningTurns,
+        stop_terminals: stopTerminals,
       });
       if (answer.type === "host_update" && answer.refused) {
         const refused = answer.refused;
-        if (refused.kind === "active_turns" && !stopRunningTurns) {
-          // Turns started on a machine the person was not asked about; the
-          // preparation stays while they decide.
+        if (refused.kind === "active_turns" && !(stopRunningTurns && stopTerminals)) {
+          // Turns started on a machine the person was not asked about, or its
+          // terminals are open, which only the machine knows; the preparation
+          // stays while they decide.
           committed = false;
-          const agreed = await options.confirmTurns(refused.count);
+          const terminals = refused.terminals ?? 0;
+          const agreed = await options.confirmWork(refused.count - terminals, terminals);
           if (settled) return;
           if (!agreed) {
             withdraw(CANCELLED);
             return;
           }
-          await commit(true);
+          await commit(true, true);
           return;
         }
         finish(fail({ kind: "daemon", failure: refused, detail: null }));
@@ -717,7 +727,7 @@ export function startRun(
         report({ kind: "installing", version: target });
         if (!commitStarted) {
           commitStarted = true;
-          void commit(options.consented);
+          void commit(options.consented, false);
         }
         return;
       }
@@ -922,11 +932,9 @@ export async function updateMachines(
         entry.session,
         {
           consented: consented.has(machineId),
-          confirmTurns: async (count) => {
-            const agreed = await askToStop(
-              { machines: [{ machineId, name, running: count }] },
-              batch,
-            );
+          confirmWork: async (running, terminals) => {
+            const machine = { machineId, name, running, ...(terminals > 0 ? { terminals } : {}) };
+            const agreed = await askToStop({ machines: [machine] }, batch);
             if (!agreed) cancelBatch(batch);
             return agreed;
           },

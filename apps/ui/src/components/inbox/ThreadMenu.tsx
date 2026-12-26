@@ -58,6 +58,7 @@ import { openGroupAssign } from "@/features/threads/groupDialogs";
 import { setThreadsGroup, useGroupsFor } from "@/features/threads/groups";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import { useThreadSettings } from "@/features/threads/settings";
+import { RunSetupItem } from "@/features/worktrees/RunSetup";
 import type { ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
@@ -376,6 +377,7 @@ export function ThreadMenuItems({
                 {t("menu.moveToProject")}
               </MenuItem>
             ) : null}
+            {closed ? null : <RunSetupItem threadId={id} />}
             {canTurnIntoProject(thread) ? (
               <MenuItem icon={<FolderPlusIcon />} onSelect={() => void turnChatIntoProject(id)}>
                 {t("menu.turnIntoProject")}

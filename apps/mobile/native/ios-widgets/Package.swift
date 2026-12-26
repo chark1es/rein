@@ -5,7 +5,7 @@
 //
 // `ReinGlance` is the model both sides share: the snapshot the app writes
 // and the extension reads, where it lives (an App Group), when it is stale,
-// the widgets agents keep (ADR-260), and the Live Activity's attributes. It is
+// the widgets agents keep (ADR-276), and the Live Activity's attributes. It is
 // plain Foundation apart from the
 // ActivityKit type, which is compiled for iOS only, so CI runs its tests on
 // the macOS host with `swift test`.

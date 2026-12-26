@@ -1,7 +1,7 @@
 import SwiftUI
 import WidgetKit
 
-/// The widget extension's entry point (ADR-118, ADR-260). It is compiled together with
+/// The widget extension's entry point (ADR-118, ADR-276). It is compiled together with
 /// `Sources/ReinGlance` into the `ReinWidgets` target that
 /// `scripts/mobile-ios-notifications.sh` adds, so those types need no import.
 @main

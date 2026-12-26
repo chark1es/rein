@@ -57,6 +57,7 @@ pub mod import;
 pub mod instructions;
 pub mod issues;
 pub mod jira;
+mod journal_space;
 pub mod legacy;
 pub mod library_sync;
 pub mod local_servers;
@@ -141,7 +142,7 @@ pub use browser::{
     BROWSER_HOST_VERSION, BROWSER_VIEWPORT_SIDE, BrowserActor, BrowserAgentSettings,
     BrowserAppearance, BrowserButton, BrowserCallError, BrowserCallResult, BrowserDialog,
     BrowserDialogKind, BrowserFile, BrowserModifier, BrowserOp, BrowserOrientation, BrowserRequest,
-    BrowserScrollTo, BrowserTabStatus, BrowserViewportPreset, MAX_BROWSER_IMAGE,
+    BrowserScroll, BrowserScrollTo, BrowserTabStatus, BrowserViewportPreset, MAX_BROWSER_IMAGE,
     MAX_BROWSER_RECORDING, MAX_BROWSER_RECORDING_SECS, MAX_BROWSER_TEXT, MAX_BROWSER_UPLOAD,
     MAX_BROWSER_UPLOAD_FILES, MAX_BROWSER_WAIT_MS,
 };
@@ -149,15 +150,16 @@ pub use client::{ClientFrame, ClientRequest, QueueAction, QueueDirection};
 pub use common::{
     ActivePlacement, AgentState, ApprovalDecision, ApprovalKind, ApprovalOption, ApprovalQuestion,
     ApprovalQuestionOption, ComputerMove, DEFAULT_AUTO_SETTLE_DAYS, DeviceInfo, DroppedSetting,
-    DroppedSettingKind, ForkRef, HarnessKind, HostSummary, Item, MAX_SNOOZE_PRESET_MINUTES,
-    MAX_SNOOZE_PRESETS, MatchUnit, MessageRole, MoveFailure, MovePhase, MoveProject, MoveTarget,
-    PlanStep, ProviderRetry, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES, QueuedMessage,
-    RestartInterruption, RuntimeMode, SettledOverride, SnoozePresetDay, SnoozePresetSetting,
-    SteerMode, SuggestedPrompt, THREAD_GROUP_ID_MAX, THREAD_GROUP_NAME_MAX, ThreadFilter,
-    ThreadGroup, ThreadGroupRef, ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey,
-    ThreadPullRequestBrief, ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary,
-    ThreadTab, ThreadWait, ToolCall, ToolCallStatus, ToolStats, Topic, TurnControls, TurnStatus,
-    Usage, WaitTaskKind, WorktreeRequest, context_fill_percent, default_snooze_presets, queue_page,
+    DroppedSettingKind, ForkRef, HarnessKind, HostSummary, Item, MAX_ACTIVE_SUBAGENTS,
+    MAX_SNOOZE_PRESET_MINUTES, MAX_SNOOZE_PRESETS, MatchUnit, MessageRole, MoveFailure, MovePhase,
+    MoveProject, MoveTarget, PlanStep, ProviderRetry, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES,
+    QueuedMessage, RestartInterruption, RuntimeMode, SettledOverride, SnoozePresetDay,
+    SnoozePresetSetting, SteerMode, SuggestedPrompt, THREAD_GROUP_ID_MAX, THREAD_GROUP_NAME_MAX,
+    ThreadFilter, ThreadGroup, ThreadGroupRef, ThreadLifecycleSettings, ThreadLifecycleView,
+    ThreadOrderKey, ThreadPullRequestBrief, ThreadSearchHit, ThreadSearchHitKind, ThreadSection,
+    ThreadSummary, ThreadTab, ThreadWait, ToolCall, ToolCallStatus, ToolStats, Topic, TurnControls,
+    TurnStatus, Usage, WaitTaskKind, WorktreeRequest, context_fill_percent, default_snooze_presets,
+    queue_page,
 };
 pub use compaction::{
     CHECKPOINT_SCHEMA, Checkpoint, CheckpointError, CheckpointFile, CheckpointFileRole,
@@ -191,7 +193,8 @@ pub use fs::{
 };
 pub use git_actions::{
     GitChangeSet, GitCommitResult, GitOperation, GitPrCandidate, GitPushResult, GitPushTarget,
-    GitSettings, GitTarget, GitThreadStatus, MAX_GIT_PATHS,
+    GitRename, GitSettings, GitTarget, GitThreadStatus, InterruptedWorktree, MAX_GIT_PATHS,
+    MissingWorktree, WorktreeRestore,
 };
 pub use goals::{
     GOAL_OBJECTIVE_MAX, GOAL_TURN_CAP, GoalCommand, GoalDriver, GoalHalt, GoalStatus, GoalSupport,
@@ -241,6 +244,7 @@ pub use instructions::{
 };
 pub use issues::*;
 pub use jira::*;
+pub use journal_space::JournalSpace;
 pub use local_servers::{
     LocalServer, LocalServerDiscovery, LocalServerSource, LocalServersRequest, LocalServersView,
     PreviewTunnelSettings, TUNNEL_CHUNK, TUNNEL_WINDOW, TunnelAvailability, TunnelCloseReason,
@@ -249,11 +253,11 @@ pub use managed_policy::{ManagedPolicySummary, ManagedUpdateMode};
 pub use mcp::{
     AgentToolSettings, McpAppCsp, McpAppDocument, McpAppPermissions, McpAppRef, McpAppToolInfo,
     McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle, McpImportCandidate,
-    McpImportConflict, McpImportPreview, McpMachineToggle, McpRequest, McpSecretInput,
-    McpServerExpected, McpServerInput, McpServerPatch, McpServerStatusKind, McpServerView,
-    McpShareApproval, McpSharePolicy, McpShareView, McpTestCallResult, McpToolInfo,
-    McpTransportInput, McpTransportView, OutsideAgentLevel, OutsideAgentSettings,
-    OutsideAgentSignIn, OutsideAgentView,
+    McpImportConflict, McpImportNotes, McpImportPreview, McpImportSkipped, McpMachineToggle,
+    McpRequest, McpSecretInput, McpServerExpected, McpServerInput, McpServerPatch,
+    McpServerStatusKind, McpServerView, McpShareApproval, McpSharePolicy, McpShareView, McpSignIn,
+    McpSignInState, McpTestCallResult, McpToolInfo, McpTransportInput, McpTransportView,
+    OutsideAgentLevel, OutsideAgentSettings, OutsideAgentSignIn, OutsideAgentView,
 };
 pub use mcp_sync::{
     McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,
@@ -312,9 +316,11 @@ pub use rewind::{
     PendingRewind, RewindMethod, RewindPlan, RewindSettings, RewoundPrompt, SessionRewind,
 };
 pub use schedules::{
-    IntervalUnit, MAX_WEBHOOK_BODY_BYTES, MAX_WEBHOOK_PLACEHOLDERS, ScheduleDestination,
-    ScheduleDraft, ScheduleEvent, ScheduleRun, ScheduleRunOutcome, ScheduleSpec, ScheduleTask,
-    WEBHOOK_RATE_LIMIT_PER_MINUTE, parse_once_date, parse_schedule_time,
+    IntervalUnit, MAX_WEBHOOK_BODY_BYTES, MAX_WEBHOOK_FILTER_PATH_CHARS,
+    MAX_WEBHOOK_FILTER_VALUE_CHARS, MAX_WEBHOOK_FILTERS, MAX_WEBHOOK_PLACEHOLDERS,
+    ScheduleDestination, ScheduleDraft, ScheduleEvent, ScheduleRun, ScheduleRunOutcome,
+    ScheduleSpec, ScheduleTask, WEBHOOK_RATE_LIMIT_PER_MINUTE, WebhookFilter, WebhookFilterOp,
+    WebhookFiltered, parse_once_date, parse_schedule_time,
 };
 pub use secrets::{
     OnePasswordMode, OnePasswordStatus, SecretAnswer, SecretDelivery, SecretReferenceCheck,
@@ -378,8 +384,9 @@ pub use workflows::{
     WorkflowStepKind, WorkflowStepRun, WorkflowStepStatus, WorkflowTrigger,
 };
 pub use worktrees::{
-    DEFAULT_BRANCH_PREFIX, SkippedWorktree, TrackedWorktree, WorktreeAccess, WorktreeOrigin,
-    WorktreeSettings, WorktreeStatus,
+    CleanedWorktree, DEFAULT_BRANCH_PREFIX, KeptWorktree, MAX_CLEANUP_DAYS, SkippedWorktree,
+    TrackedWorktree, WorktreeAccess, WorktreeCleanup, WorktreeCleanupReport, WorktreeKept,
+    WorktreeOrigin, WorktreeSettings, WorktreeStatus,
 };
 
 /// Version of the wire protocol implemented by this crate.

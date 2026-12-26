@@ -1,4 +1,4 @@
-//! Words dictation gets right (ADR-276): a project's preferred spellings and
+//! Words dictation gets right (ADR-282): a project's preferred spellings and
 //! the model that cleans up a transcript. The scope gate already ran.
 //!
 //! A cleanup waits for a model, so the read loop answers it from its own task

@@ -1,4 +1,9 @@
-import type { ForgeMergeMethod, ForgePrStack, ForgeStackLayer, ForgeStackPin } from "@/gen";
+import type {
+  ForgeLifecycleMergeMethod,
+  ForgePrStack,
+  ForgeStackLayer,
+  ForgeStackPin,
+} from "@/gen";
 
 /** Whether there is anything to navigate or change: a lone pull request has no stack. */
 export function isStack(stack: ForgePrStack): boolean {
@@ -38,7 +43,7 @@ export function pinsOf(layers: ForgeStackLayer[]): ForgeStackPin[] {
  * The methods that can merge `count` layers in one go. With a rebase the second
  * layer would bring the first one's old commits along, so only one layer can.
  */
-export function stackMethods(allowed: ForgeMergeMethod[], count: number): ForgeMergeMethod[] {
+export function stackMethods(allowed: ForgeLifecycleMergeMethod[], count: number): ForgeLifecycleMergeMethod[] {
   return count > 1 ? allowed.filter((method) => method !== "rebase") : allowed;
 }
 

@@ -60,7 +60,7 @@ async function daemon() {
   return { send, pick };
 }
 
-describe("the mock daemon's archive (ADR-250)", () => {
+describe("the mock daemon's archive (ADR-274)", () => {
   it("settles a thread it archives, and restores it to Active", async () => {
     const { send, pick } = await daemon();
     const { thread_id: id } = pick((thread) => thread.settled_override !== "settled");

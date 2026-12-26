@@ -7,7 +7,7 @@ import android.content.Intent
 import android.os.Bundle
 
 /**
- * Asks which of the agents' widgets a placed widget shows (ADR-260). The
+ * Asks which of the agents' widgets a placed widget shows (ADR-276). The
  * launcher opens it when the person adds or reconfigures the widget. It is
  * exported for that, so it acts only on a widget of this app and hands
  * nothing back but its id.

@@ -11,12 +11,16 @@
 //!   a pairing link (`rein://connect?daemon=…&token=…`, `rein://pair?…`), open
 //!   a thread, and forward the OIDC callback;
 //! - QR scanning through the barcode-scanner plugin (called by the UI);
-//! - `share_text`: the system share sheet for a reply (ADR-118);
+//! - `share_text` / `share_file`: the system share sheet for a reply
+//!   (ADR-118) or a picture (`share_file`, ADR-260);
+//! - `shared_*`: what other Android apps shared into rein (`share_inbox`,
+//!   ADR-270);
 //! - `glance_status` / `glance_sync`: the iPhone's widget and Live Activity
 //!   (ADR-118);
 //! - `home_widgets_status` / `home_widgets_sync`: the widgets agents keep for
-//!   the home screen, on both phones (ADR-260);
-//! - the Android back button, mapped onto WebView history in MainActivity;
+//!   the home screen, on both phones (ADR-276);
+//! - the Android back button: MainActivity asks the page to close what is open
+//!   first (ADR-260), then walks the WebView's history;
 //! - over-the-air interface updates (`ota`, ADR-120): a signed newer build of
 //!   the web interface is downloaded and served from the next start, with the
 //!   built-in one as the fallback.
@@ -35,6 +39,8 @@ mod ota;
 #[path = "../../../desktop/src-tauri/src/port_forward.rs"]
 mod port_forward;
 mod preview;
+mod share_file;
+mod share_inbox;
 
 use std::sync::Arc;
 
@@ -151,7 +157,7 @@ fn validate_share(text: &str, title: Option<&str>) -> Result<Option<String>, Str
     Ok(title.map(str::to_string))
 }
 
-/// The widgets agents keep (ADR-260) on both phones, and the iPhone's widget
+/// The widgets agents keep (ADR-276) on both phones, and the iPhone's widget
 /// and Live Activity (ADR-118).
 #[cfg(any(target_os = "android", target_os = "ios"))]
 struct GlanceBridge(PluginHandle<tauri::Wry>);
@@ -182,7 +188,7 @@ struct GlanceSyncArgs<'a> {
     live_activity: bool,
 }
 
-/// Whether this phone can show the widgets agents keep (ADR-260).
+/// Whether this phone can show the widgets agents keep (ADR-276).
 #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
 struct HomeWidgetsStatusValue {
     #[serde(default)]
@@ -232,6 +238,10 @@ struct PushStatusValue {
     token: Option<String>,
     #[allow(dead_code)]
     channel: bool,
+    /// Whether this build handles the frame that removes one thread's
+    /// notification (ADR-269); iOS does not say, which means no.
+    #[serde(default)]
+    clears: bool,
     /// Filled by the shell from its own crate version.
     #[serde(default, rename = "appVersion")]
     app_version: String,
@@ -412,6 +422,7 @@ fn push_status(app: tauri::AppHandle) -> Result<PushStatusValue, String> {
             permission: "default".into(),
             token: None,
             channel: false,
+            clears: false,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
         })
     }
@@ -658,7 +669,7 @@ fn glance_sync(
 
 /// Reports whether this phone can show the widgets agents keep: any Android
 /// with home-screen widgets, and an iPhone build with the extension on iOS 17
-/// or later (ADR-260).
+/// or later (ADR-276).
 #[tauri::command]
 fn home_widgets_status(app: tauri::AppHandle) -> Result<HomeWidgetsStatusValue, String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -937,6 +948,11 @@ pub fn run() {
             push_reconcile_live,
             push_take_pending_link,
             share_text,
+            share_file::share_file,
+            share_inbox::shared_pending,
+            share_inbox::shared_read,
+            share_inbox::shared_done,
+            share_inbox::shared_discard,
             glance_status,
             glance_sync,
             home_widgets_status,
@@ -968,6 +984,7 @@ pub fn run() {
                 tauri::WebviewWindowBuilder::from_config(_app.handle(), &config)?.build()?;
             }
             spawn_automatic_ota_check(_app.handle());
+            share_file::clear_old_copies(_app.handle());
 
             // Warm-start deep links are pushed into the WebView as a DOM event
             // (and a Tauri event for future listeners) instead of relying on
@@ -1206,9 +1223,11 @@ mod tests {
             permission: "granted".to_string(),
             token: None,
             channel: true,
+            clears: true,
             app_version: "1.2.3".to_string(),
         };
         let json = serde_json::to_value(&value).expect("serialise push status");
+        assert_eq!(json["clears"], true);
         assert_eq!(json["appVersion"], "1.2.3");
         assert!(
             json.get("app_version").is_none(),

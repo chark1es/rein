@@ -1,5 +1,5 @@
 /**
- * The computer's own browser (ADR-280): a Chromium the daemon hosts, for when
+ * The computer's own browser (ADR-283): a Chromium the daemon hosts, for when
  * no desktop app shows one. This reads what it has and watches its tabs.
  *
  * The daemon only says that something changed, and the view reads it again.

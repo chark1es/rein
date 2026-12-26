@@ -17,10 +17,11 @@
 //!   frames. Apply them together once complete. On attach `snapshot_follows`
 //!   announces parts at `start_seq`, before any live output.
 //!
-//! Backpressure is per viewer: at most [`CREDIT_MAX_CHUNKS`] chunks and
+//! Backpressure is per viewer: [`CREDIT_MAX_CHUNKS`] chunks and
 //! [`CREDIT_MAX_BYTES`] bytes may be outstanding between the daemon and one
-//! viewer. A viewer that falls outside the window is resynced from a snapshot
-//! rather than slowing the other viewers or the PTY.
+//! viewer at first, and more once its acks show a link that carries more
+//! (ADR-258). A viewer that falls outside the window is resynced from a
+//! snapshot rather than slowing the other viewers or the PTY.
 
 use crate::ts::TS;
 use chrono::{DateTime, Utc};
@@ -28,10 +29,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{HostId, TerminalId, ThreadId};
 
-/// Maximum number of chunks a viewer may leave unacknowledged.
+/// Number of chunks a viewer may leave unacknowledged, until its acks earn it
+/// a larger window.
 pub const CREDIT_MAX_CHUNKS: u32 = 8;
 
-/// Maximum number of bytes a viewer may leave unacknowledged (64 KiB).
+/// Number of bytes a viewer may leave unacknowledged (64 KiB), until its acks
+/// earn it a larger window.
 pub const CREDIT_MAX_BYTES: u32 = 64 * 1024;
 
 /// The state of one daemon-owned terminal.

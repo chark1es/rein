@@ -1,6 +1,6 @@
 /**
  * Opens the page a project action serves when the action launches
- * (`"autoOpenPreview": true` in `rein.json`, ADR-262).
+ * (`"autoOpenPreview": true` in `rein.json`, ADR-280).
  *
  * A dev server takes a moment to listen, so a `localhost` page waits until
  * the thread's computer lists its port and then opens as a clicked

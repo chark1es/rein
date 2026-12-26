@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { shareRoute, shareText } from "./share";
+import { canShareFiles, shareFile, shareRoute, shareText } from "./share";
 
 type Shell = { invoke: ReturnType<typeof vi.fn>; transformCallback: () => number };
 
@@ -35,6 +35,32 @@ describe("the share sheet", () => {
       }),
     );
     expect(await shareText("Done.")).toBe("failed");
+  });
+
+  it("hands the phone shell a file's name, type and bytes", async () => {
+    const shell = phoneShell("Mozilla/5.0 (Linux; Android 16) AppleWebKit");
+    expect(canShareFiles()).toBe(true);
+    expect(await shareFile(new File(["hi"], "chart.png", { type: "image/png" }))).toBe("shared");
+    expect(shell.invoke).toHaveBeenCalledWith("share_file", {
+      name: "chart.png",
+      mime: "image/png",
+      data: "aGk=",
+    });
+  });
+
+  it("offers files in a touch browser only where it can share them", async () => {
+    const share = vi.fn(async () => undefined);
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    vi.stubGlobal("navigator", { ...navigator, share, canShare: () => false });
+    expect(shareRoute()).toBe("web");
+    expect(canShareFiles()).toBe(false);
+    vi.stubGlobal("navigator", { ...navigator, share, canShare: () => true });
+    expect(canShareFiles()).toBe(true);
+    const file = new File(["hi"], "chart.png", { type: "image/png" });
+    expect(await shareFile(file)).toBe("shared");
+    expect(share).toHaveBeenCalledWith({ files: [file] });
+    share.mockRejectedValueOnce(new DOMException("closed", "AbortError"));
+    expect(await shareFile(file)).toBe("cancelled");
   });
 
   it("is not offered in the desktop app", () => {

@@ -1,5 +1,5 @@
 /**
- * The phone home-screen widgets each computer's agents keep (ADR-260).
+ * The phone home-screen widgets each computer's agents keep (ADR-276).
  *
  * A daemon owns its list. This follows every connected computer's: it reads
  * the list after each connect and applies the pushes in between. What a

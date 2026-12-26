@@ -1,20 +1,46 @@
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { createContext, memo, Suspense, useContext, useEffect, useMemo, useState } from "react";
+import {
+  createContext,
+  memo,
+  type ReactNode,
+  Suspense,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { previewLinkOpens, previewPathFromLink } from "@/features/preview/previewLink";
+import { useThreadFind } from "@/features/threadFind/store";
 import { isLocalLink, openLocalLink } from "@/lib/browserLinks";
-import { keepLocalUrls, parseLocalRef, remarkKeepWindowsPaths } from "@/lib/fileRefs";
+import {
+  CODE_REF_ATTRIBUTE,
+  keepLocalUrls,
+  parseFileRef,
+  remarkInlineFileRefs,
+  remarkKeepWindowsPaths,
+} from "@/lib/fileRefs";
 import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
 import { plainBlock, plainSegments, splitMarkdownBlocks } from "@/lib/markdownBlocks";
 import { copyMath, mayContainMath, useMathRendering } from "@/lib/math/detect";
+import type { Drawing } from "@/lib/mermaid/drawings";
+import { fold } from "@/lib/palette";
 import { openPreview, resolvedTheme, useApp } from "@/lib/store/appStore";
 import { codeThemeFor, useAppearance } from "@/lib/theme/appearance";
 import { cn } from "@/lib/utils";
 import { BlockBoundary, ChunkBoundary } from "./ChunkBoundary";
 import { lazyChunk } from "./lazyChunk";
-import { FileReference, MessageGallery, MessageImage } from "./MessageMedia";
+import { MermaidDiagram, useDrawing } from "./MermaidDiagram";
+import {
+  CodeFileReference,
+  FileReference,
+  MessageGallery,
+  MessageImage,
+  MessageThreadContext,
+} from "./MessageMedia";
 
 function languageOf(className: string | undefined): string | null {
   const match = /language-([\w+-]+)/.exec(className ?? "");
@@ -46,7 +72,8 @@ export function canHighlight(code: string): boolean {
   return true;
 }
 
-function CodeBlock({ code, language }: { code: string; language: string | null }) {
+/** A block's source, highlighted once it has settled. */
+function CodeSource({ code, language }: { code: string; language: string | null }) {
   const theme = useApp((state) => state.ui.theme);
   // Follows the theme too (ADR-150): High contrast uses GitHub's
   // high-contrast pair, and other themes their own syntax tokens.
@@ -57,8 +84,6 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
   const [html, setHtml] = useState<string | null>(() =>
     language ? cachedHighlight(code, language, shikiTheme) : null,
   );
-  const { t } = useTranslation(["thread", "common"]);
-  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (!language || !canHighlight(code)) {
@@ -91,6 +116,35 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
     };
   }, [code, language, shikiTheme, streaming]);
 
+  return html ? (
+    <div
+      className="overflow-x-auto text-code [&>pre]:p-2.5"
+      // Shiki escapes the source before wrapping it in spans.
+      // biome-ignore lint/security/noDangerouslySetInnerHtml: highlighted markup is generated from text
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  ) : (
+    <pre className="overflow-x-auto p-2.5 font-mono text-code text-fg">
+      <code>{code}</code>
+    </pre>
+  );
+}
+
+/** A code well. A block with a drawing passes it as `drawing`, and its switch as `view`. */
+function CodeBlock({
+  code,
+  language,
+  view,
+  drawing,
+}: {
+  code: string;
+  language: string | null;
+  view?: ReactNode;
+  drawing?: ReactNode;
+}) {
+  const { t } = useTranslation(["thread", "common"]);
+  const [copied, setCopied] = useState(false);
+
   const copy = () => {
     void navigator.clipboard?.writeText(code).then(() => {
       setCopied(true);
@@ -100,7 +154,12 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
 
   return (
     <div className="group/code relative my-2 overflow-hidden rounded-lg border border-line bg-bg-sunk">
-      <div className="flex h-7 items-center gap-2 border-b border-line px-2.5">
+      <div
+        className={cn(
+          "flex h-7 items-center gap-2 border-b border-line px-2.5",
+          view && "h-8 pr-1 phone:h-10",
+        )}
+      >
         <span className="text-caption text-fg-3">{language ?? "text"}</span>
         <button
           type="button"
@@ -111,20 +170,55 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
           {copied ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
           {copied ? t("common:copied") : t("common:copy")}
         </button>
+        {view}
       </div>
-      {html ? (
-        <div
-          className="overflow-x-auto text-code [&>pre]:p-2.5"
-          // Shiki escapes the source before wrapping it in spans.
-          // biome-ignore lint/security/noDangerouslySetInnerHtml: highlighted markup is generated from text
-          dangerouslySetInnerHTML={{ __html: html }}
-        />
-      ) : (
-        <pre className="overflow-x-auto p-2.5 font-mono text-code text-fg">
-          <code>{code}</code>
-        </pre>
-      )}
+      {drawing ?? <CodeSource code={code} language={language} />}
     </div>
+  );
+}
+
+/**
+ * A ```mermaid block: its source, then its diagram once that is drawn, with a
+ * switch between the two. Whatever goes wrong, the source stays (ADR-272).
+ */
+function MermaidBlock({ code }: { code: string }) {
+  const { t } = useTranslation("thread");
+  const theme = useApp((state) => state.ui.theme);
+  const streaming = useContext(StreamingBlock);
+  const thread = useContext(MessageThreadContext);
+  const find = useThreadFind();
+  const drawing = useDrawing(code, resolvedTheme(theme), streaming);
+  const [view, setView] = useState<"diagram" | "code">("diagram");
+  const [broken, setBroken] = useState<Drawing | null>(null);
+
+  if (!drawing || drawing === broken) return <CodeBlock code={code} language="mermaid" />;
+  // Find in thread looks through the source, so a match in it must be on the page.
+  const needle = find.open && find.threadId === thread?.threadId ? fold(find.query.trim()) : "";
+  const shown = needle && fold(code).includes(needle) ? "code" : view;
+  return (
+    <CodeBlock
+      code={code}
+      language="mermaid"
+      view={
+        <SegmentedControl
+          size="sm"
+          className="phone:h-8"
+          aria-label={t("diagram.view")}
+          value={shown}
+          onValueChange={(value) => {
+            if (value === "diagram" || value === "code") setView(value);
+          }}
+        >
+          <SegmentedControlItem value="diagram">{t("diagram.label")}</SegmentedControlItem>
+          <SegmentedControlItem value="code">{t("diagram.code")}</SegmentedControlItem>
+        </SegmentedControl>
+      }
+      drawing={
+        shown === "diagram" ? (
+          <MermaidDiagram drawing={drawing} onError={() => setBroken(drawing)} />
+        ) : undefined
+      }
+    />
   );
 }
 
@@ -140,7 +234,7 @@ export function markdownComponents(interceptHtmlLinks: boolean): Components {
   return {
     a: ({ children, href }) => {
       const preview = interceptHtmlLinks && href ? previewPathFromLink(href) : null;
-      const file = interceptHtmlLinks ? parseLocalRef(href) : null;
+      const file = interceptHtmlLinks ? parseFileRef(href) : null;
       // A relative page keeps opening in Preview as before; every other
       // local path is a file reference.
       if (href && file && !(preview && !file.absolute)) {
@@ -173,26 +267,52 @@ export function markdownComponents(interceptHtmlLinks: boolean): Components {
     },
     ...(interceptHtmlLinks ? { img: ({ src, alt }) => <MessageImage src={src} alt={alt} /> } : {}),
     ...baseComponents,
+    ...(interceptHtmlLinks ? { code: ThreadCode } : {}),
   };
 }
 
+/** A wide table scrolls sideways in place; focusable, so the arrow keys scroll it too. */
+function ScrollTable({ children }: { children?: ReactNode }) {
+  const { t } = useTranslation("thread");
+  return (
+    // biome-ignore lint/a11y/useSemanticElements: a fieldset is for form fields
+    // biome-ignore lint/a11y/noNoninteractiveTabindex: a scroll area must be reachable by keyboard
+    <div role="group" className="md-table" tabIndex={0} aria-label={t("table")}>
+      <table>{children}</table>
+    </div>
+  );
+}
+
+type CodeProps = { className?: string | undefined; children?: ReactNode };
+
+function Code({ className, children }: CodeProps) {
+  const text = String(children ?? "").replace(/\n$/, "");
+  const language = languageOf(className);
+  if (!language && !text.includes("\n")) {
+    return <code>{text}</code>;
+  }
+  if (language?.toLowerCase() === "mermaid") return <MermaidBlock code={text} />;
+  return <CodeBlock code={text} language={language} />;
+}
+
+/** Code in a thread message, where a path in a sentence opens its file. */
+function ThreadCode(props: CodeProps & { [CODE_REF_ATTRIBUTE]?: string | undefined }) {
+  if (props[CODE_REF_ATTRIBUTE] === undefined) return <Code {...props} />;
+  return <CodeFileReference text={String(props.children ?? "")} />;
+}
+
 const baseComponents: Components = {
-  code: ({ className, children }) => {
-    const text = String(children ?? "").replace(/\n$/, "");
-    const language = languageOf(className);
-    if (!language && !text.includes("\n")) {
-      return <code>{text}</code>;
-    }
-    return <CodeBlock code={text} language={language} />;
-  },
+  table: ({ children }) => <ScrollTable>{children}</ScrollTable>,
+  code: Code,
   pre: ({ children }) => <>{children}</>,
 };
 
 const REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [remarkGfm];
-/** Thread messages keep the backslashes of Windows paths (ADR-128). */
+/** Thread messages keep Windows paths' backslashes and open paths in code (ADR-128). */
 const THREAD_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
   remarkGfm,
   remarkKeepWindowsPaths as never,
+  remarkInlineFileRefs as never,
 ];
 
 /**

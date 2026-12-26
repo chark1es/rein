@@ -354,7 +354,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             topic: Some(Topic::Hosts),
             // A listing says what is open, so a missed one is made good.
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |change: crate::devices::PanelChange, _last| {
@@ -374,7 +374,7 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             // Each frame carries the whole switch, so the next one makes
             // good a missed one.
             lag: LagPolicy::Skip,
-            full: FullPolicy::Drop,
+            full: FullPolicy::Wait,
             after_replay: false,
         },
         |(settings, revision), _last| {

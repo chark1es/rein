@@ -18,6 +18,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
         ClientRequest::ListWorktrees
             | ClientRequest::ClearWorktrees { .. }
             | ClientRequest::GetWorktreeSettings
+            | ClientRequest::GetWorktreeCleanup
             | ClientRequest::SetWorktreeSettings { .. }
     )
 }
@@ -71,9 +72,12 @@ pub(in crate::server) async fn handle_deferred(
         ClientRequest::ListWorktrees => Ok(ResponseBody::Worktrees {
             worktrees: state.worktrees.list().await,
         }),
-        ClientRequest::ClearWorktrees { paths, force, bulk } => {
-            Ok(clear(state, paths, force, bulk).await)
-        }
+        ClientRequest::ClearWorktrees {
+            paths,
+            force,
+            bulk,
+            seen,
+        } => Ok(clear(state, paths, force, bulk, &seen).await),
         ClientRequest::SetWorktreeSettings { settings } => save(state, ticket, &settings).await,
         other => Err(crate::server::not_implemented(&other)),
     }
@@ -84,8 +88,9 @@ async fn clear(
     paths: Option<Vec<String>>,
     force: bool,
     bulk: bool,
+    seen: &std::collections::BTreeMap<String, String>,
 ) -> ResponseBody {
-    let outcome = state.worktrees.clear(paths, force, bulk).await;
+    let outcome = state.worktrees.clear(paths, force, bulk, seen).await;
     ResponseBody::WorktreesCleared {
         removed: outcome.removed,
         skipped: outcome.skipped,
@@ -110,7 +115,7 @@ async fn save(
 }
 
 /// The settings as a client reads them: always with `naming`, which tells the
-/// app this daemon has it (ADR-262).
+/// app this daemon has it (ADR-280).
 fn shown(mut settings: rein_protocol::WorktreeSettings) -> ResponseBody {
     settings.naming.get_or_insert_with(Default::default);
     ResponseBody::WorktreeSettings { settings }
@@ -123,6 +128,9 @@ pub(super) async fn handle(
 ) -> Result<ResponseBody, ProtoError> {
     match request {
         ClientRequest::GetWorktreeSettings => Ok(shown(conn.state.worktree_settings.get())),
+        ClientRequest::GetWorktreeCleanup => Ok(ResponseBody::WorktreeCleanup {
+            report: conn.state.worktrees.cleanup_report(),
+        }),
         // The read loop defers these; handling one here is the same work.
         deferred @ (ClientRequest::ListWorktrees
         | ClientRequest::ClearWorktrees { .. }
@@ -223,6 +231,8 @@ fn settings_hint(message: &str) -> &'static str {
         || message.contains("inside the repository")
     {
         "Choose a folder outside the project checkout"
+    } else if message.contains("worktree cleanup") {
+        "Choose a number of days in that range, or turn the cleanup off"
     } else if message.contains("could not be checked") {
         "Repair the repository's git worktree metadata and try again"
     } else {

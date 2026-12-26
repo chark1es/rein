@@ -1,22 +1,21 @@
-//! Pull request lifecycle actions against fake forges.
-//!
-//! Two promises are tested: the read offers only what works now, and an
-//! action that is no longer offered, or was decided from an older commit,
-//! sends no write at all.
+//! Acting on pull requests against a mock of each forge: what each write
+//! sends, that a moved head sends nothing, and which methods and actions a
+//! forge's answers leave.
 
-use rein_forge::{Forge, ForgeError, GitHubClient, GitLabClient, GiteaClient};
+use rein_forge::{
+    AzureDevOpsClient, BitbucketClient, Forge, ForgeError, GitHubClient, GitLabClient, GiteaClient,
+    act_on_pr,
+};
 use rein_protocol::{
-    ForgeKind, ForgeMergeBlock, ForgeMergeMethod, ForgePrAction, ForgePrActionKind, ForgeRepoRef,
-    ForgeUpdateMethod,
+    ForgeActionBlock, ForgeKind, ForgeMergeMethod, ForgePrAction, ForgePrNotice, ForgePrState,
+    ForgeRepoRef, ForgeReviewVerdict,
 };
 use serde_json::{Value, json};
-use wiremock::matchers::{body_partial_json, body_string_contains, method, path, query_param};
-use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use ForgePrActionKind as Kind;
-
-const HEAD: &str = "9f2c1d0e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d";
-const OTHER: &str = "0000000000000000000000000000000000000001";
+const SEEN: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+const MOVED: &str = "ffff1111bbbb2222cccc3333dddd4444eeee5555";
 
 fn repo(forge: ForgeKind, server: &MockServer) -> ForgeRepoRef {
     ForgeRepoRef {
@@ -27,1180 +26,1151 @@ fn repo(forge: ForgeKind, server: &MockServer) -> ForgeRepoRef {
     }
 }
 
-fn ok(body: Value) -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_json(body)
-}
-
-async fn mount(server: &MockServer, verb: &str, route: &str, response: ResponseTemplate) {
+async fn on(server: &MockServer, verb: &str, route: &str, body: Value) {
     Mock::given(method(verb))
         .and(path(route))
-        .respond_with(response)
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
         .mount(server)
         .await;
 }
 
-fn merged_with(mut base: Value, extra: &Value) -> Value {
-    for (key, value) in extra.as_object().expect("object") {
-        base[key] = value.clone();
-    }
-    base
-}
-
-/// The requests that could have changed something. A GraphQL query is a POST
-/// that only reads.
-async fn writes(server: &MockServer) -> Vec<Request> {
+/// The writes a server got, as method, path and body.
+async fn writes(server: &MockServer) -> Vec<(String, String, Value)> {
     server
         .received_requests()
         .await
-        .expect("requests")
+        .unwrap()
         .into_iter()
         .filter(|request| request.method.as_str() != "GET")
-        .filter(|request| {
-            !request.url.path().ends_with("/graphql")
-                || String::from_utf8_lossy(&request.body).contains("\"mutation")
+        .map(|request| {
+            (
+                request.method.to_string(),
+                request.url.path().to_owned(),
+                serde_json::from_slice(&request.body).unwrap_or(Value::Null),
+            )
         })
         .collect()
 }
 
-mod github {
-    use super::*;
+fn merge(method: ForgeMergeMethod) -> ForgePrAction {
+    ForgePrAction::Merge { method }
+}
 
-    const API: &str = "/api/v3/repos/acme/widget";
-
-    fn pull(extra: Value) -> Value {
-        merged_with(
-            json!({
-                "id": "PR_42",
-                "state": "OPEN",
-                "isDraft": false,
-                "isCrossRepository": false,
-                "headRefName": "fix",
-                "headRefOid": HEAD,
-                "headRef": {"target": {"oid": HEAD}},
-                "headRepository": {
-                    "id": "R_1", "name": "widget", "owner": {"login": "acme"},
-                    "defaultBranchRef": {"name": "main"}
-                },
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-                "isInMergeQueue": false,
-                "isMergeQueueEnabled": false,
-                "mergeQueueEntry": null,
-                "autoMergeRequest": null,
-                "viewerCanUpdate": true,
-                "viewerCanClose": true,
-                "viewerCanReopen": false,
-                "viewerCanUpdateBranch": false,
-                "viewerCanEnableAutoMerge": false,
-                "viewerCanDisableAutoMerge": false,
-                "viewerCanDeleteHeadRef": false,
-            }),
-            &extra,
-        )
+fn review(verdict: ForgeReviewVerdict, body: &str) -> ForgePrAction {
+    ForgePrAction::Review {
+        verdict,
+        body: body.into(),
     }
+}
 
-    async fn server(repository: Value, extra: Value) -> (MockServer, GitHubClient, ForgeRepoRef) {
-        let server = MockServer::start().await;
-        let repository = merged_with(
-            json!({
-                "isArchived": false,
-                "viewerPermission": "WRITE",
-                "viewerDefaultMergeMethod": "SQUASH",
-                "mergeCommitAllowed": true,
-                "squashMergeAllowed": true,
-                "rebaseMergeAllowed": false,
-                "pullRequest": pull(extra),
-            }),
-            &repository,
+/// Every action but a merge, which reads more first.
+fn plain_actions() -> Vec<ForgePrAction> {
+    vec![
+        review(ForgeReviewVerdict::Approve, ""),
+        ForgePrAction::Close,
+        ForgePrAction::Reopen,
+        ForgePrAction::MarkReady,
+        ForgePrAction::ResolveThread {
+            thread_id: "11".into(),
+            resolved: true,
+        },
+    ]
+}
+
+/// A head that moved is a conflict that says so, and nothing is written.
+async fn refuses_a_moved_head(client: &dyn Forge, repo: &ForgeRepoRef, server: &MockServer) {
+    let mut actions = plain_actions();
+    actions.push(merge(ForgeMergeMethod::Merge));
+    for action in actions {
+        let error = act_on_pr(client, repo, 7, SEEN, &action).await.unwrap_err();
+        let ForgeError::Conflict(message) = error else {
+            panic!("{action:?}: {error:?}");
+        };
+        assert!(
+            message.contains("new commits were pushed"),
+            "{action:?}: {message}"
         );
-        Mock::given(method("POST"))
-            .and(path("/api/graphql"))
-            .and(body_string_contains("viewerPermission"))
-            .respond_with(ok(json!({"data": {"repository": repository}})))
-            .mount(&server)
-            .await;
-        let client = GitHubClient::new(&server.uri(), "tok-test", 600).expect("client");
+    }
+    assert_eq!(writes(server).await, Vec::new());
+}
+
+// ---------------------------------------------------------------------------
+// GitHub
+// ---------------------------------------------------------------------------
+
+const GITHUB: &str = "/api/v3/repos/acme/widget";
+
+fn github_pr(sha: &str, change: Value) -> Value {
+    let mut pr = json!({
+        "number": 7,
+        "node_id": "PR_node",
+        "title": "Fix the widget",
+        "state": "open",
+        "draft": false,
+        "user": {"login": "alice"},
+        "head": {"ref": "alice/fix", "sha": sha, "repo": {"full_name": "acme/widget"}},
+        "base": {"ref": "main", "sha": "bbbb"},
+        "mergeable": true,
+        "mergeable_state": "clean",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-02T00:00:00Z",
+        "html_url": "https://github.com/acme/widget/pull/7"
+    });
+    for (key, value) in change.as_object().unwrap() {
+        pr[key] = value.clone();
+    }
+    pr
+}
+
+async fn github(pr: Value, repository: Value, rules: Value) -> (MockServer, GitHubClient) {
+    let server = MockServer::start().await;
+    on(&server, "GET", &format!("{GITHUB}/pulls/7"), pr).await;
+    on(&server, "GET", GITHUB, repository).await;
+    on(&server, "GET", "/api/v3/user", json!({"login": "bob"})).await;
+    on(
+        &server,
+        "GET",
+        &format!("{GITHUB}/rules/branches/main"),
+        rules,
+    )
+    .await;
+    on(
+        &server,
+        "GET",
+        &format!("{GITHUB}/pulls/7/reviews"),
+        json!([]),
+    )
+    .await;
+    let client = GitHubClient::new(&server.uri(), "fixture-token", 600).unwrap();
+    (server, client)
+}
+
+fn github_repository() -> Value {
+    json!({
+        "private": true,
+        "allow_merge_commit": true,
+        "allow_squash_merge": true,
+        "allow_rebase_merge": true,
+        "permissions": {"admin": false, "push": true, "pull": true}
+    })
+}
+
+#[tokio::test]
+async fn github_merges_the_commit_that_was_seen() {
+    let (server, client) = github(github_pr(SEEN, json!({})), github_repository(), json!([])).await;
+    on(
+        &server,
+        "PUT",
+        &format!("{GITHUB}/pulls/7/merge"),
+        json!({"merged": true}),
+    )
+    .await;
+    let repo = repo(ForgeKind::GitHub, &server);
+    act_on_pr(&client, &repo, 7, SEEN, &merge(ForgeMergeMethod::Squash))
+        .await
+        .unwrap();
+    assert_eq!(
+        writes(&server).await,
+        vec![(
+            "PUT".to_owned(),
+            format!("{GITHUB}/pulls/7/merge"),
+            json!({"sha": SEEN, "merge_method": "squash"})
+        )]
+    );
+}
+
+#[tokio::test]
+async fn github_refuses_a_head_that_moved() {
+    let (server, client) =
+        github(github_pr(MOVED, json!({})), github_repository(), json!([])).await;
+    refuses_a_moved_head(&client, &repo(ForgeKind::GitHub, &server), &server).await;
+}
+
+/// The push lands between rein's read and the merge: GitHub's own check of
+/// `sha` is what catches it.
+#[tokio::test]
+async fn a_push_during_the_merge_is_named_as_one() {
+    let server = MockServer::start().await;
+    // Two reads before the merge see the old head, the one after it the new.
+    Mock::given(method("GET"))
+        .and(path(format!("{GITHUB}/pulls/7")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(github_pr(SEEN, json!({}))))
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    on(
+        &server,
+        "GET",
+        &format!("{GITHUB}/pulls/7"),
+        github_pr(MOVED, json!({})),
+    )
+    .await;
+    on(&server, "GET", GITHUB, github_repository()).await;
+    on(
+        &server,
+        "GET",
+        &format!("{GITHUB}/pulls/7/reviews"),
+        json!([]),
+    )
+    .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{GITHUB}/pulls/7/merge")))
+        .respond_with(
+            ResponseTemplate::new(409)
+                .set_body_json(json!({"message": "Head branch was modified."})),
+        )
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "fixture-token", 600).unwrap();
+    let error = act_on_pr(
+        &client,
+        &repo(ForgeKind::GitHub, &server),
+        7,
+        SEEN,
+        &merge(ForgeMergeMethod::Merge),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, ForgeError::Conflict(message) if message.contains("new commits were pushed")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn github_says_why_a_merge_is_unavailable_and_never_sends_it() {
+    for (change, block) in [
+        (
+            json!({"mergeable_state": "blocked"}),
+            ForgeActionBlock::Rules,
+        ),
+        (
+            json!({"mergeable_state": "behind"}),
+            ForgeActionBlock::Behind,
+        ),
+        (
+            json!({"mergeable": false, "mergeable_state": "dirty"}),
+            ForgeActionBlock::Conflicts,
+        ),
+        (
+            json!({"mergeable": null, "mergeable_state": "unknown"}),
+            ForgeActionBlock::Checking,
+        ),
+        (json!({"draft": true}), ForgeActionBlock::Draft),
+        (json!({"state": "closed"}), ForgeActionBlock::NotApplicable),
+    ] {
+        let (server, client) =
+            github(github_pr(SEEN, change), github_repository(), json!([])).await;
         let repo = repo(ForgeKind::GitHub, &server);
-        (server, client, repo)
-    }
-
-    /// Accepts one mutation that carries `input`.
-    async fn accept(server: &MockServer, field: &str, input: Value, payload: Value) {
-        Mock::given(method("POST"))
-            .and(path("/api/graphql"))
-            .and(body_string_contains(format!("{{ {field}(")))
-            .and(body_partial_json(json!({"variables": {"input": input}})))
-            .respond_with(ok(json!({"data": {field: payload}})))
-            .expect(1)
-            .mount(server)
-            .await;
-    }
-
-    #[tokio::test]
-    async fn the_read_offers_only_what_works_now() {
-        for (what, repository, extra, actions, block) in [
-            (
-                "ready",
-                json!({}),
-                json!({}),
-                vec![Kind::Merge, Kind::ConvertToDraft, Kind::Close],
-                None,
-            ),
-            (
-                "still being worked out",
-                json!({}),
-                json!({"mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN"}),
-                vec![Kind::Merge, Kind::ConvertToDraft, Kind::Close],
-                None,
-            ),
-            (
-                "blocked, auto-merge allowed",
-                json!({}),
-                json!({"mergeStateStatus": "BLOCKED", "viewerCanEnableAutoMerge": true}),
-                vec![Kind::EnableAutoMerge, Kind::ConvertToDraft, Kind::Close],
-                Some(ForgeMergeBlock::Rules),
-            ),
-            (
-                "waiting for its checks",
-                json!({}),
-                json!({
-                    "mergeStateStatus": "BLOCKED", "viewerCanDisableAutoMerge": true,
-                    "autoMergeRequest": {"mergeMethod": "SQUASH"}
-                }),
-                vec![Kind::DisableAutoMerge, Kind::ConvertToDraft, Kind::Close],
-                Some(ForgeMergeBlock::Rules),
-            ),
-            (
-                "draft",
-                json!({}),
-                json!({
-                    "isDraft": true, "mergeStateStatus": "DRAFT", "viewerCanEnableAutoMerge": true
-                }),
-                vec![Kind::MarkReady, Kind::Close],
-                Some(ForgeMergeBlock::Draft),
-            ),
-            (
-                "behind",
-                json!({}),
-                json!({"mergeStateStatus": "BEHIND", "viewerCanUpdateBranch": true}),
-                vec![Kind::ConvertToDraft, Kind::UpdateBranch, Kind::Close],
-                Some(ForgeMergeBlock::Behind),
-            ),
-            (
-                "behind and conflicting",
-                json!({}),
-                json!({
-                    "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY",
-                    "viewerCanUpdateBranch": true
-                }),
-                vec![Kind::ConvertToDraft, Kind::Close],
-                Some(ForgeMergeBlock::Conflicts),
-            ),
-            (
-                "queue",
-                json!({}),
-                json!({"isMergeQueueEnabled": true}),
-                vec![Kind::JoinMergeQueue, Kind::ConvertToDraft, Kind::Close],
-                None,
-            ),
-            (
-                "queued",
-                json!({}),
-                json!({
-                    "isMergeQueueEnabled": true, "isInMergeQueue": true,
-                    "mergeQueueEntry": {"position": 3}
-                }),
-                vec![Kind::LeaveMergeQueue, Kind::Close],
-                None,
-            ),
-            (
-                "read-only account",
-                json!({"viewerPermission": "READ"}),
-                json!({"viewerCanUpdate": false, "viewerCanClose": false}),
-                vec![],
-                None,
-            ),
-            (
-                "archived",
-                json!({"isArchived": true}),
-                json!({"viewerCanUpdate": false, "viewerCanClose": false}),
-                vec![],
-                None,
-            ),
-            (
-                "closed",
-                json!({}),
-                json!({
-                    "state": "CLOSED", "viewerCanReopen": true, "viewerCanDeleteHeadRef": true
-                }),
-                vec![Kind::Reopen, Kind::DeleteBranch],
-                None,
-            ),
-            (
-                "merged",
-                json!({}),
-                json!({"state": "MERGED", "viewerCanDeleteHeadRef": true}),
-                vec![Kind::DeleteBranch, Kind::Revert],
-                None,
-            ),
-            (
-                "merged from the default branch",
-                json!({}),
-                json!({
-                    "state": "MERGED", "viewerCanDeleteHeadRef": true, "headRefName": "main"
-                }),
-                vec![Kind::Revert],
-                None,
-            ),
-            (
-                "merged, branch gone",
-                json!({}),
-                json!({"state": "MERGED", "viewerCanDeleteHeadRef": true, "headRef": null}),
-                vec![Kind::Revert],
-                None,
-            ),
-        ] {
-            let (_server, client, repo) = server(repository, extra).await;
-            let now = client.pr_lifecycle(&repo, 42).await.expect(what);
-            assert_eq!(now.actions, actions, "{what}");
-            assert_eq!(now.merge_blocked, block, "{what}");
-            assert_eq!(now.head_sha, HEAD, "{what}");
-        }
-    }
-
-    #[tokio::test]
-    async fn the_methods_are_the_repositorys_own() {
-        let (_server, client, repo) = server(json!({}), json!({})).await;
-        let now = client.pr_lifecycle(&repo, 42).await.expect("read");
-        assert_eq!(
-            now.merge_methods,
-            [ForgeMergeMethod::Merge, ForgeMergeMethod::Squash]
-        );
-        assert_eq!(now.default_merge_method, Some(ForgeMergeMethod::Squash));
-
-        // A queue has its own method.
-        let (_server, client, repo) = server(
-            json!({}),
-            json!({"isMergeQueueEnabled": true, "mergeQueueEntry": {"position": 2}}),
-        )
-        .await;
-        let now = client.pr_lifecycle(&repo, 42).await.expect("read");
-        assert!(now.merge_methods.is_empty());
-        assert_eq!(now.merge_queue.and_then(|queue| queue.position), Some(2));
-    }
-
-    /// The merge goes through the guarded merge an agent's does, with the
-    /// commit the person saw.
-    #[tokio::test]
-    async fn a_merge_uses_the_chosen_method_and_the_seen_head() {
-        let (server, client, repo) = server(json!({}), json!({})).await;
-        mount(
-            &server,
-            "GET",
-            &format!("{API}/pulls/42"),
-            ok(json!({
-                "state": "open", "merged": false, "draft": false,
-                "mergeable_state": "clean", "head": {"sha": HEAD}
-            })),
-        )
-        .await;
-        Mock::given(method("PUT"))
-            .and(path(format!("{API}/pulls/42/merge")))
-            .and(body_partial_json(
-                json!({"sha": HEAD, "merge_method": "squash"}),
-            ))
-            .respond_with(ok(json!({"merged": true, "sha": "abc"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let action = ForgePrAction::Merge {
-            method: ForgeMergeMethod::Squash,
-        };
-        let outcome = client
-            .act_on_pr(&repo, 42, HEAD, action)
+        let actions = client.pr_actions(&repo, 7).await.unwrap();
+        assert_eq!(actions.merge.block, Some(block));
+        let error = act_on_pr(&client, &repo, 7, SEEN, &merge(ForgeMergeMethod::Merge))
             .await
-            .expect("merge");
-        assert_eq!(outcome.commit.as_deref(), Some("abc"));
-        assert_eq!(writes(&server).await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn each_mutation_names_the_pull_request_and_its_head() {
-        let pinned = json!({"pullRequestId": "PR_42", "expectedHeadOid": HEAD});
-        let named = json!({"pullRequestId": "PR_42"});
-        for (extra, action, field, input) in [
-            (
-                json!({"mergeStateStatus": "BLOCKED", "viewerCanEnableAutoMerge": true}),
-                ForgePrAction::EnableAutoMerge {
-                    method: Some(ForgeMergeMethod::Squash),
-                },
-                "enablePullRequestAutoMerge",
-                merged_with(pinned.clone(), &json!({"mergeMethod": "SQUASH"})),
-            ),
-            (
-                json!({"autoMergeRequest": {"mergeMethod": "MERGE"}, "viewerCanDisableAutoMerge": true}),
-                ForgePrAction::DisableAutoMerge,
-                "disablePullRequestAutoMerge",
-                named.clone(),
-            ),
-            (
-                json!({"isMergeQueueEnabled": true}),
-                ForgePrAction::JoinMergeQueue,
-                "enqueuePullRequest",
-                pinned.clone(),
-            ),
-            (
-                json!({"isMergeQueueEnabled": true, "isInMergeQueue": true}),
-                ForgePrAction::LeaveMergeQueue,
-                "dequeuePullRequest",
-                json!({"id": "PR_42"}),
-            ),
-            (
-                json!({"isDraft": true}),
-                ForgePrAction::MarkReady,
-                "markPullRequestReadyForReview",
-                named.clone(),
-            ),
-            (
-                json!({}),
-                ForgePrAction::ConvertToDraft,
-                "convertPullRequestToDraft",
-                named.clone(),
-            ),
-            (
-                json!({}),
-                ForgePrAction::Close,
-                "closePullRequest",
-                named.clone(),
-            ),
-            (
-                json!({"state": "CLOSED", "viewerCanReopen": true}),
-                ForgePrAction::Reopen,
-                "reopenPullRequest",
-                named.clone(),
-            ),
-            (
-                json!({"viewerCanUpdateBranch": true}),
-                ForgePrAction::UpdateBranch {
-                    method: ForgeUpdateMethod::Rebase,
-                },
-                "updatePullRequestBranch",
-                merged_with(pinned.clone(), &json!({"updateMethod": "REBASE"})),
-            ),
-        ] {
-            let (server, client, repo) = server(json!({}), extra).await;
-            accept(&server, field, input, json!({"clientMutationId": null})).await;
-            let outcome = client.act_on_pr(&repo, 42, HEAD, action).await;
-            assert_eq!(outcome.expect(field).action, action.kind());
-            assert_eq!(writes(&server).await.len(), 1, "{field}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_revert_reports_the_pull_request_it_opened() {
-        let (server, client, repo) = server(json!({}), json!({"state": "MERGED"})).await;
-        accept(
-            &server,
-            "revertPullRequest",
-            json!({"pullRequestId": "PR_42"}),
-            json!({"revertPullRequest": {"number": 43, "url": "https://example.test/43"}}),
-        )
-        .await;
-        let outcome = client
-            .act_on_pr(&repo, 42, HEAD, ForgePrAction::Revert)
-            .await
-            .expect("revert");
-        let opened = outcome.opened.expect("opened");
-        assert_eq!(
-            (opened.number, opened.web_url.as_str()),
-            (43, "https://example.test/43")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_stale_or_unavailable_action_sends_nothing() {
-        let merge = ForgePrAction::Merge {
-            method: ForgeMergeMethod::Merge,
-        };
-        for (what, extra, expected, action) in [
-            ("moved head", json!({}), OTHER, merge),
-            ("short head", json!({}), "9f2c1d0", ForgePrAction::Close),
-            (
-                "blocked",
-                json!({"mergeStateStatus": "BLOCKED"}),
-                HEAD,
-                merge,
-            ),
-            (
-                "method the repository forbids",
-                json!({}),
-                HEAD,
-                ForgePrAction::Merge {
-                    method: ForgeMergeMethod::Rebase,
-                },
-            ),
-            ("not merged", json!({}), HEAD, ForgePrAction::Revert),
-            ("still open", json!({}), HEAD, ForgePrAction::DeleteBranch),
-            (
-                "not queued",
-                json!({}),
-                HEAD,
-                ForgePrAction::LeaveMergeQueue,
-            ),
-            (
-                "nothing held",
-                json!({}),
-                HEAD,
-                ForgePrAction::ApproveWorkflows,
-            ),
-        ] {
-            let (server, client, repo) = server(json!({}), extra).await;
-            let result = client.act_on_pr(&repo, 42, expected, action).await;
-            assert!(
-                matches!(
-                    result,
-                    Err(ForgeError::Conflict(_) | ForgeError::InvalidRequest(_))
-                ),
-                "{what}: {result:?}"
-            );
-            assert!(writes(&server).await.is_empty(), "{what}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_branch_is_deleted_only_at_the_merged_commit_and_unused() {
-        let merged = |oid: &str| {
-            json!({
-                "state": "MERGED", "viewerCanDeleteHeadRef": true,
-                "headRef": {"target": {"oid": oid}}
-            })
-        };
-        let dependents = |rows: Value| {
-            Mock::given(method("GET"))
-                .and(path(format!("{API}/pulls")))
-                .and(query_param("base", "fix"))
-                .respond_with(ok(rows))
-        };
-
-        let (server_, client, repo) = server(json!({}), merged(HEAD)).await;
-        dependents(json!([])).mount(&server_).await;
-        accept(
-            &server_,
-            "updateRefs",
-            json!({
-                "repositoryId": "R_1",
-                "refUpdates": [{
-                    "name": "refs/heads/fix",
-                    "beforeOid": HEAD,
-                    "afterOid": "0000000000000000000000000000000000000000",
-                }],
-            }),
-            json!({"clientMutationId": null}),
-        )
-        .await;
-        client
-            .act_on_pr(&repo, 42, HEAD, ForgePrAction::DeleteBranch)
-            .await
-            .expect("deleted");
-
-        let (server_, client, repo) = server(json!({}), merged(OTHER)).await;
-        let error = client
-            .act_on_pr(&repo, 42, HEAD, ForgePrAction::DeleteBranch)
-            .await
-            .expect_err("newer commits");
-        assert!(error.to_string().contains("not deleted"), "{error}");
-        assert!(writes(&server_).await.is_empty());
-
-        let (server_, client, repo) = server(json!({}), merged(HEAD)).await;
-        dependents(json!([{"number": 50}])).mount(&server_).await;
-        let error = client
-            .act_on_pr(&repo, 42, HEAD, ForgePrAction::DeleteBranch)
-            .await
-            .expect_err("a stacked pull request");
-        assert!(error.to_string().contains("merges into fix"), "{error}");
-        assert!(writes(&server_).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn held_fork_runs_are_named_and_approved_but_not_deployments() {
-        let (server, client, repo) = server(json!({}), json!({"isCrossRepository": true})).await;
-        Mock::given(method("GET"))
-            .and(path(format!("{API}/actions/runs")))
-            .and(query_param("head_sha", HEAD))
-            .respond_with(ok(json!({"total_count": 4, "workflow_runs": [
-                {"id": 1, "name": "CI", "workflow_id": 10, "event": "pull_request",
-                 "run_number": 1, "status": "completed", "conclusion": "action_required"},
-                {"id": 2, "name": "CI", "workflow_id": 10, "event": "pull_request",
-                 "run_number": 2, "status": "completed", "conclusion": "action_required"},
-                {"id": 3, "name": "Deploy", "workflow_id": 11, "event": "pull_request",
-                 "run_number": 1, "status": "waiting", "conclusion": null},
-                {"id": 4, "name": "Lint", "workflow_id": 12, "event": "pull_request",
-                 "run_number": 1, "status": "completed", "conclusion": "success"},
-            ]})))
-            .mount(&server)
-            .await;
-        let now = client.pr_lifecycle(&repo, 42).await.expect("read");
-        assert_eq!(now.held_workflows, ["CI"]);
-        assert!(now.actions.contains(&Kind::ApproveWorkflows));
-
-        Mock::given(method("POST"))
-            .and(path(format!("{API}/actions/runs/2/approve")))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-        client
-            .act_on_pr(&repo, 42, HEAD, ForgePrAction::ApproveWorkflows)
-            .await
-            .expect("approved");
-        assert_eq!(writes(&server).await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn githubs_reason_for_a_refusal_is_kept_without_secrets() {
-        let (server, client, repo) = server(json!({}), json!({})).await;
-        Mock::given(method("POST"))
-            .and(path("/api/graphql"))
-            .and(body_string_contains("{ closePullRequest("))
-            .respond_with(ok(json!({"data": {"closePullRequest": null}, "errors": [
-                {"type": "UNPROCESSABLE", "message": "Could not close with tok-test"}
-            ]})))
-            .mount(&server)
-            .await;
-        let error = client
-            .act_on_pr(&repo, 42, HEAD, ForgePrAction::Close)
-            .await
-            .expect_err("refused");
-        assert!(matches!(&error, ForgeError::Conflict(_)), "{error:?}");
-        assert!(error.to_string().contains("Could not close"), "{error}");
-        assert!(!error.to_string().contains("tok-test"), "{error}");
-    }
-}
-
-mod gitlab {
-    use super::*;
-
-    const PROJECT: &str = "/api/v4/projects/acme%2Fwidget";
-    const LANDED: &str = "1111111111111111111111111111111111111111";
-
-    async fn server(project: Value, extra: Value) -> (MockServer, GitLabClient, ForgeRepoRef) {
-        let server = MockServer::start().await;
-        let mr = merged_with(
-            json!({
-                "iid": 42,
-                "title": "Fix the widget",
-                "state": "opened",
-                "draft": false,
-                "sha": HEAD,
-                "source_branch": "fix",
-                "target_branch": "main",
-                "source_project_id": 7,
-                "target_project_id": 7,
-                "detailed_merge_status": "mergeable",
-                "merge_when_pipeline_succeeds": false,
-                "diverged_commits_count": 0,
-                "author": {"username": "alice"},
-                "user": {"can_merge": true},
-            }),
-            &extra,
-        );
-        let project = merged_with(
-            json!({
-                "merge_method": "merge",
-                "squash_option": "default_off",
-                "merge_trains_enabled": false,
-                "permissions": {"project_access": {"access_level": 30}, "group_access": null},
-            }),
-            &project,
-        );
-        mount(
-            &server,
-            "GET",
-            &format!("{PROJECT}/merge_requests/42"),
-            ok(mr),
-        )
-        .await;
-        mount(&server, "GET", PROJECT, ok(project)).await;
-        mount(
-            &server,
-            "GET",
-            "/api/v4/user",
-            ok(json!({"username": "bob"})),
-        )
-        .await;
-        let client = GitLabClient::new(&server.uri(), "tok-test", 600).expect("client");
-        let repo = repo(ForgeKind::GitLab, &server);
-        (server, client, repo)
-    }
-
-    async fn branch(server: &MockServer, sha: &str) {
-        mount(
-            server,
-            "GET",
-            "/api/v4/projects/7/repository/branches/fix",
-            ok(json!({
-                "name": "fix", "protected": false, "default": false, "can_push": true,
-                "commit": {"id": sha}
-            })),
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn the_read_offers_only_what_works_now() {
-        for (what, project, extra, actions, block) in [
-            (
-                "ready",
-                json!({}),
-                json!({}),
-                vec![Kind::Merge, Kind::ConvertToDraft, Kind::Close],
-                None,
-            ),
-            (
-                "pipeline running",
-                json!({}),
-                json!({
-                    "detailed_merge_status": "ci_still_running",
-                    "head_pipeline": {"status": "running"}
-                }),
-                vec![Kind::EnableAutoMerge, Kind::ConvertToDraft, Kind::Close],
-                Some(ForgeMergeBlock::Checks),
-            ),
-            (
-                "pipeline failed",
-                json!({}),
-                json!({
-                    "detailed_merge_status": "ci_must_pass",
-                    "head_pipeline": {"status": "failed"}
-                }),
-                vec![Kind::ConvertToDraft, Kind::Close],
-                Some(ForgeMergeBlock::Checks),
-            ),
-            (
-                "behind",
-                json!({"merge_method": "ff"}),
-                json!({"detailed_merge_status": "need_rebase", "diverged_commits_count": 2}),
-                vec![Kind::ConvertToDraft, Kind::UpdateBranch, Kind::Close],
-                Some(ForgeMergeBlock::Behind),
-            ),
-            (
-                "draft",
-                json!({}),
-                json!({
-                    "draft": true, "title": "Draft: Fix", "detailed_merge_status": "draft_status"
-                }),
-                vec![Kind::MarkReady, Kind::Close],
-                Some(ForgeMergeBlock::Draft),
-            ),
-            (
-                "merge trains",
-                json!({"merge_trains_enabled": true}),
-                json!({}),
-                vec![Kind::JoinMergeQueue, Kind::ConvertToDraft, Kind::Close],
-                None,
-            ),
-            (
-                "someone else's, read-only",
-                json!({"permissions": {"project_access": null, "group_access": null}}),
-                json!({"user": {"can_merge": false}}),
-                vec![],
-                None,
-            ),
-            (
-                "their own, read-only",
-                json!({"permissions": {"project_access": null, "group_access": null}}),
-                json!({"user": {"can_merge": false}, "author": {"username": "bob"}}),
-                vec![Kind::ConvertToDraft, Kind::Close],
-                None,
-            ),
-        ] {
-            let (_server, client, repo) = server(project, extra).await;
-            let now = client.pr_lifecycle(&repo, 42).await.expect(what);
-            assert_eq!(now.actions, actions, "{what}");
-            assert_eq!(now.merge_blocked, block, "{what}");
-        }
-    }
-
-    #[tokio::test]
-    async fn the_methods_follow_the_projects_settings() {
-        for (project, methods) in [
-            (
-                json!({}),
-                vec![ForgeMergeMethod::Merge, ForgeMergeMethod::Squash],
-            ),
-            (
-                json!({"merge_method": "ff", "squash_option": "never"}),
-                vec![ForgeMergeMethod::Rebase],
-            ),
-            (
-                json!({"squash_option": "always"}),
-                vec![ForgeMergeMethod::Squash],
-            ),
-        ] {
-            let (_server, client, repo) = server(project, json!({})).await;
-            let now = client.pr_lifecycle(&repo, 42).await.expect("read");
-            assert_eq!(now.merge_methods, methods);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_merge_sends_the_seen_head() {
-        let (server, client, repo) = server(json!({}), json!({})).await;
-        Mock::given(method("PUT"))
-            .and(path(format!("{PROJECT}/merge_requests/42/merge")))
-            .and(body_partial_json(json!({"sha": HEAD, "squash": true})))
-            .respond_with(ok(json!({"state": "merged", "squash_commit_sha": LANDED})))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let action = ForgePrAction::Merge {
-            method: ForgeMergeMethod::Squash,
-        };
-        let outcome = client
-            .act_on_pr(&repo, 42, HEAD, action)
-            .await
-            .expect("merge");
-        assert_eq!(outcome.commit.as_deref(), Some(LANDED));
-
-        let error = client
-            .act_on_pr(&repo, 42, OTHER, action)
-            .await
-            .expect_err("stale");
+            .unwrap_err();
         assert!(matches!(error, ForgeError::Conflict(_)), "{error:?}");
-        assert_eq!(writes(&server).await.len(), 1);
-    }
-
-    /// GitLab answers 401 when the account may not merge. That is no reason
-    /// to throw the token away.
-    #[tokio::test]
-    async fn a_refused_merge_is_not_a_rejected_token() {
-        let (server, client, repo) = server(json!({}), json!({})).await;
-        mount(
-            &server,
-            "PUT",
-            &format!("{PROJECT}/merge_requests/42/merge"),
-            ResponseTemplate::new(401).set_body_json(json!({"message": "401 Unauthorized"})),
-        )
-        .await;
-        let action = ForgePrAction::Merge {
-            method: ForgeMergeMethod::Merge,
-        };
-        let error = client
-            .act_on_pr(&repo, 42, HEAD, action)
-            .await
-            .expect_err("refused");
-        assert!(matches!(error, ForgeError::Forbidden { .. }), "{error:?}");
-    }
-
-    #[tokio::test]
-    async fn a_queued_merge_request_leaves_the_train() {
-        let (server, client, repo) = server(
-            json!({"merge_trains_enabled": true}),
-            json!({"merge_when_pipeline_succeeds": true}),
-        )
-        .await;
-        mount(
-            &server,
-            "GET",
-            &format!("{PROJECT}/merge_trains/merge_requests/42"),
-            ok(json!({"id": 1, "status": "fresh"})),
-        )
-        .await;
-        Mock::given(method("POST"))
-            .and(path(format!(
-                "{PROJECT}/merge_requests/42/cancel_merge_when_pipeline_succeeds"
-            )))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let now = client.pr_lifecycle(&repo, 42).await.expect("read");
-        assert!(now.merge_queue.is_some_and(|queue| queue.queued));
-        assert!(now.auto_merge.is_none());
-        client
-            .act_on_pr(&repo, 42, HEAD, ForgePrAction::LeaveMergeQueue)
-            .await
-            .expect("left");
-    }
-
-    #[tokio::test]
-    async fn a_draft_is_marked_ready_by_its_title() {
-        let (server, client, repo) =
-            server(json!({}), json!({"draft": true, "title": "Draft: Fix"})).await;
-        Mock::given(method("PUT"))
-            .and(path(format!("{PROJECT}/merge_requests/42")))
-            .and(body_partial_json(json!({"title": "Fix"})))
-            .respond_with(ok(json!({"draft": false})))
-            .expect(1)
-            .mount(&server)
-            .await;
-        client
-            .act_on_pr(&repo, 42, HEAD, ForgePrAction::MarkReady)
-            .await
-            .expect("ready");
-    }
-
-    #[tokio::test]
-    async fn a_merged_branch_is_deleted_only_at_its_own_head() {
-        for (sha, deleted) in [(HEAD, true), (OTHER, false)] {
-            let (server, client, repo) = server(json!({}), json!({"state": "merged"})).await;
-            branch(&server, sha).await;
-            mount(
-                &server,
-                "GET",
-                "/api/v4/projects/7/merge_requests",
-                ok(json!([])),
-            )
-            .await;
-            mount(
-                &server,
-                "DELETE",
-                "/api/v4/projects/7/repository/branches/fix",
-                ResponseTemplate::new(204),
-            )
-            .await;
-            let result = client
-                .act_on_pr(&repo, 42, HEAD, ForgePrAction::DeleteBranch)
-                .await;
-            assert_eq!(result.is_ok(), deleted, "{result:?}");
-            assert_eq!(writes(&server).await.len(), usize::from(deleted));
-        }
-    }
-
-    /// A revert GitLab cannot do leaves no branch behind.
-    #[tokio::test]
-    async fn a_failed_revert_removes_the_branch_it_made() {
-        for works in [true, false] {
-            let (server, client, repo) = server(
-                json!({}),
-                json!({"state": "merged", "merge_commit_sha": LANDED}),
-            )
-            .await;
-            mount(
-                &server,
-                "POST",
-                &format!("{PROJECT}/repository/branches"),
-                ResponseTemplate::new(201).set_body_json(json!({"name": "revert-11111111"})),
-            )
-            .await;
-            mount(
-                &server,
-                "POST",
-                &format!("{PROJECT}/repository/commits/{LANDED}/revert"),
-                if works {
-                    ResponseTemplate::new(201).set_body_json(json!({"id": OTHER}))
-                } else {
-                    ResponseTemplate::new(400).set_body_json(
-                        json!({"message": "Sorry, we cannot revert this commit automatically."}),
-                    )
-                },
-            )
-            .await;
-            mount(
-                &server,
-                "POST",
-                &format!("{PROJECT}/merge_requests"),
-                ResponseTemplate::new(201)
-                    .set_body_json(json!({"iid": 43, "web_url": "https://example.test/43"})),
-            )
-            .await;
-            mount(
-                &server,
-                "DELETE",
-                "/api/v4/projects/7/repository/branches/revert-11111111",
-                ResponseTemplate::new(204),
-            )
-            .await;
-            let result = client
-                .act_on_pr(&repo, 42, HEAD, ForgePrAction::Revert)
-                .await;
-            let deletions = writes(&server)
-                .await
-                .iter()
-                .filter(|request| request.method.as_str() == "DELETE")
-                .count();
-            if works {
-                let opened = result.expect("revert").opened.expect("opened");
-                assert_eq!(opened.number, 43);
-                assert_eq!(deletions, 0);
-            } else {
-                let error = result.expect_err("refused");
-                assert!(error.to_string().contains("nothing was changed"), "{error}");
-                assert_eq!(deletions, 1);
-            }
-        }
-    }
-}
-
-mod gitea {
-    use super::*;
-
-    const API: &str = "/api/v1/repos/acme/widget";
-    const BASE_SHA: &str = "2222222222222222222222222222222222222222";
-
-    /// A server with PR #42, its timeline and the head commit's status.
-    async fn server(
-        extra: Value,
-        timeline: Value,
-        status: Value,
-    ) -> (MockServer, GiteaClient, ForgeRepoRef) {
-        let server = MockServer::start().await;
-        let pull = merged_with(
-            json!({
-                "number": 42,
-                "title": "Fix the widget",
-                "state": "open",
-                "merged": false,
-                "draft": false,
-                "mergeable": true,
-                "merge_base": BASE_SHA,
-                "user": {"login": "alice"},
-                "head": {"ref": "fix/it", "sha": HEAD, "repo": {
-                    "full_name": "acme/widget", "default_branch": "main"
-                }},
-                "base": {"ref": "main", "sha": BASE_SHA},
-            }),
-            &extra,
-        );
-        mount(&server, "GET", &format!("{API}/pulls/42"), ok(pull)).await;
-        mount(
-            &server,
-            "GET",
-            API,
-            ok(json!({
-                "permissions": {"push": true},
-                "allow_merge_commits": true,
-                "allow_squash_merge": true,
-                "allow_rebase": false,
-                "allow_rebase_update": true,
-                "default_merge_style": "squash",
-            })),
-        )
-        .await;
-        mount(
-            &server,
-            "GET",
-            &format!("{API}/issues/42/timeline"),
-            ok(timeline),
-        )
-        .await;
-        mount(
-            &server,
-            "GET",
-            &format!("{API}/commits/{HEAD}/status"),
-            ok(status),
-        )
-        .await;
-        let client =
-            GiteaClient::new(ForgeKind::Gitea, &server.uri(), "tok-test", 600).expect("client");
-        let repo = repo(ForgeKind::Gitea, &server);
-        (server, client, repo)
-    }
-
-    fn done() -> Value {
-        json!({"state": "success", "total_count": 1})
-    }
-
-    #[tokio::test]
-    async fn the_read_offers_only_what_works_now() {
-        let pending = json!({"state": "pending", "total_count": 1});
-        for (what, extra, timeline, status, actions, block) in [
-            (
-                "ready",
-                json!({}),
-                json!([]),
-                done(),
-                vec![Kind::Merge, Kind::ConvertToDraft, Kind::Close],
-                None,
-            ),
-            (
-                "checks running",
-                json!({}),
-                json!([]),
-                pending.clone(),
-                vec![
-                    Kind::Merge,
-                    Kind::EnableAutoMerge,
-                    Kind::ConvertToDraft,
-                    Kind::Close,
-                ],
-                None,
-            ),
-            (
-                "scheduled",
-                json!({}),
-                json!([
-                    {"type": "pull_scheduled_merge"}, {"type": "pull_cancel_scheduled_merge"},
-                    {"type": "pull_scheduled_merge"}, {"type": "comment"}
-                ]),
-                pending,
-                vec![Kind::DisableAutoMerge, Kind::ConvertToDraft, Kind::Close],
-                None,
-            ),
-            (
-                "draft",
-                json!({"draft": true, "title": "WIP: Fix", "mergeable": false}),
-                json!([]),
-                done(),
-                vec![Kind::MarkReady, Kind::Close],
-                Some(ForgeMergeBlock::Draft),
-            ),
-            (
-                "behind",
-                json!({"merge_base": OTHER}),
-                json!([]),
-                done(),
-                vec![
-                    Kind::Merge,
-                    Kind::ConvertToDraft,
-                    Kind::Close,
-                    Kind::UpdateBranch,
-                ],
-                None,
-            ),
-        ] {
-            let (_server, client, repo) = server(extra, timeline, status).await;
-            let now = client.pr_lifecycle(&repo, 42).await.expect(what);
-            assert_eq!(now.actions, actions, "{what}");
-            assert_eq!(now.merge_blocked, block, "{what}");
-            assert_eq!(now.default_merge_method, Some(ForgeMergeMethod::Squash));
-        }
-    }
-
-    #[tokio::test]
-    async fn a_merge_never_forces_and_a_refusal_changes_nothing() {
-        let (server, client, repo) = server(json!({}), json!([]), done()).await;
-        mount(
-            &server,
-            "POST",
-            &format!("{API}/pulls/42/merge"),
-            ResponseTemplate::new(405)
-                .set_body_json(json!({"message": "Does not have enough approvals"})),
-        )
-        .await;
-        let action = ForgePrAction::Merge {
-            method: ForgeMergeMethod::Squash,
-        };
-        let error = client
-            .act_on_pr(&repo, 42, HEAD, action)
-            .await
-            .expect_err("refused");
-        assert!(matches!(&error, ForgeError::Conflict(_)), "{error:?}");
-        assert!(error.to_string().contains("enough approvals"), "{error}");
-        let sent = writes(&server).await;
-        let body: Value = serde_json::from_slice(&sent[0].body).expect("json");
-        assert_eq!(body, json!({"Do": "squash", "head_commit_id": HEAD}));
-    }
-
-    #[tokio::test]
-    async fn auto_merge_is_scheduled_and_cancelled() {
-        let pending = json!({"state": "pending", "total_count": 2});
-        let (server_, client, repo) = server(json!({}), json!([]), pending.clone()).await;
-        Mock::given(method("POST"))
-            .and(path(format!("{API}/pulls/42/merge")))
-            .and(body_partial_json(json!({
-                "Do": "merge", "head_commit_id": HEAD, "merge_when_checks_succeed": true
-            })))
-            .respond_with(ResponseTemplate::new(201))
-            .expect(1)
-            .mount(&server_)
-            .await;
-        let action = ForgePrAction::EnableAutoMerge {
-            method: Some(ForgeMergeMethod::Merge),
-        };
-        client
-            .act_on_pr(&repo, 42, HEAD, action)
-            .await
-            .expect("scheduled");
-
-        let (server_, client, repo) = server(
-            json!({}),
-            json!([{"type": "pull_scheduled_merge"}]),
-            pending,
-        )
-        .await;
-        Mock::given(method("DELETE"))
-            .and(path(format!("{API}/pulls/42/merge")))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(1)
-            .mount(&server_)
-            .await;
-        client
-            .act_on_pr(&repo, 42, HEAD, ForgePrAction::DisableAutoMerge)
-            .await
-            .expect("cancelled");
-    }
-
-    #[tokio::test]
-    async fn the_branch_is_updated_with_the_chosen_method() {
-        let (server, client, repo) = server(json!({"merge_base": OTHER}), json!([]), done()).await;
-        Mock::given(method("POST"))
-            .and(path(format!("{API}/pulls/42/update")))
-            .and(query_param("style", "rebase"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let action = ForgePrAction::UpdateBranch {
-            method: ForgeUpdateMethod::Rebase,
-        };
-        client
-            .act_on_pr(&repo, 42, HEAD, action)
-            .await
-            .expect("updated");
-    }
-
-    #[tokio::test]
-    async fn a_merged_branch_is_deleted_unless_another_pull_request_needs_it() {
-        for (dependents, deleted) in [
-            (json!([]), true),
-            (json!([{"base": {"ref": "fix/it"}}]), false),
-        ] {
-            let (server, client, repo) = server(
-                json!({"state": "closed", "merged": true}),
-                json!([]),
-                done(),
-            )
-            .await;
-            let branch = format!("{API}/branches/fix/it");
-            mount(
-                &server,
-                "GET",
-                &branch,
-                ok(json!({
-                    "protected": false, "user_can_push": true, "commit": {"id": HEAD}
-                })),
-            )
-            .await;
-            mount(&server, "GET", &format!("{API}/pulls"), ok(dependents)).await;
-            mount(&server, "DELETE", &branch, ResponseTemplate::new(204)).await;
-            let now = client.pr_lifecycle(&repo, 42).await.expect("read");
-            assert_eq!(now.actions, [Kind::DeleteBranch]);
-            let result = client
-                .act_on_pr(&repo, 42, HEAD, ForgePrAction::DeleteBranch)
-                .await;
-            assert_eq!(result.is_ok(), deleted, "{result:?}");
-            assert_eq!(writes(&server).await.len(), usize::from(deleted));
-        }
+        assert_eq!(writes(&server).await, Vec::new(), "{block:?}");
     }
 }
 
 #[tokio::test]
-async fn a_forge_without_actions_says_so_and_sends_nothing() {
-    let client = rein_forge::BitbucketClient::new("https://bitbucket.org", "tok-test", None, 600)
-        .expect("client");
-    let repo = ForgeRepoRef {
-        forge: ForgeKind::Bitbucket,
-        base_url: "https://bitbucket.org".into(),
-        owner: "acme".into(),
+async fn github_offers_only_the_methods_repository_and_rules_allow() {
+    let mut repository = github_repository();
+    repository["allow_rebase_merge"] = json!(false);
+    let (server, client) = github(
+        github_pr(SEEN, json!({})),
+        repository.clone(),
+        json!([{"type": "required_linear_history"}]),
+    )
+    .await;
+    let target = repo(ForgeKind::GitHub, &server);
+    let actions = client.pr_actions(&target, 7).await.unwrap();
+    assert_eq!(actions.merge_methods, vec![ForgeMergeMethod::Squash]);
+    let error = act_on_pr(&client, &target, 7, SEEN, &merge(ForgeMergeMethod::Merge))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("merge method"), "{error}");
+
+    let (server, client) = github(
+        github_pr(SEEN, json!({})),
+        repository,
+        json!([
+            {"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge"]}},
+            {"type": "merge_queue"}
+        ]),
+    )
+    .await;
+    let actions = client
+        .pr_actions(&repo(ForgeKind::GitHub, &server), 7)
+        .await
+        .unwrap();
+    assert_eq!(actions.merge_methods, vec![ForgeMergeMethod::Merge]);
+    assert_eq!(actions.merge.block, Some(ForgeActionBlock::MergeQueue));
+}
+
+#[tokio::test]
+async fn github_permissions_and_scopes_decide_the_actions() {
+    let mut reader = github_repository();
+    reader["permissions"] = json!({"admin": false, "push": false, "pull": true});
+    let (server, client) = github(github_pr(SEEN, json!({})), reader, json!([])).await;
+    let actions = client
+        .pr_actions(&repo(ForgeKind::GitHub, &server), 7)
+        .await
+        .unwrap();
+    assert_eq!(actions.merge.block, Some(ForgeActionBlock::NotPermitted));
+    assert_eq!(actions.close.block, Some(ForgeActionBlock::NotPermitted));
+    assert!(actions.approve.available, "a reader may review");
+
+    let own = github_pr(SEEN, json!({"user": {"login": "bob"}}));
+    let (server, client) = github(own, github_repository(), json!([])).await;
+    let actions = client
+        .pr_actions(&repo(ForgeKind::GitHub, &server), 7)
+        .await
+        .unwrap();
+    assert_eq!(
+        actions.approve.block,
+        Some(ForgeActionBlock::OwnPullRequest)
+    );
+    assert!(actions.merge.available && actions.close.available);
+
+    // A classic token names its scopes on every answer.
+    let server = MockServer::start().await;
+    on(
+        &server,
+        "GET",
+        &format!("{GITHUB}/pulls/7"),
+        github_pr(SEEN, json!({})),
+    )
+    .await;
+    on(
+        &server,
+        "GET",
+        &format!("{GITHUB}/pulls/7/reviews"),
+        json!([]),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(GITHUB))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-oauth-scopes", "public_repo, read:user")
+                .set_body_json(github_repository()),
+        )
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "fixture-token", 600).unwrap();
+    let actions = client
+        .pr_actions(&repo(ForgeKind::GitHub, &server), 7)
+        .await
+        .unwrap();
+    for support in [actions.merge, actions.approve, actions.close] {
+        assert_eq!(support.block, Some(ForgeActionBlock::TokenScope));
+    }
+}
+
+#[tokio::test]
+async fn github_reviews_close_ready_and_threads() {
+    let (server, client) = github(
+        github_pr(SEEN, json!({"draft": true})),
+        github_repository(),
+        json!([]),
+    )
+    .await;
+    let target = repo(ForgeKind::GitHub, &server);
+    on(
+        &server,
+        "POST",
+        &format!("{GITHUB}/pulls/7/reviews"),
+        json!({"id": 1}),
+    )
+    .await;
+    on(&server, "PATCH", &format!("{GITHUB}/pulls/7"), json!({})).await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .and(body_partial_json(json!({"variables": {"number": 7}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": [{
+                    "id": "PRRT_1", "isResolved": false, "isOutdated": false,
+                    "path": "src/lib.rs", "line": 1, "originalLine": 1, "diffSide": "RIGHT",
+                    "comments": {"pageInfo": {"hasNextPage": false}, "nodes": [{
+                        "id": "PRRC_1", "databaseId": 1, "body": "hm",
+                        "createdAt": "2026-01-01T00:00:00Z", "updatedAt": null, "url": "https://x",
+                        "author": {"__typename": "User", "login": "bob"}, "replyTo": null
+                    }]}
+                }]
+            }}}}
+        })))
+        .mount(&server)
+        .await;
+    on(&server, "POST", "/api/graphql", json!({"data": {}})).await;
+
+    let blank = act_on_pr(
+        &client,
+        &target,
+        7,
+        SEEN,
+        &review(ForgeReviewVerdict::RequestChanges, "  "),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(blank, ForgeError::InvalidRequest(_)), "{blank:?}");
+
+    for action in [
+        review(ForgeReviewVerdict::RequestChanges, "Add a test."),
+        ForgePrAction::Close,
+        ForgePrAction::MarkReady,
+        ForgePrAction::ResolveThread {
+            thread_id: "PRRT_1".into(),
+            resolved: false,
+        },
+    ] {
+        act_on_pr(&client, &target, 7, SEEN, &action).await.unwrap();
+    }
+    let foreign = act_on_pr(
+        &client,
+        &target,
+        7,
+        SEEN,
+        &ForgePrAction::ResolveThread {
+            thread_id: "PRRT_of_another_pr".into(),
+            resolved: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(foreign, ForgeError::NotFound(_)), "{foreign:?}");
+
+    let sent = writes(&server).await;
+    assert_eq!(
+        sent[0].2,
+        json!({"commit_id": SEEN, "event": "REQUEST_CHANGES", "body": "Add a test."})
+    );
+    assert_eq!(sent[1].0, "PATCH");
+    assert_eq!(sent[1].2, json!({"state": "closed"}));
+    let mutations: Vec<_> = sent
+        .iter()
+        .filter(|(.., body)| {
+            body["query"]
+                .as_str()
+                .is_some_and(|query| query.starts_with("mutation"))
+        })
+        .map(|(.., body)| body.clone())
+        .collect();
+    assert_eq!(mutations.len(), 2, "the foreign thread sent none");
+    assert!(
+        mutations[0]["query"]
+            .as_str()
+            .unwrap()
+            .contains("markPullRequestReadyForReview")
+    );
+    assert_eq!(mutations[0]["variables"], json!({"id": "PR_node"}));
+    assert!(
+        mutations[1]["query"]
+            .as_str()
+            .unwrap()
+            .contains("unresolveReviewThread")
+    );
+    assert_eq!(mutations[1]["variables"], json!({"id": "PRRT_1"}));
+}
+
+#[tokio::test]
+async fn a_closed_github_draft_reads_as_closed() {
+    let (server, client) = github(
+        github_pr(SEEN, json!({"draft": true, "state": "closed"})),
+        github_repository(),
+        json!([]),
+    )
+    .await;
+    let target = repo(ForgeKind::GitHub, &server);
+    let pr = client.get_pr(&target, 7).await.unwrap();
+    assert_eq!(pr.summary.state, ForgePrState::Closed);
+    let actions = client.pr_actions(&target, 7).await.unwrap();
+    assert!(actions.reopen.available && !actions.mark_ready.available);
+}
+
+// ---------------------------------------------------------------------------
+// GitLab
+// ---------------------------------------------------------------------------
+
+const GITLAB: &str = "/api/v4/projects/acme%2Fwidget";
+
+fn gitlab_mr(sha: &str, change: Value) -> Value {
+    let mut mr = json!({
+        "iid": 7,
+        "title": "Draft: Fix the widget",
+        "state": "opened",
+        "draft": false,
+        "author": {"id": 1, "username": "alice"},
+        "source_branch": "alice/fix",
+        "target_branch": "main",
+        "source_project_id": 5,
+        "target_project_id": 5,
+        "sha": sha,
+        "detailed_merge_status": "mergeable",
+        "user": {"can_merge": true},
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-02T00:00:00Z",
+        "web_url": "https://gitlab.com/acme/widget/-/merge_requests/7"
+    });
+    for (key, value) in change.as_object().unwrap() {
+        mr[key] = value.clone();
+    }
+    mr
+}
+
+async fn gitlab(mr: Value) -> (MockServer, GitLabClient) {
+    let server = MockServer::start().await;
+    on(&server, "GET", &format!("{GITLAB}/merge_requests/7"), mr).await;
+    on(
+        &server,
+        "GET",
+        GITLAB,
+        json!({
+            "merge_method": "ff",
+            "squash_option": "default_on",
+            "permissions": {"project_access": {"access_level": 30}, "group_access": null}
+        }),
+    )
+    .await;
+    on(
+        &server,
+        "GET",
+        "/api/v4/user",
+        json!({"id": 2, "username": "bob"}),
+    )
+    .await;
+    let client = GitLabClient::new(&server.uri(), "fixture-token", 600).unwrap();
+    (server, client)
+}
+
+#[tokio::test]
+async fn gitlab_pins_the_merge_and_the_approval() {
+    let (server, client) = gitlab(gitlab_mr(SEEN, json!({}))).await;
+    let target = repo(ForgeKind::GitLab, &server);
+    let actions = client.pr_actions(&target, 7).await.unwrap();
+    assert_eq!(
+        actions.merge_methods,
+        vec![ForgeMergeMethod::Squash, ForgeMergeMethod::FastForward]
+    );
+    assert_eq!(
+        actions.request_changes.block,
+        Some(ForgeActionBlock::Unsupported)
+    );
+    let mr = format!("{GITLAB}/merge_requests/7");
+    on(&server, "PUT", &format!("{mr}/merge"), json!({})).await;
+    on(&server, "POST", &format!("{mr}/approve"), json!({})).await;
+    on(&server, "PUT", &mr, json!({})).await;
+    on(&server, "PUT", &format!("{mr}/discussions/ab12"), json!({})).await;
+
+    act_on_pr(&client, &target, 7, SEEN, &merge(ForgeMergeMethod::Squash))
+        .await
+        .unwrap();
+    // The verdict counts although its note finds no endpoint here.
+    let approved = act_on_pr(
+        &client,
+        &target,
+        7,
+        SEEN,
+        &review(ForgeReviewVerdict::Approve, "Nice."),
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved.notice, Some(ForgePrNotice::CommentNotPosted));
+    act_on_pr(&client, &target, 7, SEEN, &ForgePrAction::MarkReady)
+        .await
+        .unwrap();
+    act_on_pr(
+        &client,
+        &target,
+        7,
+        SEEN,
+        &ForgePrAction::ResolveThread {
+            thread_id: "ab12".into(),
+            resolved: true,
+        },
+    )
+    .await
+    .unwrap();
+    let bodies: Vec<_> = writes(&server)
+        .await
+        .into_iter()
+        .filter(|(_, path, _)| !path.ends_with("/notes"))
+        .map(|(.., body)| body)
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            json!({"sha": SEEN, "squash": true}),
+            json!({"sha": SEEN}),
+            json!({"title": "Fix the widget"}),
+            json!({"resolved": true}),
+        ]
+    );
+    let escape = act_on_pr(
+        &client,
+        &target,
+        7,
+        SEEN,
+        &ForgePrAction::ResolveThread {
+            thread_id: "../../7/merge".into(),
+            resolved: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(escape, ForgeError::InvalidRequest(_)),
+        "{escape:?}"
+    );
+}
+
+#[tokio::test]
+async fn gitlab_refuses_a_head_that_moved() {
+    let (server, client) = gitlab(gitlab_mr(MOVED, json!({}))).await;
+    refuses_a_moved_head(&client, &repo(ForgeKind::GitLab, &server), &server).await;
+}
+
+#[tokio::test]
+async fn gitlab_statuses_become_reasons_and_a_refused_merge_is_a_permission() {
+    for (status, block) in [
+        ("ci_must_pass", ForgeActionBlock::RequiredChecks),
+        ("not_approved", ForgeActionBlock::Rules),
+        ("need_rebase", ForgeActionBlock::Behind),
+        ("conflict", ForgeActionBlock::Conflicts),
+        ("checking", ForgeActionBlock::Checking),
+        ("something_newer", ForgeActionBlock::NotMergeable),
+    ] {
+        let (server, client) =
+            gitlab(gitlab_mr(SEEN, json!({"detailed_merge_status": status}))).await;
+        let actions = client
+            .pr_actions(&repo(ForgeKind::GitLab, &server), 7)
+            .await
+            .unwrap();
+        assert_eq!(actions.merge.block, Some(block), "{status}");
+    }
+
+    // GitLab says 401 for "you may not", which must not read as a bad token.
+    let (server, client) = gitlab(gitlab_mr(SEEN, json!({}))).await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({"message": "401"})))
+        .mount(&server)
+        .await;
+    let error = act_on_pr(
+        &client,
+        &repo(ForgeKind::GitLab, &server),
+        7,
+        SEEN,
+        &merge(ForgeMergeMethod::Squash),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ForgeError::Forbidden { .. }), "{error:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Gitea and Forgejo
+// ---------------------------------------------------------------------------
+
+const GITEA: &str = "/api/v1/repos/acme/widget";
+
+async fn gitea(sha: &str, change: Value) -> (MockServer, GiteaClient) {
+    let server = MockServer::start().await;
+    let mut pr = json!({
+        "number": 7,
+        "title": "WIP: Fix the widget",
+        "state": "open",
+        "draft": false,
+        "mergeable": true,
+        "user": {"login": "alice"},
+        "head": {"ref": "alice/fix", "sha": sha, "repo": {"full_name": "alice/widget"}},
+        "base": {"ref": "main", "sha": "bbbb"},
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-02T00:00:00Z",
+        "html_url": "https://forge.test/acme/widget/pulls/7"
+    });
+    for (key, value) in change.as_object().unwrap() {
+        pr[key] = value.clone();
+    }
+    on(&server, "GET", &format!("{GITEA}/pulls/7"), pr).await;
+    on(
+        &server,
+        "GET",
+        GITEA,
+        json!({
+            "allow_merge_commits": true,
+            "allow_squash_merge": false,
+            "allow_rebase": true,
+            "allow_rebase_explicit": true,
+            "default_merge_style": "rebase",
+            "permissions": {"admin": false, "push": true, "pull": true}
+        }),
+    )
+    .await;
+    on(&server, "GET", "/api/v1/user", json!({"login": "bob"})).await;
+    on(
+        &server,
+        "GET",
+        &format!("{GITEA}/pulls/7/reviews"),
+        json!([{"user": {"login": "bob"}, "state": "APPROVED", "commit_id": SEEN}]),
+    )
+    .await;
+    let client = GiteaClient::new(ForgeKind::Forgejo, &server.uri(), "token", 600).unwrap();
+    (server, client)
+}
+
+#[tokio::test]
+async fn gitea_pins_the_merge_and_names_its_styles() {
+    let (server, client) = gitea(SEEN, json!({})).await;
+    let target = repo(ForgeKind::Forgejo, &server);
+    let actions = client.pr_actions(&target, 7).await.unwrap();
+    assert_eq!(
+        actions.merge_methods,
+        vec![
+            ForgeMergeMethod::Rebase,
+            ForgeMergeMethod::Merge,
+            ForgeMergeMethod::RebaseMerge
+        ],
+        "the repository's default comes first"
+    );
+    assert_eq!(actions.head_repo.as_deref(), Some("alice/widget"));
+    assert!(actions.start.available, "a fork has a ref on this forge");
+    assert_eq!(
+        actions.approve.block,
+        Some(ForgeActionBlock::AlreadyApproved)
+    );
+    assert_eq!(
+        actions.resolve_threads.block,
+        Some(ForgeActionBlock::Unsupported)
+    );
+    on(
+        &server,
+        "POST",
+        &format!("{GITEA}/pulls/7/merge"),
+        json!({}),
+    )
+    .await;
+    on(&server, "PATCH", &format!("{GITEA}/pulls/7"), json!({})).await;
+    act_on_pr(
+        &client,
+        &target,
+        7,
+        SEEN,
+        &merge(ForgeMergeMethod::RebaseMerge),
+    )
+    .await
+    .unwrap();
+    act_on_pr(&client, &target, 7, SEEN, &ForgePrAction::MarkReady)
+        .await
+        .unwrap();
+    let bodies: Vec<_> = writes(&server)
+        .await
+        .into_iter()
+        .map(|(.., body)| body)
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            json!({"Do": "rebase-merge", "head_commit_id": SEEN}),
+            json!({"title": "Fix the widget"}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn gitea_refuses_a_head_that_moved_and_an_unmergeable_request() {
+    let (server, client) = gitea(MOVED, json!({})).await;
+    refuses_a_moved_head(&client, &repo(ForgeKind::Forgejo, &server), &server).await;
+
+    let (server, client) = gitea(SEEN, json!({})).await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(405).set_body_json(json!({"message": "Not enough approvals"})),
+        )
+        .mount(&server)
+        .await;
+    let error = act_on_pr(
+        &client,
+        &repo(ForgeKind::Forgejo, &server),
+        7,
+        SEEN,
+        &merge(ForgeMergeMethod::Merge),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, ForgeError::Conflict(message) if message == "Not enough approvals"),
+        "{error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Bitbucket Cloud
+// ---------------------------------------------------------------------------
+
+const BITBUCKET: &str = "/2.0/repositories/acme/widget";
+
+async fn bitbucket(sha: &str, change: Value) -> (MockServer, BitbucketClient) {
+    let server = MockServer::start().await;
+    let mut pr: Value =
+        serde_json::from_str(include_str!("fixtures/bitbucket_pr_42.json")).unwrap();
+    pr["id"] = json!(7);
+    pr["source"]["commit"]["hash"] = json!(sha);
+    for (key, value) in change.as_object().unwrap() {
+        pr[key] = value.clone();
+    }
+    on(&server, "GET", &format!("{BITBUCKET}/pullrequests/7"), pr).await;
+    on(
+        &server,
+        "GET",
+        &format!("{BITBUCKET}/refs/branches/main"),
+        json!({
+            "name": "main",
+            "merge_strategies": ["merge_commit", "squash", "squash_fast_forward"],
+            "default_merge_strategy": "squash"
+        }),
+    )
+    .await;
+    on(&server, "GET", "/2.0/user", json!({"uuid": "{carol-uuid}"})).await;
+    let client = BitbucketClient::new(&server.uri(), "token", None, 600).unwrap();
+    (server, client)
+}
+
+#[tokio::test]
+async fn bitbucket_reads_the_head_before_every_write() {
+    // Bitbucket abbreviates commits.
+    let short = &SEEN[..12];
+    let (server, client) = bitbucket(short, json!({"draft": true})).await;
+    let target = repo(ForgeKind::Bitbucket, &server);
+    let actions = client.pr_actions(&target, 7).await.unwrap();
+    assert_eq!(
+        actions.merge_methods,
+        vec![ForgeMergeMethod::Squash, ForgeMergeMethod::Merge]
+    );
+    assert_eq!(
+        actions.approve.block,
+        Some(ForgeActionBlock::AlreadyApproved)
+    );
+    assert_eq!(
+        actions.reopen.block,
+        Some(ForgeActionBlock::Unsupported),
+        "declining is final, which is said before it happens"
+    );
+    let pr = format!("{BITBUCKET}/pullrequests/7");
+    on(&server, "PUT", &pr, json!({})).await;
+    on(&server, "POST", &format!("{pr}/request-changes"), json!({})).await;
+    on(&server, "POST", &format!("{pr}/decline"), json!({})).await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("{pr}/comments/11/resolve")))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    for action in [
+        ForgePrAction::MarkReady,
+        review(ForgeReviewVerdict::RequestChanges, "Add a test."),
+        ForgePrAction::Close,
+        ForgePrAction::ResolveThread {
+            thread_id: "11".into(),
+            resolved: false,
+        },
+    ] {
+        act_on_pr(&client, &target, 7, short, &action)
+            .await
+            .unwrap();
+    }
+    let sent = writes(&server).await;
+    assert_eq!(sent[0].2["draft"], json!(false));
+    assert_eq!(
+        sent[0].2["reviewers"],
+        json!([{"uuid": "{bob-uuid}"}]),
+        "a PUT must not drop the reviewers"
+    );
+    assert_eq!(sent[1].1, format!("{pr}/request-changes"));
+    assert_eq!(sent[2].1, format!("{pr}/comments"));
+    assert_eq!(sent[3].1, format!("{pr}/decline"));
+    assert_eq!(sent[4].0, "DELETE");
+}
+
+#[tokio::test]
+async fn bitbucket_merges_and_says_when_it_is_still_merging() {
+    let (server, client) = bitbucket(SEEN, json!({})).await;
+    let target = repo(ForgeKind::Bitbucket, &server);
+    on(
+        &server,
+        "POST",
+        &format!("{BITBUCKET}/pullrequests/7/merge"),
+        json!({}),
+    )
+    .await;
+    let acted = act_on_pr(&client, &target, 7, SEEN, &merge(ForgeMergeMethod::Squash))
+        .await
+        .unwrap();
+    assert_eq!(acted.notice, Some(ForgePrNotice::StillMerging));
+    assert_eq!(
+        writes(&server).await[0].2,
+        json!({"type": "pullrequest", "merge_strategy": "squash", "close_source_branch": true})
+    );
+}
+
+#[tokio::test]
+async fn bitbucket_refuses_a_head_that_moved_and_cannot_start_on_a_fork() {
+    let (server, client) = bitbucket(MOVED, json!({})).await;
+    refuses_a_moved_head(&client, &repo(ForgeKind::Bitbucket, &server), &server).await;
+
+    let fork = json!({"source": {
+        "branch": {"name": "main"},
+        "commit": {"hash": SEEN},
+        "repository": {"full_name": "alice/widget"}
+    }});
+    let (server, client) = bitbucket(SEEN, fork).await;
+    let actions = client
+        .pr_actions(&repo(ForgeKind::Bitbucket, &server), 7)
+        .await
+        .unwrap();
+    assert_eq!(actions.start.block, Some(ForgeActionBlock::Unsupported));
+}
+
+// ---------------------------------------------------------------------------
+// Azure DevOps
+// ---------------------------------------------------------------------------
+
+const AZURE: &str = "/acme/platform/_apis/git/repositories/widget/pullrequests/7";
+
+async fn azure(sha: &str, change: Value, policies: Value) -> (MockServer, AzureDevOpsClient) {
+    let server = MockServer::start().await;
+    let mut pr: Value = serde_json::from_str(include_str!("fixtures/azure_pr_7.json")).unwrap();
+    pr["lastMergeSourceCommit"]["commitId"] = json!(sha);
+    for (key, value) in change.as_object().unwrap() {
+        pr[key] = value.clone();
+    }
+    on(&server, "GET", AZURE, pr).await;
+    on(
+        &server,
+        "GET",
+        "/acme/platform/_apis/policy/evaluations",
+        json!({"value": policies}),
+    )
+    .await;
+    on(
+        &server,
+        "GET",
+        "/acme/_apis/connectionData",
+        json!({"authenticatedUser": {"id": "bob-guid"}}),
+    )
+    .await;
+    let client =
+        AzureDevOpsClient::new(&format!("{}/acme", server.uri()), "fixture-pat", 600).unwrap();
+    (server, client)
+}
+
+fn azure_repo(server: &MockServer) -> ForgeRepoRef {
+    ForgeRepoRef {
+        forge: ForgeKind::AzureDevOps,
+        base_url: format!("{}/acme", server.uri()),
+        owner: "platform".into(),
         repo: "widget".into(),
-    };
-    assert!(matches!(
-        client.pr_lifecycle(&repo, 1).await,
-        Err(ForgeError::Unsupported(_))
-    ));
-    assert!(matches!(
-        client.act_on_pr(&repo, 1, HEAD, ForgePrAction::Close).await,
-        Err(ForgeError::Unsupported(_))
-    ));
+    }
+}
+
+fn azure_policy(status: &str, type_id: &str, settings: Value) -> Value {
+    json!({
+        "status": status,
+        "configuration": {"isBlocking": true, "type": {"id": type_id}, "settings": settings}
+    })
+}
+
+#[tokio::test]
+async fn azure_completes_the_seen_commit_and_never_bypasses_a_policy() {
+    let strategy = azure_policy(
+        "approved",
+        "fa4e907d-c16b-4a4c-9dfa-4916e5d171ab",
+        json!({"allowSquash": true, "allowNoFastForward": false}),
+    );
+    let (server, client) = azure(
+        SEEN,
+        json!({"completionOptions": {
+            "bypassPolicy": true, "bypassReason": "hurry", "deleteSourceBranch": true
+        }}),
+        json!([strategy]),
+    )
+    .await;
+    let target = azure_repo(&server);
+    let actions = client.pr_actions(&target, 7).await.unwrap();
+    assert_eq!(actions.merge_methods, vec![ForgeMergeMethod::Squash]);
+    assert!(actions.merge.available, "{:?}", actions.merge);
+    assert_eq!(
+        actions.approve.block,
+        Some(ForgeActionBlock::AlreadyApproved)
+    );
+    on(&server, "PATCH", AZURE, json!({})).await;
+    on(&server, "PATCH", &format!("{AZURE}/threads/11"), json!({})).await;
+    on(
+        &server,
+        "PUT",
+        &format!("{AZURE}/reviewers/bob-guid"),
+        json!({}),
+    )
+    .await;
+    act_on_pr(&client, &target, 7, SEEN, &merge(ForgeMergeMethod::Squash))
+        .await
+        .unwrap();
+    for action in plain_actions() {
+        act_on_pr(&client, &target, 7, SEEN, &action).await.unwrap();
+    }
+    let bodies: Vec<_> = writes(&server)
+        .await
+        .into_iter()
+        .map(|(.., body)| body)
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            json!({
+                "status": "completed",
+                "lastMergeSourceCommit": {"commitId": SEEN},
+                "completionOptions": {
+                    "bypassPolicy": false, "deleteSourceBranch": true, "mergeStrategy": "squash"
+                }
+            }),
+            json!({"vote": 10}),
+            json!({"status": "abandoned"}),
+            json!({"status": "active"}),
+            json!({"isDraft": false}),
+            json!({"status": "fixed"}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn azure_names_the_missing_check_before_other_policies() {
+    let review = azure_policy(
+        "running",
+        "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd",
+        json!({"minimumApproverCount": 1}),
+    );
+    let build = azure_policy(
+        "queued",
+        "0609b952-1397-4640-95ec-e00a01b2f659",
+        json!({"buildDefinitionId": 1}),
+    );
+    for (policies, block) in [
+        (json!([review, build]), ForgeActionBlock::RequiredChecks),
+        (json!([build, review]), ForgeActionBlock::RequiredChecks),
+        (json!([review]), ForgeActionBlock::Rules),
+    ] {
+        let (server, client) = azure(SEEN, json!({}), policies).await;
+        let actions = client.pr_actions(&azure_repo(&server), 7).await.unwrap();
+        assert_eq!(actions.merge.block, Some(block));
+    }
+}
+
+#[tokio::test]
+async fn azure_refuses_a_head_that_moved() {
+    let (server, client) = azure(MOVED, json!({}), json!([])).await;
+    refuses_a_moved_head(&client, &azure_repo(&server), &server).await;
+}
+
+/// A merge whose answer was lost is looked up, not reported as a failure. It
+/// counts only for the commit it named.
+#[tokio::test]
+async fn a_merge_with_a_lost_answer_is_checked() {
+    let route = format!("{GITLAB}/merge_requests/7");
+    for (after, head, merged) in [
+        ("merged", SEEN, true),
+        ("merged", MOVED, false),
+        ("opened", SEEN, false),
+    ] {
+        let server = MockServer::start().await;
+        // The two reads before the merge, then the one that looks it up.
+        Mock::given(method("GET"))
+            .and(path(route.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(gitlab_mr(SEEN, json!({}))))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        on(
+            &server,
+            "GET",
+            &route,
+            gitlab_mr(head, json!({"state": after})),
+        )
+        .await;
+        on(&server, "GET", GITLAB, json!({"merge_method": "merge"})).await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&server)
+            .await;
+        let client = GitLabClient::new(&server.uri(), "fixture-token", 600).unwrap();
+        let target = repo(ForgeKind::GitLab, &server);
+        let result = act_on_pr(&client, &target, 7, SEEN, &merge(ForgeMergeMethod::Merge)).await;
+        if merged {
+            let pr = result.unwrap().pr.unwrap();
+            assert_eq!(pr.summary.state, ForgePrState::Merged);
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, ForgeError::Unanswered(_)), "{error:?}");
+            let told = error.to_string();
+            assert_eq!(told.contains("merged now"), after == "merged", "{told}");
+        }
+    }
+}
+
+/// Only a write that may have arrived leaves its outcome open.
+#[tokio::test]
+async fn a_failure_before_the_write_is_not_an_open_question() {
+    let route = format!("{GITLAB}/merge_requests/7");
+    let close = ForgePrAction::Close;
+
+    // The read before the write fails.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(502))
+        .mount(&server)
+        .await;
+    let client = GitLabClient::new(&server.uri(), "fixture-token", 600).unwrap();
+    let target = repo(ForgeKind::GitLab, &server);
+    let error = act_on_pr(&client, &target, 7, SEEN, &close)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ForgeError::Network(_)), "{error:?}");
+    assert!(writes(&server).await.is_empty());
+
+    // The write is answered with something that is no answer.
+    for answer in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(200).set_body_string("<html>gateway</html>"),
+    ] {
+        let server = MockServer::start().await;
+        on(&server, "GET", &route, gitlab_mr(SEEN, json!({}))).await;
+        Mock::given(method("PUT"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let client = GitLabClient::new(&server.uri(), "fixture-token", 600).unwrap();
+        let target = repo(ForgeKind::GitLab, &server);
+        let error = act_on_pr(&client, &target, 7, SEEN, &close)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ForgeError::Unanswered(_)), "{error:?}");
+    }
+
+    // Nothing listens: a write that found no connection never left.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let http = rein_forge::ForgeHttp::new(
+        ForgeKind::GitLab,
+        &format!("http://127.0.0.1:{port}"),
+        None,
+        "",
+        600,
+    )
+    .unwrap();
+    let error = http
+        .post_json(&format!("http://127.0.0.1:{port}/x"), &json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ForgeError::Network(_)), "{error:?}");
 }

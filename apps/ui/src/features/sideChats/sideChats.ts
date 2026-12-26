@@ -114,3 +114,8 @@ export function lastReplyText(turn: StreamTurn): string | null {
   }
   return null;
 }
+
+/** Where a side question about a thread is kept until it is asked, here or in the dialog. */
+export function sideQuestion(thread: Pick<ThreadSummary, "host" | "thread_id">): string[] {
+  return ["side-question", thread.host, thread.thread_id];
+}
