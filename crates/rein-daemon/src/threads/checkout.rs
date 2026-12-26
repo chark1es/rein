@@ -272,17 +272,15 @@ impl Inner {
         }
     }
 
-    /// `target` with what the threads that share it know of its restore.
+    /// `target` with what the other threads know of its restore, and of theirs.
     async fn known(&self, mut target: Target) -> Target {
-        if !target.is_unfinished() {
-            return target;
-        }
         let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
+        let mut threads = Vec::new();
         for handle in handles {
-            if let Some(other) = Target::of(&handle.lock().await.meta) {
-                target.finished_by(&other);
-            }
+            let meta = &handle.lock().await.meta;
+            threads.extend(Target::of(meta).map(|other| (meta.title.clone(), other)));
         }
+        target.told_by(threads);
         target
     }
 

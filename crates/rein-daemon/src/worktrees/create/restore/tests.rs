@@ -67,6 +67,7 @@ impl Fixture {
                 owner: checkout.owner,
                 restoring: None,
                 minted: None,
+                unfinished: Vec::new(),
             },
             repo,
             data,
