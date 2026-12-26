@@ -321,8 +321,8 @@ your build tool made or another worktree inside. Only four things still stop it:
 program that works there, a lock (on it or on a worktree inside), the repository
 itself inside it, and a worktree of another repository inside it, which that repository
 would go on listing. rein names that one, with the command that removes it there. It looks
-for 30 seconds at most. If it could not look through all of the folder by then, it says so and
-asks you once more, since such a worktree would be lost with it. The
+for 30 seconds at most. If it could not look through all of the folder by then, or found a worktree that git has
+recorded at another place, it says so and asks you once more, since such a worktree would be lost with it. The
 branch a subagent worked on goes only while it is at the commit you were shown. If another one is at that
 path by the time you confirm, it stays, and rein asks you to look again. An app
 from before this version can't say which one it showed, so its **Remove anyway**
@@ -403,7 +403,8 @@ own is left as it was, and a subagent's checkout is its supervisor's
 
 rein checks a worktree out in one go: its files, your checkout hook and its submodules. If that
 is cut short because the daemon was killed, rein never continues it, and never removes it
-either: it leaves all of it alone and starts no agent there. The same goes for what is left when a
+either: it leaves all of it alone and starts no agent there, also not for another thread that had the
+same branch at that path: its message says which thread to go to. The same goes for what is left when a
 step failed and rein's own cleanup found more than git wrote, such as a file your hook made or a
 submodule. The strip says what is in it, and you choose:
 

@@ -44,6 +44,9 @@ pub(crate) struct Target {
     restoring: Option<String>,
     /// What stands in for the token in a row without it.
     minted: Option<Minted>,
+    /// Every restore that is not finished, with the title of its thread
+    /// ([`Self::told_by`]).
+    unfinished: Vec<(String, Target)>,
 }
 
 impl Target {
@@ -64,6 +67,7 @@ impl Target {
                 owner: checkout.owner.clone(),
                 restoring: checkout.restoring.clone(),
                 minted: checkout.minted,
+                unfinished: Vec::new(),
             });
         }
         // A row from before the record: the repository is known, and the
@@ -91,6 +95,7 @@ impl Target {
                     by: minted(meta.thread_id.as_str().rsplit('_').next()?)?,
                 })
             }),
+            unfinished: Vec::new(),
         })
     }
 
@@ -105,11 +110,19 @@ impl Target {
     }
 
     /// The checkout at the thread's path, when it is the thread's and no restore
-    /// was cut short in it.
+    /// was cut short in it: not its own, and in another one not anybody's.
     fn present(&self) -> Option<(Standing, git::CheckoutAt)> {
-        self.claimant()
-            .present()
-            .filter(|(_, found)| !self.began(&found.admin, found.in_place))
+        self.claimant().present().filter(|(standing, found)| {
+            !self.began(&found.admin, found.in_place)
+                && (*standing == Standing::Own || self.restorer(&found.admin).is_none())
+        })
+    }
+
+    /// The title of the thread whose unfinished restore registered `admin`.
+    fn restorer(&self, admin: &Path) -> Option<&str> {
+        let mut unfinished = self.unfinished.iter();
+        let theirs = |it: &Self| it.interrupted().is_some_and(|found| found.admin == admin);
+        unfinished.find_map(|(title, it)| theirs(it).then_some(title.as_str()))
     }
 
     /// Whether the unfinished restore registered `admin`. Killed between git's
@@ -129,18 +142,18 @@ impl Target {
             })
     }
 
-    /// Whether the thread's record says that a restore began and did not end.
-    pub(crate) fn is_unfinished(&self) -> bool {
-        self.restoring.is_some()
-    }
-
-    /// Takes the word of `other`, a thread that shares the worktree, that the
-    /// unfinished restore is done: a daemon can be killed between the records of
-    /// the two.
-    pub(crate) fn finished_by(&mut self, other: &Self) {
-        if self.is_unfinished() && self.restoring == other.owner {
+    /// Takes what all `threads` recorded, by title. One that has the token of an
+    /// unfinished restore for its own says that it is done: a daemon can be killed
+    /// between the records of two threads that share the worktree. No thread gets it
+    /// in another way, since none accepts what a restore of another one left.
+    pub(crate) fn told_by(&mut self, mut threads: Vec<(String, Self)>) {
+        let owners: Vec<_> = threads.iter().map(|(_, it)| it.owner.clone()).collect();
+        let open = |it: &Self| it.restoring.is_some() && !owners.contains(&it.restoring);
+        if self.restoring.is_some() && !open(self) {
             self.owner = self.restoring.clone();
         }
+        threads.retain(|(_, it)| open(it));
+        self.unfinished = threads;
     }
 
     /// What a restore that was cut short left at the path.
@@ -306,7 +319,13 @@ impl Target {
     /// person knows, and the thread's branch at its path is answer enough.
     fn something_else(&self) -> String {
         let at = self.path.display();
-        let known = match (&self.owner, &self.branch, git::checkout_at(&self.path)) {
+        let found = git::checkout_at(&self.path);
+        if let Some(title) = found.as_ref().and_then(|it| self.restorer(&it.admin)) {
+            return format!(
+                "checking out the worktree at {at} was cut short in another thread, \"{title}\"; choose there what becomes of it"
+            );
+        }
+        let known = match (&self.owner, &self.branch, found) {
             (None, Some(branch), Some(found))
                 if found.in_place && found.common == git::norm(&self.common_dir) =>
             {

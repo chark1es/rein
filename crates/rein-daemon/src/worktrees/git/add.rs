@@ -142,6 +142,16 @@ pub(crate) fn populate_worktree(
 /// The first git that runs hooks named in its config (`hook.<name>.event`).
 const CONFIG_HOOKS_GIT: (u32, u32) = (2, 54);
 
+/// Whether git runs `post-checkout` hooks that its config names in `dest`. When its
+/// version could not be read, it is asked for them, which an older one cannot answer.
+fn runs_config_hooks(dest: &Path, version: Option<(u32, u32)>) -> bool {
+    let list = ["-c", super::NO_HOOKS, "hook", "list", "post-checkout"];
+    version.map_or_else(
+        || super::run_with_timeout(dest, list, super::OBSERVATION_GIT_TIMEOUT).is_ok(),
+        |version| version >= CONFIG_HOOKS_GIT,
+    )
+}
+
 /// Runs the project's `post-checkout` hooks in the new worktree at `dest` the way
 /// `git worktree add` in `repo` does (githooks(5)): with the null ref, the commit
 /// and `1`, in the worktree. Fails when one does.
@@ -168,8 +178,7 @@ fn run_new_worktree_hooks(
             .and_then(super::into_text)
             .map(drop)
     };
-    let version = super::repack::git_version(dest).ok_or("could not read git's version")?;
-    if version >= CONFIG_HOOKS_GIT {
+    if runs_config_hooks(dest, super::repack::git_version(dest)) {
         let mut command = super::command(dest);
         command.args(["-c", super::NO_HOOKS, "hook", "run", "--ignore-missing"]);
         run(command.args(["post-checkout", "--"]))?;
@@ -222,19 +231,31 @@ pub(crate) fn checkout_at(path: &Path) -> Option<CheckoutAt> {
     })
 }
 
-/// Whether [`checkout_at`] can have missed a checkout at `path`, since a file that
-/// would tell is there and cannot be read. A plain repository or submodule has no
-/// such file, and what a gitfile names may be gone.
-pub(crate) fn is_unreadable(path: &Path) -> bool {
-    let unreadable = |file: &Path| {
-        super::read_bounded_following(file).is_none()
-            && !matches!(file.symlink_metadata(), Err(error) if error.kind() == ErrorKind::NotFound)
-    };
+/// Whether something is at `file`, or could be.
+fn is_there(file: &Path) -> bool {
+    !matches!(file.symlink_metadata(), Err(error) if error.kind() == ErrorKind::NotFound)
+}
+
+/// The record of a linked worktree that the `.git` in `path` leads to, itself a link
+/// or not, and whatever place the record names: a folder that was moved by hand, or a
+/// copy, leads to one that names another. A plain repository or submodule has none,
+/// and what a gitfile names may be gone.
+pub(crate) fn led_to(path: &Path) -> Option<PathBuf> {
     let gitfile = path.join(".git");
-    unreadable(&gitfile)
-        || super::gitfile_target(&gitfile).is_some_and(|admin| {
-            unreadable(&admin.join("commondir")) || unreadable(&admin.join("gitdir"))
-        })
+    let admin = if gitfile.is_dir() {
+        super::norm(&gitfile)
+    } else {
+        super::target_in(&gitfile, &super::read_bounded_following(&gitfile)?)?
+    };
+    (is_there(&admin.join("commondir")) || is_there(&admin.join("gitdir"))).then_some(admin)
+}
+
+/// Whether [`checkout_at`], which found none at `path`, can have missed one: its
+/// `.git` cannot be read, or leads to a linked worktree's record all the same.
+pub(crate) fn is_unreadable(path: &Path) -> bool {
+    let gitfile = path.join(".git");
+    led_to(path).is_some()
+        || (super::read_bounded_following(&gitfile).is_none() && is_there(&gitfile))
 }
 
 /// The common dir of the repository that the record `admin` is in.
@@ -373,6 +394,8 @@ mod tests {
         git(repo.path(), &named);
         let known = super::super::run(repo.path(), ["hook", "list", "post-checkout"])
             .is_ok_and(|hooks| hooks.lines().any(|hook| hook == "mine"));
+        // Also when git's version cannot be read; the folder's hook is not one.
+        assert_eq!(runs_config_hooks(repo.path(), None), known);
 
         let ran = || -> Vec<String> {
             let text = std::fs::read_to_string(&log).unwrap_or_default();
@@ -418,6 +441,7 @@ mod tests {
         let _ = ran();
         remove();
         git(repo.path(), &["config", "--remove-section", "hook.mine"]);
+        assert!(!runs_config_hooks(repo.path(), None));
         write(repo.path(), &says("main's"), 0o644);
         add(repo.path()).expect("not executable");
         assert_eq!(ran(), Vec::<String>::new());
