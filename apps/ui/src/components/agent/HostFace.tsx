@@ -4,7 +4,12 @@ import { type CSSProperties, useMemo } from "react";
 import type { MachineColor } from "@/gen";
 import { MACHINE_COLORS } from "@/lib/theme/machineColors";
 import { cn } from "@/lib/utils";
+import { faceCenter } from "./faceCenter";
 import "./hostFace.css";
+
+/** The widest shapes reach 46 from their middle; this keeps them clear of the
+ *  ring around the chosen host. */
+const FRAME = 96;
 
 /** Awake answers; asleep is not answering now; off was switched off by the person. */
 export type HostMood = "awake" | "asleep" | "off";
@@ -32,10 +37,15 @@ export function HostFace({
   className?: string;
 }) {
   const face = useMemo(() => _posed(seed, { background: false }), [seed]);
+  // Framed around the shape itself, so it sits in the middle of the ring that
+  // marks the chosen host and level with the name beside it.
+  const viewBox = useMemo(() => {
+    const { x, y } = faceCenter(face.marks);
+    return `${(x - FRAME / 2).toFixed(2)} ${(y - FRAME / 2).toFixed(2)} ${FRAME} ${FRAME}`;
+  }, [face]);
   return (
     <svg
-      // The shapes are drawn 70 to 85 wide on a 100 grid; this trims the rest.
-      viewBox="8 8 84 84"
+      viewBox={viewBox}
       width={size}
       height={size}
       className={cn("q-face", className)}
