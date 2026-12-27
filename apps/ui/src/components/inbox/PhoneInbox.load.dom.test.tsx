@@ -44,8 +44,12 @@ describe("the phone inbox's load pill (ADR-140)", () => {
     const scroller = container.querySelector(".q-ph-body");
     expect(scroller).not.toBeNull();
     // Outside the scrolling list, the pill takes its own height from it
-    // instead of floating over the Settled row.
-    expect(scroller?.contains(pill)).toBe(false);
-    expect(pill.closest(".q-load-pill-row")?.previousElementSibling).toBe(scroller);
+    // instead of floating over the Settled row. New thread floats in the
+    // list's box, so it is never over the pill either.
+    const room = container.querySelector(".q-ph-fab-room");
+    expect(room?.contains(scroller)).toBe(true);
+    expect(room?.contains(screen.getByRole("button", { name: "New thread" }))).toBe(true);
+    expect(room?.contains(pill)).toBe(false);
+    expect(pill.closest(".q-load-pill-row")?.previousElementSibling).toBe(room);
   });
 });

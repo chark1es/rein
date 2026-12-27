@@ -23,6 +23,7 @@ import { machineSeed } from "@/lib/entities";
 import { machineEnabled } from "@/lib/host-switch";
 import { formatRelativeTime, i18n } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
+import { leavePage } from "@/lib/platform/goBack";
 import { isHostedWeb } from "@/lib/platform/hosted";
 import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import {
@@ -111,16 +112,6 @@ function useSubmit(): (input: AddInput) => Promise<string | null> {
       return error instanceof Error ? error.message : String(error);
     }
   };
-}
-
-function goBack(): void {
-  // Opened from home or Hosts: go back there. Opened by a link with nothing
-  // behind it: home.
-  if (window.history.state !== null && window.history.length > 1) {
-    window.history.back();
-    return;
-  }
-  navigate({ kind: "inbox" });
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,7 +1174,7 @@ export function AddComputerPage() {
   return (
     <main className="q-main q-ac" aria-labelledby="add-title">
       <div className="q-ph-nav">
-        <button type="button" className="navbtn" onClick={goBack}>
+        <button type="button" className="navbtn" onClick={leavePage}>
           <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
           {t("add.back")}
         </button>

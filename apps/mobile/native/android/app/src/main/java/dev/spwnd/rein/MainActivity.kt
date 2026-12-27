@@ -7,23 +7,25 @@ import android.net.Network
 import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 
 /**
  * rein's Android entry point.
  *
  * Tauri ships `handleBackNavigation = false`, so the hardware back button would
- * close the app straight from a thread. We own the callback instead. The page
- * is asked first: an open sheet, dialog, menu, terminal or draft closes and
- * nothing else moves (ADR-260). Otherwise back maps onto the WebView's own
- * history, which is the same history the React router writes through
- * `history.pushState`. The React app already listens for `popstate`, so back
- * walks thread -> inbox exactly like the system gesture users expect, and only
- * exits once there is nothing left to pop.
+ * close the app straight from a thread. We own the callback instead and ask the
+ * page: it closes an open sheet, dialog, menu, terminal or draft, or goes to
+ * the screen before or above (ADR-288). The app is left only when the page says
+ * there is nowhere to go. The WebView's own history is walked only while the
+ * page has not started and cannot answer.
  */
 class MainActivity : TauriActivity() {
   private var reinWebView: WebView? = null
@@ -39,8 +41,38 @@ class MainActivity : TauriActivity() {
     }
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    fitAboveKeyboard()
     watchNetwork()
     if (ActivityRules.takesLaunchShare(restored = savedInstanceState != null)) takeShare(intent)
+  }
+
+  /**
+   * Ends the app's content above the on-screen keyboard. Edge to edge,
+   * `adjustResize` no longer shrinks the window itself, and what a WebView
+   * does about the keyboard depends on its version: some shrink only the
+   * visible part of the page, older ones do nothing and the composer is
+   * covered. The page is then told of neither the keyboard nor the navigation
+   * bar under it, so it takes nothing off twice
+   * (`apps/ui/src/lib/platform/keyboardInset.ts`).
+   */
+  private fun fitAboveKeyboard() {
+    val content = findViewById<View>(android.R.id.content)
+    ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
+      val keyboard = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+      view.setPadding(0, 0, 0, keyboard)
+      if (keyboard == 0) {
+        insets
+      } else {
+        val bars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+        WindowInsetsCompat.Builder(insets)
+          .setInsets(WindowInsetsCompat.Type.ime(), Insets.NONE)
+          .setInsets(
+            WindowInsetsCompat.Type.navigationBars(),
+            Insets.of(bars.left, bars.top, bars.right, 0),
+          )
+          .build()
+      }
+    }
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -108,7 +140,7 @@ class MainActivity : TauriActivity() {
           view.evaluateJavascript(BACK_SCRIPT) { closed ->
             // The renderer may have died, or the activity ended, meanwhile.
             if (closed == "true" || reinWebView !== view) return@evaluateJavascript
-            if (view.canGoBack()) view.goBack() else leave()
+            if (closed != "false" && view.canGoBack()) view.goBack() else leave()
           }
         }
 
@@ -236,8 +268,11 @@ class MainActivity : TauriActivity() {
   }
 }
 
-/** Closes the newest open layer and says so (`apps/ui/src/lib/platform/backStack.ts`). */
-private const val BACK_SCRIPT = "!!(window.__reinBack && window.__reinBack())"
+/**
+ * Goes back in the page (`apps/ui/src/lib/platform/goBack.ts`): true when it did, false when there
+ * is nowhere to go, null before the page can answer.
+ */
+private const val BACK_SCRIPT = "window.__reinBack ? !!window.__reinBack() : null"
 
 /** `MEMORY_PRESSURE_EVENT` in `apps/ui/src/lib/platform/memoryPressure.ts`. */
 private const val MEMORY_PRESSURE_SCRIPT = "window.dispatchEvent(new Event('rein-memory-pressure'));"

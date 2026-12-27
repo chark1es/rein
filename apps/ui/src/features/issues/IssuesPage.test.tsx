@@ -17,6 +17,7 @@ import type {
   SavedIssueFilter,
 } from "@/gen";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+import { goBack } from "@/lib/platform/goBack";
 
 const repo: ForgeRepoRef = {
   forge: "github",
@@ -755,6 +756,16 @@ describe("Issues on a phone", () => {
     expect(screen.queryByRole("textbox", { name: "New comment" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Dark mode flickers/ }));
     expect(screen.getByLabelText<HTMLTextAreaElement>("New comment").value).toBe("On it");
+  });
+
+  it("returns from an issue to the list on Back, not to another page (ADR-260)", async () => {
+    render(<IssuesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Dark mode flickers/ }));
+    await screen.findByLabelText("New comment");
+
+    act(() => expect(goBack()).toBe(true));
+    expect(screen.queryByRole("textbox", { name: "New comment" })).toBeNull();
+    expect(screen.getByRole("button", { name: /Dark mode flickers/ })).toBeTruthy();
   });
 });
 

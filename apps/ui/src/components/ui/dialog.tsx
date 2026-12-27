@@ -61,7 +61,7 @@ const modalSurfaceClassName = cn(
 const dialogContentVariants = cva(
   [
     modalSurfaceClassName,
-    "fixed inset-0 m-auto h-fit max-h-[calc(100dvh-4rem)] w-[calc(100%-2rem)] rounded-2xl",
+    "fixed inset-0 bottom-[var(--rein-keyboard,0px)] m-auto h-fit max-h-[calc(100dvh-var(--dialog-gap,4rem)-var(--rein-keyboard,0px))] w-[calc(100%-2rem)] rounded-2xl",
     "transition-[opacity,translate] duration-modal ease-enter",
     "data-starting-style:translate-y-2 data-starting-style:opacity-0",
     "data-ending-style:translate-y-1 data-ending-style:opacity-0 data-ending-style:duration-modal-exit data-ending-style:ease-exit",
@@ -82,7 +82,8 @@ const dialogContentVariants = cva(
 
 const sheetContentClassName = cn(
   modalSurfaceClassName,
-  "max-h-[92dvh] w-full rounded-t-2xl pb-safe [--sheet-backdrop:var(--scrim)]",
+  // `--keyboard-inset` is UI SDK's: it lifts the sheet above the keyboard.
+  "max-h-[calc(92dvh-var(--keyboard-inset,0px))] w-full rounded-t-2xl pb-safe [--sheet-backdrop:var(--scrim)]",
 );
 
 type DialogContentProps = Omit<React.ComponentProps<typeof DialogContentPrimitive>, "className"> &

@@ -43,9 +43,9 @@ import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { machineSeed } from "@/lib/entities";
 import { monogram } from "@/lib/grouping";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { goUp } from "@/lib/platform/goBack";
 import {
   ensureThread,
-  navigate,
   openNewThread,
   pushToast,
   setIdeActivePath,
@@ -415,9 +415,7 @@ export function IdePane() {
           title={t("noWorkspace.title")}
           description={t("noWorkspace.body")}
           action={
-            <Button onClick={() => navigate({ kind: "inbox" })}>
-              {t("noWorkspace.goToInbox")}
-            </Button>
+            <Button onClick={() => goUp({ kind: "inbox" })}>{t("noWorkspace.goToInbox")}</Button>
           }
         />
       </main>
@@ -578,7 +576,7 @@ export function IdePane() {
 
   const backToThread = () => {
     if (!thread) return;
-    if (route.kind === "ide") navigate({ kind: "thread", threadId: thread.thread_id });
+    if (route.kind === "ide") goUp({ kind: "thread", threadId: thread.thread_id });
     else setView("thread");
   };
 

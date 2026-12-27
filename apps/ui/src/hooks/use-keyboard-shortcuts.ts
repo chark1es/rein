@@ -21,6 +21,7 @@ import {
   matchCommand,
 } from "@/lib/keybindings";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
+import { goUp } from "@/lib/platform/goBack";
 import { recentThreads } from "@/lib/recentThreads";
 import { isSettingsRoute } from "@/lib/router";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
@@ -361,7 +362,7 @@ export function useKeyboardShortcuts(): void {
         const route = state.ui.route;
         if (!isTypingTarget(event.target) && isSettingsRoute(route)) {
           event.preventDefault();
-          navigate({ kind: "inbox" });
+          goUp({ kind: "inbox" });
         }
         return;
       }

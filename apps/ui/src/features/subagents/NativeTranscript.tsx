@@ -6,6 +6,7 @@ import { ToolCard } from "@/components/thread/ToolCard";
 import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { NativeSubagent, NativeTranscriptEntry, ThreadSummary } from "@/gen";
+import { useBackLayer } from "@/lib/platform/backStack";
 import { useNativeTranscript } from "./subagentActions";
 import { elapsedLabel, rowStatusLabel, type SubagentRow } from "./subagentRows";
 import { useNow } from "./subagentStore";
@@ -64,6 +65,8 @@ export function NativeTranscript({
 }) {
   const { t } = useTranslation("thread");
   const now = useNow(row.active);
+  // It stands in place of the list, which Back returns to.
+  useBackLayer(true, onBack);
   const { transcript, loading, error, reload } = useNativeTranscript(
     threadId,
     subagent,

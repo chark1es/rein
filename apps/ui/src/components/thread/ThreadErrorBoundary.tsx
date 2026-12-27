@@ -3,8 +3,9 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useIsPhone } from "@/hooks/use-media-query";
+import { goUp } from "@/lib/platform/goBack";
 import { noteRenderCrash } from "@/lib/renderHealth";
-import { navigate, retryThread, useApp } from "@/lib/store/appStore";
+import { retryThread, useApp } from "@/lib/store/appStore";
 
 /**
  * What the thread screen shows when it failed to draw: its header (where the
@@ -23,7 +24,7 @@ export function ThreadDrawFailed({
   const { t } = useTranslation(["thread", "common"]);
   const isPhone = useIsPhone();
   const title = useApp((state) => state.threads[threadId]?.title) ?? t("header.thread");
-  const back = () => navigate({ kind: "inbox" });
+  const back = () => goUp({ kind: "inbox" });
   return (
     <main className="q-main" aria-label={title}>
       {isPhone ? (

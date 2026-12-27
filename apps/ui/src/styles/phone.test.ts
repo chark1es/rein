@@ -129,7 +129,9 @@ describe("the phone draft", () => {
     const css = code(phone);
     const at = css.indexOf("\n  .q-draft-comp textarea {");
     expect(at).toBeGreaterThan(-1);
-    expect(css.slice(at, css.indexOf("}", at))).toMatch(/max-height: min\(208px, 28dvh\)/);
+    expect(css.slice(at, css.indexOf("}", at))).toContain(
+      "max-height: min(208px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.28))",
+    );
   });
 
   it("puts everything over the box in one scroll area; the box and its controls row never shrink", () => {
@@ -244,5 +246,31 @@ describe("the phone thread composer (ADR-165)", () => {
         if (sides.length === 4) expect(sides[1], `${selector} ${shorthand[1]}`).toBe(sides[3]);
       }
     }
+  });
+});
+
+describe("the on-screen keyboard", () => {
+  const globals = readFileSync(new URL("./globals.css", import.meta.url), "utf8");
+
+  it("ends the app above it and gives the tab bar's room to the page", () => {
+    expect(rule(globals, "#root")).toMatch(/height: calc\(100dvh - var\(--rein-keyboard, 0px\)\)/);
+    expect(rule(quiet, ':root[data-keyboard="open"] .q-ph-tabbar')).toMatch(/display: none/);
+  });
+
+  it("keeps no room for a home indicator the keyboard covers", () => {
+    expect(rule(quiet, ':root[data-keyboard="open"]')).toMatch(/--safe-bottom: 0px/);
+    expect(rule(code(phone), ".q-draft-ph-dock")).toMatch(/max\(12px, var\(--safe-bottom\)\)/);
+  });
+});
+
+describe("the inbox's New thread button", () => {
+  it("is a 56 px target the last row scrolls clear of", () => {
+    const css = code(phone);
+    const fab = rule(css, ".q-ph-fab");
+    expect(fab).toMatch(/width: 56px/);
+    expect(fab).toMatch(/height: 56px/);
+    expect(fab).toMatch(/bottom: 16px/);
+    // The button and 16 px on either side of it.
+    expect(rule(css, ".q-ph-fab-gap")).toMatch(/height: 88px/);
   });
 });

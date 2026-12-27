@@ -32,7 +32,7 @@ import { commitPairing, normaliseDaemon, readDirectLink } from "@/lib/platform/m
 import { parsePairingUrl as classifyPairingUrl } from "@/lib/platform/pairingUrl";
 import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import { setSecret } from "@/lib/platform/secrets";
-import { replaceRoute } from "@/lib/router";
+import { forgetBehind, replaceRoute } from "@/lib/router";
 import { navigate } from "@/lib/store/appStore";
 import { forgetSavedTarget } from "@/lib/store/cache/instance";
 import { formatShortCode, isCompleteShortCode } from "./pairingScopes";
@@ -98,7 +98,7 @@ export function readAddInput(raw: string, devConnect = DEV_CONNECT): AddInput {
  */
 export function handOffHome(): void {
   replaceRoute({ kind: "inbox" });
-  navigate({ kind: "inbox" }, { replace: true });
+  navigate({ kind: "inbox" }, { root: true });
 }
 
 /**
@@ -151,6 +151,8 @@ export async function adoptDaemon(daemon: string, token: string): Promise<void> 
   // changed, from home.
   restartOnOwnWayIn();
   replaceRoute({ kind: "inbox" });
+  // Outlives the reload, which never reaches `handOffHome`.
+  forgetBehind();
   await commitPairing(pairing);
   // Nothing changed, so nothing reloads: go home on this page.
   handOffHome();

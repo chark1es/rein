@@ -17,8 +17,8 @@ import {
 import { useNow } from "@/hooks/use-now";
 import { machineSeed } from "@/lib/entities";
 import { formatNumber } from "@/lib/i18n";
+import { goUp, leavePage } from "@/lib/platform/goBack";
 import { isHostedWeb } from "@/lib/platform/hosted";
-import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { navigate } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -27,13 +27,7 @@ import { cn } from "@/lib/utils";
  * is revoked, and Add a computer offers the way back to it. With nothing
  * behind this screen (a link opened it), Back lands on Add a computer.
  */
-function leaveCodeCheck(): void {
-  if (window.history.state !== null && window.history.length > 1) {
-    window.history.back();
-    return;
-  }
-  navigate(ADD_COMPUTER_ROUTE, { replace: true });
-}
+const leaveCodeCheck = leavePage;
 
 /** How long a typed pairing code lives, as the host mints it. */
 const CODE_TTL_MINUTES = 5;
@@ -104,7 +98,7 @@ export function PairingPage() {
     setClaiming(true);
     const ok = pending ? await pairMachine(pending.raw) : await pairByCode(code);
     setClaiming(false);
-    if (ok) navigate({ kind: "inbox" });
+    if (ok) navigate({ kind: "inbox" }, { root: true });
   };
 
   if (sasConfirm) {
@@ -185,13 +179,13 @@ export function PairingPage() {
 
   const title = machineName ? t("pairWith", { name: machineName }) : t("title");
   return (
-    <main className="q-main" aria-label={title}>
+    <main className="q-main q-pair" aria-label={title}>
       <div className="q-ph-nav">
         <button
           type="button"
           className="navbtn"
           onClick={() =>
-            navigate({ kind: "placeholder", surface: "settings", path: "/settings/devices" })
+            goUp({ kind: "placeholder", surface: "settings", path: "/settings/devices" })
           }
         >
           {t("common:cancel")}
@@ -311,7 +305,9 @@ export function PairingPage() {
             !alreadyPaired &&
             (claiming || busy !== null || (pending !== null ? expired : !isCompleteShortCode(code)))
           }
-          onClick={() => (alreadyPaired ? navigate({ kind: "inbox" }) : void claim())}
+          onClick={() =>
+            alreadyPaired ? navigate({ kind: "inbox" }, { root: true }) : void claim()
+          }
         >
           {alreadyPaired
             ? t("actions.openThreads")

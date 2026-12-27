@@ -75,6 +75,24 @@ afterEach(() => {
   toasts.pushToast.mockClear();
 });
 
+const late = vi.fn();
+
+function Composer({ enabled, accepts }: { enabled: boolean; accepts: boolean }) {
+  latest = useAttachmentDrafts("tray-accepts", {
+    enabled,
+    disabledReason: enabled ? null : "Files wait",
+    accepts,
+    refusal: accepts ? null : "Not during an edit",
+    onLateFiles: late,
+  });
+  return <input ref={latest.inputRef} type="file" aria-label="picker" />;
+}
+
+function Picker({ trayKey }: { trayKey: string }) {
+  latest = useAttachmentDrafts(trayKey, { enabled: true, disabledReason: null });
+  return <input ref={latest.inputRef} type="file" aria-label="picker" />;
+}
+
 /** `count` small files named after `prefix`. */
 function someFiles(count: number, prefix = "f"): File[] {
   return Array.from(
@@ -166,23 +184,6 @@ describe("attachments off", () => {
     render(<Probe trayKey="tray-off" enabled={false} />);
     expect(latest?.addPastedText("x".repeat(3_000))).toBe(false);
   });
-
-  function Composer({ enabled, accepts }: { enabled: boolean; accepts: boolean }) {
-    latest = useAttachmentDrafts("tray-accepts", {
-      enabled,
-      disabledReason: enabled ? null : "Files wait",
-      accepts,
-      refusal: accepts ? null : "Not during an edit",
-      onLateFiles: late,
-    });
-    return <input ref={latest.inputRef} type="file" aria-label="picker" />;
-  }
-  const late = vi.fn();
-
-  function Picker({ trayKey }: { trayKey: string }) {
-    latest = useAttachmentDrafts(trayKey, { enabled: true, disabledReason: null });
-    return <input ref={latest.inputRef} type="file" aria-label="picker" />;
-  }
 
   it("takes files out of reach where they can wait, and keeps a long paste as text", () => {
     render(<Composer enabled={false} accepts />);

@@ -15,6 +15,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
+import { PhoneBackBar, PhoneThreadBar } from "@/components/shell/PhoneBack";
 import {
   ThreadLoadClockProvider,
   ThreadLoadingSkeleton,
@@ -26,7 +27,10 @@ import { showComputerMove, useComputerMove } from "@/features/threads/computerMo
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
 import { closeGroupDialog, useGroupDialog } from "@/features/threads/groupDialogs";
 import { askToRunSetup, useSetupAsked } from "@/features/worktrees/worktreeSetup";
+import { useIsPhone } from "@/hooks/use-media-query";
 import { ensureNamespaces, type Namespace } from "@/lib/i18n";
+import { useBackLayer } from "@/lib/platform/backStack";
+import { closeNewThread } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { RegionBoundary } from "./ErrorBoundaries";
 
@@ -494,11 +498,7 @@ function FormArriving() {
 function TerminalArriving() {
   const { t } = useTranslation("common");
   return (
-    <LoadingState
-      label={t("loading")}
-      className="q-term-main"
-      bodyClassName="flex flex-col gap-2.5 p-4"
-    >
+    <LoadingState label={t("loading")} bodyClassName="flex flex-col gap-2.5 p-4">
       {["46%", "64%", "38%"].map((width) => (
         <Skeleton key={width} width={width} height={10} />
       ))}
@@ -566,21 +566,25 @@ export function UsagePage() {
  */
 export function TerminalPanel(props: ComponentProps<typeof terminal.current>) {
   const { t } = useTranslation("thread");
+  // On a phone the terminal covers the thread, from the press that opens it:
+  // Back closes it, whether its code is here yet or not (ADR-260).
+  useBackLayer(useIsPhone() && !props.hidden, props.onClose);
   const frame = (body: ReactNode) => (
     <section aria-label={t("terminal.panel")} className={cn("q-term", props.hidden && "hidden")}>
-      {body}
+      <div className="q-term-main">
+        <PhoneBackBar
+          label={t("terminal.thread")}
+          ariaLabel={t("terminal.back")}
+          onBack={props.onClose}
+        />
+        {body}
+      </div>
     </section>
   );
   return (
     <PaneLoadBoundary
       retry={terminal.retry}
-      failed={(retry, retrying) =>
-        frame(
-          <div className="q-term-main">
-            <LoadFailed retry={retry} retrying={retrying} />
-          </div>,
-        )
-      }
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
     >
       {(attempt) => (
         <Suspense key={attempt} fallback={frame(<TerminalArriving />)}>
@@ -733,6 +737,7 @@ export function ThreadPane(props: ComponentProps<typeof threadPane.current>) {
   const { t } = useTranslation("thread");
   const frame = (body: ReactNode) => (
     <main className="q-main" aria-label={t("pane.loading")}>
+      <PhoneThreadBar />
       {body}
     </main>
   );
@@ -790,6 +795,7 @@ export function NewThreadView() {
       pane={newThreadView}
       props={{}}
       label={t("newThread")}
+      bar={<PhoneBackBar onBack={() => closeNewThread()} />}
       skeleton={<NewThreadArriving />}
     />
   );
@@ -844,15 +850,19 @@ function LazyMainPage<P extends object>({
   pane,
   props,
   label,
+  bar,
   skeleton,
 }: {
   pane: LazyPane<P>;
   props: P;
   label: string;
+  /** The way back while the page is not here, for one with no phone tab bar under it. */
+  bar?: ReactNode;
   skeleton: ReactNode;
 }) {
   const frame = (body: ReactNode) => (
     <main className="q-main" aria-label={label}>
+      {bar}
       {body}
     </main>
   );
@@ -946,6 +956,7 @@ export function PairingPage() {
       pane={pairing}
       props={{}}
       label={t("hosts.title")}
+      bar={<PhoneBackBar />}
       skeleton={
         <div className="q-page">
           <FormArriving />
@@ -962,6 +973,7 @@ export function AddComputerPage() {
       pane={addComputer}
       props={{}}
       label={t("hosts.title")}
+      bar={<PhoneBackBar />}
       skeleton={
         <div className="q-page">
           <FormArriving />
@@ -979,6 +991,7 @@ export function AddSshPage() {
       pane={addSsh}
       props={{}}
       label={t("hosts.title")}
+      bar={<PhoneBackBar />}
       skeleton={
         <div className="q-page">
           <FormArriving />
@@ -1025,6 +1038,7 @@ export function ApproveComputerPage() {
       pane={approveComputer}
       props={{}}
       label={t("hosts.title")}
+      bar={<PhoneBackBar />}
       skeleton={
         <div className="q-page">
           <FormArriving />
@@ -1041,6 +1055,7 @@ export function WelcomePage() {
       pane={welcome}
       props={{}}
       label={t("loading")}
+      bar={<PhoneBackBar />}
       skeleton={
         <div className="q-page">
           <FormArriving />

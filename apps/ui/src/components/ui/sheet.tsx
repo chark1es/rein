@@ -45,7 +45,10 @@ function SheetContent({ className, size = "auto", children, ...props }: SheetCon
         className={cn(
           modalSurfaceClassName,
           "w-full rounded-t-2xl pb-safe",
-          size === "large" ? "h-[calc(100dvh-env(safe-area-inset-top)-0.5rem)]" : "max-h-[92dvh]",
+          // UI SDK lifts the sheet by `--keyboard-inset`; its top must stay on screen.
+          size === "large"
+            ? "h-[calc(100dvh-env(safe-area-inset-top)-0.5rem-var(--keyboard-inset,0px))]"
+            : "max-h-[calc(92dvh-var(--keyboard-inset,0px))]",
           className,
         )}
         {...props}

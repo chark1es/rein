@@ -24,7 +24,7 @@ import {
 import { type FormEvent, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { PhoneLargeTitle, PhoneSettingsBack } from "@/components/shell/PhoneNav";
+import { PhoneBackButton, PhoneLargeTitle, PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import { Markdown } from "@/components/thread/Markdown";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
@@ -44,6 +44,7 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatDateTime, formatDuration, formatRelativeTime, i18n } from "@/lib/i18n";
+import { goUp } from "@/lib/platform/goBack";
 import { navigate, openThread, useApp } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -70,6 +71,11 @@ const runPath = (runId: string) => `${WORKFLOWS_PATH}/runs/${encodeURIComponent(
 
 function go(path: string): void {
   navigate({ kind: "placeholder", surface: "library", path });
+}
+
+/** Back to the overview from a run. */
+function closeRun(): void {
+  goUp({ kind: "placeholder", surface: "library", path: WORKFLOWS_PATH });
 }
 
 /** The run a path names, or null for the overview. */
@@ -126,14 +132,7 @@ export function WorkflowsPage({ path }: { path?: string }) {
         <PhoneLargeTitle
           title={runId ? (runTitle ?? t("run.title")) : title}
           back={
-            runId ? (
-              <button type="button" className="navbtn" onClick={() => go(WORKFLOWS_PATH)}>
-                <ChevronLeftIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-                <span>{title}</span>
-              </button>
-            ) : (
-              <PhoneSettingsBack />
-            )
+            runId ? <PhoneBackButton label={title} onClick={closeRun} /> : <PhoneSettingsBack />
           }
         />
       ) : null}
@@ -937,7 +936,7 @@ function RunDetail({ runId, canRun }: { runId: string; canRun: boolean }) {
   useEffect(() => watchRun(runId), [runId]);
 
   const back = isPhone ? null : (
-    <button type="button" className="q-wf-crumb" onClick={() => go(WORKFLOWS_PATH)}>
+    <button type="button" className="q-wf-crumb" onClick={closeRun}>
       <ChevronLeftIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       {t("title")}
     </button>

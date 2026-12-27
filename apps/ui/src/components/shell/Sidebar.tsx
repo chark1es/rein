@@ -104,6 +104,7 @@ import { inboxForState, inboxOrder, isSnoozed, needsAttention, routeThreadId } f
 import type { CommandId } from "@/lib/keybindings";
 import { fold } from "@/lib/palette";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
+import { goUp } from "@/lib/platform/goBack";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { windowCaptureOffered } from "@/lib/platform/windowCapture";
 import { isSettingsRoute } from "@/lib/router";
@@ -1173,7 +1174,7 @@ function SettingsSidebar() {
               type="button"
               className="q-ibtn"
               aria-label={t("settingsNav.back")}
-              onClick={() => navigate({ kind: "inbox" })}
+              onClick={() => goUp({ kind: "inbox" })}
             >
               <ChevronLeftIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </button>

@@ -72,7 +72,7 @@ import type {
   EventEnvelope,
   ReadyInfo,
 } from "@/lib/client/types";
-import { belowDraft, drafts, moveLocalThreadDraft } from "@/lib/drafts";
+import { belowDraft, drafts, LOCAL_THREAD_PREFIX, moveLocalThreadDraft } from "@/lib/drafts";
 import { type HostSwitches, onHostSwitchNews, withConnectSwitches } from "@/lib/host-switch";
 import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -83,11 +83,21 @@ import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
 import type { PullRequestStart } from "@/lib/pullStart";
 import { forgetVisits, rememberVisit, renameVisit } from "@/lib/recentThreads";
-import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
+import {
+  entryMachine,
+  forgetBehind,
+  pushRoute,
+  type Route,
+  readRoute,
+  replaceRoute,
+  routePath,
+  stampEntry,
+} from "@/lib/router";
 import { composerShown } from "@/lib/shownComposers";
 import { tellComputerNamed } from "@/lib/store/computerNamed";
 import { applyTerminalTheme } from "@/lib/terminalTheme";
 import { applyAppearance, themeColorFor } from "@/lib/theme/appearance";
+import { activeThread } from "@/lib/thread-selection";
 import { type BulkThreadAction, failuresByComputer, runPerComputer } from "@/lib/threadBulk";
 import {
   applyDrop,
@@ -796,7 +806,7 @@ export { dismissToast, promiseToast, pushToast, type ToastVariant } from "@/lib/
 
 export function navigate(
   route: Route,
-  options: { keepNewThread?: boolean; replace?: boolean } = {},
+  options: { keepNewThread?: boolean; replace?: boolean; root?: boolean } = {},
 ): void {
   // The IDE route names no thread. A conversation window has only its
   // thread's own IDE view, which keeps the thread in the address.
@@ -807,13 +817,21 @@ export function navigate(
   }
   // `replace` rewrites the current history entry, so Back does not return to
   // a screen that has finished its job (Add a computer once a computer is set).
-  if (options.replace) replaceRoute(route);
-  else pushRoute(route);
+  // `root` also forgets what is behind: the errand that led here is done.
   const state = getState();
+  if (options.replace || options.root) replaceRoute(route, state.focus);
+  else pushRoute(route, state.focus);
+  if (options.root) forgetBehind();
   // Thread links keep whichever view is open; every other destination is a
-  // page, so it only makes sense on the Thread side of the shell.
+  // page, so it only makes sense on the Thread side of the shell. A thread
+  // that takes the IDE page's place (its way back) shows its conversation.
+  const leavesIde = options.replace === true && state.ui.route.kind === "ide";
   const view: UiView =
-    route.kind === "ide" ? "ide" : route.kind === "thread" ? state.ui.layout.view : "thread";
+    route.kind === "ide"
+      ? "ide"
+      : route.kind === "thread" && !leavesIde
+        ? state.ui.layout.view
+        : "thread";
   const layout: LayoutState = { ...state.ui.layout, view };
   if (layout.view !== state.ui.layout.view) writeLayout(layout);
   const threadId = route.kind === "thread" ? route.threadId : (state.ui.selectedThreadId ?? null);
@@ -853,6 +871,8 @@ export function openThread(threadId: ThreadId): void {
   // The swap and the navigation are one move: the hosts menu's waiting
   // choice never takes the front in between, under the thread (ADR-134).
   const opened = asOneFrontMove(() => {
+    // Back finds the screen being left on the computer it belongs to.
+    stampEntry(getState().focus);
     if (machine !== null && !focusMachine(machine)) return false;
     navigate({ kind: "thread", threadId: own });
     return true;
@@ -1039,6 +1059,9 @@ function markOpened(threadId: ThreadId): void {
   openedOrder.push(threadId);
 }
 
+/** The threads this page started, by the temporary id each was first shown under. */
+const startedAs = new Map<ThreadId, ThreadId>();
+
 /**
  * A thread started here took its real id: it keeps the place its temporary
  * id had in the opened order, so the newest thread is not the first dropped.
@@ -1048,6 +1071,7 @@ function markOpened(threadId: ThreadId): void {
  */
 function renameOpened(tempId: ThreadId, threadId: ThreadId, key: MachineKey | null = null): void {
   renameVisit(tempId, threadId, key ?? getState().focus);
+  startedAs.set(tempId, threadId);
   const entry = key === null ? undefined : background.get(key);
   const opened = entry ? entry.opened : openedOrder;
   const warm = entry ? entry.warm : warmOnly;
@@ -1804,15 +1828,21 @@ export function setLayout(patch: Partial<LayoutState>): void {
 }
 
 export function setView(view: UiView): void {
+  const { route: from, layout: before, panelMaximized } = getState().ui;
+  if (before.view === view && (view !== "thread" || from.kind !== "ide")) return;
+  // A panel that fills the window would hide the conversation asked for.
+  if (view === "thread" && panelMaximized) setUi({ panelMaximized: false });
   const state = getState();
-  if (state.ui.layout.view === view && (view !== "thread" || state.ui.route.kind !== "ide")) {
+  if (view === "thread" && state.ui.route.kind === "ide") {
+    // The IDE's own page names no thread: the way back is the conversation
+    // whose project it shows, in the page's place.
+    const thread = activeThread(state.threads, state.ui.selectedThreadId);
+    navigate(thread ? { kind: "thread", threadId: thread.thread_id } : { kind: "inbox" }, {
+      keepNewThread: true,
+      replace: true,
+    });
     return;
   }
-  const route =
-    view === "thread" && state.ui.route.kind === "ide"
-      ? { kind: "inbox" as const }
-      : state.ui.route;
-  if (route !== state.ui.route) pushRoute(route);
   const revealed = view === "ide" && !state.ui.layout.panelOpen;
   const base: LayoutState = {
     ...state.ui.layout,
@@ -1823,7 +1853,7 @@ export function setView(view: UiView): void {
   };
   const layout = revealed ? claimPanelRoom(base) : base;
   writeLayout(layout);
-  setState({ ...state, ui: { ...state.ui, route, layout } });
+  setState({ ...state, ui: { ...state.ui, layout } });
 }
 
 export function toggleView(): void {
@@ -2480,6 +2510,57 @@ function activeMachineId(): string | null {
   return readBootConfig().remote ? (readActiveRemote()?.machineId ?? null) : null;
 }
 
+/** Shows the history entry Back or Forward went to. */
+function showEntry(): void {
+  let route = readRoute();
+  const machine = entryMachine();
+  // A thread's id means something only on its own computer, which comes to the
+  // front with it. One that is no longer connected leaves only the inbox. So
+  // does the IDE page of another computer: it does not say whose thread it had.
+  if (
+    machine !== null &&
+    machine !== getState().focus &&
+    (route.kind === "ide" || (route.kind === "thread" && !focusMachine(machine)))
+  ) {
+    route = { kind: "inbox" };
+    replaceRoute(route, getState().focus);
+  }
+  // A start left before it was answered: its thread, or none if it failed.
+  if (
+    route.kind === "thread" &&
+    route.threadId.startsWith(LOCAL_THREAD_PREFIX) &&
+    !getState().threads[route.threadId]
+  ) {
+    const threadId = startedAs.get(route.threadId);
+    route = threadId === undefined ? { kind: "inbox" } : { kind: "thread", threadId };
+    replaceRoute(route, getState().focus);
+  }
+  const state = getState();
+  // Leaving the IDE's own page shows the conversation, not its IDE view.
+  const view: UiView =
+    route.kind === "ide"
+      ? "ide"
+      : route.kind === "thread" && state.ui.route.kind !== "ide"
+        ? state.ui.layout.view
+        : "thread";
+  setState({
+    ...state,
+    ui: {
+      ...state.ui,
+      route,
+      selectedThreadId: route.kind === "thread" ? route.threadId : state.ui.selectedThreadId,
+      pendingRouteFocus: true,
+      // Back and Forward leave a draft as navigating does (its text stays saved).
+      newThreadOpen: false,
+      layout: { ...state.ui.layout, view },
+    },
+  });
+  if (route.kind === "thread") {
+    rememberVisit(route.threadId, state.focus);
+    void ensureThread(route.threadId);
+  }
+}
+
 export function startConnection(): void {
   if (started) return;
   started = true;
@@ -2499,28 +2580,7 @@ export function startConnection(): void {
 
   if (typeof window !== "undefined" && !windowHooked) {
     windowHooked = true;
-    window.addEventListener("popstate", () => {
-      const route = readRoute();
-      const state = getState();
-      const view: UiView =
-        route.kind === "ide" ? "ide" : route.kind === "thread" ? state.ui.layout.view : "thread";
-      setState({
-        ...state,
-        ui: {
-          ...state.ui,
-          route,
-          selectedThreadId: route.kind === "thread" ? route.threadId : state.ui.selectedThreadId,
-          pendingRouteFocus: true,
-          // Back and Forward leave a draft as navigating does (its text stays saved).
-          newThreadOpen: false,
-          layout: { ...state.ui.layout, view },
-        },
-      });
-      if (route.kind === "thread") {
-        rememberVisit(route.threadId, state.focus);
-        void ensureThread(route.threadId);
-      }
-    });
+    window.addEventListener("popstate", () => asOneFrontMove(showEntry));
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     media.addEventListener("change", () => {
       if (getState().ui.theme === "system") applyTheme("system");
@@ -3934,7 +3994,8 @@ function afterFrontMove(before: AppState, key: MachineKey, park: boolean): void 
     if (park && open !== null && before.focus !== null) {
       parked = { thread: rescopeThreadId(open, before.focus, key) ?? open };
     }
-    navigate({ kind: "inbox" }, { keepNewThread: true });
+    // The thread's id means nothing on the next front: Back must not find it.
+    navigate({ kind: "inbox" }, { keepNewThread: true, replace: true });
   }
   if (
     park &&
@@ -6499,6 +6560,8 @@ export async function respondApproval(
 }
 
 let localCounter = 0;
+/** History outlives a reload, so an id from before it must not name a start after it. */
+const LOCAL_THREADS = `${LOCAL_THREAD_PREFIX}${Date.now().toString(36)}-`;
 
 let composerRestoreToken = 0;
 
@@ -8216,7 +8279,7 @@ async function runStart(
     };
     for (const listener of [...threadStartedListeners]) listener(started);
   }
-  const tempId = `local-thread-${++localCounter}`;
+  const tempId = `${LOCAL_THREADS}${++localCounter}`;
   // Shown until the daemon names the thread; the prompt's own words win.
   const title = input.prompt.split("\n")[0]?.slice(0, 56) || i18n.t("sidebar:untitledThread");
   const now = new Date().toISOString();
@@ -8380,7 +8443,11 @@ function failStart(
   // draft again. Drop the memory-only text typed into it rather than leaving
   // it under a temporary id that another session could reuse.
   drafts.clearThreadDraft(input.host, tempId);
-  if (!input.background && onFront) navigate({ kind: "inbox" }, keep);
+  // Only from the thread that never was: another screen may be open by now.
+  const { route } = getState().ui;
+  if (onFront && route.kind === "thread" && route.threadId === tempId) {
+    navigate({ kind: "inbox" }, { ...keep, replace: true });
+  }
   if (!(input.fromDraft && !input.background && proto.code === "origin_unavailable")) {
     pushToast({
       variant: "error",

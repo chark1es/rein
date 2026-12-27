@@ -4,6 +4,7 @@
  */
 import { useSyncExternalStore } from "react";
 
+import { stampEntry } from "@/lib/router";
 import {
   focusMachine,
   getState,
@@ -83,6 +84,8 @@ export function showSideChat(parentId: string, sideChatId: string | null): void 
   const { machine } = splitThreadId(parentId);
   // A scoped id of the computer already in front names its open thread too.
   const wasInFront = machine === null || machine === getState().focus;
+  // Back finds the screen being left on the computer it belongs to.
+  stampEntry(getState().focus);
   if (machine !== null && !focusMachine(machine)) return;
   const parent = splitThreadId(parentId).threadId;
   const side = sideChatId === null ? null : splitThreadId(sideChatId).threadId;

@@ -4,6 +4,7 @@ import {
   applyCompletion,
   detectComposerTrigger,
   fileReference,
+  fitPopover,
   fuzzyScore,
   insertMentionToken,
   phoneSheetGeometry,
@@ -373,6 +374,50 @@ describe("popover placement", () => {
       lineHeight: 40,
     });
     expect(roomy.top).toBeGreaterThan(compact.top ?? 0);
+  });
+});
+
+describe("popover over an on-screen keyboard", () => {
+  const anchor = { left: 40, bottom: 80 };
+
+  it("keeps to the roomier side of the caret's line, no taller than it", () => {
+    // The line is at y 122 to 143, in a pane that shows from 60 to 340.
+    const parent = { left: 16, top: 100, height: 96 };
+    const bounds = { left: 0, right: 800, top: 60, bottom: 340 };
+    expect(fitPopover({ anchor, width: 420, parent, bounds })).toEqual({
+      left: 40,
+      bottom: null,
+      top: 47,
+      flipped: true,
+      maxHeight: 185,
+      maxWidth: 784,
+    });
+  });
+
+  it("opens over the line when there is more room, up to the pane's top", () => {
+    const parent = { left: 16, top: 240, height: 96 };
+    const bounds = { left: 0, right: 800, top: 60, bottom: 340 };
+    expect(fitPopover({ anchor, width: 420, parent, bounds })).toEqual({
+      left: 40,
+      bottom: 80,
+      top: null,
+      flipped: false,
+      maxHeight: 188,
+      maxWidth: 784,
+    });
+  });
+});
+
+describe("popover in a pane beside the sidebar", () => {
+  it("stays inside a pane narrower than itself", () => {
+    const placement = fitPopover({
+      anchor: { left: 40, bottom: 80 },
+      width: 420,
+      parent: { left: 300, top: 240, height: 96 },
+      bounds: { left: 288, right: 667, top: 60, bottom: 340 },
+    });
+    expect(placement.maxWidth).toBe(363);
+    expect(300 + placement.left).toBe(296);
   });
 });
 

@@ -16,8 +16,10 @@ import { App } from "./App";
 // catalogue before the first render, so a non-English reader never sees an
 // English flash. English is bundled; never rejects.
 import { prepareI18n } from "./lib/i18n";
-// Android's Back closes what is open before it leaves a screen (ADR-260).
-import { bootBackButton } from "./lib/platform/backStack";
+// Back closes what is open before it leaves a screen (ADR-260).
+import { bootBackButton } from "./lib/platform/goBack";
+// The on-screen keyboard never covers what is being typed in.
+import { bootKeyboardInset } from "./lib/platform/keyboardInset";
 // Mobile-only deep-link/safe-area adapter; inert everywhere else. It also
 // primes the platform secret store before the first synchronous config read,
 // so no credential has to live in localStorage.
@@ -43,6 +45,7 @@ recoverFromStaleChunks();
 bootWindowChrome();
 bootExternalLinks();
 bootBackButton();
+bootKeyboardInset();
 // Forwards to dev servers belong to the page that started them: a reload or
 // an interface update stops the ones the last page left (ADR-158). Loaded
 // after first paint; the shell's first listen waits for it anyway.

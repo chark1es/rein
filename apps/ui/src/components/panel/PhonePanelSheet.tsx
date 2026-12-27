@@ -340,7 +340,9 @@ export function PhonePanelSheet({
   const [showFinished, setShowFinished] = useState(false);
   // A harness subagent's transcript, shown in place of the list (ADR-156).
   const [reading, setReading] = useState<string | null>(null);
+  const [open, setOpen] = useState(true);
   const readingRow = reading ? rows.find((row) => row.key === reading) : undefined;
+  const transcript = tab === "subagents" && readingRow?.source.kind === "native";
   const now = useNow(tab === "subagents" && active.length > 0);
   const preview = useApp((state) => state.ui.preview);
   const previewPath = preview?.threadId === thread.thread_id ? preview.path : null;
@@ -395,7 +397,16 @@ export function PhonePanelSheet({
 
   return (
     <>
-      <Sheet defaultOpen onOpenChangeComplete={(open) => (open ? undefined : onClose())}>
+      <Sheet
+        open={open}
+        onOpenChange={(next, details) => {
+          // Back, which reaches a sheet as Escape, leaves a transcript for the
+          // list first (ADR-260).
+          if (!next && details.reason === "escape-key" && transcript) setReading(null);
+          else setOpen(next);
+        }}
+        onOpenChangeComplete={(shown) => (shown ? undefined : onClose())}
+      >
         <SheetContent size="large" initialFocus="content">
           <SheetTitle className="sr-only">{t("panel.label")}</SheetTitle>
           <div className="flex h-11 shrink-0 items-center px-2">

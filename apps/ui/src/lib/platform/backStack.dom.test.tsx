@@ -7,7 +7,8 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { installPopupStubs } from "@/test/popups";
-import { bootBackButton, pushBackLayer, useBackLayer } from "./backStack";
+import { pushBackLayer, useBackLayer } from "./backStack";
+import { bootBackButton } from "./goBack";
 
 beforeAll(() => {
   installPopupStubs();
@@ -55,7 +56,7 @@ function Layer({ name, open }: { name: string; open: boolean }) {
 const shown = (name: string) => screen.getByLabelText(name).textContent;
 
 describe("Android's Back", () => {
-  it("is left to the page's history when nothing is open", () => {
+  it("is left to the shell on the inbox with nothing open", () => {
     const escaped = vi.fn();
     window.addEventListener("keydown", escaped);
     expect(back()).toBe(false);

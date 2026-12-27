@@ -360,6 +360,6 @@ describe("Pairing page in the hosted web app (ADR-098)", () => {
     const button = screen.getByRole("button", { name: "Open threads" });
     expect((button as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(button);
-    expect(navigate).toHaveBeenCalledWith({ kind: "inbox" });
+    expect(navigate).toHaveBeenCalledWith({ kind: "inbox" }, { root: true });
   });
 });
