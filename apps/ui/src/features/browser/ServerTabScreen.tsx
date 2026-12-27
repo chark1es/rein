@@ -184,6 +184,7 @@ export function ServerTabScreen({
       role="application"
       aria-label={t("frame", { title })}
       className={cn("q-bw-live", mine && "mine")}
+      data-own-drag=""
       aria-busy={stream.status !== "live" || undefined}
       onPointerDown={onPointerDown}
       onPointerUp={onPointerUp}

@@ -523,7 +523,7 @@ export function McpApprovalCard() {
     <PaneLoadBoundary
       retry={mcpApprovalCard.retry}
       failed={(retry, retrying) => (
-        <section className="q-ask" role="alert">
+        <section className="q-ask q-ask-app" role="alert">
           <span className="text-xs text-muted-foreground">{t("paneLoadFailed.title")}</span>
           <button type="button" className="q-btn primary sm" onClick={retry} disabled={retrying}>
             {t("retry")}

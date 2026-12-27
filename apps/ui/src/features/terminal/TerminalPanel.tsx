@@ -28,7 +28,6 @@ import {
   isApplePlatform,
   useKeybindingsVersion,
 } from "@/lib/keybindings";
-import { useBackLayer } from "@/lib/platform/backStack";
 import { getClient, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { takeTerminalAttaches, useQueuedTerminalCount } from "./attachQueue";
@@ -114,8 +113,6 @@ export function TerminalPanel({
   const { t } = useTranslation("thread");
   const client = getClient();
   const isPhone = useIsPhone();
-  // On a phone the terminal covers the thread: Back closes it (ADR-260).
-  useBackLayer(isPhone && !hidden, onClose);
   const online = useApp((state) => state.connection.status === "online");
   const hostName = useApp((state) => state.hosts[host]?.name ?? host);
   // Filled from the terminals the thread already has, then, when there are

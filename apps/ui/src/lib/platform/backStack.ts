@@ -1,20 +1,15 @@
 /**
- * What Android's Back closes before it goes anywhere (ADR-260).
- *
- * `MainActivity` asks the page first (`window.__reinBack()`): true means the
- * press closed something, or was refused by something open, and nothing else
- * may happen. Only on false does the shell walk the history or leave the app.
+ * What Back closes before it goes anywhere (ADR-260).
  *
  * Sheets, dialogs, menus and pickers need nothing here: Back reaches them as
  * the Escape they already close on, newest first, so one that asks before
- * discarding still asks. Anything else that covers or takes over the screen
- * registers itself with {@link useBackLayer}.
+ * discarding still asks. Anything else that covers or takes over the screen,
+ * a detail shown in place of its list included, registers itself with
+ * {@link useBackLayer}. Where Back goes once nothing is open is `goBack.ts`'s.
  */
 import { useEffect } from "react";
 
 import { useLatest } from "@/hooks/use-latest";
-
-type BackWindow = Window & { __reinBack?: () => boolean };
 
 const layers: (() => void)[] = [];
 
@@ -51,7 +46,33 @@ export function closeTopLayer(): boolean {
   return true;
 }
 
-/** Lets the Android shell ask. An older shell never does. */
-export function bootBackButton(): void {
-  (window as BackWindow).__reinBack = closeTopLayer;
+/** An open popup, as the UI SDK and the lazy dialogs' own frame draw one. */
+const POPUPS =
+  ':is([role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]):is([data-open], [aria-modal="true"])';
+
+/**
+ * Whether {@link closeTopLayer} would likely find something to close, without
+ * closing it. For showing that Back is possible, never for deciding it.
+ */
+export function hasOpenLayer(): boolean {
+  return layers.length > 0 || document.querySelector(POPUPS) !== null;
+}
+
+let holds = 0;
+
+/**
+ * While the caller is on screen, Back closes popups but leaves the page where
+ * it is: the screen must be answered (a device waiting for approval, ADR-121).
+ */
+export function useBackHold(): void {
+  useEffect(() => {
+    holds += 1;
+    return () => {
+      holds -= 1;
+    };
+  }, []);
+}
+
+export function backHeld(): boolean {
+  return holds > 0;
 }

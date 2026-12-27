@@ -5,6 +5,7 @@ import { preloadPanes } from "@/components/shell/lazyPanes";
 import { useProjects } from "@/features/projects/store";
 import type { HostId, Project } from "@/gen";
 import { hostEnabled } from "@/lib/host-switch";
+import { goUp } from "@/lib/platform/goBack";
 import { type NewThreadTarget, navigate, openNewThread, useApp } from "@/lib/store/appStore";
 import { defaultThreadHostId } from "@/lib/thread-hosts";
 import { type HomeTarget, readHomeTarget } from "./prefs";
@@ -126,7 +127,7 @@ export function InboxStart() {
                 <button
                   type="button"
                   className="q-hero-pick"
-                  onClick={() => navigate({ kind: "inbox" })}
+                  onClick={() => goUp({ kind: "inbox" })}
                 >
                   {t("start.goHome")}
                 </button>

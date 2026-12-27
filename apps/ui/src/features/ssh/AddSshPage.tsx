@@ -14,6 +14,7 @@ import { SuggestInput } from "@/components/ui/autocomplete";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { formatList } from "@/lib/i18n";
+import { leavePage } from "@/lib/platform/goBack";
 import {
   isSshFailure,
   type SshAdded,
@@ -24,7 +25,6 @@ import {
   sshShell,
 } from "@/lib/platform/sshShell";
 import { windowPlatform } from "@/lib/platform/windowChrome";
-import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { navigate } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -100,14 +100,6 @@ function stageName(stage: SshStage): StageName | null {
   return typeof stage === "string" && (STAGES as readonly string[]).includes(stage)
     ? (stage as StageName)
     : null;
-}
-
-function goBack(): void {
-  if (window.history.state !== null && window.history.length > 1) {
-    window.history.back();
-    return;
-  }
-  navigate(ADD_COMPUTER_ROUTE);
 }
 
 function FailureNote({
@@ -568,7 +560,7 @@ export function AddSshPage() {
   return (
     <main className="q-main q-ac" aria-labelledby="add-ssh-title">
       <div className="q-ph-nav">
-        <button type="button" className="navbtn" onClick={goBack}>
+        <button type="button" className="navbtn" onClick={leavePage}>
           <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
           {t("back")}
         </button>
@@ -750,7 +742,7 @@ export function AddSshPage() {
                 <LingerNote host={phase.added.computer.target} className="q-ssh-done-note" />
               ) : null}
               <div className="q-ssh-acts">
-                <button type="button" className="q-btn ghost" onClick={goBack}>
+                <button type="button" className="q-btn ghost" onClick={leavePage}>
                   {t("done.close")}
                 </button>
                 <button
@@ -758,7 +750,7 @@ export function AddSshPage() {
                   className="q-btn primary"
                   onClick={() => {
                     openSshComputer(phase.added.computer.id);
-                    navigate({ kind: "inbox" });
+                    navigate({ kind: "inbox" }, { root: true });
                   }}
                 >
                   {t("done.open", { name })}

@@ -164,6 +164,9 @@ export type PopoverPlacement = {
   top: number | null;
   /** True when the popover had to move up or sideways to stay on screen. */
   flipped: boolean;
+  /** Set over an on-screen keyboard: the popover is no larger, and its list scrolls. */
+  maxHeight?: number;
+  maxWidth?: number;
 };
 
 export function placePopover({
@@ -181,11 +184,12 @@ export function placePopover({
   margin?: number;
   lineHeight?: number;
 }): PopoverPlacement {
-  const minLeft = margin - parent.left;
-  const maxLeft = viewport.width - margin - size.width - parent.left;
-  // A popover wider than the screen keeps its left edge on screen.
-  const left = maxLeft < minLeft ? minLeft : Math.max(minLeft, Math.min(anchor.left, maxLeft));
-
+  const left = popoverLeft(
+    anchor.left,
+    size.width,
+    margin - parent.left,
+    viewport.width - margin - parent.left,
+  );
   const caretTop = parent.top + parent.height - anchor.bottom + 6;
   const aboveTop = caretTop - size.height;
   if (aboveTop >= margin) {
@@ -198,6 +202,54 @@ export function placePopover({
   const maxTop = viewport.height - margin - size.height - parent.top;
   const top = Math.max(margin - parent.top, Math.min(desiredTop, maxTop));
   return { left, bottom: null, top, flipped: true };
+}
+
+/** `wanted`, kept between `start` and `end`; all from the parent's left edge. */
+function popoverLeft(wanted: number, width: number, start: number, end: number): number {
+  // A popover wider than the room keeps its left edge in it.
+  return Math.max(start, Math.min(wanted, end - width));
+}
+
+/** A popover's padding and one row: less is no list. */
+const POPOVER_MIN_HEIGHT = 48;
+
+/**
+ * Where the popover sits over an on-screen keyboard: on the side of the caret's
+ * line with more room, and no taller than that room, so it hides neither the
+ * line nor its own end. Its size is not asked for, since this decides it.
+ */
+export function fitPopover({
+  anchor,
+  width,
+  parent,
+  bounds,
+  margin = 8,
+  lineHeight = 21,
+}: {
+  anchor: { left: number; bottom: number };
+  width: number;
+  parent: { left: number; top: number; height: number };
+  /** What shows of the pane the popover is drawn in, in viewport coordinates. */
+  bounds: { left: number; right: number; top: number; bottom: number };
+  margin?: number;
+  lineHeight?: number;
+}): PopoverPlacement {
+  const maxWidth = bounds.right - bounds.left - 2 * margin;
+  const left = popoverLeft(
+    anchor.left,
+    Math.min(width, maxWidth),
+    bounds.left + margin - parent.left,
+    bounds.right - margin - parent.left,
+  );
+  const caretTop = parent.top + parent.height - anchor.bottom + 6;
+  const under = caretTop + lineHeight + 4;
+  // `anchor.bottom` leaves 6 px between the popover and the line.
+  const above = caretTop - 6 - margin - bounds.top;
+  const below = bounds.bottom - margin - under;
+  const maxHeight = Math.max(POPOVER_MIN_HEIGHT, above, below);
+  return above >= below
+    ? { left, bottom: anchor.bottom, top: null, flipped: left !== anchor.left, maxHeight, maxWidth }
+    : { left, bottom: null, top: under - parent.top, flipped: true, maxHeight, maxWidth };
 }
 
 /** Stable identity for one trigger, used to keep Escape dismissed. */
@@ -231,6 +283,8 @@ export type PhoneSheetGeometry = {
  * sheet covers the composer instead.
  */
 export const PHONE_SHEET_MIN_HEIGHT = 96;
+/** In a tight window the sheet is only its rows (quiet.css): one and its padding. */
+export const PHONE_SHEET_TIGHT_HEIGHT = 64;
 
 export function phoneSheetGeometry({
   composerTop,

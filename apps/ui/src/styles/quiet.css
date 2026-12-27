@@ -15,8 +15,21 @@
   background: var(--bg);
 }
 
+/* The room the home indicator or navigation bar takes at the bottom. An
+   on-screen keyboard covers both, so there is none to keep while it is up. */
+:root {
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+}
+:root[data-keyboard="open"] {
+  --safe-bottom: 0px;
+  /* A centred dialog keeps 16 px from the edges then, not 64 (dialog.tsx). */
+  --dialog-gap: 1rem;
+}
+
 /* Real devices: keep the shell clear of the notch and home indicator. */
 .q-ph {
+  /* A sheet drawn straight in the shell ends where it does, over the keyboard. */
+  position: relative;
   padding-top: env(safe-area-inset-top, 0px);
 }
 
@@ -3366,10 +3379,66 @@ dl.q-tool-io-in {
   flex: none;
   padding: 0 0 14px;
 }
-.q-dock .q-col {
+.q-dock .q-col,
+.q-dock-above {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.q-dock-above:empty {
+  display: none;
+}
+/* The keyboard can leave less room than the dock wants. The cards over the
+   composer give way first and scroll, then the files and references in it,
+   then the text, which scrolls; the box itself stays above the keyboard. */
+:root[data-keyboard="open"] .q-dock {
+  --room: calc(100dvh - var(--rein-keyboard, 0px));
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+:root[data-keyboard="open"] .q-dock > .q-col {
+  flex: 0 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+/* Whatever still does not fit runs up over the header, never down under the
+   keyboard: the end of the text and Send are at the bottom. */
+:root[data-keyboard="open"] :is(.q-docked, .q-docked > .q-dock, .q-docked > .q-dock > .q-col) {
+  justify-content: flex-end;
+}
+:root[data-keyboard="open"] .q-dock .q-col > .q-dock-above {
+  flex-shrink: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+:root[data-keyboard="open"] .q-dock :is(.q-att-tray, .q-comp-refs, .q-edit-files) {
+  /* 330px: the header, the box's text, controls and edges. */
+  max-height: clamp(34px, calc((var(--room) - 330px) / 2), calc(var(--room) * 0.25));
+  overflow-y: auto;
+}
+/* A small or turned phone: the text and its controls, or that card. The rest of
+   the dock, a phone's title over the thread, a page's header over its field, and
+   the whole app's banners, notices and tool approval are back when the keyboard
+   goes. The phone's picker is only its rows, so it fits over the text.
+   Never `:focus-within` here (`keyboardInset.ts`). */
+:root[data-keyboard-tight] .q-dock-above ~ :not(.q-composer, .q-ph-composer),
+:root[data-keyboard-tight] :is(.q-dock, .q-draft-stage) :is(.q-att-tray, .q-comp-refs),
+:root[data-keyboard-tight] .q-dock .q-composer > :not(.q-comp-in, .q-comp-f, .sr-only),
+:root[data-keyboard-tight] .q-dock .q-ph-pill > :not(.q-ph-row),
+:root[data-keyboard-tight] .q-ph-composer > :is(.q-stop-notice, .q-goal, .q-ph-suggest, p),
+:root[data-keyboard-tight] .q-main > :is(.q-ph-th-title, .q-banner),
+:root[data-keyboard-tight] .q-main > .q-page-head:not([data-typing]),
+:root[data-keyboard-tight] .q-comp-sheet > :is(.q-grab, .q-comp-sheet-head, .q-comp-menu-note),
+:root[data-keyboard-tight] :is(.q-ask-app, .q-banner-top, .q-notice-float) {
+  display: none;
+}
+/* The find bar only fades: it must still take the focus when it is opened. */
+:root[data-keyboard-tight] .q-find:not([data-typing]) {
+  opacity: 0;
+  pointer-events: none;
 }
 /* Guest messages waiting for the owner (ADR-044). */
 .q-guest-reqs {
@@ -3476,7 +3545,7 @@ dl.q-tool-io-in {
 .q-ask:has(> .q-cmd) {
   display: flex;
   flex-direction: column;
-  max-height: 45dvh;
+  max-height: calc((100dvh - var(--rein-keyboard, 0px)) * 0.45);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -3557,7 +3626,7 @@ dl.q-tool-io-in {
 .q-ask:has(> .q-ask-plan) {
   display: flex;
   flex-direction: column;
-  max-height: 60dvh;
+  max-height: calc((100dvh - var(--rein-keyboard, 0px)) * 0.6);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -3627,7 +3696,7 @@ textarea.q-ask-q-in {
   field-sizing: content;
   height: auto;
   min-height: 32px;
-  max-height: min(160px, 30dvh);
+  max-height: min(160px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.3));
   padding: 6px 10px;
   line-height: 20px;
   resize: none;
@@ -3718,6 +3787,15 @@ textarea.q-ask-q-in {
   overflow: auto;
   overscroll-behavior: contain;
 }
+/* Over an on-screen keyboard: short enough to fit. */
+:root[data-keyboard="open"] .q-comp-menu {
+  display: flex;
+  flex-direction: column;
+}
+:root[data-keyboard="open"] .q-comp-menu-list {
+  min-height: 0;
+  max-height: min(264px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.4));
+}
 .q-comp-menu-item {
   display: flex;
   width: 100%;
@@ -3773,6 +3851,10 @@ textarea.q-ask-q-in {
   border-top: 1px solid var(--line);
   font-size: 12px;
   color: var(--fg-3);
+}
+/* No hints for keys over an on-screen keyboard. */
+:root[data-keyboard="open"] .q-comp-menu-foot {
+  display: none;
 }
 .q-comp-menu .q-comp-menu-item .q-mono {
   font-size: 12px;
@@ -4334,14 +4416,27 @@ textarea.q-ask-q-in {
   white-space: nowrap;
 }
 
-/* Terminal */
+/* Terminal: 300px, less where the window has no room for it. */
 .q-term {
-  flex: none;
-  height: 300px;
+  flex: 0 1 300px;
   min-height: 0;
   border-top: 1px solid var(--line);
   display: flex;
   background: var(--bg-sunk);
+}
+/* The terminal beside the composer gives way before it does. */
+:root[data-keyboard="open"] .q-dock ~ .q-term {
+  flex-shrink: 999;
+}
+/* Typed in, it keeps a few lines, and a tall card in the dock scrolls. */
+:root[data-keyboard="open"] .q-dock ~ .q-term[data-typing] {
+  min-height: min(300px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.35));
+}
+/* A tight window has room for one of the two boxes over the keyboard: the one being
+   typed in. The other is back when the keyboard goes. */
+:root[data-keyboard-tight] .q-term-open > .q-dock:not([data-typing]),
+:root[data-keyboard-tight] .q-term-open > .q-dock[data-typing] ~ .q-term {
+  display: none;
 }
 /* On a phone: header, then output. */
 .q-term-main {
@@ -5323,6 +5418,10 @@ textarea.q-ask-q-in {
   content: "";
   flex: 0 0 max(0px, calc(50% - 5rem));
 }
+/* Over a keyboard the room above goes first, so Start stays while the text grows. */
+:root[data-keyboard="open"] .q-draft-stage::before {
+  flex-shrink: 1;
+}
 .q-draft-stage::after {
   content: "";
   flex: none;
@@ -5589,6 +5688,13 @@ textarea.q-ask-q-in {
   line-height: 22px;
   min-height: 52px;
   max-height: 208px;
+}
+/* As the thread's box: the pane is short over a keyboard, and Start is in it.
+   The phone's own cap is in phone.css. */
+@media (min-width: 640px) {
+  :root[data-keyboard="open"] .q-draft-comp textarea {
+    max-height: clamp(52px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.28), 208px);
+  }
 }
 .q-draft-comp .q-comp-f {
   flex-wrap: wrap;
@@ -6611,6 +6717,16 @@ textarea.q-ask-q-in {
   padding-block: 14px;
   align-items: flex-start;
 }
+/* The keyboard's room is the field's: the header leaves while the field is
+   under it, and scrolls while its own title is being edited. */
+:root[data-keyboard="open"] .q-pr-head {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+:root[data-keyboard="open"] .q-pr-head:not([data-typing]) {
+  display: none;
+}
 /* The header block is centred on its title line, so the action sits there. */
 .q-pr-head > .q-btn,
 .q-pr-actions {
@@ -7482,6 +7598,16 @@ textarea.q-ask-q-in {
     font-weight: 600;
     letter-spacing: -0.015em;
   }
+  /* A tool's question to the whole app waits for the message being typed. */
+  :root[data-keyboard="open"] .q-ask-app {
+    display: none;
+  }
+  /* A long title does not take the room of the message being typed. */
+  :root[data-keyboard="open"] .q-ph-th-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .q-fork-line {
     margin-top: 3px;
     font-size: 13px;
@@ -7567,7 +7693,7 @@ textarea.q-ask-q-in {
     font-size: 14px;
   }
   .q-dock {
-    padding: 8px 16px max(12px, env(safe-area-inset-bottom, 0px));
+    padding: 8px 16px max(12px, var(--safe-bottom));
     border-top: 1px solid var(--line);
     display: flex;
     flex-direction: column;
@@ -7658,6 +7784,10 @@ textarea.q-ask-q-in {
   border-top: 1px solid var(--line);
   background: var(--bg-side);
   padding: 6px 4px calc(6px + env(safe-area-inset-bottom, 0px));
+}
+/* Typing needs the room more than the tabs do. */
+:root[data-keyboard="open"] .q-ph-tabbar {
+  display: none;
 }
 .q-ph-tab {
   flex: 1;
@@ -7946,7 +8076,7 @@ textarea.q-ask-q-in {
   background: var(--bg-raised);
   border-radius: 14px 14px 0 0;
   box-shadow: var(--shadow-modal);
-  padding: 8px 0 max(12px, env(safe-area-inset-bottom, 0px));
+  padding: 8px 0 max(12px, var(--safe-bottom));
   animation: q-rise var(--duration-modal) var(--ease-enter);
 }
 .dark .q-ph-sheet {
@@ -8121,6 +8251,14 @@ textarea.q-ask-q-in {
   margin-top: auto;
   padding: 12px 16px 34px;
   border-top: 1px solid var(--line);
+}
+/* Between its nav and foot a tight window has no room for the code: all scrolls. */
+:root[data-keyboard-tight] .q-pair {
+  overflow-y: auto;
+}
+:root[data-keyboard-tight] .q-pair > .q-ph-body {
+  flex: none;
+  overflow: visible;
 }
 .q-pair-foot > .q-faint {
   font-size: 13px;
@@ -9566,6 +9704,13 @@ html.q-scanning #root {
   .q-pr-list-head h1,
   .q-pr-head h1 {
     white-space: nowrap;
+  }
+  /* Stacked, its rows keep their height and it scrolls (see .q-pr-head). */
+  :root[data-keyboard="open"] .q-pr-head {
+    flex-wrap: nowrap;
+  }
+  :root[data-keyboard="open"] .q-pr-head > * {
+    flex-shrink: 0;
   }
 
   .q-pr-cols {
@@ -11013,7 +11158,7 @@ button.q-upd-notes {
   transform: translateX(-50%);
   animation: q-dialog-in var(--duration-modal) var(--ease-enter);
   width: min(420px, calc(100vw - 32px));
-  max-height: min(72dvh, calc(100dvh - 120px));
+  max-height: min(72dvh, calc(100dvh - 120px - var(--rein-keyboard, 0px)));
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -11022,6 +11167,11 @@ button.q-upd-notes {
   box-shadow:
     var(--shadow-modal),
     inset 0 0 0 1px var(--line);
+}
+/* A tablet's or a turned phone's keyboard leaves too little under 14vh. */
+:root[data-keyboard="open"] .q-switch-dialog {
+  top: 16px;
+  max-height: calc(100dvh - 32px - var(--rein-keyboard, 0px));
 }
 .q-switch-dialog:focus {
   outline: none;
@@ -11035,11 +11185,11 @@ button.q-upd-notes {
   }
 }
 .q-switch-sheet {
-  max-height: min(72dvh, calc(100dvh - 64px));
+  max-height: min(72dvh, calc(100dvh - 64px - var(--rein-keyboard, 0px)));
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+  padding-bottom: max(12px, var(--safe-bottom));
 }
 /* The title row over the grouped model list, lined up with its group labels. */
 .q-switch-head {
@@ -13098,6 +13248,23 @@ button.q-upd-notes {
 }
 .q-ssh-signin-note:not(.q-danger) {
   color: var(--fg-2);
+}
+
+/* The dock over an on-screen keyboard, continued from `.q-dock`. Down here since
+   these reach any element, and the linter wants plainer selectors first. */
+:root[data-keyboard="open"] .q-dock :is(.q-composer, .q-ph-text) textarea {
+  max-height: clamp(44px, calc(var(--room) * 0.3), 132px);
+}
+:root[data-keyboard="open"] .q-dock-above > * {
+  flex-shrink: 0;
+}
+:root[data-keyboard="open"] .q-dock .q-col > * {
+  flex-shrink: 0;
+}
+/* A card being answered has the dock to itself; the composer and the files and
+   notices in it are back when the answer is done. */
+:root[data-keyboard="open"] .q-dock-above[data-typing]:not(:empty) ~ * {
+  display: none;
 }
 
 /* Windows contrast themes (ADR-261). The system replaces every background and

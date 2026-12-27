@@ -185,6 +185,8 @@ type RegionProps = {
   className?: string;
   /** Called once a render error is caught, e.g. to close the sheet that failed. */
   onFail?: () => void;
+  /** Leaves the screen that failed, for a region with nothing else to leave it by. */
+  onBack?: (() => void) | undefined;
   children: ReactNode;
 };
 type RegionState = { error: Error | null; stack: string | null; resetKey: unknown };
@@ -241,6 +243,11 @@ export class RegionBoundary extends Component<RegionProps, RegionState> {
             </h3>
             <p className="m-0">{i18n.t("common:crash.regionBody")}</p>
             <div className="flex flex-wrap justify-center gap-2">
+              {this.props.onBack ? (
+                <button type="button" className="q-btn secondary" onClick={this.props.onBack}>
+                  {i18n.t("common:back")}
+                </button>
+              ) : null}
               <button type="button" className="q-btn secondary" onClick={this.retry}>
                 <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 {i18n.t("common:crash.tryAgain")}

@@ -430,6 +430,7 @@ function Screen({
       ) : stream.url ? (
         <div
           className={cn("q-dev-screen", interactive && "live", !live && "stale")}
+          data-own-drag={interactive ? "" : undefined}
           aria-busy={!live || undefined}
           tabIndex={interactive ? 0 : -1}
           role="img"

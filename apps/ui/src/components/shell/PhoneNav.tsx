@@ -1,6 +1,5 @@
 import {
   ChartNoAxesColumnIcon,
-  ChevronLeftIcon,
   GitPullRequestIcon,
   InboxIcon,
   ServerIcon,
@@ -10,12 +9,14 @@ import type * as React from "react";
 import { useTranslation } from "react-i18next";
 
 import { PhoneSelectBar } from "@/components/inbox/BulkThreadActions";
+import { PhoneBackButton } from "@/components/shell/PhoneBack";
 import { pendingMcpApprovals, useMcp } from "@/features/mcp/store";
 import { useSelectMode } from "@/features/threads/selection";
 import type { ThreadSummary } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { formatNumber } from "@/lib/i18n";
 import { isLegacySummary, isSettled, isSnoozed, needsAttention } from "@/lib/inbox";
+import { goUp } from "@/lib/platform/goBack";
 import { type Route, SETTINGS_ROUTE } from "@/lib/router";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { everyThreadScoped } from "@/lib/store/machines";
@@ -75,6 +76,8 @@ function active(route: Route, key: string): boolean {
   }
   return route.kind === "placeholder" && route.surface === key;
 }
+
+export { PhoneBackButton };
 
 export function PhoneNav() {
   // Select mode (ADR-146) puts its action bar in the tab bar's place.
@@ -173,44 +176,17 @@ export function PhoneLargeTitle({
 }
 
 /**
- * A pushed phone screen's back control: a chevron and the name of the screen
- * it returns to ("‹ Pull requests"), the same as the thread's "‹ Inbox".
- */
-export function PhoneBackButton({
-  label,
-  ariaLabel,
-  onClick,
-}: {
-  /** The screen it returns to, shown beside the chevron. */
-  label: string;
-  /** A fuller accessible name, such as "Back to list". */
-  ariaLabel?: string;
-  onClick: () => void;
-}) {
-  return (
-    <button type="button" className="navbtn" aria-label={ariaLabel} onClick={onClick}>
-      <ChevronLeftIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-      <span>{label}</span>
-    </button>
-  );
-}
-
-/**
  * The nav bar's back control on a screen opened from the phone's Settings
  * list: a chevron and "Settings", returning to that list.
  */
 export function PhoneSettingsBack() {
   const { t } = useTranslation("sidebar");
   return (
-    <button
-      type="button"
-      className="navbtn"
-      aria-label={t("settingsNav.backToSettings")}
-      onClick={() => navigate(SETTINGS_ROUTE)}
-    >
-      <ChevronLeftIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-      <span>{t("footer.settings")}</span>
-    </button>
+    <PhoneBackButton
+      label={t("footer.settings")}
+      ariaLabel={t("settingsNav.backToSettings")}
+      onClick={() => goUp(SETTINGS_ROUTE)}
+    />
   );
 }
 

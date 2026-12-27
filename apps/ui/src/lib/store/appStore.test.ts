@@ -103,6 +103,7 @@ import {
   setThreadAutoSettle,
   settleThread,
   settleThreads,
+  setView,
   snoozeThread,
   startConnection,
   startThread,
@@ -950,6 +951,20 @@ describe("new-thread draft starts", () => {
     expect(result).toMatchObject({ ok: false, error: { code: "origin_unavailable" } });
     expect(shownToasts().length).toBe(before);
     expect(getState().ui.newThreadOpen).toBe(true);
+  });
+
+  it("goes to the inbox when a start fails, but not from a thread opened meanwhile", async () => {
+    const refused = new ReinRequestError(protoError("origin_unavailable", "offline"));
+    openNewThread({ host: "draft_host", workspace: "/tmp/project" });
+    fake.request.mockRejectedValueOnce(refused);
+    await startThread({ ...input, chat: false });
+    expect(getState().ui.route).toEqual({ kind: "inbox" });
+
+    fake.request.mockRejectedValueOnce(refused);
+    const started = startThread({ ...input, chat: false });
+    navigate({ kind: "thread", threadId: "th_other" });
+    await started;
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "th_other" });
   });
 });
 
@@ -3769,5 +3784,38 @@ describe("a turn waiting for its CLI's update (ADR-227)", () => {
       ),
     );
     expect(failed.needs_attention).toBe(true);
+  });
+});
+
+describe("leaving the IDE's own page", () => {
+  const thread = threadSummary({ threadId: "ide_thread", host: "ide_host" });
+
+  function openIde(threads: ThreadSummary[]): void {
+    seedHosts(["ide_host"]);
+    const state = getState();
+    store.setState({
+      ...state,
+      threads: Object.fromEntries(threads.map((item) => [item.thread_id, item])),
+      ui: { ...state.ui, selectedThreadId: thread.thread_id },
+    });
+    navigate({ kind: "ide" });
+    expect(getState().ui.layout.view).toBe("ide");
+  }
+
+  it("goes to the conversation whose project it shows", () => {
+    openIde([thread]);
+    store.setState({ ...getState(), ui: { ...getState().ui, panelMaximized: true } });
+    setView("thread");
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "ide_thread" });
+    expect(getState().ui.layout.view).toBe("thread");
+    // The panel does not stay over it.
+    expect(getState().ui.panelMaximized).toBe(false);
+  });
+
+  it("goes to the inbox when there is none", () => {
+    openIde([]);
+    setView("thread");
+    expect(getState().ui.route).toEqual({ kind: "inbox" });
+    expect(getState().ui.layout.view).toBe("thread");
   });
 });

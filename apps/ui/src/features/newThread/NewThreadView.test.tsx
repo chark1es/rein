@@ -100,6 +100,7 @@ const mock = vi.hoisted(() => {
       prActions: true,
       onBinary: () => () => undefined,
       onStatus: () => () => undefined,
+      getSnapshot: () => ({ status: "online" }),
     },
     /** The store's subscribers (window capture's chooser wait). */
     storeListeners: new Set<() => void>(),

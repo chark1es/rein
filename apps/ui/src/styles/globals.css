@@ -8,8 +8,9 @@
    rule targets its .q-mem-* classes. */
 @import "./phone.css";
 
+/* What the on-screen keyboard covers is off the end (`keyboardInset.ts`). */
 #root {
-  height: 100dvh;
+  height: calc(100dvh - var(--rein-keyboard, 0px));
   min-height: 0;
 }
 
@@ -48,7 +49,7 @@ button {
 
 @layer components {
   .pb-safe {
-    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+    padding-bottom: max(0.5rem, var(--safe-bottom, 0px));
   }
 
   .h-safe-nav {

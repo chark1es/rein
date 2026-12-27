@@ -75,11 +75,11 @@ function CommandDialog({
       />
       <DialogContent
         className={cn(
-          "fixed inset-x-0 top-[clamp(--spacing(4),12vh,--spacing(24))] mx-auto flex max-h-[calc(100dvh-clamp(--spacing(4),12vh,--spacing(24))-var(--spacing)*4)] w-[min(--spacing(155),calc(100vw-var(--spacing)*8))] flex-col overflow-hidden rounded-2xl bg-popover p-0 text-popover-foreground shadow-modal outline-none",
+          "fixed inset-x-0 top-[clamp(--spacing(4),12vh,--spacing(24))] mx-auto flex max-h-[calc(100dvh-clamp(--spacing(4),12vh,--spacing(24))-var(--spacing)*4-var(--rein-keyboard,0px))] w-[min(--spacing(155),calc(100vw-var(--spacing)*8))] flex-col overflow-hidden rounded-2xl bg-popover p-0 text-popover-foreground shadow-modal outline-none",
           "transition-[opacity,translate] duration-popup ease-enter data-starting-style:-translate-y-1 data-starting-style:opacity-0",
           "data-ending-style:opacity-0 data-ending-style:duration-popup-exit data-ending-style:ease-exit",
           "motion-reduce:transition-opacity",
-          "phone:inset-0 phone:top-0 phone:pt-[env(safe-area-inset-top)] phone:pb-safe phone:h-full phone:max-h-none phone:w-full phone:rounded-none phone:border-0",
+          "phone:inset-0 phone:top-0 phone:pt-[env(safe-area-inset-top)] phone:pb-safe phone:h-[calc(100%-var(--rein-keyboard,0px))] phone:max-h-none phone:w-full phone:rounded-none phone:border-0",
           className,
         )}
       >

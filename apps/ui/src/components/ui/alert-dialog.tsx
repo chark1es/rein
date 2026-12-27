@@ -30,7 +30,7 @@ function AlertDialogContent({
       <AlertDialogContentPrimitive
         className={cn(
           modalSurfaceClassName,
-          "fixed inset-0 m-auto h-fit max-h-[calc(100dvh-4rem)] w-[calc(100%-2rem)] max-w-100 rounded-2xl",
+          "fixed inset-0 bottom-[var(--rein-keyboard,0px)] m-auto h-fit max-h-[calc(100dvh-var(--dialog-gap,4rem)-var(--rein-keyboard,0px))] w-[calc(100%-2rem)] max-w-100 rounded-2xl",
           "transition-[opacity,translate] duration-modal ease-enter",
           "data-starting-style:translate-y-2 data-starting-style:opacity-0",
           "data-ending-style:translate-y-1 data-ending-style:opacity-0 data-ending-style:duration-modal-exit data-ending-style:ease-exit",

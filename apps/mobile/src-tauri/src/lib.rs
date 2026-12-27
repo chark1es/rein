@@ -19,8 +19,8 @@
 //!   (ADR-118);
 //! - `home_widgets_status` / `home_widgets_sync`: the widgets agents keep for
 //!   the home screen, on both phones (ADR-276);
-//! - the Android back button: MainActivity asks the page to close what is open
-//!   first (ADR-260), then walks the WebView's history;
+//! - the Android back button: MainActivity asks the page to go back and leaves
+//!   the app only when there is nowhere to go (ADR-260, ADR-288);
 //! - over-the-air interface updates (`ota`, ADR-120): a signed newer build of
 //!   the web interface is downloaded and served from the next start, with the
 //!   built-in one as the fallback.

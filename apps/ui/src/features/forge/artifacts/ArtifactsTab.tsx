@@ -13,6 +13,7 @@ import type {
   ForgeRepoRef,
 } from "@/gen";
 import { formatDateTime, formatNumber } from "@/lib/i18n";
+import { useBackLayer } from "@/lib/platform/backStack";
 import { usePrApi } from "../route/usePrRoute";
 import { forgeLabel, type PrArtifactRef, shortSha } from "../store";
 import { useArtifactPage } from "./useArtifactPage";
@@ -94,6 +95,7 @@ export function ArtifactsTab({ repo, number, accountId, head, commits }: Artifac
   const [nonce, setNonce] = useState(0);
   const [open, setOpen] = useState<{ artifact: ForgeArtifact; ref: PrArtifactRef } | null>(null);
   const revision = picked ?? head;
+  useBackLayer(open !== null, () => setOpen(null));
 
   useEffect(() => {
     void nonce;

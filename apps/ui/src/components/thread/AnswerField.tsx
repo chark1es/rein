@@ -8,7 +8,7 @@ function sizesItself(): boolean {
   return typeof CSS !== "undefined" && !!CSS.supports?.("field-sizing", "content");
 }
 
-function fit(element: HTMLTextAreaElement): void {
+function fitToText(element: HTMLTextAreaElement): void {
   // Keep the space occupied while measuring so the surrounding sheet or
   // chat doesn't scroll upwards and stop following the reply.
   element.style.marginBottom = `${element.offsetHeight}px`;
@@ -43,7 +43,7 @@ export function AnswerField({
   // biome-ignore lint/correctness/useExhaustiveDependencies: the text is what changes the height
   useLayoutEffect(() => {
     const element = field.current;
-    if (element && !sizesItself()) fit(element);
+    if (element && !sizesItself()) fitToText(element);
   }, [value]);
   useLayoutEffect(() => {
     const element = field.current;
@@ -54,7 +54,7 @@ export function AnswerField({
     const observer = new ResizeObserver(() => {
       if (element.offsetWidth === width) return;
       width = element.offsetWidth;
-      fit(element);
+      fitToText(element);
     });
     observer.observe(element);
     return () => observer.disconnect();

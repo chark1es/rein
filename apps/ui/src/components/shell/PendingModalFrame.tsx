@@ -125,7 +125,7 @@ export function PendingModalFrame({
   return (
     <div
       className={cn(
-        "fixed inset-0 z-50 flex justify-center",
+        "fixed inset-0 bottom-[var(--rein-keyboard,0px)] z-50 flex justify-center",
         isPhone ? "items-end p-0" : "items-center p-4",
       )}
     >
@@ -145,7 +145,7 @@ export function PendingModalFrame({
         className={cn(
           "relative z-10 flex flex-col overflow-hidden bg-popover text-sm text-popover-foreground shadow-modal outline-none",
           isPhone
-            ? "max-h-[92dvh] w-full rounded-t-2xl pb-safe"
+            ? "max-h-[calc(92dvh-var(--rein-keyboard,0px))] w-full rounded-t-2xl pb-safe"
             : "w-full max-w-sm rounded-2xl border border-line",
         )}
       >

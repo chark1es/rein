@@ -131,10 +131,14 @@ export function AcpRegistryDialog({
   return (
     <Dialog
       open
-      onOpenChange={(open) => {
+      onOpenChange={(open, details) => {
         // An install goes on without this window, but closing it would hide
         // how that ended.
-        if (!open && !installing) onClose();
+        if (open || installing) return;
+        // Back, which arrives as Escape, returns to the list an agent was
+        // picked from first (ADR-260).
+        if (details.reason === "escape-key" && chosen !== null && start === null) setChosen(null);
+        else onClose();
       }}
     >
       <DialogContent size="lg">

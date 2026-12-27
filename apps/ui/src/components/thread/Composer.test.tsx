@@ -212,11 +212,19 @@ vi.mock("@/lib/store/appStore", () => ({
   toastAddedToDraft: mock.toastAddedToDraft,
   pushToast: mock.pushToast,
   openThread: mock.openThread,
-  getClient: () => ({ request: mock.request }),
+  getClient: () => ({
+    request: mock.request,
+    onStatus: () => () => undefined,
+    getSnapshot: () => ({ status: "online" }),
+  }),
   threadTarget: (threadId: string) => ({
     key: mock.front.key,
     threadId,
-    client: { request: mock.request },
+    client: {
+      request: mock.request,
+      onStatus: () => () => undefined,
+      getSnapshot: () => ({ status: "online" }),
+    },
   }),
   sliceFor: () => mock.state,
   store: {

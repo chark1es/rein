@@ -198,7 +198,7 @@ describe("inbox start screen", () => {
     expect(mock.openNewThread).not.toHaveBeenCalled();
     // Not a blank pane: the way back to the start screen.
     fireEvent.click(screen.getByRole("button", { name: "Back to start" }));
-    expect(mock.navigate).toHaveBeenCalledWith({ kind: "inbox" });
+    expect(mock.navigate).toHaveBeenCalledWith({ kind: "inbox" }, { replace: true });
   });
 
   it("shows the question while the saved project's list loads", () => {
