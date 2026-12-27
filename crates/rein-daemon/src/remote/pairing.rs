@@ -40,9 +40,9 @@ pub struct DirectPairingFile {
     pub endpoints: Vec<String>,
     /// Human label, normally the host name.
     pub label: Option<String>,
-    /// Scopes the paired device is granted. `reind pair --direct` without
-    /// `--scope` writes `view` and `approve`; a file from before scopes existed
-    /// reads the same safe default rather than every scope.
+    /// Scopes the paired device is granted. `reind pair --direct` always
+    /// writes them; a file that records none reads `view` and `approve`, never
+    /// the full default, because nobody is known to have chosen it.
     #[serde(default = "minimal_scopes")]
     pub scopes: Vec<rein_protocol::PairScope>,
     /// Pairs only a device that reached this daemon over loopback: an SSH

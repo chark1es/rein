@@ -2062,10 +2062,7 @@ async fn upgrade_inner(
             "this proof was already used",
         ));
     }
-    let scopes = state
-        .store
-        .device_scopes_for(device.id, &device.kind)
-        .await?;
+    let scopes = state.store.device_scopes(device.id).await?;
     let authed = Authed {
         claims,
         user,

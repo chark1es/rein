@@ -29,8 +29,6 @@ pub async fn create(
     machine_id: Uuid,
     scopes: Option<Vec<PairScope>>,
 ) -> Result<PairingCreateResponse> {
-    // Handing out scopes is itself an admin act: a device cannot mint a
-    // pairing more powerful than the one it holds *on this machine*.
     let scopes = PairScope::normalize(scopes.unwrap_or_else(|| PairScope::DEFAULT.to_vec()));
     let machine = state.store.machine(machine_id).await?;
     if machine.user_id != authed.user.id {
@@ -39,9 +37,12 @@ pub async fn create(
             "machine belongs to another user",
         ));
     }
+    // Handing out scopes is itself an admin act, and a device cannot mint a
+    // pairing more powerful than the one it holds *on this machine* (ADR-289).
     authed
         .require_on(state, machine_id, PairScope::Admin)
         .await?;
+    authed.require_all_on(state, machine_id, &scopes).await?;
     let daemon_device_id = machine.daemon_device_id.ok_or_else(|| {
         AppError::conflict(
             "machine_has_no_daemon",

@@ -398,21 +398,30 @@ impl Authed {
         machine_id: Uuid,
         scope: PairScope,
     ) -> Result<()> {
-        let scopes = state
+        self.require_all_on(state, machine_id, &[scope]).await
+    }
+
+    /// [`Self::require_on`] for several scopes: names the first one missing.
+    pub async fn require_all_on(
+        &self,
+        state: &AppState,
+        machine_id: Uuid,
+        needed: &[PairScope],
+    ) -> Result<()> {
+        let held = state
             .store
             .machine_scopes(machine_id, self.device.id)
             .await?;
-        if scopes.contains(&scope) {
-            Ok(())
-        } else {
-            Err(AppError::forbidden_hint(
+        match needed.iter().find(|scope| !held.contains(scope)) {
+            None => Ok(()),
+            Some(missing) => Err(AppError::forbidden_hint(
                 "scope_required",
                 format!(
                     "this device was not paired with the `{}` scope on this machine",
-                    scope.as_str()
+                    missing.as_str()
                 ),
                 "Pair the device again and enable that permission for this machine.",
-            ))
+            )),
         }
     }
 
@@ -536,10 +545,7 @@ impl FromRequestParts<AppState> for Authed {
                 "this proof was already used",
             ));
         }
-        let scopes = state
-            .store
-            .device_scopes_for(device.id, &device.kind)
-            .await?;
+        let scopes = state.store.device_scopes(device.id).await?;
         Ok(Authed {
             claims,
             user,
@@ -1963,8 +1969,8 @@ async fn delete_account(
 /// The account's devices, each carrying the scopes it holds right now.
 async fn device_wires(state: &AppState, user_id: Uuid) -> Result<Vec<ConnectDevice>> {
     let rows = state.store.devices(user_id).await?;
-    let kinds: Vec<(Uuid, &str)> = rows.iter().map(|row| (row.id, row.kind.as_str())).collect();
-    let mut scopes_by_device = state.store.device_scopes_batch(&kinds).await?;
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let mut scopes_by_device = state.store.device_scopes_batch(&ids).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
         let mut wire = row.to_wire();

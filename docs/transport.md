@@ -874,7 +874,8 @@ reind pair --scope approve --scope terminal   # view is always granted
 The scopes are `view`, `approve` (start/reply/approve/control runs and the forge
 write actions), `terminal`, `files` (browse, read and edit) and `admin`
 (configuration: MCP, skills, proxy, forge accounts, policy). With no `--scope`
-the device gets everything but `admin`. The relay records them on the
+the device gets all of them, and a device can only grant scopes it holds itself
+on that computer (ADR-289). The relay records them on the
 device-machine link, signs them into the device's access token (`scp`), and
 sends them to the daemon in its device lists. The daemon
 checks every request with `ClientRequest::required_scope()` and answers
@@ -888,7 +889,7 @@ is ignored), and a relay snapshot on reconnect removes connect-paired devices it
 no longer lists and ends their sessions, and a pending device stays pending
 through every snapshot until the host decides. `reind pair --direct --scope …`
 writes the scopes into `direct-pairing.json`; the device that pairs holds
-exactly those (no `--scope`: `view` and `approve`). Network access must be on
+exactly those (no `--scope`: all of them). Network access must be on
 first, because the QR carries the network listener's address. Binary PTY input
 needs `Hello`, `terminal`, and a viewer this connection attached.
 

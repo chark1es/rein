@@ -890,7 +890,6 @@
     "scan": "Scan with the rein app on the other device, or copy the link.",
     "generateNew": "Generate a new code to pair.",
     "oneDevice": "One device, once. Expires in <countdown>{{time}}</countdown>.",
-    "adminNote": "Admin lets that device change hosts, devices and this setting on {{host}}.",
     "thisComputerLower": "this computer",
     "deviceName": "Device {{id}}",
     "connected": "Connected",
@@ -976,7 +975,13 @@
       "newCode": "New code",
       "preparing": "Preparing a code…",
       "noCode": "No code yet",
-      "generate": "Generate a pairing code"
+      "generate": "Generate a pairing code",
+      "permissions": "Permissions",
+      "permissionsHint": "Limit what the paired device can do.",
+      "readOnly": "Read only",
+      "standard": "Standard",
+      "terminalNote": "Commands run as that computer's user, so they can change its files too",
+      "adminNote": "The paired device can change settings on {{host}}, and add or remove other devices."
     },
     "includesApp": "Includes the rein app",
     "approval": {

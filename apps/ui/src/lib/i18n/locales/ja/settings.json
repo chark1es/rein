@@ -880,7 +880,6 @@
     "scan": "もう一方のデバイスの rein アプリでスキャンするか、リンクをコピーしてください。",
     "generateNew": "ペアリングするには新しいコードを生成してください。",
     "oneDevice": "1 台のデバイスで 1 回のみ。<countdown>{{time}}</countdown> 後に期限切れになります。",
-    "adminNote": "「管理」を付与すると、そのデバイスは {{host}} のホスト、デバイス、この設定を変更できます。",
     "thisComputerLower": "このコンピューター",
     "deviceName": "デバイス {{id}}",
     "connected": "接続中",
@@ -966,7 +965,13 @@
       "newCode": "新しいコード",
       "preparing": "コードを準備中…",
       "noCode": "コードはまだありません",
-      "generate": "ペアリングコードを生成"
+      "generate": "ペアリングコードを生成",
+      "permissions": "権限",
+      "permissionsHint": "ペアリングしたデバイスにできることを制限します。",
+      "readOnly": "読み取り専用",
+      "standard": "標準",
+      "terminalNote": "コマンドはそのコンピューターのユーザーとして実行されるため、ファイルも変更できます",
+      "adminNote": "ペアリングしたデバイスは {{host}} の設定を変更し、ほかのデバイスを追加または削除できます。"
     },
     "includesApp": "rein アプリを含む",
     "approval": {

@@ -42,8 +42,9 @@ import {
   useNetworkAccess,
 } from "./networkAccessStore";
 import { useOwnDaemon } from "./ownDaemon";
-import { scopeLabel, scopeSub, scopesLabel } from "./pairingScopeLabels";
-import { DEFAULT_PAIR_SCOPES, SCOPE_OPTIONS, toggleScope } from "./pairingScopes";
+import { PairPermissions } from "./PairPermissions";
+import { scopesLabel } from "./pairingScopeLabels";
+import { DEFAULT_PAIR_SCOPES } from "./pairingScopes";
 import { QrCode } from "./QrCode";
 import { shellKind, useRemote } from "./remoteStore";
 
@@ -81,7 +82,7 @@ export function DirectPairingBlock({
   scopes,
   hostName,
   now,
-  onToggleScope,
+  onChangeScopes,
   onNewCode,
   onCancel,
 }: {
@@ -89,7 +90,7 @@ export function DirectPairingBlock({
   scopes: readonly PairScope[];
   hostName: string | null;
   now: number;
-  onToggleScope: (scope: PairScope) => void;
+  onChangeScopes: (scopes: PairScope[]) => void;
   onNewCode: () => void;
   onCancel: () => void;
 }) {
@@ -97,7 +98,6 @@ export function DirectPairingBlock({
   const [copied, setCopied] = useState(false);
   const remaining = offer.expiresAt - now;
   const expired = remaining <= 0;
-  const admin = scopes.includes("admin");
 
   return (
     <div
@@ -130,36 +130,12 @@ export function DirectPairingBlock({
             />
           )}
         </div>
-        <div className="q-pair-scopes mt-3">
-          {SCOPE_OPTIONS.map((scope) => {
-            const on = scope.locked || scopes.includes(scope.id);
-            return (
-              <label key={scope.id} className="q-pair-scope">
-                <input
-                  type="checkbox"
-                  className="sr-only"
-                  checked={on}
-                  disabled={scope.locked}
-                  onChange={() => onToggleScope(scope.id)}
-                />
-                <span className={`q-check${on ? " on" : ""}`} aria-hidden>
-                  {on ? <CheckIcon className="q-icon s14" strokeWidth={2} /> : null}
-                </span>
-                <span>
-                  <span className="font-medium">{scopeLabel(scope.id)}</span>
-                  {scopeSub(scope.id) ? (
-                    <span className="q-faint sub">{scopeSub(scope.id)}</span>
-                  ) : null}
-                </span>
-              </label>
-            );
-          })}
-        </div>
-        {admin ? (
-          <div className="q-faint" style={{ fontSize: 12, marginTop: 8 }}>
-            {t("network.adminNote", { host: hostName ?? t("network.thisComputerLower") })}
-          </div>
-        ) : null}
+        <PairPermissions
+          scopes={scopes}
+          grantable={DEFAULT_PAIR_SCOPES}
+          host={hostName ?? t("network.thisComputerLower")}
+          onChange={onChangeScopes}
+        />
         <div className="flex gap-1.5 mt-3 flex-wrap">
           <button
             type="button"
@@ -490,7 +466,7 @@ export function NetworkAccessSettings() {
           scopes={scopes}
           hostName={hostName}
           now={now}
-          onToggleScope={(scope) => setScopes((current) => toggleScope(current, scope))}
+          onChangeScopes={setScopes}
           onNewCode={() => void createDirectPairing(scopes)}
           onCancel={() => {
             setOpen(false);

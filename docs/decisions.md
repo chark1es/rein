@@ -1319,7 +1319,8 @@ a web backend, not another platform backend.
 
 ## ADR-042: Pairing scopes and a typed short code
 
-**Status:** Accepted. Amended by ADR-097 (no code comparison for devices of one account).
+**Status:** Accepted. Amended by ADR-097 (no code comparison for devices of one account) and ADR-289
+(every scope by default, and a device grants only what it holds).
 
 A pairing used to make an all-powerful device and showed a fake code. Now it
 grants a set of scopes (`view`, `approve`, `terminal`, `files`, `admin`; `view`
@@ -6223,7 +6224,8 @@ little gain).
 
 **Status:** Accepted. Amends ADR-030, ADR-042, ADR-083 and ADR-096 for devices of one account on
 one rein-connect. Amended by ADR-100: renaming and removing the account's devices is an
-account action any signed-in app may take, without `admin`.
+account action any signed-in app may take, without `admin`. Amended by ADR-289: an account link
+carries every scope, `admin` included.
 
 A person signed in to rein-connect on their phone and on their computer still had to pair the two:
 a QR or typed code, then a code comparison on both screens (ADR-042, ADR-083), and after ADR-096 a
@@ -21813,3 +21815,48 @@ keyboard: edge to edge, Android no longer resizes the window for it, and iOS pan
   store build, not over the air.
 - A new route needs its line in `parentRoute`, and a fixed surface must take `--rein-keyboard` off its height.
 - While a device waits for approval (ADR-121), Back closes popups and never cancels the request.
+
+---
+
+## ADR-289: A paired device gets full access unless the person limits it, like T3 Code
+
+Date: 2026-12-27. Amends ADR-042 and ADR-097.
+
+### Context
+
+A device paired on the network got `view` and `approve`, one paired through the relay with
+`reind pair` everything but `admin`, a device of the account the same, and an unpaired phone only
+`view` where a browser held everything. What a device could do depended on how it was added and on
+what kind it was. T3 Code has one rule: a pairing grants full access, and the person narrows it when
+they create the link.
+
+### Decision
+
+Rein keeps its five scopes and takes T3 Code's rules for them.
+
+- **One default.** A pairing that names no scopes grants all five, over the relay, on the network,
+  over SSH, in Settings and in `reind pair`. Account links (ADR-097) carry all five too. Migration
+  `0025_account_links_full_access.sql` raises the links that exist, because the relay wrote them and
+  nobody chose them.
+- **The kind of device plays no part.** A phone that is not paired with any computer holds what a
+  desktop app or browser holds.
+- **Narrow when creating.** Settings starts with every permission on and offers **Read only** and
+  **Standard**. Read only is `view`: Rein has no separate scope for reading files or terminals.
+- **A device grants only what it holds.** Creating a pairing needs `admin` and every scope the
+  pairing would carry, on that computer. The relay and the daemon both check, and Settings offers
+  only what this device can give. Leaving the scopes out asks for all of them, so a narrower device
+  is refused rather than given less than it asked for.
+- **Existing pairings keep their scopes.** Pair the device again to change them.
+- **An unknown grant is not a full one.** An operator's `REIN_PAIRING_PSK`, and a pairing file that
+  records no scopes, still give `view` and `approve`.
+
+### Consequences
+
+`terminal` and `approve` already run commands as the user the daemon runs as, so `admin` was never a
+boundary for a device that held them. It is now one step instead of two: whoever scans an unexpired
+code, gets into the rein-connect account, or controls the relay can change a computer's settings and
+add devices. A code still works once and expires, a typed code or relay QR is still compared on both
+screens, and "Require approval for new devices" (ADR-121) still holds new account devices back.
+
+A relay or daemon from before this keeps its own default. The app names the scopes it wants, so a
+new app gets the same result from either.

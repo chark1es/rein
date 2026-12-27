@@ -185,8 +185,7 @@ type SkillsBody = Extract<ClientRequest, { type: `skills_${string}` }>;
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
-/** Every direct pairing starts from view + approve unless scopes are asked for. */
-const DEFAULT_DIRECT_SCOPES: PairScope[] = ["view", "approve"];
+/** Every scope, in order: what a direct pairing grants unless some are named. */
 const PAIR_SCOPE_ORDER: readonly PairScope[] = ["view", "approve", "terminal", "files", "admin"];
 const NETWORK_PORT = 47810;
 
@@ -5280,7 +5279,7 @@ class MockDaemon {
           );
           return;
         }
-        const requested = body.scopes.length > 0 ? body.scopes : DEFAULT_DIRECT_SCOPES;
+        const requested = body.scopes.length > 0 ? body.scopes : PAIR_SCOPE_ORDER;
         const held = new Set<PairScope>(["view", ...requested]);
         const scopes = PAIR_SCOPE_ORDER.filter((scope) => held.has(scope));
         const expiresAt = Math.floor((Date.now() + 10 * 60_000) / 1_000);

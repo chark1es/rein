@@ -900,7 +900,6 @@
     "scan": "Escanéalo con la app rein en el otro dispositivo o copia el enlace.",
     "generateNew": "Genera un código nuevo para vincular.",
     "oneDevice": "Un dispositivo, una vez. Caduca en <countdown>{{time}}</countdown>.",
-    "adminNote": "Admin permite que ese dispositivo cambie hosts, dispositivos y este ajuste en {{host}}.",
     "thisComputerLower": "este equipo",
     "deviceName": "Dispositivo {{id}}",
     "connected": "Conectado",
@@ -986,7 +985,13 @@
       "newCode": "Código nuevo",
       "preparing": "Preparando un código…",
       "noCode": "Aún no hay código",
-      "generate": "Generar un código de vinculación"
+      "generate": "Generar un código de vinculación",
+      "permissions": "Permisos",
+      "permissionsHint": "Limita lo que puede hacer el dispositivo vinculado.",
+      "readOnly": "Solo lectura",
+      "standard": "Estándar",
+      "terminalNote": "Los comandos se ejecutan con el usuario de ese ordenador, así que también pueden cambiar sus archivos",
+      "adminNote": "El dispositivo vinculado puede cambiar los ajustes de {{host}} y añadir o quitar otros dispositivos."
     },
     "includesApp": "Incluye la app de rein",
     "approval": {

@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { scopeSub, scopesLabel } from "./pairingScopeLabels";
 import {
+  DEFAULT_PAIR_SCOPES,
   formatShortCode,
+  grantableScopes,
   isCompleteShortCode,
   maskShortCode,
   orderedScopes,
@@ -24,6 +26,17 @@ describe("pairing scopes", () => {
     scopes = toggleScope(scopes, "approve");
     expect(scopes).toEqual(["view", "terminal"]);
     expect(toggleScope(scopes, "view")).toEqual(["view", "terminal"]);
+  });
+
+  it("grants everything unless the person limits it (ADR-289)", () => {
+    expect(DEFAULT_PAIR_SCOPES).toEqual(["view", "approve", "terminal", "files", "admin"]);
+  });
+
+  it("offers only what this device holds itself", () => {
+    expect(grantableScopes(["admin", "view"])).toEqual(["view", "admin"]);
+    // A relay from before scopes lists none: nothing limits this device.
+    expect(grantableScopes([])).toEqual(DEFAULT_PAIR_SCOPES);
+    expect(grantableScopes(undefined)).toEqual(DEFAULT_PAIR_SCOPES);
   });
 
   it("labels a device's scopes", () => {

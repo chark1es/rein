@@ -1620,7 +1620,8 @@ pub enum ClientRequest {
     /// offer replaces any pairing that is already open, so the CLI and the UI
     /// never arm two secrets at once.
     CreateDirectPairing {
-        /// Scopes the new device is granted; `view` and `approve` when empty.
+        /// Scopes the new device is granted; every scope when empty. The
+        /// caller must hold each of them.
         #[serde(default)]
         scopes: Vec<crate::connect::PairScope>,
         /// Label shown next to the QR; the host name when absent.

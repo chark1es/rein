@@ -51,6 +51,10 @@ pub(super) async fn handle(
             Ok(snapshot(state))
         }
         ClientRequest::CreateDirectPairing { scopes, label } => {
+            // A device hands out only what it holds itself (ADR-289).
+            for scope in crate::direct_scopes(&scopes) {
+                crate::remote::authorize_scope(&conn.state.devices, &conn.origin, scope)?;
+            }
             let offer = conn.state.network.create_direct_pairing(scopes, label)?;
             // Never audit the URI: it carries the one-time secret.
             conn.audit(

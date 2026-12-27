@@ -110,9 +110,8 @@ fn endpoint_text(host: &str, port: u16) -> String {
 }
 
 /// The scopes an SSH pairing grants: exactly the requested ones plus `view`,
-/// or `view` and `approve` when none were named, like `pair --direct`. The
-/// desktop asks for every scope explicitly: whoever can sign in over SSH
-/// already has the whole account on that computer.
+/// or every scope when none were named, like `pair --direct`. Whoever can sign
+/// in over SSH already has the whole account on that computer.
 pub fn ssh_scopes(requested: &[PairScope]) -> Vec<PairScope> {
     crate::direct_scopes(requested)
 }
@@ -1051,8 +1050,8 @@ mod tests {
     }
 
     #[test]
-    fn an_ssh_pairing_with_no_scopes_grants_the_safe_default() {
-        assert_eq!(ssh_scopes(&[]), PairScope::MINIMAL.to_vec());
+    fn an_ssh_pairing_grants_every_scope_unless_it_names_some() {
+        assert_eq!(ssh_scopes(&[]), PairScope::ALL.to_vec());
         assert_eq!(
             ssh_scopes(&[PairScope::Files]),
             vec![PairScope::View, PairScope::Files]
