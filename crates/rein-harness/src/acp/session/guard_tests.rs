@@ -70,8 +70,8 @@ impl Agent {
 
     /// Nothing more was written to the agent.
     async fn expect_silence(&mut self) {
-        let frame = tokio::time::timeout(Duration::from_millis(100), next_frame(&mut self.reader))
-            .await;
+        let frame =
+            tokio::time::timeout(Duration::from_millis(100), next_frame(&mut self.reader)).await;
         assert!(frame.is_err(), "{frame:?}");
     }
 
@@ -145,7 +145,9 @@ async fn open_with(
         AcpSession::start(&client, &spec, policy, workspace.path()),
         async {
             let initialize = agent.expect("initialize").await;
-            agent.reply(&initialize, json!({"protocolVersion": 1})).await;
+            agent
+                .reply(&initialize, json!({"protocolVersion": 1}))
+                .await;
             let new_session = agent.expect("session/new").await;
             agent.reply(&new_session, reply).await;
         }
@@ -269,7 +271,9 @@ async fn a_model_reply_that_changes_the_level_is_checked_before_another_prompt()
         AcpSession::start(&client, &spec, policy(), workspace.path()),
         async {
             let initialize = agent.expect("initialize").await;
-            agent.reply(&initialize, json!({"protocolVersion": 1})).await;
+            agent
+                .reply(&initialize, json!({"protocolVersion": 1}))
+                .await;
             let new_session = agent.expect("session/new").await;
             agent
                 .reply(
@@ -283,13 +287,17 @@ async fn a_model_reply_that_changes_the_level_is_checked_before_another_prompt()
     let (changed, ()) = tokio::join!(session.set_model("m2"), async {
         let model = agent.expect("session/set_config_option").await;
         assert_eq!(model["params"]["configId"], "model");
-        agent.reply(&model, json!({"configOptions":options("m2","auto")})).await;
+        agent
+            .reply(&model, json!({"configOptions":options("m2","auto")}))
+            .await;
     });
     changed.expect("model");
     let restore = agent.expect("session/set_config_option").await;
     assert_eq!(restore["params"]["configId"], "mode");
     assert_eq!(restore["params"]["value"], "default");
-    agent.reply(&restore, json!({"configOptions":options("m2","default")})).await;
+    agent
+        .reply(&restore, json!({"configOptions":options("m2","default")}))
+        .await;
     session.shutdown().await.expect("shutdown");
 }
 
@@ -366,7 +374,11 @@ async fn stopped_turn(result: Value, rpc_error: bool) {
     }
     let seen = turn(&mut open.events).await;
     assert_eq!(status(&seen), TurnStatus::Failed);
-    assert!(!seen.iter().any(|event| matches!(event, HarnessEvent::LimitHit { .. })));
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, HarnessEvent::LimitHit { .. }))
+    );
     let errors = errors(&seen);
     assert_eq!(errors.len(), 1, "{seen:?}");
     assert!(

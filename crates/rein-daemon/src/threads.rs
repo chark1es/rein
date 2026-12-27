@@ -35639,7 +35639,11 @@ mod tests {
             open_persistent_manager(&journal_path, &meter_path, FakeHarness::new(), codex()).await;
         let mut events = manager.subscribe();
         let created = manager
-            .create_thread(new_thread(HostId::new("host_test"), workspace.path(), "first"))
+            .create_thread(new_thread(
+                HostId::new("host_test"),
+                workspace.path(),
+                "first",
+            ))
             .await
             .expect("create");
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);

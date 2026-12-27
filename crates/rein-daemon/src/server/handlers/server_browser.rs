@@ -81,13 +81,18 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
             let watched = deferred
                 .state
                 .server_browser
-                .watch_with_reply(deferred.connection, &deferred.replies.tx, tab, |stream_id| {
-                    deferred.replies.reply(response_frame(
-                        id,
-                        ResponseBody::ServerBrowserWatch { stream_id },
-                        limit,
-                    ))
-                })
+                .watch_with_reply(
+                    deferred.connection,
+                    &deferred.replies.tx,
+                    tab,
+                    |stream_id| {
+                        deferred.replies.reply(response_frame(
+                            id,
+                            ResponseBody::ServerBrowserWatch { stream_id },
+                            limit,
+                        ))
+                    },
+                )
                 .await;
             if let Err(trouble) = watched {
                 send(&deferred, id, Err(trouble.into_proto())).await;

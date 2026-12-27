@@ -153,9 +153,7 @@ impl PeerSubagents {
                         if let Some((subagent, child)) = started {
                             // So is any change made before this session
                             // followed it (a child that finished at once).
-                            if let Some(view) = manager.get(&subagent).await {
-                                push_view(&manager, &origin, &watched, &sender, view).await;
-                            }
+                            push_current(&manager, &origin, &watched, &sender, &subagent).await;
                             push_approvals(&manager, &subagent, &child, &sender).await;
                         }
                     });
@@ -165,11 +163,12 @@ impl PeerSubagents {
                         // A subagent the followed child started itself is
                         // pushed as part of that child (nested in it).
                         let holder = watched.lock().await.by_child.get(&view.parent_thread_id).cloned();
-                        push_view(&manager, &origin, &watched, &sender, view).await;
-                        if let Some(holder) = holder
-                            && let Some(view) = manager.get(&holder).await
                         {
-                            push_view(&manager, &origin, &watched, &sender, view).await;
+                            let mut watched = watched.lock().await;
+                            push_view(&manager, &origin, &mut watched, &sender, view).await;
+                        }
+                        if let Some(holder) = holder {
+                            push_current(&manager, &origin, &watched, &sender, &holder).await;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -188,10 +187,8 @@ impl PeerSubagents {
                                 }
                                 holder
                             };
-                            if let Some(holder) = holder
-                                && let Some(view) = manager.get(&holder).await
-                            {
-                                push_view(&manager, &origin, &watched, &sender, view).await;
+                            if let Some(holder) = holder {
+                                push_current(&manager, &origin, &watched, &sender, &holder).await;
                             }
                             continue;
                         }
@@ -409,13 +406,13 @@ fn nested_without_clock(nested: &RemoteNested) -> RemoteNested {
 /// session's cache.
 async fn nested_of(
     manager: &SubagentManager,
-    watched: &Arc<Mutex<Watched>>,
+    watched: &mut Watched,
     view: &SubagentView,
 ) -> RemoteNested {
     let Some(child) = &view.child_thread_id else {
         return RemoteNested::default();
     };
-    let cached = watched.lock().await.natives.get(child).cloned();
+    let cached = watched.natives.get(child).cloned();
     let native_subagents = match cached {
         Some(natives) => natives,
         None => {
@@ -425,13 +422,8 @@ async fn nested_of(
                 .native_subagents(child)
                 .await
                 .unwrap_or_default();
-            watched
-                .lock()
-                .await
-                .natives
-                .entry(child.clone())
-                .or_insert(natives)
-                .clone()
+            watched.natives.insert(child.clone(), natives.clone());
+            natives
         }
     };
     RemoteNested {
@@ -440,33 +432,49 @@ async fn nested_of(
     }
 }
 
+/// Sends one view with its nested subagents, unless it was the last one sent.
+///
+/// The session's loop and its calls both push. `watched` stays locked from
+/// reading what is nested until it is sent, so an update that arrives
+/// meanwhile is noted after it, and an older list never follows a newer one.
 async fn push_view(
     manager: &SubagentManager,
     origin: &RemoteOrigin,
-    watched: &Arc<Mutex<Watched>>,
+    watched: &mut Watched,
     sender: &SessionSender,
     view: SubagentView,
 ) {
-    if !watched.lock().await.ids.contains(view.subagent_id.as_str()) {
+    if !watched.ids.contains(view.subagent_id.as_str()) {
         return;
     }
     let nested = nested_of(manager, watched, &view).await;
-    {
-        let mut watched = watched.lock().await;
-        let bare = (without_clock(&view), nested_without_clock(&nested));
-        if watched.sent.get(view.subagent_id.as_str()) == Some(&bare) {
-            return;
-        }
-        watched.follow(&view);
-        watched
-            .sent
-            .insert(view.subagent_id.as_str().to_owned(), bare);
+    let bare = (without_clock(&view), nested_without_clock(&nested));
+    if watched.sent.get(view.subagent_id.as_str()) == Some(&bare) {
+        return;
     }
+    watched.follow(&view);
+    watched
+        .sent
+        .insert(view.subagent_id.as_str().to_owned(), bare);
     if !manager.inner.owned_by(&view.subagent_id, origin).await {
         return;
     }
     let params = serde_json::json!({ "view": view, "nested": nested });
     let _ = sender.send(AppFrame::text(wire::notification("updated", params)));
+}
+
+/// Sends subagent `id` as it is now.
+async fn push_current(
+    manager: &SubagentManager,
+    origin: &RemoteOrigin,
+    watched: &Mutex<Watched>,
+    sender: &SessionSender,
+    id: &SubagentId,
+) {
+    let mut watched = watched.lock().await;
+    if let Some(view) = manager.get(id).await {
+        push_view(manager, origin, &mut watched, sender, view).await;
+    }
 }
 
 async fn push_approvals(
@@ -499,13 +507,15 @@ async fn resend_all(
     let ids: Vec<String> = {
         let mut watched = watched.lock().await;
         watched.sent.clear();
+        // The skipped events may have named harness subagents: read them again.
+        watched.natives.clear();
         watched.ids.iter().cloned().collect()
     };
     for id in ids {
         let id = SubagentId::new(id);
         if let Some(view) = manager.get(&id).await {
             let child = view.child_thread_id.clone();
-            push_view(manager, origin, watched, sender, view).await;
+            push_current(manager, origin, watched, sender, &id).await;
             if let Some(child) = child {
                 push_approvals(manager, &id, &child, sender).await;
             }
@@ -2025,27 +2035,30 @@ mod tests {
     /// under it.
     #[tokio::test]
     async fn a_vouched_grant_lasts_only_for_the_run_it_was_sent_with() {
+        let (claude, gate) = rein_harness::FakeHarness::new().with_start_gate();
         let (manager, _data, _home, _project) =
-            peer_host(super::super::SubagentOptions::default()).await;
+            peer_host_with(super::super::SubagentOptions::default(), claude).await;
         let origin = origin_line(&manager, true);
-        let mut spawn = peer_spawn("api", SubagentIsolation::Shared);
-        spawn.grant = Some(wire::RemoteGrant {
-            client_id: "client".into(),
-            grant_ref: Some("ref-0".into()),
-        });
-        let id = spawn.subagent_id.clone();
-        let state = manager
-            .inner
-            .spawn_for_peer(&laptop(), spawn)
-            .await
-            .expect("spawn");
-        let family = manager
-            .inner
-            .records
-            .lock()
-            .await
-            .get(id.as_str())
-            .and_then(|record| record.run_grant.clone());
+        let id = held_spawn(&manager, Some("ref-0")).await;
+        // Read while the run is held: it gives its grant up when it ends.
+        let family = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let held = manager
+                    .inner
+                    .records
+                    .lock()
+                    .await
+                    .get(id.as_str())
+                    .and_then(|record| record.run_grant.clone());
+                if let Some(family) = held {
+                    break family;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the run held a grant family");
+        gate.release();
         let view = manager
             .wait(&id, Duration::from_secs(10))
             .await
@@ -2053,14 +2066,14 @@ mod tests {
         // The run itself was let through under the vouched grant, after the
         // laptop confirmed it, naming the child and the grant.
         assert_eq!(view.state, SubagentState::Completed, "{view:?}");
-        assert!(state.view.child_thread_id.is_some());
+        assert!(view.child_thread_id.is_some());
         let asked = origin.asked();
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert_eq!(asked[0]["subagent_id"], id.as_str());
         assert_eq!(asked[0]["grant_ref"], "ref-0");
         let grant = rein_protocol::WorkGrant {
             client_id: "client".into(),
-            family: family.expect("the run held a grant family"),
+            family,
             ceiling: None,
         };
         assert!(crate::threads::is_peer_grant_family(&grant.family));

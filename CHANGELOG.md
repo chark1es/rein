@@ -370,6 +370,8 @@ All notable changes to rein are recorded here. The format follows
   while they loaded or failed now have one.
 - **The keyboard no longer covers what you type in.** On phones and tablets the app, its sheets and its
   dialogs end above the on-screen keyboard.
+- **A subagent's own subagents no longer go missing.** One that started at the wrong moment could stay
+  hidden under it, most often when it ran on another computer.
 - **Connecting and reconnecting wait less.** The daemon and relay send small replies without waiting for
   earlier ones to be acknowledged. The phone app reads its saved credentials together at start, and tries a
   new connection after 40 ms instead of 150 ms when one on the local network does not answer on wake. A
