@@ -153,9 +153,7 @@ impl PeerSubagents {
                         if let Some((subagent, child)) = started {
                             // So is any change made before this session
                             // followed it (a child that finished at once).
-                            if let Some(view) = manager.get(&subagent).await {
-                                push_view(&manager, &origin, &watched, &sender, view).await;
-                            }
+                            push_current(&manager, &origin, &watched, &sender, &subagent).await;
                             push_approvals(&manager, &subagent, &child, &sender).await;
                         }
                     });
@@ -165,11 +163,9 @@ impl PeerSubagents {
                         // A subagent the followed child started itself is
                         // pushed as part of that child (nested in it).
                         let holder = watched.lock().await.by_child.get(&view.parent_thread_id).cloned();
-                        push_view(&manager, &origin, &watched, &sender, view).await;
-                        if let Some(holder) = holder
-                            && let Some(view) = manager.get(&holder).await
-                        {
-                            push_view(&manager, &origin, &watched, &sender, view).await;
+                        push_view(&manager, &origin, &mut watched.lock().await, &sender, view).await;
+                        if let Some(holder) = holder {
+                            push_current(&manager, &origin, &watched, &sender, &holder).await;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -188,10 +184,8 @@ impl PeerSubagents {
                                 }
                                 holder
                             };
-                            if let Some(holder) = holder
-                                && let Some(view) = manager.get(&holder).await
-                            {
-                                push_view(&manager, &origin, &watched, &sender, view).await;
+                            if let Some(holder) = holder {
+                                push_current(&manager, &origin, &watched, &sender, &holder).await;
                             }
                             continue;
                         }
@@ -409,13 +403,13 @@ fn nested_without_clock(nested: &RemoteNested) -> RemoteNested {
 /// session's cache.
 async fn nested_of(
     manager: &SubagentManager,
-    watched: &Arc<Mutex<Watched>>,
+    watched: &mut Watched,
     view: &SubagentView,
 ) -> RemoteNested {
     let Some(child) = &view.child_thread_id else {
         return RemoteNested::default();
     };
-    let cached = watched.lock().await.natives.get(child).cloned();
+    let cached = watched.natives.get(child).cloned();
     let native_subagents = match cached {
         Some(natives) => natives,
         None => {
@@ -425,13 +419,8 @@ async fn nested_of(
                 .native_subagents(child)
                 .await
                 .unwrap_or_default();
-            watched
-                .lock()
-                .await
-                .natives
-                .entry(child.clone())
-                .or_insert(natives)
-                .clone()
+            watched.natives.insert(child.clone(), natives.clone());
+            natives
         }
     };
     RemoteNested {
@@ -440,33 +429,49 @@ async fn nested_of(
     }
 }
 
+/// Sends one view with its nested subagents, unless it was the last one sent.
+///
+/// The session's loop and its calls both push. `watched` stays locked from
+/// reading what is nested until it is sent, so an update that arrives
+/// meanwhile is noted after it, and an older list never follows a newer one.
 async fn push_view(
     manager: &SubagentManager,
     origin: &RemoteOrigin,
-    watched: &Arc<Mutex<Watched>>,
+    watched: &mut Watched,
     sender: &SessionSender,
     view: SubagentView,
 ) {
-    if !watched.lock().await.ids.contains(view.subagent_id.as_str()) {
+    if !watched.ids.contains(view.subagent_id.as_str()) {
         return;
     }
     let nested = nested_of(manager, watched, &view).await;
-    {
-        let mut watched = watched.lock().await;
-        let bare = (without_clock(&view), nested_without_clock(&nested));
-        if watched.sent.get(view.subagent_id.as_str()) == Some(&bare) {
-            return;
-        }
-        watched.follow(&view);
-        watched
-            .sent
-            .insert(view.subagent_id.as_str().to_owned(), bare);
+    let bare = (without_clock(&view), nested_without_clock(&nested));
+    if watched.sent.get(view.subagent_id.as_str()) == Some(&bare) {
+        return;
     }
+    watched.follow(&view);
+    watched
+        .sent
+        .insert(view.subagent_id.as_str().to_owned(), bare);
     if !manager.inner.owned_by(&view.subagent_id, origin).await {
         return;
     }
     let params = serde_json::json!({ "view": view, "nested": nested });
     let _ = sender.send(AppFrame::text(wire::notification("updated", params)));
+}
+
+/// Sends subagent `id` as it is now.
+async fn push_current(
+    manager: &SubagentManager,
+    origin: &RemoteOrigin,
+    watched: &Mutex<Watched>,
+    sender: &SessionSender,
+    id: &SubagentId,
+) {
+    let mut watched = watched.lock().await;
+    if let Some(view) = manager.get(id).await {
+        push_view(manager, origin, &mut watched, sender, view).await;
+    }
 }
 
 async fn push_approvals(
@@ -499,13 +504,15 @@ async fn resend_all(
     let ids: Vec<String> = {
         let mut watched = watched.lock().await;
         watched.sent.clear();
+        // The skipped events may have named harness subagents: read them again.
+        watched.natives.clear();
         watched.ids.iter().cloned().collect()
     };
     for id in ids {
         let id = SubagentId::new(id);
         if let Some(view) = manager.get(&id).await {
             let child = view.child_thread_id.clone();
-            push_view(manager, origin, watched, sender, view).await;
+            push_current(manager, origin, watched, sender, &id).await;
             if let Some(child) = child {
                 push_approvals(manager, &id, &child, sender).await;
             }
