@@ -60,6 +60,17 @@ pub fn daemon_timezone() -> (Tz, String) {
     resolve_timezone(from_env.as_deref(), system.as_deref())
 }
 
+/// [`daemon_timezone`]'s name, asked on a thread that may block.
+///
+/// Windows answers through WinRT. A process's first call loads it from disk,
+/// which takes seconds on a computer that has just started, and every
+/// connection on the calling runtime thread would wait with it.
+pub async fn daemon_timezone_name() -> String {
+    tokio::task::spawn_blocking(|| daemon_timezone().1)
+        .await
+        .unwrap_or_else(|_| chrono_tz::UTC.name().to_owned())
+}
+
 /// Chooses a zone from an explicit `TZ` value and the platform's zone.
 ///
 /// This is the testable half of [`daemon_timezone`]: no process environment is

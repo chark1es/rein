@@ -374,6 +374,9 @@ All notable changes to rein are recorded here. The format follows
   hidden under it, most often when it ran on another computer.
 - **A workflow no longer loses a signal or your answer.** One that arrived just as the run was being
   read could start the step again, and the run then waited forever.
+- **Windows: the first connection no longer holds up everything beside it.** Looking up the time zone
+  can take seconds the first time after the computer starts. The daemon now does it while it starts and
+  serves other work meanwhile.
 - **Connecting and reconnecting wait less.** The daemon and relay send small replies without waiting for
   earlier ones to be acknowledged. The phone app reads its saved credentials together at start, and tries a
   new connection after 40 ms instead of 150 ms when one on the local network does not answer on wake. A
