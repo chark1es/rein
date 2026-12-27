@@ -468,6 +468,7 @@ export function ImageViewer({
         <div
           ref={stage}
           className="q-viewer-stage"
+          data-own-drag=""
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}

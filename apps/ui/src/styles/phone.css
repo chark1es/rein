@@ -306,7 +306,7 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 6px 12px max(12px, env(safe-area-inset-bottom, 0px));
+    padding: 6px 12px max(12px, var(--safe-bottom));
   }
   .q-draft-ph-dock .q-draft-notes {
     position: static;
@@ -426,7 +426,7 @@
     font-size: 16px;
     line-height: 22px;
     min-height: 44px;
-    max-height: min(208px, 28dvh);
+    max-height: min(208px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.28));
   }
   .q-draft-comp .q-comp-f {
     flex-wrap: nowrap;
@@ -459,6 +459,15 @@
   }
   .q-draft-ph-above > * {
     flex-shrink: 0;
+  }
+  /* Over the keyboard the box and Start come first: the area over them gives up
+     its last 48 px on a small screen, and what still does not fit runs up over
+     the nav bar, never down under the keyboard. */
+  :root[data-keyboard="open"] .q-draft-ph-dock {
+    justify-content: flex-end;
+  }
+  :root[data-keyboard-tight] .q-draft-ph-above {
+    min-height: 0;
   }
   .q-draft-ph-above > .q-att-tray {
     margin: 0;
@@ -745,5 +754,58 @@
   }
   .q-ph-tools .q-send:disabled > svg {
     opacity: 0.6;
+  }
+}
+
+@media (max-width: 639px) {
+  /* New thread floats over the inbox's bottom right corner. The list and the
+     button share a box, so it stays clear of the load pill under the list
+     (ADR-140) and the tab bar. */
+  .q-ph-fab-room {
+    position: relative;
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+  }
+  /* The last row scrolls clear of the button, and so does a focused one. */
+  .q-ph-fab-gap {
+    height: 88px;
+  }
+  .q-ph-fab-room > .q-ph-body {
+    scroll-padding-bottom: 88px;
+  }
+  .q-ph-fab {
+    position: absolute;
+    bottom: 16px;
+    inset-inline-end: calc(16px + env(safe-area-inset-right, 0px));
+    /* Over the rows' own layers, under the notices (15). */
+    z-index: 5;
+    display: grid;
+    place-items: center;
+    width: 56px;
+    height: 56px;
+    padding: 0;
+    /* Unseen until a contrast theme drops the fill; then it is the edge. */
+    border: 1px solid transparent;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--accent-fg);
+    box-shadow: var(--composer-float);
+    transition:
+      background-color var(--duration-micro) var(--ease-enter),
+      scale var(--duration-micro) var(--ease-enter);
+  }
+  @media (hover: hover) {
+    .q-ph-fab:hover {
+      background: var(--accent-hi);
+    }
+  }
+  .q-ph-fab:active {
+    background: var(--accent-hi);
+    scale: 0.96;
+  }
+  :root[data-keyboard="open"] .q-ph-fab {
+    display: none;
   }
 }

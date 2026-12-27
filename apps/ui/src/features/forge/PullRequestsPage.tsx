@@ -21,6 +21,7 @@ import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { PhoneBackBar } from "@/components/shell/PhoneBack";
 import { PhoneBackButton, PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
 import {
@@ -148,6 +149,7 @@ import { glyphForThread } from "@/lib/agent";
 import { toProtoError } from "@/lib/client/errors";
 import { userSeed } from "@/lib/entities";
 import { formatAge, formatList, formatNumber, formatRelativeTime } from "@/lib/i18n";
+import { useBackLayer } from "@/lib/platform/backStack";
 import { formDrafts } from "@/lib/sideDrafts";
 import { navigate, openNewThread, openThread, pushToast, useApp } from "@/lib/store/appStore";
 import { frontThreadId, stableThreadId } from "@/lib/store/machines";
@@ -787,6 +789,16 @@ function PullRequests() {
   useRouteReturn(route.online, () => {
     if (listError) reloadList();
   });
+  const closeDetail = () => {
+    setSelected(null);
+    reloadList();
+  };
+  // Shown in place of the list, unless there is no account to read it with.
+  const onDetail =
+    selected !== null &&
+    repo !== null &&
+    (accountStatus === "reading" || accountStatus === "ready");
+  useBackLayer(onDetail, closeDetail);
 
   const visiblePrs = useMemo(() => prs.filter((pr) => matchesRefine(pr, refine)), [prs, refine]);
   const canAct = route.access.capabilities.some(
@@ -834,7 +846,14 @@ function PullRequests() {
   if (!canRead && route.reading) return <PrSkeleton />;
   if (!canRead) return <EmptyForge onSettings={openSettings} />;
 
-  if (selected !== null && repo && accountStatus === "reading") return <PrSkeleton />;
+  if (selected !== null && repo && accountStatus === "reading") {
+    return (
+      <>
+        <PhoneBackBar label={t("title")} ariaLabel={t("detail.back")} onBack={closeDetail} />
+        <PrSkeleton />
+      </>
+    );
+  }
   // Without an account to use, the list below asks for one first. Another
   // account starts the detail afresh (its key), so nothing it did not read or
   // write itself stays on the page.
@@ -849,10 +868,7 @@ function PullRequests() {
           threads={threadList}
           repoThreads={repoThreads}
           defaultBranch={defaultBranch}
-          onBack={() => {
-            setSelected(null);
-            reloadList();
-          }}
+          onBack={closeDetail}
           onOpenSettings={openSettings}
           onOpenPr={setSelected}
         />
@@ -2131,6 +2147,7 @@ function PrDetail({
   if (!pr && loading) {
     return (
       <main className="q-main" aria-label={t("detail.label")}>
+        <PhoneBackBar label={t("title")} ariaLabel={t("detail.back")} onBack={onBack} />
         <header className="q-page-head q-pr-head">
           <div className="q-skel-wait flex flex-1 flex-col gap-2" aria-hidden="true">
             <Skeleton width={320} height={16} />

@@ -33,6 +33,7 @@ import {
   useProjectNames,
 } from "@/features/projects/store";
 import { useInGroups } from "@/features/threads/groups";
+import { useSelectMode } from "@/features/threads/selection";
 import { useThreadSettings } from "@/features/threads/settings";
 import type { HostSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
@@ -167,100 +168,112 @@ export function PhoneInbox() {
 
   return (
     <>
-      <PhoneLargeTitle
-        title={t("inbox")}
-        actions={
-          noComputer ? null : (
-            <button
-              type="button"
-              className="navbtn"
-              aria-label={t("newThread")}
-              onClick={() => openNewThread()}
-            >
-              <SquarePenIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-            </button>
-          )
-        }
-      >
+      <PhoneLargeTitle title={t("inbox")}>
         {noComputer ? null : <HomeProblem />}
       </PhoneLargeTitle>
-      <div className="q-ph-body">
-        {noComputer ? null : <SavedDrafts projectNames={projectNames} />}
-        {noComputer ? (
-          <NoComputer />
-        ) : (loading || (projectsLoading && !anyProject)) && all.length === 0 ? (
-          <LoadingState label={t("loadingThreads")} bodyClassName="q-ph-pg">
-            {[68, 52, 76, 60].map((width) => (
-              <div key={width} className="q-row">
-                <span className="q-row-st">
-                  <span className="q-skel" style={{ width: 12, height: 12, borderRadius: "50%" }} />
-                </span>
-                <span className="q-row-main" style={{ gap: 8, paddingTop: 2 }}>
-                  <span className="q-skel" style={{ height: 12, width: `${width}%` }} />
-                  <span className="q-skel" style={{ height: 10, width: "44%" }} />
-                </span>
-              </div>
-            ))}
-          </LoadingState>
-        ) : allEmpty ? (
-          <div className="q-empty q-side-empty" style={{ paddingTop: 24 }}>
-            <h3>{t("empty.noProjects")}</h3>
-            <p>{t("empty.noProjectsBodyPhone")}</p>
-            <button type="button" className="q-btn secondary" onClick={() => openNewThread()}>
-              <FolderPlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              {t("empty.addProject")}
-            </button>
-          </div>
-        ) : (
-          <ThreadSections
-            variant="phone"
-            parts={parts}
-            hosts={hosts}
-            selectedId={selectedId}
-            revealId={revealId}
-            now={now}
-            showHost={showHost}
-            projectNames={projectNames}
-            folders={
-              grouped
-                ? groups.map((group) => (
-                    <PhoneFolder
-                      key={group.key}
-                      group={group}
-                      hosts={hosts}
-                      closed={isFolderClosed(closedProjects, group)}
-                      revealId={revealId}
-                      selectedId={selectedId}
-                      now={now}
+      <div className="q-ph-fab-room">
+        <div className="q-ph-body">
+          {noComputer ? null : <SavedDrafts projectNames={projectNames} />}
+          {noComputer ? (
+            <NoComputer />
+          ) : (loading || (projectsLoading && !anyProject)) && all.length === 0 ? (
+            <LoadingState label={t("loadingThreads")} bodyClassName="q-ph-pg">
+              {[68, 52, 76, 60].map((width) => (
+                <div key={width} className="q-row">
+                  <span className="q-row-st">
+                    <span
+                      className="q-skel"
+                      style={{ width: 12, height: 12, borderRadius: "50%" }}
                     />
-                  ))
-                : undefined
-            }
-            afterActive={
-              all.length === 0 && idle.length > 0 ? (
-                <section aria-label={t("projects.title")}>
-                  {idle.map((group) => (
-                    <PhoneFolder
-                      key={group.key}
-                      group={group}
-                      hosts={hosts}
-                      closed={isFolderClosed(closedProjects, group)}
-                      revealId={revealId}
-                      selectedId={selectedId}
-                      now={now}
-                    />
-                  ))}
-                </section>
-              ) : undefined
-            }
-          />
-        )}
-        <div className="h-4" />
+                  </span>
+                  <span className="q-row-main" style={{ gap: 8, paddingTop: 2 }}>
+                    <span className="q-skel" style={{ height: 12, width: `${width}%` }} />
+                    <span className="q-skel" style={{ height: 10, width: "44%" }} />
+                  </span>
+                </div>
+              ))}
+            </LoadingState>
+          ) : allEmpty ? (
+            <div className="q-empty q-side-empty" style={{ paddingTop: 24 }}>
+              <h3>{t("empty.noProjects")}</h3>
+              <p>{t("empty.noProjectsBodyPhone")}</p>
+              <button type="button" className="q-btn secondary" onClick={() => openNewThread()}>
+                <FolderPlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                {t("empty.addProject")}
+              </button>
+            </div>
+          ) : (
+            <ThreadSections
+              variant="phone"
+              parts={parts}
+              hosts={hosts}
+              selectedId={selectedId}
+              revealId={revealId}
+              now={now}
+              showHost={showHost}
+              projectNames={projectNames}
+              folders={
+                grouped
+                  ? groups.map((group) => (
+                      <PhoneFolder
+                        key={group.key}
+                        group={group}
+                        hosts={hosts}
+                        closed={isFolderClosed(closedProjects, group)}
+                        revealId={revealId}
+                        selectedId={selectedId}
+                        now={now}
+                      />
+                    ))
+                  : undefined
+              }
+              afterActive={
+                all.length === 0 && idle.length > 0 ? (
+                  <section aria-label={t("projects.title")}>
+                    {idle.map((group) => (
+                      <PhoneFolder
+                        key={group.key}
+                        group={group}
+                        hosts={hosts}
+                        closed={isFolderClosed(closedProjects, group)}
+                        revealId={revealId}
+                        selectedId={selectedId}
+                        now={now}
+                      />
+                    ))}
+                  </section>
+                ) : undefined
+              }
+            />
+          )}
+          <div className={noComputer ? "h-4" : "q-ph-fab-gap"} />
+        </div>
+        {noComputer ? null : <NewThreadFab />}
       </div>
       {/* Below the list, not over it: the pill's height comes out of the
           list's, so the last section stays readable and tappable (ADR-140). */}
       {noComputer ? null : <PhoneLoadGate />}
     </>
+  );
+}
+
+/**
+ * New thread, floating at the bottom right within a thumb's reach. After the
+ * list in the page's order, so a screen reader meets it before the tab bar.
+ * Select mode (ADR-146) is about the threads already there: it steps aside.
+ */
+function NewThreadFab() {
+  const { t } = useTranslation("sidebar");
+  if (useSelectMode()) return null;
+  return (
+    <button
+      type="button"
+      className="q-ph-fab"
+      aria-label={t("newThread")}
+      onClick={() => openNewThread()}
+    >
+      <SquarePenIcon className="q-icon s24" strokeWidth={1.5} aria-hidden />
+    </button>
   );
 }
 

@@ -11,6 +11,7 @@ import { CheckIcon, CopyIcon, ExternalLinkIcon, LoaderCircleIcon } from "lucide-
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { PhoneBackBar } from "@/components/shell/PhoneBack";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { CopyCommand } from "@/features/harnesses/CopyCommand";
 import { ImportPanel } from "@/features/projects/ImportPanel";
@@ -24,8 +25,9 @@ import { WslWelcomeSection } from "@/features/wsl/WslWelcomeSection";
 import type { HarnessSetupInfo, HarnessSignInPrompt } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { harnessLabel } from "@/lib/entities";
+import { goUp } from "@/lib/platform/goBack";
 import { openExternalUrl } from "@/lib/platform/openExternal";
-import { frontMachine, navigate, useApp } from "@/lib/store/appStore";
+import { frontMachine, useApp } from "@/lib/store/appStore";
 import { markWelcomeSeen, PHONE_RELEASES_URL, webAppUrl } from "./welcome";
 import {
   cancelHarnessSetup,
@@ -56,11 +58,12 @@ export function WelcomePage() {
 
   const finish = () => {
     markWelcomeSeen();
-    navigate({ kind: "inbox" });
+    goUp({ kind: "inbox" });
   };
 
   return (
     <main className="q-main" aria-label={t("label")}>
+      <PhoneBackBar />
       <div className="q-page">
         <div className="q-form q-welcome">
           <h1>{t("title")}</h1>

@@ -22,12 +22,15 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { useRootFlag } from "@/hooks/use-root-flag";
 import type { ComposerCommandIcon } from "@/lib/composerCommands";
 import {
+  fitPopover,
+  PHONE_SHEET_TIGHT_HEIGHT,
   type PhoneSheetGeometry,
   type PopoverPlacement,
   phoneSheetGeometry,
   placePopover,
   splitPath,
 } from "@/lib/composerMenu";
+import { KEYBOARD_CHANGE_EVENT, keyboardCover } from "@/lib/platform/keyboardInset";
 
 /** What a mention, pull request or harness row stands for. */
 export type ComposerEntityKind = "thread" | "project" | "model" | "pr" | "slash" | "skill";
@@ -303,24 +306,46 @@ export function ComposerMenu({
     const parent = element.offsetParent;
     if (!(parent instanceof HTMLElement)) return;
     const parentRect = parent.getBoundingClientRect();
-    const next = placePopover({
-      anchor,
-      size: { width: element.offsetWidth, height: element.offsetHeight },
-      parent: {
-        left: parentRect.left,
-        top: parentRect.top,
-        width: parentRect.width,
-        height: parentRect.height,
-      },
-      viewport: { width: window.innerWidth, height: window.innerHeight },
-      ...(lineHeight === undefined ? {} : { lineHeight }),
-    });
+    const viewport = { width: window.innerWidth, height: window.innerHeight - keyboardCover() };
+    const line = lineHeight === undefined ? {} : { lineHeight };
+    let next: PopoverPlacement;
+    if (document.documentElement.hasAttribute("data-keyboard")) {
+      // The draft's pane starts under its header and cuts off what is over it.
+      const pane = element.closest(".q-draft-stage")?.getBoundingClientRect();
+      next = fitPopover({
+        anchor,
+        width: element.offsetWidth,
+        parent: parentRect,
+        bounds: {
+          left: Math.max(0, pane?.left ?? 0),
+          right: Math.min(viewport.width, pane?.right ?? viewport.width),
+          top: Math.max(0, pane?.top ?? 0),
+          bottom: Math.min(viewport.height, pane?.bottom ?? viewport.height),
+        },
+        ...line,
+      });
+    } else {
+      next = placePopover({
+        anchor,
+        size: { width: element.offsetWidth, height: element.offsetHeight },
+        parent: {
+          left: parentRect.left,
+          top: parentRect.top,
+          width: parentRect.width,
+          height: parentRect.height,
+        },
+        viewport,
+        ...line,
+      });
+    }
     const previous = measured.current;
     if (
       previous &&
       previous.left === next.left &&
       previous.bottom === next.bottom &&
-      previous.top === next.top
+      previous.top === next.top &&
+      previous.maxHeight === next.maxHeight &&
+      previous.maxWidth === next.maxWidth
     ) {
       return;
     }
@@ -347,6 +372,9 @@ export function ComposerMenu({
         containerBottom: rect.bottom,
         viewportTop: visual?.offsetTop ?? 0,
         viewportHeight: visual?.height ?? window.innerHeight,
+        ...(document.documentElement.hasAttribute("data-keyboard-tight")
+          ? { minHeight: PHONE_SHEET_TIGHT_HEIGHT }
+          : {}),
       });
       setSheet((current) =>
         current &&
@@ -358,13 +386,15 @@ export function ComposerMenu({
       );
     };
     measure();
-    // The keyboard changes the visual viewport without changing the layout.
+    // The keyboard changes the visual viewport first, then the layout makes room.
     const visual = window.visualViewport;
     window.addEventListener("resize", measure);
+    window.addEventListener(KEYBOARD_CHANGE_EVENT, measure);
     visual?.addEventListener("resize", measure);
     visual?.addEventListener("scroll", measure);
     return () => {
       window.removeEventListener("resize", measure);
+      window.removeEventListener(KEYBOARD_CHANGE_EVENT, measure);
       visual?.removeEventListener("resize", measure);
       visual?.removeEventListener("scroll", measure);
     };
@@ -408,9 +438,15 @@ export function ComposerMenu({
   // Until the first measurement the anchor is the best guess; after it the
   // measured placement keeps the popover inside the viewport.
   const style = placement
-    ? placement.top !== null
-      ? { left: placement.left, top: placement.top }
-      : { left: placement.left, bottom: placement.bottom ?? anchor.bottom }
+    ? {
+        left: placement.left,
+        ...(placement.top !== null
+          ? { top: placement.top }
+          : { bottom: placement.bottom ?? anchor.bottom }),
+        ...(placement.maxHeight === undefined
+          ? {}
+          : { maxHeight: placement.maxHeight, maxWidth: placement.maxWidth }),
+      }
     : { left: anchor.left, bottom: anchor.bottom };
 
   return (

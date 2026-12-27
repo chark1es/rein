@@ -147,7 +147,15 @@ The command palette (⌘K) is an overlay, not a route. Deep links use `rein://` 
   the row. The badge disappears when nothing needs attention.
 - The inbox has the same sections as the sidebar (one list by default, project folders when this
   device groups by project), with the folding Working, Snoozed and Settled headings in thumb
-  reach at the bottom.
+  reach at the bottom. **New thread** floats at the bottom right, above the tab bar; it steps aside
+  while you select threads.
+- Back works on every screen: Android's button or gesture, a swipe from the left edge in the iPhone and
+  iPad app, and a back control on each screen that has no tab. It closes what is open first, then
+  returns to the screen before, or goes one level up when an alert or a link opened this one
+  (ADR-288). While a device waits for approval it closes popups only.
+- While the on-screen keyboard is up, the app ends above it: the field being typed in, sheets and
+  dialogs stay in sight, and the tab bar leaves until the keyboard closes. Where little room is left,
+  headers and notices give way to the field too.
 - A thread is a full-screen push: back chevron, title, state word, overflow. Bottom navigation is
   hidden; the composer sits above the safe area and an approval is a sticky card above it.
 - The right panel becomes **one** large-detent sheet over the thread with a `Changes | Subagents`

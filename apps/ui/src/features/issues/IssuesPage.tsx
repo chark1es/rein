@@ -51,6 +51,8 @@ import type {
 import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { formatList, formatNumber } from "@/lib/i18n";
+import { useBackLayer } from "@/lib/platform/backStack";
+import { goUp } from "@/lib/platform/goBack";
 import type { FormDraft } from "@/lib/sideDrafts";
 import {
   currentConnectionReady,
@@ -311,7 +313,7 @@ export function IssuesPage() {
 }
 
 function ComputerIssues() {
-  const { t } = useTranslation(["issues", "common", "shell"]);
+  const { t } = useTranslation(["issues", "common", "shell", "sidebar"]);
   const isPhone = useIsPhone();
   // Every handshake reads the projects again; the same list is no change.
   const listedProjects = useProjects((state) => state.projects);
@@ -397,6 +399,7 @@ function ComputerIssues() {
   // mounted, so going back keeps the list's place and a comment draft.
   const [reading, setReading] = useState(false);
   const onIssue = isPhone && reading && selected !== null;
+  useBackLayer(onIssue, () => setReading(false));
   // The links read last, with the thread they are for: another thread's say
   // nothing about the selected one.
   const [links, setLinks] = useState<{ threadId: string; keys: ReadonlySet<string> } | null>(null);
@@ -1054,6 +1057,10 @@ function ComputerIssues() {
       ) : isPhone ? (
         <PhoneLargeTitle
           title={t("title")}
+          // Issues has no tab of its own, so it says where it goes back to.
+          back={
+            <PhoneBackButton label={t("sidebar:inbox")} onClick={() => goUp({ kind: "inbox" })} />
+          }
           actions={
             <>
               {newIssueButton}

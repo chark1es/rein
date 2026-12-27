@@ -13,6 +13,7 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { RegionBoundary } from "@/components/shell/ErrorBoundaries";
 import { PhoneApprovalSheet, PhonePanelSheet, RewindDialog } from "@/components/shell/lazyDialogs";
 import { TerminalPanel } from "@/components/shell/lazyPanes";
+import { PhoneThreadBar } from "@/components/shell/PhoneBack";
 import { useConnectionProblem } from "@/components/shell/useConnectionProblem";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { toastClearance } from "@/components/ui/sonner";
@@ -31,6 +32,7 @@ import { harnessLabel } from "@/lib/entities";
 import { useFormat } from "@/lib/format";
 import { isUnread, isWorking } from "@/lib/inbox";
 import { onPhonePanel } from "@/lib/phonePanels";
+import { goUp } from "@/lib/platform/goBack";
 import {
   ensureThread,
   interruptThread,
@@ -278,6 +280,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       <>
         {/* Not `aria-busy` itself: the stream's hidden status sits inside it. */}
         <main className="q-main" aria-label={t("pane.loading")}>
+          <PhoneThreadBar />
           <ThreadLoadingSkeleton key={threadId} threadId={threadId} />
         </main>
         {sheet}
@@ -289,6 +292,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     return (
       <>
         <main className="q-main" aria-label={t("header.thread")}>
+          <PhoneThreadBar />
           <div className="q-center-empty">
             <div className="q-empty w-fit max-w-115" style={{ padding: 0 }}>
               <span className="q-danger">
@@ -368,7 +372,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     <main
       ref={setMainEl}
       className={cn(
-        "q-main",
+        "q-main q-docked",
         terminalOpen && "q-term-open",
         isPhone && terminalOpen && "q-phone-term",
       )}
@@ -379,7 +383,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
         key={`header:${paneKey}`}
         summary={summary}
         host={host}
-        onBack={() => navigate({ kind: "inbox" })}
+        onBack={() => goUp({ kind: "inbox" })}
         terminalOpen={terminalOpen}
         onToggleTerminal={toggleTerminal}
         onOpenPanel={() => setPhonePanel("changes")}
@@ -549,27 +553,31 @@ export function ThreadPane({ threadId }: { threadId: string }) {
           <div className="q-col">
             {isPhone ? (
               <>
-                <AutoResumeCards threadId={threadId} compact />
-                <RestartContinueBar summary={summary} />
-                {firstApproval ? (
-                  <PhoneApprovalSummary
-                    thread={summary}
-                    hostName={hostName}
-                    approval={firstApproval}
-                    unclear={log?.approvals?.[firstApproval.approvalId]?.status === "unclear"}
-                    onReview={review}
-                  />
-                ) : null}
-                <GuestRequestCard threadId={threadId} />
+                <div className="q-dock-above">
+                  <AutoResumeCards threadId={threadId} compact />
+                  <RestartContinueBar summary={summary} />
+                  {firstApproval ? (
+                    <PhoneApprovalSummary
+                      thread={summary}
+                      hostName={hostName}
+                      approval={firstApproval}
+                      unclear={log?.approvals?.[firstApproval.approvalId]?.status === "unclear"}
+                      onReview={review}
+                    />
+                  ) : null}
+                  <GuestRequestCard threadId={threadId} />
+                </div>
                 {composer}
                 <UsageFooter threadId={threadId} />
               </>
             ) : (
               <>
-                <AutoResumeCards threadId={threadId} />
-                <RestartContinueBar summary={summary} />
-                <GuestRequestCard threadId={threadId} />
-                <ApprovalCard threadId={threadId} />
+                <div className="q-dock-above">
+                  <AutoResumeCards threadId={threadId} />
+                  <RestartContinueBar summary={summary} />
+                  <GuestRequestCard threadId={threadId} />
+                  <ApprovalCard threadId={threadId} />
+                </div>
                 {composer}
                 {/* One row: where it runs, the stats and the branch. */}
                 {!moveReason ? <ThreadContextBar summary={summary} host={host} /> : null}

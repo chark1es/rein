@@ -37,6 +37,7 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { errorWords } from "@/lib/client/errors";
 import { harnessLabel } from "@/lib/entities";
 import { formatAge, formatNumber } from "@/lib/i18n";
+import { goUp } from "@/lib/platform/goBack";
 import { settingsPath } from "@/lib/settings";
 import { navigate } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
@@ -112,7 +113,7 @@ function MemorySettingsBack() {
     <PhoneBackButton
       label={t("backToSettings")}
       onClick={() =>
-        navigate({ kind: "placeholder", surface: "settings", path: settingsPath("memory") })
+        goUp({ kind: "placeholder", surface: "settings", path: settingsPath("memory") })
       }
     />
   );

@@ -163,7 +163,10 @@ function Toaster(props: ToasterProps) {
     <Sonner
       theme={theme}
       position={phone ? "top-center" : "bottom-right"}
-      offset={{ bottom: "calc(var(--toast-dock, 1.5rem) + 0.75rem)", right: "1rem" }}
+      offset={{
+        bottom: "calc(var(--toast-dock, 1.5rem) + 0.75rem + var(--rein-keyboard, 0px))",
+        right: "1rem",
+      }}
       mobileOffset={{
         top: "calc(env(safe-area-inset-top) + 3.25rem)",
         left: "1rem",

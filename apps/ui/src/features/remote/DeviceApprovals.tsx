@@ -9,6 +9,7 @@ import { useTranslation } from "react-i18next";
 import type { ConnectDevice, DeviceApproval } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { useVisibleInterval } from "@/hooks/use-visible-interval";
+import { useBackHold } from "@/lib/platform/backStack";
 import {
   devicesSeenAt,
   markDevicesSeen,
@@ -43,6 +44,8 @@ export function WaitingForApproval({ wait }: { wait: DeviceApproval }) {
   const account = user ? (user.email ?? user.display_name ?? user.id) : "";
 
   useVisibleInterval(() => void refresh(), WAITING_POLL_MS);
+  // Cancel signs out, so Back must not stand in for it.
+  useBackHold();
 
   return (
     <main className="q-main" aria-label={t("waitingTitle")}>

@@ -10,7 +10,7 @@
  */
 
 /** How much of the window an on-screen keyboard covers at least. */
-const KEYBOARD_THRESHOLD = 150;
+export const KEYBOARD_THRESHOLD = 150;
 
 /** The VirtualKeyboard API (Chromium); absent elsewhere. */
 type VirtualKeyboard = { readonly boundingRect: Pick<DOMRectReadOnly, "height"> };
@@ -18,6 +18,7 @@ type VirtualKeyboard = { readonly boundingRect: Pick<DOMRectReadOnly, "height"> 
 type KeyboardWindow = Pick<Window, "innerHeight" | "matchMedia"> & {
   readonly visualViewport?: Pick<VisualViewport, "height" | "scale"> | null;
   readonly navigator?: Navigator & { readonly virtualKeyboard?: VirtualKeyboard };
+  readonly document?: { readonly documentElement: Pick<Element, "hasAttribute"> };
 };
 
 function currentWindow(): KeyboardWindow | undefined {
@@ -32,6 +33,9 @@ export function isTouchPrimary(win: KeyboardWindow | undefined = currentWindow()
 /** Whether an on-screen keyboard covers part of the window right now. */
 export function isSoftwareKeyboardOpen(win: KeyboardWindow | undefined = currentWindow()): boolean {
   if (!win) return false;
+  // The Android app shrinks its window above the keyboard, so nothing below
+  // differs there: `lib/platform/keyboardInset.ts` saw it open.
+  if (win.document?.documentElement.hasAttribute("data-keyboard")) return true;
   const keyboard = win.navigator?.virtualKeyboard;
   if (keyboard && keyboard.boundingRect.height > 0) return true;
   const viewport = win.visualViewport;

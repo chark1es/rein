@@ -11,7 +11,7 @@ import { PhoneBackButton } from "@/components/shell/PhoneNav";
 import type { DeviceGrantLookupResponse } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
-import { navigate } from "@/lib/store/appStore";
+import { goUp } from "@/lib/platform/goBack";
 import {
   type ApproveFailure,
   approve,
@@ -143,7 +143,7 @@ export function ApproveComputerPage() {
           <PhoneBackButton
             label={t("sidebar:settingsNav.sections.account")}
             onClick={() =>
-              navigate({ kind: "placeholder", surface: "settings", path: "/settings/account" })
+              goUp({ kind: "placeholder", surface: "settings", path: "/settings/account" })
             }
           />
           <span className="ttl" />
@@ -167,7 +167,7 @@ export function ApproveComputerPage() {
                 <button
                   type="button"
                   className="q-btn primary"
-                  onClick={() => navigate({ kind: "inbox" })}
+                  onClick={() => goUp({ kind: "inbox" })}
                 >
                   {t("approve.close")}
                 </button>

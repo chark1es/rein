@@ -287,6 +287,7 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **New thread is a floating button on the phone,** at the bottom right of the inbox instead of the top.
 - **Connecting shows as a small toast instead of a banner,** once it has taken 3 seconds. The desktop
   banner, or the phone's error toast, appears when reconnecting has not worked after 10 seconds.
 - **Message boxes stay quiet while you type.** Their edge no longer lights up; the caret shows the focus.
@@ -355,6 +356,12 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Back works on every phone screen.** Swipe from the left edge in the iPhone and iPad app. On Android,
+  Back no longer reopens the screen you just left, leaves a pull request or issue for its list, and goes
+  to the inbox instead of closing the app when an alert opened the thread. Screens that had no way back
+  while they loaded or failed now have one.
+- **The keyboard no longer covers what you type in.** On phones and tablets the app, its sheets and its
+  dialogs end above the on-screen keyboard.
 - **Connecting and reconnecting wait less.** The daemon and relay send small replies without waiting for
   earlier ones to be acknowledged. The phone app reads its saved credentials together at start, and tries a
   new connection after 40 ms instead of 150 ms when one on the local network does not answer on wake. A

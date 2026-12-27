@@ -10,7 +10,7 @@ cannot do on its own:
 | Pairing secret | Android Keystore (AES-256/GCM) behind `secret_get` / `secret_set` / `secret_delete` (ADR-016) |
 | QR pairing | `tauri-plugin-barcode-scanner` (ML Kit on Android, Vision on iOS) |
 | `rein://` links | `tauri-plugin-deep-link`, generated intent filter / `CFBundleURLTypes` from `tauri.conf.json` |
-| Android back button | `MainActivity` asks the page to close what is open, then maps back onto WebView history, which the React router already owns |
+| Android back button | `MainActivity` asks the page to go back, and leaves the app only when the page has nowhere to go (ADR-288) |
 | Edge-to-edge | `enableEdgeToEdge()` + `windowLayoutInDisplayCutoutMode=shortEdges` + `viewport-fit=cover`; the UI can read `env(safe-area-inset-*)` (also exposed as `--rein-safe-area-*`) |
 | Cleartext dev traffic | Noise end-to-end encryption with the daemon key pinned; the release network security config and iOS ATS allow ws:// to LAN, `.local`, MagicDNS and CGNAT/Tailscale candidates (see below) |
 | First run | Home's **No computer connected** state and the **Add a computer** screen (`apps/ui/src/features/remote/AddComputerPage.tsx`); `apps/ui/src/lib/platform/mobile.ts` consumes deep links and secrets before React mounts (ADR-083) |
@@ -455,13 +455,26 @@ Hosts) → Relay → `demo.example.com` → Use.
   so the app can pair again. There is no biometric prompt yet; the key is Keystore-backed, which
   is the Phase 3 requirement, and a `BiometricPrompt` gate can wrap reads later without changing
   the Tauri command surface.
-- **Back button.** `MainActivity` installs an `OnBackPressedCallback` that first asks the page
-  (`window.__reinBack()`, `lib/platform/backStack.ts`, ADR-260). The page closes its newest open
-  layer and answers true: a sheet, dialog, menu or picker, then the terminal, the find bar, the
-  new-thread draft, a thread selection or the QR scanner. One that refuses to close still takes the
-  press. Only on false does the shell call `WebView.goBack()` while history remains. The React app
-  listens for `popstate`, so thread → inbox works and the app exits only at the root. A new
-  full-screen layer that is not one of the shared popups registers with `useBackLayer`.
+- **Back.** `MainActivity` installs an `OnBackPressedCallback` that asks the page
+  (`window.__reinBack()`, `lib/platform/goBack.ts`, ADR-260 and ADR-288). The page closes its newest
+  open layer: a sheet, dialog, menu or picker, then the terminal, the find bar, the new-thread draft, a
+  pull request or issue shown in place of its list, a thread selection or the QR scanner. One that
+  refuses to close still takes the press. With nothing open it returns to the screen before, or goes to
+  the screen above when an alert or a link opened this one. It answers false only at the root, or while
+  this device waits for approval, and the shell then leaves the app. The iPhone and iPad app calls the
+  same function for a swipe from the left edge (`lib/platform/edgeSwipe.ts`).
+  A new full-screen layer that is not one of the shared popups registers with `useBackLayer`; an
+  on-screen back control uses `goUp` or `leavePage`, never `navigate`; a new route gets its place in
+  `parentRoute` (`lib/router.ts`).
+- **On-screen keyboard.** `lib/platform/keyboardInset.ts` measures what the keyboard covers and sets
+  `--rein-keyboard` on `<html>`; the root and every fixed surface take it off their height.
+  `data-keyboard="open"` hides the tab bar and drops the bottom safe area, which fixed surfaces read as
+  `--safe-bottom`. `data-keyboard-tight` is set when little is left over the keyboard (under 320 px, or
+  400 px in the phone layout): a thread then shows only the box being typed in and its controls. Rules
+  that ask where the typing is use `data-typing`, not `:focus-within`: iOS blurs the field before a tapped
+  button hears its click. On Android `MainActivity` ends its content above the keyboard itself, because
+  edge to edge `adjustResize` no longer does and older WebViews say nothing; the page then has nothing to
+  take off.
 - **Optional hardware.** The manifest declares the camera and the microphone optional, or Google
   Play hides the app from tablets and Chromebooks without them: pairing also works by link or code,
   and dictation is optional. `camera.any` replaces the scanner plugin's own entry, which requires it.

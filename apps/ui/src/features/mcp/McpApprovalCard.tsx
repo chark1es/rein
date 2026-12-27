@@ -64,7 +64,7 @@ export function McpApprovalCard() {
   };
 
   return (
-    <section className="q-ask" aria-label={t("mcp.approval.label")}>
+    <section className="q-ask q-ask-app" aria-label={t("mcp.approval.label")}>
       <div className="q-ask-h">
         <ShieldCheckIcon className="q-icon" strokeWidth={1.5} aria-hidden />
         <span className="t">

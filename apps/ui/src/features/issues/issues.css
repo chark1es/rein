@@ -378,6 +378,11 @@
     border-right: 0;
     border-bottom: 1px solid var(--line);
   }
+  /* Little is left over the keyboard: it is for the issue being typed in. A
+     search is typed in the header, and keeps its results. */
+  :root[data-keyboard-tight] .q-issues-body[data-typing] > .q-issues-list:not([data-typing]) {
+    display: none;
+  }
 }
 /* A phone: the list, then the issue on its own pushed screen. */
 @media (max-width: 639px) {

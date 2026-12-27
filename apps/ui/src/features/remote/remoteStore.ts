@@ -3055,7 +3055,7 @@ export async function confirmPairingSas(): Promise<boolean> {
       variant: "success",
       title: i18n.t("shell:remoteToasts.paired", { name: pending.machineName }),
     });
-    navigate({ kind: "inbox" });
+    navigate({ kind: "inbox" }, { root: true });
     return true;
   }
   writeActiveRemote(pending.active);
@@ -3094,7 +3094,8 @@ export async function confirmPairingSas(): Promise<boolean> {
     variant: "success",
     title: i18n.t("shell:remoteToasts.paired", { name: pending.machineName }),
   });
-  navigate({ kind: "inbox" });
+  // Back does not return to a check that is over.
+  navigate({ kind: "inbox" }, { root: true });
   return true;
 }
 

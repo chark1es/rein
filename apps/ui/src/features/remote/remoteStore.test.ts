@@ -891,7 +891,7 @@ describe("an approved code check's last steps", () => {
     answerMe();
 
     expect(await confirming).toBe(true);
-    expect(navigate.mock.calls).toEqual([[{ kind: "inbox" }]]);
+    expect(navigate.mock.calls).toEqual([[{ kind: "inbox" }, { root: true }]]);
     expect(host.toasts.at(-1)?.title).toContain("Paired with atlas");
   });
 });

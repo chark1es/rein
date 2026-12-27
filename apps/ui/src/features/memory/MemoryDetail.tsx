@@ -32,7 +32,7 @@ import { formatAge, formatDateTime } from "@/lib/i18n";
 import { navigate, pushToast } from "@/lib/store/appStore";
 import { awaitsAcceptance, kindLabel, originLabel, scopeLabel } from "./labels";
 import { MemoryEditor } from "./MemoryEditor";
-import { openMemory } from "./routes";
+import { closeMemory, openMemory } from "./routes";
 import {
   acceptMemory,
   deleteMemory,
@@ -72,7 +72,7 @@ export function MemoryDetail({ id }: { id: string }) {
   }, [id]);
 
   const back = (
-    <Button variant="ghost" className="q-mem-back" onClick={() => openMemory()}>
+    <Button variant="ghost" className="q-mem-back" onClick={closeMemory}>
       <ChevronLeftIcon strokeWidth={1.5} aria-hidden />
       {t("title")}
     </Button>
@@ -101,7 +101,7 @@ export function MemoryDetail({ id }: { id: string }) {
       {isPhone ? (
         // A pushed screen's back control, like the list's own (ADR-166).
         <div className="q-ph-nav">
-          <PhoneBackButton label={t("title")} onClick={() => openMemory()} />
+          <PhoneBackButton label={t("title")} onClick={closeMemory} />
           <span className="ttl" />
           <span />
         </div>
@@ -327,7 +327,7 @@ function Actions({ memory, deliveries, onEdit }: NoteProps) {
           run(async () => {
             await deleteMemory(memory.id);
             if (fresh) await startFresh(t, holders);
-            openMemory();
+            closeMemory();
           })
         }
       />
@@ -416,7 +416,7 @@ function Suggestion({ memory, onEdit }: Omit<NoteProps, "deliveries">) {
   const decide = (decision: "accept" | "reject") => {
     reviewMemory(memory.id, { decision })
       .then((result) => {
-        if (decision === "reject" || !result) openMemory();
+        if (decision === "reject" || !result) closeMemory();
         else if (result.id !== memory.id) openMemory(result.id);
       })
       .catch((error) =>

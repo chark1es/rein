@@ -182,6 +182,19 @@ function boxCap(element: HTMLTextAreaElement, phone: boolean): number {
   return phone ? phoneBoxCap(element) : 132;
 }
 
+/**
+ * Makes the box as tall as its text, up to its cap. Put away while a card over
+ * it is answered, or for the terminal (quiet.css), it measures as nothing and
+ * keeps the height it had.
+ */
+function fitBox(element: HTMLTextAreaElement, phone: boolean): void {
+  const before = element.style.height;
+  element.style.height = "auto";
+  const { scrollHeight } = element;
+  element.style.height =
+    scrollHeight === 0 ? before : `${Math.min(scrollHeight, boxCap(element, phone))}px`;
+}
+
 /** Takes the chips a send carried out of a draft; one added meanwhile stays. */
 function removeSentReferences(key: string, sent: readonly ComposerReference[]): void {
   if (sent.length === 0) return;
@@ -497,8 +510,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     requestAnimationFrame(() => {
       const element = ref.current;
       if (!element) return;
-      element.style.height = "auto";
-      element.style.height = `${Math.min(element.scrollHeight, boxCap(element, phoneRef.current))}px`;
+      fitBox(element, phoneRef.current);
     });
   }, [summary.host, summary.thread_id, editor.reset, box.show]);
 
@@ -701,6 +713,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const autosize = () => {
     const element = ref.current;
     if (!element) return;
+    const before = element.style.height;
     element.style.height = "auto";
     // An empty box showing a suggestion is as tall as the suggestion's words.
     // On a phone an empty box with a plain placeholder is one line, however
@@ -714,7 +727,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           ? phoneBoxLine(element)
           : element.scrollHeight;
     if (isPhone) layoutPhoneRow(element);
-    element.style.height = `${Math.min(shown, boxCap(element, isPhone))}px`;
+    // Not laid out, like `fitBox`.
+    element.style.height =
+      element.scrollHeight === 0 ? before : `${Math.min(shown, boxCap(element, isPhone))}px`;
   };
 
   // On a phone the box's text decides its layout, however the text arrived
@@ -901,8 +916,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       if (!element) return;
       element.focus();
       element.setSelectionRange(element.value.length, element.value.length);
-      element.style.height = "auto";
-      element.style.height = `${Math.min(element.scrollHeight, boxCap(element, phoneRef.current))}px`;
+      fitBox(element, phoneRef.current);
     });
   }, [composerRestores, summary.thread_id, attachments.restore]);
 
@@ -1692,7 +1706,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const editFiles = editing ? (
     <p
       className={cn(
-        "flex min-w-0 items-start gap-1.5 text-small text-fg-3",
+        "q-edit-files flex min-w-0 items-start gap-1.5 text-small text-fg-3",
         isPhone ? "px-4 pt-1" : "px-0.5 pb-1.5",
       )}
     >

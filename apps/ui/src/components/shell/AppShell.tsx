@@ -67,20 +67,24 @@ import { ensureWorkflowEvents } from "@/features/workflows/store";
 import { WslFallbackNotice } from "@/features/wsl/WslFallbackNotice";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
+import { useBackLayer } from "@/lib/platform/backStack";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
+import { goUp, leavePage } from "@/lib/platform/goBack";
 import {
   closeAddProject,
   closeLinkPullRequest,
+  closeNewThread,
   closeNewThreadChooser,
   closePalette,
   closeShortcuts,
+  collapsePreview,
   getState,
-  navigate,
   panelPlacement,
   setPanelWidth,
   setSidebarWidth,
   setUi,
+  setView,
   useApp,
 } from "@/lib/store/appStore";
 import { activeThread } from "@/lib/thread-selection";
@@ -126,11 +130,7 @@ function PhoneIdeNotice() {
         <div className="q-empty" style={{ width: 340, padding: 0 }}>
           <h3 style={{ fontSize: 16, lineHeight: "24px" }}>{t("phoneIde.title")}</h3>
           <p className="m-0">{t("phoneIde.body")}</p>
-          <button
-            type="button"
-            className="q-btn secondary"
-            onClick={() => navigate({ kind: "inbox" })}
-          >
+          <button type="button" className="q-btn secondary" onClick={() => goUp({ kind: "inbox" })}>
             {t("phoneIde.back")}
           </button>
         </div>
@@ -308,6 +308,27 @@ function ShellLayout() {
     viewportWidth,
   });
   const showPanel = panelAt === "beside" && !away;
+  const expandedPreview =
+    !isPhone &&
+    previewExpanded &&
+    preview !== null &&
+    thread !== null &&
+    preview.threadId === thread.thread_id &&
+    (isThread || ide);
+  // Cmd+Alt+E: the right panel fills the window in place of the conversation.
+  const maximizedPanel = !isPhone && panelAt === "maximized" && !away ? thread : null;
+  // What stands over a screen without being one of its own (ADR-260): Back
+  // takes the topmost away and stays on the thread. `NewThreadView` says so
+  // for itself, but only once its code is here.
+  const covered = drafting
+    ? isPhone || route.kind !== "inbox"
+    : !isPhone && (maximizedPanel !== null || expandedPreview || (ide && isThread));
+  useBackLayer(covered && !ownWait, () => {
+    if (drafting) closeNewThread();
+    else if (maximizedPanel) setUi({ panelMaximized: false });
+    else if (expandedPreview) collapsePreview();
+    else setView("thread");
+  });
   // Each dialog and sheet in its own boundary, shared by both layouts.
   const dialogs = (
     <>
@@ -354,14 +375,28 @@ function ShellLayout() {
         {guard("mcp-approval", routeKey, <McpApprovalCard />)}
         <div className="q-ph-content relative flex min-h-0 flex-1 flex-col">
           {guard("notices", routeKey, <NoticeFloat />)}
-          <RegionBoundary region="main" resetKey={routeKey} className="q-main">
+          <RegionBoundary
+            region="main"
+            resetKey={`${routeKey}${drafting}`}
+            className="q-main"
+            // The nav bar failed with the screen, and not every one has tabs.
+            onBack={
+              ownWait
+                ? undefined
+                : drafting
+                  ? closeNewThread
+                  : route.kind === "inbox"
+                    ? undefined
+                    : leavePage
+            }
+          >
             {ownWait ? (
               <WaitingForApproval wait={ownWait} />
             ) : drafting ? (
               <NewThreadView />
             ) : away ? (
               <ConversationWindowAway />
-            ) : ide ? (
+            ) : route.kind === "ide" ? (
               <PhoneIdeNotice />
             ) : isThread ? (
               <ThreadErrorBoundary threadId={route.threadId}>
@@ -372,7 +407,7 @@ function ShellLayout() {
             )}
           </RegionBoundary>
         </div>
-        {isThread || ide || pairing || drafting || dedicated
+        {isThread || route.kind === "ide" || pairing || drafting || dedicated
           ? null
           : guard("phone-nav", routeKey, <PhoneNav />)}
 
@@ -380,17 +415,6 @@ function ShellLayout() {
       </div>
     );
   }
-
-  const expandedPreview =
-    !isPhone &&
-    previewExpanded &&
-    preview !== null &&
-    thread !== null &&
-    preview.threadId === thread.thread_id &&
-    (isThread || ide);
-
-  // Cmd+Alt+E: the right panel fills the window in place of the conversation.
-  const maximizedPanel = panelAt === "maximized" && !away ? thread : null;
 
   const main = ownWait ? (
     <WaitingForApproval wait={ownWait} />

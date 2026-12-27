@@ -21775,3 +21775,41 @@ A resumed read can reflect a newer file. An edited buffer stays local. Partial i
 use memory until completion or cancellation. An uncooperative agent can be stopped, and a
 valid image above the decoder limit goes by path. Recovery never uses a failed image or a lost
 Copilot session as permission to resend an uncertain prompt.
+
+---
+
+## ADR-288: Back has one meaning, and the app ends above the keyboard
+
+Date: 2026-12-26. Amends ADR-260 (who walks the history) and ADR-146 (what Select mode hides).
+
+**Problem.** The on-screen back controls opened their parent as a new history entry, so Android's Back
+then reopened the screen just left. Details kept in component state (a pull request, an issue) were
+not layers, so Back left the whole page. A thread opened from an alert had no history, so Back closed
+the app. The iPhone app had no gesture at all. Separately, nothing made room for the on-screen
+keyboard: edge to edge, Android no longer resizes the window for it, and iOS pans the page.
+
+### Decision
+
+1. **The page decides where Back goes** (`lib/platform/goBack.ts`): close the newest layer, else return to
+   rein's previous entry, else go to the route's parent, else say no. Each history entry carries the screens
+   behind it (`router.ts`), so Back never walks into an entry that is not rein's, and the computer it was
+   shown on: a thread's id means something only there, so Back brings that computer to the front, or shows
+   the inbox when it is gone. A finished errand (pairing) forgets what is behind it. The Android
+   shell leaves on no and does not consult `WebView.canGoBack()`, which skips entries added without a
+   touch. An older shell still does, which only costs a press.
+2. **A control that names its screen goes there** (`goUp`): back to it when it is the entry before, in this
+   entry's place otherwise. Tabs still add entries.
+3. **The iPhone's edge swipe is drawn by the page.** WebKit's own knows only the history and would leave a
+   thread from under an open sheet. All its listeners are passive. A surface with a sideways drag of its
+   own says so with `data-own-drag`.
+4. **The keyboard is one CSS variable.** `keyboardInset.ts` sets `--rein-keyboard` from the visual viewport.
+   The Android shell also pads its content for the keyboard and consumes that inset, since what a WebView
+   reports depends on its version; the page then measures nothing to take off.
+5. **New thread floats** over the phone inbox, within a thumb's reach. Select mode hides it.
+
+### Consequences
+
+- The native change alters the OTA fingerprint (ADR-120), so installed phones get all of this with the next
+  store build, not over the air.
+- A new route needs its line in `parentRoute`, and a fixed surface must take `--rein-keyboard` off its height.
+- While a device waits for approval (ADR-121), Back closes popups and never cancels the request.

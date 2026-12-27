@@ -61,6 +61,7 @@ import { projectName } from "@/lib/grouping";
 import { useActiveLocale } from "@/lib/i18n";
 import { chordFromEvent, matchCommand } from "@/lib/keybindings";
 import { useBackLayer } from "@/lib/platform/backStack";
+import { KEYBOARD_CHANGE_EVENT } from "@/lib/platform/keyboardInset";
 import { isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 import { getState, useApp } from "@/lib/store/appStore";
 import { ComposerMenu } from "./ComposerMenu";
@@ -378,8 +379,25 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   useLayoutEffect(() => {
     const element = inputRef.current;
     if (!menu || !element || isPhone) return;
-    const caret = Math.min(element.selectionStart ?? element.value.length, element.value.length);
-    setAnchor(caretAnchor(element, caret));
+    const measure = () => {
+      const caret = Math.min(element.selectionStart ?? element.value.length, element.value.length);
+      setAnchor(caretAnchor(element, caret));
+    };
+    measure();
+    // The keyboard resizes and scrolls the box; the frame after, it has settled.
+    let frame = 0;
+    const later = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(measure);
+    };
+    window.addEventListener(KEYBOARD_CHANGE_EVENT, later);
+    // The Android app's window follows the keyboard's height by itself.
+    window.addEventListener("resize", later);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", later);
+      window.removeEventListener(KEYBOARD_CHANGE_EVENT, later);
+    };
   }, [menu, isPhone, inputRef]);
 
   const closeRecall = box.closeRecall;
@@ -440,8 +458,8 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       return null;
     });
   }, []);
-  // On a phone the picker is a sheet of its own (ADR-260).
-  useBackLayer(isPhone && menu !== null, () => closeMenu(true));
+  // Its Escape is the textarea's own, which Back does not reach (ADR-260).
+  useBackLayer(menu !== null, () => closeMenu(true));
 
   const reset = useCallback(() => {
     closeRecall();

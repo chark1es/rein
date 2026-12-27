@@ -54,9 +54,9 @@ const popupSurface = [
  * the popup's scale and fade are switched off here.
  */
 const sheetSurface = [
-  "data-[presentation=sheet]:max-h-[80dvh] data-[presentation=sheet]:w-full data-[presentation=sheet]:max-w-none",
+  "data-[presentation=sheet]:max-h-[min(80dvh,calc(100dvh-2rem-var(--keyboard-inset,0px)))] data-[presentation=sheet]:w-full data-[presentation=sheet]:max-w-none",
   "data-[presentation=sheet]:rounded-none data-[presentation=sheet]:rounded-t-2xl data-[presentation=sheet]:border-x-0 data-[presentation=sheet]:border-b-0",
-  "data-[presentation=sheet]:p-2 data-[presentation=sheet]:pb-[max(--spacing(2),env(safe-area-inset-bottom))] data-[presentation=sheet]:shadow-modal",
+  "data-[presentation=sheet]:p-2 data-[presentation=sheet]:pb-[max(--spacing(2),var(--safe-bottom,0px))] data-[presentation=sheet]:shadow-modal",
   "data-[presentation=sheet]:transition-none",
   "data-[presentation=sheet]:data-starting-style:scale-100 data-[presentation=sheet]:data-starting-style:opacity-100",
   "data-[presentation=sheet]:data-ending-style:scale-100 data-[presentation=sheet]:data-ending-style:opacity-100",
