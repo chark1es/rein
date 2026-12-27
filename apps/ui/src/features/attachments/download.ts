@@ -76,7 +76,8 @@ export async function downloadBlob(
         // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
         throw new Error("The daemon answered the blob request with an unexpected response.");
       }
-      const { download } = response;
+      // Typed here: `first` below feeds the next request, whose type would circle back.
+      const download: BlobDownload = response.download;
       if (!thumbnail && (download.offset !== offset || download.size > length)) {
         // i18n-ignore-next-line: a range nobody asked for is a bug, not a state
         throw new Error("The daemon answered the blob request with the wrong bytes.");

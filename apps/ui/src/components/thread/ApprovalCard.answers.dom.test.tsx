@@ -300,6 +300,8 @@ describe.each(["card", "phone sheet"])("typed words for a one-tap question, on t
   });
 
   it("keeps its room while it is measured, so what scrolls around it stays put", () => {
+    // jsdom knows `field-sizing`; this is for a browser that does not.
+    vi.stubGlobal("CSS", { escape: CSS.escape, supports: () => false });
     show();
     const element = field();
     const margins: string[] = [];
