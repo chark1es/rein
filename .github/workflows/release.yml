@@ -715,6 +715,11 @@ jobs:
       has_apple_signing: ${{ steps.signing.outputs.has_apple_signing }}
     steps:
       - uses: actions/checkout@v7
+      # As in ci.yml's `mobile-ios`: the build can fill this image's disk.
+      - name: Make room on the disk
+        run: |
+          sudo rm -rf "${HOME}/Library/Android/sdk"
+          df -h /System/Volumes/Data
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           target: aarch64-apple-ios
