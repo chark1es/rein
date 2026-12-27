@@ -2085,7 +2085,16 @@ async fn a_prompt_the_harness_refused_is_not_recorded_as_injected() {
         .filter(|prompt| prompt.contains("Prefers terse answers (about you · by you · "))
         .collect();
     assert_eq!(delivered.len(), 1, "{sent:#?}");
-    let rows = store.thread_injections(&thread, 50).await.unwrap();
+    // The row is written by a task of its own, after the prompt went out.
+    let started = Instant::now();
+    let rows = loop {
+        let rows = store.thread_injections(&thread, 50).await.unwrap();
+        if session_rows(&rows) > 0 {
+            break rows;
+        }
+        assert!(started.elapsed() < WAIT, "the delivery was never recorded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(
         session_rows(&rows),
         1,
