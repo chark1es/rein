@@ -519,6 +519,18 @@ pub struct Store {
     /// Test failpoint: how many of the next step checkpoints fail.
     #[cfg(test)]
     fail_checkpoints: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// Test hook: holds the next read of a run's steps.
+    #[cfg(test)]
+    hold_steps: std::sync::Arc<std::sync::Mutex<Option<StepsHold>>>,
+}
+
+/// Holds a read of a run's steps (tests): it says it was `reached`, then waits
+/// for its `release`.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub struct StepsHold {
+    pub reached: std::sync::Arc<tokio::sync::Notify>,
+    pub release: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// Opens a transaction that holds the write lock from its first statement.
@@ -590,7 +602,17 @@ impl Store {
             writer,
             #[cfg(test)]
             fail_checkpoints: std::sync::Arc::default(),
+            #[cfg(test)]
+            hold_steps: std::sync::Arc::default(),
         })
+    }
+
+    /// Holds the next read of a run's steps until it is released (tests).
+    #[cfg(test)]
+    pub fn hold_next_steps_read(&self) -> StepsHold {
+        let hold = StepsHold::default();
+        *self.hold_steps.lock().unwrap() = Some(hold.clone());
+        hold
     }
 
     /// Makes the next `count` step checkpoints fail (tests).
@@ -903,6 +925,14 @@ impl Store {
 
     /// Every step checkpoint of a run, in order.
     pub async fn steps(&self, run_id: &WorkflowRunId) -> Result<Vec<StepRow>> {
+        #[cfg(test)]
+        {
+            let hold = self.hold_steps.lock().unwrap().take();
+            if let Some(hold) = hold {
+                hold.reached.notify_one();
+                hold.release.notified().await;
+            }
+        }
         let rows = sqlx::query(&format!(
             "SELECT {STEP_COLUMNS} FROM workflow_steps WHERE run_id = ? ORDER BY step_index"
         ))
@@ -959,7 +989,9 @@ impl Store {
     /// already chosen) or waiting (with the rendered question, or the time a
     /// sleep ends). Moves the run to running or waiting. A `signal` step whose
     /// signal is already here takes it in the same transaction. False when the
-    /// run is no longer active.
+    /// run is no longer active at this step: a cancel won, or an answer or a
+    /// signal moved the run on after the caller read it, and starting the step
+    /// again would lose what it was given.
     pub async fn step_started(
         &self,
         run_id: &WorkflowRunId,
@@ -968,7 +1000,7 @@ impl Store {
     ) -> Result<bool> {
         self.checkpoint_failpoint()?;
         let mut tx = immediate(&self.writer).await?;
-        if !Self::run_is_active(&mut tx, run_id).await? {
+        if !Self::run_is_at(&mut tx, run_id, step.step_index).await? {
             return Ok(false);
         }
         Self::write_step_start(&mut tx, run_id, step, now).await?;
@@ -1922,7 +1954,10 @@ mod tests {
         let now = Utc::now();
         let id = WorkflowRunId("a".into());
         store
-            .insert_run(&run("a", WorkflowRunStatus::Running, 1))
+            .insert_run(&RunRow {
+                step_index: 2,
+                ..run("a", WorkflowRunStatus::Running, 1)
+            })
             .await
             .unwrap();
         let ask = StepRow {
@@ -2347,11 +2382,10 @@ INSERT INTO workflow_steps (run_id, step_index, step_id, kind, status, ask_title
         let store = Store::in_memory().await.unwrap();
         let now = Utc::now();
         let id = WorkflowRunId("a".into());
-        store
-            .insert_run(&run("a", WorkflowRunStatus::Running, 1))
-            .await
-            .unwrap();
-        // Two steps wait for it, neither reached: two are kept, not three.
+        let mut row = run("a", WorkflowRunStatus::Running, 1);
+        row.step_index = 1;
+        store.insert_run(&row).await.unwrap();
+        // Two steps wait for it, neither started: two are kept, not three.
         let steps = [1, 2];
         let send = |signal: NewSignal| {
             let (store, id) = (store.clone(), id.clone());
