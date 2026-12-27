@@ -132,11 +132,7 @@ export function WorkflowsPage({ path }: { path?: string }) {
         <PhoneLargeTitle
           title={runId ? (runTitle ?? t("run.title")) : title}
           back={
-            runId ? (
-              <PhoneBackButton label={title} onClick={closeRun} />
-            ) : (
-              <PhoneSettingsBack />
-            )
+            runId ? <PhoneBackButton label={title} onClick={closeRun} /> : <PhoneSettingsBack />
           }
         />
       ) : null}

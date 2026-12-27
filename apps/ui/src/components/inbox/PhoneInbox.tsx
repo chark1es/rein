@@ -168,9 +168,7 @@ export function PhoneInbox() {
 
   return (
     <>
-      <PhoneLargeTitle title={t("inbox")}>
-        {noComputer ? null : <HomeProblem />}
-      </PhoneLargeTitle>
+      <PhoneLargeTitle title={t("inbox")}>{noComputer ? null : <HomeProblem />}</PhoneLargeTitle>
       <div className="q-ph-fab-room">
         <div className="q-ph-body">
           {noComputer ? null : <SavedDrafts projectNames={projectNames} />}

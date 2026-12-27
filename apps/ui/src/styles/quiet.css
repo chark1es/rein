@@ -3408,38 +3408,16 @@ dl.q-tool-io-in {
 :root[data-keyboard="open"] :is(.q-docked, .q-docked > .q-dock, .q-docked > .q-dock > .q-col) {
   justify-content: flex-end;
 }
-:root[data-keyboard="open"] .q-dock .q-col > * {
-  flex-shrink: 0;
-}
 :root[data-keyboard="open"] .q-dock .q-col > .q-dock-above {
   flex-shrink: 1;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-:root[data-keyboard="open"] .q-dock-above > * {
-  flex-shrink: 0;
-}
 :root[data-keyboard="open"] .q-dock :is(.q-att-tray, .q-comp-refs, .q-edit-files) {
   /* 330px: the header, the box's text, controls and edges. */
   max-height: clamp(34px, calc((var(--room) - 330px) / 2), calc(var(--room) * 0.25));
   overflow-y: auto;
-}
-:root[data-keyboard="open"] .q-dock :is(.q-composer, .q-ph-text) textarea {
-  max-height: clamp(44px, calc(var(--room) * 0.3), 132px);
-}
-/* The terminal beside the composer gives way before it does. */
-:root[data-keyboard="open"] .q-dock ~ .q-term {
-  flex-shrink: 999;
-}
-/* Typed in, it keeps a few lines, and a tall card in the dock scrolls. */
-:root[data-keyboard="open"] .q-dock ~ .q-term[data-typing] {
-  min-height: min(300px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.35));
-}
-/* A card being answered has the dock to itself; the composer and the files and
-   notices in it are back when the answer is done. */
-:root[data-keyboard="open"] .q-dock-above[data-typing]:not(:empty) ~ * {
-  display: none;
 }
 /* A small or turned phone: the text and its controls, or that card. The rest of
    the dock, a phone's title over the thread, a page's header over its field, and
@@ -3809,7 +3787,7 @@ textarea.q-ask-q-in {
   overflow: auto;
   overscroll-behavior: contain;
 }
-/* Over an on-screen keyboard: short enough to fit, and no hints for keys. */
+/* Over an on-screen keyboard: short enough to fit. */
 :root[data-keyboard="open"] .q-comp-menu {
   display: flex;
   flex-direction: column;
@@ -3817,9 +3795,6 @@ textarea.q-ask-q-in {
 :root[data-keyboard="open"] .q-comp-menu-list {
   min-height: 0;
   max-height: min(264px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.4));
-}
-:root[data-keyboard="open"] .q-comp-menu-foot {
-  display: none;
 }
 .q-comp-menu-item {
   display: flex;
@@ -3876,6 +3851,10 @@ textarea.q-ask-q-in {
   border-top: 1px solid var(--line);
   font-size: 12px;
   color: var(--fg-3);
+}
+/* No hints for keys over an on-screen keyboard. */
+:root[data-keyboard="open"] .q-comp-menu-foot {
+  display: none;
 }
 .q-comp-menu .q-comp-menu-item .q-mono {
   font-size: 12px;
@@ -4444,6 +4423,14 @@ textarea.q-ask-q-in {
   border-top: 1px solid var(--line);
   display: flex;
   background: var(--bg-sunk);
+}
+/* The terminal beside the composer gives way before it does. */
+:root[data-keyboard="open"] .q-dock ~ .q-term {
+  flex-shrink: 999;
+}
+/* Typed in, it keeps a few lines, and a tall card in the dock scrolls. */
+:root[data-keyboard="open"] .q-dock ~ .q-term[data-typing] {
+  min-height: min(300px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.35));
 }
 /* A tight window has room for one of the two boxes over the keyboard: the one being
    typed in. The other is back when the keyboard goes. */
@@ -13261,6 +13248,23 @@ button.q-upd-notes {
 }
 .q-ssh-signin-note:not(.q-danger) {
   color: var(--fg-2);
+}
+
+/* The dock over an on-screen keyboard, continued from `.q-dock`. Down here since
+   these reach any element, and the linter wants plainer selectors first. */
+:root[data-keyboard="open"] .q-dock :is(.q-composer, .q-ph-text) textarea {
+  max-height: clamp(44px, calc(var(--room) * 0.3), 132px);
+}
+:root[data-keyboard="open"] .q-dock-above > * {
+  flex-shrink: 0;
+}
+:root[data-keyboard="open"] .q-dock .q-col > * {
+  flex-shrink: 0;
+}
+/* A card being answered has the dock to itself; the composer and the files and
+   notices in it are back when the answer is done. */
+:root[data-keyboard="open"] .q-dock-above[data-typing]:not(:empty) ~ * {
+  display: none;
 }
 
 /* Windows contrast themes (ADR-261). The system replaces every background and

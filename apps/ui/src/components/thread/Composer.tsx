@@ -653,9 +653,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * phone's layout like text; a plain placeholder stays one line. A ref, so a
    * frame callback from an earlier render measures what is on screen now.
    */
-  const placeholderWords = useLatest(
-    suggestion.text !== null || (isPhone && boxReason !== null),
-  );
+  const placeholderWords = useLatest(suggestion.text !== null || (isPhone && boxReason !== null));
   const placeholderIsWords = () => placeholderWords.current;
 
   /**
