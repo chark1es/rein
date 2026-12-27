@@ -2696,7 +2696,9 @@ impl WorkflowService {
                             .await;
                         match started {
                             Some(true) => {}
-                            Some(false) => return ended,
+                            // Cancelled, or an answer moved the run on since
+                            // it was read above: read it again.
+                            Some(false) => continue,
                             None => return DriveEnd::Stranded,
                         }
                         let mut waiting = run.clone();
@@ -2730,10 +2732,12 @@ impl WorkflowService {
                             fields: signal.fields.clone(),
                         });
                         // One that came early is taken in the same write, so
-                        // the run is read again before it waits.
+                        // the run is read again before it waits. So it is
+                        // when the step was not started: the run was
+                        // cancelled, or a signal moved it on since it was
+                        // read above.
                         match self.begin_step(&run, &row).await {
-                            Some(true) => continue,
-                            Some(false) => return ended,
+                            Some(_) => continue,
                             None => return DriveEnd::Stranded,
                         }
                     }

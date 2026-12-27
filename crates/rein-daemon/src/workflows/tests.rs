@@ -2861,6 +2861,45 @@ async fn signals_are_typed_taken_once_and_kept_across_a_restart() {
     restarted.shutdown().await;
 }
 
+/// A signal or an answer that lands while the driver is between reading the
+/// run and reading its steps moves the run on. The driver must not start the
+/// step again: that lost it, and the run waited forever.
+#[tokio::test]
+async fn a_signal_or_an_answer_between_the_drivers_two_reads_is_not_lost() {
+    let h = Harness::new().await;
+    h.write(
+        "signalled",
+        "version = 1\n[[steps]]\nid = \"up\"\nkind = \"signal\"\nsignal = \"deployed\"\nfields = { url = \"string\" }\n[[steps]]\nkind = \"stop\"\nreason = \"{{steps.up.payload.url}}\"\n",
+    )
+    .await;
+    h.write(
+        "asked",
+        "version = 1\n[[steps]]\nid = \"ok\"\nkind = \"ask\"\ntitle = \"OK?\"\nchoices = [\"Yes\", \"No\"]\n[[steps]]\nkind = \"stop\"\nreason = \"{{steps.ok.choice}}\"\n",
+    )
+    .await;
+    for (workflow, expected) in [("signalled", "one"), ("asked", "Yes")] {
+        let run = h.start(workflow, &[]).await;
+        h.until(&run, "the wait", status(WorkflowRunStatus::Waiting))
+            .await;
+        let hold = h.service.store_for_tests().hold_next_steps_read();
+        assert!(h.service.wake(&run), "the run has a driver");
+        hold.reached.notified().await;
+        if workflow == "signalled" {
+            h.service
+                .signal(signal(&run, serde_json::json!({ "url": "one" }), None))
+                .await
+                .expect("signal");
+        } else {
+            h.service.answer(&run, "ok", "Yes").await.expect("answer");
+        }
+        hold.release.notify_one();
+        let done = h
+            .until(&run, "the end", status(WorkflowRunStatus::Stopped))
+            .await;
+        assert_eq!(done.summary.detail.as_deref(), Some(expected));
+    }
+}
+
 #[tokio::test]
 async fn a_signal_before_its_step_is_kept_even_while_the_run_is_queued() {
     let h = Harness::new().await;
