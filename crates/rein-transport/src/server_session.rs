@@ -588,7 +588,7 @@ impl ServerSession {
         &mut self,
         path: PathId,
         client_recv_next: u64,
-        client_send_next: u64,
+        _client_send_next: u64,
         now_ms: u64,
         mode: OpenMode,
     ) -> Result<AttachResult, SessionError> {

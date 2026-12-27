@@ -23806,6 +23806,9 @@ impl Inner {
                     rein_harness::HarnessError::AuthenticationRequired { .. } => {
                         Some(SIGN_IN_HINT.to_owned())
                     }
+                    rein_harness::HarnessError::Protocol { .. } if !fresh_conversation => {
+                        Some("Send the message again when the conversation is available".into())
+                    }
                     _ => reason
                         .always_applies()
                         .then(|| "Send the message again to start a fresh session".into()),
