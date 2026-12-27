@@ -19,9 +19,8 @@ WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN rustc --version
 
-# Optimize the relay for size without thin-local LTO: cuts release build times
-# ~1.6x (and keeps the BuildKit cache smaller) with an equivalent binary.
-ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=s
+# Skipping thin-local LTO shortens the build. Cargo.toml picks the rein crates
+# built for size; third-party ones are built for speed.
 ARG CARGO_PROFILE_RELEASE_LTO=off
 
 # Copy workspace manifests first so the third-party dependency layer stays

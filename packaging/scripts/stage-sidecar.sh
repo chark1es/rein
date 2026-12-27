@@ -12,6 +12,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TARGET="${1:?usage: stage-sidecar.sh <target-triple|universal-apple-darwin>}"
 export PATH="${HOME}/.cargo/bin:${PATH}"
 
+# An optimisation level set for the whole build reaches third-party crates, and
+# "s" makes the daemon's encryption many times slower (Cargo.toml's release
+# profile picks the rein crates built for size). Joining two built binaries is fine.
+if [[ "${TARGET}" != universal-apple-darwin && -n "${CARGO_PROFILE_RELEASE_OPT_LEVEL:-}" ]]; then
+  printf 'error: unset CARGO_PROFILE_RELEASE_OPT_LEVEL to build the daemon\n' >&2
+  exit 1
+fi
+
 case "${TARGET}" in
   universal-apple-darwin)
     X86="${ROOT}/target/x86_64-apple-darwin/release/reind"

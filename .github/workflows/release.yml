@@ -54,10 +54,11 @@ env:
   RUST_BACKTRACE: 1
   # Must match release-cache.yml's profile env vars identically so
   # Swatinem/rust-cache restores the warmed third-party dependency caches.
-  # Size-optimised release codegen without thin-local LTO cuts rein-protocol
-  # and rein-daemon release compile time ~2.3-2.7x with equivalent, ~10%
-  # smaller binaries.
-  CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
+  # Skipping thin-local LTO shortens release builds. Do not set
+  # CARGO_PROFILE_RELEASE_OPT_LEVEL here: it reaches third-party crates too, and
+  # "s" made the daemon's encryption about 11 times slower on x86-64. Cargo.toml
+  # picks the rein crates built for size. The desktop and phone shells are
+  # separate workspaces without that code, so their jobs set "s" for everything.
   CARGO_PROFILE_RELEASE_LTO: "off"
   IMAGE: ghcr.io/${{ github.repository_owner }}/rein-connect
   # CI's `ui` job already typechecks apps/ui; skip repeating ~55-85s of
@@ -314,6 +315,11 @@ jobs:
           path: target/${{ matrix.target }}/release/reind
           if-no-files-found: error
           retention-days: 1
+      # From here on this job builds only the desktop shell, for size. Set before
+      # its cache is restored: the key covers it, as in release-cache.yml.
+      - name: Build the shell for size
+        shell: bash
+        run: echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=s" >>"$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: desktop-${{ matrix.target }}
@@ -559,6 +565,8 @@ jobs:
     environment: ${{ github.event_name == 'push' && 'release' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
@@ -711,6 +719,7 @@ jobs:
     timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
     outputs:
       has_apple_signing: ${{ steps.signing.outputs.has_apple_signing }}
     steps:

@@ -47,6 +47,11 @@ elif [[ "${TARGET}" == universal-apple-darwin ]]; then
   }
   lipo -create -output "${BUNDLE}/reind" "${X86}" "${ARM}"
 else
+  # As in stage-sidecar.sh: "s" for the whole build makes encryption slow.
+  if [[ -n "${CARGO_PROFILE_RELEASE_OPT_LEVEL:-}" ]]; then
+    printf 'error: unset CARGO_PROFILE_RELEASE_OPT_LEVEL to build the daemon\n' >&2
+    exit 1
+  fi
   cargo build --release --locked -p rein-daemon --target "${TARGET}"
   cp "${ROOT}/target/${TARGET}/release/reind${EXE}" "${BUNDLE}/reind${EXE}"
   # The musl build is what SSH installs copy to any x86_64 server, so it must
