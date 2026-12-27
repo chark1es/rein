@@ -29,17 +29,6 @@ pub const DEFAULT_WINDOW_RECORDS: usize = 1024;
 /// Default byte budget of the retransmit buffer.
 pub const DEFAULT_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
-/// How full the retransmit buffer may be, in bytes, once a download frame has
-/// joined it: one frame of the largest size and 256 KiB more.
-///
-/// Everything retained counts, whoever sent it. The rest of
-/// [`DEFAULT_WINDOW_BYTES`] stays free for replies and live output, and a
-/// reply queued behind download bytes never waits for more than this much.
-pub const DOWNLOAD_WINDOW_BYTES: usize = DEFAULT_MAX_FRAME_BYTES + 256 * 1024;
-
-/// The same limit in records, a quarter of [`DEFAULT_WINDOW_RECORDS`].
-pub const DOWNLOAD_WINDOW_RECORDS: usize = DEFAULT_WINDOW_RECORDS / 4;
-
 /// Default byte budget for a peer's out-of-order queue.
 pub const DEFAULT_RECV_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
@@ -355,16 +344,6 @@ impl SessionLayer {
         let fragments = payload_len.div_ceil(MAX_FRAGMENT_BYTES).max(1);
         self.send.len() + fragments <= self.max_window_records
             && self.send_bytes + payload_len <= self.max_window_bytes
-    }
-
-    /// Whether a download frame of `payload_len` bytes may join the retransmit
-    /// window now: it fits, and leaves everything retained within
-    /// [`DOWNLOAD_WINDOW_BYTES`] and [`DOWNLOAD_WINDOW_RECORDS`].
-    pub fn has_room_for_download(&self, payload_len: usize) -> bool {
-        let fragments = payload_len.div_ceil(MAX_FRAGMENT_BYTES).max(1);
-        self.has_room_for(payload_len)
-            && self.send.len() + fragments <= DOWNLOAD_WINDOW_RECORDS
-            && self.send_bytes + payload_len <= DOWNLOAD_WINDOW_BYTES
     }
 
     /// Queues one application frame, fragmenting it when necessary.
@@ -780,6 +759,32 @@ pub enum SessionError {
     /// The resume ticket could not be parsed.
     #[error("resume ticket is malformed")]
     BadTicket,
+}
+
+/// How full the retransmit buffer may be, in bytes, once a download frame has
+/// joined it: one frame of the largest size and 256 KiB more.
+///
+/// Everything retained counts, whoever sent it. The rest of
+/// [`DEFAULT_WINDOW_BYTES`] stays free for replies and live output, and a
+/// reply queued behind download bytes never waits for more than this much.
+#[cfg(any(feature = "native", test))]
+pub const DOWNLOAD_WINDOW_BYTES: usize = DEFAULT_MAX_FRAME_BYTES + 256 * 1024;
+
+/// The same limit in records, a quarter of [`DEFAULT_WINDOW_RECORDS`].
+#[cfg(any(feature = "native", test))]
+pub const DOWNLOAD_WINDOW_RECORDS: usize = DEFAULT_WINDOW_RECORDS / 4;
+
+#[cfg(any(feature = "native", test))]
+impl SessionLayer {
+    /// Whether a download frame of `payload_len` bytes may join the retransmit
+    /// window now: it fits, and leaves everything retained within
+    /// [`DOWNLOAD_WINDOW_BYTES`] and [`DOWNLOAD_WINDOW_RECORDS`].
+    pub fn has_room_for_download(&self, payload_len: usize) -> bool {
+        let fragments = payload_len.div_ceil(MAX_FRAGMENT_BYTES).max(1);
+        self.has_room_for(payload_len)
+            && self.send.len() + fragments <= DOWNLOAD_WINDOW_RECORDS
+            && self.send_bytes + payload_len <= DOWNLOAD_WINDOW_BYTES
+    }
 }
 
 #[cfg(test)]

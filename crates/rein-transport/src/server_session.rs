@@ -696,6 +696,7 @@ impl ServerSession {
 
     /// Whether a download frame of `payload_len` bytes may join the
     /// retransmit window now, leaving the rest of it to other traffic.
+    #[cfg(feature = "native")]
     pub fn has_room_for_download(&self, payload_len: usize) -> bool {
         self.layer.has_room_for_download(payload_len)
     }

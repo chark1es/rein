@@ -15314,7 +15314,7 @@ a Codex thread whose encrypted history the provider rejects on every turn were a
      `thread/unarchive` and one more open; a failed unarchive returns the original refusal.
    - ACP (Antigravity and generic agents): a JSON-RPC error answer to `session/load` or
      `session/resume`, except `-32000` (authentication required) and, as amended by ADR-287,
-     `-32003` (quota exceeded).
+     `-32003` (quota exceeded) and temporary SDK failures marked `reinKeepConversation`.
    - OpenCode: `404` from `GET /api/session/{id}`, with the stored id percent-encoded as one path
      segment so it cannot name another resource.
 2. **The daemon treats it like a spent native origin.** At start, `fall_back_to_handoff` takes a

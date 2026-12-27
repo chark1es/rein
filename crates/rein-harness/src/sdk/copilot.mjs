@@ -46,8 +46,7 @@ const LIVENESS_MS = 5_000;
 const SHELL_UPDATE_MS = 200;
 const SHELL_TAIL = 16_384;
 
-// Rein reads any other failure to resume as "this conversation is gone" and starts a new one.
-const KEEP_CONVERSATION = -32000;
+const AUTH_REQUIRED = -32000;
 
 const SIGN_IN =
   "GitHub Copilot is not signed in. Run `copilot login`, or sign in with `gh auth login`, then try again.";
@@ -554,19 +553,13 @@ export async function createDriver({ cwd, resumeId, mcpServers, emit, ask }) {
     });
     client = next;
     try {
-      let disabledServers;
-      let settings;
-      try {
-        await next.start();
-        if (!(await next.getAuthStatus()).isAuthenticated) throw new Error(SIGN_IN);
-        catalog = (await next.listModels()).filter(({ policy }) => policy?.state !== "disabled");
-        ({ settings } = await next.rpc.user.settings.get());
-        disabledServers = await projectServers(next);
-        if (id && !(await isFree(next, id))) {
-          throw new Error("This Copilot conversation is open in another program. Close it there first.");
-        }
-      } catch (error) {
-        throw failure(error?.message ?? String(error), KEEP_CONVERSATION);
+      await next.start();
+      if (!(await next.getAuthStatus()).isAuthenticated) throw failure(SIGN_IN, AUTH_REQUIRED);
+      catalog = (await next.listModels()).filter(({ policy }) => policy?.state !== "disabled");
+      const { settings } = await next.rpc.user.settings.get();
+      const disabledServers = await projectServers(next);
+      if (id && !(await isFree(next, id))) {
+        throw new Error("This Copilot conversation is open in another program. Close it there first.");
       }
       if (id) {
         const known = await next.getSessionMetadata(id);

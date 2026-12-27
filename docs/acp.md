@@ -87,7 +87,8 @@ protocol gets:
   `session/resume` when it advertises only `sessionCapabilities.resume` (resume reattaches without
   replaying history); when it advertises neither, a restart starts a fresh session and replaces the
   stored id rather than failing the thread. A sign-in request or typed quota refusal keeps
-  the conversation. For other JSON-RPC error replies to load or resume, rein continues the
+  the conversation. Rein's SDK bridge also keeps it on a temporary failure, such as a
+  conversation open in another program. For other JSON-RPC error replies, rein continues the
   message on a fresh session with the thread's history and says so
   ([provider-switch.md](provider-switch.md#when-the-saved-conversation-is-gone));
 - the models and modes the agent advertises, whether in `session/new`'s legacy `models`/`modes`

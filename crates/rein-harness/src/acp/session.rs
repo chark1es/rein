@@ -971,6 +971,14 @@ fn mcp_servers(spec: &SessionSpec, capabilities: &AgentCapabilities) -> Vec<AcpM
 /// the next try.
 pub(crate) fn map_resume_error(error: AcpError, harness: HarnessKind) -> HarnessError {
     match error {
+        // The SDK bridge can distinguish a session that is busy or unavailable
+        // from one the provider has actually lost. Keep the provider's reason.
+        AcpError::Rpc {
+            data: Some(ref data),
+            ..
+        } if data.get("reinKeepConversation").and_then(Value::as_bool) == Some(true) => {
+            map_acp_error(error, harness)
+        }
         AcpError::Rpc {
             code,
             message,
@@ -5830,8 +5838,7 @@ mod tests {
         );
     }
 
-    /// A sign-in refusal is not about the conversation, and a transport that
-    /// died before answering proves nothing: both keep the stored session.
+    /// Sign-in, a busy SDK and a dropped connection all keep the stored session.
     #[tokio::test(flavor = "current_thread")]
     async fn a_resume_that_fails_for_other_reasons_keeps_the_conversation() {
         let auth = start_resume_answered(
@@ -5843,6 +5850,17 @@ mod tests {
         assert!(
             matches!(auth, HarnessError::AuthenticationRequired { .. }),
             "sign-in refusal: {auth:?}"
+        );
+        let busy = start_resume_answered(
+            json!({"sessionCapabilities": {"resume": {}}}),
+            "session/resume",
+            Some(json!({"code": -32603, "message": "Open elsewhere",
+                        "data": {"reinKeepConversation": true}})),
+        )
+        .await;
+        assert!(
+            matches!(&busy, HarnessError::Protocol { message, .. } if message.contains("Open elsewhere")),
+            "temporary SDK refusal: {busy:?}"
         );
         let closed =
             start_resume_answered(json!({"loadSession": true}), "session/load", None).await;

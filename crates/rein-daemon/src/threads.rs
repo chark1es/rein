@@ -24352,8 +24352,9 @@ impl Inner {
     ///
     /// No prompt was written, so a message promoted from the queue, or one an
     /// earlier pause released, is not spent on a limit with a reset: it goes
-    /// back to the pause, which delivers it, as [`Self::fail_prompt_write`] does. Settling it would drop it and
-    /// resume the thread with the policy's own prompt instead.
+    /// back to the pause, which delivers it, as [`Self::fail_prompt_write`] does.
+    /// Settling it would drop it and resume the thread with the policy's own
+    /// prompt instead.
     async fn settle_failed_start(
         self: &Arc<Self>,
         handle: ThreadHandle,

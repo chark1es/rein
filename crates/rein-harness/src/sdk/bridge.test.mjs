@@ -21,6 +21,7 @@ async function fixture(t, version = "1.0.0") {
     export const canResume = true;
     export async function createDriver({ resumeId, emit, ask }) {
       if (resumeId === "offline") throw new Error("Service unavailable.");
+      if (resumeId === "signed-out") throw Object.assign(new Error("Sign in."), { code: -32000 });
       if (resumeId === "missing") throw Object.assign(new Error("Missing."), { resumeGone: true });
       return {
         id: resumeId ?? "new", modelId: "local", models: [{ id: "local", name: "Local" }],
@@ -80,8 +81,10 @@ test("permission replies and stop reach a pending turn", { timeout: 5000 }, asyn
 test("a temporary failure preserves a saved conversation", { timeout: 5000 }, async (t) => {
   const { read, send } = await fixture(t);
   await read();
-  for (const [sessionId, expected] of [["offline", -32000], ["missing", -32603]]) {
+  for (const [sessionId, expected] of [["offline", -32603], ["signed-out", -32000], ["missing", -32603]]) {
     send({ id: sessionId, method: "session/resume", params: { sessionId, cwd: tmpdir() } });
-    assert.equal((await read()).error.code, expected);
+    const { error } = await read();
+    assert.equal(error.code, expected);
+    assert.equal(error.data?.reinKeepConversation === true, sessionId === "offline");
   }
 });
