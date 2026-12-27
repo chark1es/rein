@@ -70,9 +70,18 @@ fn scrub_error(error: HarnessError, guard: &LiveGuard) -> HarnessError {
         } => HarnessError::RateLimited {
             harness,
             message: scrub_text(message, guard),
-            limit,
+            limit: rein_harness::LimitSignal {
+                message: scrub_text(limit.message, guard),
+                ..limit
+            },
             unsent,
         },
+        HarnessError::AuthenticationRequired { harness, message } => {
+            HarnessError::AuthenticationRequired {
+                harness,
+                message: scrub_text(message, guard),
+            }
+        }
         HarnessError::Protocol { harness, message } => HarnessError::Protocol {
             harness,
             message: scrub_text(message, guard),

@@ -84,7 +84,7 @@ export class StreamFollow {
     this.lastTop = element.scrollTop;
     const onScroll = () => this.onScroll();
     const onWheel = (event: WheelEvent) => {
-      if (event.deltaY < 0) this.leaveIfCanScrollUp();
+      if (event.deltaY < 0) this.leaveIfCanScrollUp(event.target);
     };
     const onTouchStart = (event: TouchEvent) => {
       this.touchY = event.touches[0]?.clientY ?? null;
@@ -93,7 +93,7 @@ export class StreamFollow {
       const y = event.touches[0]?.clientY;
       if (y === undefined) return;
       // A finger moving down drags the content down: back up the thread.
-      if (this.touchY !== null && y > this.touchY + 2) this.leaveIfCanScrollUp();
+      if (this.touchY !== null && y > this.touchY + 2) this.leaveIfCanScrollUp(event.target);
       this.touchY = y;
     };
     const onTouchEnd = () => {
@@ -101,7 +101,7 @@ export class StreamFollow {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       const intent = keyIntent(event);
-      if (intent === "leave") this.leaveIfCanScrollUp();
+      if (intent === "leave") this.leaveIfCanScrollUp(event.target);
       else if (intent === "end") this.follow();
     };
     element.addEventListener("scroll", onScroll, { passive: true });
@@ -166,8 +166,25 @@ export class StreamFollow {
   }
 
   /** A wheel, finger or key moving up leaves the end, when there is room above. */
-  private leaveIfCanScrollUp(): void {
+  private leaveIfCanScrollUp(target: EventTarget | null): void {
     if ((this.element?.scrollTop ?? 0) <= 0) return;
+    // Scrolling an answer or a plan is independent of reading earlier chat.
+    // At the inner top, respect panels that prevent scroll chaining.
+    let node = typeof Element !== "undefined" && target instanceof Element ? target : null;
+    while (node && node !== this.element) {
+      if (node.scrollHeight > node.clientHeight) {
+        const style = getComputedStyle(node);
+        if (
+          (style.overflowY === "auto" || style.overflowY === "scroll") &&
+          (node.scrollTop > 0 ||
+            style.overscrollBehaviorY === "contain" ||
+            style.overscrollBehaviorY === "none")
+        ) {
+          return;
+        }
+      }
+      node = node.parentElement;
+    }
     this.release({ cancel: true });
   }
 

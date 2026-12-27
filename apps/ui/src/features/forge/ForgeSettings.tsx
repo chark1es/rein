@@ -15,6 +15,7 @@ import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
 import { type ForgeAccounts, ForgeApi, forgeLabel } from "@/features/forge/store";
+import { forgetIssueEdits } from "@/features/issues/issueEdits";
 import { EachComputer } from "@/features/settingsScope/ScopedPage";
 import type {
   ForgeAccount,
@@ -772,6 +773,7 @@ function ComputerForges({ computer }: { computer: string }) {
     try {
       await api(forgeClient).removeAccount(account.account_id);
       forgetAccountDrafts(account.account_id);
+      forgetIssueEdits(account.account_id);
       pushToast({
         title: t("forges.toast.removed", {
           name: account.display_name ?? account.username ?? forgeLabel(account.forge),

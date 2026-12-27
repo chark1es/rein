@@ -343,11 +343,47 @@ pub struct ServerSession {
     ///
     /// `None` for sessions opened by legacy 2.7.0 peers that omit `OpenMode`.
     engine_id: Option<u64>,
+    /// Application frames committed to the receiver, across engine resets.
+    /// Updated under the attachment lock so a takeover has an exact boundary.
+    #[cfg(feature = "native")]
+    pub(crate) delivered_frames: u64,
+    /// A 2.7.0 engine that is not this session's owner presented its ticket
+    /// and was sent away to a session of its own. The ticket's keeper has
+    /// moved on, so the session ends with its last path instead of waiting
+    /// out the resume grace. A path that attaches after all clears it.
+    #[cfg(feature = "native")]
+    pub(crate) superseded: bool,
     /// Whether the engine attached last said it inflates compressed frames
     /// (ADR-211). Shared with the application's sender, which compresses
     /// bulk frames only while it is set; written only under the session
     /// lock, as a path attaches.
     peer_inflates: Arc<AtomicBool>,
+}
+
+/// Where a session stood just before the daemon answered a 2.7.0 handshake.
+///
+/// A 2.7.0 client reads its positions only once that answer arrives. The
+/// owning engine's `Open` already counts everything the daemon had received
+/// or seen acknowledged by then. An engine reporting less is a different
+/// one or lost its place when an old `Welcome` overtook data on another path.
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LegacyMark {
+    recv_next: u64,
+    acked_next: u64,
+}
+
+/// Whose `Open` a 2.7.0 client sent, as far as its positions can tell.
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyOpen {
+    /// The positions fit the session: attach without moving it back.
+    Owner,
+    /// Another engine, such as a reloaded app. It must not join this session.
+    Other,
+    /// First positions on a session that moved on during the handshake:
+    /// either a sibling path's delayed `Open` or a restart.
+    Unclear,
 }
 
 /// Outcome of attaching a path to a [`ServerSession`].
@@ -375,6 +411,10 @@ impl ServerSession {
             created_ms: now_ms,
             last_seen_ms: now_ms,
             engine_id: None,
+            #[cfg(feature = "native")]
+            delivered_frames: 0,
+            #[cfg(feature = "native")]
+            superseded: false,
             peer_inflates: Arc::default(),
         })
     }
@@ -391,6 +431,10 @@ impl ServerSession {
             created_ms: now_ms,
             last_seen_ms: now_ms,
             engine_id: None,
+            #[cfg(feature = "native")]
+            delivered_frames: 0,
+            #[cfg(feature = "native")]
+            superseded: false,
             peer_inflates: Arc::default(),
         }
     }
@@ -452,6 +496,7 @@ impl ServerSession {
         mode: OpenMode,
     ) -> Result<bool, RejectReason> {
         match mode {
+            // Judged at commit, against the positions before the handshake.
             OpenMode::Legacy => Ok(false),
             OpenMode::Fresh(id) => Ok(self.engine_id != Some(id)),
             OpenMode::Continuing(id) => {
@@ -468,7 +513,58 @@ impl ServerSession {
         }
     }
 
-    /// Attaches a new path using legacy 2.7.0 reconciliation rules.
+    /// The session's positions now, taken before answering a handshake.
+    #[cfg(feature = "native")]
+    pub(crate) fn legacy_mark(&self) -> LegacyMark {
+        LegacyMark {
+            recv_next: self.layer.recv_next(),
+            acked_next: self.acked_next(),
+        }
+    }
+
+    /// The first outgoing sequence the client has not acknowledged.
+    #[cfg(feature = "native")]
+    fn acked_next(&self) -> u64 {
+        self.layer
+            .oldest_unacked()
+            .unwrap_or_else(|| self.layer.next_seq())
+    }
+
+    /// Decides whose `Open` this is for a 2.7.0 client, which sends no engine
+    /// id. `mark` is absent when the positions were not read after an answer
+    /// of this daemon, so nothing can be proven from them.
+    ///
+    /// An engine that has not been welcomed yet always reports (1, 1). While
+    /// the daemon has seen neither data nor acknowledgements, a restart
+    /// looks like a second path.
+    #[cfg(feature = "native")]
+    pub(crate) fn judge_legacy_open(
+        &self,
+        recv_next: u64,
+        send_next: u64,
+        mark: Option<LegacyMark>,
+    ) -> LegacyOpen {
+        let (recv_next, send_next) = (recv_next.max(1), send_next.max(1));
+        // An identified engine always names itself, so this is not it.
+        if self.engine_id.is_some() || recv_next > self.layer.next_seq() {
+            return LegacyOpen::Other;
+        }
+        if mark.is_some_and(|mark| send_next < mark.recv_next || recv_next < mark.acked_next) {
+            return LegacyOpen::Other;
+        }
+        if send_next >= self.layer.recv_next() && recv_next >= self.acked_next() {
+            return LegacyOpen::Owner;
+        }
+        // Behind, but only by what moved during the handshake. Past the first
+        // positions the engine was welcomed here, so this is a late sibling.
+        if mark.is_some() && (recv_next, send_next) != (1, 1) {
+            LegacyOpen::Owner
+        } else {
+            LegacyOpen::Unclear
+        }
+    }
+
+    /// Attaches a new path the way a 2.7.0 client asks for it.
     pub fn attach(
         &mut self,
         path: PathId,
@@ -504,21 +600,10 @@ impl ServerSession {
                 self.attached.clear();
                 self.layer = SessionLayer::new();
             }
-            OpenMode::Legacy => {
-                // Exact 2.7.0 reconciliation, including with live paths.
-                self.layer.apply_peer_position(client_recv_next);
-                if self.layer.next_seq() > client_recv_next
-                    && self
-                        .layer
-                        .oldest_unacked()
-                        .is_none_or(|oldest| oldest > client_recv_next)
-                {
-                    self.layer.reset_outgoing(client_recv_next);
-                }
-                if client_send_next < self.layer.recv_next() {
-                    self.layer.reset_incoming(client_send_next);
-                }
-            }
+            // Never moves the session back: a delayed Open would deliver
+            // requests twice, or reuse sequences the client already has and
+            // lose replies. `judge_legacy_open` turned a restart away.
+            OpenMode::Legacy => self.layer.apply_peer_position(client_recv_next),
             OpenMode::Fresh(id) | OpenMode::Continuing(id) => {
                 if self.engine_id != Some(id) {
                     return Err(SessionError::BadTicket);
@@ -531,6 +616,10 @@ impl ServerSession {
         self.attached.insert(path);
         self.active_path = Some(path);
         self.last_seen_ms = now_ms;
+        #[cfg(feature = "native")]
+        {
+            self.superseded = false;
+        }
         let (recv_next, send_next) = self.layer.resume_state();
         Ok(AttachResult {
             welcome: Control::Welcome {
@@ -603,6 +692,12 @@ impl ServerSession {
     /// Whether a frame of `payload_len` bytes fits the retransmit window now.
     pub fn has_room_for(&self, payload_len: usize) -> bool {
         self.layer.has_room_for(payload_len)
+    }
+
+    /// Whether a download frame of `payload_len` bytes may join the
+    /// retransmit window now, leaving the rest of it to other traffic.
+    pub fn has_room_for_download(&self, payload_len: usize) -> bool {
+        self.layer.has_room_for_download(payload_len)
     }
 
     /// Records to send on the active path now.

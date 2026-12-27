@@ -14,7 +14,7 @@
  */
 import { useSyncExternalStore } from "react";
 
-import type { TurnItem, TurnStatusOrRunning } from "@/lib/store/projection";
+import type { MessageItem, TurnItem, TurnStatusOrRunning } from "@/lib/store/projection";
 import { storedSetting } from "@/lib/storedSetting";
 
 export const TOOL_CALL_MODES = ["all", "hide-successful", "hide-all", "zen"] as const;
@@ -207,30 +207,30 @@ export function visibleTurnItems(
     case "hide-all":
       return items.filter((item) => item.kind !== "tool");
     case "zen": {
+      // One pass from the end finds the replies that stay, as each message
+      // needs to know who wrote the next one.
+      const replies = new Set<number>();
       // The final reply exists only once the turn has ended.
-      const ended = status !== "running";
-      let finalReply = -1;
-      if (ended) {
-        for (let index = items.length - 1; index >= 0; index -= 1) {
-          const item = items[index];
-          if (item?.kind === "message" && item.role === "assistant" && hasWords(item)) {
-            finalReply = index;
-            break;
+      let finalReplyDue = status !== "running";
+      let nextRole: MessageItem["role"] | null = null;
+      for (let index = items.length - 1; index >= 0; index -= 1) {
+        const item = items[index];
+        if (item?.kind !== "message") continue;
+        if (item.role === "assistant") {
+          // A reply the agent finished before a steer stays with it, so the
+          // steer still answers something on screen.
+          const steered = !item.streaming && nextRole === "user";
+          if ((finalReplyDue || steered) && hasWords(item)) {
+            replies.add(index);
+            finalReplyDue = false;
           }
         }
+        nextRole = item.role;
       }
       return items.filter((item, index) => {
         switch (item.kind) {
-          case "message": {
-            if (item.role !== "assistant") return true;
-            if (index === finalReply) return true;
-            // A reply the agent finished before a steer stays with it, so the
-            // steer still answers something on screen.
-            const next = items.slice(index + 1).find((later) => later.kind === "message");
-            return (
-              hasWords(item) && !item.streaming && next?.kind === "message" && next.role === "user"
-            );
-          }
+          case "message":
+            return item.role !== "assistant" || replies.has(index);
           case "approval":
           case "limit":
           case "error":

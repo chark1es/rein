@@ -1,6 +1,7 @@
 // Cursor's local agent through @cursor/sdk 1.7.0. docs/providers/cursor.md
 // explains the permission levels and what the SDK leaves out.
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 /** The SDK reopens an agent from its own store. It does not replay history. */
 export const canResume = true;
@@ -126,6 +127,15 @@ function contextWindow(selection) {
   return count ? Number(count) * (unit.toLowerCase() === "m" ? 1_000_000 : 1_000) : undefined;
 }
 
+/** How an attachment is named to the model: by its path when it is a file here. */
+function location(uri) {
+  try {
+    return uri.startsWith("file:") ? fileURLToPath(uri) : uri;
+  } catch {
+    return String(uri);
+  }
+}
+
 /** ACP prompt blocks as an SDK message. Anything it cannot carry is refused. */
 function convertPrompt(blocks) {
   const texts = [];
@@ -142,9 +152,9 @@ function convertPrompt(blocks) {
     } else if (block.type === "image") {
       addImage(block.data, block.mimeType);
     } else if (block.type === "resource_link") {
-      texts.push(`[Attached file "${block.name}": ${block.uri}]`);
+      texts.push(`[Attached file "${block.name}": ${location(block.uri)}]`);
     } else if (block.type === "resource" && typeof block.resource?.text === "string") {
-      texts.push(`[Attached file: ${block.resource.uri}]\n${block.resource.text}`);
+      texts.push(`[Attached file: ${location(block.resource.uri)}]\n${block.resource.text}`);
     } else if (block.type === "resource" && IMAGE_TYPES.has(block.resource?.mimeType)) {
       addImage(block.resource.blob, block.resource.mimeType);
     } else {

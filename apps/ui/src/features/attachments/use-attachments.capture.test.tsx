@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { moveLocalThreadDraft } from "@/lib/drafts";
 import { ensureNamespaces } from "@/lib/i18n";
+import { isBusy } from "@/lib/platform/otaSafeApply";
 
 await ensureNamespaces(["composer"]);
 
@@ -55,6 +57,7 @@ const { addAttachmentFiles, clearAttachmentDrafts, useAttachmentDrafts } = await
   "./use-attachments"
 );
 const { MAX_ATTACHMENTS } = await import("./chunker");
+const { threadTrayKey } = await import("./persistence");
 
 let latest: ReturnType<typeof useAttachmentDrafts> | undefined;
 
@@ -162,5 +165,126 @@ describe("attachments off", () => {
   it("lets a long paste land in the box", () => {
     render(<Probe trayKey="tray-off" enabled={false} />);
     expect(latest?.addPastedText("x".repeat(3_000))).toBe(false);
+  });
+
+  function Composer({ enabled, accepts }: { enabled: boolean; accepts: boolean }) {
+    latest = useAttachmentDrafts("tray-accepts", {
+      enabled,
+      disabledReason: enabled ? null : "Files wait",
+      accepts,
+      refusal: accepts ? null : "Not during an edit",
+      onLateFiles: late,
+    });
+    return <input ref={latest.inputRef} type="file" aria-label="picker" />;
+  }
+  const late = vi.fn();
+
+  function Picker({ trayKey }: { trayKey: string }) {
+    latest = useAttachmentDrafts(trayKey, { enabled: true, disabledReason: null });
+    return <input ref={latest.inputRef} type="file" aria-label="picker" />;
+  }
+
+  it("takes files out of reach where they can wait, and keeps a long paste as text", () => {
+    render(<Composer enabled={false} accepts />);
+    expect(latest?.accepts).toBe(true);
+    act(() => {
+      latest?.addFiles(someFiles(1));
+    });
+    expect(latest?.tasks).toHaveLength(1);
+    expect(made.started).toBe(0);
+    expect(latest?.sendBlockedReason).toBe("Files wait");
+    expect(latest?.addPastedText("x".repeat(3_000))).toBe(false);
+  });
+
+  it("says why the picker stays shut while a queued message is edited", () => {
+    render(<Composer enabled accepts={false} />);
+    latest?.openPicker();
+    expect(lastToastTitle()).toBe("Not during an edit");
+    // Not even a long paste becomes a file of the draft.
+    expect(latest?.addPastedText("x".repeat(3_000))).toBe(false);
+    expect(latest?.tasks).toHaveLength(0);
+  });
+
+  it("never gives one thread's files to the next, from the input or the camera", async () => {
+    const view = render(<Picker trayKey="tray-from" />);
+    const input = screen.getByLabelText<HTMLInputElement>("picker");
+    const click = vi.spyOn(input, "click").mockImplementation(() => undefined);
+    await act(async () => latest?.openPicker());
+    expect(click).toHaveBeenCalledTimes(1);
+    const takenThere = latest?.onPhoto;
+    view.rerender(<Picker trayKey="tray-next" />);
+    const picked = someFiles(1) as unknown as FileList;
+    act(() => latest?.onInputChange(picked));
+    act(() => takenThere?.(picked));
+    expect(latest?.tasks).toHaveLength(0);
+    expect(toasts.pushToast).toHaveBeenCalledTimes(2);
+    expect(lastToastTitle()).toContain("weren’t attached");
+    // Its own picker still works.
+    await act(async () => latest?.openPicker());
+    act(() => latest?.onInputChange(picked));
+    expect(latest?.tasks).toHaveLength(1);
+  });
+
+  it("keeps files picked while the thread gets its real id", async () => {
+    const view = render(<Picker trayKey={threadTrayKey("host_a", "local-thread-1")} />);
+    const input = screen.getByLabelText<HTMLInputElement>("picker");
+    vi.spyOn(input, "click").mockImplementation(() => undefined);
+    await act(async () => latest?.openPicker());
+    const takenThere = latest?.onPhoto;
+    act(() => moveLocalThreadDraft("host_a", "local-thread-1", "th_real"));
+    view.rerender(<Picker trayKey={threadTrayKey("host_a", "th_real")} />);
+    act(() => latest?.onInputChange(someFiles(1) as unknown as FileList));
+    act(() => takenThere?.(someFiles(1, "photo") as unknown as FileList));
+    expect(latest?.tasks.map((task) => task.file.name)).toEqual(["f-0.png", "photo-0.png"]);
+    expect(toasts.pushToast).not.toHaveBeenCalled();
+  });
+
+  it("holds the page until a waiting file is stored", async () => {
+    render(<Composer enabled={false} accepts />);
+    act(() => {
+      latest?.addFiles(someFiles(1));
+    });
+    expect(isBusy()).toBe(true);
+    await waitFor(() => expect(isBusy()).toBe(false));
+  });
+
+  it("goes on holding the page when storage refuses the waiting file", async () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota");
+    });
+    try {
+      render(<Composer enabled={false} accepts />);
+      act(() => {
+        latest?.addFiles(someFiles(1));
+      });
+      await waitFor(() => expect(setItem).toHaveBeenCalled());
+      expect(isBusy()).toBe(true);
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
+  it("holds the page while a file too large to store waits", () => {
+    const view = render(<Composer enabled={false} accepts />);
+    const large = new File([new Uint8Array(800 * 1024)], "large.bin");
+    act(() => {
+      latest?.addFiles([large]);
+    });
+    expect(isBusy()).toBe(true);
+    act(() => latest?.remove(latest.tasks[0]?.key ?? ""));
+    expect(isBusy()).toBe(false);
+    view.unmount();
+  });
+
+  it("keeps what a picker opened earlier brings, and says where it went", () => {
+    late.mockReset();
+    const view = render(<Composer enabled accepts />);
+    const picked = someFiles(1) as unknown as FileList;
+    act(() => latest?.onInputChange(picked));
+    expect(late).not.toHaveBeenCalled();
+    view.rerender(<Composer enabled accepts={false} />);
+    act(() => latest?.onInputChange(picked));
+    expect(latest?.tasks).toHaveLength(2);
+    expect(late).toHaveBeenCalledTimes(1);
   });
 });

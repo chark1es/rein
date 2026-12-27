@@ -77,6 +77,9 @@ setup screen in front of it:
   so `MainActivity` registers a network callback and dispatches `rein-network-changed`, which the
   client handles like `online` and re-dials at once instead of waiting out its backoff. The app
   declares `ACCESS_NETWORK_STATE` itself rather than relying on Firebase's manifest.
+- On iOS, `ReinAppLife` sends the same event when a usable network returns or the preferred
+  interface changes. It ignores the first report, waits half a second for changes to settle and
+  defers the signal until the app is active. A new native release is required for this signal.
 - A phone with none of them shows **No computer connected** on home, one sentence and **Add a
   computer**. No socket is opened, and nothing calls it offline or an error.
 

@@ -7,8 +7,7 @@
 //!
 //! Resilience rules:
 //! - every connection has its own bounded outbound queue;
-//! - a caller that falls behind is disconnected with an event carrying the last
-//!   sequence it saw, so it can reconnect and `GetThread` from there;
+//! - a caller that falls behind reconnects from its own last received sequence;
 //! - a slow writer never blocks the thread manager or another client.
 
 use std::collections::HashMap;
@@ -30,21 +29,24 @@ use axum::http::{
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router, serve};
+use futures::future::OptionFuture;
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use rein_protocol::{
     BINARY_HEADER_LEN, BinaryFrame, BinaryKind, ClientFrame, ClientRequest, DeviceId, DeviceInfo,
     Event, MAX_WEBHOOK_BODY_BYTES, PROTOCOL_VERSION, PairScope, ProtoError, ProtoErrorCode,
     ResponseBody, SeqEvent, ServerFrame, Topic,
 };
-use rein_transport::server::{AcceptOutcome, Link, LinkError, SecureService, SessionSender};
+use rein_transport::server::{
+    AcceptOutcome, Link, LinkError, SecureError, SecureService, SessionSender,
+};
 use rein_transport::session::AppFrame;
 use serde_json::json;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::auth::{TokenStore, authorize};
-use crate::blobs::{BlobError, BlobStore, UploadOwner};
+use crate::blobs::{BlobError, BlobReader, BlobSource, BlobStore, UploadOwner};
 use crate::forge::ForgeService;
 use crate::fs::{FsError, FsService, MAX_RESPONSE_BYTES, file_fits_frame, omit_file_payload};
 use crate::hosts::HostInventory;
@@ -1525,6 +1527,37 @@ pub enum Outbound {
     /// inflates (ADR-211). Never a live delta, and never a frame that carries
     /// a credential.
     Bulk(String),
+    /// A reply bound to the requesting engine, or a download announcement.
+    Reply {
+        /// The serialized response.
+        text: String,
+        /// The original engine, absent for a plain WebSocket.
+        paired: Option<Box<SessionSender>>,
+        /// A thread page or thread list eligible for compression (ADR-211).
+        bulk: bool,
+        /// Releases the stream producer after its announcement is written.
+        written: Option<oneshot::Sender<()>>,
+    },
+}
+
+impl Outbound {
+    /// A paired reply can be discarded after it enters the writer queue if
+    /// its client was replaced. Start streaming only once the writer accepted
+    /// the reply. Plain sockets keep their existing FIFO ordering.
+    pub(crate) async fn announce_stream(mut self, tx: &mpsc::Sender<Self>) -> bool {
+        let Self::Reply {
+            paired: Some(sender),
+            written,
+            ..
+        } = &mut self
+        else {
+            return tx.send(self).await.is_ok();
+        };
+        let owner = sender.as_ref().clone();
+        let (sent, accepted) = oneshot::channel();
+        *written = Some(sent);
+        tx.send(self).await.is_ok() && accepted.await.is_ok() && owner.check_engine().is_ok()
+    }
 }
 
 /// A preview tunnel's ack of client bytes its server took (ADR-205).
@@ -1584,9 +1617,16 @@ struct Connection {
     searches: HashMap<String, JoinHandle<()>>,
     /// Workspace files being sent (ADR-256); dropping the set ends them.
     downloads: tokio::task::JoinSet<()>,
-    /// The queue the writer serves after `tx` (ADR-205), for a download's
-    /// bytes: on `tx` they would hold back live events until it overflows.
-    page_queue: mpsc::Sender<Outbound>,
+    /// Attachment blobs being sent or waiting for a turn; dropping the set
+    /// ends them.
+    blob_sends: tokio::task::JoinSet<()>,
+    /// Turns for `blob_sends`: [`MAX_BLOB_SENDS`] read and send at once.
+    blob_turns: Arc<Semaphore>,
+    /// The queue the writer serves after `tx`, for a download's bytes: on `tx`
+    /// they would hold back live events until it overflows. A paired session
+    /// has one of its own ([`PairedLane`]); a plain WebSocket shares the
+    /// preview tunnels' (ADR-205).
+    page_queue: DownloadQueue,
     /// Client frames being reassembled from chunks, by request id.
     chunks: HashMap<u64, ChunkAssembly>,
     /// Set when this connection must be dropped with a resume hint.
@@ -1698,7 +1738,7 @@ impl Connection {
     fn spawn_text_generation(&self, id: u64, request: ClientRequest) {
         let state = self.state.clone();
         let origin = self.origin.clone();
-        let tx = self.tx.clone();
+        let tx = self.replies();
         let frame_limit = self.frame_limit();
         tokio::spawn(async move {
             let result = handlers::text_generation::off_loop(&state, &origin, request).await;
@@ -1706,7 +1746,7 @@ impl Connection {
                 Ok(body) => response_frame(id, body, frame_limit),
                 Err(error) => error_frame(id, error),
             };
-            let _ = tx.send(Outbound::Text(frame)).await;
+            let _ = tx.send(frame).await;
         });
     }
 
@@ -1714,7 +1754,7 @@ impl Connection {
     fn spawn_thread_request(&self, id: u64, request: ClientRequest) {
         let state = self.state.clone();
         let origin = self.origin.clone();
-        let tx = self.tx.clone();
+        let tx = self.replies();
         let frame_limit = self.frame_limit();
         tokio::spawn(async move {
             let result = handlers::thread_extras::thread_off_loop(&state, &origin, request).await;
@@ -1722,14 +1762,14 @@ impl Connection {
                 Ok(body) => response_frame(id, body, frame_limit),
                 Err(error) => error_frame(id, error),
             };
-            let _ = tx.send(Outbound::Text(frame)).await;
+            let _ = tx.send(frame).await;
         });
     }
 
     /// Answers `TerminalShells` from its own task (see `handle_frame`).
     fn spawn_terminal_shells(&self, id: u64, host: rein_protocol::HostId) {
         let terminals = Arc::clone(&self.state.terminals);
-        let tx = self.tx.clone();
+        let tx = self.replies();
         let frame_limit = self.frame_limit();
         tokio::spawn(async move {
             let frame = match terminals.shells(&host).await {
@@ -1738,7 +1778,7 @@ impl Connection {
                 }
                 Err(error) => error_frame(id, error.into_proto()),
             };
-            let _ = tx.send(Outbound::Text(frame)).await;
+            let _ = tx.send(frame).await;
         });
     }
 }
@@ -2147,7 +2187,8 @@ pub(crate) fn record_audit(
 }
 
 /// `bulk` is the paired session's sender, through which bulk frames may be
-/// compressed before sealing (ADR-211); a plain WebSocket has none.
+/// compressed before sealing (ADR-211) and downloads wait for room in the
+/// session's window; a plain WebSocket has none.
 async fn handle_socket<S, E>(
     socket: S,
     state: AppState,
@@ -2166,6 +2207,19 @@ async fn handle_socket<S, E>(
     let last_seq = Arc::new(AtomicU64::new(0));
     let topics = Arc::new(RwLock::new(vec![Topic::All]));
     let ready = Arc::new(AtomicBool::new(false));
+    // A plain socket's own backpressure paces the downloads on it. A paired
+    // session takes every frame at once, so there they need their own lane.
+    let (page_queue, paired) = match bulk {
+        Some(sender) => {
+            let (queue, downloads) = mpsc::channel(DOWNLOAD_QUEUE_CAPACITY);
+            let queue = DownloadQueue::Paired {
+                sender: sender.clone(),
+                queue,
+            };
+            (queue, Some(PairedLane { sender, downloads }))
+        }
+        None => (DownloadQueue::Plain(tunnel_tx.clone()), None),
+    };
 
     let writer = tokio::spawn(writer_loop(
         sink,
@@ -2173,9 +2227,8 @@ async fn handle_socket<S, E>(
         tunnel_rx,
         Arc::clone(&overflowed),
         Arc::clone(&notify),
-        Arc::clone(&last_seq),
         origin.is_remote(),
-        bulk,
+        paired,
     ));
 
     let viewer_id = state.terminals.next_viewer_id();
@@ -2196,7 +2249,9 @@ async fn handle_socket<S, E>(
         watches: HashMap::new(),
         searches: HashMap::new(),
         downloads: tokio::task::JoinSet::new(),
-        page_queue: tunnel_tx.clone(),
+        blob_sends: tokio::task::JoinSet::new(),
+        blob_turns: Arc::new(Semaphore::new(MAX_BLOB_SENDS)),
+        page_queue,
         chunks: HashMap::new(),
         overflowed: Arc::clone(&overflowed),
         notify: Arc::clone(&notify),
@@ -2238,7 +2293,9 @@ async fn handle_socket<S, E>(
         hello: Arc::new(AtomicBool::new(false)),
         frame_limit: connection.frame_limit(),
     };
-    let (lane_tx, lane_rx) = mpsc::channel::<Message>(ORDERED_LANE_CAPACITY);
+    let (lane_tx, lane_rx) = mpsc::channel(ORDERED_LANE_CAPACITY);
+    let mut next_input = 0_u64;
+    let mut ping_sender = connection.page_queue.paired();
     let mut lane = tokio::spawn(ordered_lane(connection, lane_rx, Arc::clone(&pings.hello)));
     let mut finished = None;
     loop {
@@ -2252,6 +2309,10 @@ async fn handle_socket<S, E>(
                 let Some(Ok(message)) = message else {
                     break;
                 };
+                // SecureSocket yields exactly one message per application frame.
+                // Count even the pings answered here, before the ordered lane.
+                let index = next_input;
+                next_input += 1;
                 let pong = match &message {
                     Message::Close(_) => break,
                     Message::Ping(_) | Message::Pong(_) => continue,
@@ -2259,8 +2320,15 @@ async fn handle_socket<S, E>(
                     Message::Binary(_) => None,
                 };
                 let sent = match pong {
-                    Some(reply) => tx.send(Outbound::Text(reply)).await.is_ok(),
-                    None => lane_tx.send(message).await.is_ok(),
+                    Some(reply) => {
+                        if let Some(sender) = &mut ping_sender {
+                            sender.refresh_engine(index);
+                        }
+                        tx.send(ReplySender::message(ping_sender.clone(), reply, false))
+                            .await
+                            .is_ok()
+                    }
+                    None => lane_tx.send((index, message)).await.is_ok(),
                 };
                 if !sent {
                     break;
@@ -2345,10 +2413,42 @@ const PING_FRAME_MAX: usize = 128;
 /// longer be written.
 async fn ordered_lane(
     mut connection: Connection,
-    mut frames: mpsc::Receiver<Message>,
+    mut frames: mpsc::Receiver<(u64, Message)>,
     hello: Arc<AtomicBool>,
 ) -> Connection {
-    while let Some(message) = frames.recv().await {
+    while let Some((index, message)) = frames.recv().await {
+        // The old client's hello and subsequent requests may already be
+        // queued here. Only a frame from the replacement renews the sender.
+        if let DownloadQueue::Paired { sender, .. } = &mut connection.page_queue
+            && sender.refresh_engine(index)
+        {
+            // Only a replacement loses these stream listeners. A path
+            // switch keeps the existing viewers and their flow control.
+            // The new client watches its workspaces again once it is ready,
+            // and cannot cancel a search whose id it never heard.
+            connection.stop_watches();
+            connection.downloads = tokio::task::JoinSet::new();
+            connection.blob_sends = tokio::task::JoinSet::new();
+            connection.chunks.clear();
+            connection.local_servers.end_watches();
+            connection.local_servers.tunnels.end_streams();
+            connection.devices.close();
+            // The old desktop can no longer answer browser calls. The new
+            // client offers its own tabs after ready (agentHost.ts). This
+            // does not touch the daemon's own browser or its tabs.
+            connection
+                .state
+                .browser_agent
+                .unhost(connection.browser_connection);
+            connection
+                .state
+                .server_browser
+                .end_watches(connection.browser_connection);
+            connection
+                .state
+                .terminals
+                .detach_viewer(connection.viewer_id);
+        }
         let reply = match message {
             Message::Text(text) => match connection.handle_text(&text).await {
                 Some(reply) => Some(connection.reply_outbound(reply)),
@@ -2423,6 +2523,50 @@ impl Connection {
             handle.abort();
         }
         self.downloads.abort_all();
+        self.blob_sends.abort_all();
+    }
+
+    /// Answers `GetBlob` in the order it was asked, then leaves its bytes to a
+    /// task on the queue behind live output (as ADR-256 does for files): on
+    /// the main queue one large image would hold back replies and events until
+    /// the connection overflows.
+    async fn start_blob(
+        &mut self,
+        id: u64,
+        blob: &rein_protocol::AttachmentId,
+        range: Option<rein_protocol::BlobRange>,
+        thumbnail: bool,
+    ) -> Result<(), ProtoError> {
+        while self.blob_sends.try_join_next().is_some() {}
+        if self.blob_sends.len() >= MAX_WAITING_BLOBS {
+            return Err(ProtoError::new(
+                ProtoErrorCode::RateLimited,
+                "too many attachments are loading over this connection",
+                "Wait for some to finish, then try again",
+            ));
+        }
+        let (download, source) = self
+            .state
+            .blobs
+            .open_download(blob, range, thumbnail)
+            .await
+            .map_err(BlobError::into_proto)?;
+        let (stream_id, size) = (download.stream_id, download.size);
+        let text = response_frame(id, ResponseBody::Blob { download }, self.frame_limit());
+        let (written, announced) = oneshot::channel();
+        // A closed queue means the connection is ending: nobody to answer.
+        let sent = self.send(self.page_queue.announcement(text, written)).await;
+        if sent.is_ok() && size > 0 {
+            self.blob_sends.spawn(send_blob(
+                announced,
+                Arc::clone(&self.blob_turns),
+                source,
+                stream_id,
+                size,
+                self.page_queue.clone(),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns an error when the request names a host this daemon does not run.
@@ -2612,7 +2756,7 @@ impl Connection {
         {
             let state = self.state.clone();
             let origin = self.origin.clone();
-            let tx = self.tx.clone();
+            let tx = self.replies();
             let frame_limit = self.frame_limit();
             tokio::spawn(async move {
                 let frame =
@@ -2620,7 +2764,7 @@ impl Connection {
                         Ok(body) => response_frame(id, body, frame_limit),
                         Err(error) => error_frame(id, error),
                     };
-                let _ = tx.send(Outbound::Text(frame)).await;
+                let _ = tx.send(frame).await;
             });
             return None;
         }
@@ -2628,14 +2772,14 @@ impl Connection {
         if handlers::forge::defers_reply(&body) {
             let state = self.state.clone();
             let origin = self.origin.clone();
-            let tx = self.tx.clone();
+            let tx = self.replies();
             let frame_limit = self.frame_limit();
             tokio::spawn(async move {
                 let frame = match handlers::forge::handle_deferred(&state, &origin, body).await {
                     Ok(body) => response_frame(id, body, frame_limit),
                     Err(error) => error_frame(id, error),
                 };
-                let _ = tx.send(Outbound::Text(frame)).await;
+                let _ = tx.send(frame).await;
             });
             return None;
         }
@@ -2651,7 +2795,7 @@ impl Connection {
                     devices: Arc::clone(&self.state.devices),
                     origin: self.origin.clone(),
                     servers: Arc::clone(&self.local_servers),
-                    tx: self.tx.clone(),
+                    replies: self.replies(),
                     frame_limit: self.frame_limit(),
                     audit: {
                         let state = self.state.clone();
@@ -2674,7 +2818,7 @@ impl Connection {
                     state: self.state.clone(),
                     origin: self.origin.clone(),
                     watches: Arc::clone(&self.devices),
-                    tx: self.tx.clone(),
+                    replies: self.replies(),
                     frame_limit: self.frame_limit(),
                 },
             );
@@ -2691,7 +2835,7 @@ impl Connection {
                     state: self.state.clone(),
                     origin: self.origin.clone(),
                     connection: self.browser_connection,
-                    tx: self.tx.clone(),
+                    replies: self.replies(),
                     frame_limit: self.frame_limit(),
                 },
             );
@@ -2705,14 +2849,14 @@ impl Connection {
                 return Some(refused(timer, id, error));
             }
             let skills = Arc::clone(&self.state.skills);
-            let tx = self.tx.clone();
+            let tx = self.replies();
             let frame_limit = self.frame_limit();
             tokio::spawn(async move {
                 let frame = match handlers::skills::handle_deferred(skills, body).await {
                     Ok(body) => response_frame(id, body, frame_limit),
                     Err(error) => error_frame(id, error),
                 };
-                let _ = tx.send(Outbound::Text(frame)).await;
+                let _ = tx.send(frame).await;
             });
             return None;
         }
@@ -2725,14 +2869,14 @@ impl Connection {
                 return Some(refused(timer, id, error));
             }
             let fs = Arc::clone(&self.state.fs);
-            let tx = self.tx.clone();
+            let tx = self.replies();
             let frame_limit = self.frame_limit();
             tokio::spawn(async move {
                 let frame = match git_backed_fs(fs, body).await {
                     Ok(body) => response_frame(id, body, frame_limit),
                     Err(error) => error_frame(id, error),
                 };
-                let _ = tx.send(Outbound::Text(frame)).await;
+                let _ = tx.send(frame).await;
             });
             return None;
         }
@@ -2784,14 +2928,14 @@ impl Connection {
         ) {
             let state = self.state.clone();
             let origin = self.origin.clone();
-            let tx = self.tx.clone();
+            let tx = self.replies();
             let frame_limit = self.frame_limit();
             tokio::spawn(async move {
                 let frame = match create_thread_for_client(&state, &origin, body).await {
                     Ok(body) => response_frame(id, body, frame_limit),
                     Err(error) => error_frame(id, error),
                 };
-                let _ = tx.send(Outbound::Text(frame)).await;
+                let _ = tx.send(frame).await;
             });
             return None;
         }
@@ -2804,7 +2948,7 @@ impl Connection {
             // usage read sent meanwhile on this socket is not held behind it.
             Some(_) if handlers::account_limits::defers_reply(&body) => {
                 let state = self.state.clone();
-                let tx = self.tx.clone();
+                let tx = self.replies();
                 let frame_limit = self.frame_limit();
                 tokio::spawn(async move {
                     let frame = match handlers::account_limits::handle_deferred(&state, body).await
@@ -2812,7 +2956,7 @@ impl Connection {
                         Ok(body) => response_frame(id, body, frame_limit),
                         Err(error) => error_frame(id, error),
                     };
-                    let _ = tx.send(Outbound::Text(frame)).await;
+                    let _ = tx.send(frame).await;
                 });
                 return None;
             }
@@ -2821,7 +2965,7 @@ impl Connection {
             // else on this socket must not wait for it (ADR-099).
             Some(_) if handlers::worktrees::defers_reply(&body) => {
                 let state = self.state.clone();
-                let tx = self.tx.clone();
+                let tx = self.replies();
                 let frame_limit = self.frame_limit();
                 let deferred = handlers::worktrees::Deferred::arrive(&state, body);
                 tokio::spawn(async move {
@@ -2829,7 +2973,7 @@ impl Connection {
                         Ok(body) => response_frame(id, body, frame_limit),
                         Err(error) => error_frame(id, error),
                     };
-                    let _ = tx.send(Outbound::Text(frame)).await;
+                    let _ = tx.send(frame).await;
                 });
                 return None;
             }
@@ -2837,14 +2981,14 @@ impl Connection {
             // approval prompt; it answers from its own task (ADR-151).
             Some(_) if handlers::secrets::defers_reply(&body) => {
                 let state = self.state.clone();
-                let tx = self.tx.clone();
+                let tx = self.replies();
                 let frame_limit = self.frame_limit();
                 tokio::spawn(async move {
                     let frame = match handlers::secrets::handle_deferred(&state, body).await {
                         Ok(body) => response_frame(id, body, frame_limit),
                         Err(error) => error_frame(id, error),
                     };
-                    let _ = tx.send(Outbound::Text(frame)).await;
+                    let _ = tx.send(frame).await;
                 });
                 return None;
             }
@@ -2853,7 +2997,7 @@ impl Connection {
             Some(_) if handlers::pr_actions::defers_reply(&body) => {
                 let state = self.state.clone();
                 let origin = self.origin.clone();
-                let tx = self.tx.clone();
+                let tx = self.replies();
                 let frame_limit = self.frame_limit();
                 tokio::spawn(async move {
                     let frame =
@@ -2861,7 +3005,7 @@ impl Connection {
                             Ok(body) => response_frame(id, body, frame_limit),
                             Err(error) => error_frame(id, error),
                         };
-                    let _ = tx.send(Outbound::Text(frame)).await;
+                    let _ = tx.send(frame).await;
                 });
                 return None;
             }
@@ -2870,7 +3014,7 @@ impl Connection {
             Some(_) if handlers::pr_stacks::defers_reply(&body) => {
                 let state = self.state.clone();
                 let origin = self.origin.clone();
-                let tx = self.tx.clone();
+                let tx = self.replies();
                 let frame_limit = self.frame_limit();
                 tokio::spawn(async move {
                     let frame =
@@ -2878,21 +3022,21 @@ impl Connection {
                             Ok(body) => response_frame(id, body, frame_limit),
                             Err(error) => error_frame(id, error),
                         };
-                    let _ = tx.send(Outbound::Text(frame)).await;
+                    let _ = tx.send(frame).await;
                 });
                 return None;
             }
             // Opening an artifact downloads it from the forge.
             Some(_) if handlers::pr_artifacts::defers_reply(&body) => {
                 let state = self.state.clone();
-                let tx = self.tx.clone();
+                let tx = self.replies();
                 let frame_limit = self.frame_limit();
                 tokio::spawn(async move {
                     let frame = match handlers::pr_artifacts::handle_deferred(&state, body).await {
                         Ok(body) => response_frame(id, body, frame_limit),
                         Err(error) => error_frame(id, error),
                     };
-                    let _ = tx.send(Outbound::Text(frame)).await;
+                    let _ = tx.send(frame).await;
                 });
                 return None;
             }
@@ -2900,7 +3044,7 @@ impl Connection {
             Some(_) if handlers::pr_review::defers_reply(&body) => {
                 let state = self.state.clone();
                 let origin = self.origin.clone();
-                let tx = self.tx.clone();
+                let tx = self.replies();
                 let frame_limit = self.frame_limit();
                 tokio::spawn(async move {
                     let frame =
@@ -2908,20 +3052,20 @@ impl Connection {
                             Ok(body) => response_frame(id, body, frame_limit),
                             Err(error) => error_frame(id, error),
                         };
-                    let _ = tx.send(Outbound::Text(frame)).await;
+                    let _ = tx.send(frame).await;
                 });
                 return None;
             }
             Some(_) if handlers::acp_agents::defers_reply(&body) => {
                 let state = self.state.clone();
-                let tx = self.tx.clone();
+                let tx = self.replies();
                 let frame_limit = self.frame_limit();
                 tokio::spawn(async move {
                     let frame = match handlers::acp_agents::handle_deferred(&state, body).await {
                         Ok(body) => response_frame(id, body, frame_limit),
                         Err(error) => error_frame(id, error),
                     };
-                    let _ = tx.send(Outbound::Text(frame)).await;
+                    let _ = tx.send(frame).await;
                 });
                 return None;
             }
@@ -3557,7 +3701,8 @@ impl Connection {
                     {
                         Ok(Ok(mut attached)) => {
                             let reply = response_frame(id, attached.response(), limit);
-                            if self.send(Outbound::Text(reply)).await.is_ok() {
+                            let announcement = self.replies().reply(reply);
+                            if announcement.announce_stream(&self.tx).await {
                                 attached.start(viewer_id).await;
                             } else {
                                 attached
@@ -3603,12 +3748,12 @@ impl Connection {
                         // seconds, and everything else this client sends
                         // must not wait for it.
                         Ok(closing) => {
-                            let tx = self.tx.clone();
+                            let tx = self.replies();
                             let limit = self.frame_limit();
                             tokio::spawn(async move {
                                 let _ = closing.await;
                                 let reply = response_frame(id, ResponseBody::Ack, limit);
-                                let _ = tx.send(Outbound::Text(reply)).await;
+                                let _ = tx.send(reply).await;
                             });
                             return None;
                         }
@@ -3997,35 +4142,9 @@ impl Connection {
                     id,
                     range,
                     thumbnail,
-                } => match self.state.blobs.download(&id, range, thumbnail).await {
-                    Ok((download, bytes)) => {
-                        let reply = response_frame(
-                            reply_id,
-                            ResponseBody::Blob {
-                                download: download.clone(),
-                            },
-                            self.frame_limit(),
-                        );
-                        if self.send(Outbound::Text(reply)).await.is_err() {
-                            return None;
-                        }
-                        for (seq, chunk) in
-                            bytes.chunks(crate::blobs::DOWNLOAD_CHUNK_SIZE).enumerate()
-                        {
-                            let frame = BinaryFrame {
-                                kind: BinaryKind::BlobChunk,
-                                stream_id: download.stream_id,
-                                seq: seq as u64,
-                                payload: chunk.to_vec(),
-                            }
-                            .encode();
-                            if self.send(Outbound::Binary(frame)).await.is_err() {
-                                return None;
-                            }
-                        }
-                        return None;
-                    }
-                    Err(error) => Err(error.into_proto()),
+                } => match self.start_blob(reply_id, &id, range, thumbnail).await {
+                    Ok(()) => return None,
+                    Err(error) => Err(error),
                 },
                 ClientRequest::ResolveMessageImage { thread_id, path } => self
                     .state
@@ -4360,15 +4479,17 @@ impl Connection {
         self.tx.send(message).await
     }
 
-    /// The queued form of the reply [`Connection::handle_text`] just
-    /// returned: [`Outbound::Bulk`] for a thread page or the thread list,
-    /// [`Outbound::Text`] for anything else (ADR-211).
-    fn reply_outbound(&mut self, reply: String) -> Outbound {
-        if std::mem::take(&mut self.bulk_reply) {
-            Outbound::Bulk(reply)
-        } else {
-            Outbound::Text(reply)
+    /// Capture the requester before handing work to a background task.
+    fn replies(&self) -> ReplySender {
+        ReplySender {
+            tx: self.tx.clone(),
+            paired: self.page_queue.paired(),
         }
+    }
+
+    fn reply_outbound(&mut self, reply: String) -> Outbound {
+        let bulk = std::mem::take(&mut self.bulk_reply);
+        ReplySender::message(self.page_queue.paired(), reply, bulk)
     }
 
     /// Serves `Subscribe`: replays the journal after `since_seq`, then goes
@@ -4560,6 +4681,142 @@ const MAIN_FRAMES_PER_TUNNEL_FRAME: u32 = 4;
 /// nor fill the queue the journal forwarder overflows on.
 pub const TUNNEL_QUEUE_CAPACITY: usize = 32;
 
+/// Download pieces queued for a paired session's writer, besides the one that
+/// waits for room in the session's window. The files are read no faster than
+/// the client takes them, so more would only use memory.
+const DOWNLOAD_QUEUE_CAPACITY: usize = 1;
+
+/// Bind a paired reader to the engine that asked for the download. Carry
+/// that binding through the queue, including across a takeover between reads.
+type DownloadPiece = (SessionSender, Vec<u8>);
+
+#[derive(Clone)]
+enum DownloadQueue {
+    Plain(mpsc::Sender<Outbound>),
+    Paired {
+        sender: SessionSender,
+        queue: mpsc::Sender<DownloadPiece>,
+    },
+}
+
+impl DownloadQueue {
+    fn paired(&self) -> Option<SessionSender> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Paired { sender, .. } => Some(sender.clone()),
+        }
+    }
+
+    fn announcement(&self, text: String, written: oneshot::Sender<()>) -> Outbound {
+        Outbound::Reply {
+            text,
+            paired: self.paired().map(Box::new),
+            bulk: false,
+            written: Some(written),
+        }
+    }
+
+    async fn send(&self, bytes: Vec<u8>) -> Result<(), ()> {
+        match self {
+            Self::Plain(queue) => queue.send(Outbound::Binary(bytes)).await.map_err(|_| ()),
+            Self::Paired { sender, queue } => {
+                // Stop reading even if the replacement has yet to say hello.
+                sender.check_engine().map_err(|_| ())?;
+                queue.send((sender.clone(), bytes)).await.map_err(|_| ())
+            }
+        }
+    }
+}
+
+/// A deferred reply belongs to the engine that requested it, even if a
+/// replacement reuses the same request id before the work completes.
+struct ReplySender {
+    tx: mpsc::Sender<Outbound>,
+    paired: Option<SessionSender>,
+}
+
+impl ReplySender {
+    fn message(paired: Option<SessionSender>, text: String, bulk: bool) -> Outbound {
+        match paired {
+            Some(sender) => Outbound::Reply {
+                text,
+                paired: Some(Box::new(sender)),
+                bulk,
+                written: None,
+            },
+            None if bulk => Outbound::Bulk(text),
+            None => Outbound::Text(text),
+        }
+    }
+
+    fn reply(&self, text: String) -> Outbound {
+        Self::message(self.paired.clone(), text, false)
+    }
+
+    async fn send(&self, text: String) -> Result<(), mpsc::error::SendError<Outbound>> {
+        self.tx.send(self.reply(text)).await
+    }
+}
+
+/// What only a paired session's writer has.
+struct PairedLane {
+    /// The session, for bulk frames (ADR-211) and downloads.
+    sender: SessionSender,
+    /// Pieces of files and attachments. Apart from the tunnel queue, so a
+    /// piece that waits for the client never holds back a preview's bytes.
+    downloads: mpsc::Receiver<DownloadPiece>,
+}
+
+/// How a paired session's next download piece went.
+struct DownloadTurn {
+    /// The queue, handed back for the next turn.
+    downloads: mpsc::Receiver<DownloadPiece>,
+    /// `None` when nothing will be queued any more.
+    sent: Option<Result<(), SecureError>>,
+}
+
+/// Takes the next download piece and waits until the session's window has room
+/// for it. Kept across the writer's turns, it holds the connection's only
+/// waiting piece; dropped, it withdraws that piece.
+async fn next_download(mut downloads: mpsc::Receiver<DownloadPiece>) -> DownloadTurn {
+    let sent = match downloads.recv().await {
+        Some((sender, bytes)) => Some(sender.send_download(AppFrame::binary(bytes)).await),
+        None => None,
+    };
+    DownloadTurn { downloads, sent }
+}
+
+/// The next step of the two queues behind the main one, whichever is ready;
+/// `download_first` settles it when both are. A closed queue is skipped, and
+/// with both closed this never resolves. Cancel-safe: a download that waits
+/// stays in `download`.
+async fn next_behind<F>(
+    tunnel: &mut mpsc::Receiver<Outbound>,
+    tunnel_open: bool,
+    mut download: Pin<&mut F>,
+    download_open: bool,
+    download_first: bool,
+) -> Source
+where
+    F: Future<Output = Option<DownloadTurn>>,
+{
+    if download_first {
+        tokio::select! {
+            biased;
+            turn = &mut download, if download_open => Source::Download(turn),
+            message = tunnel.recv(), if tunnel_open => Source::Tunnel(message),
+            else => std::future::pending().await,
+        }
+    } else {
+        tokio::select! {
+            biased;
+            message = tunnel.recv(), if tunnel_open => Source::Tunnel(message),
+            turn = &mut download, if download_open => Source::Download(turn),
+            else => std::future::pending().await,
+        }
+    }
+}
+
 /// Sends one queued message. `Err` means the client stopped reading.
 ///
 /// `bulk` is the paired session's sender: an [`Outbound::Bulk`] frame goes
@@ -4603,7 +4860,7 @@ where
                 let sent =
                     tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(frame.into())))
                         .await;
-                if sent.is_err() {
+                if !matches!(sent, Ok(Ok(()))) {
                     return Err(());
                 }
             }
@@ -4612,7 +4869,7 @@ where
         Outbound::Binary(bytes) => {
             tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Binary(bytes.into())))
                 .await
-                .map(|_| ())
+                .map_err(|_| ())?
                 .map_err(|_| ())
         }
         Outbound::TunnelAck(ack) => tokio::time::timeout(
@@ -4620,8 +4877,33 @@ where
             sink.send(Message::Binary(ack.frame().into())),
         )
         .await
-        .map(|_| ())
+        .map_err(|_| ())?
         .map_err(|_| ()),
+        Outbound::Reply {
+            text,
+            paired,
+            bulk,
+            written,
+        } => {
+            if let Some(sender) = paired {
+                for frame in split(text) {
+                    match sender.send_reply(frame, bulk) {
+                        Ok(()) => {}
+                        Err(SecureError::Replaced) => return Ok(()),
+                        Err(_) => return Err(()),
+                    }
+                }
+            } else {
+                tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(text.into())))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+            }
+            if let Some(written) = written {
+                let _ = written.send(());
+            }
+            Ok(())
+        }
     }
 }
 
@@ -4629,37 +4911,60 @@ where
 enum Source {
     Main(Option<Outbound>),
     Tunnel(Option<Outbound>),
+    /// A paired session's download piece was admitted or refused.
+    Download(Option<DownloadTurn>),
     Overflowed,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Writes a connection's queues to its client: `rx` first, and behind it the
+/// preview tunnels and, on a `paired` session, the downloads, by turns.
+///
+/// A download piece that waits for the client to take earlier ones is only
+/// polled next to everything else, so live output, replies, page bytes, an
+/// overflow and the close all go on meanwhile.
 async fn writer_loop<S>(
     mut sink: futures::stream::SplitSink<S, Message>,
     mut rx: mpsc::Receiver<Outbound>,
     mut tunnel: mpsc::Receiver<Outbound>,
     overflowed: Arc<AtomicBool>,
     notify: Arc<Notify>,
-    last_seq: Arc<AtomicU64>,
     chunked: bool,
-    bulk: Option<rein_transport::server::SessionSender>,
+    paired: Option<PairedLane>,
 ) where
     S: Sink<Message> + Unpin + Send + 'static,
 {
+    let (bulk, downloads) = paired
+        .map(|paired| (paired.sender, paired.downloads))
+        .unzip();
     let bulk = bulk.as_ref();
     let mut tunnel_open = true;
-    // Main frames sent since the last tunnel frame, while tunnel frames wait.
+    let mut download_open = downloads.is_some();
+    // The one download piece this connection may have waiting for room.
+    let mut download = std::pin::pin!(OptionFuture::from(downloads.map(next_download)));
+    // Whether a download piece goes before a tunnel frame when both are ready:
+    // neither may keep the other waiting.
+    let mut download_first = false;
+    // Main frames sent since the last frame from behind them, while tunnel
+    // frames wait or a download may.
     let mut main_streak: u32 = 0;
     loop {
-        // A tunnel frame that has waited behind enough main frames goes now.
-        let turn = if tunnel_open && main_streak >= MAIN_FRAMES_PER_TUNNEL_FRAME {
-            match tunnel.try_recv() {
-                Ok(message) => Some(Source::Tunnel(Some(message))),
-                Err(mpsc::error::TryRecvError::Empty) => {
-                    main_streak = 0;
-                    None
-                }
-                Err(mpsc::error::TryRecvError::Disconnected) => Some(Source::Tunnel(None)),
+        // A frame that has waited behind enough main frames goes now.
+        let turn = if overflowed.load(Ordering::Acquire) {
+            Some(Source::Overflowed)
+        } else if (tunnel_open || download_open) && main_streak >= MAIN_FRAMES_PER_TUNNEL_FRAME {
+            // One look, without waiting: the select below polls again with
+            // this task's waker before the loop ever sleeps.
+            let ready = futures::FutureExt::now_or_never(next_behind(
+                &mut tunnel,
+                tunnel_open,
+                download.as_mut(),
+                download_open,
+                download_first,
+            ));
+            if ready.is_none() {
+                main_streak = 0;
             }
+            ready
         } else {
             None
         };
@@ -4667,14 +4972,20 @@ async fn writer_loop<S>(
             Some(source) => source,
             None => tokio::select! {
                 biased;
-                _ = notify.notified(), if overflowed.load(Ordering::Relaxed) => Source::Overflowed,
+                _ = notify.notified() => Source::Overflowed,
                 message = rx.recv() => Source::Main(message),
-                message = tunnel.recv(), if tunnel_open => Source::Tunnel(message),
+                source = next_behind(
+                    &mut tunnel,
+                    tunnel_open,
+                    download.as_mut(),
+                    download_open,
+                    download_first,
+                ) => source,
             },
         };
         let message = match source {
             Source::Overflowed => {
-                let hint = resume_hint(last_seq.load(Ordering::Relaxed));
+                let hint = resume_hint();
                 for frame in chunked_frames(&hint, WIRE_CHUNK_BYTES) {
                     let _ =
                         tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(frame.into())))
@@ -4684,7 +4995,8 @@ async fn writer_loop<S>(
             }
             Source::Main(None) => {
                 // The connection is ending: what the tunnel queue already holds still
-                // goes, then nothing more.
+                // goes, then nothing more. A paired session's download still
+                // waiting is dropped: nobody is left to read it.
                 while let Ok(message) = tunnel.try_recv() {
                     if write_outbound(&mut sink, message, chunked, bulk)
                         .await
@@ -4696,7 +5008,7 @@ async fn writer_loop<S>(
                 break;
             }
             Source::Main(Some(message)) => {
-                if !tunnel.is_empty() {
+                if download_open || !tunnel.is_empty() {
                     main_streak = main_streak.saturating_add(1);
                 }
                 message
@@ -4707,29 +5019,62 @@ async fn writer_loop<S>(
             }
             Source::Tunnel(Some(message)) => {
                 main_streak = 0;
+                download_first = true;
                 message
+            }
+            Source::Download(turn) => {
+                let next = turn.and_then(|turn| turn.sent.map(|sent| (turn.downloads, sent)));
+                let Some((downloads, sent)) = next else {
+                    download_open = false;
+                    continue;
+                };
+                match sent {
+                    Ok(()) => {}
+                    // The reader belonged to the client that was replaced.
+                    Err(SecureError::Replaced) => {
+                        tracing::debug!("dropped a download piece of a replaced client");
+                    }
+                    // How every session ends while its client downloads.
+                    Err(SecureError::Closed) => break,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "a download could not be sent; closing the connection"
+                        );
+                        break;
+                    }
+                }
+                main_streak = 0;
+                download_first = false;
+                download.set(Some(next_download(downloads)).into());
+                continue;
             }
         };
         if write_outbound(&mut sink, message, chunked, bulk)
             .await
             .is_err()
         {
-            tracing::warn!("client write timed out; closing the connection");
+            tracing::warn!("client write failed or timed out; closing the connection");
             break;
         }
     }
-    let _ = sink.send(Message::Close(None)).await;
+    // Withdraws a piece that still waits. With the queues gone too, whoever
+    // waits for room in one stops now, also while a client that no longer
+    // reads holds up the close.
+    download.set(None.into());
+    drop((rx, tunnel));
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Close(None))).await;
 }
 
-fn resume_hint(last_seq: u64) -> String {
+/// The forwarder's cursor can include frames still in the queue. Giving
+/// this advisory a journal position could skip those frames on reconnect.
+fn resume_hint() -> String {
     let frame = ServerFrame::Event {
-        seq: last_seq,
+        seq: 0,
         event: Event::Error {
             thread_id: None,
             message: "this client fell behind the live event stream".into(),
-            hint: Some(format!(
-                "Reconnect, then call GetThread with since_seq {last_seq} to replay without gaps"
-            )),
+            hint: Some("Reconnect and replay from the last sequence you received".into()),
             retryable: true,
         },
     };
@@ -4778,15 +5123,16 @@ async fn forward_search(
     }
 }
 
-/// Bytes of a downloaded file per frame. Small enough that a preview's page
-/// bytes, which share the queue, still get their turn.
-const FILE_CHUNK_BYTES: usize = 64 * 1024;
+/// Fit a download frame in one transport record. A full 64 KiB payload
+/// would need a second record for just 73 bytes.
+const FILE_CHUNK_BYTES: usize = rein_transport::MAX_FRAGMENT_BYTES - BINARY_HEADER_LEN;
 
 /// Files one connection may download at a time. Each keeps a file open for as
 /// long as the client takes to read it.
 const MAX_DOWNLOADS: usize = 8;
 
-/// Answers `FsDownload` on `tx`, then sends the file's bytes on `queue`.
+/// Answers `FsDownload` on `tx`, then sends the file's bytes on `queue` once
+/// that answer is written.
 async fn send_download(
     id: u64,
     fs: Arc<FsService>,
@@ -4794,12 +5140,13 @@ async fn send_download(
     path: String,
     stream_id: u32,
     tx: mpsc::Sender<Outbound>,
-    queue: mpsc::Sender<Outbound>,
+    queue: DownloadQueue,
 ) {
-    let mut download = match fs_block(fs, move |fs| fs.open_download(&workspace, &path)).await {
+    let download = match fs_block(fs, move |fs| fs.open_download(&workspace, &path)).await {
         Ok(download) => download,
         Err(error) => {
-            let _ = tx.send(Outbound::Text(error_frame(id, error))).await;
+            let reply = ReplySender::message(queue.paired(), error_frame(id, error), false);
+            let _ = tx.send(reply).await;
             return;
         }
     };
@@ -4809,43 +5156,105 @@ async fn send_download(
         stream_id,
     };
     // One name and two numbers: no frame limit applies.
-    let reply = response_frame(id, reply, None);
-    if tx.send(Outbound::Text(reply)).await.is_err() {
+    let text = response_frame(id, reply, None);
+    let (written, announced) = oneshot::channel();
+    if tx.send(queue.announcement(text, written)).await.is_err() || announced.await.is_err() {
         return;
     }
-    let frame = |seq: u64, payload: Vec<u8>| {
-        let chunk = BinaryFrame {
-            kind: BinaryKind::BlobChunk,
-            stream_id,
-            seq,
-            payload,
-        };
-        Outbound::Binary(chunk.encode())
+    send_chunks(
+        stream_id,
+        download.size,
+        download,
+        |file, len| file.next_chunk(len),
+        &queue,
+    )
+    .await;
+}
+
+/// Attachment blobs one connection reads and sends at a time. The others wait
+/// for a turn: a chat full of thumbnails asks for all of them at once.
+const MAX_BLOB_SENDS: usize = 8;
+
+/// Attachment blobs one connection may have sending and waiting together.
+/// Only bounds what a client that never stops asking makes the daemon hold.
+const MAX_WAITING_BLOBS: usize = 512;
+
+/// Sends the bytes of a blob on `queue`, once its reply was `announced` and it
+/// has one of the connection's `turns`.
+async fn send_blob(
+    announced: oneshot::Receiver<()>,
+    turns: Arc<Semaphore>,
+    source: BlobSource,
+    stream_id: u32,
+    size: u64,
+    queue: DownloadQueue,
+) {
+    // The reply was never written: the connection is ending.
+    if announced.await.is_err() {
+        return;
+    }
+    let Ok(_turn) = turns.acquire_owned().await else {
+        return;
     };
-    let mut left = download.size;
+    let reader = match tokio::task::spawn_blocking(move || source.open()).await {
+        Ok(Ok(reader)) => reader,
+        failed => {
+            if let Ok(Err(error)) = failed {
+                tracing::warn!(%error, "an attachment could not be opened for its download");
+            }
+            let _ = queue.send(blob_chunk(stream_id, 0, Vec::new())).await;
+            return;
+        }
+    };
+    send_chunks(stream_id, size, reader, BlobReader::next_chunk, &queue).await;
+}
+
+/// One piece of a download; an empty one says that the rest will not come.
+fn blob_chunk(stream_id: u32, seq: u64, payload: Vec<u8>) -> Vec<u8> {
+    let chunk = BinaryFrame {
+        kind: BinaryKind::BlobChunk,
+        stream_id,
+        seq,
+        payload,
+    };
+    chunk.encode()
+}
+
+/// Sends `size` bytes on `queue` as `next` reads them from `source`, one piece
+/// in memory at a time: a client that reads slowly holds back only the reads.
+async fn send_chunks<S, E>(
+    stream_id: u32,
+    size: u64,
+    mut source: S,
+    next: fn(&mut S, usize) -> Result<Vec<u8>, E>,
+    queue: &DownloadQueue,
+) where
+    S: Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    let mut left = size;
     let mut seq = 0;
     while left > 0 {
         let read = tokio::task::spawn_blocking(move || {
-            let chunk = download.next_chunk(FILE_CHUNK_BYTES);
-            (download, chunk)
+            let chunk = next(&mut source, FILE_CHUNK_BYTES);
+            (source, chunk)
         })
         .await;
         let chunk = match read {
             Ok((rest, Ok(chunk))) => {
-                download = rest;
+                source = rest;
                 chunk
             }
             stopped => {
                 if let Ok((_, Err(error))) = stopped {
-                    tracing::warn!(%error, "a file download stopped early");
+                    tracing::warn!(%error, "a download stopped early");
                 }
-                // An empty chunk says that the rest will not come.
-                let _ = queue.send(frame(seq, Vec::new())).await;
+                let _ = queue.send(blob_chunk(stream_id, seq, Vec::new())).await;
                 return;
             }
         };
         left = left.saturating_sub(chunk.len() as u64);
-        if queue.send(frame(seq, chunk)).await.is_err() {
+        if queue.send(blob_chunk(stream_id, seq, chunk)).await.is_err() {
             return;
         }
         seq += 1;
@@ -5366,11 +5775,11 @@ mod tests {
     }
 
     #[test]
-    fn resume_hint_names_the_exact_sequence() {
-        let hint = resume_hint(42);
-        assert!(hint.contains("since_seq 42"));
+    fn resume_hint_never_advances_the_clients_cursor() {
+        let hint = resume_hint();
+        assert!(hint.contains("last sequence you received"));
         let frame: ServerFrame = serde_json::from_str(&hint).unwrap();
-        assert!(matches!(frame, ServerFrame::Event { seq: 42, .. }));
+        assert!(matches!(frame, ServerFrame::Event { seq: 0, .. }));
     }
 
     #[test]
@@ -5712,7 +6121,6 @@ mod tests {
             tunnel_rx,
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
-            Arc::new(AtomicU64::new(0)),
             false,
             None,
         )
@@ -5734,6 +6142,123 @@ mod tests {
                 "m0", "m1", "m2", "m3", "t0", "m4", "m5", "m6", "m7", "t1", "m8", "m9", "t2", "t3"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn bytes_that_wait_for_their_reply_never_overtake_it() {
+        let recording = RecordingSink::default();
+        let (sink, _stream) = futures::StreamExt::split(recording.clone());
+        let (tx, rx) = mpsc::channel(64);
+        let (tunnel_tx, tunnel_rx) = mpsc::channel(TUNNEL_QUEUE_CAPACITY);
+        // Enough main frames that a waiting tunnel frame would get its turn.
+        for index in 0..10 {
+            tx.send(Outbound::Text(format!("m{index}")))
+                .await
+                .expect("main");
+        }
+        let (written, announced) = oneshot::channel();
+        tx.send(Outbound::Reply {
+            text: "reply".into(),
+            paired: None,
+            bulk: false,
+            written: Some(written),
+        })
+        .await
+        .expect("main");
+        let writer = tokio::spawn(writer_loop(
+            sink,
+            rx,
+            tunnel_rx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            false,
+            None,
+        ));
+        announced.await.expect("the reply was written");
+        tunnel_tx
+            .send(Outbound::Binary(vec![1]))
+            .await
+            .expect("tunnel queue");
+        drop((tx, tunnel_tx));
+        writer.await.expect("the writer ends");
+        let sent = recording.sent.lock().expect("sent");
+        let reply = sent
+            .iter()
+            .position(|message| matches!(message, Message::Text(text) if text.as_str() == "reply"));
+        let bytes = sent
+            .iter()
+            .position(|message| matches!(message, Message::Binary(_)));
+        assert_eq!((reply, bytes), (Some(10), Some(11)));
+    }
+
+    /// A socket whose client stopped reading: no write on it ever finishes.
+    struct StuckSink;
+
+    impl Sink<Message> for StuckSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl futures::Stream for StuckSink {
+        type Item = Result<Message, std::io::Error>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// Whoever waits for room in a queue is let go as soon as the writer gives
+    /// up, and the close itself is not waited for without end.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stopped_reading_holds_neither_the_queues_nor_the_writer() {
+        let (sink, _stream) = futures::StreamExt::split(StuckSink);
+        let (tx, rx) = mpsc::channel(1);
+        let (tunnel_tx, tunnel_rx) = mpsc::channel(1);
+        tx.send(Outbound::Text("stuck".into())).await.expect("main");
+        let started = tokio::time::Instant::now();
+        let writer = tokio::spawn(writer_loop(
+            sink,
+            rx,
+            tunnel_rx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            false,
+            None,
+        ));
+        tx.closed().await;
+        tunnel_tx.closed().await;
+        assert!(started.elapsed() < WRITE_TIMEOUT * 2);
+        tokio::time::timeout(WRITE_TIMEOUT * 2, writer)
+            .await
+            .expect("the close is bounded")
+            .expect("the writer ends");
     }
 
     /// One end of an in-memory packet link for a paired session.
@@ -5760,34 +6285,39 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_bulk_page_goes_out_compressed_and_in_order_between_text_frames() {
-        use rein_transport::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
-        use rein_transport::keys::DeviceIdentity;
-        use rein_transport::server::{AcceptOutcome, SecureOptions, SecureService};
+    /// A paired session between the daemon and a current client engine, over
+    /// an in-memory link.
+    struct PairedSession {
+        _service: Arc<SecureService>,
+        config: rein_transport::engine::EngineConfig,
+        engine: rein_transport::engine::TransportEngine,
+        path: rein_transport::engine::PathId,
+        link: MemLink,
+        sender: SessionSender,
+        frames: mpsc::Receiver<AppFrame>,
+    }
 
-        // A paired session between the daemon and a current client engine,
-        // over an in-memory link.
-        let device = DeviceIdentity::generate().expect("device");
-        let service = Arc::new(SecureService::new(SecureOptions::new(
-            DeviceIdentity::generate().expect("daemon"),
-        )));
-        service.allow(device.public().noise_public);
+    /// Connects a new client engine to `service`.
+    async fn dial(
+        service: &Arc<SecureService>,
+        config: rein_transport::engine::EngineConfig,
+    ) -> (
+        rein_transport::engine::TransportEngine,
+        rein_transport::engine::PathId,
+        MemLink,
+        AcceptOutcome,
+    ) {
+        use rein_transport::engine::{Effect, PathSpec, TransportEngine};
+
         let (a_tx, b_rx) = mpsc::unbounded_channel();
         let (b_tx, a_rx) = mpsc::unbounded_channel();
-        let mut client_link = MemLink { tx: a_tx, rx: a_rx };
+        let mut link = MemLink { tx: a_tx, rx: a_rx };
         let server_link = MemLink { tx: b_tx, rx: b_rx };
         let accept = tokio::spawn({
-            let service = Arc::clone(&service);
+            let service = Arc::clone(service);
             async move { service.accept(Box::new(server_link)).await }
         });
-        let session = [41u8; rein_transport::wire::SESSION_ID_LEN];
-        let mut engine = TransportEngine::new(EngineConfig::new(
-            session,
-            device.clone(),
-            service.public_identity().noise_public,
-        ))
-        .expect("engine");
+        let mut engine = TransportEngine::new(config).expect("engine");
         let path = engine.add_path(PathSpec {
             kind: rein_protocol::TransportPathKind::Direct,
             endpoint: "direct".into(),
@@ -5802,17 +6332,405 @@ mod tests {
                 .collect()
         };
         for packet in sends(engine.on_path_open(path, 10).expect("open")) {
-            client_link.tx.send(packet).expect("send");
+            link.tx.send(packet).expect("send");
         }
-        let msg2 = client_link.rx.recv().await.expect("message 2");
+        let msg2 = link.rx.recv().await.expect("message 2");
         for packet in sends(engine.on_packet(path, &msg2, 20).expect("message 2")) {
-            client_link.tx.send(packet).expect("send");
+            link.tx.send(packet).expect("send");
         }
-        let Ok(AcceptOutcome::New(handle)) = accept.await.expect("join") else {
+        let outcome = accept.await.expect("join").expect("accepted");
+        (engine, path, link, outcome)
+    }
+
+    async fn paired_session() -> PairedSession {
+        use rein_transport::keys::DeviceIdentity;
+        use rein_transport::server::SecureOptions;
+
+        let device = DeviceIdentity::generate().expect("device");
+        let service = Arc::new(SecureService::new(SecureOptions::new(
+            DeviceIdentity::generate().expect("daemon"),
+        )));
+        service.allow(device.public().noise_public);
+        let config = rein_transport::engine::EngineConfig::new(
+            [41u8; rein_transport::wire::SESSION_ID_LEN],
+            device,
+            service.public_identity().noise_public,
+        );
+        let (engine, path, link, outcome) = dial(&service, config.clone()).await;
+        let AcceptOutcome::New(handle) = outcome else {
             panic!("a new session");
         };
         let (sender, frames) = handle.into_parts();
         assert!(sender.peer_inflates(), "a current engine inflates");
+        PairedSession {
+            _service: service,
+            config,
+            engine,
+            path,
+            link,
+            sender,
+            frames,
+        }
+    }
+
+    /// The client end of a paired session whose writer has downloads to send.
+    struct DownloadingClient {
+        engine: rein_transport::engine::TransportEngine,
+        path: rein_transport::engine::PathId,
+        link: MemLink,
+        started: Instant,
+        /// Delay encrypted replies in order so that the peer sees no nonce gaps.
+        held: Vec<Vec<u8>>,
+        /// The first byte of each download piece, in the order they came.
+        pieces: Vec<u8>,
+        /// Every other frame.
+        others: Vec<AppFrame>,
+    }
+
+    impl DownloadingClient {
+        /// Reads until `done`. Without `answer` nothing goes back to the
+        /// daemon, so it hears of no frame that arrived.
+        async fn read_until(&mut self, answer: bool, done: impl Fn(&Self) -> bool) {
+            use rein_transport::engine::Effect;
+
+            within("the client's frames", async {
+                if answer {
+                    for packet in self.held.drain(..) {
+                        self.link.tx.send(packet).expect("release reply");
+                    }
+                }
+                while !done(self) {
+                    let packet =
+                        tokio::time::timeout(Duration::from_millis(5), self.link.rx.recv()).await;
+                    let now = 40 + self.started.elapsed().as_millis() as u64;
+                    let effects = match packet {
+                        Ok(Some(packet)) => self
+                            .engine
+                            .on_packet(self.path, &packet, now)
+                            .expect("packet"),
+                        Ok(None) => panic!("the daemon closed the link"),
+                        Err(_) => self.engine.tick(now),
+                    };
+                    for effect in effects {
+                        match effect {
+                            Effect::Send { packet, .. } if answer => {
+                                self.link.tx.send(packet).expect("send");
+                            }
+                            Effect::Send { packet, .. } => self.held.push(packet),
+                            Effect::Frame(frame) if frame.payload.len() == FILE_CHUNK_BYTES => {
+                                self.pieces.push(frame.payload[0]);
+                            }
+                            Effect::Frame(frame) => self.others.push(frame),
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    /// Pieces the download in the tests below has: several times what may
+    /// wait for the client's acknowledgements.
+    const TEST_PIECES: u8 = 64;
+
+    /// A running writer with a long download queued, and its client.
+    struct DownloadRun {
+        client: DownloadingClient,
+        main: mpsc::Sender<Outbound>,
+        tunnel: mpsc::Sender<Outbound>,
+        /// Queues the pieces; true once all of them were taken.
+        feeder: JoinHandle<bool>,
+        writer: JoinHandle<()>,
+        _service: Arc<SecureService>,
+    }
+
+    async fn download_run() -> DownloadRun {
+        let session = paired_session().await;
+        let (sink, _stream) = futures::StreamExt::split(SecureSocket {
+            sender: session.sender.clone(),
+            frames: session.frames,
+        });
+        let (main, rx) = mpsc::channel(4);
+        let (tunnel, tunnel_rx) = mpsc::channel(4);
+        let (queue, downloads) = mpsc::channel(DOWNLOAD_QUEUE_CAPACITY);
+        let queue = DownloadQueue::Paired {
+            sender: session.sender.clone(),
+            queue,
+        };
+        let writer = tokio::spawn(writer_loop(
+            sink,
+            rx,
+            tunnel_rx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            true,
+            Some(PairedLane {
+                sender: session.sender,
+                downloads,
+            }),
+        ));
+        let feeder = tokio::spawn(async move {
+            for piece in 0..TEST_PIECES {
+                let bytes = vec![piece; FILE_CHUNK_BYTES];
+                if queue.send(bytes).await.is_err() {
+                    return false;
+                }
+            }
+            true
+        });
+        DownloadRun {
+            client: DownloadingClient {
+                engine: session.engine,
+                path: session.path,
+                link: session.link,
+                started: Instant::now(),
+                held: Vec::new(),
+                pieces: Vec::new(),
+                others: Vec::new(),
+            },
+            main,
+            tunnel,
+            feeder,
+            writer,
+            _service: session._service,
+        }
+    }
+
+    /// A download waits for the client's acknowledgements, and what else the
+    /// connection has to say does not wait with it.
+    #[tokio::test]
+    async fn a_waiting_download_holds_back_neither_live_output_nor_a_preview() {
+        let mut run = download_run().await;
+        run.client
+            .read_until(false, |client| client.pieces.len() >= 4)
+            .await;
+        for index in 0..10 {
+            run.main
+                .send(Outbound::Text(format!("live {index}")))
+                .await
+                .expect("the writer takes it");
+        }
+        run.tunnel
+            .send(Outbound::Binary(b"page".to_vec()))
+            .await
+            .expect("the writer takes it");
+        run.client
+            .read_until(false, |client| client.others.len() == 11)
+            .await;
+        let live: Vec<_> = run
+            .client
+            .others
+            .iter()
+            .filter_map(|frame| frame.as_text())
+            .collect();
+        let sent: Vec<_> = (0..10).map(|index| format!("live {index}")).collect();
+        assert_eq!(live, sent);
+        assert!(run.client.others.contains(&AppFrame::binary(*b"page")));
+        assert!(
+            run.client.pieces.len() * FILE_CHUNK_BYTES
+                <= rein_transport::session::DOWNLOAD_WINDOW_BYTES,
+            "no more than the window went out unacknowledged"
+        );
+        assert!(!run.feeder.is_finished(), "the file is not read ahead");
+
+        // Once the client answers, the rest comes, whole and in order.
+        run.client
+            .read_until(true, |client| {
+                client.pieces.len() == usize::from(TEST_PIECES)
+            })
+            .await;
+        assert_eq!(run.client.pieces, (0..TEST_PIECES).collect::<Vec<_>>());
+        assert!(within("the feeder", run.feeder).await.expect("feeder"));
+        drop((run.main, run.tunnel));
+        within("the writer", run.writer).await.expect("writer");
+    }
+
+    /// A close does not wait for a client that takes nothing more.
+    #[tokio::test]
+    async fn a_waiting_download_ends_with_its_connection() {
+        let mut run = download_run().await;
+        run.client
+            .read_until(false, |client| client.pieces.len() >= 4)
+            .await;
+        drop((run.main, run.tunnel));
+        within("the writer", run.writer).await.expect("writer");
+        let finished = within("the feeder", run.feeder).await.expect("feeder");
+        assert!(!finished, "the pieces nobody reads were given up");
+    }
+
+    /// Another client engine takes the session over, as a reloaded app does.
+    async fn take_over(
+        session: &PairedSession,
+    ) -> (
+        rein_transport::engine::TransportEngine,
+        rein_transport::engine::PathId,
+        MemLink,
+    ) {
+        let mut config = session.config.clone();
+        config.resume = session.engine.ticket();
+        let (engine, path, link, outcome) = dial(&session._service, config).await;
+        assert!(matches!(outcome, AcceptOutcome::Resumed { .. }));
+        (engine, path, link)
+    }
+
+    /// Request ids start again in a reloaded client, so a reply its
+    /// predecessor asked for could answer one of its own requests.
+    #[tokio::test]
+    async fn queued_and_deferred_replies_never_reach_a_replacement_client() {
+        use rein_transport::engine::Effect;
+
+        let session = paired_session().await;
+        let (tx, rx) = mpsc::channel(4);
+        let deferred = ReplySender {
+            tx: tx.clone(),
+            paired: Some(session.sender.clone()),
+        };
+        let (mut engine, path, mut link) = take_over(&session).await;
+        let mut current = session.sender.clone();
+        assert!(current.refresh_engine(0), "another client took over");
+
+        let (sink, _stream) = futures::StreamExt::split(SecureSocket {
+            sender: session.sender.clone(),
+            frames: session.frames,
+        });
+        let (queue, downloads) = mpsc::channel(DOWNLOAD_QUEUE_CAPACITY);
+        let queue_of = |sender: SessionSender| DownloadQueue::Paired {
+            sender,
+            queue: queue.clone(),
+        };
+        let writer = tokio::spawn(writer_loop(
+            sink,
+            rx,
+            mpsc::channel(1).1,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            true,
+            Some(PairedLane {
+                sender: session.sender.clone(),
+                downloads,
+            }),
+        ));
+        // This background request finished after the next engine connected.
+        deferred.send("late error".into()).await.expect("queue");
+        let watch = deferred.reply("old watch".into());
+        assert!(!within("old watch", watch.announce_stream(&tx)).await);
+        drop(deferred);
+        let (written, stale) = oneshot::channel();
+        tx.send(queue_of(session.sender).announcement("old".into(), written))
+            .await
+            .expect("queue");
+        let (written, announced) = oneshot::channel();
+        tx.send(queue_of(current).announcement("new".into(), written))
+            .await
+            .expect("queue");
+        assert!(within("the old reply", stale).await.is_err());
+        assert!(within("the new reply", announced).await.is_ok());
+
+        let first = within("the client's first frame", async {
+            loop {
+                let packet = link.rx.recv().await.expect("link open");
+                for effect in engine.on_packet(path, &packet, 40).expect("packet") {
+                    if let Effect::Frame(frame) = effect {
+                        return frame;
+                    }
+                }
+            }
+        })
+        .await;
+        assert_eq!(first, AppFrame::text("new"));
+        drop(tx);
+        within("the writer", writer).await.expect("writer");
+    }
+
+    /// A request the old client left in the lane does not renew the downloads
+    /// for the new one; the new one's first frame does, and ends the old ones
+    /// with the old client's workspace watches and searches.
+    #[tokio::test]
+    async fn only_a_frame_of_the_new_client_renews_the_downloads() {
+        use rein_transport::engine::Effect;
+
+        async fn run_ping(connection: Connection, index: u64) -> Connection {
+            let ping = serde_json::to_string(&ClientFrame {
+                id: 1,
+                body: ClientRequest::Ping,
+            })
+            .expect("frame");
+            let (tx, rx) = mpsc::channel(1);
+            tx.send((index, Message::Text(ping.into())))
+                .await
+                .expect("lane");
+            drop(tx);
+            within("the lane", ordered_lane(connection, rx, Arc::default())).await
+        }
+
+        let mut session = paired_session().await;
+        let sent = session
+            .engine
+            .send(AppFrame::text("old"), 30)
+            .expect("send");
+        for effect in sent {
+            if let Effect::Send { packet, .. } = effect {
+                session.link.tx.send(packet).expect("link open");
+            }
+        }
+        let old = within("the old client's frame", session.frames.recv()).await;
+        assert_eq!(old, Some(AppFrame::text("old")));
+        let _next = take_over(&session).await;
+
+        let (_data, state, _thread_id) = replay_fixture().await;
+        let (mut connection, _main) = replay_connection(&state, 4);
+        connection.page_queue = DownloadQueue::Paired {
+            sender: session.sender.clone(),
+            queue: mpsc::channel(1).0,
+        };
+        connection.downloads.spawn(std::future::pending());
+        connection.blob_sends.spawn(std::future::pending());
+        let (watching, watch_ended) = oneshot::channel::<()>();
+        let watch = tokio::spawn(async move {
+            let _watching = watching;
+            std::future::pending::<()>().await;
+        });
+        connection.watches.insert("workspace".into(), watch);
+        let (searching, search_ended) = oneshot::channel::<()>();
+        let search = tokio::spawn(async move {
+            let _searching = searching;
+            std::future::pending::<()>().await;
+        });
+        connection.searches.insert("search".into(), search);
+
+        let connection = run_ping(connection, 0).await;
+        assert_eq!(connection.downloads.len(), 1);
+        assert!(!connection.watches["workspace"].is_finished());
+        assert!(!connection.searches["search"].is_finished());
+        let old = connection.page_queue.paired().expect("a paired queue");
+        assert!(matches!(old.check_engine(), Err(SecureError::Replaced)));
+
+        let connection = run_ping(connection, 1).await;
+        assert!(connection.downloads.is_empty() && connection.blob_sends.is_empty());
+        assert!(connection.watches.is_empty() && connection.searches.is_empty());
+        assert!(within("the old watch", watch_ended).await.is_err());
+        assert!(within("the old search", search_ended).await.is_err());
+        let DownloadQueue::Paired { sender, .. } = &connection.page_queue else {
+            panic!("a paired queue");
+        };
+        assert!(sender.check_engine().is_ok());
+        assert!(matches!(old.check_engine(), Err(SecureError::Replaced)));
+    }
+
+    #[tokio::test]
+    async fn a_bulk_page_goes_out_compressed_and_in_order_between_text_frames() {
+        use rein_transport::engine::Effect;
+
+        let PairedSession {
+            _service,
+            mut engine,
+            path,
+            link: mut client_link,
+            sender,
+            frames,
+            ..
+        } = paired_session().await;
 
         // A thread page between two plain frames, through the real writer.
         let mut page = String::from(r#"{"id":2,"result":{"events":["#);
@@ -5837,14 +6755,18 @@ mod tests {
             mpsc::channel(1).1,
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
-            Arc::new(AtomicU64::new(0)),
             true,
-            Some(sender.clone()),
+            Some(PairedLane {
+                sender: sender.clone(),
+                downloads: mpsc::channel(1).1,
+            }),
         ));
         tx.send(Outbound::Text("before".into()))
             .await
             .expect("queue");
-        tx.send(Outbound::Bulk(page.clone())).await.expect("queue");
+        tx.send(ReplySender::message(Some(sender.clone()), page.clone(), true))
+            .await
+            .expect("queue");
         tx.send(Outbound::Text("after".into()))
             .await
             .expect("queue");
@@ -5901,7 +6823,6 @@ mod tests {
             mpsc::channel(1).1,
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
-            Arc::new(AtomicU64::new(0)),
             true,
             None,
         )
@@ -6095,7 +7016,6 @@ mod tests {
             mpsc::channel(1).1,
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
-            Arc::new(AtomicU64::new(0)),
             true,
             None,
         ));
@@ -6807,7 +7727,9 @@ mod tests {
             watches: HashMap::new(),
             searches: HashMap::new(),
             downloads: tokio::task::JoinSet::new(),
-            page_queue: tx.clone(),
+            blob_sends: tokio::task::JoinSet::new(),
+            blob_turns: Arc::new(Semaphore::new(MAX_BLOB_SENDS)),
+            page_queue: DownloadQueue::Plain(tx.clone()),
             chunks: HashMap::new(),
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
@@ -6953,7 +7875,7 @@ mod tests {
                             return id;
                         }
                     }
-                    Some(Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_)) => {}
+                    Some(_) => {}
                     None => panic!("the connection closed"),
                 }
             }
@@ -7715,8 +8637,18 @@ mod tests {
             .expect("frame")
         };
         async fn answer(out: &mut mpsc::Receiver<Outbound>) -> Result<ResponseBody, ProtoError> {
-            let Some(Outbound::Text(text)) = out.recv().await else {
-                panic!("no answer");
+            let text = match out.recv().await {
+                Some(Outbound::Text(text)) => text,
+                Some(Outbound::Reply {
+                    text,
+                    written: Some(written),
+                    ..
+                }) => {
+                    // The task of an empty file may have nothing left to do.
+                    let _ = written.send(());
+                    text
+                }
+                other => panic!("no answer: {other:?}"),
             };
             match serde_json::from_str(&text).expect("a server frame") {
                 ServerFrame::Response { result, .. } => result,
@@ -7805,11 +8737,175 @@ mod tests {
         // Read until every download is through, then ask again.
         while !connection.downloads.is_empty() {
             tokio::select! {
-                _ = out.recv() => {}
+                message = out.recv() => {
+                    if let Some(Outbound::Reply {
+                        written: Some(written),
+                        ..
+                    }) = message
+                    {
+                        written.send(()).expect("the bytes wait for this");
+                    }
+                }
                 _ = connection.downloads.join_next() => {}
             }
         }
         assert!(connection.handle_frame(&request(91)).await.is_none());
+    }
+
+    /// Commits `bytes` as an attachment of this computer.
+    async fn stored_blob(state: &AppState, bytes: &[u8]) -> rein_protocol::AttachmentId {
+        let upload = state
+            .blobs
+            .begin_upload(UploadOwner::Local, "photo.bin", bytes.len() as u64, None)
+            .expect("begin");
+        for (seq, chunk) in bytes.chunks(upload.chunk_size as usize).enumerate() {
+            state
+                .blobs
+                .append_chunk(UploadOwner::Local, upload.stream_id, seq as u64, chunk)
+                .expect("append");
+        }
+        let digest = blake3::hash(bytes).to_hex().to_string();
+        state
+            .blobs
+            .commit_upload(UploadOwner::Local, &upload.upload_id, &digest)
+            .await
+            .expect("commit")
+            .id
+    }
+
+    fn get_blob(id: u64, blob: &rein_protocol::AttachmentId, offset: u64) -> String {
+        serde_json::to_string(&ClientFrame {
+            id,
+            body: ClientRequest::GetBlob {
+                id: blob.clone(),
+                range: Some(rein_protocol::BlobRange {
+                    offset,
+                    length: None,
+                }),
+                thumbnail: false,
+            },
+        })
+        .expect("frame")
+    }
+
+    /// The next message on the main queue, which must be a blob's reply.
+    async fn blob_reply(
+        main: &mut mpsc::Receiver<Outbound>,
+    ) -> (rein_protocol::BlobDownload, oneshot::Sender<()>) {
+        let next = within("a blob reply", main.recv()).await;
+        let Some(Outbound::Reply {
+            text,
+            written: Some(written),
+            ..
+        }) = next
+        else {
+            panic!("not a blob reply: {next:?}");
+        };
+        let ServerFrame::Response {
+            result: Ok(ResponseBody::Blob { download }),
+            ..
+        } = serde_json::from_str(&text).expect("a server frame")
+        else {
+            panic!("not a blob: {text}");
+        };
+        (download, written)
+    }
+
+    /// A large image never fills the queue live events overflow on: only its
+    /// reply goes there, and its bytes wait for that reply to be written.
+    #[tokio::test]
+    async fn a_blob_goes_out_behind_live_output_and_after_its_reply() {
+        let (_data, state, _thread_id) = replay_fixture().await;
+        let bytes: Vec<u8> = (0..3 * 1024 * 1024 + 7_u32)
+            .map(|value| (value % 251) as u8)
+            .collect();
+        let blob = stored_blob(&state, &bytes).await;
+        let (mut connection, mut main) = replay_connection(&state, 4);
+        let (queue, mut pieces) = mpsc::channel(2);
+        connection.page_queue = DownloadQueue::Plain(queue);
+
+        let answered = connection.handle_frame(&get_blob(1, &blob, 1_000)).await;
+        assert!(answered.is_none(), "it answers on the queue itself");
+        // The client has read nothing, and the lane still serves requests.
+        let ping = serde_json::to_string(&ClientFrame {
+            id: 2,
+            body: ClientRequest::Ping,
+        })
+        .expect("frame");
+        assert!(connection.handle_frame(&ping).await.is_some());
+
+        let (download, written) = blob_reply(&mut main).await;
+        assert_eq!(download.offset, 1_000);
+        assert_eq!(download.size, bytes.len() as u64 - 1_000);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(pieces.try_recv().is_err(), "bytes overtook their reply");
+        written.send(()).expect("the bytes wait for this");
+
+        let mut read = Vec::new();
+        let mut next = 0;
+        while read.len() < download.size as usize {
+            let Some(Outbound::Binary(frame)) = within("a piece", pieces.recv()).await else {
+                panic!("the stream ended early");
+            };
+            assert!(frame.len() <= rein_transport::MAX_FRAGMENT_BYTES);
+            let frame = BinaryFrame::decode(&frame).expect("a binary frame");
+            assert_eq!(frame.kind, BinaryKind::BlobChunk);
+            assert_eq!((frame.stream_id, frame.seq), (download.stream_id, next));
+            assert!(frame.payload.len() <= FILE_CHUNK_BYTES);
+            next += 1;
+            read.extend(frame.payload);
+        }
+        assert!(read == bytes[1_000..], "exactly the asked-for bytes");
+        assert!(main.try_recv().is_err(), "no byte used the main queue");
+    }
+
+    /// A chat full of images asks for all of them at once: the ones past the
+    /// limit wait instead of being refused, and a close ends them all.
+    #[tokio::test]
+    async fn blobs_past_the_limit_wait_their_turn_and_end_with_the_connection() {
+        let (_data, state, _thread_id) = replay_fixture().await;
+        let blob = stored_blob(&state, "x".repeat(FILE_CHUNK_BYTES * 2).as_bytes()).await;
+        let (mut connection, mut main) = replay_connection(&state, 4);
+        let (queue, mut pieces) = mpsc::channel(1);
+        connection.page_queue = DownloadQueue::Plain(queue);
+        let asked = MAX_BLOB_SENDS + 4;
+        for id in 0..asked as u64 {
+            assert!(
+                connection
+                    .handle_frame(&get_blob(id, &blob, 0))
+                    .await
+                    .is_none()
+            );
+            let (_, written) = blob_reply(&mut main).await;
+            written.send(()).expect("the bytes wait for this");
+        }
+        let mut open = std::collections::HashSet::new();
+        for _ in 0..asked * 2 {
+            let Some(Outbound::Binary(frame)) = within("a piece", pieces.recv()).await else {
+                panic!("a stream ended early");
+            };
+            let frame = BinaryFrame::decode(&frame).expect("a binary frame");
+            if frame.seq == 0 {
+                open.insert(frame.stream_id);
+                assert!(open.len() <= MAX_BLOB_SENDS, "too many at a time");
+            } else {
+                assert!(open.remove(&frame.stream_id));
+            }
+        }
+        assert!(open.is_empty());
+
+        // Blocked on a client that reads nothing, then the socket closes.
+        for id in 0..asked as u64 {
+            connection.handle_frame(&get_blob(id, &blob, 0)).await;
+            let (_, written) = blob_reply(&mut main).await;
+            written.send(()).expect("the bytes wait for this");
+        }
+        connection.stop_watches();
+        drop(connection);
+        within("the sends end", async {
+            while pieces.recv().await.is_some() {}
+        })
+        .await;
     }
 
     /// `Subscribe { thread_ids }` names the set before the replay, as a client
@@ -8093,7 +9189,7 @@ mod tests {
                         seqs.push(seq);
                     }
                 }
-                Outbound::Binary(_) | Outbound::TunnelAck(_) => {}
+                Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Reply { .. } => {}
             }
         }
         assert_eq!(seqs, ((base + 1)..=base + 30).collect::<Vec<_>>());

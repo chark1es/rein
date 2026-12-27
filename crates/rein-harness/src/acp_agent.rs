@@ -246,6 +246,9 @@ fn provider_env(agent: &AcpAgentSpec, mut config: AcpClientConfig) -> AcpClientC
     config.vendor = provider.map_or_else(AcpVendor::default, |provider| {
         AcpVendor::of_provider(provider.id)
     });
+    if crate::sdk::identify(agent).is_some_and(|sdk| sdk.id == "copilot-sdk") {
+        config.vendor = AcpVendor::Copilot;
+    }
     for (key, value) in provider.map_or(&[][..], |provider| provider.env) {
         config = config.env(*key, *value);
     }
@@ -533,7 +536,7 @@ async fn read_probe(
         .with_permissions(permissions);
     // An option list the agent announced after (or instead of) the reply's
     // is newer, by the same rule a session start applies.
-    if let Some(update) = client.latest_config_update() {
+    if let Some(update) = client.latest_config_update(&session.session_id) {
         session.apply_config_at(update.seq, update.config);
     }
     probe.models = session

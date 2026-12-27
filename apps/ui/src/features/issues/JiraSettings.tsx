@@ -10,6 +10,7 @@ import { formatRelativeTime } from "@/lib/i18n";
 import { getClient, pushToast } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
 
+import { forgetIssueEdits } from "./issueEdits";
 import { JiraApi, jiraSiteName } from "./jira";
 import { type IssueRequest, issueError } from "./store";
 
@@ -205,6 +206,7 @@ export function JiraSettings({
                     onClick={() =>
                       void run(t("jira.toast.removeFailed"), async () => {
                         await api.remove(account.account_id);
+                        forgetIssueEdits(account.account_id);
                         load();
                       })
                     }

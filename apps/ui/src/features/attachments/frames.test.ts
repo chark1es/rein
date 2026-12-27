@@ -96,6 +96,38 @@ describe("BinaryRouter", () => {
   });
 });
 
+describe("a stream that is over", () => {
+  it("holds none of the chunks still coming for a closed download", () => {
+    const router = new BinaryRouter();
+    router.listen(5, () => undefined)();
+    router.close(5);
+    router.push(encodeFrame(BinaryKind.BlobChunk, 5, 1, bytes(8)));
+    expect(router.heldCount().frames).toBe(0);
+    // An upload goes on with the same stream after a retry.
+    router.push(encodeFrame(BinaryKind.Ack, 5, 1));
+    expect(router.heldCount().frames).toBe(1);
+  });
+
+  it("forgets every stream with its connection: the next one numbers them anew", () => {
+    const ends = new Set<() => void>();
+    const client = {
+      ...fakeClient(),
+      onSessionEnd: (listener: () => void) => {
+        ends.add(listener);
+        return () => ends.delete(listener);
+      },
+    };
+    const router = binaryRouterFor(client);
+    router.close(1);
+    router.push(encodeFrame(BinaryKind.BlobChunk, 2, 0, bytes(8)));
+    for (const end of ends) end();
+    expect(router.heldCount()).toEqual({ streams: 0, frames: 0, bytes: 0 });
+    router.push(encodeFrame(BinaryKind.BlobChunk, 1, 0, bytes(8)));
+    expect(router.heldCount().frames).toBe(1);
+    router.close(1);
+  });
+});
+
 describe("binaryRouterFor", () => {
   it("gives every connection its own router, so a replaced client still routes", () => {
     const first = fakeClient();

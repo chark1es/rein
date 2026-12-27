@@ -18,7 +18,6 @@ use rein_protocol::{
     ClientRequest, DevicesRequest, DevicesSettingsView, DevicesView, PairScope, ProtoError,
     ProtoErrorCode, ResponseBody, ServerFrame, Topic,
 };
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::devices::{ConnectionDevices, InputOrigin};
@@ -26,7 +25,7 @@ use crate::remote::SessionOrigin;
 use crate::server::forward::{
     ForwardConfig, ForwardContext, ForwardFrame, FullPolicy, LagPolicy, forward_loop,
 };
-use crate::server::{AppState, Connection, Outbound, error_frame, record_audit, response_frame};
+use crate::server::{AppState, Connection, ReplySender, error_frame, record_audit, response_frame};
 
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
@@ -53,7 +52,7 @@ pub(in crate::server) struct Deferred {
     pub(in crate::server) state: AppState,
     pub(in crate::server) origin: SessionOrigin,
     pub(in crate::server) watches: Arc<ConnectionDevices>,
-    pub(in crate::server) tx: mpsc::Sender<Outbound>,
+    pub(in crate::server) replies: ReplySender,
     pub(in crate::server) frame_limit: Option<usize>,
 }
 
@@ -121,7 +120,7 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
                     Ok(()) => response_frame(id, ResponseBody::Ack, deferred.frame_limit),
                     Err(error) => error_frame(id, error),
                 };
-                let _ = deferred.tx.send(Outbound::Text(frame)).await;
+                let _ = deferred.replies.send(frame).await;
             });
         }
         DevicesRequest::Watch { device_id } => {
@@ -130,14 +129,15 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
                 let opened = deferred
                     .watches
                     .open(&deferred.state.device_hub, &device_id, |stream_id| {
-                        response_frame(id, ResponseBody::DeviceWatch { stream_id }, limit)
+                        deferred.replies.reply(response_frame(
+                            id,
+                            ResponseBody::DeviceWatch { stream_id },
+                            limit,
+                        ))
                     })
                     .await;
                 if let Err(error) = opened {
-                    let _ = deferred
-                        .tx
-                        .send(Outbound::Text(error_frame(id, error)))
-                        .await;
+                    let _ = deferred.replies.send(error_frame(id, error)).await;
                 }
             });
         }
@@ -148,7 +148,7 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
                     Ok(body) => response_frame(id, body, deferred.frame_limit),
                     Err(error) => error_frame(id, error),
                 };
-                let _ = deferred.tx.send(Outbound::Text(frame)).await;
+                let _ = deferred.replies.send(frame).await;
             });
         }
     }

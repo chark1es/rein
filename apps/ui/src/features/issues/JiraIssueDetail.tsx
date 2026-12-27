@@ -8,17 +8,40 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmente
 import type {
   ForgeIssueCapabilities,
   ForgeIssueUpdate,
+  HostId,
   JiraCommentVisibility,
   JiraIssue,
   JiraIssueComment,
 } from "@/gen";
 import { formatList } from "@/lib/i18n";
+import type { FormDraft } from "@/lib/sideDrafts";
 import { getClient, pushToast } from "@/lib/store/appStore";
 
+import {
+  type IssueField,
+  type IssueSave,
+  type IssueText,
+  UnsavedEdits,
+  useIssueEdits,
+} from "./issueEdits";
 import { JiraApi } from "./jira";
-import { type IssueRow, issueError, nameList, relativeIssueAge } from "./store";
+import { type IssueRow, issueError, relativeIssueAge } from "./store";
+import { useReadAgain } from "./useTrackerReads";
 
 const defaultApi = () => new JiraApi((request) => getClient().request(request));
+
+/** Jira has one assignee, whose name may have a comma in it. */
+const onePerson = (text: string): string[] => (text.trim() ? [text.trim()] : []);
+
+function issueText(issue: JiraIssue): IssueText {
+  return {
+    title: issue.summary.title,
+    body: issue.description,
+    // i18n-ignore-next-line: the editable Labels field's value, split on commas when saved
+    labels: issue.summary.labels.join(", "),
+    assignees: issue.summary.assignees[0] ?? "",
+  };
+}
 
 /** Comments already shown keep their place when a page repeats one. */
 function withComments(issue: JiraIssue, more: JiraIssueComment[]): JiraIssue {
@@ -34,24 +57,34 @@ function withComments(issue: JiraIssue, more: JiraIssueComment[]): JiraIssue {
  *
  * In Jira Service Management a comment is read by the customer or only by the
  * team. The form starts with neither chosen, says who will read it, and goes
- * back to neither after each comment.
+ * back to neither after each comment. It also does when the words are not the
+ * ones typed here, such as a draft brought back: nobody chose who reads those.
  */
 export function JiraIssueDetail({
+  host,
   row,
   capabilities,
   threadId,
   linked,
   fallback,
+  session = 0,
+  interrupted,
   onChanged,
   onLinkChange,
   api = defaultApi,
 }: {
+  /** The computer the issue is read from. */
+  host: HostId;
   row: IssueRow;
   capabilities: ForgeIssueCapabilities;
   threadId: string | null;
   linked: boolean;
   /** Shown while the issue is read. */
   fallback: ReactNode;
+  /** The page's read of its trackers: a new one asks again for an issue that failed. */
+  session?: number;
+  /** Whether the connection cut a failed read off (`useTrackerReads`). */
+  interrupted?: () => boolean;
   onChanged: () => void;
   onLinkChange: () => void;
   api?: () => JiraApi;
@@ -61,25 +94,30 @@ export function JiraIssueDetail({
   const [readOnly, setReadOnly] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
-  const [labels, setLabels] = useState("");
-  const [assignee, setAssignee] = useState("");
-  const [comment, setComment] = useState("");
   const [visibility, setVisibility] = useState<JiraCommentVisibility | null>(null);
   const [commentError, setCommentError] = useState<string | null>(null);
   const hintId = useId();
+  const again = useReadAgain(session, error !== null);
 
-  const show = (next: JiraIssue) => {
-    setIssue(next);
-    setTitle(next.summary.title);
-    setBody(next.description);
-    // i18n-ignore-next-line: the editable Labels field's value, split on commas when saved
-    setLabels(next.summary.labels.join(", "));
-    setAssignee(next.summary.assignees[0] ?? "");
-  };
+  const canWrite = !readOnly && capabilities.write;
+  const editable: IssueField[] = canWrite ? ["title", "labels", "assignees"] : [];
+  if (canWrite && issue?.description_editable) editable.push("body");
+  const edits = useIssueEdits({
+    host,
+    row,
+    tracker: issue ? issueText(issue) : null,
+    editable,
+    people: onePerson,
+  });
+  const { comment, savedElsewhere } = edits;
+  // The words the audience was chosen for.
+  const [commentHere, setCommentHere] = useState(comment);
+  if (commentHere !== comment) {
+    setCommentHere(comment);
+    setVisibility(null);
+  }
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `show` only sets state, and `api` is a factory; the issue is read again when it is another one
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `api` is a factory; the issue is read again when it is another one, or when another pane saved it
   useEffect(() => {
     let cancelled = false;
     setIssue(null);
@@ -88,16 +126,18 @@ export function JiraIssueDetail({
       .read(row.accountId, row.id, null)
       .then((result) => {
         if (cancelled) return;
-        show(result.issue);
+        setIssue(result.issue);
         setReadOnly(result.readOnly);
       })
       .catch((cause: unknown) => {
-        if (!cancelled) setError(issueError(cause));
+        if (cancelled) return;
+        interrupted?.();
+        setError(issueError(cause));
       });
     return () => {
       cancelled = true;
     };
-  }, [row.accountId, row.id]);
+  }, [row.accountId, row.id, again, savedElsewhere]);
 
   if (error) {
     return (
@@ -112,7 +152,6 @@ export function JiraIssueDetail({
   if (!issue) return fallback;
 
   const { summary } = issue;
-  const canWrite = !readOnly && capabilities.write;
   const canComment = !readOnly && capabilities.comments;
   const needsAudience = summary.service_desk;
 
@@ -127,15 +166,21 @@ export function JiraIssueDetail({
     }
   };
 
-  const update = (change: Partial<ForgeIssueUpdate>) =>
+  // A field shows what Jira saved, unless it holds an edit that was not sent.
+  const update = (change: Partial<ForgeIssueUpdate>, sent: FormDraft) =>
     run(async () => {
-      show(await api().update(row.accountId, row.id, change));
+      setIssue(await api().update(row.accountId, row.id, change));
+      edits.saved(sent);
       onChanged();
     });
+  const save = (edit: IssueSave | null) => {
+    if (edit) void update(edit.change, edit.sent);
+  };
 
   const move = (transitionId: string) =>
     run(async () => {
-      show(await api().transition(row.accountId, row.id, transitionId));
+      setIssue(await api().transition(row.accountId, row.id, transitionId));
+      edits.saved({});
       onChanged();
     });
 
@@ -166,7 +211,8 @@ export function JiraIssueDetail({
         needsAudience ? visibility : null,
       );
       setIssue((current) => (current ? withComments(current, [posted]) : current));
-      setComment("");
+      // Text typed meanwhile is another comment, and stays.
+      edits.saved({ comment });
       setVisibility(null);
     } catch (cause) {
       // The draft and its audience stay. The reason stays on the page as well:
@@ -232,13 +278,9 @@ export function JiraIssueDetail({
         <input
           className="q-issue-title-input"
           aria-label={t("detail.titleLabel")}
-          value={title}
-          onChange={(event) => setTitle(event.target.value)}
-          onBlur={() => {
-            if (title.trim() && title.trim() !== summary.title) {
-              void update({ title: title.trim() });
-            }
-          }}
+          value={edits.text("title")}
+          onChange={(event) => edits.type("title", event.target.value)}
+          onBlur={() => save(edits.leave("title"))}
         />
       ) : (
         <h2>{summary.title}</h2>
@@ -263,11 +305,9 @@ export function JiraIssueDetail({
           className="q-issue-body-input"
           aria-label={t("detail.descriptionLabel")}
           rows={8}
-          value={body}
-          onChange={(event) => setBody(event.target.value)}
-          onBlur={() => {
-            if (body !== issue.description) void update({ body });
-          }}
+          value={edits.text("body")}
+          onChange={(event) => edits.type("body", event.target.value)}
+          onBlur={() => save(edits.leave("body"))}
         />
       ) : (
         <div className="q-issue-description">
@@ -281,32 +321,23 @@ export function JiraIssueDetail({
             <label>
               <span>{t("detail.labels")}</span>
               <input
-                value={labels}
-                onChange={(event) => setLabels(event.target.value)}
-                onBlur={() => {
-                  const next = nameList(labels);
-                  if (next.join("\u0000") !== summary.labels.join("\u0000")) {
-                    void update({ labels: next });
-                  }
-                }}
+                value={edits.text("labels")}
+                onChange={(event) => edits.type("labels", event.target.value)}
+                onBlur={() => save(edits.leave("labels"))}
                 placeholder={t("detail.labelsPlaceholder")}
               />
             </label>
             <label>
               <span>{t("create.assignee")}</span>
               <input
-                value={assignee}
-                onChange={(event) => setAssignee(event.target.value)}
-                onBlur={() => {
-                  const next = assignee.trim();
-                  if (next !== (summary.assignees[0] ?? "")) {
-                    void update({ assignees: next ? [next] : [] });
-                  }
-                }}
+                value={edits.text("assignees")}
+                onChange={(event) => edits.type("assignees", event.target.value)}
+                onBlur={() => save(edits.leave("assignees"))}
                 placeholder={t("create.assigneePlaceholder")}
               />
             </label>
           </div>
+          <UnsavedEdits edits={edits} busy={busy} onSave={save} />
           {issue.transitions.length > 0 ? (
             <div className="q-issues-actions">
               <ChipSelect
@@ -379,7 +410,10 @@ export function JiraIssueDetail({
               rows={3}
               placeholder={t("detail.writeComment")}
               value={comment}
-              onChange={(event) => setComment(event.target.value)}
+              onChange={(event) => {
+                setCommentHere(event.target.value);
+                edits.writeComment(event.target.value);
+              }}
             />
             {commentError ? (
               <p className="q-issue-audience-hint q-danger" role="alert">

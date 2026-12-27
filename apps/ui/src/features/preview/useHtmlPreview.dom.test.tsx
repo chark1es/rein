@@ -14,6 +14,8 @@ const state = vi.hoisted(() => ({
   read: null as null | ((path: string) => FsFileContent | Error),
   prepare: null as null | ((html: string) => Promise<{ url: string } | null>),
   release: null as null | ((url: string | null) => Promise<void>),
+  /** Tells the hook that a watch is back after changes nobody sent. */
+  missed: null as (() => void) | null,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -53,7 +55,12 @@ function appEvent(event: EventEnvelope): void {
 }
 
 vi.mock("@/lib/client/fsWatch", () => ({
-  retainWorkspaceWatch: () => () => undefined,
+  retainWorkspaceWatch: (_host: string, _workspace: string, onMissed?: () => void) => {
+    state.missed = onMissed ?? null;
+    return () => {
+      state.missed = null;
+    };
+  },
 }));
 
 vi.mock("./previewFrame", () => ({
@@ -156,6 +163,7 @@ beforeEach(() => {
   state.read = (path) => htmlFile(path, "<p>hi</p>");
   state.prepare = async () => ({ url: "rein-preview://localhost/abc" });
   state.release = async () => undefined;
+  state.missed = null;
 });
 
 afterEach(() => {
@@ -243,6 +251,72 @@ describe("useHtmlPreview recovery", () => {
       await flush();
       expect(state.requests.length).toBeGreaterThan(before);
       expect(container.querySelector('[data-testid="state"]')?.textContent).toBe("loaded");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("useHtmlPreview during its first load", () => {
+  it("reads again a page that changed before its files were known", async () => {
+    const page = "reports/page.html";
+    let pages = 0;
+    let changed = false;
+    state.read = (path) => {
+      expect(state.missed).not.toBeNull();
+      if (path === page) {
+        pages += 1;
+        return htmlFile(path, '<link rel="stylesheet" href="style.css"><p>hi</p>');
+      }
+      if (!changed) {
+        changed = true;
+        appEvent({
+          seq: 1,
+          event: { type: "fs_changed", workspace: "/work", path: page },
+          replayed: false,
+        } as EventEnvelope);
+      }
+      return htmlFile(path, "p { color: red }");
+    };
+    const { container } = render(page);
+    for (let index = 0; index < 5; index += 1) await flush();
+    expect(changed).toBe(true);
+    expect(pages).toBe(2);
+    expect(container.querySelector('[data-testid="state"]')?.textContent).toBe("loaded");
+  });
+});
+
+describe("useHtmlPreview after a reconnect", () => {
+  it("reads the file again once the watch is back", async () => {
+    vi.useFakeTimers();
+    try {
+      const prepare = vi.fn(async () => ({ url: "rein-preview://localhost/abc" }));
+      state.prepare = prepare;
+      const { root } = render("reports/page.html");
+      await flush();
+      const before = state.requests.length;
+      expect(before).toBeGreaterThan(0);
+
+      act(() => state.missed?.());
+      await act(async () => {
+        vi.advanceTimersByTime(250);
+      });
+      await flush();
+      expect(state.requests.length).toBeGreaterThan(before);
+      // No content changed. Keep the current frame and its form inputs.
+      expect(prepare).toHaveBeenCalledTimes(1);
+
+      state.read = (path) => htmlFile(path, "<p>changed</p>");
+      act(() => state.missed?.());
+      await act(async () => {
+        vi.advanceTimersByTime(250);
+      });
+      await flush();
+      expect(prepare).toHaveBeenCalledTimes(2);
+
+      act(() => root.unmount());
+      roots = [];
+      expect(state.missed).toBeNull();
     } finally {
       vi.useRealTimers();
     }

@@ -93,6 +93,7 @@ vi.mock("@/lib/store/appStore", async () => {
         () => selector(mock.state),
       ),
     getClient: () => ({
+      onSessionEnd: () => () => undefined,
       request: async (request: {
         type: string;
         path?: string;
@@ -182,11 +183,11 @@ vi.mock("@/lib/store/appStore", async () => {
             throw new Error(`unexpected request ${request.type}`);
         }
       },
-      onEvent: (listener: (envelope: { event: unknown }) => void) => {
-        mock.events.add(listener);
-        return () => mock.events.delete(listener);
-      },
     }),
+    onAppEvent: (listener: (envelope: { event: unknown }) => void) => {
+      mock.events.add(listener);
+      return () => mock.events.delete(listener);
+    },
     ensureThread: () => undefined,
     navigate: () => undefined,
     openNewThread: () => undefined,

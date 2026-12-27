@@ -17,7 +17,10 @@
 //!   every frame of the request they show nothing for: reasoning, a
 //!   signature, a status or thinking-token report, a compaction);
 //! - restarts on a provider retry notice with the announced delay added, and
-//!   keeps the notice to fail with;
+//!   keeps the notice to fail with. OpenCode can go on retrying for an hour or
+//!   more, each notice restarting the window, so for it the whole run of
+//!   retries also gets one window, plus the longest wait it announced, until
+//!   the provider puts something out;
 //! - is held open while a tool runs, while the provider reasons or compacts
 //!   with nothing on the wire ([`HarnessEvent::Reasoning`] open: hidden,
 //!   omitted or redacted thinking can last many minutes), an approval or a
@@ -62,12 +65,32 @@ pub(super) struct RequestWindow {
     checked: Option<(Instant, DateTime<Utc>)>,
     /// The provider reasons or compacts with nothing on the wire.
     reasoning: bool,
+    /// The run of retries with no output between them, where it is limited.
+    retry_run: Option<RetryRun>,
+}
+
+/// Retries one after another, with nothing from the provider between them.
+#[derive(Debug)]
+struct RetryRun {
+    /// When the first was announced, or silence last stopped being expected.
+    since: Instant,
+    /// The longest wait announced in the run, added to the window, so a long
+    /// one the provider named, such as a rate limit's, is sat out. Only the
+    /// longest counts, or a provider that names one each time never ends.
+    grace: Duration,
+    /// The last notice's text.
+    message: String,
+    /// More than one retry was announced.
+    repeated: bool,
 }
 
 /// What an event from the provider does to the request window.
 enum Touch {
     /// A sign of life: the window restarts and any retry notice is over.
     Life,
+    /// A sign of life that also shows the request got an answer, so a run of
+    /// retries is over.
+    Output,
     /// A retry notice: the window restarts with the delay added.
     Retry,
     /// A sign of life that also opens or closes a reasoning hold.
@@ -91,16 +114,23 @@ fn touch_of(event: &HarnessEvent) -> Touch {
         | HarnessEvent::PromptSuggestion { .. }
         | HarnessEvent::InstructionsDelivered { .. }
         | HarnessEvent::BackgroundWork { .. } => Touch::Nothing,
-        HarnessEvent::SessionStarted { .. }
-        | HarnessEvent::TextDelta { .. }
-        | HarnessEvent::NativeTurnId { .. }
+        HarnessEvent::TextDelta { .. }
         | HarnessEvent::ToolCall { .. }
         | HarnessEvent::Plan { .. }
         | HarnessEvent::ApprovalRequested { .. }
+        | HarnessEvent::ContextUsage { .. }
+        | HarnessEvent::Compaction {
+            phase: rein_protocol::CompactionStatus::Completed,
+            ..
+        }
+        | HarnessEvent::Progress => Touch::Output,
+        // Alive, but no answer to the request: a failed attempt can report
+        // its usage, and a notice or a subagent is not the request at all.
+        HarnessEvent::SessionStarted { .. }
+        | HarnessEvent::NativeTurnId { .. }
         | HarnessEvent::ApprovalWithdrawn { .. }
         | HarnessEvent::NativeSubagent { .. }
         | HarnessEvent::Usage { .. }
-        | HarnessEvent::ContextUsage { .. }
         | HarnessEvent::LimitHit { .. }
         | HarnessEvent::ProviderTurnStarted
         | HarnessEvent::ProviderTurnCompleted { .. }
@@ -112,8 +142,7 @@ fn touch_of(event: &HarnessEvent) -> Touch {
         | HarnessEvent::NativeHistoryRejected { .. }
         | HarnessEvent::Compaction { .. }
         | HarnessEvent::Error { .. }
-        | HarnessEvent::TransportClosed { .. }
-        | HarnessEvent::Progress => Touch::Life,
+        | HarnessEvent::TransportClosed { .. } => Touch::Life,
     }
 }
 
@@ -127,7 +156,7 @@ impl RequestWindow {
         }
         match touch {
             Touch::Nothing => false,
-            Touch::Life | Touch::Reasoning(_) => {
+            Touch::Life | Touch::Output | Touch::Reasoning(_) => {
                 if self.since.is_some() {
                     self.since = Some(now);
                 }
@@ -159,6 +188,34 @@ impl RequestWindow {
                 self.retry = Some(shown);
                 changed
             }
+        }
+    }
+
+    /// Follows the run of retries, for a provider whose own retries can go on
+    /// far longer than the window. Beside [`Self::observe`], for each event.
+    fn observe_retry_run(&mut self, event: &HarnessEvent, now: Instant) {
+        if let HarnessEvent::ProviderRetry {
+            message, delay_ms, ..
+        } = event
+        {
+            let wait = Duration::from_millis(delay_ms.unwrap_or(0));
+            match &mut self.retry_run {
+                Some(run) => {
+                    run.grace = run.grace.max(wait);
+                    run.message.clone_from(message);
+                    run.repeated = true;
+                }
+                None => {
+                    self.retry_run = Some(RetryRun {
+                        since: now,
+                        grace: wait,
+                        message: message.clone(),
+                        repeated: false,
+                    });
+                }
+            }
+        } else if matches!(touch_of(event), Touch::Output | Touch::Reasoning(true)) {
+            self.retry_run = None;
         }
     }
 
@@ -194,9 +251,15 @@ impl RequestWindow {
         match self.since {
             Some(since) if !held && !slept => {
                 now.saturating_duration_since(since) >= window.saturating_add(self.grace)
+                    || self.retry_run.as_ref().is_some_and(|run| {
+                        now.saturating_duration_since(run.since) >= window.saturating_add(run.grace)
+                    })
             }
             _ => {
                 self.since = Some(now);
+                if let Some(run) = &mut self.retry_run {
+                    run.since = now;
+                }
                 false
             }
         }
@@ -211,6 +274,12 @@ impl RequestWindow {
         } else {
             format!("{minutes} minutes")
         };
+        if let Some(run) = self.retry_run.as_ref().filter(|run| run.repeated) {
+            return format!(
+                "{} {who} kept retrying for {span} without an answer, so rein stopped the turn. Send the message again to retry.",
+                sentence(&run.message)
+            );
+        }
         match &self.retry {
             Some(retry) => format!(
                 "{} Then nothing came back for {span}, so rein stopped the turn. Send the message again to retry.",
@@ -261,10 +330,15 @@ impl Inner {
         event: &HarnessEvent,
     ) -> bool {
         let now = self.monotonic();
-        record
-            .active
-            .as_mut()
-            .is_some_and(|active| active.window.observe(event, now))
+        // OpenCode alone: its waits of up to 15 minutes, ten in a row, and an
+        // hour of retries without a network, are read in its source.
+        let limits_retries = record.meta.harness == HarnessKind::Opencode;
+        record.active.as_mut().is_some_and(|active| {
+            if limits_retries {
+                active.window.observe_retry_run(event, now);
+            }
+            active.window.observe(event, now)
+        })
     }
 
     /// The tick's look at `record`'s running turn. Returns the turn when its
@@ -574,6 +648,110 @@ mod tests {
                 .failure(HarnessKind::Codex, WINDOW)
                 .starts_with("Codex is retrying")
         );
+    }
+
+    /// Announces a retry with `delay` every `every` from `from`, as the
+    /// daemon hears OpenCode's, and returns after how long the window expired.
+    fn retry_until_expired(
+        window: &mut RequestWindow,
+        from: (Instant, DateTime<Utc>),
+        every: Duration,
+        delay: Duration,
+        limited: bool,
+    ) -> Option<Duration> {
+        let step = Duration::from_secs(5);
+        let mut elapsed = Duration::ZERO;
+        let mut next = Duration::ZERO;
+        while elapsed <= WINDOW * 4 {
+            let now = from.0 + elapsed;
+            if elapsed >= next {
+                let event = retry(Some(delay.as_millis() as u64));
+                if limited {
+                    window.observe_retry_run(&event, now);
+                }
+                window.observe(&event, now);
+                next += every;
+            }
+            let wall = from.1 + chrono::Duration::from_std(elapsed).unwrap();
+            if window.expired(now, wall, WINDOW, step, false) {
+                return Some(elapsed);
+            }
+            elapsed += step;
+        }
+        None
+    }
+
+    #[test]
+    fn a_run_of_retries_shares_one_window_where_it_is_limited() {
+        let start = (Instant::now(), Utc::now());
+        let every = Duration::from_secs(30);
+        let delay = Duration::from_secs(10);
+        let mut limited = RequestWindow::default();
+        assert_eq!(
+            retry_until_expired(&mut limited, start, every, delay, true),
+            Some(WINDOW + delay)
+        );
+        assert_eq!(
+            limited.failure(HarnessKind::Opencode, WINDOW),
+            "Codex is retrying a failed request: Reconnecting... 2/5. OpenCode kept retrying for 15 minutes without an answer, so rein stopped the turn. Send the message again to retry."
+        );
+        // Every other provider's notice still restarts the window.
+        assert_eq!(
+            retry_until_expired(&mut RequestWindow::default(), start, every, delay, false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_wait_longer_than_the_window_is_sat_out_with_a_window_after_it() {
+        let start = (Instant::now(), Utc::now());
+        let wait = WINDOW + Duration::from_secs(300);
+        assert_eq!(
+            retry_until_expired(&mut RequestWindow::default(), start, wait, wait, true),
+            Some(wait + WINDOW)
+        );
+    }
+
+    #[test]
+    fn only_output_ends_a_run_of_retries() {
+        let start = Instant::now();
+        let mut window = RequestWindow::default();
+        window.observe_retry_run(&retry(None), start);
+        // A failed attempt's usage and a notice are no answer.
+        for event in [
+            HarnessEvent::Usage {
+                usage: Default::default(),
+            },
+            HarnessEvent::Notice {
+                message: "n".into(),
+            },
+        ] {
+            window.observe_retry_run(&event, start);
+            assert!(window.retry_run.is_some(), "{event:?}");
+        }
+        window.observe_retry_run(&HarnessEvent::TextDelta { text: "hi".into() }, start);
+        assert!(window.retry_run.is_none());
+    }
+
+    #[test]
+    fn a_hold_restarts_the_run_of_retries() {
+        let start = (Instant::now(), Utc::now());
+        let mut window = RequestWindow::default();
+        window.observe_retry_run(&retry(None), start.0);
+        window.observe(&retry(None), start.0);
+        // A subagent works on for an hour beside the retries.
+        assert!(!walk(&mut window, start, Duration::from_secs(3600), true));
+        let after = (
+            start.0 + Duration::from_secs(3600),
+            start.1 + chrono::Duration::seconds(3600),
+        );
+        assert!(!walk(
+            &mut window,
+            after,
+            WINDOW - Duration::from_secs(5),
+            false
+        ));
+        assert!(walk(&mut window, after, WINDOW, false));
     }
 
     #[test]

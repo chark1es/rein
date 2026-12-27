@@ -29,6 +29,17 @@ pub const DEFAULT_WINDOW_RECORDS: usize = 1024;
 /// Default byte budget of the retransmit buffer.
 pub const DEFAULT_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
+/// How full the retransmit buffer may be, in bytes, once a download frame has
+/// joined it: one frame of the largest size and 256 KiB more.
+///
+/// Everything retained counts, whoever sent it. The rest of
+/// [`DEFAULT_WINDOW_BYTES`] stays free for replies and live output, and a
+/// reply queued behind download bytes never waits for more than this much.
+pub const DOWNLOAD_WINDOW_BYTES: usize = DEFAULT_MAX_FRAME_BYTES + 256 * 1024;
+
+/// The same limit in records, a quarter of [`DEFAULT_WINDOW_RECORDS`].
+pub const DOWNLOAD_WINDOW_RECORDS: usize = DEFAULT_WINDOW_RECORDS / 4;
+
 /// Default byte budget for a peer's out-of-order queue.
 pub const DEFAULT_RECV_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
@@ -344,6 +355,16 @@ impl SessionLayer {
         let fragments = payload_len.div_ceil(MAX_FRAGMENT_BYTES).max(1);
         self.send.len() + fragments <= self.max_window_records
             && self.send_bytes + payload_len <= self.max_window_bytes
+    }
+
+    /// Whether a download frame of `payload_len` bytes may join the retransmit
+    /// window now: it fits, and leaves everything retained within
+    /// [`DOWNLOAD_WINDOW_BYTES`] and [`DOWNLOAD_WINDOW_RECORDS`].
+    pub fn has_room_for_download(&self, payload_len: usize) -> bool {
+        let fragments = payload_len.div_ceil(MAX_FRAGMENT_BYTES).max(1);
+        self.has_room_for(payload_len)
+            && self.send.len() + fragments <= DOWNLOAD_WINDOW_RECORDS
+            && self.send_bytes + payload_len <= DOWNLOAD_WINDOW_BYTES
     }
 
     /// Queues one application frame, fragmenting it when necessary.
@@ -927,6 +948,34 @@ mod tests {
             sender.enqueue(AppFrame::text("c"), 0).unwrap_err(),
             SessionError::Backpressure
         );
+    }
+
+    #[test]
+    fn downloads_leave_most_of_the_window_to_everything_else() {
+        // Limited by bytes: the largest frame fits an empty window, and what
+        // is retained already counts whoever sent it.
+        let mut sender = SessionLayer::new();
+        assert!(sender.has_room_for_download(DEFAULT_MAX_FRAME_BYTES));
+        sender
+            .enqueue(AppFrame::binary(vec![0u8; DEFAULT_MAX_FRAME_BYTES]), 0)
+            .unwrap();
+        let left = DOWNLOAD_WINDOW_BYTES - DEFAULT_MAX_FRAME_BYTES;
+        assert!(sender.has_room_for_download(left));
+        assert!(!sender.has_room_for_download(left + 1));
+        assert!(sender.has_room_for(DEFAULT_MAX_FRAME_BYTES));
+
+        // Limited by records: small frames use up the count, not the bytes.
+        let mut sender = SessionLayer::new();
+        for _ in 0..DOWNLOAD_WINDOW_RECORDS {
+            assert!(sender.has_room_for_download(1));
+            sender.enqueue(AppFrame::text("x"), 0).unwrap();
+        }
+        assert!(!sender.has_room_for_download(1));
+        assert!(sender.has_room_for(1));
+
+        // An acknowledgement makes room again.
+        sender.apply_peer_position(2);
+        assert!(sender.has_room_for_download(1));
     }
 
     #[test]

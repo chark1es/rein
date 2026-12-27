@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
+import { setMultilineEnter } from "@/lib/chatSettings";
 import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { ensureNamespaces } from "@/lib/i18n";
 import { approvalDrafts, formDrafts } from "@/lib/sideDrafts";
@@ -340,6 +341,12 @@ describe("the Side chat tab", () => {
     // `/btw` here is refused with a notice, which shows that a send ran.
     fireEvent.change(field, { target: { value: "/btw deeper?" } });
     fireEvent.keyDown(field, { key: "Enter", code: "Enter", keyCode: 229 });
+    act(() => setMultilineEnter(true));
+    try {
+      fireEvent.keyDown(field, { key: "Enter", code: "Enter" });
+    } finally {
+      act(() => setMultilineEnter(false));
+    }
     vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(pointer: coarse)" }));
     try {
       fireEvent.keyDown(field, { key: "Enter", code: "" });
@@ -493,6 +500,200 @@ describe("the Side chat tab", () => {
     render(<SideChatPanel thread={parent} />);
     expect(screen.getByText(/starts from a finished turn/)).toBeTruthy();
     expect((screen.getByRole("button", { name: "Ask" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("a side chat's scrolling", () => {
+  const parent = summary();
+  const side = summary({
+    thread_id: "side_1",
+    side_chat_of: "parent",
+    forked_from: { thread_id: "parent", turn_id: "t1" },
+  });
+  /** Every ResizeObserver made, to report size changes by hand. */
+  const observers: { callback: ResizeObserverCallback; targets: Element[] }[] = [];
+  /** Animation frames waiting to run. */
+  let frames: FrameRequestCallback[] = [];
+
+  beforeEach(() => {
+    observers.length = 0;
+    frames = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private readonly entry: { callback: ResizeObserverCallback; targets: Element[] };
+        constructor(callback: ResizeObserverCallback) {
+          this.entry = { callback, targets: [] };
+          observers.push(this.entry);
+        }
+        observe(target: Element) {
+          this.entry.targets.push(target);
+        }
+        unobserve() {}
+        disconnect() {
+          this.entry.targets = [];
+        }
+      },
+    );
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      frames[id - 1] = () => undefined;
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    formDrafts.write(["side-reply", "host_a", "side_1"], null);
+  });
+
+  function runFrames() {
+    act(() => {
+      const due = frames;
+      frames = [];
+      for (const frame of due) frame(0);
+    });
+  }
+
+  /** Reports that `target` changed size, as the browser does, and draws a frame. */
+  function resized(target: Element) {
+    act(() => {
+      for (const observer of observers) {
+        if (observer.targets.includes(target)) observer.callback([], {} as ResizeObserver);
+      }
+    });
+    runFrames();
+  }
+
+  function seedAnswer(text: string, more: StreamTurn[] = []) {
+    const answer = { ...say("a9", text), streaming: true } as TurnItem;
+    seed([parent, side], {
+      parent: parentTurns,
+      side_1: [...parentTurns, turn("t9", [answer], { status: "running" }), ...more],
+    });
+  }
+
+  /** The side chat laid out 5,000 px tall in a 500 px scroller, resting at its end. */
+  function mount() {
+    seedAnswer("The lint");
+    selectSideChat("parent", "side_1");
+    const view = render(<SideChatPanel thread={parent} />);
+    const scroller = view.container.querySelector(".q-side-chat") as HTMLElement;
+    const content = scroller.firstElementChild as HTMLElement;
+    // jsdom lays nothing out; `scrollTop` stops at the end like a browser's.
+    const size = { height: 5_000, client: 500 };
+    let top = 0;
+    const clamp = (value: number) => Math.max(0, Math.min(size.height - size.client, value));
+    Object.defineProperty(scroller, "scrollHeight", { get: () => size.height });
+    Object.defineProperty(scroller, "clientHeight", { get: () => size.client });
+    Object.defineProperty(scroller, "scrollTop", {
+      get: () => {
+        top = clamp(top);
+        return top;
+      },
+      set: (value: number) => {
+        top = clamp(value);
+      },
+    });
+    resized(content);
+    fireEvent.scroll(scroller);
+    return { ...view, scroller, content, size };
+  }
+
+  it("rests at the end once its content is laid out", () => {
+    expect(mount().scroller.scrollTop).toBe(4_500);
+  });
+
+  it("follows an answer growing in the same turn, and a scroller that gets shorter", () => {
+    const { scroller, content, size } = mount();
+    size.height = 5_200;
+    act(() => seedAnswer("The lint step fails."));
+    runFrames();
+    expect(scroller.scrollTop).toBe(4_700);
+    // A code block highlighted: no new words, only a new size.
+    size.height = 5_300;
+    resized(content);
+    expect(scroller.scrollTop).toBe(4_800);
+    // The keyboard, or a taller reply field.
+    size.client = 300;
+    resized(scroller);
+    expect(scroller.scrollTop).toBe(5_000);
+  });
+
+  it("leaves a reader who scrolled up alone, new turns included, until they are back", () => {
+    const { scroller, content, size } = mount();
+    fireEvent.wheel(scroller, { deltaY: -40 });
+    scroller.scrollTop = 4_460;
+    fireEvent.scroll(scroller);
+    size.height = 5_400;
+    act(() => seedAnswer("The lint step fails.", [turn("t10", [say("a10", "And more.")])]));
+    resized(content);
+    expect(scroller.scrollTop).toBe(4_460);
+
+    scroller.scrollTop = 4_900;
+    fireEvent.scroll(scroller);
+    size.height = 5_600;
+    resized(content);
+    expect(scroller.scrollTop).toBe(5_100);
+  });
+
+  it("keeps following when the reader scrolls inside a long answer field", () => {
+    const { scroller, content, size } = mount();
+    const field = document.createElement("textarea");
+    field.style.overflowY = "auto";
+    Object.defineProperty(field, "scrollHeight", { value: 450 });
+    Object.defineProperty(field, "clientHeight", { value: 120 });
+    content.append(field);
+    field.scrollTop = 90;
+    fireEvent.wheel(field, { deltaY: -20 });
+    size.height = 5_200;
+    resized(content);
+    expect(scroller.scrollTop).toBe(4_700);
+  });
+
+  it("lets a scrollbar drag leave the end right after a pin", () => {
+    const { scroller, content, size } = mount();
+    scroller.scrollTop = 3_000;
+    fireEvent.scroll(scroller);
+    size.height = 5_200;
+    resized(content);
+    expect(scroller.scrollTop).toBe(3_000);
+  });
+
+  it("keeps following when content shrinks and grows again before its scroll is reported", () => {
+    const { scroller, content, size } = mount();
+    size.height = 4_000;
+    expect(scroller.scrollTop).toBe(3_500);
+    size.height = 4_100;
+    fireEvent.scroll(scroller);
+    resized(content);
+    expect(scroller.scrollTop).toBe(3_600);
+  });
+
+  it("goes back to the end when the reader sends a reply", async () => {
+    const { scroller } = mount();
+    fireEvent.wheel(scroller, { deltaY: -400 });
+    scroller.scrollTop = 2_000;
+    fireEvent.scroll(scroller);
+    fireEvent.change(screen.getByRole("textbox", { name: "Reply in the side chat" }), {
+      target: { value: "and the fix?" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+    expect(scroller.scrollTop).toBe(4_500);
+  });
+
+  it("stops watching when it closes", () => {
+    const { content, scroller, unmount } = mount();
+    const watched = () => observers.flatMap((observer) => observer.targets);
+    expect(watched()).toEqual(expect.arrayContaining([scroller, content]));
+    unmount();
+    expect(watched()).not.toContain(scroller);
+    expect(watched()).not.toContain(content);
   });
 });
 

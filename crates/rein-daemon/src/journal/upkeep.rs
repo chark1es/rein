@@ -93,6 +93,9 @@ fn lifecycle_mark(thread_id: &ThreadId, through: i64, last: &str, state_json: &s
 /// as [`Journal::read_journaled_turns`] cuts them.
 pub(super) fn rewound_turns<'a>(events: impl IntoIterator<Item = &'a Event>) -> HashSet<TurnId> {
     let mut live: Vec<&TurnId> = Vec::new();
+    // Where each turn of `live` sits in it. A cut only takes turns off the
+    // end, so the places of the others stand.
+    let mut places: HashMap<&TurnId, usize> = HashMap::new();
     let mut prompts: HashMap<&str, &TurnId> = HashMap::new();
     let mut removed: HashSet<TurnId> = HashSet::new();
     for event in events {
@@ -101,9 +104,10 @@ pub(super) fn rewound_turns<'a>(events: impl IntoIterator<Item = &'a Event>) -> 
                 if removed.contains(turn_id) {
                     continue;
                 }
-                if live.last() != Some(&turn_id) && !live.contains(&turn_id) {
+                places.entry(turn_id).or_insert_with(|| {
                     live.push(turn_id);
-                }
+                    live.len() - 1
+                });
                 if let Event::ItemCompleted {
                     item:
                         Item::Message {
@@ -120,9 +124,12 @@ pub(super) fn rewound_turns<'a>(events: impl IntoIterator<Item = &'a Event>) -> 
             Event::ThreadRewound { before_item_id, .. } => {
                 let cut = prompts
                     .get(before_item_id.as_str())
-                    .and_then(|turn| live.iter().position(|live| live == turn));
+                    .and_then(|turn| places.get(turn).copied());
                 if let Some(cut) = cut {
-                    removed.extend(live.drain(cut..).cloned());
+                    for turn in live.drain(cut..) {
+                        places.remove(turn);
+                        removed.insert(turn.clone());
+                    }
                 }
             }
             _ => {}
@@ -700,6 +707,66 @@ mod tests {
             HarnessKind::ClaudeCode,
             Utc::now(),
         )
+    }
+
+    /// Each rewind cuts at its message's turn, also after an earlier cut, and
+    /// a late event of a removed turn neither brings it back nor names a cut.
+    #[test]
+    fn rewinds_cut_at_their_message_and_late_events_stay_removed() {
+        let prompt = |turn: &str, id: &str| Event::ItemCompleted {
+            thread_id: ThreadId::new("th_cut"),
+            turn_id: TurnId::new(turn),
+            item: Item::Message {
+                item_id: id.into(),
+                role: MessageRole::User,
+                text: "words".into(),
+                attachments: Vec::new(),
+            },
+            at: None,
+        };
+        let rewind = |id: &str| Event::ThreadRewound {
+            thread_id: ThreadId::new("th_cut"),
+            before_item_id: id.into(),
+            files_restored: false,
+            restore_id: None,
+            at: Utc::now(),
+        };
+        let removed = |events: &[Event]| {
+            let mut turns: Vec<String> = rewound_turns(events)
+                .iter()
+                .map(|turn| turn.as_str().to_owned())
+                .collect();
+            turns.sort();
+            turns
+        };
+        let mut events = vec![
+            prompt("t1", "p1"),
+            prompt("t2", "p2"),
+            prompt("t3", "p3"),
+            // A steer of an older turn does not move it.
+            prompt("t2", "s2"),
+            prompt("t4", "p4"),
+            rewind("p3"),
+        ];
+        assert_eq!(removed(&events), ["t3", "t4"]);
+
+        events.extend([
+            prompt("t4", "late"),
+            prompt("t5", "p5"),
+            prompt("t6", "p6"),
+            // Messages of removed turns, and one never seen, cut nothing.
+            rewind("p4"),
+            rewind("late"),
+            rewind("unknown"),
+        ]);
+        assert_eq!(removed(&events), ["t3", "t4"]);
+
+        events.push(rewind("p6"));
+        assert_eq!(removed(&events), ["t3", "t4", "t6"]);
+
+        // A steer names its own turn, wherever it was written.
+        events.push(rewind("s2"));
+        assert_eq!(removed(&events), ["t2", "t3", "t4", "t5", "t6"]);
     }
 
     /// The lifecycle events of one turn with `tools` tool calls.

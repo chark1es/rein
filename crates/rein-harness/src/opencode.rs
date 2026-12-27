@@ -44,7 +44,8 @@
 //! `remote` config whose `Authorization: Bearer` comes from the
 //! `REIN_MCP_AUTH_TOKEN` entry of [`SessionSpec::env_overrides`] (ADR-006).
 //! Nothing is written to the user's config; the server loses the entry when
-//! the session shuts down.
+//! the session shuts down. A hub that failed or went away is connected again
+//! at the start and before a prompt (`hub`).
 //!
 //! # Approvals
 //!
@@ -66,7 +67,7 @@
 //! `SIGKILL`s the group.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -88,6 +89,7 @@ use crate::{
 };
 
 mod forms;
+mod hub;
 #[cfg(test)]
 mod instructions_tests;
 mod limit;
@@ -181,7 +183,6 @@ const LOCKED_RETRY: Duration = Duration::from_millis(250);
 const SUBSCRIBE_WAIT: Duration = Duration::from_secs(10);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const KILL_GRACE: Duration = Duration::from_secs(2);
-const MCP_SETTLE: Duration = Duration::from_secs(5);
 const DIAGNOSTIC_CHARS: usize = 400;
 
 /// Environment a nested OpenCode must not inherit.
@@ -428,6 +429,7 @@ impl Harness for OpenCodeHarness {
             );
         }
 
+        let hub = hub::Hub::new(&http, &base_url, &password, &spec);
         let supervisor = spawn_supervisor(child, shutting_down.clone(), events_tx.clone());
         // Best effort, in the background: the catalogue names each model's
         // context window, which a step's usage does not.
@@ -456,6 +458,7 @@ impl Harness for OpenCodeHarness {
             stderr: stderr_ring,
             shutting_down,
             interrupt_requested: Arc::new(AtomicBool::new(false)),
+            stops: Arc::default(),
             first_attachments: spec.attachments.clone(),
             first_send: true,
             closed: false,
@@ -466,6 +469,8 @@ impl Harness for OpenCodeHarness {
             channel_applied,
             rules,
             runtime_mode: spec.runtime_mode,
+            hub,
+            hub_loss_told: false,
         }))
     }
 }
@@ -491,6 +496,9 @@ pub struct OpenCodeSession {
     /// A Stop since the last prompt began. Its request can overtake the
     /// prompt's, on another connection, and then finds nothing to stop.
     interrupt_requested: Arc<AtomicBool>,
+    /// How many Stops were pressed. `interrupt_requested` stays set until the
+    /// next prompt, so it cannot tell a new Stop from an earlier one.
+    stops: Arc<AtomicU64>,
     first_attachments: Vec<AttachmentRef>,
     first_send: bool,
     closed: bool,
@@ -505,6 +513,10 @@ pub struct OpenCodeSession {
     rules: Arc<permissions::SessionRules>,
     /// The mode whose rules the session has now.
     runtime_mode: RuntimeMode,
+    /// rein's MCP hub, when the session has one.
+    hub: Option<hub::Hub>,
+    /// The person was told that the hub is lost, and it has not come back.
+    hub_loss_told: bool,
 }
 
 impl OpenCodeSession {
@@ -613,6 +625,50 @@ impl OpenCodeSession {
         }
     }
 
+    /// Brings rein's MCP hub back before a prompt when OpenCode lost it.
+    ///
+    /// The prompt goes out either way, as it did before the hub was looked at.
+    /// When the hub is gone for good the person is told once. A Stop ends the
+    /// wait.
+    async fn check_hub(&mut self) {
+        let Some(hub) = &self.hub else { return };
+        // A turn or a subagent that still runs may be in a call to the hub,
+        // which connecting again would end.
+        let running = lock(&self.parser).turn_probe().is_some();
+        let delegating = !lock(&self.subagents).live_children().is_empty();
+        if running || delegating {
+            return;
+        }
+        let state = tokio::select! {
+            state = hub.check() => state,
+            () = stop_requested(&self.interrupt_requested) => return,
+        };
+        match state {
+            hub::HubState::Connected => self.hub_loss_told = false,
+            hub::HubState::Down { message, retry } if !self.hub_loss_told => {
+                let next = if retry {
+                    "; rein tries again before the next message"
+                } else {
+                    ""
+                };
+                let notice = HarnessEvent::Notice {
+                    message: format!(
+                        "OpenCode lost its connection to rein's tools and could not get it back ({}). \
+                         It works without them for now{next}.",
+                        truncate(message.trim(), DIAGNOSTIC_CHARS)
+                    ),
+                };
+                // Never waits: the daemon may hold what drains the channel.
+                self.hub_loss_told = self
+                    .completion
+                    .as_ref()
+                    .and_then(|tx| tx.upgrade())
+                    .is_some_and(|tx| tx.try_send(notice).is_ok());
+            }
+            hub::HubState::Down { .. } | hub::HubState::Settling | hub::HubState::Missing => {}
+        }
+    }
+
     fn ensure_open(&self) -> Result<(), HarnessError> {
         if self.closed || self.shutting_down.load(Ordering::SeqCst) {
             return Err(HarnessError::Transport {
@@ -700,7 +756,8 @@ impl HarnessSession for OpenCodeSession {
                 message: "OpenCode session ended".into(),
             })?;
         let id = format!("msg_rein_{}", rein_protocol::QueuedMessageId::new_uuid_v7());
-        let (text, files) = build_prompt(&input.text, &input.attachments);
+        let stops = self.stops.load(Ordering::SeqCst);
+        let (text, files) = prompt_parts(input.text, input.attachments).await?;
         let mut body = json!({"text":text,"delivery":"steer","id":id});
         if !files.is_empty() {
             body["files"] = Value::Array(files);
@@ -711,6 +768,14 @@ impl HarnessSession for OpenCodeSession {
                 return Err(HarnessError::NotSent {
                     harness: self.kind,
                     message: "OpenCode already ended the turn".into(),
+                });
+            }
+            // A Stop pressed while the images were read is ahead of this
+            // steer: sent now, OpenCode could run it as new work.
+            if self.stops.load(Ordering::SeqCst) != stops {
+                return Err(HarnessError::NotSent {
+                    harness: self.kind,
+                    message: "the turn was stopped".into(),
                 });
             }
             // Registered before the POST: the SSE receipt can precede its
@@ -846,10 +911,22 @@ impl HarnessSession for OpenCodeSession {
         if self.first_send {
             attachments.extend(self.first_attachments.iter().cloned());
         }
-        let (text, files) = build_prompt(&input.text, &attachments);
+        let (text, files) = prompt_parts(input.text, attachments).await?;
         let mut body = json!({ "text": text });
         if !files.is_empty() {
             body["files"] = Value::Array(files);
+        }
+        self.check_hub().await;
+
+        // Stop can run on its own connection while we decode images or wait
+        // for tools. Its interrupt found no execution, so don't start one.
+        // Once the POST starts, settle_early_stop handles the opposite race.
+        if self.interrupt_requested.load(Ordering::SeqCst) {
+            self.first_send = false;
+            return Err(HarnessError::NotSent {
+                harness: self.kind,
+                message: "the turn was stopped before its prompt was written".into(),
+            });
         }
 
         // The turn opens before the POST: its events can arrive before the
@@ -879,6 +956,7 @@ impl HarnessSession for OpenCodeSession {
         let parser = self.parser.clone();
         let completion = self.completion.clone();
         let interrupt_requested = self.interrupt_requested.clone();
+        let stops = self.stops.clone();
         Some(crate::InterruptHandle::new(move || {
             let http = http.clone();
             let password = password.clone();
@@ -886,8 +964,10 @@ impl HarnessSession for OpenCodeSession {
             let parser = parser.clone();
             let completion = completion.as_ref().and_then(|tx| tx.upgrade());
             let interrupt_requested = interrupt_requested.clone();
+            let stops = stops.clone();
             async move {
                 interrupt_requested.store(true, Ordering::SeqCst);
+                stops.fetch_add(1, Ordering::SeqCst);
                 // The execution already ended and only an unread steer held
                 // its end: a Stop declines the steer and settles the turn.
                 let released = {
@@ -1259,7 +1339,10 @@ fn own_config_content(spec: &SessionSpec) -> String {
 ///
 /// Images become `file://` parts, which OpenCode reads and inlines on the
 /// server; every other attachment degrades to a path line in the prompt so it
-/// is never silently dropped (ADR-008).
+/// is never silently dropped (ADR-008). So does an image that does not decode:
+/// OpenCode refuses the whole prompt over one.
+///
+/// Blocking: it decodes the images, so an async caller uses [`prompt_parts`].
 pub fn build_prompt(text: &str, attachments: &[AttachmentRef]) -> (String, Vec<Value>) {
     let mut text = text.to_string();
     let mut files = Vec::new();
@@ -1274,9 +1357,13 @@ pub fn build_prompt(text: &str, attachments: &[AttachmentRef]) -> (String, Vec<V
         // OpenCode reads a `file://` part on the server, so images ride that
         // channel when the file is local. Everything else degrades to a path
         // mention, matching the ADR-008 matrix.
-        if attachments::strategy(HarnessKind::Opencode, class) == AttachmentDelivery::FileUrl
-            && attachment.path.is_file()
-            && let Ok(url) = reqwest::Url::from_file_path(&attachment.path)
+        let url = (attachments::strategy(HarnessKind::Opencode, class)
+            == AttachmentDelivery::FileUrl
+            && attachment.path.is_file())
+        .then(|| reqwest::Url::from_file_path(&attachment.path).ok())
+        .flatten();
+        if let Some(url) = &url
+            && image_decodes(&attachment.path)
         {
             let uri = url.as_str().to_string();
             files.push(json!({
@@ -1288,8 +1375,49 @@ pub fn build_prompt(text: &str, attachments: &[AttachmentRef]) -> (String, Vec<V
         }
         text.push('\n');
         text.push_str(&attachments::path_line(attachment));
+        if url.is_some() {
+            text.push(' ');
+            text.push_str(IMAGE_LEFT_OUT);
+        }
     }
     (text, files)
+}
+
+/// What the agent reads beside the path of an image it was not given. rein's
+/// decoder also turns down an image over its memory budget.
+const IMAGE_LEFT_OUT: &str =
+    "[The image itself was left out: it is damaged, or too large for rein to check.]";
+
+/// Whether an image file holds one of the formats a model reads and decodes.
+fn image_decodes(path: &Path) -> bool {
+    use image::ImageFormat;
+    // One decode at a time, as each may hold hundreds of megabytes.
+    static DECODING: Mutex<()> = Mutex::new(());
+    let _turn = lock(&DECODING);
+    crate::image_decode::decode(path).is_some_and(|image| {
+        matches!(
+            image.format,
+            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+        )
+    })
+}
+
+/// [`build_prompt`], off the async workers while it decodes images.
+async fn prompt_parts(
+    text: String,
+    attachments: Vec<AttachmentRef>,
+) -> Result<(String, Vec<Value>), HarnessError> {
+    attachments::build_off_thread(HarnessKind::Opencode, attachments, move |attachments| {
+        Ok(build_prompt(&text, attachments))
+    })
+    .await
+}
+
+/// Waits until a Stop was pressed.
+async fn stop_requested(requested: &AtomicBool) {
+    while !requested.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// How much a mode's rules let through, to tell a narrowing switch.
@@ -1683,22 +1811,8 @@ async fn handshake(
         ensure_success(response, "model selection", kind).await?;
     }
 
-    if let Some(payload) = mcp_payload(spec) {
-        let directory = spec.workspace.to_string_lossy().to_string();
-        let response = http
-            .put(format!("{base_url}/api/experimental/mcp/rein"))
-            .query(&[("location[directory]", directory.as_str())])
-            .basic_auth("opencode", Some(password))
-            .timeout(REQUEST_TIMEOUT)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|error| HarnessError::Transport {
-                harness: kind,
-                message: format!("opencode MCP injection failed: {error}"),
-            })?;
-        ensure_success(response, "MCP injection", kind).await?;
-        wait_for_mcp(http, base_url, password, &directory).await?;
+    if let Some(hub) = hub::Hub::new(http, base_url, password, spec) {
+        hub.open().await?;
     }
 
     let Some(block) = channel else {
@@ -1847,59 +1961,6 @@ async fn read_model_windows(
     let windows = protocol::model_windows(&value);
     if !windows.is_empty() {
         lock(&parser).set_model_windows(windows);
-    }
-}
-
-async fn wait_for_mcp(
-    http: &reqwest::Client,
-    base_url: &str,
-    password: &str,
-    directory: &str,
-) -> Result<(), HarnessError> {
-    let kind = HarnessKind::Opencode;
-    let deadline = tokio::time::Instant::now() + MCP_SETTLE;
-    loop {
-        let response = http
-            .get(format!("{base_url}/api/mcp"))
-            .query(&[("location[directory]", directory)])
-            .basic_auth("opencode", Some(password))
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HarnessError::Transport {
-                harness: kind,
-                message: format!("opencode MCP status failed: {error}"),
-            })?;
-        let value = ensure_success(response, "MCP status", kind).await?;
-        let value: Value = value.json().await.map_err(|error| HarnessError::Protocol {
-            harness: kind,
-            message: format!("opencode MCP status returned invalid JSON: {error}"),
-        })?;
-        if let Some(servers) = value["data"].as_array() {
-            if let Some(server) = servers.iter().find(|server| server["name"] == "rein") {
-                match server["status"]["status"].as_str().unwrap_or_default() {
-                    "connected" => return Ok(()),
-                    "failed" | "needs_auth" => {
-                        let message = server["status"]["error"]
-                            .as_str()
-                            .unwrap_or("the rein MCP hub did not connect");
-                        return Err(HarnessError::Protocol {
-                            harness: kind,
-                            message: format!("opencode MCP injection failed: {message}"),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            tracing::warn!(
-                target: "rein_harness::opencode",
-                "rein MCP server did not report connected before the settle deadline"
-            );
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -2661,6 +2722,7 @@ mod tests {
             stderr: StderrRing::new(),
             shutting_down: Arc::new(AtomicBool::new(false)),
             interrupt_requested: Arc::new(AtomicBool::new(false)),
+            stops: Arc::default(),
             first_attachments: Vec::new(),
             first_send: true,
             closed: false,
@@ -2669,6 +2731,8 @@ mod tests {
             entry_refresh_off: false,
             rules: Arc::new(rules),
             runtime_mode: RuntimeMode::ApprovalRequired,
+            hub: None,
+            hub_loss_told: false,
         }
     }
 
@@ -3928,11 +3992,183 @@ mod tests {
         );
     }
 
+    fn write_png(path: &Path) {
+        image::DynamicImage::new_rgb8(8, 8)
+            .save_with_format(path, image::ImageFormat::Png)
+            .expect("write a png");
+    }
+
+    /// A whole image and one cut short, attached to one message.
+    fn whole_and_cut_images(directory: &Path) -> Vec<AttachmentRef> {
+        let whole = directory.join("whole.png");
+        write_png(&whole);
+        let bytes = std::fs::read(&whole).expect("read");
+        let cut = directory.join("cut.png");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).expect("write");
+        [cut, whole]
+            .into_iter()
+            .map(|path| AttachmentRef {
+                id: AttachmentId::from_content(path.to_string_lossy().as_bytes()),
+                path,
+                media_type: "image/png".into(),
+            })
+            .collect()
+    }
+
+    /// OpenCode refuses a whole prompt over one image it cannot decode, so
+    /// the damaged one goes by path and the rest still arrives.
+    #[test]
+    fn a_damaged_image_goes_by_path_and_the_others_still_go() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (text, files) = build_prompt("look", &whole_and_cut_images(directory.path()));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["name"], "whole.png");
+        assert!(
+            text.starts_with("look\n[Attached image \"cut.png\" is saved at: "),
+            "{text}"
+        );
+        assert!(text.ends_with(IMAGE_LEFT_OUT), "{text}");
+        assert!(!text.contains("whole.png"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_steer_leaves_a_damaged_image_out_too() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (url, server) = one_request_server().await;
+        let mut session = test_session(url);
+        let written = session
+            .steer_tagged(
+                UserInput {
+                    text: "look".into(),
+                    attachments: whole_and_cut_images(directory.path()),
+                },
+                "qm_steer",
+            )
+            .await
+            .expect("steered");
+        assert_eq!(written, crate::SteerWrite::Pending);
+        let body = server.await.expect("the request").body;
+        assert_eq!(body["files"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["files"][0]["name"], "whole.png");
+        assert!(
+            body["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("cut.png") && text.ends_with(IMAGE_LEFT_OUT)),
+            "{body}"
+        );
+    }
+
+    /// Reading images lets a Stop in before the steer is written; the steer
+    /// must not start new work after it, whether or not an earlier Stop left
+    /// its mark on the session.
+    #[tokio::test]
+    async fn a_stop_while_a_steers_images_are_read_declines_it() {
+        for stopped_earlier in [false, true] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let (url, requests) = recording_server(|_, _| (200, json!({}))).await;
+            let mut session = test_session(url);
+            session
+                .interrupt_requested
+                .store(stopped_earlier, Ordering::SeqCst);
+            let stop = session.interrupt_handle().expect("a handle");
+            let input = UserInput {
+                text: "look".into(),
+                attachments: whole_and_cut_images(directory.path()),
+            };
+            let (steered, stopped) =
+                tokio::join!(session.steer_tagged(input, "qm_steer"), stop.interrupt());
+            stopped.expect("the stop went out");
+            assert!(
+                matches!(steered, Err(HarnessError::NotSent { .. })),
+                "{steered:?}"
+            );
+            assert_eq!(asked(&requests, "/prompt"), 0);
+        }
+    }
+
+    /// A session whose hub OpenCode lists as failed, whatever rein does.
+    async fn session_without_hub() -> (
+        OpenCodeSession,
+        Arc<Mutex<Vec<CapturedRequest>>>,
+        mpsc::Sender<HarnessEvent>,
+        mpsc::Receiver<HarnessEvent>,
+    ) {
+        let (url, requests) = recording_server(|_, path| {
+            let listed = json!({ "data": [
+                { "name": "rein", "status": { "status": "failed", "error": "refused" } },
+            ] });
+            let body = if path.starts_with("/api/mcp") {
+                listed
+            } else {
+                json!({})
+            };
+            (200, body)
+        })
+        .await;
+        let mut session = test_session(url);
+        let mut spec = spec();
+        spec.mcp_endpoint = Some("http://127.0.0.1:9100/mcp".into());
+        session.hub = hub::Hub::new(&session.http, &session.base_url, "test-password", &spec);
+        let (events_tx, events_rx) = mpsc::channel(8);
+        session.completion = Some(events_tx.downgrade());
+        (session, requests, events_tx, events_rx)
+    }
+
+    fn asked(requests: &Arc<Mutex<Vec<CapturedRequest>>>, part: &str) -> usize {
+        lock(requests)
+            .iter()
+            .filter(|request| request.path.contains(part))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_prompt_preparation_prevents_the_post() {
+        let (mut session, requests, _events_tx, _events) = session_without_hub().await;
+        let stop = session.interrupt_handle().expect("a handle");
+        // The first poll starts the hub check before Stop overtakes it.
+        let (sent, stopped) = tokio::join!(biased; session.send(prompt()), stop.interrupt());
+        stopped.expect("the stop went out");
+        assert!(matches!(sent, Err(HarnessError::NotSent { .. })));
+        assert_eq!(asked(&requests, "/prompt"), 0);
+        assert!(lock(&session.parser).turn_probe().is_none());
+    }
+
+    /// A hub that stays lost never holds a prompt back or sends it twice, and
+    /// is reported once.
+    #[tokio::test]
+    async fn a_prompt_goes_out_once_without_the_hub_and_says_so_once() {
+        let (mut session, requests, _events_tx, mut events) = session_without_hub().await;
+        for sent in 1..=2 {
+            session.send(prompt()).await.expect("sent");
+            assert_eq!(asked(&requests, "/prompt"), sent);
+            assert_eq!(asked(&requests, "/mcp/rein/connect"), sent);
+            lock(&session.parser).push_value(&json!({
+                "type": "session.execution.succeeded",
+                "data": { "sessionID": "ses_test" },
+            }));
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Ok(HarnessEvent::Notice { message }) if message.contains("refused")
+        ));
+        assert!(events.try_recv().is_err(), "told once");
+    }
+
+    /// Connecting again would end a call a subagent has on the hub.
+    #[tokio::test]
+    async fn a_running_subagent_keeps_the_hubs_connection() {
+        let (mut session, requests, _events_tx, _events) = session_without_hub().await;
+        start_child(&session, "ses_child");
+        session.send(prompt()).await.expect("sent");
+        assert_eq!(asked(&requests, "/mcp"), 0);
+        assert_eq!(asked(&requests, "/prompt"), 1);
+    }
+
     #[test]
     fn images_become_file_uri_parts() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("pixel.png");
-        std::fs::write(&path, [0x89, b'P', b'N', b'G']).expect("write");
+        write_png(&path);
         let attachment = AttachmentRef {
             id: AttachmentId::from_content(b"png"),
             path,

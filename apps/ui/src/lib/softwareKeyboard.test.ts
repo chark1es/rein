@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isImeKey,
   isSoftwareKeyboardEnter,
   isSoftwareKeyboardOpen,
   isTouchPrimary,
@@ -55,5 +56,19 @@ describe("software keyboard Enter (T3 Code's rule)", () => {
     expect(isSoftwareKeyboardOpen(zoomed)).toBe(false);
     const overlay = fakeWindow({ coarse: true, virtualKeyboardHeight: 320 });
     expect(isSoftwareKeyboardOpen(overlay)).toBe(true);
+  });
+});
+
+describe("an IME's key", () => {
+  it("is told by the composition or by WebKit's keyCode 229 after it ended", () => {
+    expect(isImeKey({ isComposing: true, keyCode: 13 })).toBe(true);
+    expect(isImeKey({ isComposing: false, keyCode: 229 })).toBe(true);
+    expect(isImeKey({ isComposing: false, keyCode: 13 })).toBe(false);
+  });
+
+  it("is told from React's event too, which keeps the flag on the native one", () => {
+    expect(isImeKey({ nativeEvent: { isComposing: true }, keyCode: 13 })).toBe(true);
+    expect(isImeKey({ nativeEvent: { isComposing: false }, keyCode: 229 })).toBe(true);
+    expect(isImeKey({ nativeEvent: { isComposing: false }, keyCode: 13 })).toBe(false);
   });
 });

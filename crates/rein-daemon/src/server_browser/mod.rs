@@ -1061,6 +1061,18 @@ impl ServerBrowserService {
         id: &str,
         reply: impl FnOnce(u32) -> String,
     ) -> Result<(), Trouble> {
+        self.watch_with_reply(connection, tx, id, |stream| Outbound::Text(reply(stream)))
+            .await
+    }
+
+    /// The paired server binds the watch reply to the requesting engine.
+    pub(crate) async fn watch_with_reply(
+        &self,
+        connection: u64,
+        tx: &mpsc::Sender<Outbound>,
+        id: &str,
+        reply: impl FnOnce(u32) -> Outbound,
+    ) -> Result<(), Trouble> {
         let tab = self.tab(id)?;
         if self.viewers.open(connection, tx, &tab, reply).await {
             Ok(())
@@ -1081,9 +1093,14 @@ impl ServerBrowserService {
         self.viewers.drew(connection, stream, seq);
     }
 
+    /// A new client has no listeners for the previous client's stills.
+    pub(crate) fn end_watches(&self, connection: u64) {
+        self.viewers.forget(connection);
+    }
+
     /// `connection` closed.
     pub fn forget(&self, connection: u64) {
-        self.viewers.forget(connection);
+        self.end_watches(connection);
         lock(&self.inputs).remove(&connection);
     }
 

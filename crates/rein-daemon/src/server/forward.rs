@@ -293,8 +293,9 @@ pub(super) async fn forward_loop<T, F>(
 }
 
 fn overflow(context: &ForwardContext) {
-    context.overflowed.store(true, Ordering::Relaxed);
-    context.notify.notify_waiters();
+    // There is one writer. Keep the wake if it is between select calls.
+    context.overflowed.store(true, Ordering::Release);
+    context.notify.notify_one();
 }
 
 /// Maps and serializes one item; `None` drops it.
@@ -366,15 +367,9 @@ async fn deliver(
         if prepared.watermark && !watermarks.due(now) {
             return Step::Continue;
         }
-        context.last_seq.fetch_max(seq, Ordering::Relaxed);
     }
-    match context.tx.try_send(Outbound::Text(prepared.text)) {
-        Ok(()) => {
-            if prepared.watermark {
-                watermarks.last = Some(now);
-            }
-            Step::Continue
-        }
+    let queued = match context.tx.try_send(Outbound::Text(prepared.text)) {
+        Ok(()) => Step::Continue,
         Err(mpsc::error::TrySendError::Full(message)) => match config.full {
             FullPolicy::Disconnect => {
                 tracing::warn!("client outbound queue is full; dropping the connection");
@@ -387,7 +382,16 @@ async fn deliver(
             },
         },
         Err(mpsc::error::TrySendError::Closed(_)) => Step::Stop,
+    };
+    if matches!(queued, Step::Continue) {
+        if let Some(seq) = prepared.advance_to {
+            context.last_seq.fetch_max(seq, Ordering::Relaxed);
+        }
+        if prepared.watermark {
+            watermarks.last = Some(now);
+        }
     }
+    queued
 }
 
 #[cfg(test)]
@@ -422,6 +426,23 @@ mod tests {
             count += 1;
         }
         count
+    }
+
+    #[tokio::test]
+    async fn overflow_wakes_a_late_writer_without_advancing_the_cursor() {
+        let (tx, _rx) = mpsc::channel(1);
+        tx.send(Outbound::Text("queued".into())).await.unwrap();
+        let context = context(tx, 10);
+        let step = deliver(
+            prepared(ForwardFrame::watermark(11)),
+            &context,
+            &ForwardConfig::JOURNAL,
+            &mut WatermarkPace::default(),
+        )
+        .await;
+        assert!(matches!(step, Step::Stop));
+        assert_eq!(context.last_seq.load(Ordering::Relaxed), 10);
+        assert!(futures::FutureExt::now_or_never(context.notify.notified()).is_some());
     }
 
     /// ADR-114: the watermark window is timed from a watermark that went out.

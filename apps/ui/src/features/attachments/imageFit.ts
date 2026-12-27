@@ -44,9 +44,11 @@ const BY_EXTENSION: Record<string, string> = {
  * may move.
  */
 export function imagePlan(file: Pick<File, "name" | "type">, phone: boolean): ImagePlan | null {
-  // Browsers that do not know HEIC leave its type empty.
+  // What does not know HEIC leaves its type empty, or calls it plain bytes
+  // (Android's document picker, a native dialog): the name says what it is.
   const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
-  switch (file.type.toLowerCase() || BY_EXTENSION[extension]) {
+  const type = file.type.toLowerCase();
+  switch (type === "" || type === "application/octet-stream" ? BY_EXTENSION[extension] : type) {
     case "image/heic":
     case "image/heif":
     case "image/avif":

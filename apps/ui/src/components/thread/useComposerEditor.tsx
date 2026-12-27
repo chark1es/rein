@@ -201,7 +201,7 @@ export type ComposerEditorOptions = {
   inputRef: MutableRefObject<HTMLTextAreaElement | null>;
   /** Prompts sent before, oldest first, for ArrowUp. */
   prompts: () => readonly string[];
-  /** Menus, paste-to-file and chips need a live daemon. */
+  /** Menus and chips need a live daemon; files go by `attachments.accepts`. */
   menusEnabled: boolean;
   isPhone: boolean;
   listId: string;
@@ -223,7 +223,14 @@ export type ComposerEditorOptions = {
    */
   storedReferences?: () => readonly ComposerReference[];
   onReferencesChange: (next: ComposerReference[]) => void;
-  attachments: { addFiles: (files: File[]) => void; addPastedText: (text: string) => boolean };
+  attachments: {
+    addFiles: (files: File[]) => void;
+    addPastedText: (text: string) => boolean;
+    /** Whether files can be added now; `menusEnabled` unless given. */
+    accepts?: boolean;
+    /** Says why a pasted file was not added. */
+    refuseFiles?: () => void;
+  };
   /** Editing a queued message: Enter saves whatever the setting says. */
   enterAlwaysSends?: boolean;
   onSubmit: (opposite: boolean) => void;
@@ -698,15 +705,21 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       syncMenu(event.currentTarget.value, event.currentTarget.selectionStart);
     },
     onPaste: (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-      if (!latest.current.menusEnabled) return;
+      const { attachments, menusEnabled } = latest.current;
       const files = Array.from(event.clipboardData.files);
       const pasted = event.clipboardData.getData("text/plain");
       const html = files.length > 0 ? event.clipboardData.getData("text/html") : "";
       if (pasteAttachesFiles({ files, text: pasted, html })) {
-        event.preventDefault();
-        latest.current.attachments.addFiles(files);
+        if (attachments.accepts ?? menusEnabled) {
+          event.preventDefault();
+          attachments.addFiles(files);
+        } else {
+          // Text copied beside the files still lands in the box.
+          attachments.refuseFiles?.();
+        }
         return;
       }
+      if (!menusEnabled) return;
       // A rein thread link becomes a chip instead of a URL in the prompt.
       const state = getState();
       const linked = threadIdFromLink(pasted, (id) => id in state.threads);
@@ -725,7 +738,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
           return;
         }
       }
-      if (latest.current.attachments.addPastedText(pasted)) event.preventDefault();
+      if (attachments.addPastedText(pasted)) event.preventDefault();
     },
     onKeyDown,
   };

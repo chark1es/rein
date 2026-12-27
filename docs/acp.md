@@ -86,8 +86,8 @@ protocol gets:
 - `session/load` resume when the agent advertises `loadSession`/`sessionCapabilities.load`, and
   `session/resume` when it advertises only `sessionCapabilities.resume` (resume reattaches without
   replaying history); when it advertises neither, a restart starts a fresh session and replaces the
-  stored id rather than failing the thread. An agent that answers the load or resume with an error
-  (other than "authentication required") no longer has that conversation: rein continues the same
+  stored id rather than failing the thread. A sign-in request or typed quota refusal keeps
+  the conversation. For other JSON-RPC error replies to load or resume, rein continues the
   message on a fresh session with the thread's history and says so
   ([provider-switch.md](provider-switch.md#when-the-saved-conversation-is-gone));
 - the models and modes the agent advertises, whether in `session/new`'s legacy `models`/`modes`
@@ -147,6 +147,34 @@ arrival order, so a permission request that arrived before an update is not over
 never arrives before the words read ahead of it. A turn's settlement also keeps its place behind the
 updates already read.
 
+A resumed session can still report the exact selected model as current after it disappears from
+the picker. That id is accepted for this resume only. The latest advertised slash commands are
+retained during load and between prompts. Attachment links use escaped file URIs.
+
+When an agent announces a wider or unknown mode, rein tries to restore the chosen level and
+stops an active turn if that fails. This includes changes reported in a model or reasoning
+effort reply. Antigravity can report its mode through either ACP interface even when rein
+uses its legacy catalogue to change it. Equivalent spellings of a level count as confirmation.
+If an option write returns the old value, rein waits up to 250 ms for a newer confirmation.
+
+Approval to change mode applies only to later frames of the same prompt and session.
+A generic approval can leave Plan. Full access requires an explicit choice unless it is
+the only supported exit from Plan, as on Cursor CLI. With Copilot and Kiro, a change of
+persona grants no change to the separate permission option. A stop for an unexpected
+permission change cannot schedule a quota resume.
+
+If an agent initially lists no modes, rein can use a list that arrives later. Without a
+way to restore the chosen level, a new wider or unknown mode stops the turn. A known
+wider starting mode is refused. An unfamiliar initial name with no catalogue is still
+accepted for Approval required on a generic agent. For fx a change requires a new
+process. All these checks depend on the agent reporting changes and cannot undo an
+action it took before reporting one.
+
+A typed quota refusal (`-32003`) keeps the conversation and enters the existing limit policy.
+Only a future reset timestamp with a time zone can schedule a resume. A short text reason can
+appear alongside an RPC failure. Structured payloads are excluded. When Copilot reports one
+of its known lost-session errors, a later prompt uses a new process.
+
 The new-thread and composer mode pickers only offer a choice rein can map onto an advertised mode id.
 The mapping is the daemon's: Approval required → `default`, `ask`, `manual` or `supervised`;
 Auto-accept edits → `accept-edits`, `acceptEdits` or `accept_edits`; Plan → `plan`, `read-only` or
@@ -177,8 +205,9 @@ A plan an agent publishes is shown in the turn as a quiet checklist: each step w
 pending, in progress or done. The newest plan replaces the previous one for that turn.
 
 What rein cannot normalize stays the agent's own business: its sign-in flow, sandbox, model names,
-configuration files and any vendor-specific extensions. Antigravity keeps its own fallback
-transport, login behaviour and usage-limit parsing; a generic agent gets none of those.
+configuration files and any vendor-specific extensions. All ACP agents can report a quota
+refusal with code `-32003`. Antigravity also recognises limits from its own wording and
+keeps its own fallback transport and login behaviour.
 
 ### Antigravity failures
 

@@ -3619,6 +3619,28 @@ dl.q-tool-io-in {
 .q-ask-q-in {
   height: 32px;
 }
+/* A question's answer grows with its lines, then scrolls. Browsers without
+   `field-sizing` get the height from AnswerField. */
+textarea.q-ask-q-in {
+  display: block;
+  flex: none;
+  field-sizing: content;
+  height: auto;
+  min-height: 32px;
+  max-height: min(160px, 30dvh);
+  padding: 6px 10px;
+  line-height: 20px;
+  resize: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+@media (max-width: 639px) {
+  textarea.q-ask-q-in {
+    min-height: 44px;
+    padding: 11px 12px;
+    line-height: 22px;
+  }
+}
 .q-ask-plan {
   margin-top: 12px;
   padding: 10px 14px;

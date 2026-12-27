@@ -105,6 +105,17 @@ export type FileDropOptions = {
   wslDistro?: string | null | undefined;
   /** Called with translated (and space-quoted) paths when a folder or path URI is dropped for WSL. */
   onDropPaths?: ((paths: string[]) => void) | undefined;
+  /**
+   * Whether files can be attached; `enabled` unless given. Dropped WSL paths
+   * are text, so they need only `enabled`.
+   */
+  acceptsFiles?: boolean | undefined;
+  /**
+   * Called when files are dropped that cannot be attached, to say why. With
+   * it, such a drag is claimed, so the drop arrives here instead of opening
+   * the file in the window.
+   */
+  onRefused?: (() => void) | undefined;
 };
 
 export function useFileDrop(
@@ -115,9 +126,16 @@ export function useFileDrop(
   const [dragging, setDragging] = useState(false);
   const wslDistro = options.wslDistro ?? null;
   const isWsl = Boolean(wslDistro);
+  const takesFiles = enabled && (options.acceptsFiles ?? true);
+  const claimsFiles = takesFiles || options.onRefused !== undefined;
 
-  const addFilesRef = useRef(addFiles);
-  addFilesRef.current = addFiles;
+  /** Attaches dropped files, or says why not. */
+  const receiveFiles = (files: File[]) => {
+    if (takesFiles) addFiles(files);
+    else options.onRefused?.();
+  };
+  const receiveFilesRef = useRef(receiveFiles);
+  receiveFilesRef.current = receiveFiles;
   const onDropPathsRef = useRef(options.onDropPaths);
   onDropPathsRef.current = options.onDropPaths;
   const dropId = useId();
@@ -130,7 +148,7 @@ export function useFileDrop(
         onDropPathsRef.current?.(
           paths.map((path) => formatDroppedPath(translateWindowsPathForWsl(path, wslDistro))),
         ),
-      (files) => addFilesRef.current(files),
+      (files) => receiveFilesRef.current(files),
     );
     pending.current = drops;
     const stop = registerNativeDropTarget(dropId, (entries) => {
@@ -153,12 +171,14 @@ export function useFileDrop(
   const handlers = {
     "data-wsl-drop": isWsl && enabled && acceptsPaths ? dropId : undefined,
     onDragEnter: (event: DragEvent<HTMLElement>) => {
-      if (!enabled) return;
       if (carriesFiles(event)) {
+        if (!claimsFiles) return;
         event.preventDefault();
-        setDragging(true);
+        // The overlay invites a drop: only where it would attach.
+        if (takesFiles) setDragging(true);
         return;
       }
+      if (!enabled) return;
       if (
         isWsl &&
         options.onDropPaths &&
@@ -170,12 +190,13 @@ export function useFileDrop(
       }
     },
     onDragOver: (event: DragEvent<HTMLElement>) => {
-      if (!enabled) return;
       if (carriesFiles(event)) {
+        if (!claimsFiles) return;
         event.preventDefault();
         event.dataTransfer.dropEffect = "copy";
         return;
       }
+      if (!enabled) return;
       // For WSL hosts, claim URI-only drags even over the composer textarea
       // (so Chromium/WebView2 always delivers `drop` for `file://` URIs while
       // leaving `text/plain` + `text/uri-list` web-link/prose drags natively
@@ -203,15 +224,17 @@ export function useFileDrop(
         if (!carriesFiles(event)) return;
         // A file dropped here never opens in the window, even while attaching is off.
         event.preventDefault();
-        if (!enabled) return;
         const files = Array.from(event.dataTransfer.files);
-        if (files.length > 0) addFiles(files);
+        if (files.length > 0) receiveFiles(files);
         return;
       }
 
       if (carriesFiles(event)) {
         event.preventDefault();
-        if (!enabled) return;
+        if (!enabled) {
+          options.onRefused?.();
+          return;
+        }
         const files = Array.from(event.dataTransfer.files);
         const droppedPaths = extractDroppedPaths(event.dataTransfer, wslDistro);
         const attached = files.filter((file) => file.size || file.type);
@@ -220,7 +243,7 @@ export function useFileDrop(
             options.onDropPaths(droppedPaths.map(formatDroppedPath));
         } else if (files.length) {
           if (pending.current) pending.current.files(files);
-          else addFiles(files);
+          else receiveFiles(files);
         }
         return;
       }

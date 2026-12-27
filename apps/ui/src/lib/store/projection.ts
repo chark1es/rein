@@ -352,7 +352,15 @@ type Draft = {
   owned: Set<StreamTurn>;
   /** The sequence of the event being folded, when known. */
   seq?: number;
+  /**
+   * Where the tool calls of this draft's own turns sit, for a batch only: one
+   * event is not worth an index. It ends with the draft.
+   */
+  toolPlaces?: Map<StreamTurn, ToolPlaces>;
 };
+
+/** Tool rows among a turn's first `scanned` items, by item id. */
+type ToolPlaces = { at: Map<string, number>; scanned: number };
 
 function startDraft(source: ThreadLog): Draft {
   return { log: source, writable: false, owned: new Set() };
@@ -474,9 +482,38 @@ function hasImportedCue(log: ThreadLog, turnId: TurnId): boolean {
   return log.turns.some((candidate) => candidate.forkTurnId === turnId && candidate.imported);
 }
 
-function upsertTool(turn: StreamTurn, toolCall: ToolCall): void {
+/**
+ * Where a tool call sits in `turn`, one of the draft's own turns, or -1.
+ *
+ * A batch reads each item once however many calls it folds. That holds
+ * because a fold only appends items to a turn or replaces one in place with a
+ * row of the same kind, and a tool row keeps its id: a place never changes,
+ * and items appended since the last look are read on the next. A single event
+ * looks from the end, where a running call almost always is.
+ */
+function toolIndex(draft: Draft, turn: StreamTurn, itemId: string): number {
+  if (!draft.toolPlaces) {
+    for (let index = turn.items.length - 1; index >= 0; index -= 1) {
+      const item = turn.items[index];
+      if (item?.kind === "tool" && item.itemId === itemId) return index;
+    }
+    return -1;
+  }
+  let places = draft.toolPlaces.get(turn);
+  if (!places) {
+    places = { at: new Map(), scanned: 0 };
+    draft.toolPlaces.set(turn, places);
+  }
+  for (; places.scanned < turn.items.length; places.scanned += 1) {
+    const item = turn.items[places.scanned];
+    if (item?.kind === "tool") places.at.set(item.itemId, places.scanned);
+  }
+  return places.at.get(itemId) ?? -1;
+}
+
+function upsertTool(draft: Draft, turn: StreamTurn, toolCall: ToolCall): void {
   const id = `tool:${toolCall.tool_call_id}`;
-  const index = turn.items.findIndex((item) => item.kind === "tool" && item.itemId === id);
+  const index = toolIndex(draft, turn, id);
   const previous = index >= 0 ? turn.items[index] : undefined;
   // A later update (ACP sends diff content on the first frame only) must not
   // wipe what an earlier one counted.
@@ -550,6 +587,7 @@ export function foldEvents(
   entries: Iterable<{ seq: number; event: Event }>,
 ): ThreadLog {
   const draft = startDraft(source);
+  draft.toolPlaces = new Map();
   for (const { seq, event } of entries) {
     if (seq <= draft.log.nextSeq) continue;
     draft.seq = seq;
@@ -636,10 +674,19 @@ export function prependEarlier(
 /** One turn read on both sides of a cut: its older copy, then what came after. */
 function joinTurn(older: StreamTurn, later: StreamTurn): StreamTurn {
   const items = [...older.items];
+  // The first place of each id, whatever its kind.
+  const places = new Map<string, number>();
+  items.forEach((item, index) => {
+    if (!places.has(item.itemId)) places.set(item.itemId, index);
+  });
   for (const item of later.items) {
-    const index = items.findIndex((candidate) => candidate.itemId === item.itemId);
-    if (index >= 0) items[index] = item;
-    else items.push(item);
+    const index = places.get(item.itemId);
+    if (index !== undefined) {
+      items[index] = item;
+    } else {
+      places.set(item.itemId, items.length);
+      items.push(item);
+    }
   }
   return {
     ...later,
@@ -872,7 +919,7 @@ function foldInto(draft: Draft, event: Event, at: string): void {
         turn.status = "completed";
       }
       if (item.kind === "tool_call") {
-        upsertTool(turn, item.tool_call);
+        upsertTool(draft, turn, item.tool_call);
       } else {
         upsertDelegated(turn, {
           kind: "delegated",
@@ -1010,14 +1057,11 @@ function foldInto(draft: Draft, event: Event, at: string): void {
       // late update for a call its settlement closed, results included; a
       // finished result landing here can only come from an older daemon.
       if (turn.status !== "running" && event.tool_call.status === "running") {
-        const shown = turn.items.find(
-          (item) => item.kind === "tool" && item.itemId === `tool:${event.tool_call.tool_call_id}`,
-        );
-        if (shown) return;
-        upsertTool(turn, { ...event.tool_call, status: "failed", completed_at: at });
+        if (toolIndex(draft, turn, `tool:${event.tool_call.tool_call_id}`) >= 0) return;
+        upsertTool(draft, turn, { ...event.tool_call, status: "failed", completed_at: at });
         return;
       }
-      upsertTool(turn, event.tool_call);
+      upsertTool(draft, turn, event.tool_call);
       return;
     }
 

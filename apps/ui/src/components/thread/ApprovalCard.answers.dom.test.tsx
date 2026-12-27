@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { subagentStore } from "@/features/subagents/subagentStore";
 import type { HostSummary, SubagentView, ThreadSummary } from "@/gen";
+import { setMultilineEnter } from "@/lib/chatSettings";
 import { approvalDrafts } from "@/lib/sideDrafts";
 import { getState, store } from "@/lib/store/appStore";
 import { type ApprovalItem, createThreadLog } from "@/lib/store/projection";
@@ -144,7 +145,7 @@ describe("an answer not sent yet (ADR-260)", () => {
   const field = () =>
     screen.getByRole("textbox", {
       name: "Answer to: Which color do you prefer?",
-    }) as HTMLInputElement;
+    }) as HTMLTextAreaElement;
   const sheet = () => (
     <PhoneApprovalSheet thread={thread} hostName="atlas" approval={question} onClose={() => {}} />
   );
@@ -184,6 +185,39 @@ describe("an answer not sent yet (ADR-260)", () => {
     expect(field().value).toBe("dark green");
   });
 
+  it("is sent once, whatever is tapped while the phone's sheet closes", () => {
+    const lone: ApprovalItem = { ...question, questions: [colorQuestion] };
+    seed(lone);
+    render(
+      <PhoneApprovalSheet thread={thread} hostName="atlas" approval={lone} onClose={() => {}} />,
+    );
+    fireEvent.change(field(), { target: { value: "dark green" } });
+    const send = screen.getByRole("button", { name: "Send answer" });
+    const skip = screen.getByRole("button", { name: "Skip" });
+    fireEvent.click(send);
+    fireEvent.click(send);
+    fireEvent.click(skip);
+    expect(respondApproval).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the chord that deletes words from the page's Deny shortcut", () => {
+    seed(question);
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const page = vi.fn();
+    window.addEventListener("keydown", page);
+    try {
+      const chord = { key: "Backspace", code: "Backspace", ctrlKey: true };
+      fireEvent.keyDown(field(), chord);
+      expect(page).toHaveBeenCalledTimes(1);
+      fireEvent.change(field(), { target: { value: "dark green" } });
+      // Not prevented either: the browser still deletes the word.
+      expect(fireEvent.keyDown(field(), chord)).toBe(true);
+      expect(page).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("keydown", page);
+    }
+  });
+
   it("is not handed back after Skip", () => {
     seed(question);
     render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
@@ -212,7 +246,142 @@ describe("an answer not sent yet (ADR-260)", () => {
   });
 });
 
+describe.each(["card", "phone sheet"])("typed words for a one-tap question, on the %s", (where) => {
+  const question: ApprovalItem = {
+    kind: "approval",
+    itemId: "approval:w1",
+    approvalId: "w1",
+    approvalKind: "question",
+    prompt: "Color: Which color do you prefer?",
+    options: [],
+    questions: [colorQuestion],
+  };
+  const show = () => {
+    seed(question);
+    render(
+      where === "card" ? (
+        <ApprovalCard threadId={thread.thread_id} shortcuts={false} />
+      ) : (
+        <PhoneApprovalSheet
+          thread={thread}
+          hostName="atlas"
+          approval={question}
+          onClose={() => {}}
+        />
+      ),
+    );
+  };
+  const field = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+  const write = (value: string) => fireEvent.change(field(), { target: { value } });
+  const send = () => screen.queryByRole("button", { name: "Send answer" });
+  const answered = (answer: string) =>
+    expect(respondApproval).toHaveBeenCalledExactlyOnceWith(
+      thread.thread_id,
+      "w1",
+      "approve",
+      JSON.stringify({ [colorQuestion.id]: answer }),
+    );
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    setMultilineEnter(false);
+    approvalDrafts.write([thread.host, thread.thread_id, "w1"], null);
+  });
+
+  it("shows Send once there are words, and sends every line of them", () => {
+    show();
+    expect(send()).toBeNull();
+    write("  \n");
+    expect(send()).toBeNull();
+    write("dark green\nor teal");
+    expect(field().value).toBe("dark green\nor teal");
+    fireEvent.click(send() as HTMLElement);
+    answered("dark green\nor teal");
+  });
+
+  it("keeps its room while it is measured, so what scrolls around it stays put", () => {
+    show();
+    const element = field();
+    const margins: string[] = [];
+    Object.defineProperty(element, "offsetHeight", { get: () => 72 });
+    Object.defineProperty(element, "scrollHeight", {
+      get: () => {
+        margins.push(element.style.marginBottom);
+        return 92;
+      },
+    });
+    write("one\ntwo\nthree");
+    expect(margins).toEqual(["72px"]);
+    expect(element.style.height).toBe("92px");
+    expect(element.style.marginBottom).toBe("");
+  });
+
+  it("still answers with one tap on a suggestion while words are typed", () => {
+    show();
+    write("dark green");
+    fireEvent.click(screen.getByRole("button", { name: /^Blue/ }));
+    answered("Blue");
+  });
+
+  it("sends on a hardware Enter; Shift+Enter adds a line", () => {
+    show();
+    write("dark green");
+    expect(fireEvent.keyDown(field(), { key: "Enter", code: "Enter", shiftKey: true })).toBe(true);
+    expect(respondApproval).not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(field(), { key: "Enter", code: "Enter" })).toBe(false);
+    answered("dark green");
+  });
+
+  it("adds a line on an on-screen keyboard's Enter", () => {
+    show();
+    write("dark green");
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(pointer: coarse)" }));
+    expect(fireEvent.keyDown(field(), { key: "Enter", code: "" })).toBe(true);
+    vi.unstubAllGlobals();
+    expect(respondApproval).not.toHaveBeenCalled();
+    fireEvent.click(send() as HTMLElement);
+    answered("dark green");
+  });
+
+  it("follows the setting where Enter adds a line and Ctrl+Enter sends", () => {
+    setMultilineEnter(true);
+    show();
+    write("dark green");
+    expect(fireEvent.keyDown(field(), { key: "Enter", code: "Enter" })).toBe(true);
+    expect(respondApproval).not.toHaveBeenCalled();
+    fireEvent.keyDown(field(), { key: "Enter", code: "Enter", ctrlKey: true });
+    answered("dark green");
+  });
+
+  it("leaves an IME's confirming Enter alone, Safari's keyCode 229 included", () => {
+    show();
+    write("にほんご");
+    fireEvent.keyDown(field(), { key: "Enter", code: "Enter", isComposing: true });
+    fireEvent.keyDown(field(), { key: "Enter", code: "Enter", isComposing: false, keyCode: 229 });
+    expect(respondApproval).not.toHaveBeenCalled();
+    expect(field().value).toBe("にほんご");
+  });
+});
+
 describe("ApprovalCard answers (ADR-156)", () => {
+  it("does not keep planning on an IME's confirming Enter", () => {
+    seed({
+      kind: "approval",
+      itemId: "approval:p2",
+      approvalId: "p2",
+      approvalKind: "plan",
+      prompt: "1. Write it.",
+      options: [],
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const field = screen.getByRole("textbox", { name: "What should change? (optional)" });
+    fireEvent.change(field, { target: { value: "もっと短く" } });
+    fireEvent.keyDown(field, { key: "Enter", code: "Enter", isComposing: false, keyCode: 229 });
+    expect(respondApproval).not.toHaveBeenCalled();
+    fireEvent.keyDown(field, { key: "Enter", code: "Enter" });
+    expect(respondApproval).toHaveBeenCalledWith(thread.thread_id, "p2", "deny", "もっと短く");
+  });
+
   it("answers a lone question with one tap on a suggestion", () => {
     seed({
       kind: "approval",

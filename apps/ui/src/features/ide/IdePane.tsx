@@ -227,7 +227,9 @@ export function IdePane() {
   const followDiffTab = session.followDiffTab;
   const followedTabRef = useRef<string | null>(null);
   useEffect(() => {
-    if (panel !== "diff" || !diffTabPath) {
+    // While the next workspace is loading, the active tab still belongs to
+    // the last one. Even identical relative paths name different files.
+    if (!sessionReady || panel !== "diff" || !diffTabPath) {
       followedTabRef.current = null;
       return;
     }
@@ -237,7 +239,7 @@ export function IdePane() {
     // file. `followDiffTab` itself skips a tab the pane is already showing,
     // and takes over a list load that would open another file.
     void followDiffTab(diffTabPath);
-  }, [panel, diffTabPath, followDiffTab]);
+  }, [sessionReady, panel, diffTabPath, followDiffTab]);
 
   useEffect(() => {
     setCursor({ line: 1, column: 1 });

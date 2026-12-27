@@ -26,7 +26,7 @@ export function AttachMenu({
   label: string;
   className: string;
   disabled: boolean;
-  /** Opens the file picker. */
+  /** Opens the file picker, or says why files cannot be added now. */
   onFiles: () => void;
   onPhoto: (files: FileList | null) => void;
   /** The button's icon. */
@@ -34,6 +34,8 @@ export function AttachMenu({
 }) {
   const { t } = useTranslation("composer");
   const camera = useRef<HTMLInputElement | null>(null);
+  /** Who asked for the photo: another thread may be on screen once it is taken. */
+  const asked = useRef(onPhoto);
   return (
     <>
       <Menu>
@@ -46,7 +48,15 @@ export function AttachMenu({
           </MenuItem>
           <MenuItem
             icon={<CameraIcon strokeWidth={1.5} aria-hidden />}
-            onSelect={() => camera.current?.click()}
+            // The menu can still be open when attaching ends under it.
+            onSelect={() => {
+              if (disabled) {
+                onFiles();
+                return;
+              }
+              asked.current = onPhoto;
+              camera.current?.click();
+            }}
           >
             {t("attach.takePhoto")}
           </MenuItem>
@@ -61,7 +71,7 @@ export function AttachMenu({
         className="sr-only"
         tabIndex={-1}
         onChange={(event) => {
-          onPhoto(event.target.files);
+          asked.current(event.target.files);
           // The same photo name can come again.
           event.target.value = "";
         }}

@@ -5039,7 +5039,8 @@ class MockDaemon {
       }
       case "get_blob": {
         const blob = this.blobs.get(body.id);
-        if (!blob) {
+        const offset = body.range?.offset ?? 0;
+        if (!blob || offset > blob.bytes.length) {
           this.err(
             frame.id,
             "not_found",
@@ -5048,6 +5049,10 @@ class MockDaemon {
           );
           return;
         }
+        // A probe asks for zero bytes. A resumed download asks for just the
+        // missing suffix and numbers its chunks from zero again.
+        const length = body.range?.length ?? blob.bytes.length - offset;
+        const bytes = blob.bytes.subarray(offset, offset + length);
         const streamId = this.nextStream++;
         this.ok(frame.id, {
           type: "blob",
@@ -5055,13 +5060,13 @@ class MockDaemon {
             id: body.id,
             name: blob.name,
             mime: blob.mime,
-            size: blob.size,
-            offset: 0,
+            size: bytes.length,
+            offset,
             stream_id: streamId,
             thumbnail: body.thumbnail,
           },
         });
-        this.streamBlob(streamId, blob.bytes);
+        if (bytes.length > 0) this.streamBlob(streamId, bytes);
         return;
       }
       case "resolve_message_image": {
@@ -7696,7 +7701,7 @@ class MockDaemon {
   }
 
   private streamBlob(streamId: number, bytes: Uint8Array): void {
-    const chunkSize = 256 * 1024;
+    const chunkSize = 64 * 1024;
     let offset = 0;
     const send = () => {
       if (this.disposed || offset >= bytes.length) return;

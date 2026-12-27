@@ -318,10 +318,13 @@ function approvalCall(request, invocation, cwd, redact) {
   };
 }
 
-function linkedPath(uri) {
-  // Rein writes the path as it is, so a "%" in it need not be an escape.
-  const plain = uri.slice("file://".length);
-  return isAbsolute(plain) && existsSync(plain) ? plain : fileURLToPath(uri);
+/** How an attachment is named to the model: by its path when it is a file here. */
+function location(uri) {
+  try {
+    return uri.startsWith("file:") ? fileURLToPath(uri) : uri;
+  } catch {
+    return String(uri);
+  }
 }
 
 function promptMessage(blocks, takesImages) {
@@ -345,17 +348,17 @@ function promptMessage(blocks, takesImages) {
       case "resource": {
         const { uri = "file", text: body, blob, mimeType } = block.resource ?? {};
         if (typeof body === "string") {
-          text.push(`Attached file ${uri}:\n\n${body}`);
+          text.push(`Attached file ${location(uri)}:\n\n${body}`);
         } else if (typeof blob === "string" && mimeType?.startsWith("image/")) {
           image(blob, mimeType);
         } else {
-          throw new Error(`GitHub Copilot cannot read the attachment ${uri}.`);
+          throw new Error(`GitHub Copilot cannot read the attachment ${location(uri)}.`);
         }
         break;
       }
       case "resource_link":
         if (block.uri?.startsWith("file:")) {
-          const path = linkedPath(block.uri);
+          const path = fileURLToPath(block.uri);
           attachments.push({
             type: statSync(path).isDirectory() ? "directory" : "file",
             path,

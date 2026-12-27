@@ -11,6 +11,7 @@ import type {
 } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
+import { forgetIssueEdits } from "./issueEdits";
 import { JiraIssueDetail } from "./JiraIssueDetail";
 import { JiraApi, jiraIssueRow } from "./jira";
 
@@ -81,14 +82,24 @@ function issue(serviceDesk: boolean, overrides: Partial<JiraIssue> = {}): JiraIs
   };
 }
 
-function show(shown: JiraIssue, options: { fail?: string; readOnly?: boolean } = {}) {
+function show(
+  shown: JiraIssue,
+  options: { fail?: string; readOnly?: boolean; host?: string; answered?: Promise<void> } = {},
+) {
   const requests: ClientRequest[] = [];
   const api = new JiraApi(async (request): Promise<ResponseBody> => {
     requests.push(request);
     switch (request.type) {
       case "jira_get_issue":
         return { type: "jira_issue", issue: shown, read_only: options.readOnly ?? false };
+      case "jira_update_issue":
+        return {
+          type: "jira_issue",
+          issue: { ...shown, description: request.update.body ?? shown.description },
+          read_only: false,
+        };
       case "jira_comment_issue":
+        await options.answered;
         if (options.fail) throw new Error(options.fail);
         return {
           type: "jira_issue_comment_posted",
@@ -107,6 +118,7 @@ function show(shown: JiraIssue, options: { fail?: string; readOnly?: boolean } =
   });
   render(
     <JiraIssueDetail
+      host={options.host ?? "host_1"}
       row={jiraIssueRow("jira_1", shown.summary)}
       capabilities={capabilities}
       threadId={null}
@@ -123,6 +135,7 @@ function show(shown: JiraIssue, options: { fail?: string; readOnly?: boolean } =
         (request): request is Extract<ClientRequest, { type: "jira_comment_issue" }> =>
           request.type === "jira_comment_issue",
       ),
+    updates: () => requests.filter((request) => request.type === "jira_update_issue"),
   };
 }
 
@@ -134,6 +147,7 @@ const disabled = (name: string) =>
 
 afterEach(() => {
   cleanup();
+  forgetIssueEdits("jira_1");
   toast.mockReset();
 });
 
@@ -184,6 +198,95 @@ describe("Jira Service Management comments", () => {
     fireEvent.click(screen.getByRole("button", { name: "Comment" }));
     await waitFor(() => expect(sent.comments()).toHaveLength(1));
     expect(sent.comments()[0]?.visibility).toBeNull();
+  });
+});
+
+describe("text typed on a Jira issue whose page mounts afresh", () => {
+  const comment = () => screen.getByLabelText<HTMLTextAreaElement>("New comment");
+  const body = () => screen.getByLabelText<HTMLTextAreaElement>("Issue description");
+
+  it("brings a comment back without an audience, and sends nothing", async () => {
+    show(issue(true));
+    await write("Only for the team");
+    fireEvent.click(screen.getByRole("radio", { name: "Internal" }));
+    cleanup();
+
+    const sent = show(issue(true));
+    await screen.findByLabelText("New comment");
+    expect(comment().value).toBe("Only for the team");
+    for (const name of ["Internal", "Public"]) {
+      expect(screen.getByRole("radio", { name }).getAttribute("aria-checked")).toBe("false");
+    }
+    expect(disabled("Comment")).toBe(true);
+    expect(sent.comments()).toHaveLength(0);
+  });
+
+  it("shows nothing of it on another computer", async () => {
+    show(issue(true));
+    await write("Only for the team");
+    fireEvent.change(body(), { target: { value: "It smokes." } });
+    cleanup();
+
+    show(issue(true), { host: "host_2" });
+    await screen.findByLabelText("New comment");
+    expect(comment().value).toBe("");
+    expect(body().value).toBe("It burns.");
+  });
+
+  it("forgets a comment posted after the page was left, unless it was changed", async () => {
+    for (const [typedSince, left] of [
+      [null, ""],
+      ["Another one", "Another one"],
+    ] as const) {
+      let answer = () => {};
+      const answered = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      const first = show(issue(false), { answered });
+      await write("Done.");
+      fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+      await waitFor(() => expect(first.comments()).toHaveLength(1));
+      cleanup();
+
+      show(issue(false));
+      await screen.findByLabelText("New comment");
+      expect(comment().value).toBe("Done.");
+      if (typedSince !== null) await write(typedSince);
+      answer();
+      await waitFor(() => {
+        expect(comment().value).toBe(left);
+      });
+      cleanup();
+      forgetIssueEdits("jira_1");
+    }
+  });
+
+  it("saves a field that was brought back only on Save", async () => {
+    show(issue(false));
+    await screen.findByLabelText("Issue description");
+    fireEvent.change(body(), { target: { value: "It smokes." } });
+    cleanup();
+
+    const sent = show(issue(false));
+    await screen.findByText("Unsaved changes");
+    expect(body().value).toBe("It smokes.");
+    fireEvent.blur(body());
+    expect(sent.updates()).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+    expect(sent.updates()).toMatchObject([{ update: { body: "It smokes.", title: null } }]);
+    expect(body().value).toBe("It smokes.");
+  });
+
+  it("never sends a kept description Jira no longer lets us edit", async () => {
+    show(issue(false));
+    await screen.findByLabelText("Issue description");
+    fireEvent.change(body(), { target: { value: "It smokes." } });
+    cleanup();
+
+    show(issue(false, { description_editable: false }));
+    expect(await screen.findByText("It burns.")).toBeTruthy();
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
   });
 });
 

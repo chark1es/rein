@@ -58,6 +58,15 @@ impl AcpPermissions {
         matches!(self, Self::Launch { .. } | Self::Always(_))
     }
 
+    /// Whether a `current_mode_update` names the permission level. For an agent
+    /// that keeps it in an option of its own, modes are something else.
+    pub(crate) fn announced_as_mode(self) -> bool {
+        match self {
+            Self::Advertised | Self::Modes(_) | Self::Launch { .. } => true,
+            Self::Option { .. } | Self::Always(_) => false,
+        }
+    }
+
     /// The arguments that start the agent in `mode`. Empty for an agent that
     /// is told in the session, and for a level it does not have: the session
     /// start refuses that one with a reason.
@@ -84,6 +93,24 @@ impl AcpPermissions {
             }
             Self::Always(mode) => (id == mode_id_for(mode)).then_some(mode),
         }
+    }
+
+    /// Whether two native ids stand for the same level. An agent can take one
+    /// spelling and report another (`accept_edits`, `acceptEdits`).
+    pub(crate) fn same_level(self, left: &str, right: &str) -> bool {
+        left == right
+            || self
+                .runtime_mode(left)
+                .is_some_and(|level| self.runtime_mode(right) == Some(level))
+    }
+
+    /// Whether the native id may allow what `held` does not. One rein has no
+    /// name for can allow anything, and nothing allows more than Full access.
+    pub(crate) fn exceeds(self, id: &str, held: RuntimeMode) -> bool {
+        held != RuntimeMode::FullAccess
+            && self
+                .runtime_mode(id)
+                .is_none_or(|running| running.clamped_to(held) != running)
     }
 
     /// The id among `modes` that runs the agent in `mode`.
@@ -288,6 +315,23 @@ mod tests {
         assert!(session.apply_config_at(1, options));
         assert_eq!(session.mode_config_id.as_deref(), Some("autopilot"));
         assert_eq!(session.current_mode_id.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn another_spelling_is_the_same_level_and_an_unknown_one_may_allow_more() {
+        let shared = AcpPermissions::Advertised;
+        assert!(shared.same_level("accept_edits", "acceptEdits"));
+        assert!(!shared.same_level("default", "auto"));
+        // Two ids rein has no name for are not the same for that reason.
+        assert!(!shared.same_level("one", "two"));
+        assert!(shared.same_level("one", "one"));
+
+        assert!(shared.exceeds("auto", RuntimeMode::ApprovalRequired));
+        assert!(shared.exceeds("one", RuntimeMode::AutoAcceptEdits));
+        assert!(!shared.exceeds("plan", RuntimeMode::ApprovalRequired));
+        assert!(!shared.exceeds("one", RuntimeMode::FullAccess));
+        // fx's reviewed `auto` is not one of its levels.
+        assert!(LAUNCH.exceeds("auto", RuntimeMode::ApprovalRequired));
     }
 
     #[test]

@@ -9,7 +9,7 @@ import {
   SearchIcon,
   UnlinkIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { PhoneBackButton, PhoneLargeTitle } from "@/components/shell/PhoneNav";
@@ -40,17 +40,34 @@ import type {
   ForgeIssueState,
   ForgeIssueUpdate,
   ForgeRepoRef,
+  HostId,
   LinearAccount,
   LinearIssue,
   LinearProjectTeam,
+  Project,
   SavedIssueFilter,
   ThreadIssue,
 } from "@/gen";
+import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { formatList, formatNumber } from "@/lib/i18n";
-import { getClient, pushToast, useApp } from "@/lib/store/appStore";
+import type { FormDraft } from "@/lib/sideDrafts";
+import {
+  currentConnectionReady,
+  getClient,
+  onClientChange,
+  pushToast,
+  useApp,
+} from "@/lib/store/appStore";
 import { frontThreadId } from "@/lib/store/machines";
 
+import {
+  type IssueField,
+  type IssueSave,
+  type IssueText,
+  UnsavedEdits,
+  useIssueEdits,
+} from "./issueEdits";
 import { JiraIssueDetail } from "./JiraIssueDetail";
 import { JiraApi, type JiraOverview, jiraBindingLabel, jiraIssueRow } from "./jira";
 import { type IssueTarget, NewIssueDialog } from "./NewIssueDialog";
@@ -68,12 +85,12 @@ import {
   linearIssueRow,
   linearStateIsClosed,
   linearTeamLabel,
-  nameList,
   relativeIssueAge,
   type TrackerGroup,
   trackerKey,
 } from "./store";
 import { notifyThreadIssueLinks } from "./threadLinks";
+import { useReadAgain, useTrackerReads } from "./useTrackerReads";
 
 const api = () => new IssueApi((request) => getClient().request(request));
 const jiraApi = () => new JiraApi((request) => getClient().request(request));
@@ -122,6 +139,7 @@ type Source =
       kind: "forge";
       accountId: string;
       repo: ForgeRepoRef;
+      /** How many pages were read; 0 before the first. */
       page: number;
       hasMore: boolean;
     }
@@ -131,6 +149,7 @@ type Source =
       projectId: string;
       /** The team the project's issues belong to; part of the listing's identity. */
       teamId: string;
+      page: number;
       cursor: string | null;
       hasMore: boolean;
     }
@@ -140,6 +159,7 @@ type Source =
       projectId: string;
       /** The Jira project the issues belong to; part of the listing's identity. */
       jiraProjectId: string;
+      page: number;
       cursor: string | null;
       hasMore: boolean;
     };
@@ -149,13 +169,61 @@ async function readChosen(
   source: Exclude<Source, { kind: "forge" }>,
   filter: ForgeIssueFilter,
   query: string | null,
-): Promise<{ rows: IssueRow[]; nextCursor: string | null; readOnly: boolean }> {
+): Promise<{ rows: IssueRow[]; nextCursor: string | null }> {
   if (source.kind === "jira") {
     const page = await jiraApi().list(source.projectId, filter, source.cursor, query);
     return { ...page, rows: page.issues.map((issue) => jiraIssueRow(source.accountId, issue)) };
   }
   const page = await api().listLinearIssues(source.projectId, filter, source.cursor, query);
   return { ...page, rows: page.issues.map((issue) => linearIssueRow(source.accountId, issue)) };
+}
+
+/** The page of a source after those already read. */
+async function readNextPage(
+  source: Source,
+  filter: ForgeIssueFilter,
+  query: string | null,
+): Promise<{ source: Source; rows: IssueRow[] }> {
+  const page = source.page + 1;
+  if (source.kind === "forge") {
+    const result = await api().listForgeIssues(source.accountId, source.repo, filter, page, query);
+    return {
+      source: { ...source, page, hasMore: result.hasMore },
+      rows: result.issues.map((issue) => forgeIssueRow(source.accountId, issue)),
+    };
+  }
+  const result = await readChosen(source, filter, query);
+  return {
+    source: { ...source, page, cursor: result.nextCursor, hasMore: result.nextCursor !== null },
+    rows: result.rows,
+  };
+}
+
+/**
+ * A source from its first page, as many pages deep as asked. A page that
+ * fails leaves those before it, and Load more tries it again. `superseded`
+ * stops the reading: the next page would be asked of whichever computer is in
+ * front by then.
+ */
+async function readPages(
+  first: Source,
+  depth: number,
+  filter: ForgeIssueFilter,
+  query: string | null,
+  superseded: () => boolean,
+): Promise<{ source: Source; rows: IssueRow[]; error: string | null }> {
+  let source = first;
+  let rows: IssueRow[] = [];
+  try {
+    do {
+      const next = await readNextPage(source, filter, query);
+      source = next.source;
+      rows = mergeRows(rows, next.rows);
+    } while (source.hasMore && source.page < depth && !superseded());
+  } catch (cause) {
+    return { source, rows, error: issueError(cause) };
+  }
+  return { source, rows, error: null };
 }
 
 type Group = TrackerGroup & {
@@ -175,6 +243,25 @@ function mergeRows(existing: IssueRow[], incoming: IssueRow[]): IssueRow[] {
   const seen = new Set(existing.map((row) => row.key));
   return sortRows([...existing, ...incoming.filter((row) => !seen.has(row.key))]);
 }
+
+/** Whether two project lists name the same folders, so nothing is detected again. */
+function sameProjects(a: Project[], b: Project[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((project, index) => {
+      const other = b[index];
+      return (
+        other !== undefined &&
+        project.id === other.id &&
+        project.path === other.path &&
+        project.name === other.name
+      );
+    })
+  );
+}
+
+const NO_REPOS: Record<string, ForgeRepoRef> = {};
+const NO_LINKS: ReadonlySet<string> = new Set();
 
 /** Whether a filter means the same thing to every tracker currently shown. */
 function filterSupported(groups: Group[], filter: ForgeIssueFilter): boolean {
@@ -201,25 +288,52 @@ function filterSupported(groups: Group[], filter: ForgeIssueFilter): boolean {
  * its group and never replaced by remembered rows. A tracker the daemon says
  * it cannot read is not queried, and filters or actions it cannot honour are
  * not offered.
+ *
+ * Rows stay on screen while the connection drops. One the transport resumes
+ * reads nothing; after a full reconnect they are marked as refreshing until
+ * what replaces them has arrived.
  */
 export function IssuesPage() {
-  // Accounts, projects and issues are one computer's: another in front starts afresh.
+  // Accounts, projects and issues are one computer's: another in front starts
+  // afresh. So does a new client (a sign-in or a pairing may reach another
+  // daemon under the same name), and another daemon answering at the same
+  // address, which has its own host id.
   const machine = useApp((state) => state.focus);
-  return <ComputerIssues key={machine ?? ""} />;
+  const client = useSyncExternalStore(onClientChange, getClient, getClient);
+  const host = useApp((state) => state.localHostId) ?? null;
+  const [place, setPlace] = useState({ client, host, visit: 0 });
+  const replaced =
+    place.client !== client || (place.host !== null && host !== null && place.host !== host);
+  if (replaced || (host !== null && place.host !== host)) {
+    setPlace({ client, host, visit: replaced ? place.visit + 1 : place.visit });
+  }
+  return <ComputerIssues key={`${machine ?? ""}:${place.visit}`} />;
 }
 
 function ComputerIssues() {
-  const { t } = useTranslation(["issues", "common"]);
+  const { t } = useTranslation(["issues", "common", "shell"]);
   const isPhone = useIsPhone();
-  const projects = useProjects((state) => state.projects);
+  // Every handshake reads the projects again; the same list is no change.
+  const listedProjects = useProjects((state) => state.projects);
+  const [projects, setProjects] = useState(listedProjects);
+  if (projects !== listedProjects && !sameProjects(projects, listedProjects)) {
+    setProjects(listedProjects);
+  }
   const projectsLoaded = useProjects((state) => state.loaded);
   // Issue links are the front daemon's: another computer's selected row
   // (a merged-list id, ADR-134) has none here.
   const selectedThreadId = useApp((state) => frontThreadId(state.ui.selectedThreadId));
   const connection = useApp((state) => state.connection.status);
+  // Whose issues these are. A client that was just replaced leaves the last
+  // computer's host in the store until its own handshake, so what is typed is
+  // never kept under that one.
+  const host =
+    useApp((state) => (currentConnectionReady() === null ? null : state.localHostId)) ?? null;
 
   const [accounts, setAccounts] = useState<ForgeAccount[]>([]);
-  const [accountsReady, setAccountsReady] = useState(false);
+  // The read the accounts are from; 0 until one answered.
+  const [accountsSession, setAccountsSession] = useState(0);
+  const accountsReady = accountsSession > 0;
   // Whether the forge account list actually arrived. A failed load must not
   // turn into "no account matches this repository": that note is only true
   // when the list was read.
@@ -232,10 +346,13 @@ function ComputerIssues() {
   const [mappings, setMappings] = useState<LinearProjectTeam[]>([]);
   // Null when the daemon does not know Jira.
   const [jira, setJira] = useState<JiraOverview | null>(null);
-  const [repos, setRepos] = useState<Record<string, ForgeRepoRef>>({});
-  // Whether forge remotes were detected for the current project list. Until
-  // then the list shows its skeleton, not "No issues to show".
-  const [reposReady, setReposReady] = useState(false);
+  // The forge remotes found, with the project list and the read they are for.
+  const [detected, setDetected] = useState<{
+    projects: Project[];
+    session: number;
+    repos: Record<string, ForgeRepoRef>;
+  } | null>(null);
+  const repos = detected?.repos ?? NO_REPOS;
   const [hidden, setHidden] = useState<Set<string>>(() => readHidden());
   const [accountChoices, setAccountChoices] = useState<Record<string, string>>(() =>
     readProjectAccounts(),
@@ -248,6 +365,25 @@ function ComputerIssues() {
   const [savedFilters, setSavedFilters] = useState<SavedIssueFilter[] | null>(null);
   const [creating, setCreating] = useState(false);
   const [groups, setGroups] = useState<Group[]>([]);
+  // The read the groups are from; 0 until every tracker was read once.
+  const [landed, setLanded] = useState(0);
+  // The read that last put rows on screen, which may be only part of one:
+  // Linear and Jira land before the git remotes are known.
+  const [rowsSession, setRowsSession] = useState(0);
+  const { session, lost, interrupted } = useTrackerReads(connection, groups.length > 0);
+  // The rows on screen are from a connection that ended, and what replaces
+  // them has not arrived.
+  const outdated = groups.length > 0 && (lost || rowsSession !== session);
+  // An empty project list only means "no remotes to find" once it has been
+  // read (or can never be read, offline). An unread list must not count as
+  // settled, or the page commits "No issues to show" for a frame on a cold load.
+  const projectsSettled = projectsLoaded || connection === "offline";
+  // Whether forge remotes were detected for the current project list. Until
+  // then the list shows its skeleton, not "No issues to show".
+  const reposReady =
+    projects.length === 0
+      ? projectsSettled
+      : detected?.projects === projects && detected.session === session;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   // The chosen row keeps the capabilities it was opened with, so an issue
@@ -261,7 +397,10 @@ function ComputerIssues() {
   // mounted, so going back keeps the list's place and a comment draft.
   const [reading, setReading] = useState(false);
   const onIssue = isPhone && reading && selected !== null;
-  const [linked, setLinked] = useState<Set<string>>(new Set());
+  // The links read last, with the thread they are for: another thread's say
+  // nothing about the selected one.
+  const [links, setLinks] = useState<{ threadId: string; keys: ReadonlySet<string> } | null>(null);
+  const linked = links !== null && links.threadId === selectedThreadId ? links.keys : NO_LINKS;
   const [refresh, setRefresh] = useState(0);
   // Bumped whenever the query changes, so a page that arrives late for a
   // superseded search or filter is discarded instead of spliced in.
@@ -277,6 +416,9 @@ function ComputerIssues() {
   // When detection finishes, forge groups are added beside it: its rows,
   // cursors and generation stay, so a Linear "Load more" is not undone.
   const linearOnly = useRef<{ key: string; token: number; landed: boolean } | null>(null);
+  // The read the listing last started for, and what it finds on screen then.
+  const listingSession = useRef(0);
+  const shown = useLatest({ groups, landed });
 
   // Choosing the filter or search already applied is not a new query: it
   // must leave the list alone instead of blanking it with no effect to rerun.
@@ -293,7 +435,7 @@ function ComputerIssues() {
 
   // A cold deep link mounts before the socket handshake finishes.
   useEffect(() => {
-    if (connection === "connecting") return;
+    if (session === 0) return;
     let cancelled = false;
     setAccountsError(null);
     // Each discovery can fail on its own: a Linear sign-in that expired must
@@ -305,6 +447,8 @@ function ComputerIssues() {
       jiraApi().overview(),
     ]).then(([forge, linear, teams, jiraRead]) => {
       if (cancelled) return;
+      const failed = [forge, linear, teams, jiraRead].some((read) => read.status === "rejected");
+      if (failed && interrupted()) return;
       // The daemon answers this from its own files, so a refusal is an
       // older daemon that has no Jira, not a tracker that failed.
       setJira(jiraRead.status === "fulfilled" ? jiraRead.value : null);
@@ -327,16 +471,16 @@ function ComputerIssues() {
       } else {
         failures.push(issueError(teams.reason));
       }
-      setAccountsReady(true);
+      setAccountsSession(session);
       setAccountsError(failures[0] ?? null);
     });
     return () => {
       cancelled = true;
     };
-  }, [connection]);
+  }, [session, interrupted]);
 
   useEffect(() => {
-    if (connection === "connecting") return;
+    if (session === 0) return;
     let cancelled = false;
     api()
       .issueFilters()
@@ -344,26 +488,18 @@ function ComputerIssues() {
         if (!cancelled) setSavedFilters(filters);
       })
       .catch(() => {
-        if (!cancelled) setSavedFilters(null);
+        if (!cancelled && !interrupted()) setSavedFilters(null);
       });
     return () => {
       cancelled = true;
     };
-  }, [connection]);
+  }, [session, interrupted]);
 
   // Detect one forge remote per project; a project without one simply has no
   // forge group.
   useEffect(() => {
-    if (connection === "connecting") return;
-    // An empty list only means "no remotes to find" once it has been read (or
-    // can never be read, offline). An unread list must not count as settled,
-    // or the page commits "No issues to show" for a frame on a cold load.
-    if (projects.length === 0) {
-      setReposReady(projectsLoaded || connection === "offline");
-      return;
-    }
+    if (session === 0 || projects.length === 0) return;
     let cancelled = false;
-    setReposReady(false);
     void (async () => {
       const found: Record<string, ForgeRepoRef> = {};
       for (const project of projects) {
@@ -372,54 +508,67 @@ function ComputerIssues() {
           const repo = await api().detectRepo(project.path);
           if (repo) found[project.id] = repo;
         } catch {
-          // A workspace without a forge remote is not an error.
+          // A workspace without a forge remote is not an error, but a dropped
+          // connection does not say there is none.
+          if (cancelled || interrupted()) return;
         }
       }
-      if (!cancelled) {
-        setRepos(found);
-        setReposReady(true);
-      }
+      if (!cancelled) setDetected({ projects, session, repos: found });
     })();
     return () => {
       cancelled = true;
     };
-  }, [projects, projectsLoaded, connection]);
+  }, [projects, session, interrupted]);
 
   useEffect(() => {
     void refresh;
-    if (!selectedThreadId) {
-      setLinked(new Set());
-      return;
-    }
+    if (session === 0 || !selectedThreadId) return;
     let cancelled = false;
     api()
       .threadIssues(selectedThreadId)
       .then((issues: ThreadIssue[]) => {
         if (!cancelled) {
-          setLinked(new Set(issues.map((issue) => issueKey(issue.scope, issue.issue_id))));
+          setLinks({
+            threadId: selectedThreadId,
+            keys: new Set(issues.map((issue) => issueKey(issue.scope, issue.issue_id))),
+          });
         }
       })
       .catch(() => {
-        if (!cancelled) setLinked(new Set());
+        if (!cancelled && !interrupted()) setLinks(null);
       });
     return () => {
       cancelled = true;
     };
-  }, [selectedThreadId, refresh]);
+  }, [selectedThreadId, refresh, session, interrupted]);
 
   // Build the account groups from visible projects, then read page one.
   useEffect(() => {
     void refresh;
-    if (connection === "connecting") return;
+    if (session === 0) return;
+    if (listingSession.current !== session) {
+      listingSession.current = session;
+      // Everything is read again on a new connection: a page still on its way
+      // from the old one belongs to rows about to be replaced.
+      queryToken.current += 1;
+      setGeneration(queryToken.current);
+      setGroups((current) =>
+        current.some((group) => group.loading)
+          ? current.map((group) => ({ ...group, loading: false }))
+          : current,
+      );
+    }
     // Every tracker needs the projects and the accounts; only forge trackers
     // also need each project's git remote. Linear starts as soon as its own
     // inputs are read, and forge groups join when remote detection finishes.
     // Until then the page stays loading, so "No issues to show" never shows
     // early. An offline window may never get a project list (no host to ask),
     // so offline stops waiting for it and the page shows what account
-    // discovery said instead.
-    const projectsSettled = projectsLoaded || connection === "offline";
-    if (!projectsSettled || !accountsReady) {
+    // discovery said instead. Rows a full read left on screen wait for the
+    // remotes too, and are then replaced at once.
+    const onScreen = shown.current;
+    const keepsRows = onScreen.landed !== 0 && onScreen.groups.length > 0;
+    if (!projectsSettled || accountsSession !== session || (keepsRows && !reposReady)) {
       setLoading(true);
       return;
     }
@@ -449,7 +598,7 @@ function ComputerIssues() {
         kind: "forge",
         accountId: account.account_id,
         repo,
-        page: 1,
+        page: 0,
         hasMore: false,
       });
     }
@@ -465,6 +614,7 @@ function ComputerIssues() {
             accountId: mapping.account_id,
             projectId: project.id,
             teamId: mapping.team_id,
+            page: 0,
             cursor: null,
             hasMore: false,
           });
@@ -480,6 +630,7 @@ function ComputerIssues() {
           accountId: binding.account_id,
           projectId: project.id,
           jiraProjectId: binding.project.id,
+          page: 0,
           cursor: null,
           hasMore: false,
         });
@@ -491,6 +642,7 @@ function ComputerIssues() {
       filter,
       search,
       String(refresh),
+      String(session),
     ].join("\n");
     // Remote detection finishing only adds forge trackers. If the Linear-only
     // listing for the same query already landed, read just the forge sources
@@ -520,52 +672,39 @@ function ComputerIssues() {
     const token = queryToken.current;
     if (linearOnly.current) linearOnly.current.token = token;
     const fetched = addForge ? forgeSources : sources;
+    const land = () => {
+      if (linearOnly.current) linearOnly.current.landed = true;
+      setRowsSession(session);
+      if (reposReady) setLanded(session);
+      setLoading(!reposReady);
+    };
     if (fetched.length === 0) {
       if (!addForge) setGroups([]);
-      if (linearOnly.current) linearOnly.current.landed = true;
-      setLoading(!reposReady);
+      land();
       return;
     }
+    // Rows from an earlier connection are replaced by as many pages as were
+    // loaded, so the list keeps its length and its place.
+    const depths = new Map<string, number>();
+    if (onScreen.landed !== session) {
+      for (const source of onScreen.groups.flatMap((group) => group.sources)) {
+        depths.set(sourceSignatureKey(source), source.page);
+      }
+    }
+    const superseded = () => cancelled || token !== queryToken.current;
     void Promise.all(
-      fetched.map(async (source) => {
-        try {
-          if (source.kind === "forge") {
-            const result = await api().listForgeIssues(
-              source.accountId,
-              source.repo,
-              filter,
-              1,
-              search || null,
-            );
-            return {
-              source: { ...source, hasMore: result.hasMore },
-              rows: result.issues.map((issue) => forgeIssueRow(source.accountId, issue)),
-              readOnly: result.readOnly,
-              error: null as string | null,
-            };
-          }
-          const result = await readChosen(source, filter, search || null);
-          return {
-            source: {
-              ...source,
-              cursor: result.nextCursor,
-              hasMore: result.nextCursor !== null,
-            },
-            rows: result.rows,
-            readOnly: result.readOnly,
-            error: null as string | null,
-          };
-        } catch (cause) {
-          return {
-            source,
-            rows: [] as IssueRow[],
-            readOnly: true,
-            error: issueError(cause),
-          };
-        }
-      }),
+      fetched.map((source) =>
+        readPages(
+          source,
+          depths.get(sourceSignatureKey(source)) ?? 1,
+          filter,
+          search || null,
+          superseded,
+        ),
+      ),
     ).then((results) => {
-      if (cancelled || token !== queryToken.current) return;
+      if (superseded()) return;
+      if (results.some((result) => result.error !== null) && interrupted()) return;
       const byAccount = new Map<string, Group>();
       for (const result of results) {
         const kind = result.source.kind;
@@ -613,16 +752,17 @@ function ComputerIssues() {
         // Forge groups come first, as in a full read.
         addForge ? [...built, ...current.filter((group) => group.kind !== "forge")] : built,
       );
-      if (linearOnly.current) linearOnly.current.landed = true;
-      setLoading(!reposReady);
+      land();
     });
     return () => {
       cancelled = true;
     };
   }, [
-    projectsLoaded,
+    session,
+    interrupted,
+    projectsSettled,
     reposReady,
-    accountsReady,
+    accountsSession,
     accounts,
     forgeCapabilities,
     linearCapabilities,
@@ -636,7 +776,6 @@ function ComputerIssues() {
     filter,
     search,
     refresh,
-    connection,
   ]);
 
   // A filter one of the shown trackers cannot honour is not offered; if it
@@ -671,31 +810,8 @@ function ComputerIssues() {
       const additions = await Promise.all(
         active.map(async (source) => {
           try {
-            if (source.kind === "forge") {
-              const next = source.page + 1;
-              const result = await api().listForgeIssues(
-                source.accountId,
-                source.repo,
-                filter,
-                next,
-                search || null,
-              );
-              return {
-                rows: result.issues.map((issue) => forgeIssueRow(source.accountId, issue)),
-                source: { ...source, page: next, hasMore: result.hasMore } as Source,
-                error: null as string | null,
-              };
-            }
-            const result = await readChosen(source, filter, search || null);
-            return {
-              rows: result.rows,
-              source: {
-                ...source,
-                cursor: result.nextCursor,
-                hasMore: result.nextCursor !== null,
-              } as Source,
-              error: null as string | null,
-            };
+            const next = await readNextPage(source, filter, search || null);
+            return { ...next, error: null as string | null };
           } catch (cause) {
             return {
               rows: [] as IssueRow[],
@@ -708,6 +824,9 @@ function ComputerIssues() {
         }),
       );
       if (token !== queryToken.current) return;
+      // A page the connection cut off is no answer from the tracker: the rows
+      // are read again once it is back.
+      const cut = additions.some((addition) => addition.error !== null) && interrupted();
       setGroups((current) =>
         current.map((item) => {
           if (item.key !== group.key) return item;
@@ -727,13 +846,13 @@ function ComputerIssues() {
             rows,
             hasMore: sources.some((source) => source.hasMore),
             loading: false,
-            error: errors[0] ?? null,
+            error: cut ? null : (errors[0] ?? null),
             sources,
           };
         }),
       );
     },
-    [filter, search],
+    [filter, search, interrupted],
   );
 
   const toggleProject = (projectId: string) => {
@@ -1021,12 +1140,23 @@ function ComputerIssues() {
       />
 
       <div className="q-issues-body">
+        {/* Outside the list, whose aria-busy would hold the announcement, and
+            over it, so the rows keep their place. */}
+        {outdated && !onIssue ? (
+          <p className="q-issues-outdated" role="status">
+            {!lost
+              ? t("common:refreshing")
+              : connection === "offline"
+                ? t("shell:offline.offline")
+                : t("shell:offline.reconnecting")}
+          </p>
+        ) : null}
         {/* Busy only while shown rows refresh; the first load is its own
             loading region, whose announcement an aria-busy ancestor would hold. */}
         <div
           className="q-issues-list"
           hidden={onIssue}
-          aria-busy={(loading && groups.length > 0) || undefined}
+          aria-busy={((loading || outdated) && groups.length > 0) || undefined}
         >
           {loading && groups.length === 0 ? <IssueListSkeleton label={t("reading")} /> : null}
           {accountsError ? (
@@ -1115,7 +1245,7 @@ function ComputerIssues() {
                 <button
                   type="button"
                   className="q-btn ghost q-issues-more"
-                  disabled={group.loading || group.generation !== generation}
+                  disabled={group.loading || lost || group.generation !== generation}
                   onClick={() => void loadMore(group)}
                 >
                   {t("loadMore")}
@@ -1125,14 +1255,19 @@ function ComputerIssues() {
           ))}
         </div>
         <div className="q-issues-detail" hidden={isPhone && !onIssue}>
-          {selected?.row.scope.tracker === "jira" ? (
+          {selected && host === null ? (
+            <IssueDetailSkeleton label={t("detail.reading")} />
+          ) : selected && host !== null && selected.row.scope.tracker === "jira" ? (
             <JiraIssueDetail
               key={`${selected.row.key}:${selected.row.accountId}`}
+              host={host}
               row={selected.row}
               capabilities={selected.capabilities}
               threadId={threadId}
               linked={linked.has(selected.row.key)}
               fallback={<IssueDetailSkeleton label={t("detail.reading")} />}
+              session={session}
+              interrupted={interrupted}
               onChanged={() => {
                 setRefresh((value) => value + 1);
               }}
@@ -1141,16 +1276,19 @@ function ComputerIssues() {
                 if (threadId) notifyThreadIssueLinks(threadId);
               }}
             />
-          ) : selected ? (
+          ) : selected && host !== null ? (
             <IssueDetail
               // The pane stays mounted for the same issue and account, so an
               // unsaved edit survives saving another one in the pane. The
               // list is refreshed separately.
               key={`${selected.row.key}:${selected.row.accountId}`}
+              host={host}
               row={selected.row}
               capabilities={selected.capabilities}
               threadId={threadId}
               linked={linked.has(selected.row.key)}
+              session={session}
+              interrupted={interrupted}
               onChanged={() => {
                 setRefresh((value) => value + 1);
               }}
@@ -1279,17 +1417,26 @@ function assigneesText(issue: ForgeIssue): string {
 }
 
 function IssueDetail({
+  host,
   row,
   capabilities,
   threadId,
   linked,
+  session,
+  interrupted,
   onChanged,
   onLinkChange,
 }: {
+  /** The computer the issue is read from. */
+  host: HostId;
   row: IssueRow;
   capabilities: ForgeIssueCapabilities;
   threadId: string | null;
   linked: boolean;
+  /** The page's read of its trackers: a new one asks again for an issue that failed. */
+  session: number;
+  /** Whether the connection cut a failed read off (`useTrackerReads`). */
+  interrupted: () => boolean;
   onChanged: () => void;
   onLinkChange: () => void;
 }) {
@@ -1304,12 +1451,6 @@ function IssueDetail({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [moreComments, setMoreComments] = useState(false);
-  const [title, setTitle] = useState(row.title);
-  const [body, setBody] = useState("");
-  // i18n-ignore-next-line: the editable Labels field's value, split on commas when saved
-  const [labels, setLabels] = useState(row.labels.map((label) => label.name).join(", "));
-  // i18n-ignore-next-line: the editable Assignees field's value, split on commas when saved
-  const [assignees, setAssignees] = useState(row.assignees.join(", "));
   const [closeReason, setCloseReason] = useState<CloseReason>("completed");
   const [duplicateNumber, setDuplicateNumber] = useState("");
 
@@ -1319,8 +1460,29 @@ function IssueDetail({
     repo ? draftPlace(row.accountId, "issue", repo, number) : [row.accountId, "linear", row.id],
   );
   const comment = draft.read();
+  const again = useReadAgain(session, error !== null);
+  const canWrite = !readOnly && row.scope.tracker === "forge" && capabilities.write;
+  const editable: IssueField[] = canWrite ? ["title", "body"] : [];
+  if (canWrite && capabilities.labels) editable.push("labels");
+  if (canWrite && capabilities.assignees) editable.push("assignees");
+  const saved: IssueText | null = loading
+    ? null
+    : forge
+      ? {
+          title: forge.summary.title,
+          body: forge.body,
+          labels: labelsText(forge),
+          assignees: assigneesText(forge),
+        }
+      : linear
+        ? { title: linear.summary.title, body: linear.description, labels: "", assignees: "" }
+        : null;
+  const edits = useIssueEdits({ host, row, tracker: saved, editable });
+  const { savedElsewhere } = edits;
 
   useEffect(() => {
+    void again;
+    void savedElsewhere;
     let cancelled = false;
     setLoading(true);
     setError(null);
@@ -1335,14 +1497,11 @@ function IssueDetail({
           setComments(page.comments);
           setCommentsCursor(page.next_cursor);
           setReadOnly(detail.readOnly);
-          setTitle(detail.issue.summary.title);
-          setBody(detail.issue.body);
-          setLabels(labelsText(detail.issue));
-          setAssignees(assigneesText(detail.issue));
           setLoading(false);
         })
         .catch((cause: unknown) => {
           if (cancelled) return;
+          interrupted();
           setError(issueError(cause));
           setLoading(false);
         });
@@ -1354,16 +1513,11 @@ function IssueDetail({
           setLinear(issue);
           setLinearCommentsCursor(issue.comments_next_cursor);
           setReadOnly(readOnlyIssue);
-          setTitle(issue.summary.title);
-          setBody(issue.description);
-          // i18n-ignore-next-line: the editable Labels field's value, split on commas when saved
-          setLabels(issue.summary.labels.join(", "));
-          // i18n-ignore-next-line: the editable Assignees field's value, split on commas when saved
-          setAssignees(issue.summary.assignees.join(", "));
           setLoading(false);
         })
         .catch((cause: unknown) => {
           if (cancelled) return;
+          interrupted();
           setError(issueError(cause));
           setLoading(false);
         });
@@ -1371,7 +1525,7 @@ function IssueDetail({
     return () => {
       cancelled = true;
     };
-  }, [row.id, row.accountId, row.scope, repo, number]);
+  }, [row.id, row.accountId, row.scope, repo, number, again, savedElsewhere, interrupted]);
 
   const summary = forge?.summary ?? linear?.summary ?? null;
   const state: ForgeIssueState = summary
@@ -1410,7 +1564,7 @@ function IssueDetail({
     }
   };
 
-  const update = (change: Partial<ForgeIssueUpdate>) =>
+  const update = (change: Partial<ForgeIssueUpdate>, sent: FormDraft = {}) =>
     run(async () => {
       if (!repo) return;
       const result = await api().updateForgeIssue(row.accountId, repo, number, {
@@ -1427,17 +1581,12 @@ function IssueDetail({
       setReadOnly(result.readOnly);
       // A field shows what the tracker saved, unless it holds an edit this
       // change did not send, or text typed since.
-      const settle =
-        (sent: boolean, typed: string, field: (issue: ForgeIssue) => string) => (current: string) =>
-          (sent && current === typed) || current === (forge ? field(forge) : "")
-            ? field(result.issue)
-            : current;
-      setTitle(settle(change.title != null, title, (issue) => issue.summary.title));
-      setBody(settle(change.body != null, body, (issue) => issue.body));
-      setLabels(settle(change.labels != null, labels, labelsText));
-      setAssignees(settle(change.assignees != null, assignees, assigneesText));
+      edits.saved(sent);
       onChanged();
     });
+  const save = (edit: IssueSave | null) => {
+    if (edit) void update(edit.change, edit.sent);
+  };
 
   const readMoreComments = async (action: () => Promise<void>) => {
     setMoreComments(true);
@@ -1522,7 +1671,6 @@ function IssueDetail({
   const commentsFor = forge ? comments : (linear?.comments ?? []);
   const linkedPrs = forge?.linked_pull_requests ?? [];
   const linearPrs = linear?.linked_pull_requests ?? [];
-  const canWrite = !readOnly && row.scope.tracker === "forge" && capabilities.write;
   const canComment = !readOnly && capabilities.comments;
   const duplicateInvalid =
     closeReason === "duplicate" && !/^[1-9][0-9]*$/.test(duplicateNumber.trim());
@@ -1575,16 +1723,12 @@ function IssueDetail({
         <input
           className="q-issue-title-input"
           aria-label={t("detail.titleLabel")}
-          value={title}
-          onChange={(event) => setTitle(event.target.value)}
-          onBlur={() => {
-            if (title.trim() && title !== (forge?.summary.title ?? "")) {
-              void update({ title: title.trim() });
-            }
-          }}
+          value={edits.text("title")}
+          onChange={(event) => edits.type("title", event.target.value)}
+          onBlur={() => save(edits.leave("title"))}
         />
       ) : (
-        <h2>{title}</h2>
+        <h2>{saved?.title ?? row.title}</h2>
       )}
       <div className="q-issues-detail-meta">
         {summary && "author" in summary && summary.author ? <span>{summary.author}</span> : null}
@@ -1606,15 +1750,13 @@ function IssueDetail({
           className="q-issue-body-input"
           aria-label={t("detail.descriptionLabel")}
           rows={8}
-          value={body}
-          onChange={(event) => setBody(event.target.value)}
-          onBlur={() => {
-            if (body !== (forge?.body ?? "")) void update({ body });
-          }}
+          value={edits.text("body")}
+          onChange={(event) => edits.type("body", event.target.value)}
+          onBlur={() => save(edits.leave("body"))}
         />
       ) : (
         <div className="q-issue-description">
-          <ForgeMarkdown text={body || t("detail.noDescription")} />
+          <ForgeMarkdown text={saved?.body || t("detail.noDescription")} />
         </div>
       )}
       {canWrite && (capabilities.labels || capabilities.assignees) ? (
@@ -1623,15 +1765,9 @@ function IssueDetail({
             <label>
               <span>{t("detail.labels")}</span>
               <input
-                value={labels}
-                onChange={(event) => setLabels(event.target.value)}
-                onBlur={() => {
-                  const next = nameList(labels);
-                  const before = forge?.summary.labels.map((label) => label.name) ?? [];
-                  if (next.join("\u0000") !== before.join("\u0000")) {
-                    void update({ labels: next });
-                  }
-                }}
+                value={edits.text("labels")}
+                onChange={(event) => edits.type("labels", event.target.value)}
+                onBlur={() => save(edits.leave("labels"))}
                 placeholder={t("detail.labelsPlaceholder")}
               />
             </label>
@@ -1640,21 +1776,16 @@ function IssueDetail({
             <label>
               <span>{t("detail.assignees")}</span>
               <input
-                value={assignees}
-                onChange={(event) => setAssignees(event.target.value)}
-                onBlur={() => {
-                  const next = nameList(assignees);
-                  const before = forge?.summary.assignees.map((person) => person.login) ?? [];
-                  if (next.join("\u0000") !== before.join("\u0000")) {
-                    void update({ assignees: next });
-                  }
-                }}
+                value={edits.text("assignees")}
+                onChange={(event) => edits.type("assignees", event.target.value)}
+                onBlur={() => save(edits.leave("assignees"))}
                 placeholder={t("detail.assigneesPlaceholder")}
               />
             </label>
           ) : null}
         </div>
       ) : null}
+      <UnsavedEdits edits={edits} busy={busy} onSave={save} />
       {canWrite ? (
         <div className="q-issues-actions">
           {state === "open" ? (

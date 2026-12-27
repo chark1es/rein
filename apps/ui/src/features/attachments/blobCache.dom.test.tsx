@@ -18,6 +18,13 @@ await ensureNamespaces(["thread"]);
 URL.createObjectURL = vi.fn(() => `blob:${Math.random()}`);
 URL.revokeObjectURL = vi.fn();
 
+type BlobRequest = {
+  type: string;
+  id: string;
+  thumbnail: boolean;
+  range?: { offset: number } | null;
+};
+
 /**
  * A daemon that answers `get_blob` and streams each blob when the test says:
  * `send(streamId, bytes)` pushes one chunk.
@@ -25,13 +32,31 @@ URL.revokeObjectURL = vi.fn();
 function fakeDaemon() {
   const listeners = new Set<(data: ArrayBuffer) => void>();
   const asked: { id: string; thumbnail: boolean; stream: number; size: number }[] = [];
+  const statuses = new Set<(snapshot: { status: string }) => void>();
+  const ends = new Set<() => void>();
+  const seqs = new Map<number, number>();
+  let snapshot = { status: "online", error: null, nextRetryAt: null as number | null };
   let nextStream = 0;
+  const setStatus = (status: string, nextRetryAt: number | null = null) => {
+    snapshot = { ...snapshot, status, nextRetryAt };
+    for (const listener of [...statuses]) listener(snapshot);
+  };
   const client = {
+    ownsDownload: () => true,
+    getSnapshot: () => snapshot,
+    onStatus: (listener: (snapshot: { status: string }) => void) => {
+      statuses.add(listener);
+      return () => statuses.delete(listener);
+    },
+    onSessionEnd: (listener: () => void) => {
+      ends.add(listener);
+      return () => ends.delete(listener);
+    },
     onBinary: (listener: (data: ArrayBuffer) => void) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    request: vi.fn(async (request: { type: string; id: string; thumbnail: boolean }) => {
+    request: vi.fn(async (request: BlobRequest) => {
       nextStream += 1;
       const size = sizes.get(request.id) ?? 4;
       asked.push({ id: request.id, thumbnail: request.thumbnail, stream: nextStream, size });
@@ -42,7 +67,7 @@ function fakeDaemon() {
           name: "photo.png",
           mime: "image/png",
           size,
-          offset: 0,
+          offset: request.range?.offset ?? 0,
           stream_id: nextStream,
           thumbnail: request.thumbnail,
         },
@@ -51,14 +76,30 @@ function fakeDaemon() {
   };
   const sizes = new Map<string, number>();
   const send = (stream: number, bytes: Uint8Array) => {
-    const frame = encodeFrame(BinaryKind.BlobChunk, stream, 0, bytes);
+    const seq = seqs.get(stream) ?? 0;
+    seqs.set(stream, seq + 1);
+    const frame = encodeFrame(BinaryKind.BlobChunk, stream, seq, bytes);
     for (const listener of listeners) listener(frame.slice().buffer);
   };
   /** Streams every asked blob in full. */
   const finishAll = () => {
     for (const ask of asked.splice(0)) send(ask.stream, new Uint8Array(ask.size).fill(7));
   };
-  return { client: client as unknown as ReinClient, asked, send, sizes, finishAll, raw: client };
+  /** Ends the daemon connection, with a retry coming or not. */
+  const drop = (retrying: boolean) => {
+    for (const listener of [...ends]) listener();
+    setStatus(retrying ? "degraded" : "offline", retrying ? 1 : null);
+  };
+  return {
+    client: client as unknown as ReinClient,
+    asked,
+    send,
+    sizes,
+    finishAll,
+    drop,
+    back: () => setStatus("online"),
+    raw: client,
+  };
 }
 
 let daemon = fakeDaemon();
@@ -133,6 +174,52 @@ describe("useBlobUrl with the session cache", () => {
     act(() => daemon.finishAll());
     await Promise.resolve();
     expect(blobCacheStats().entries).toBe(0);
+  });
+});
+
+describe("an image whose connection dropped", () => {
+  it("shows a failed image after the connection is back, asking once", async () => {
+    const view = render(<Image id="f" />);
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    // No retry is coming, so the download gives up.
+    act(() => daemon.drop(false));
+    await waitFor(() => expect(view.getByTestId("image-f").textContent).toBe("none"));
+    expect(requests()).toBe(1);
+
+    daemon.asked.splice(0);
+    act(() => daemon.back());
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    expect(view.getByTestId("image-f").textContent).toBe("loading");
+    act(() => daemon.finishAll());
+    await waitFor(() => expect(view.getByTestId("image-f").textContent).toBe("shown"));
+    expect(requests()).toBe(2);
+  });
+
+  it("asks nothing for one that left meanwhile", async () => {
+    const view = render(<Image id="g" />);
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    act(() => daemon.drop(false));
+    await waitFor(() => expect(view.getByTestId("image-g").textContent).toBe("none"));
+    view.unmount();
+    act(() => daemon.back());
+    await Promise.resolve();
+    expect(requests()).toBe(1);
+  });
+
+  it("goes on with one shared download for every image waiting for it", async () => {
+    daemon.sizes.set("h", 4);
+    const first = cachedBlob(daemon.client, "h");
+    const second = cachedBlob(daemon.client, "h");
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    daemon.send(daemon.asked[0]?.stream ?? 0, new Uint8Array([1, 2]));
+    daemon.drop(true);
+    daemon.sizes.set("h", 2);
+    daemon.back();
+    await waitFor(() => expect(daemon.asked).toHaveLength(2));
+    daemon.send(daemon.asked[1]?.stream ?? 0, new Uint8Array([3, 4]));
+    expect(await first).toBe(await second);
+    expect((await first).size).toBe(4);
+    expect(requests()).toBe(2);
   });
 });
 

@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dialog";
 import type { ThreadId } from "@/gen";
 import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { renameThread } from "@/lib/store/appStore";
 
 /**
@@ -99,7 +100,7 @@ export function RenameThreadDialog({
             maxLength={200}
             onChange={(event) => written.type({ title: event.target.value })}
             onKeyDown={(event) => {
-              if (event.key === "Enter") {
+              if (event.key === "Enter" && !isImeKey(event)) {
                 event.preventDefault();
                 void submit();
               }

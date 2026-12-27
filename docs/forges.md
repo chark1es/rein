@@ -481,6 +481,18 @@ Saving an edit refreshes the list behind the open issue but keeps the pane
 mounted, and only the saved field takes the tracker's answer: an unsaved edit of
 another field stays.
 
+If a reconnect replaces the client, reopen the issue on the same computer and
+account to recover unsaved fields and any Jira comment from this device. Fields
+that differ from the tracker show **Unsaved changes**. Choose **Save** to apply
+them or **Reset** to use the tracker's values. Leaving a restored field alone
+never sends it. Posting a comment still takes a separate action. Choose the
+audience again for a restored Jira Service Management comment. Check the
+tracker before reposting if the connection dropped while posting.
+
+These drafts, including internal Jira notes, use the device's local storage
+without additional encryption. Removing the account in Settings clears its
+drafts on that device.
+
 A comment or reply that was not posted is kept on this device, for issues and
 pull requests alike, by account and place, for 30 days. It is there again after
 a look at something else or a restart, and gone once it is posted or its account

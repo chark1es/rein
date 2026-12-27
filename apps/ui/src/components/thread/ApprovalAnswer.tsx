@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { approvalPromptText } from "@/features/subagents/subagentStore";
 import type { ApprovalItem } from "@/lib/store/projection";
 
+import { AnswerField } from "./AnswerField";
 import { Markdown } from "./Markdown";
 import { optionKey, type QuestionDraft } from "./questionDraft";
 
@@ -63,20 +64,17 @@ export function QuestionFields({
                 })}
               </div>
             ) : null}
-            <input
-              className="q-input q-ask-q-in"
+            <AnswerField
               value={answer.text}
               disabled={disabled}
               placeholder={
                 question.options.length > 0 ? t("approval.ownAnswer") : t("approval.typeAnswer")
               }
-              aria-label={t("approval.answerTo", { question: question.question })}
-              onChange={(event) => draft.write(index, event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
-                event.preventDefault();
+              label={t("approval.answerTo", { question: question.question })}
+              onChange={(text) => draft.write(index, text)}
+              onSend={() => {
                 const optionId = draft.optionId();
-                if (optionId !== null && !disabled) onSend(optionId);
+                if (optionId !== null) onSend(optionId);
               }}
             />
           </fieldset>

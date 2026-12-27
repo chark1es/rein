@@ -362,6 +362,20 @@ All notable changes to rein are recorded here. The format follows
   after 8 seconds.
 - **A phone's inbox shows your unfinished new threads.** After Back or a restart, a draft was saved but
   nothing led to it unless you picked the same project again. They are listed under **Drafts** now.
+- **Answers and queued messages.** A typed answer has a Send button on phones and computers.
+  Confirming input with an IME keeps the draft. Editing a queued message shows which files it
+  keeps, and phones can restore stashed text. An existing thread can hold files while offline.
+- **Reconnecting.** Open files refresh after a lost session, Issues keeps its rows during brief
+  outages, and interrupted image downloads can resume. Large file and attachment downloads
+  now slow down as a paired device falls behind, leaving room for live output and replies.
+  The iOS app also tells the client when the network changes.
+- **Issue edits.** Reopening an issue on the same computer and account brings back unsaved
+  fields and Jira comments after a reconnect. Restored fields wait for Save or Reset.
+- **Long conversations.** Tool updates and rewinds avoid repeated scans. A streaming side chat
+  follows the reply until you scroll away.
+- **Agents.** ACP sessions check unexpected permission changes and retain commands during load.
+  A quota refusal keeps the conversation. OpenCode checks its tools before an idle prompt,
+  sends damaged images by path and limits retries without progress.
 - **Subagents, skills, memory, MCP servers and pull request checks update by themselves again.** An app that
   was up to date ignored these changes, and a shared MCP call waiting for your approval, until something
   reloaded the list.

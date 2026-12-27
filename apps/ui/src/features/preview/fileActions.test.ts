@@ -7,7 +7,11 @@ import { lastToast } from "@/test/toasts";
 const client = vi.hoisted(() => ({
   request: vi.fn(),
   fsDownload: false,
+  ownsDownload: () => true,
   onBinary: () => () => undefined,
+  getSnapshot: () => ({ status: "online" }),
+  onSessionEnd: () => () => undefined,
+  onStatus: () => () => undefined,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({

@@ -192,3 +192,136 @@ describe("workspace watch refcount", () => {
     expect(client.listenerCount()).toBe(0);
   });
 });
+
+describe("changes missed while no connection carried the watch", () => {
+  let client: FakeClient;
+
+  beforeEach(() => {
+    client = replaceClient();
+  });
+
+  /** Lets the answers that are due arrive. */
+  async function settle(): Promise<void> {
+    for (let index = 0; index < 6; index += 1) await Promise.resolve();
+  }
+
+  /** Holds the answer to each `fs_watch`; every entry lets one through, or refuses it. */
+  function holdWatches(target: FakeClient) {
+    const held: Array<(accepted: boolean) => void> = [];
+    const send = target.request;
+    target.request = async (request: unknown) => {
+      const answer = await send(request);
+      if ((request as { type: string }).type !== "fs_watch") return answer;
+      if (!(await new Promise<boolean>((resolve) => held.push(resolve)))) {
+        throw new Error("refused");
+      }
+      return answer;
+    };
+    return held;
+  }
+
+  it("tells every view once the re-sent watch is acknowledged, not before", async () => {
+    const held = holdWatches(client);
+    const ide = vi.fn();
+    const preview = vi.fn();
+    const releases = [
+      retainWorkspaceWatch("host_1", "/work", ide),
+      retainWorkspaceWatch("host_1", "/work", preview),
+    ];
+    await settle();
+    held.shift()?.(true);
+    await settle();
+    // The first watch: its views read their files as they opened.
+    expect(ide).not.toHaveBeenCalled();
+
+    ready(client, true);
+    await settle();
+    expect(ide).not.toHaveBeenCalled();
+    held.shift()?.(true);
+    await settle();
+    expect(ide).toHaveBeenCalledTimes(1);
+    expect(preview).toHaveBeenCalledTimes(1);
+    for (const release of releases) release();
+  });
+
+  it("tells the views on a replacement client too", async () => {
+    const missed = vi.fn();
+    const release = retainWorkspaceWatch("host_1", "/work", missed);
+    await settle();
+    const replacement = replaceClient();
+    await settle();
+    expect(missed).not.toHaveBeenCalled();
+    ready(replacement, false);
+    await settle();
+    expect(missed).toHaveBeenCalledTimes(1);
+    release();
+  });
+
+  it("says nothing for a connection that already went away again", async () => {
+    const missed = vi.fn();
+    const release = retainWorkspaceWatch("host_1", "/work", missed);
+    await settle();
+    const held = holdWatches(client);
+    ready(client, true);
+    await settle();
+    ready(client, true);
+    await settle();
+    expect(held).toHaveLength(2);
+    held[0]?.(true);
+    await settle();
+    expect(missed).not.toHaveBeenCalled();
+    held[1]?.(true);
+    await settle();
+    expect(missed).toHaveBeenCalledTimes(1);
+    release();
+  });
+
+  it("asks again at the next ready notice after a watch was refused", async () => {
+    const missed = vi.fn();
+    const release = retainWorkspaceWatch("host_1", "/work", missed);
+    await settle();
+    const held = holdWatches(client);
+    ready(client, true);
+    await settle();
+    held.shift()?.(false);
+    await settle();
+    expect(missed).not.toHaveBeenCalled();
+
+    // A computer brought back to the front reports no reconnect.
+    ready(client, false);
+    await settle();
+    held.shift()?.(true);
+    await settle();
+    expect(missed).toHaveBeenCalledTimes(1);
+    release();
+  });
+
+  it("keeps two computers' same path apart, and leaves a released view alone", async () => {
+    const here = vi.fn();
+    const there = vi.fn();
+    const gone = vi.fn();
+    const releases = [
+      retainWorkspaceWatch("host_1", "/work", here),
+      retainWorkspaceWatch("host_2", "/work", there),
+    ];
+    retainWorkspaceWatch("host_1", "/work", gone)();
+    await settle();
+    // This computer is `host_1`: it refuses the other one's watch.
+    const held = holdWatches(client);
+    ready(client, true);
+    await settle();
+    held[0]?.(true);
+    held[1]?.(false);
+    await settle();
+    expect(here).toHaveBeenCalledTimes(1);
+    expect(there).not.toHaveBeenCalled();
+    expect(gone).not.toHaveBeenCalled();
+
+    // `fs_unwatch` names no computer, so the last one to leave sends it.
+    client.requests.length = 0;
+    releases[1]?.();
+    expect(client.requests).toEqual([]);
+    releases[0]?.();
+    expect(client.requests).toEqual([{ type: "fs_unwatch", workspace: "/work" }]);
+  });
+});

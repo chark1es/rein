@@ -139,6 +139,7 @@ function ApprovalCardBody({
             onChange={setFeedback}
             disabled={blocked}
             onKeepPlanning={keepPlanning}
+            shortcuts={shortcuts}
           />
         </>
       ) : (
@@ -195,9 +196,11 @@ function ApprovalCardBody({
             : isPlan
               ? t("approval.keepPlanning")
               : t("approval.deny")}{" "}
-          {shortcuts && !isQuestion ? <ShortcutCaps command="approval.deny" /> : null}
+          {shortcuts && !isQuestion && !(isPlan && feedback) ? (
+            <ShortcutCaps command="approval.deny" />
+          ) : null}
         </button>
-        {isQuestion && draft.oneTap ? null : (
+        {isQuestion && !draft.showSend ? null : (
           <button
             type="button"
             className="q-btn primary"
@@ -217,7 +220,9 @@ function ApprovalCardBody({
             ) : (
               <>
                 {isPlan ? t("approval.approvePlan") : t("approval.approve")}{" "}
-                {shortcuts ? <ShortcutCaps command="approval.approve" /> : null}
+                {shortcuts && !(isPlan && feedback) ? (
+                  <ShortcutCaps command="approval.approve" />
+                ) : null}
               </>
             )}
           </button>

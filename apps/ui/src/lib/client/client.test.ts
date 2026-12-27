@@ -2137,6 +2137,87 @@ describe("ReinClient", () => {
     }
   });
 
+  it("retires an unfinished subscribe on Retry without announcing the old socket", async () => {
+    let first = true;
+    const { client, transports } = harness(() => {
+      const transport = new FakeTransport();
+      transport.answerAll = !first;
+      first = false;
+      return transport;
+    });
+    const ready = vi.fn();
+    client.onReady(ready);
+    client.start();
+    await settle();
+    expect(ready).not.toHaveBeenCalled();
+    client.reconnectNow();
+    await settle();
+    expect(transports[0]?.closed).toBe(true);
+    expect(ready).toHaveBeenCalledOnce();
+    expect(ready).toHaveBeenCalledWith(expect.objectContaining({ reconnected: false }));
+    client.stop();
+  });
+
+  it("binds a download reply to the socket that delivered it, even before await resumes", async () => {
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type !== "fs_download") return false;
+          reply({ type: "fs_download", name: "file", size: 5, stream_id: 1 });
+          return true;
+        }),
+    );
+    const request = {
+      type: "fs_download",
+      host: "host_test",
+      workspace: "/work",
+      path: "file",
+    } as const;
+    client.start();
+    await settle();
+    const old = client.request(request);
+    await Promise.resolve();
+    transports[0]?.drop();
+    client.reconnectNow();
+    await settle();
+    const fresh = await client.request(request);
+    expect(client.ownsDownload(await old)).toBe(false);
+    expect(client.ownsDownload(fresh)).toBe(true);
+    client.stop();
+  });
+
+  it("preserves path loss through a subscribe timeout and recovers on the same socket", async () => {
+    vi.useFakeTimers();
+    const { client, transports } = harness(() => {
+      const transport = new FakeTransport();
+      transport.answerAll = false;
+      return transport;
+    });
+    try {
+      client.start();
+      await settle();
+      const status = (state: "online" | "degraded") =>
+        transports[0]?.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state,
+          active: null,
+          candidates: [],
+          switched: false,
+          detail: null,
+          updated_at: "",
+        });
+      status("degraded");
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(client.getSnapshot().status).toBe("degraded");
+      status("online");
+      expect(client.getSnapshot().status).toBe("online");
+      expect(transports).toHaveLength(1);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("drops frames held for a socket that closes before the subscribe answer", async () => {
     vi.useFakeTimers();
     try {
@@ -2154,11 +2235,16 @@ describe("ReinClient", () => {
           }),
       );
 
+      const ready = vi.fn();
+      client.onReady(ready);
       client.start();
       await vi.advanceTimersByTimeAsync(1);
       transports[0]?.emit(7, approvalEvent("ap_held"));
       transports[0]?.drop();
+      await settle();
+      expect(ready).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(20);
+      expect(ready).toHaveBeenCalledOnce();
 
       // The next socket re-subscribes from the same cursor, so the held copy
       // must not also be delivered live.
@@ -2377,6 +2463,106 @@ describe("ReinClient", () => {
       await expect(read).resolves.toMatchObject({ type: "threads" });
       await expect(writeOutcome).resolves.toBe("rejected");
       expect(transports[1]?.sent.map((frame) => frame.body.type)).not.toContain("send_message");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resends a file read cut off by a drop, and no search or save", async () => {
+    vi.useFakeTimers();
+    try {
+      const where = { host: "host_test", workspace: "/w" };
+      const file = { path: "a.ts", content: "new\n", etag: "e2" };
+      const { client, transports } = harness((context) =>
+        context.attempt === 0
+          ? new FakeTransport((frame) => frame.body.type.startsWith("fs_"))
+          : new FakeTransport((frame, reply) => {
+              if (frame.body.type !== "fs_read") return false;
+              reply({ type: "fs_file", file } as ResponseBody);
+              return true;
+            }),
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const read = client.request({
+        type: "fs_read",
+        ...where,
+        path: "a.ts",
+        bytes_base64: false,
+      });
+      const others: Promise<unknown>[] = [
+        client.request({
+          type: "fs_write",
+          ...where,
+          path: "a.ts",
+          content: "mine\n",
+          base_etag: "e1",
+        }),
+        client.request({
+          type: "fs_search",
+          ...where,
+          query: "x",
+          regex: false,
+          case_sensitive: false,
+          glob: null,
+          max_results: 10,
+        }),
+      ];
+      const ends = others.map((request) => request.catch((error: unknown) => error));
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(20);
+
+      await expect(read).resolves.toMatchObject({ type: "fs_file", file });
+      for (const end of ends) expect(outcomeUnknown(await end)).toBe(true);
+      const again = transports[1]?.sent.map((frame) => frame.body.type) ?? [];
+      expect(again.filter((type) => type.startsWith("fs_"))).toEqual(["fs_read"]);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not wait for a resent file read past the caller's own deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      // The file is never answered for, on either socket.
+      const { client, transports } = harness(
+        () => new FakeTransport((frame) => frame.body.type === "fs_read"),
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      let settled = false;
+      const read = client
+        .request(
+          {
+            type: "fs_read",
+            host: "host_test",
+            workspace: "/w",
+            path: "a.ts",
+            bytes_base64: false,
+          },
+          { timeoutMs: 1_000 },
+        )
+        .catch((error) => error)
+        .finally(() => {
+          settled = true;
+        });
+      await vi.advanceTimersByTimeAsync(600);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(transports[1]?.sent.map((frame) => frame.body.type)).toContain("fs_read");
+      expect(settled).toBe(false);
+      // The resend got what was left of the second, not one of its own.
+      await vi.advanceTimersByTimeAsync(110);
+      expect(settled).toBe(true);
+      const error = await read;
+      expect(outcomeUnknown(error)).toBe(true);
+      // It names the second the caller gave, not the part the resend had.
+      expect(error).toMatchObject({
+        proto: { client: { kind: "requestTimeout", params: { request: "fs_read", seconds: 1 } } },
+      });
+      client.stop();
     } finally {
       vi.useRealTimers();
     }
@@ -3406,6 +3592,40 @@ describe("recovery (ADR-092)", () => {
       // Up for 30 s: the next drop retries quickly again.
       await vi.advanceTimersByTimeAsync(31_000);
       transports[2]?.drop();
+      expect(client.getSnapshot()).toMatchObject({ attempt: 1, nextRetryAt: Date.now() + 25 });
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps backing off for a link that drops before ready, until Retry", async () => {
+    vi.useFakeTimers();
+    try {
+      // Hello is answered, the subscribe never is.
+      const { client, transports } = harness(
+        () => {
+          const transport = new FakeTransport();
+          transport.answerAll = false;
+          return transport;
+        },
+        { reconnect: { baseMs: 4_000, maxMs: 16_000, jitter: 0, maxAttempts: 4 } },
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      expect(client.getSnapshot()).toMatchObject({ attempt: 1, nextRetryAt: Date.now() + 25 });
+      await vi.advanceTimersByTimeAsync(25);
+      transports[1]?.drop();
+      expect(client.getSnapshot()).toMatchObject({ attempt: 2, nextRetryAt: Date.now() + 4_000 });
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(transports).toHaveLength(3);
+
+      // Retry starts the count over, though it retires a short-lived socket.
+      client.reconnectNow();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transports).toHaveLength(4);
+      transports[3]?.drop();
       expect(client.getSnapshot()).toMatchObject({ attempt: 1, nextRetryAt: Date.now() + 25 });
       client.stop();
     } finally {
@@ -5020,6 +5240,93 @@ describe("connect pipelining (ADR-178)", () => {
     expect(client.cursor()).toEqual({ journalId: "jrn_new", seq: 3005 });
     client.stop();
   });
+
+  it("requests a snapshot when a resume times out before it can report a skipped gap", async () => {
+    vi.useFakeTimers();
+    let late: Reply | undefined;
+    const ready: ReadyInfo[] = [];
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type !== "subscribe") return false;
+          if (frame.body.since_seq === null) reply({ type: "subscribed", replay_through: 42 });
+          else late = reply;
+          return true;
+        }),
+    );
+    client.onReady((info) => ready.push(info));
+    try {
+      client.start();
+      await vi.advanceTimersByTimeAsync(0);
+      transports[0]?.drop();
+      client.reconnectNow();
+      await vi.advanceTimersByTimeAsync(6_001);
+      expect(ready[1]).toMatchObject({ snapshotRequired: true, resumedFrom: null });
+      expect(late).toBeDefined();
+      late?.({ type: "subscribed", replay_through: 85, snapshot_required: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ready).toHaveLength(2);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["journal change", "skipped gap"])(
+    "reports a %s once even if the socket drops before ready",
+    async (reason) => {
+      vi.useFakeTimers();
+      const ready: ReadyInfo[] = [];
+      const held: Reply[] = [];
+      let opened = 0;
+      const { client, transports } = harness(() => {
+        const socket = opened++;
+        const changed = reason === "journal change" && socket > 0;
+        const transport = new FakeTransport((frame, reply) => {
+          if (frame.body.type !== "subscribe") return false;
+          // On a journal change the first, pipelined subscribe uses the old
+          // cursor. Hold the replacement sent after hello sees the mismatch.
+          if (socket === 1 && (!changed || frame.body.since_seq === null)) {
+            held.push(reply);
+          } else {
+            reply({ type: "subscribed", replay_through: 42 });
+          }
+          return true;
+        });
+        transport.hello = { journal_id: changed ? "new" : "original" };
+        return transport;
+      });
+      client.onReady((info) => ready.push(info));
+      try {
+        client.start();
+        await vi.advanceTimersByTimeAsync(0);
+        transports[0]?.drop();
+        client.reconnectNow();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(held).toHaveLength(1);
+        if (reason === "skipped gap") {
+          held[0]?.({ type: "subscribed", replay_through: 42, snapshot_required: true });
+        }
+        transports[1]?.drop();
+        client.reconnectNow();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(ready).toHaveLength(2);
+        expect(ready[1]).toMatchObject({
+          reconnected: true,
+          snapshotRequired: true,
+          resumedFrom: null,
+        });
+
+        transports[2]?.drop();
+        client.reconnectNow();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(ready[2]).toMatchObject({ snapshotRequired: false, resumedFrom: 42 });
+      } finally {
+        client.stop();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it.each(["immediate", "delayed", "live before reply"])(
     "drains a superseded journal replay before switching to live events (%s)",

@@ -997,12 +997,15 @@ export function NewThreadView() {
       : null;
   // One tray per host and draft slot, like the text: uploads made for one
   // daemon or project never travel to another.
+  // Switching computers can render the previous draft until the host effect
+  // rebinds it. Never resume that tray against the newly focused client.
+  const canAttach = open && !offline && hostEligible(boundHost);
   const attachments = useAttachmentDrafts(newThreadTrayKey(boundHost, workspace), {
-    enabled: !offline && Boolean(boundHost),
+    enabled: canAttach,
     disabledReason: offline ? t("newThread.reconnectToAttach") : t("newThread.pickHostFirst"),
   });
 
-  useAttachShortcut(attachments.openPicker, open && !offline && Boolean(boundHost));
+  useAttachShortcut(attachments.openPicker, open);
   // A window capture (ADR-154) goes to this draft while it is open. One
   // waiting on the chooser takes it only once the draft shows the picked
   // project's own host and folder, never the placeholder of its first render.
@@ -1015,7 +1018,7 @@ export function NewThreadView() {
     newThreadTrayKey(boundHost, workspace),
     boundHost,
     open,
-    !offline && Boolean(boundHost),
+    canAttach,
     offline ? t("newThread.reconnectToAttach") : t("newThread.pickHostFirst"),
     {
       selection: preset,
@@ -1026,7 +1029,8 @@ export function NewThreadView() {
   // Files dragged onto the draft attach, as in a thread's composer. Dropped
   // folders/Windows paths translate to WSL paths when targeting a WSL host.
   const boundHostWslDistro = wslDistroFromPlatform(selectedHost?.platform);
-  const fileDrop = useFileDrop(!offline && Boolean(boundHost), attachments.addFiles, {
+  const fileDrop = useFileDrop(canAttach, attachments.addFiles, {
+    onRefused: attachments.refuseFiles,
     wslDistro: boundHostWslDistro,
     onDropPaths: (paths) => {
       const joined = paths.join(" ");
@@ -2217,9 +2221,9 @@ export function NewThreadView() {
           <AttachMenu
             label={t("newThread.attachFiles")}
             className="q-ibtn"
-            disabled={offline || !boundHost}
+            disabled={!canAttach}
             onFiles={attachments.openPicker}
-            onPhoto={attachments.onInputChange}
+            onPhoto={attachments.onPhoto}
           >
             {attachIcon}
           </AttachMenu>
@@ -2228,7 +2232,7 @@ export function NewThreadView() {
             <button
               type="button"
               className="q-ibtn"
-              disabled={offline || !boundHost}
+              disabled={!canAttach}
               onClick={attachments.openPicker}
               aria-label={t("newThread.attachFiles")}
             >

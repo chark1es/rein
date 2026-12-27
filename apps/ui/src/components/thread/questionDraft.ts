@@ -61,6 +61,11 @@ export type QuestionDraft = {
   optionId: (override?: { index: number; key: string }) => string | null;
   /** A lone single-choice question: a button answers it at once. */
   oneTap: boolean;
+  /**
+   * The card shows Send: always, but for a one-tap question only once words
+   * are typed, since its suggestions need no second tap.
+   */
+  showSend: boolean;
   /** What to change in a plan before it is approved. */
   feedback: string;
   setFeedback: (text: string) => void;
@@ -154,6 +159,7 @@ export function useQuestionDraft(approval: ApprovalItem, threadId: string): Ques
     );
   };
   const only = questions.length === 1 ? questions[0] : undefined;
+  const oneTap = !!only && !only.multi_select && only.options.length > 0;
   return {
     questions,
     answers,
@@ -161,7 +167,8 @@ export function useQuestionDraft(approval: ApprovalItem, threadId: string): Ques
     write,
     complete,
     optionId,
-    oneTap: !!only && !only.multi_select && only.options.length > 0,
+    oneTap,
+    showSend: !oneTap || complete,
     feedback: saved.feedback,
     setFeedback: (feedback) =>
       save({ answers: (approvalDrafts.read(key) ?? EMPTY).answers, feedback }),

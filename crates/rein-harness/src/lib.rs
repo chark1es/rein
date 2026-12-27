@@ -905,6 +905,15 @@ pub enum HarnessError {
         /// [`Self::NotSent`]. `false` when it may have.
         unsent: bool,
     },
+    /// The provider requires sign-in before it can serve this request.
+    /// Starting a fresh conversation would meet the same refusal.
+    #[error("{harness:?}: {message}")]
+    AuthenticationRequired {
+        /// Harness involved.
+        harness: HarnessKind,
+        /// The agent's explanation.
+        message: String,
+    },
     /// The vendor protocol did not match what the adapter understands.
     #[error("{harness:?} protocol error: {message}")]
     Protocol {

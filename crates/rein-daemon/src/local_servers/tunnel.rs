@@ -38,7 +38,7 @@ use rein_protocol::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::LocalServerService;
@@ -296,12 +296,12 @@ impl ConnectionTunnels {
     /// open takes its place among the connection's tunnels before it waits
     /// for anything, and gives up as soon as the setting turns off or the
     /// connection's socket closes, so no dial starts after either.
-    pub(crate) async fn open(
+    pub(crate) async fn open_waiting(
         &self,
         service: &LocalServerService,
         thread_id: &ThreadId,
         port: u16,
-    ) -> Result<u32, ProtoError> {
+    ) -> Result<(u32, oneshot::Sender<()>), ProtoError> {
         let mut enabled = service.tunnel_watch();
         if !*enabled.borrow_and_update() {
             return Err(tunnel_off());
@@ -333,13 +333,36 @@ impl ConnectionTunnels {
         if *self.gone.borrow() {
             return Err(connection_gone());
         }
-        let stream_id = self.start(stream, enabled);
+        let waiting = self.start_waiting(stream, enabled);
         drop(reservation);
-        Ok(stream_id)
+        Ok(waiting)
     }
 
-    /// Runs a connected stream as a tunnel and returns its stream id.
+    #[cfg(test)]
+    pub(crate) async fn open(
+        &self,
+        service: &LocalServerService,
+        thread_id: &ThreadId,
+        port: u16,
+    ) -> Result<u32, ProtoError> {
+        let (id, start) = self.open_waiting(service, thread_id, port).await?;
+        let _ = start.send(());
+        Ok(id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn start(&self, stream: TcpStream, enabled: watch::Receiver<bool>) -> u32 {
+        let (id, start) = self.start_waiting(stream, enabled);
+        let _ = start.send(());
+        id
+    }
+
+    /// Keep even unsolicited server bytes behind the reply naming this tunnel.
+    fn start_waiting(
+        &self,
+        stream: TcpStream,
+        enabled: watch::Receiver<bool>,
+    ) -> (u32, oneshot::Sender<()>) {
         let (to_server, from_client) = mpsc::channel(MAX_QUEUED_FRAMES);
         let written = Arc::new(AtomicU64::new(0));
         let sent = Arc::new(AtomicU64::new(0));
@@ -348,7 +371,8 @@ impl ConnectionTunnels {
         inner.next = inner.next.wrapping_add(1).max(1);
         let stream_id = inner.next;
         let active = Arc::new(AtomicU64::new(inner.now()));
-        let task = tokio::spawn(run(
+        let (start, opened) = oneshot::channel::<()>();
+        let pumps = run(
             stream_id,
             stream,
             Pumps {
@@ -365,7 +389,12 @@ impl ConnectionTunnels {
                 tunnel: self.tunnel.clone(),
             },
             Arc::downgrade(&self.inner),
-        ));
+        );
+        let task = tokio::spawn(async move {
+            if opened.await.is_ok() {
+                pumps.await;
+            }
+        });
         inner.open.insert(
             stream_id,
             TunnelEntry {
@@ -379,7 +408,21 @@ impl ConnectionTunnels {
                 task,
             },
         );
-        stream_id
+        (stream_id, start)
+    }
+
+    /// No close notice is due to a client that never received the id.
+    pub(crate) fn discard(&self, stream_id: u32) {
+        if let Some(entry) = self.lock().open.remove(&stream_id) {
+            entry.task.abort();
+        }
+    }
+
+    /// Retire the previous engine's streams without reusing their ids.
+    pub(crate) fn end_streams(&self) {
+        for (_, entry) in self.lock().open.drain() {
+            entry.task.abort();
+        }
     }
 
     /// Tells the client a tunnel closed. The frame waits for room rather than
@@ -484,9 +527,7 @@ impl ConnectionTunnels {
 
 impl Drop for ConnectionTunnels {
     fn drop(&mut self) {
-        for (_, entry) in self.lock().open.drain() {
-            entry.task.abort();
-        }
+        self.end_streams();
     }
 }
 
@@ -714,7 +755,9 @@ mod tests {
         match outbound {
             Outbound::Binary(bytes) => BinaryFrame::decode(&bytes).unwrap(),
             Outbound::TunnelAck(ack) => BinaryFrame::decode(&ack.frame()).unwrap(),
-            Outbound::Text(text) | Outbound::Bulk(text) => panic!("expected binary, got {text}"),
+            Outbound::Text(text) | Outbound::Bulk(text) | Outbound::Reply { text, .. } => {
+                panic!("expected binary, got {text}")
+            }
         }
     }
 
@@ -724,7 +767,10 @@ mod tests {
                 ServerFrame::TunnelClosed { reason, .. } => reason,
                 other => panic!("expected tunnel_closed, got {other:?}"),
             },
-            Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => {
+            Outbound::Binary(_)
+            | Outbound::TunnelAck(_)
+            | Outbound::Bulk(_)
+            | Outbound::Reply { .. } => {
                 panic!("expected a close frame")
             }
         }
@@ -744,6 +790,28 @@ mod tests {
             socket.shutdown().await.unwrap();
         });
         (port, task)
+    }
+
+    #[tokio::test]
+    async fn a_discarded_open_never_starts_its_pumps_or_reuses_the_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let tunnels = ConnectionTunnels::new(tx);
+        let (_enabled, enabled) = watch::channel(true);
+        let stream = TcpStream::connect(address).await.unwrap();
+        let (id, mut start) = tunnels.start_waiting(stream, enabled.clone());
+        tunnels.discard(id);
+        start.closed().await;
+        assert_eq!(tunnels.open_count(), 0);
+        assert!(rx.try_recv().is_err());
+
+        let stream = TcpStream::connect(address).await.unwrap();
+        let (next, mut start) = tunnels.start_waiting(stream, enabled);
+        assert_ne!(id, next);
+        tunnels.end_streams();
+        start.closed().await;
+        assert_eq!(tunnels.open_count(), 0);
     }
 
     #[tokio::test]
@@ -878,7 +946,10 @@ mod tests {
             .unwrap();
         loop {
             match next_frame(&mut rx).await {
-                Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => continue,
+                Outbound::Binary(_)
+                | Outbound::TunnelAck(_)
+                | Outbound::Bulk(_)
+                | Outbound::Reply { .. } => continue,
                 text => {
                     assert_eq!(closed(text), TunnelCloseReason::ProtocolError);
                     break;
@@ -1193,7 +1264,10 @@ mod tests {
     async fn close_reason(rx: &mut mpsc::Receiver<Outbound>) -> TunnelCloseReason {
         loop {
             match next_frame(rx).await {
-                Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => continue,
+                Outbound::Binary(_)
+                | Outbound::TunnelAck(_)
+                | Outbound::Bulk(_)
+                | Outbound::Reply { .. } => continue,
                 text => return closed(text),
             }
         }
@@ -1472,7 +1546,10 @@ mod tests {
                     }
                     other => panic!("unexpected {other:?}"),
                 },
-                Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Bulk(_) => continue,
+                Outbound::Binary(_)
+                | Outbound::TunnelAck(_)
+                | Outbound::Bulk(_)
+                | Outbound::Reply { .. } => continue,
             }
         };
         assert_ne!(reclaimed, busy, "a tunnel in use keeps its place");

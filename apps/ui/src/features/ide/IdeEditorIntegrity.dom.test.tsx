@@ -79,13 +79,13 @@ vi.mock("@/lib/store/appStore", () => ({
           throw new Error(`unexpected request ${request.type}`);
       }
     },
-    onEvent: (listener: (envelope: { event: unknown }) => void) => {
-      daemon.listeners.push(listener);
-      return () => {
-        daemon.listeners = daemon.listeners.filter((entry) => entry !== listener);
-      };
-    },
   }),
+  onAppEvent: (listener: (envelope: { event: unknown }) => void) => {
+    daemon.listeners.push(listener);
+    return () => {
+      daemon.listeners = daemon.listeners.filter((entry) => entry !== listener);
+    };
+  },
 }));
 
 vi.mock("@/lib/client/fsWatch", () => ({

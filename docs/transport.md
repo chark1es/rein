@@ -336,8 +336,18 @@ at 1. On proof the daemon detaches old paths and clears their windows. The app
 uses its journal cursor for history. A continuing engine keeps its ticket and
 windows. Its receive cursor must be within the retained range and its send
 cursor must reach the daemon's receive position. The daemon answers
-`Welcome { token, recv_next, send_next }`. A missing mode suffix selects
-2.7.0 reconciliation, including the restart reset on a live session.
+`Welcome { token, recv_next, send_next }`.
+
+A 2.7.0 client omits the mode and reads its positions after the daemon
+answers the handshake. The daemon records the positions just before that
+answer. A client behind that mark, or presenting an identified engine's
+ticket without an engine id, receives `SessionExpired` and starts a separate
+session. A delayed path can still join its own session without rewinding it.
+If both positions are 1 and the session advanced during the handshake, the
+daemon closes just that path. It does the same for a ticketless path that
+lost the race to open a session. A rejection would drop every path on 2.7.0.
+Before any data or acknowledgements arrive, a restart and a sibling path
+are indistinguishable and both can attach.
 
 Because the token travels inside the Noise-encrypted `Open` record, a relay
 cannot steal or replay it. The session id is visible in the clear, but it is
@@ -465,8 +475,7 @@ resume cursor.
 configured, so an unconfigured daemon fails closed rather than silently
 serving plaintext. The listener wraps each accepted socket in a `SecureSocket`
 that implements the same `Sink<Message>` / `Stream<Item = Result<Message, _>>`
-interface as the plaintext WebSocket, and the existing protocol loop is
-unchanged.
+interface as the plaintext WebSocket. Both use the same application protocol.
 
 Configuration:
 
@@ -507,7 +516,8 @@ device keeps at most `max_detached_per_device` (4) detached sessions, the oldest
 reclaimed first. Frames the application sends while the window is full wait
 in an overflow of 1024 frames / 8 MiB (`max_overflow_*`) and enter the window
 in order as acknowledgements free it, so a busy session keeps its grace; only
-past that cap is it closed. Every write on a path is bounded by twice the
+past that cap is it closed. File and attachment downloads use the separate
+admission rule below. Every write on a path is bounded by twice the
 path timeout. An evicted session's application loop is told to stop. A
 resume with an unknown or wrong token is answered with the `session expired`
 reject and the client starts a fresh session.
@@ -520,6 +530,63 @@ for as long as the client keeps probing (at most every 3 s on a standby).
 Each path task sleeps until its next retransmit, coalesced ack or idle cut
 instead of waking every 25 ms (`SecureOptions::tick` is now only the shortest
 gap between two timer wake-ups).
+
+### Download backpressure (ADR-256 and ADR-287)
+
+The daemon can read a 50 MiB workspace file faster than a phone can acknowledge
+it. A bounded queue ahead of the socket alone cannot protect a paired session.
+The secure socket accepts a write as soon as it queues a command, while the
+session retains those bytes until the peer acknowledges them.
+
+For a paired download the daemon writes the metadata first, then waits for the
+session to admit each binary chunk before taking another from the queue. The
+budget is shared by workspace files and attachments on every path of the same
+session. Each chunk fits in one record including its binary header. After
+admission, all unacknowledged traffic must fit within 768 KiB and 256 records.
+Download chunks wait outside the overflow queue, leaving capacity for replies,
+Stop and live traffic. One piece can wait for admission while another sits in
+the queue. Readers then wait for space. High latency can reduce throughput.
+
+When a fresh engine rotates the ticket, the transport records how many input
+frames it already delivered. The daemon counts the same frames before routing
+pings. This keeps a delayed hello from binding old requests to the replacement.
+The previous readers, queued announcements and chunks expire together.
+Request replies also carry the original engine binding through the writer,
+including errors and work completed in a background task. A replacement
+can reuse a request id without accepting a late result from its predecessor.
+The paired writer confirms the reply before device screens, tab previews,
+terminal viewers or preview tunnels start sending data. The first request
+processed for the new engine retires the old viewers, tunnels, filesystem
+watches and searches. It also releases the previous desktop's browser host
+registration and pending calls. Terminal processes and tabs hosted by the
+daemon stay open. The new client registers its own watches and browser host.
+After a recognized 2.7.0 restart, the old session can still serve another
+window on an attached path. It expires when its last path leaves, without
+waiting for the resume grace. The rule for incompatible compressed data
+still applies (ADR-211).
+
+The client associates download replies with the connection that received them.
+If the connection closes before the reader subscribes, a reused stream number
+cannot supply bytes to the old reader. A close during subscription also prevents
+that handshake from publishing a ready notification. If the journal changed or
+the daemon skipped a replay gap, the client carries the reload requirement to
+the next ready notification, even across another disconnect. When the
+subscribe request for a resume times out, the client requests a fresh snapshot
+at ready because the eventual reply may report skipped history. It still holds
+incoming events until the daemon supplies the replay boundary.
+
+If live output overflows its own queue, the writer closes the connection.
+Its advisory carries no journal position, so the client resumes from the last
+event it received. On shutdown the writer releases its queues before allowing
+up to 15 seconds for the close.
+
+A path change can continue the stream in the same session. After a session
+ends the app fails a partial workspace download because reopening the path
+could mix different file versions. Content-addressed originals can continue
+from a byte offset. The client keeps its 1 MiB ranges for older daemons and
+to bound the bytes still coming after it cancels a request. The daemon publishes
+regenerated thumbnails by replacing the file after PNG encoding completes. A
+reader with an open handle keeps the previous image.
 
 ### Following only the threads on a device (ADR-114)
 

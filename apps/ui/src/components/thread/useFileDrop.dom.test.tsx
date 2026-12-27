@@ -8,12 +8,16 @@ function Target({
   addFiles,
   wslDistro = null,
   onDropPaths,
+  acceptsFiles,
+  onRefused,
 }: {
   addFiles: (files: File[]) => void;
   wslDistro?: string | null;
   onDropPaths?: (paths: string[]) => void;
+  acceptsFiles?: boolean;
+  onRefused?: () => void;
 }) {
-  const drop = useFileDrop(true, addFiles, { wslDistro, onDropPaths });
+  const drop = useFileDrop(true, addFiles, { wslDistro, onDropPaths, acceptsFiles, onRefused });
   return (
     <div data-testid="target" {...drop.handlers}>
       <textarea data-testid="editor" />
@@ -57,6 +61,43 @@ describe("useFileDrop", () => {
     expect(claimed("dragOver", target, files)).toBe(true);
     expect(claimed("drop", target, files)).toBe(true);
     expect(addFiles).toHaveBeenCalledWith([file]);
+  });
+
+  it("claims a file it can't attach and says so, without inviting the drop", () => {
+    const addFiles = vi.fn();
+    const onRefused = vi.fn();
+    render(<Target addFiles={addFiles} acceptsFiles={false} onRefused={onRefused} />);
+    const target = screen.getByTestId("target");
+    const files = { types: ["Files"], files: [new File(["x"], "a.txt")] };
+    expect(claimed("dragEnter", target, files)).toBe(true);
+    expect(target.textContent).toContain("idle");
+    // Claimed, or the browser would open the file in the window.
+    expect(claimed("dragOver", target, files)).toBe(true);
+    expect(claimed("drop", target, files)).toBe(true);
+    expect(addFiles).not.toHaveBeenCalled();
+    expect(onRefused).toHaveBeenCalledTimes(1);
+  });
+
+  it("still takes a WSL path as text while files can't be attached", () => {
+    const onDropPaths = vi.fn();
+    const onRefused = vi.fn();
+    render(
+      <Target
+        addFiles={vi.fn()}
+        wslDistro="Debian"
+        onDropPaths={onDropPaths}
+        acceptsFiles={false}
+        onRefused={onRefused}
+      />,
+    );
+    const folder = {
+      types: ["text/uri-list"],
+      files: [],
+      getData: (type: string) => (type === "text/uri-list" ? "file:///C:/work/paths-only" : ""),
+    };
+    expect(claimed("drop", screen.getByTestId("target"), folder)).toBe(true);
+    expect(onDropPaths).toHaveBeenCalledWith(["/mnt/c/work/paths-only"]);
+    expect(onRefused).not.toHaveBeenCalled();
   });
 
   it("leaves a text or link drag to the browser, so the textarea still takes it", () => {

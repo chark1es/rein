@@ -30,6 +30,7 @@ import { machineName } from "@/hooks/use-inbox-input";
 import { monogram } from "@/lib/grouping";
 import { formatList, formatNumber } from "@/lib/i18n";
 import { needsAttention, shelfRows } from "@/lib/inbox";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { openAddProject, pushToast, sliceFor, toggleProject, useApp } from "@/lib/store/appStore";
 import { focusedComputerName } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
@@ -404,7 +405,8 @@ export function ProjectsTail({
   );
 }
 
-function RenameField({
+/** A project's name being changed in its header; exported for its tests. */
+export function RenameField({
   initial,
   onDone,
 }: {
@@ -433,6 +435,9 @@ function RenameField({
       onChange={(event) => setValue(event.target.value)}
       onBlur={() => commit(value.trim() || null)}
       onKeyDown={(event) => {
+        // An IME's Enter confirms its conversion and its Esc drops it; neither
+        // is about the name.
+        if (isImeKey(event)) return;
         if (event.key === "Enter") {
           event.preventDefault();
           commit(value.trim() || null);

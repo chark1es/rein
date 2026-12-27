@@ -26,6 +26,7 @@ mod native_subagents;
 mod permissions;
 mod process;
 mod protocol;
+mod rpc_error;
 mod session;
 mod vendor;
 
@@ -55,7 +56,7 @@ pub(crate) async fn probe_vendor_models(
     session: &mut AcpSessionInfo,
 ) -> Vec<(String, String)> {
     match client.vendor() {
-        AcpVendor::Standard => Vec::new(),
+        AcpVendor::Standard | AcpVendor::Copilot => Vec::new(),
         AcpVendor::Kiro => match vendor::reveal_kiro_models(client, session).await {
             Ok(true) => session
                 .models

@@ -1,6 +1,6 @@
 //! Where a named agent's frames differ from the shared mapping: Kiro's
 //! subagents, steering notes and permission details, and fx's error results,
-//! steers and retries. [`AcpVendor::Standard`] passes straight through.
+//! steers and retries. Every other agent passes straight through.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -76,7 +76,7 @@ pub(super) fn map(
     shared: &Arc<Mutex<AcpShared>>,
 ) -> Vec<HarnessEvent> {
     match client.vendor() {
-        AcpVendor::Standard => map_update(&update, shared),
+        AcpVendor::Standard | AcpVendor::Copilot => map_update(&update, shared),
         AcpVendor::Kiro => {
             let kiro = meta.get("kiro").unwrap_or(&Value::Null);
             map_kiro(client, update, kiro, generation, shared)
@@ -330,7 +330,7 @@ pub(super) fn settle(
     shared: &Mutex<AcpShared>,
     events: &mut Vec<HarnessEvent>,
 ) {
-    if client.vendor() == AcpVendor::Standard {
+    if client.vendor().has_shared_frames() {
         return;
     }
     let turn = events

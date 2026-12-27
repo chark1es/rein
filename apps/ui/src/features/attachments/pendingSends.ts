@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 
+import type { QueuedMessage } from "@/gen";
 import type { ComposerReference } from "@/lib/composerReferences";
 import { type DraftRevision, onThreadDraftDiscarded, onThreadDraftMoved } from "@/lib/drafts";
 import { i18n } from "@/lib/i18n";
@@ -179,10 +180,31 @@ export type UnclearSend = {
   text: string;
   /** What the box held, to tell the person's newer typing apart. */
   boxText: string;
+  /** It was a recalled prompt; the stored draft (`revision`) was not sent. */
+  recalled: boolean;
   revision: DraftRevision | null;
   /** The chips that went with it, which the row now holds too. */
   references: readonly ComposerReference[];
+  /** The files that went with it: each chip, and the upload it had then. */
+  files: readonly { key: string; id: string }[];
+  /** The queue's rows from before this send: never this send's own. */
+  earlierRows: readonly string[];
 };
+
+/**
+ * Whether `row` is the one an unconfirmed send came back as: the same words
+ * and the same files, and not a row that was already there at the press.
+ */
+export function isUnclearRow(sent: UnclearSend, row: QueuedMessage): boolean {
+  if (!row.delivery_unknown || row.text !== sent.text) return false;
+  if (sent.earlierRows.includes(row.message_id)) return false;
+  const ids = (list: readonly { id: string }[]) =>
+    list
+      .map((file) => file.id)
+      .sort()
+      .join("\n");
+  return ids(row.attachments) === ids(sent.files);
+}
 
 /** Unconfirmed sends by tray, until their row appears. */
 export const unclearSends = new Map<string, UnclearSend>();
