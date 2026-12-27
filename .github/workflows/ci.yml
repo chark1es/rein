@@ -689,6 +689,12 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
+      # This image leaves about 40 GB free, and the build can run out. The
+      # Android SDK is the largest thing here that no iOS build uses.
+      - name: Make room on the disk
+        run: |
+          sudo rm -rf "${HOME}/Library/Android/sdk"
+          df -h /System/Volumes/Data
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache: false
@@ -753,6 +759,9 @@ jobs:
       - run: bun run --cwd apps/mobile tauri ios build --debug --ci --target aarch64-sim
         env:
           REIN_SKIP_TYPECHECK: "1"
+      - name: Show what is left of the disk
+        if: always()
+        run: df -h /System/Volumes/Data
 
   packaging:
     name: Packaging config (Helm, actionlint, scripts)
