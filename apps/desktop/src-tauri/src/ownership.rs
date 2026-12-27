@@ -344,9 +344,24 @@ mod tests {
         .unwrap();
     }
 
-    /// Holds the lock as a daemon does.
+    /// The lock as a daemon holds it, let go as a daemon lets go: with an
+    /// unlock. Closing the file is not enough here. A program another test
+    /// starts at that moment has a copy of the descriptor until it runs, and
+    /// the copy keeps the lock.
     #[cfg(unix)]
-    fn hold(dir: &Path) -> std::fs::File {
+    struct Held(std::fs::File);
+
+    #[cfg(unix)]
+    impl Drop for Held {
+        fn drop(&mut self) {
+            use std::os::fd::AsRawFd;
+            // SAFETY: a valid descriptor.
+            unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+
+    #[cfg(unix)]
+    fn hold(dir: &Path) -> Held {
         use std::os::fd::AsRawFd;
         let file = std::fs::File::create(dir.join(LOCK_FILE)).unwrap();
         // SAFETY: a valid descriptor.
@@ -354,7 +369,7 @@ mod tests {
             unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
-        file
+        Held(file)
     }
 
     #[cfg(unix)]
