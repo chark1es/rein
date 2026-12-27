@@ -6571,6 +6571,18 @@ mod tests {
         config.resume = session.engine.ticket();
         let (engine, path, link, outcome) = dial(&session._service, config).await;
         assert!(matches!(outcome, AcceptOutcome::Resumed { .. }));
+        // The daemon answers first, and hands the session over once the new
+        // engine's proof arrives, in a task of its own.
+        within("the takeover", async {
+            while session.sender.check_engine().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(matches!(
+            session.sender.check_engine(),
+            Err(SecureError::Replaced)
+        ));
         (engine, path, link)
     }
 
@@ -6764,9 +6776,13 @@ mod tests {
         tx.send(Outbound::Text("before".into()))
             .await
             .expect("queue");
-        tx.send(ReplySender::message(Some(sender.clone()), page.clone(), true))
-            .await
-            .expect("queue");
+        tx.send(ReplySender::message(
+            Some(sender.clone()),
+            page.clone(),
+            true,
+        ))
+        .await
+        .expect("queue");
         tx.send(Outbound::Text("after".into()))
             .await
             .expect("queue");

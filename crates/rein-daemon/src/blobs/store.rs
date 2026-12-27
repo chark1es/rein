@@ -1969,7 +1969,10 @@ mod tests {
         };
         assert_eq!(source.open().unwrap().next_chunk(64).unwrap(), b"alf");
         std::fs::write(&path, b"half and the rest").unwrap();
-        assert!(source.open().is_err(), "a part is never passed off as whole");
+        assert!(
+            source.open().is_err(),
+            "a part is never passed off as whole"
+        );
     }
 
     #[test]

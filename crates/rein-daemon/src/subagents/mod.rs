@@ -933,16 +933,21 @@ impl Inner {
 
     /// What the local child thread `child` runs itself, when anything.
     async fn local_nested(&self, child: &ThreadId) -> Option<rein_protocol::SubagentNested> {
-        let cached = self.natives.lock().await.get(child).cloned();
-        let native_subagents = match cached {
-            Some(natives) => natives,
-            None => {
-                let natives = self
-                    .threads
-                    .native_subagents(child)
-                    .await
-                    .unwrap_or_default();
-                self.natives.lock().await.insert(child.clone(), natives)
+        let native_subagents = {
+            // Held while the journal is read: an update noted meanwhile would
+            // find no list to join, and the one read before it would stay.
+            let mut natives = self.natives.lock().await;
+            let cached = natives.get(child).cloned();
+            match cached {
+                Some(list) => list,
+                None => {
+                    let list = self
+                        .threads
+                        .native_subagents(child)
+                        .await
+                        .unwrap_or_default();
+                    natives.insert(child.clone(), list)
+                }
             }
         };
         let now = Instant::now();

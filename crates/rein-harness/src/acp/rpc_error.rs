@@ -212,7 +212,10 @@ mod tests {
             Some("Model is offline")
         );
         assert_eq!(
-            shown("Internal error: Model is offline", json!("Model is offline")),
+            shown(
+                "Internal error: Model is offline",
+                json!("Model is offline")
+            ),
             None
         );
         assert_eq!(reason("Internal error", None, str::to_owned), None);
